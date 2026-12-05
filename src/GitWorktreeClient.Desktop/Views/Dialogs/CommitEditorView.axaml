@@ -38,7 +38,7 @@
       <Border Name="PreviewFrame" IsVisible="{Binding IsPreview}" Background="{DynamicResource GwcSurfaceBg}" BorderBrush="{DynamicResource GwcLine}"
               BorderThickness="1" CornerRadius="6">
         <Panel>
-          <ScrollViewer Name="PreviewScroll" HorizontalScrollBarVisibility="Disabled" Focusable="True"
+          <ScrollViewer Name="PreviewScroll" HorizontalScrollBarVisibility="Disabled" Focusable="True" FocusAdorner="{StaticResource GwcFocusRing6}"
                         AutomationProperties.Name="Commit message preview">
             <StackPanel Name="PreviewBlocks" Margin="14,10" Spacing="8" />
           </ScrollViewer>

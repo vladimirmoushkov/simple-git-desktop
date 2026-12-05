@@ -87,6 +87,20 @@ internal static class ChangesSelfCheck
             Check("the comparison follows the most recently added file", changes.Comparison.Request?.Path == changes.Unstaged[2].Path);
             Check("the context menu counts the selection", shell.Commands[ChangesCommands.StageSelected].Label == "Stage 3 files" &&
                 !shell.Commands[ChangesCommands.UnstageSelected].IsVisible);
+            RightClick(window, Row(view.UnstagedList, 1)!);
+            Check("right-clicking a selected row keeps the multi-selection", changes.Selection.Count == 3);
+            var fileMenu = (MenuFlyout)view.UnstagedList.ContextFlyout!;
+            Pump(() => fileMenu.IsOpen, 1_000);
+            Check("the context menu opens with the exact count", fileMenu.IsOpen &&
+                fileMenu.Items.OfType<MenuItem>().First().Header as string == "_Stage 3 files");
+            fileMenu.Hide();
+            Pump(() => false, 50);
+            RightClick(window, Row(view.UnstagedList, 5)!);
+            Check("right-clicking an unselected row selects just that row", changes.Selection.Count == 1 &&
+                ReferenceEquals(changes.Selected, changes.Unstaged[5]));
+            fileMenu.Hide();
+            Pump(() => false, 50);
+            Click(window, Row(view.UnstagedList, 0)!);
             Press(window, Key.A, RawInputModifiers.Control);
             Check("Ctrl+A selects every unstaged file", changes.Selection.Count == changes.Unstaged.Count);
             Click(window, Row(view.UnstagedList, 1)!);
@@ -289,6 +303,14 @@ internal static class ChangesSelfCheck
         window.MouseDown(point, MouseButton.Left, modifiers);
         window.MouseUp(point, MouseButton.Left, modifiers);
         Pump(() => false, 40);
+    }
+
+    private static void RightClick(Window window, Control target)
+    {
+        var point = target.TranslatePoint(new Point(target.Bounds.Width / 3, target.Bounds.Height / 2), window) ?? default;
+        window.MouseDown(point, MouseButton.Right);
+        window.MouseUp(point, MouseButton.Right);
+        Pump(() => false, 80);
     }
 
     private static void Press(Window window, Key key, RawInputModifiers modifiers = RawInputModifiers.None)

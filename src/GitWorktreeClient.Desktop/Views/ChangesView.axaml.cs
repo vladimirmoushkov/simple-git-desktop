@@ -39,6 +39,11 @@ public sealed partial class ChangesView : UserControl
             list.AddHandler(PointerPressedEvent, OnListPointerPressed, RoutingStrategies.Tunnel);
         }
         Splitter.DragCompleted += (_, _) => _userSplit = true;
+        Sections.SizeChanged += (_, e) =>
+        {
+            if (Math.Abs(e.PreviousSize.Height - e.NewSize.Height) > 0.5)
+                UpdateSections();
+        };
     }
 
     public void Attach(ChangesWorkflow workflow)
@@ -46,6 +51,16 @@ public sealed partial class ChangesView : UserControl
         _workflow = workflow;
         DataContext = workflow;
         workflow.PropertyChanged += OnWorkflowChanged;
+        if (Resources["FileMenu"] is MenuFlyout menu)
+            // "Stage 3 files": the binder sets a menu item's header once; the counts change with the selection.
+            menu.Opening += (_, _) =>
+            {
+                if (CommandBinder.Resolve(this) is not { } commands)
+                    return;
+                foreach (var item in menu.Items.OfType<MenuItem>())
+                    if (CommandBinder.GetCommand(item) is { } id && commands.TryGet(id, out var command))
+                        item.Header = commands.AccessText(command);
+            };
         SetSource(UnstagedList, workflow.Unstaged);
         SetSource(StagedList, workflow.Staged);
         UpdateSections();
@@ -237,8 +252,24 @@ public sealed partial class ChangesView : UserControl
         rows[2].MinHeight = 80;
         if (_userSplit && rows[0].Height.IsStar && rows[2].Height.IsStar && rows[0].Height.Value > 0 && rows[2].Height.Value > 0)
             return;
-        // Until the user drags the split, each section gets space by its size (between 30 % and 70 %).
-        var share = Math.Clamp(unstaged / (double)(unstaged + staged), 0.3, 0.7);
+        // Until the user drags the split: a section that fits takes its natural height and the other the rest (the
+        // staged files stay visible when they are few); when neither fits, they share by size (30 % to 70 %).
+        var available = Sections.Bounds.Height - Splitter.Bounds.Height;
+        const double header = 32, row = 26;
+        var unstagedHeight = header + unstaged * row;
+        var stagedHeight = header + staged * row;
+        double share;
+        if (available <= 0)
+            share = Math.Clamp(unstaged / (double)(unstaged + staged), 0.3, 0.7);
+        else if (unstagedHeight + stagedHeight <= available)
+            share = unstagedHeight / available;
+        else if (stagedHeight <= available * 0.45)
+            share = 1 - stagedHeight / available;
+        else if (unstagedHeight <= available * 0.55)
+            share = unstagedHeight / available;
+        else
+            share = Math.Clamp(unstaged / (double)(unstaged + staged), 0.3, 0.7);
+        share = Math.Clamp(share, 0.15, 0.85);
         rows[0].Height = new GridLength(share, GridUnitType.Star);
         rows[2].Height = new GridLength(1 - share, GridUnitType.Star);
     }

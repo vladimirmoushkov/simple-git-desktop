@@ -1,0 +1,46 @@
+# Architecture decision
+
+## Decision
+
+The portable client is an Avalonia 12 frontend over two UI-free libraries. The WPF client stays in the repository as the Windows reference and R32 stays packaged for comparison.
+
+| Project | Role | UI framework |
+| --- | --- | --- |
+| `GitWorktreeClient.Core` | Git reads and writes: in-process reads through libgit2 where they are provably identical to Git, the Git command line everywhere else | none |
+| `GitWorktreeClient.Workspace` | Workflows, view state, cancellation, caches, the comparison model, syntax tokenizing, settings, the operation tracker, the command registry, and the interfaces for OS-specific services | none |
+| `GitWorktreeClient.Desktop` | Avalonia views, the custom-drawn comparison control, the theme, and the OS adapters in `Platform/` | Avalonia 12.2 |
+| `GitWorktreeClient.App` | The WPF client as shipped in R32 | WPF, Windows only |
+
+## Why Avalonia
+
+The prototype opened a worktree, showed History, and rendered and scrolled a 58,000-line split comparison before the decision was made. It was then run against R32 in ten interleaved rounds per scenario on the same machine under the same load. [Prototype measurements](perf/PROTOTYPE-AVALONIA.md) · [R32 baseline](perf/BASELINE-R32.md)
+
+| Paired medians on `reference-repo` (ms) | R32 | Prototype | Rounds the prototype was faster |
+| --- | ---: | ---: | ---: |
+| Tab switch into History, first response | 38.8 | 20.4 | 10 of 10 |
+| First commit row | 102.6 | 76.0 | 8 of 10 |
+| History diff | 246.0 | 182.6 | 8 of 10 |
+| Back to an unchanged Changes diff | 22.3 | 9.0 | 10 of 10 |
+| Return to an unchanged History view | 17.6 | 7.2 | 10 of 10 |
+| Usable window from launch | 1,564 | 1,592 | 5 of 10 |
+| First diff at startup | 1,556 | 1,676 | 3 of 10 |
+| First diff after selecting a file in a commit | 44.2 | 68.4 | 1 of 10 |
+
+The prototype uses more memory than R32 (235 MB against 127 MB working set once usable). One project builds for Windows x64, macOS Apple Silicon and Linux x64.
+
+## Rules the code follows
+
+- **Nothing blocks the UI thread.** Git, disk, diffing and tokenizing run on worker threads. Results come back through one dispatcher interface.
+- **The latest request wins.** Each view owns a generation counter and a cancellation source. A result is applied only if its generation is still current, so switching views, files or repositories never shows a stale result.
+- **Immutable results are cached and bounded.** Commit comparisons are keyed by object IDs and options. History pages are keyed by the tip commit. Both live in LRU caches with entry and byte limits.
+- **Worktree results are keyed by their inputs.** An uncommitted comparison is keyed by the index stamp, the file's size and modification time, and HEAD. When any of them changes the entry no longer matches.
+- **The comparison is drawn, not composed from controls.** One control draws only the visible rows of both panes from a shared scroll position. Plain text appears first and is recolored when tokens arrive.
+- **Reads pick the faster correct route for the repository.** In-process reads avoid process starts on small repositories. On large ones the Git command line is faster: status on 100,000 paths took about 0.5 s through Git against about 7 s in-process. Long-lived Git helper processes remove process-start cost from repeated reads.
+- **Writes finish.** Network phases can be cancelled. A local write that has started runs to completion while the status row shows that it is finishing.
+- **OS-specific code stays in `Desktop/Platform`.** Git discovery, credentials and SSH agents, file watching, clipboard, opening folders and terminals, theme, and window controls each sit behind a small interface declared in Workspace.
+
+## What was rejected
+
+- **Keeping WPF and adding a second frontend later.** It would keep two interaction layers in step, and R32's code-behind holds the workflows that have to move anyway.
+- **A text editor control for the comparison.** R32 spends its first History entry and its large diffs in editor layout and render passes. A purpose-built drawing surface renders only what is visible and keeps both panes on one scroll model.
+- **In-process Git reads everywhere.** They are slower than Git on large repositories and need guards for every configuration that could change the result.

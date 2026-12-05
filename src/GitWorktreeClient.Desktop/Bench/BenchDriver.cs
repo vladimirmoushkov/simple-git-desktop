@@ -141,8 +141,8 @@ internal sealed class BenchDriver
             PerfTrace.Write("note", w => w.WriteString("text", "checkout has no changes; no first diff"));
             return id;
         }
-        PerfTrace.Milestone("first", id, (await first.WaitAsync(StepTimeout)).Utc, "changes-diff");
-        PerfTrace.Milestone("done", id, (await done.WaitAsync(StepTimeout)).Utc, "changes-diff");
+        PerfTrace.StartupMilestone("first", (await first.WaitAsync(StepTimeout)).Utc, "changes-diff");
+        PerfTrace.StartupMilestone("done", (await done.WaitAsync(StepTimeout)).Utc, "changes-diff");
         await Settle(500);
         return id;
     }
@@ -253,8 +253,8 @@ internal sealed class BenchDriver
     private async Task LargeDiffScrollAsync()
     {
         var changes = _window.Controller.Changes;
-        var largePath = Environment.GetEnvironmentVariable("GWC_BENCH_FILE");
-        var longPath = Environment.GetEnvironmentVariable("GWC_BENCH_LONG_FILE");
+        var largePath = PerfTrace.Option("file");
+        var longPath = PerfTrace.Option("long_file") ?? PerfTrace.Option("longFile");
         var all = changes.Unstaged.Concat(changes.Staged).ToArray();
         var large = all.FirstOrDefault(item => item.Path == largePath) ?? throw new InvalidOperationException(
             $"GWC_BENCH_FILE '{largePath}' is not among the changed files.");

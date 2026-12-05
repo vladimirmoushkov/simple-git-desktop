@@ -44,7 +44,7 @@ internal static class Program
                     break;
             }
         }
-        var bench = Environment.GetEnvironmentVariable("GWC_BENCH") is { Length: > 0 } scenario ? scenario : null;
+        var bench = PerfTrace.BenchScenario;
         Options = new LaunchOptions(repository, bench, shots);
 
         if (shots != null)

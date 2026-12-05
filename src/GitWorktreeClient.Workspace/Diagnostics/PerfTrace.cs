@@ -19,10 +19,12 @@ public static class PerfTrace
 
     static PerfTrace()
     {
-        var path = Environment.GetEnvironmentVariable("GWC_PERF_TRACE");
+        // GWC_PERF_TRACE/GWC_BENCH, or the gwc-bench runner's GWC_BENCH_TRACE/GWC_BENCH_SCENARIO.
+        var path = Environment.GetEnvironmentVariable("GWC_PERF_TRACE") is { Length: > 0 } own ? own
+            : Environment.GetEnvironmentVariable("GWC_BENCH_TRACE");
         if (string.IsNullOrWhiteSpace(path))
             return;
-        Scenario = Environment.GetEnvironmentVariable("GWC_BENCH") is { Length: > 0 } bench ? bench : "manual";
+        Scenario = BenchScenario ?? "manual";
         Lines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
         var fullPath = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
@@ -48,6 +50,27 @@ public static class PerfTrace
     }
 
     public static bool Enabled { get; }
+
+    /// <summary>The in-app bench scenario, from GWC_BENCH or GWC_BENCH_SCENARIO.</summary>
+    public static string? BenchScenario =>
+        Environment.GetEnvironmentVariable("GWC_BENCH") is { Length: > 0 } bench ? bench
+        : Environment.GetEnvironmentVariable("GWC_BENCH_SCENARIO") is { Length: > 0 } runner ? runner : null;
+
+    /// <summary>Scenario option: GWC_BENCH_OPTIONS (JSON object from gwc-bench --set key=value), else GWC_BENCH_&lt;KEY&gt;.</summary>
+    public static string? Option(string key)
+    {
+        if (Environment.GetEnvironmentVariable("GWC_BENCH_OPTIONS") is { Length: > 0 } json)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(json);
+                if (document.RootElement.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String)
+                    return value.GetString();
+            }
+            catch (JsonException) { }
+        }
+        return Environment.GetEnvironmentVariable("GWC_BENCH_" + key.ToUpperInvariant()) is { Length: > 0 } variable ? variable : null;
+    }
     public static string Scenario { get; } = "manual";
 
     private static readonly DateTime Epoch = DateTime.UnixEpoch;
@@ -82,7 +105,15 @@ public static class PerfTrace
         {
             w.WriteNumber("id", id);
             if (detail != null)
-                w.WriteString("name", detail);
+                w.WriteString(ev == "mark" ? "mark" : "name", detail);
+        }, utc);
+
+    /// <summary>Startup milestones use the id "startup"; gwc-bench measures them from its launch event.</summary>
+    public static void StartupMilestone(string ev, double utc, string detail) =>
+        Write(ev, w =>
+        {
+            w.WriteString("id", "startup");
+            w.WriteString("name", detail);
         }, utc);
 
     public static void Memory(string at)
@@ -96,7 +127,7 @@ public static class PerfTrace
         var managed = GC.GetTotalMemory(false) / 1048576.0;
         Write("mem", w =>
         {
-            w.WriteString("at", at);
+            w.WriteString("phase", at);
             w.WriteNumber("workingSetMb", Math.Round(working, 1));
             w.WriteNumber("privateMb", Math.Round(priv, 1));
             w.WriteNumber("managedMb", Math.Round(managed, 1));

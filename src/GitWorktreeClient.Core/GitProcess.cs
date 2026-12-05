@@ -134,15 +134,7 @@ internal sealed partial class GitProcess
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) };
 
         if (!OperatingSystem.IsWindows())
-        {
-            // Portable frontends: Git is "git" on PATH (or the usual system locations) outside Windows.
-            return path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-                .Select(directory => directory.Trim().Trim('"'))
-                .Where(Path.IsPathFullyQualified)
-                .Append("/usr/bin").Append("/usr/local/bin").Append("/opt/homebrew/bin")
-                .Select(directory => Path.Combine(directory, "git"))
-                .Distinct(StringComparer.Ordinal).Where(File.Exists);
-        }
+            return UnixExecutables(path);
 
         var candidates = path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Select(directory => directory.Trim().Trim('"'))
@@ -154,6 +146,25 @@ internal sealed partial class GitProcess
             .Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 "scoop", "apps", "git", "current", "cmd", "git.exe"));
         return candidates.Distinct(StringComparer.OrdinalIgnoreCase).Where(File.Exists);
+    }
+
+    /// <summary>
+    /// Git outside Windows: PATH first, then distribution packages (/usr/bin), Homebrew (/opt/homebrew on Apple
+    /// silicon, /usr/local on Intel, /home/linuxbrew), MacPorts (/opt/local) and Xcode or its command line tools.
+    /// On macOS /usr/bin/git is a stub that starts the Xcode tools' git (or asks to install them with a dialog), so
+    /// it is replaced by the tools' own binary when present and skipped when not.
+    /// </summary>
+    private static IEnumerable<string> UnixExecutables(string path)
+    {
+        var xcode = new[] { "/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git" };
+        var candidates = path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => directory.Trim().Trim('"'))
+            .Where(Path.IsPathFullyQualified)
+            .Concat(["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/opt/local/bin"])
+            .Select(directory => Path.Combine(directory, "git"));
+        if (OperatingSystem.IsMacOS())
+            candidates = candidates.SelectMany(candidate => candidate == "/usr/bin/git" ? xcode : [candidate]).Concat(xcode);
+        return candidates.Distinct(StringComparer.Ordinal).Where(File.Exists);
     }
 
     public async Task<GitResult> RunAsync(string directory, IReadOnlyList<string> args,

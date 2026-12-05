@@ -14,13 +14,13 @@ namespace GitWorktreeClient.Bench.Runner;
 /// </summary>
 internal static class RunCommand
 {
+    private sealed record Variant(string Key, string Label, string Target, string? Hook, string OutDir, JsonObject Meta);
+
     public static int Execute(Options o)
     {
-        var target = Path.GetFullPath(o.Require("target"));
         var scenario = o.Require("scenario");
         var runs = int.Parse(o.Get("runs") ?? "10");
         var outDir = Path.GetFullPath(o.Require("out"));
-        var hook = Path.GetFullPath(o.Get("hook") ?? DefaultHook());
         var timeout = TimeSpan.FromSeconds(double.Parse(o.Get("timeout") ?? "900"));
         var fresh = o.Get("fresh-disposable") is { } freshDir ? Path.GetFullPath(freshDir) : null;
         var repo = o.Get("repo") is { } r ? Path.GetFullPath(r) : fresh != null ? Path.Combine(fresh, "work") : throw new ArgumentException("--repo is required");
@@ -44,59 +44,88 @@ internal static class RunCommand
                 throw new ArgumentException("--set expects key=value");
             options[pair[..equals]] = pair[(equals + 1)..];
         }
-        if (!File.Exists(target))
-            throw new ArgumentException("Target not found: " + target);
-        if (!File.Exists(hook))
-            throw new ArgumentException("Probe (startup hook) not found: " + hook + ". Build tools/GitWorktreeClient.WpfProbe or pass --hook.");
+        var recent = o.All("recent").Select(Path.GetFullPath).ToList();
         Directory.CreateDirectory(outDir);
 
-        var recent = o.All("recent").Select(Path.GetFullPath).ToList();
-        var meta = new JsonObject
+        // One target, or two (--target-b) run interleaved A, B, A, B ... in the same session for paired comparison.
+        var paired = o.Get("target-b") != null;
+        var variants = new List<Variant> { MakeVariant("A", o.Require("target"), o.Get("hook"), o.Get("label")) };
+        if (paired)
+            variants.Add(MakeVariant("B", o.Require("target-b"), o.Get("hook-b") ?? o.Get("hook"), o.Get("label-b")));
+
+        Variant MakeVariant(string key, string targetArg, string? hookArg, string? label)
         {
-            ["contract"] = 1,
-            ["tool"] = "gwc-bench/1",
-            ["scenario"] = scenario,
-            ["label"] = o.Get("label") ?? Path.GetFileName(outDir),
-            ["target"] = new JsonObject { ["path"] = target, ["sha256"] = Sha256(target) },
-            ["targetFiles"] = HashSiblings(target),
-            ["hook"] = new JsonObject { ["path"] = hook, ["sha256"] = Sha256(hook) },
-            ["repo"] = repo,
-            ["freshDisposable"] = fresh,
-            ["recent"] = new JsonArray(recent.Select(p => (JsonNode)p).ToArray()),
-            ["environment"] = new JsonObject(extraEnvironment.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value))),
-            ["options"] = new JsonObject(options.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value))),
-            ["runsRequested"] = runs,
-            ["privateDesktop"] = privateDesktop && OperatingSystem.IsWindows(),
-            ["machine"] = Machine.Describe(),
-            ["startedUtc"] = DateTime.UtcNow.ToString("O"),
-        };
-        File.WriteAllText(Path.Combine(outDir, "run-meta.json"), meta.ToJsonString(Json.Indented));
+            var target = Path.GetFullPath(targetArg);
+            if (!File.Exists(target))
+                throw new ArgumentException("Target not found: " + target);
+            // --hook none: the target writes trace contract v1 itself (reads GWC_BENCH_TRACE).
+            string? hook = hookArg is "none" ? null : Path.GetFullPath(hookArg ?? DefaultHook());
+            if (hook != null && !File.Exists(hook))
+                throw new ArgumentException("Probe (startup hook) not found: " + hook + ". Build tools/GitWorktreeClient.WpfProbe, pass --hook, or --hook none.");
+            var dir = paired ? Path.Combine(outDir, key) : outDir;
+            Directory.CreateDirectory(dir);
+            var meta = new JsonObject
+            {
+                ["contract"] = 1,
+                ["tool"] = "gwc-bench/1",
+                ["scenario"] = scenario,
+                ["label"] = label ?? (paired ? $"{Path.GetFileName(outDir)}-{key}" : Path.GetFileName(outDir)),
+                ["variant"] = paired ? key : null,
+                ["interleaved"] = paired,
+                ["target"] = new JsonObject { ["path"] = target, ["sha256"] = Sha256(target) },
+                ["targetFiles"] = HashSiblings(target),
+                ["hook"] = hook == null ? null : new JsonObject { ["path"] = hook, ["sha256"] = Sha256(hook) },
+                ["repo"] = repo,
+                ["freshDisposable"] = fresh,
+                ["recent"] = new JsonArray(recent.Select(p => (JsonNode)p).ToArray()),
+                ["environment"] = new JsonObject(extraEnvironment.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value))),
+                ["options"] = new JsonObject(options.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value))),
+                ["runsRequested"] = runs,
+                ["privateDesktop"] = privateDesktop && OperatingSystem.IsWindows(),
+                ["machine"] = Machine.Describe(),
+                ["startedUtc"] = DateTime.UtcNow.ToString("O"),
+            };
+            File.WriteAllText(Path.Combine(dir, "run-meta.json"), meta.ToJsonString(Json.Indented));
+            return new Variant(key, meta["label"]!.GetValue<string>(), target, hook, dir, meta);
+        }
 
         for (var run = 1; run <= runs; run++)
         {
-            if (fresh != null)
+            // --abba flips the order on even rounds (A B B A ...) so neither target always runs second.
+            foreach (var variant in o.Has("abba") && run % 2 == 0 ? Enumerable.Reverse(variants) : variants)
             {
-                var watch = Stopwatch.StartNew();
-                DisposableFixture.Create(fresh, quiet: true);
-                Log($"run {run}: regenerated disposable fixture in {watch.Elapsed.TotalSeconds:F1} s");
-            }
-            var preLoad = WaitForLoad(maxLoad, maxWait);
-            var runDir = Path.Combine(outDir, $"run-{run:D2}");
-            if (Directory.Exists(runDir))
-                Directory.Delete(runDir, recursive: true);
-            Directory.CreateDirectory(runDir);
-            var summary = RunOnce(run, runDir, target, hook, repo, scenario, options, recent, timeout, privateDesktop, preLoad, extraEnvironment);
-            Log($"run {run}/{runs}: {summary}");
-            if (run < runs)
+                if (fresh != null)
+                {
+                    var watch = Stopwatch.StartNew();
+                    DisposableFixture.Create(fresh, quiet: true);
+                    Log($"run {run}{(paired ? variant.Key : "")}: regenerated disposable fixture in {watch.Elapsed.TotalSeconds:F1} s");
+                }
+                var preLoad = WaitForLoad(maxLoad, maxWait);
+                var runDir = Path.Combine(variant.OutDir, $"run-{run:D2}");
+                if (Directory.Exists(runDir))
+                    Directory.Delete(runDir, recursive: true);
+                Directory.CreateDirectory(runDir);
+                var summary = RunOnce(run, runDir, variant.Target, variant.Hook, repo, scenario, options, recent, timeout, privateDesktop, preLoad, extraEnvironment);
+                Log($"run {run}/{runs}{(paired ? " " + variant.Key : "")}: {summary}");
                 Thread.Sleep(cooldown);
+            }
         }
 
-        meta["finishedUtc"] = DateTime.UtcNow.ToString("O");
-        File.WriteAllText(Path.Combine(outDir, "run-meta.json"), meta.ToJsonString(Json.Indented));
-        var results = Analysis.Analyze(outDir, meta);
-        File.WriteAllText(Path.Combine(outDir, "results.json"), results.ToJsonString(Json.Indented));
-        File.WriteAllText(Path.Combine(outDir, "results.md"), Report.Markdown(results));
-        Console.WriteLine(Report.Markdown(results));
+        var reports = new List<string>();
+        foreach (var variant in variants)
+        {
+            variant.Meta["finishedUtc"] = DateTime.UtcNow.ToString("O");
+            File.WriteAllText(Path.Combine(variant.OutDir, "run-meta.json"), variant.Meta.ToJsonString(Json.Indented));
+            var results = Analysis.Analyze(variant.OutDir, variant.Meta);
+            File.WriteAllText(Path.Combine(variant.OutDir, "results.json"), results.ToJsonString(Json.Indented));
+            File.WriteAllText(Path.Combine(variant.OutDir, "results.md"), Report.Markdown(results));
+            reports.Add(Report.Markdown(results));
+        }
+        foreach (var report in reports)
+            Console.WriteLine(report);
+        if (paired)
+            Compare.Execute(Path.Combine(variants[0].OutDir, "results.json"), Path.Combine(variants[1].OutDir, "results.json"),
+                Path.Combine(outDir, "compare.md"));
         return 0;
     }
 
@@ -112,7 +141,7 @@ internal static class RunCommand
         return 0;
     }
 
-    private static string RunOnce(int run, string runDir, string target, string hook, string repo, string scenario,
+    private static string RunOnce(int run, string runDir, string target, string? hook, string repo, string scenario,
         Dictionary<string, string> options, List<string> recent, TimeSpan timeout, bool privateDesktop, double? preLoad,
         Dictionary<string, string> extraEnvironment)
     {
@@ -126,7 +155,8 @@ internal static class RunCommand
                                                          k.StartsWith("GWC_BENCH_", StringComparison.OrdinalIgnoreCase) ||
                                                          k is "DOTNET_STARTUP_HOOKS" or "GIT_DIR" or "GIT_WORK_TREE").ToList())
             environment.Remove(key);
-        environment["DOTNET_STARTUP_HOOKS"] = hook;
+        if (hook != null)
+            environment["DOTNET_STARTUP_HOOKS"] = hook;
         environment["GIT_WORKTREE_CLIENT_SETTINGS_PATH"] = settings;
         environment["GWC_BENCH_TRACE"] = trace;
         environment["GWC_BENCH_SCENARIO"] = scenario;

@@ -41,12 +41,15 @@ The disposable fixture (`remote.git`, `work`, `wt-feature`, `wt-locked`) is rege
 ```powershell
 & $bench run --target <GitWorktreeClient.exe> --scenario <name> --repo <checkout> --runs 10 --out <dir> `
     [--set key=value]... [--recent <checkout>]... [--fresh-disposable <dir>] [--timeout 900] [--max-load 60 --max-wait 600] [--env KEY=VALUE]
+& $bench run --target <A.exe> --target-b <B.exe> [--hook-b <dll>|none] [--label <a>] [--label-b <b>] [--abba] ...
+                                            # paired: A, B, A, B ... (or A, B, B, A with --abba) in one session;
+                                            # writes <out>/A, <out>/B and <out>/compare.md
 & $bench analyze <dir>                      # recompute results.json/.md from the traces
 & $bench report <dir>/results.json
 & $bench compare <before>/results.json <after>/results.json --out compare.md
 ```
 
-Each run is a fresh process. On Windows the runner creates a desktop with `CreateDesktop` and passes it in `STARTUPINFO.lpDesktop`, so nothing appears on the interactive desktop and focus is never taken; the process tree runs in a job object (`KILL_ON_JOB_CLOSE`) so every process is killed after the run. `GIT_WORKTREE_CLIENT_SETTINGS_PATH` always points to a throwaway `run-NN/settings.json` (seeded with `--recent` entries). `tools/run-baseline-r32.ps1` runs the whole R32 baseline.
+Each run is a fresh process. On Windows the runner creates a desktop with `CreateDesktop` and passes it in `STARTUPINFO.lpDesktop`, so nothing appears on the interactive desktop and focus is never taken; the process tree runs in a job object (`KILL_ON_JOB_CLOSE`) so every process is killed after the run. `--hook none` launches a target that writes trace contract v1 itself (it reads `GWC_BENCH_TRACE`, `GWC_BENCH_SCENARIO`, `GWC_BENCH_OPTIONS`); otherwise `DOTNET_STARTUP_HOOKS` is set to the WPF probe. `GIT_WORKTREE_CLIENT_SETTINGS_PATH` always points to a throwaway `run-NN/settings.json` (seeded with `--recent` entries). `tools/run-baseline-r32.ps1` runs the whole R32 baseline.
 
 | Scenario | Actions (milestone prefixes) | Options (`--set`) |
 | --- | --- | --- |
@@ -79,7 +82,7 @@ artifacts/build/bench/bin/GitWorktreeClient.ProfileDigest/release/gwc-profile-di
 
 ## Results
 
-`results.json` holds, per milestone, `n`, `min`, `median`, `p95`, `max`, `mean`, the first run's values and every sample `[run, ms]`. **p95 uses the nearest-rank method: the sorted sample at rank ⌈0.95 n⌉; with fewer than 20 samples this is the maximum.** The sample count is always shown. Milestones with a target get `targetMs` and `verdict` (p95 ≤ target). It also holds UI stalls (total, worst, per run, by phase), memory per phase, Git processes (per run, slowest), boolean outcomes recorded at `done` (e.g. `viewportKept`), a per-milestone time attribution (`profile`), and per-run outcome, errors, timeouts and CPU load. A run counts as disturbed when processes outside the app's tree used more than 25 % of all logical processors during it.
+`results.json` holds, per milestone, `n`, `min`, `median`, `p95`, `max`, `mean`, the first run's values and every sample `[run, ms]`. **p95 uses the nearest-rank method: the sorted sample at rank ⌈0.95 n⌉; with fewer than 20 samples this is the maximum.** The sample count is always shown. `min` is reported as **best of n**, the closest estimate of unloaded behaviour; when any run is disturbed, Markdown output marks p95 verdicts as load-affected. Milestones with a target get `targetMs` and `verdict` (p95 ≤ target). It also holds UI stalls (total, worst, per run, by phase), memory per phase, Git processes (per run, slowest), boolean outcomes recorded at `done` (e.g. `viewportKept`), a per-milestone time attribution (`profile`), and per-run outcome, errors, timeouts and CPU load. A run counts as disturbed when processes outside the app's tree used more than 25 % of all logical processors during it.
 
 ## Trace contract v1
 

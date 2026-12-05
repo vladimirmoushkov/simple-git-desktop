@@ -17,7 +17,8 @@ namespace GitWorktreeClient.Bench
               run --target <exe> --scenario <name> --repo <path> --runs <n> --out <dir>
                   [--hook <probe.dll>] [--set key=value]... [--recent <checkout>]...
                   [--fresh-disposable <dir>] [--timeout <seconds>] [--label <text>] [--no-private-desktop]
-                  [--env KEY=VALUE]... [--max-load <percent> --max-wait <seconds>] [--cooldown <seconds>]
+                  [--target-b <exe> [--hook-b <dll|none>] [--label-b <text>] [--abba]]   (interleaved A, B, A, B ...)
+                  [--hook none] [--env KEY=VALUE]... [--max-load <percent> --max-wait <seconds>] [--cooldown <seconds>]
               analyze <run-dir>                                  (recompute results.json/.md from the traces)
               report <results.json>                              (rewrite results.md)
               compare <resultsA.json> <resultsB.json> [--out <file.md>]
@@ -108,7 +109,7 @@ namespace GitWorktreeClient.Bench
             return result;
         }
 
-        private static bool IsFlag(string name) => name is "force" or "no-worktrees" or "disposable" or "hash-only" or "no-private-desktop";
+        private static bool IsFlag(string name) => name is "abba" or "force" or "no-worktrees" or "disposable" or "hash-only" or "no-private-desktop";
 
         public bool Has(string name) => _values.ContainsKey(name);
         public string? Get(string name) => _values.TryGetValue(name, out var values) ? values[^1] : null;

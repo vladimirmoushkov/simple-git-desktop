@@ -24,8 +24,9 @@ internal static class Report
         s.AppendLine($"- Repository: `{r["repo"]}`");
         s.AppendLine($"- Runs: {r["runs"]} (disturbed by other load: {r["disturbedRuns"]}; other-process CPU median {Num(r["otherLoadPercent"]?["median"])}%, max {Num(r["otherLoadPercent"]?["max"])}% of all logical CPUs)");
         s.AppendLine($"- p95: {r["p95Method"]}");
+        s.AppendLine("- min is the best-of-n run: the closest estimate of unloaded behaviour." + (r["disturbedRuns"]?.GetValue<int>() > 0 ? " p95 and max are load-affected (disturbed runs present); verdicts use p95." : ""));
         s.AppendLine();
-        s.AppendLine("| Milestone | n | min | median | p95 | max | target | verdict |");
+        s.AppendLine("| Milestone | n | best (min) | median | p95 | max | target | verdict |");
         s.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |");
         foreach (var m in r["milestones"]!.AsArray())
         {

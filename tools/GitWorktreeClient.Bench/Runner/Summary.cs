@@ -17,8 +17,8 @@ internal static class Summary
         var results = files.Select(f => JsonNode.Parse(File.ReadAllText(f))!.AsObject()).ToList();
         var s = new StringBuilder();
 
-        s.AppendLine("| Set | Milestone | n | median | p95 | max | target | verdict |");
-        s.AppendLine("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |");
+        s.AppendLine("| Set | Milestone | n | best (min) | median | p95 | max | target | verdict |");
+        s.AppendLine("| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |");
         foreach (var r in results)
             foreach (var m in r["milestones"]!.AsArray())
             {
@@ -26,7 +26,8 @@ internal static class Summary
                 if (m["targetMs"] == null && extra?.IsMatch(name) != true)
                     continue;
                 var target = m["targetMs"] is { } t ? $"≤ {Report.Num(t)}" : "";
-                s.AppendLine($"| {r["label"]} | {name} | {m["n"]} | {Report.Num(m["median"])} | {Report.Num(m["p95"])} | {Report.Num(m["max"])} | {target} | {m["verdict"]} |");
+                var affected = r["disturbedRuns"]?.GetValue<int>() > 0 && m["verdict"] != null ? " (p95 load-affected)" : "";
+                s.AppendLine($"| {r["label"]} | {name} | {m["n"]} | {Report.Num(m["min"])} | {Report.Num(m["median"])} | {Report.Num(m["p95"])} | {Report.Num(m["max"])} | {target} | {m["verdict"]}{affected} |");
             }
         s.AppendLine();
 

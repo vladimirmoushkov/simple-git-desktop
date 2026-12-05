@@ -43,7 +43,8 @@ public sealed partial class HeaderActions
             return;
         }
         var name = item.Branch.Name;
-        await RunWriteAsync($"Switching to {name}…", _ => session.Git.SwitchAsync(session.Location, name), $"Switched to {name}",
+        await RunWriteAsync($"Switching to {name}…", operation => WithProgress(operation, $"Switching to {name}",
+                progress => session.Git.SwitchAsync(session.Location, name, progress, operation.Token)), $"Switched to {name}",
             OperationOptions.UncancellableWrite).ConfigureAwait(true);
     }
 
@@ -81,7 +82,8 @@ public sealed partial class HeaderActions
             _operations.ShowNotice(CheckoutChanged);
             return;
         }
-        await RunWriteAsync($"Merging {source} into {current}…", _ => session.Git.MergeBranchAsync(session.Location, current, head, source),
+        await RunWriteAsync($"Merging {source} into {current}…", operation => WithProgress(operation, $"Merging {source} into {current}",
+                progress => session.Git.MergeBranchAsync(session.Location, current, head, source, progress, operation.Token)),
             $"Merged {source} into {current}", OperationOptions.UncancellableWrite).ConfigureAwait(true);
     }
 

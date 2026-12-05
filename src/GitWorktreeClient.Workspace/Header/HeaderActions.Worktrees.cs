@@ -71,7 +71,8 @@ public sealed partial class HeaderActions
         var lockAfter = dialog.Lock.IsChecked;
         await RunWriteAsync("Creating worktree…", async operation =>
         {
-            await session.Git.AddWorktreeAsync(session.Location, folder, name, start).ConfigureAwait(true);
+            await WithProgress(operation, "Creating worktree",
+                progress => session.Git.AddWorktreeAsync(session.Location, folder, name, start, progress, operation.Token)).ConfigureAwait(true);
             if (lockAfter)
             {
                 operation.Report("Locking the new worktree…");

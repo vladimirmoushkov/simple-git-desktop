@@ -159,6 +159,13 @@ public sealed partial class HeaderActions
         return null;
     }
 
+    /// <summary>Runs a Core write with its progress shown on <paramref name="operation"/> (Git's phase and percent).</summary>
+    private async Task WithProgress(Operation operation, string subject, Func<IProgress<GitProgress>, Task> work)
+    {
+        using var progress = new GitOperationProgress(operation, subject, _workspace.Time, mayPrompt: false);
+        await work(progress).ConfigureAwait(true);
+    }
+
     private static T? Item<T>(object? parameter) where T : SelectorItem => parameter as T;
 
     private static string Short(string id) => id.Length >= 8 ? id[..8] : id;

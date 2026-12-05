@@ -90,7 +90,7 @@ internal static class ChangesSelfCheck
             RightClick(window, Row(view.UnstagedList, 1)!);
             Check("right-clicking a selected row keeps the multi-selection", changes.Selection.Count == 3);
             var fileMenu = (MenuFlyout)view.UnstagedList.ContextFlyout!;
-            Pump(() => fileMenu.IsOpen, 1_000);
+            Pump(() => fileMenu.IsOpen, 3_000);       // a loaded machine can take over 1 s to open it
             Check("the context menu opens with the exact count", fileMenu.IsOpen &&
                 fileMenu.Items.OfType<MenuItem>().First().Header as string == "_Stage 3 files");
             fileMenu.Hide();

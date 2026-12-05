@@ -34,7 +34,8 @@ public sealed class CloneDialog : FormDialog
     private bool _destinationEdited;
     private bool _suggesting;
 
-    public CloneDialog(string? defaultParent, IAuthenticationChoice? authentication) : base("Clone repository")
+    /// <param name="authentication">Creates the authentication fields; it receives the URL field so they can follow it.</param>
+    public CloneDialog(string? defaultParent, Func<TextField, IAuthenticationChoice>? authentication) : base("Clone repository")
     {
         _defaultParent = defaultParent;
         Subtitle = "Copy a remote repository into a new folder and open it.";
@@ -43,8 +44,8 @@ public sealed class CloneDialog : FormDialog
             validate: ValidateUrl) { IsMonospace = true });
         Destination = Add(new PathField("Destination folder", PathPickMode.Folder, required: true)
             { Hint = "Git creates the folder. It must not exist yet, or be empty." });
-        Authentication = authentication;
-        foreach (var field in authentication?.Fields ?? [])
+        Authentication = authentication?.Invoke(Url);
+        foreach (var field in Authentication?.Fields ?? [])
             Add(field);
         Url.PropertyChanged += (_, e) =>
         {

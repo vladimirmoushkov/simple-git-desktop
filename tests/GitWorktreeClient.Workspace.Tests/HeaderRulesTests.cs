@@ -1,5 +1,6 @@
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Commands;
+using GitWorktreeClient.Workspace.Dialogs;
 using GitWorktreeClient.Workspace.Header;
 using GitWorktreeClient.Workspace.Operations;
 using GitWorktreeClient.Workspace.Platform;
@@ -342,6 +343,31 @@ public sealed class CloseGuardTests
         Assert.Equal(0, closed);
         push.Complete();
         Assert.Equal(1, closed);
+    }
+}
+
+public sealed class CloneDialogTests
+{
+    private sealed class Choice(TextField url) : IAuthenticationChoice
+    {
+        public TextField Url { get; } = url;
+        public Dialogs.CheckField Mode { get; } = new("Use Git Credential Manager");
+        public IReadOnlyList<Dialogs.FormField> Fields => [Mode];
+        public GitAuthentication? Authentication => Mode.IsChecked ? new GitAuthentication(GitAuthenticationKind.HttpsGcm) : null;
+    }
+
+    [Fact]
+    public void The_authentication_slot_receives_the_url_field_and_follows_it()
+    {
+        Choice? created = null;
+        var dialog = new CloneDialog(@"C:\dev", url => created = new Choice(url));
+        Assert.Same(dialog.Url, created!.Url);
+        Assert.Same(created.Mode, dialog.Fields[2]);
+        dialog.Url.Text = "https://github.com/team/orchard.git";
+        Assert.Equal(Path.Combine(@"C:\dev", "orchard"), dialog.Destination.Text);
+        created.Mode.IsChecked = true;
+        Assert.Equal(GitAuthenticationKind.HttpsGcm, dialog.Authentication!.Authentication!.Kind);
+        Assert.Null(new CloneDialog(null, null).Authentication);
     }
 }
 

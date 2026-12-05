@@ -68,7 +68,7 @@ public sealed partial class HeaderActions
             var directory = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(recent));
             return directory != null && Directory.Exists(directory) ? directory : null;
         }).ConfigureAwait(true);
-        var dialog = new CloneDialog(parent, _title.AuthenticationChoice?.Invoke()) { Run = RunCloneAsync };
+        var dialog = new CloneDialog(parent, _title.AuthenticationChoice) { Run = RunCloneAsync };
         if (await _dialogs.ShowAsync(dialog).ConfigureAwait(true) && dialog.ClonedPath is { } cloned)
             OpenWithNotice(cloned, "Repository cloned");
     }

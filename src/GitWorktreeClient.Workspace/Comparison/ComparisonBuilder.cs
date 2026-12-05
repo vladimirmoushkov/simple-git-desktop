@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Text;
 using GitWorktreeClient.Core;
@@ -228,32 +229,65 @@ public static class ComparisonBuilder
         if (n == 0 || m == 0 || (long)n * m > 16_384)
             return (n == 0 ? [] : [new ChangedSpan(prefix, n)], m == 0 ? [] : [new ChangedSpan(prefix, m)]);
 
-        var lcs = new int[n + 1, m + 1];
-        for (var i = n - 1; i >= 0; i--)
-            for (var j = m - 1; j >= 0; j--)
-                lcs[i, j] = before[prefix + i] == after[prefix + j]
-                    ? lcs[i + 1, j + 1] + 1 : Math.Max(lcs[i + 1, j], lcs[i, j + 1]);
-
-        var unchangedBefore = new bool[n];
-        var unchangedAfter = new bool[m];
-        var a = 0;
-        var b = 0;
-        while (a < n && b < m)
+        // The table and flags come from the shared pool: a 60,000-line rewrite pairs 30,000 lines, and a fresh table per
+        // pair (up to 64 KB) was most of the build's allocation and the GC pauses it caused on the UI thread.
+        var width = m + 1;
+        var cells = (n + 1) * width;
+        var lcs = ArrayPool<int>.Shared.Rent(cells);
+        var flags = ArrayPool<bool>.Shared.Rent(n + m);
+        try
         {
-            if (before[prefix + a] == after[prefix + b])
+            Array.Clear(lcs, n * width, width);
+            for (var i = n - 1; i >= 0; i--)
             {
-                unchangedBefore[a++] = true;
-                unchangedAfter[b++] = true;
+                var row = i * width;
+                var below = row + width;
+                lcs[row + m] = 0;
+                var c = before[prefix + i];
+                for (var j = m - 1; j >= 0; j--)
+                    lcs[row + j] = c == after[prefix + j]
+                        ? lcs[below + j + 1] + 1 : Math.Max(lcs[below + j], lcs[row + j + 1]);
             }
-            else if (lcs[a + 1, b] >= lcs[a, b + 1]) a++;
-            else b++;
+
+            var unchangedBefore = flags.AsSpan(0, n);
+            var unchangedAfter = flags.AsSpan(n, m);
+            unchangedBefore.Clear();
+            unchangedAfter.Clear();
+            var a = 0;
+            var b = 0;
+            while (a < n && b < m)
+            {
+                if (before[prefix + a] == after[prefix + b])
+                {
+                    unchangedBefore[a++] = true;
+                    unchangedAfter[b++] = true;
+                }
+                else if (lcs[(a + 1) * width + b] >= lcs[a * width + b + 1]) a++;
+                else b++;
+            }
+            return (ToSpans(unchangedBefore, prefix), ToSpans(unchangedAfter, prefix));
         }
-        return (ToSpans(unchangedBefore, prefix), ToSpans(unchangedAfter, prefix));
+        finally
+        {
+            ArrayPool<int>.Shared.Return(lcs);
+            ArrayPool<bool>.Shared.Return(flags);
+        }
     }
 
-    private static ChangedSpan[] ToSpans(bool[] unchanged, int prefix)
+    private static ChangedSpan[] ToSpans(ReadOnlySpan<bool> unchanged, int prefix)
     {
-        var spans = new List<ChangedSpan>();
+        var count = 0;
+        for (var index = 0; index < unchanged.Length;)
+        {
+            if (unchanged[index++])
+                continue;
+            count++;
+            while (index < unchanged.Length && !unchanged[index]) index++;
+        }
+        if (count == 0)
+            return [];
+        var spans = new ChangedSpan[count];
+        count = 0;
         for (var index = 0; index < unchanged.Length;)
         {
             if (unchanged[index])
@@ -263,9 +297,9 @@ public static class ComparisonBuilder
             }
             var start = index;
             while (index < unchanged.Length && !unchanged[index]) index++;
-            spans.Add(new ChangedSpan(prefix + start, index - start));
+            spans[count++] = new ChangedSpan(prefix + start, index - start);
         }
-        return spans.ToArray();
+        return spans;
     }
 }
 

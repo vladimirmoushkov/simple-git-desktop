@@ -354,6 +354,6 @@ internal sealed partial class BenchDriver
             throw new PlatformNotSupportedException("Key injection is implemented for Windows.");
         var scan = (nint)MapVirtualKeyW((uint)virtualKey, 0);
         PostMessageW(hwnd, 0x0100, virtualKey, 1 | (scan << 16));
-        PostMessageW(hwnd, 0x0101, virtualKey, 1 | (scan << 16) | (nint)(3u << 30));
+        PostMessageW(hwnd, 0x0101, virtualKey, 1 | (scan << 16) | unchecked((nint)0xC0000000L));
     }
 }

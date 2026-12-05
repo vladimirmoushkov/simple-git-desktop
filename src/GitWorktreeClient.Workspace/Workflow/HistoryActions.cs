@@ -124,6 +124,8 @@ public static class HistoryActions
         commands[HistoryCommands.SquashCommits].SetHandler(_ => SquashAsync(shell), _ => history.Squash.Allowed, _ => history.Squash.Reason);
 
         // ---- comparison file actions
+        // Comparison reads are operations too (Cancel in the status row after 150 ms).
+        shell.Workspace.Changes.Comparison.Tracker ??= shell.Operations;
         foreach (var comparison in new[] { shell.Workspace.Changes.Comparison, history.Comparison })
         {
             comparison.ExternalAction = request => FullPath(shell, request) is { } path

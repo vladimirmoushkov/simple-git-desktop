@@ -22,6 +22,7 @@
     <StackPanel>
       <TextBlock Classes="label" Text="Commit message" />
       <TextBox Name="MessageBox" Text="{Binding Message}" AcceptsReturn="True" TextWrapping="Wrap" Classes="mono"
+               VerticalContentAlignment="Top"
                MinHeight="140" MaxHeight="260" AutomationProperties.Name="Commit message"
                ScrollViewer.VerticalScrollBarVisibility="Auto" />
       <TextBlock Classes="hint" Classes.error="{Binding MessageMissing}" Text="{Binding MessageHint}" TextWrapping="Wrap" />

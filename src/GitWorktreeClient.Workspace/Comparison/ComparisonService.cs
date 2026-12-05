@@ -57,9 +57,9 @@ public sealed class ComparisonService
 
     /// <summary>Starts streaming the comparison on a worker. The document is returned at once and fills in.</summary>
     public ComparisonDocument Start(GitRepository git, RepositoryLocation checkout, ComparisonKey key, DiffRequest request,
-        CancellationToken token, out Task completion)
+        CancellationToken token, out Task completion, int? rowLimit = null)
     {
-        var document = new ComparisonDocument(key, request);
+        var document = new ComparisonDocument(key, request) { RowLimit = rowLimit ?? ComparisonDocument.SourceRowLimit };
         completion = Task.Run(async () =>
         {
             Diagnostics.PerfTrace.Phase("comparison-read-start");

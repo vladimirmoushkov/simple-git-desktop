@@ -241,6 +241,62 @@ public sealed class ComparisonStateTests
     }
 
     [Fact]
+    public void Pooled_intra_line_difference_matches_the_original_algorithm()
+    {
+        var random = new Random(7);
+        const string alphabet = "ab cd(){};=x";
+        for (var round = 0; round < 3_000; round++)
+        {
+            var before = new string(Enumerable.Range(0, random.Next(0, 90)).Select(_ => alphabet[random.Next(alphabet.Length)]).ToArray());
+            var after = random.Next(4) == 0 ? before
+                : new string(Enumerable.Range(0, random.Next(0, 90)).Select(_ => alphabet[random.Next(alphabet.Length)]).ToArray());
+            var (expectedBefore, expectedAfter) = Reference(before, after);
+            var (actualBefore, actualAfter) = ComparisonBuilder.InlineDifference(before, after);
+            Assert.Equal(expectedBefore, actualBefore);
+            Assert.Equal(expectedAfter, actualAfter);
+        }
+
+        // R32's algorithm with a fresh table, as it was before the pooled rewrite.
+        static (ChangedSpan[], ChangedSpan[]) Reference(string before, string after)
+        {
+            var prefix = 0;
+            while (prefix < before.Length && prefix < after.Length && before[prefix] == after[prefix]) prefix++;
+            int beforeEnd = before.Length, afterEnd = after.Length;
+            while (beforeEnd > prefix && afterEnd > prefix && before[beforeEnd - 1] == after[afterEnd - 1]) { beforeEnd--; afterEnd--; }
+            int n = beforeEnd - prefix, m = afterEnd - prefix;
+            if (n == 0 || m == 0 || (long)n * m > 16_384)
+                return (n == 0 ? [] : [new ChangedSpan(prefix, n)], m == 0 ? [] : [new ChangedSpan(prefix, m)]);
+            var lcs = new int[n + 1, m + 1];
+            for (var i = n - 1; i >= 0; i--)
+                for (var j = m - 1; j >= 0; j--)
+                    lcs[i, j] = before[prefix + i] == after[prefix + j] ? lcs[i + 1, j + 1] + 1 : Math.Max(lcs[i + 1, j], lcs[i, j + 1]);
+            var ub = new bool[n];
+            var ua = new bool[m];
+            int a = 0, b = 0;
+            while (a < n && b < m)
+            {
+                if (before[prefix + a] == after[prefix + b]) { ub[a++] = true; ua[b++] = true; }
+                else if (lcs[a + 1, b] >= lcs[a, b + 1]) a++;
+                else b++;
+            }
+            return (Spans(ub, prefix), Spans(ua, prefix));
+        }
+
+        static ChangedSpan[] Spans(bool[] unchanged, int prefix)
+        {
+            var spans = new List<ChangedSpan>();
+            for (var index = 0; index < unchanged.Length;)
+            {
+                if (unchanged[index]) { index++; continue; }
+                var start = index;
+                while (index < unchanged.Length && !unchanged[index]) index++;
+                spans.Add(new ChangedSpan(prefix + start, index - start));
+            }
+            return spans.ToArray();
+        }
+    }
+
+    [Fact]
     public void A_ten_thousand_character_line_aligns_and_diffs_without_the_lcs_budget()
     {
         var before = new string('a', 12_000);

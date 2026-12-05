@@ -76,10 +76,41 @@ public sealed class HistoryWorkflow : ObservableObject
     {
         _owner = owner;
         _ui = ui;
-        Comparison = new ComparisonWorkflow(ui, service, "Select a file from this commit", owner.Time);
+        Comparison = new ComparisonWorkflow(ui, service, "Select a file from this commit", owner.Time) { Tracker = owner.Operations };
         CommitsState = new ViewState(ui, owner.Time);
         FilesState = new ViewState(ui, owner.Time);
         owner.Operations.StateChanged += RefreshEligibility;
+        Comparison.DocumentCompleted += SchedulePrewarm;
+    }
+
+    private ITimer? _prewarm;
+
+    /// <summary>
+    /// R32's warm preview: 180 ms after a file's comparison completes, the next file of the commit is read into the cache
+    /// (small comparisons only), so stepping through a commit's files shows each at once.
+    /// </summary>
+    private void SchedulePrewarm(ComparisonDocument shown)
+    {
+        _prewarm?.Dispose();
+        if (_selectedFile is not { } file || shown.Status != ComparisonStatus.Complete)
+            return;
+        _prewarm = _owner.Time.CreateTimer(_ => _ui.Post(() =>
+        {
+            if (!ReferenceEquals(_selectedFile, file) || _owner.Session is not { } session || _owner.View != WorkspaceView.History)
+                return;
+            var index = IndexOf(_visibleFiles, file);
+            if (index < 0 || index + 1 >= _visibleFiles.Count || RequestFor(_visibleFiles[index + 1]) is not { } next)
+                return;
+            Comparison.Prewarm(session.Git, session.Location, next, session.Status.Head);
+        }), null, TimeSpan.FromMilliseconds(180), Timeout.InfiniteTimeSpan);
+    }
+
+    private static int IndexOf(IReadOnlyList<FileItem> files, FileItem file)
+    {
+        for (var index = 0; index < files.Count; index++)
+            if (ReferenceEquals(files[index], file))
+                return index;
+        return -1;
     }
 
     public ComparisonWorkflow Comparison { get; }
@@ -134,6 +165,7 @@ public sealed class HistoryWorkflow : ObservableObject
             value ??= "";
             if (!Set(ref _searchText, value))
                 return;
+            Raise(nameof(HasSearchText));
             if (value.Trim().Length == 0 && (_activeQuery != null || _searchCancelled))
                 ClearSearch();
             else if (_searchCancelled && value.Trim() != _activeQuery)
@@ -818,7 +850,7 @@ public sealed class HistoryWorkflow : ObservableObject
         {
             try
             {
-                var count = await session.Git.CountCommitsAsync(session.Location, tip, ticket.Token).ConfigureAwait(false);
+                var count = await session.Git.CountCommitsAsync(session.Location, tip, OffUiCancellation.From(ticket.Token)).ConfigureAwait(false);
                 _counts.Set(key, count);
                 _ui.Post(() =>
                 {
@@ -910,7 +942,7 @@ public sealed class HistoryWorkflow : ObservableObject
         {
             try
             {
-                var files = await session.Git.ListCommitFilesAsync(session.Location, commit.Commit, parent, ticket.Token)
+                var files = await session.Git.ListCommitFilesAsync(session.Location, commit.Commit, parent, OffUiCancellation.From(ticket.Token))
                     .ConfigureAwait(false);
                 var items = files.Select(FileItem.FromCommitFile).ToArray();
                 _files.Set(key, items);
@@ -971,11 +1003,12 @@ public sealed class HistoryWorkflow : ObservableObject
         var ticket = _revisionRead.Begin();
         IsReadingRevisions = true;
         var operation = _owner.Operations.Start("Reading commit messages…", OperationOptions.Read);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ticket.Token, operation.Token);
+        using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(ticket.Token, operation.Token);
+        var token = OffUiCancellation.From(linkedSource.Token);
         try
         {
             var ids = commits.Select(commit => commit.Id).ToArray();
-            var messages = await Task.Run(() => session.Git.ReadMessagesAsync(session.Location, ids, linked.Token), linked.Token)
+            var messages = await Task.Run(() => session.Git.ReadMessagesAsync(session.Location, ids, token), token)
                 .ConfigureAwait(true);
             if (!ticket.IsCurrent || !ReferenceEquals(_owner.Session?.Location, session.Location))
             {

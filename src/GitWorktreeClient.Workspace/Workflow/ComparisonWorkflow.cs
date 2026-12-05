@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Windows.Input;
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Operations;
 using GitWorktreeClient.Workspace.Shell;
 using GitWorktreeClient.Workspace.Syntax;
 using GitWorktreeClient.Workspace.Threading;
@@ -69,6 +70,62 @@ public sealed class ComparisonWorkflow : ObservableObject
     /// the platform launcher. Null hides the action.
     /// </summary>
     public Func<DiffRequest, (string Label, ICommand Command)?>? ExternalAction { get; set; }
+
+    /// <summary>
+    /// When set, a comparison read is an operation in the status row ("Reading the comparison…", after 150 ms) whose
+    /// Cancel stops Git and leaves "Reading this comparison was cancelled · Try again".
+    /// </summary>
+    public OperationTracker? Tracker { get; set; }
+
+    private Operation? _reading;
+
+    private void BeginReading(RequestTicket ticket, DiffRequest request)
+    {
+        EndReading();
+        if (Tracker == null)
+            return;
+        var name = Path.GetFileName(request.Path);
+        var operation = _reading = Tracker.Start($"Reading the comparison of {name}…", OperationOptions.BackgroundRead);
+        operation.Token.Register(() => _ui.Post(() =>
+        {
+            if (!ReferenceEquals(_reading, operation))
+                return;
+            _reading = null;
+            if (ticket.IsCurrent)
+                _latest.Cancel();
+            operation.Cancelled();
+            IsLoading = false;
+            if (_document is { Status: ComparisonStatus.Loading })
+                return; // the cancelled build reports Canceled and the state follows
+            if (_document == null)
+                State.ShowEmpty("Reading this comparison was cancelled", "Try again", Retry);
+        }));
+    }
+
+    private void EndReading()
+    {
+        var operation = _reading;
+        _reading = null;
+        operation?.Complete();
+    }
+
+    /// <summary>
+    /// Reads a comparison the user is likely to open next (the next file of a commit) into the cache, after the shown one
+    /// finished. Only immutable (commit) comparisons, only up to <paramref name="rowLimit"/> lines, one at a time.
+    /// </summary>
+    public void Prewarm(GitRepository git, RepositoryLocation checkout, DiffRequest request, string? head, int rowLimit = 4_000)
+    {
+        request = WithOptions(request);
+        if (request.Kind != DiffKind.Commit)
+            return;
+        var key = ComparisonService.CreateKey(checkout, request, head);
+        if (_service.TryGetCached(key, out _) || _document?.Key == key)
+            return;
+        var ticket = _warm.Begin();
+        _service.Start(git, checkout, key, request, OffUiCancellation.From(ticket.Token), out _, rowLimit);
+    }
+
+    private readonly LatestRequest _warm = new();
 
     /// <summary>Raised on the UI thread when rows or tokens of the current document arrive (coalesced).</summary>
     public event Action<ComparisonDocument>? DocumentUpdated;
@@ -148,7 +205,11 @@ public sealed class ComparisonWorkflow : ObservableObject
             else if (_service.TryGetCached(key, out var cached))
                 Present(cached);
             else
-                Present(_service.Start(git, checkout, key, request, ticket.Token, out _));
+            {
+                var started = _service.Start(git, checkout, key, request, OffUiCancellation.From(ticket.Token), out _);
+                BeginReading(ticket, request);
+                Present(started);
+            }
             return;
         }
         _ = Task.Run(() =>
@@ -169,8 +230,14 @@ public sealed class ComparisonWorkflow : ObservableObject
                     _ui.Post(() => { if (ticket.IsCurrent) Present(cached); });
                     return;
                 }
-                var document = _service.Start(git, checkout, key, request, ticket.Token, out _);
-                _ui.Post(() => { if (ticket.IsCurrent) Present(document); });
+                var document = _service.Start(git, checkout, key, request, OffUiCancellation.From(ticket.Token), out _);
+                _ui.Post(() =>
+                {
+                    if (!ticket.IsCurrent)
+                        return;
+                    BeginReading(ticket, request);
+                    Present(document);
+                });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or GitException or ArgumentException)
             {
@@ -180,7 +247,7 @@ public sealed class ComparisonWorkflow : ObservableObject
                         return;
                     Present(null);
                     Placeholder = "Unable to load this comparison";
-                    State.ShowError($"Unable to load this comparison. {Operations.OperationError.From(ex).Summary}", "Try again", Retry);
+                    State.ShowError($"Unable to load this comparison. {OperationError.From(ex).Summary}", "Try again", Retry);
                 });
             }
         }, ticket.Token);
@@ -219,6 +286,7 @@ public sealed class ComparisonWorkflow : ObservableObject
             {
                 _document.Changed -= OnDocumentChanged;
                 _document.Tokens.Updated -= OnTokensUpdated;
+                _document.Tokens.ReleaseContext();
             }
             if (document != null)
             {
@@ -230,6 +298,8 @@ public sealed class ComparisonWorkflow : ObservableObject
                 LoadSyntaxContext(document);
         }
         IsLoading = document is { Status: ComparisonStatus.Loading };
+        if (document is not { Status: ComparisonStatus.Loading })
+            EndReading();
         if (document is { Status: ComparisonStatus.TooLarge, Before.Count: > 0 })
             document.ReleaseRows();
         UpdateState();
@@ -289,6 +359,8 @@ public sealed class ComparisonWorkflow : ObservableObject
             if (!ReferenceEquals(document, _document))
                 return;
             var finished = document.Status != ComparisonStatus.Loading;
+            if (finished)
+                EndReading();
             if (finished && document.Status == ComparisonStatus.TooLarge && document.Before.Count > 0)
                 document.ReleaseRows();
             if (finished || document.Before.Count > 0)
@@ -337,7 +409,7 @@ public sealed class ComparisonWorkflow : ObservableObject
                 break;
             case { Status: ComparisonStatus.Failed }:
                 State.ShowError(document.Error is { } error
-                    ? $"Unable to load this comparison. {Operations.OperationError.FromText(error).Summary}"
+                    ? $"Unable to load this comparison. {OperationError.FromText(error).Summary}"
                     : "Unable to load this comparison", "Try again", Retry);
                 break;
             case { Status: ComparisonStatus.TooLarge }:

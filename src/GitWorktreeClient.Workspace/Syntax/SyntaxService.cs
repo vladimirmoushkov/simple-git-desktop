@@ -74,6 +74,19 @@ public sealed class SyntaxTokens
         Publish();
     }
 
+    /// <summary>
+    /// Drops the full files when the comparison is no longer shown (so only shown comparisons hold up to 2 × 2 MB of
+    /// source); rows already colored keep their colors, and showing it again reloads the sources.
+    /// </summary>
+    public void ReleaseContext()
+    {
+        if (Interlocked.CompareExchange(ref _context, (int)SyntaxContextState.NotRequested, (int)SyntaxContextState.Ready) !=
+            (int)SyntaxContextState.Ready)
+            return;
+        OldSource = null;
+        NewSource = null;
+    }
+
     /// <summary>Maximum lines per side for context tokenization; larger files use patch text only.</summary>
     public const int MaxContextLines = 200_000;
 

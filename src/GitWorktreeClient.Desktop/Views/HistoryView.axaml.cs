@@ -44,6 +44,18 @@ public sealed partial class HistoryView : UserControl
         };
         // The Undo row action acts on its own row: select it, then run the command (which works on the selection).
         CommitList.AddHandler(Button.ClickEvent, OnRowButtonClick);
+        // Menu headers count the selection ("Copy 3 commit IDs"): refresh them each time the menu opens.
+        if (CommitList.ContextFlyout is MenuFlyout menu)
+            menu.Opening += (_, _) => RefreshMenuHeaders(menu);
+    }
+
+    private void RefreshMenuHeaders(MenuFlyout menu)
+    {
+        if (Input.CommandBinder.Resolve(this) is not { } registry)
+            return;
+        foreach (var item in menu.Items.OfType<MenuItem>())
+            if (Input.CommandBinder.GetCommand(item) is { } id && registry.TryGet(id, out var command))
+                item.Header = registry.AccessText(command);
     }
 
     public void Attach(HistoryWorkflow workflow)
@@ -173,8 +185,9 @@ public sealed partial class HistoryView : UserControl
                     selection.AnchorIndex = anchor;
             }
             finally { selection.EndBatchUpdate(); }
-            if (wanted.Count == 1 && CommitList.IsEffectivelyVisible)
-                CommitList.ScrollIntoView(wanted[0]);
+            // A selection made by the workflow (restore, auto-select, the squash bar) is brought into view.
+            if (wanted.Count > 0 && CommitList.IsEffectivelyVisible)
+                CommitList.ScrollIntoView(_workflow.SelectedCommit is { } shown && wanted.Contains(shown) ? shown : wanted[0]);
         }
         finally { _syncing = false; }
     }

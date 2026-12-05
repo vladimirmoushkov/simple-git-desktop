@@ -37,6 +37,13 @@ public sealed class AppSettings
     public List<SavedRemoteAuthentication> RemoteAuthentications { get; set; } = [];
     public List<RecentRepository> Recent { get; set; } = [];
 
+    /// <summary>
+    /// Repositories (common directories) whose commit identity is "App default": they follow
+    /// <see cref="DefaultAuthorName"/>/<see cref="DefaultAuthorEmail"/> as it changes instead of pinning a copy
+    /// (inconsistency 16). R32 does not know this list and reads these repositories as Automatic.
+    /// </summary>
+    public List<string> FollowDefaultIdentity { get; set; } = [];
+
     [JsonConverter(typeof(ThemePreferenceConverter))]
     public ThemePreference Theme { get; set; }
 
@@ -66,6 +73,8 @@ public sealed class AppSettings
         AuthorProfiles ??= [];
         RemoteAuthentications ??= [];
         Recent ??= [];
+        FollowDefaultIdentity = (FollowDefaultIdentity ?? []).Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(PathKeys.Normalize).Distinct(PathKeys.Comparer).ToList();
         var authors = new Dictionary<string, GitIdentity>(PathKeys.Comparer);
         foreach (var entry in AuthorByRepository ?? [])
             authors[PathKeys.Normalize(entry.Key)] = entry.Value;

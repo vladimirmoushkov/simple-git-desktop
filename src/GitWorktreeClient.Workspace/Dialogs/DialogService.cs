@@ -10,6 +10,7 @@ namespace GitWorktreeClient.Workspace.Dialogs;
 public sealed class DialogService : ObservableObject
 {
     private readonly Queue<DialogViewModel> _queue = new();
+    private readonly Stack<DialogViewModel> _covered = new();
     private DialogViewModel? _current;
 
     public DialogService(IFilePicker? files = null)
@@ -44,6 +45,29 @@ public sealed class DialogService : ObservableObject
         return dialog.Completion;
     }
 
+    /// <summary>
+    /// Shows a dialog on top of the open one (a confirmation it asks for, or a sub-dialog such as "Edit identities…"),
+    /// instead of queueing it behind. The covered dialog stays open and comes back when this one closes. With no dialog
+    /// open it is the same as <see cref="ShowAsync"/>.
+    /// </summary>
+    public Task<bool> ShowOverAsync(DialogViewModel dialog)
+    {
+        if (_current == null || _current.IsClosed)
+            return ShowAsync(dialog);
+        if (dialog is FormDialog form)
+            form.Files ??= Files;
+        _covered.Push(_current);
+        Open(dialog);
+        return dialog.Completion;
+    }
+
+    /// <summary>A confirmation over the open dialog (see <see cref="ShowOverAsync"/>).</summary>
+    public Task<bool> ConfirmOverAsync(string title, string message, string? target, string primaryText, bool destructive = false) =>
+        ShowOverAsync(new ConfirmationDialog(title, message, target, primaryText, destructive));
+
+    /// <summary>The dialogs under <see cref="Current"/>, nearest first.</summary>
+    public IReadOnlyCollection<DialogViewModel> Covered => _covered;
+
     /// <summary>Asks for confirmation naming the exact target. Destructive actions are never the default.</summary>
     public Task<bool> ConfirmAsync(string title, string message, string? target, string primaryText, bool destructive = false) =>
         ShowAsync(new ConfirmationDialog(title, message, target, primaryText, destructive));
@@ -63,6 +87,15 @@ public sealed class DialogService : ObservableObject
         if (!ReferenceEquals(_current, dialog))
             return;
         dialog.ClosedOnUi -= Closed;
+        // A dialog shown over another: the covered one returns (unless it was closed meanwhile).
+        while (_covered.TryPop(out var covered))
+        {
+            if (covered.IsClosed)
+                continue;
+            Current = covered;
+            Changed?.Invoke();
+            return;
+        }
         // Skip dialogs that were cancelled while they waited.
         while (_queue.TryDequeue(out var next))
         {

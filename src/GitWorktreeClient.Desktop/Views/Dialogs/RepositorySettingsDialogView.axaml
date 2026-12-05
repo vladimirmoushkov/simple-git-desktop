@@ -1,0 +1,115 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:dialogs="using:GitWorktreeClient.Desktop.Views.Dialogs"
+             xmlns:settings="using:GitWorktreeClient.Workspace.Settings"
+             x:Class="GitWorktreeClient.Desktop.Views.Dialogs.RepositorySettingsDialogView"
+             x:DataType="settings:RepositorySettingsDialog">
+  <!-- Repository settings. Access keys: A Alias, I Commit identity, D Edit identities, R Remote, N Remote name,
+       U Repository URL, T Authentication, S/P client and key (AuthenticationFieldsView), C HTTPS account,
+       K Check connection, G GitHub accounts. -->
+  <UserControl.Styles>
+    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Views/Dialogs/SettingsStyles.axaml" />
+  </UserControl.Styles>
+  <StackPanel Spacing="14">
+    <StackPanel>
+      <Label Classes="field" Content="_Alias" Target="{Binding #AliasBox}" />
+      <TextBox Name="AliasBox" Text="{Binding Alias}" PlaceholderText="{Binding AliasPlaceholder}" AutomationProperties.Name="Alias" />
+      <TextBlock Classes="hint" Text="The name shown in the repository list and the title. Empty uses the folder name." TextWrapping="Wrap" />
+    </StackPanel>
+
+    <StackPanel>
+      <Label Classes="field" Content="Commit _identity" Target="{Binding #IdentityBox}" />
+      <Grid ColumnDefinitions="*,Auto">
+        <ComboBox Name="IdentityBox" ItemsSource="{Binding IdentityChoices}" SelectedItem="{Binding Identity}" HorizontalAlignment="Stretch"
+                  AutomationProperties.Name="Commit identity">
+          <ComboBox.ItemTemplate>
+            <DataTemplate x:DataType="settings:IdentityChoice">
+              <TextBlock Text="{Binding Caption}" TextTrimming="CharacterEllipsis" />
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <Button Grid.Column="1" Margin="6,0,0,0" Command="{Binding EditIdentitiesAsync}" Content="E_dit identities…"
+                ToolTip.Tip="Add, edit or remove commit identity profiles" />
+      </Grid>
+      <TextBlock Classes="hint" Text="{Binding Identity.Detail}" TextWrapping="Wrap" IsVisible="{Binding Identity.HasDetail}" />
+    </StackPanel>
+
+    <!-- Remote -->
+    <StackPanel Spacing="14">
+      <StackPanel Spacing="6">
+        <Grid ColumnDefinitions="Auto,*">
+          <TextBlock Classes="group" Text="Remote" VerticalAlignment="Center" />
+          <Rectangle Grid.Column="1" Classes="hline" Margin="10,0,0,0" VerticalAlignment="Center" />
+        </Grid>
+        <!-- Progress, status and Cancel for remote reads and the connection check (polite live region) -->
+        <Grid ColumnDefinitions="Auto,*,Auto" MinHeight="22" IsVisible="{Binding HasStatus}"
+              AutomationProperties.LiveSetting="Polite" AutomationProperties.Name="{Binding Status}">
+          <Arc Classes="spinner dialog-spinner" Classes.spinning="{Binding IsWorking}" Width="12" Height="12" StartAngle="0" SweepAngle="270"
+               StrokeThickness="1.5" VerticalAlignment="Center" Margin="0,0,8,0" IsVisible="{Binding IsWorking}">
+            <Arc.RenderTransform><RotateTransform /></Arc.RenderTransform>
+          </Arc>
+          <TextBlock Grid.Column="1" Text="{Binding Status}" Classes="secondary" Classes.error="{Binding StatusIsError}" TextWrapping="Wrap"
+                     VerticalAlignment="Center" />
+          <Button Grid.Column="2" Content="Cancel" Height="22" MinHeight="0" Padding="8,0" FontSize="12" Margin="8,0,0,0"
+                  Command="{Binding CancelWork}" IsVisible="{Binding CanCancelWork}" ToolTip.Tip="Stop reading or checking the remote" />
+        </Grid>
+      </StackPanel>
+
+      <Grid ColumnDefinitions="*,12,*">
+        <StackPanel>
+          <Label Classes="field" Content="_Remote" Target="{Binding #RemoteBox}" />
+          <ComboBox Name="RemoteBox" ItemsSource="{Binding Remotes}" SelectedItem="{Binding SelectedRemote}" HorizontalAlignment="Stretch"
+                    IsEnabled="{Binding !IsWorking}" AutomationProperties.Name="Remote">
+            <ComboBox.ItemTemplate>
+              <DataTemplate x:DataType="settings:RemoteChoice">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <gwc:Icon Data="{StaticResource IconPlus}" Size="13" IsVisible="{Binding IsNew}" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding}" VerticalAlignment="Center" />
+                </StackPanel>
+              </DataTemplate>
+            </ComboBox.ItemTemplate>
+          </ComboBox>
+        </StackPanel>
+        <StackPanel Grid.Column="2" IsVisible="{Binding IsNewRemote}">
+          <Label Classes="field" Content="Remote _name" Target="{Binding #NameBox}" />
+          <TextBox Name="NameBox" Text="{Binding NewRemoteName}" PlaceholderText="origin" IsEnabled="{Binding CanEditRemote}"
+                   AutomationProperties.Name="Remote name" />
+          <TextBlock Classes="hint error" Text="{Binding RemoteNameError}" TextWrapping="Wrap"
+                     IsVisible="{Binding RemoteNameError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+        </StackPanel>
+      </Grid>
+
+      <StackPanel>
+        <Label Classes="field" Content="Repository _URL" Target="{Binding #UrlBox}" />
+        <TextBox Name="UrlBox" Text="{Binding Url}" Classes="mono" IsEnabled="{Binding CanEditRemote}"
+                 PlaceholderText="https://github.com/owner/repository.git or git@host:owner/repository.git"
+                 AutomationProperties.Name="Repository URL" />
+      </StackPanel>
+
+      <dialogs:AuthenticationFieldsView DataContext="{Binding Authentication}" />
+
+      <StackPanel IsVisible="{Binding ShowAccount}">
+        <Label Classes="field" Content="HTTPS a_ccount" Target="{Binding #AccountBox}" />
+        <ComboBox Name="AccountBox" IsEditable="True" Text="{Binding Account, Mode=TwoWay}" ItemsSource="{Binding AccountChoices}"
+                  PlaceholderText="Optional: the account to sign in with" HorizontalAlignment="Stretch" IsEnabled="{Binding CanEditRemote}"
+                  AutomationProperties.Name="HTTPS account" />
+        <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding !IsLoadingAccounts}"
+                   Text="Stored as the user name in the remote URL so Git Credential Manager picks this account. No password is stored." />
+        <TextBlock Classes="hint" Text="Reading GitHub accounts…" IsVisible="{Binding IsLoadingAccounts}" />
+      </StackPanel>
+
+      <StackPanel Orientation="Horizontal" Spacing="6">
+        <Button Name="CheckButton" Content="Chec_k connection" Command="{Binding CheckConnectionAsync}" IsEnabled="{Binding CanCheck}"
+                ToolTip.Tip="Run git ls-remote with the saved URL and authentication" />
+        <Button Name="AccountsButton" Content="_GitHub accounts…" Command="{Binding ShowGitHubAccountsAsync}"
+                IsVisible="{Binding ShowGitHubAccounts}" IsEnabled="{Binding CanEditRemote}"
+                ToolTip.Tip="Sign in to or forget GitHub accounts in Git Credential Manager" />
+        <Button Name="WebsiteButton" Classes="icon" Command="{Binding OpenWebsiteAsync}" IsEnabled="{Binding CanCheck}"
+                ToolTip.Tip="Open the repository website" AutomationProperties.Name="Open the repository website">
+          <gwc:Icon Data="{StaticResource IconGlobe}" Size="15" />
+        </Button>
+      </StackPanel>
+    </StackPanel>
+  </StackPanel>
+</UserControl>

@@ -19,11 +19,14 @@ internal static class ProcessLauncher
     });
 
     /// <summary>Starts a program with arguments passed one by one (no command-line string building) and releases it.</summary>
-    public static void Start(string fileName, IEnumerable<string> arguments, string? workingDirectory = null)
+    public static void Start(string fileName, IEnumerable<string> arguments, string? workingDirectory = null, string? rawArguments = null)
     {
         var info = new ProcessStartInfo(fileName) { UseShellExecute = false };
-        foreach (var argument in arguments)
-            info.ArgumentList.Add(argument);
+        if (rawArguments != null)
+            info.Arguments = rawArguments;
+        else
+            foreach (var argument in arguments)
+                info.ArgumentList.Add(argument);
         if (workingDirectory != null)
             info.WorkingDirectory = workingDirectory;
         using var process = Process.Start(info) ?? throw new ShellLaunchException($"Unable to start {Path.GetFileName(fileName)}.");

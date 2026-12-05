@@ -1,0 +1,42 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:gwc="using:GitWorktreeClient.Desktop.Controls">
+  <!-- Settings feature dialogs. Field labels are Labels (not TextBlocks) so their access keys focus the field;
+       they look like the shell's TextBlock.label. Palette tokens only. -->
+  <Style Selector="Label.field">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcTextMuted}" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Margin" Value="0,0,0,4" />
+  </Style>
+  <!-- A section heading with a hairline under it ("Remote") -->
+  <Style Selector="TextBlock.group">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcText}" />
+  </Style>
+  <!-- What discovery found for an authentication mode: a quiet panel with a state icon -->
+  <Style Selector="Border.detection">
+    <Setter Property="Background" Value="{DynamicResource GwcPanelAltBg}" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="10,7" />
+  </Style>
+  <Style Selector="Border.detection gwc|Icon.ok">
+    <Setter Property="Foreground" Value="{DynamicResource GwcSuccess}" />
+  </Style>
+  <Style Selector="Border.detection gwc|Icon.problem">
+    <Setter Property="Foreground" Value="{DynamicResource GwcWarning}" />
+  </Style>
+  <!-- Inline busy strip inside a dialog section: spinner, text, Cancel -->
+  <Style Selector="Arc.dialog-spinner">
+    <Setter Property="Stroke" Value="{DynamicResource GwcAccent}" />
+  </Style>
+  <Style Selector="ListBox.plain">
+    <Setter Property="Background" Value="{DynamicResource GwcSurfaceBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource GwcLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="2" />
+  </Style>
+</Styles>

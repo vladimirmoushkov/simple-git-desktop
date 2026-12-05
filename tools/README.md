@@ -1,0 +1,112 @@
+# Performance tools
+
+Two projects, built outside `GitWorktreeClient.sln`:
+
+| Project | What it is |
+| --- | --- |
+| `GitWorktreeClient.Bench` (`gwc-bench`, net10.0 console, cross-platform) | Fixture generator, benchmark runner, report and compare. Windows-only code (private desktop, job object, CPU accounting) sits behind `OperatingSystem.IsWindows()`. |
+| `GitWorktreeClient.WpfProbe` (net10.0-windows) | `DOTNET_STARTUP_HOOKS` assembly for the unmodified WPF package (R32). Drives the app by control name and writes trace contract v1. Inactive unless `GWC_BENCH_TRACE` is set. |
+
+Build both into a private artifacts folder so the output never collides with a build of `src/`:
+
+```powershell
+dotnet build tools/Tools.slnx -c Release --artifacts-path artifacts/build/bench
+$bench = "artifacts/build/bench/bin/GitWorktreeClient.Bench/release/gwc-bench.exe"
+```
+
+The runner finds the probe at `artifacts/build/bench/bin/GitWorktreeClient.WpfProbe/release/GitWorktreeClient.WpfProbe.dll` (or pass `--hook`).
+
+## Fixtures
+
+```powershell
+& $bench fixture --tier medium --out C:\dev\gwc-fixtures\medium     # ~1.5 min
+& $bench fixture --tier large  --out C:\dev\gwc-fixtures\large      # ~14 min
+& $bench fixture --tier large  --hash-only                          # stream SHA-256 only, no Git needed
+& $bench fixture --disposable  --out C:\dev\gwc-fixtures\disposable # ~5-15 s
+```
+
+Scale fixtures are a pure function of the tier and the generator version (`gwc-bench-fixture/1`). The generator writes a `git fast-import` stream from a SplitMix64 PRNG with fixed seeds, a fixed author (`Bench Author <bench@example.invalid>`), fixed dates (2020-09-13T12:26:40Z + 60 s per commit), UTF-8 text with explicit `\n` (CRLF only inside `eol/crlf.txt`) and culture-invariant formatting. The same stream therefore produces the same object IDs on Windows, macOS and Linux. `manifest.json` records the stream SHA-256, every ref's tip, counts, special commit IDs, sizes and generation timings; compare `stream.sha256` or `refs` across platforms. Each fixture sets `core.autocrlf=false`, `gc.auto=0` and `maintenance.auto=false` locally and gets `commit-graph write --reachable` and `pack-refs --all` after the import (no full repack).
+
+| Tier | Commits on `main` | Tracked paths | Specials |
+| --- | ---: | ---: | --- |
+| `medium` | 20,000 | 5,000 | as large, wide commit = 1,000 files |
+| `large` | 1,000,000 | 100,000 | 5,000-file commit; 30,000-line file rewritten (60,005-line unified patch); 40 lines of 10k-20k chars; 64 KiB binary; rename with edit; two-parent merge; three-parent octopus; Unicode and space paths; CRLF and LF files; five linked worktrees `wt-1`..`wt-5` (wt-5 locked) |
+
+History layout: one initial commit with every path, then single-file "filler" commits (every 5,000th subject ends in `checkpoint`), then 15 special commits whose subjects start with `bench: ` so they are on the first History page. Every checkout gets one uncommitted line appended to `README.md`, so Changes opens with a small diff (this edit is outside the object identity).
+
+The disposable fixture (`remote.git`, `work`, `wt-feature`, `wt-locked`) is regenerated before every write run with `--fresh-disposable`. Directories are only deleted if they contain the `.gwc-bench-fixture` marker.
+
+## Running scenarios
+
+```powershell
+& $bench run --target <GitWorktreeClient.exe> --scenario <name> --repo <checkout> --runs 10 --out <dir> `
+    [--set key=value]... [--recent <checkout>]... [--fresh-disposable <dir>] [--timeout 900] [--max-load 60 --max-wait 600] [--env KEY=VALUE]
+& $bench analyze <dir>                      # recompute results.json/.md from the traces
+& $bench report <dir>/results.json
+& $bench compare <before>/results.json <after>/results.json --out compare.md
+```
+
+Each run is a fresh process. On Windows the runner creates a desktop with `CreateDesktop` and passes it in `STARTUPINFO.lpDesktop`, so nothing appears on the interactive desktop and focus is never taken; the process tree runs in a job object (`KILL_ON_JOB_CLOSE`) so every process is killed after the run. `GIT_WORKTREE_CLIENT_SETTINGS_PATH` always points to a throwaway `run-NN/settings.json` (seeded with `--recent` entries). `tools/run-baseline-r32.ps1` runs the whole R32 baseline.
+
+| Scenario | Actions (milestone prefixes) | Options (`--set`) |
+| --- | --- | --- |
+| `cold-launch` | startup only | |
+| `history` | `history.enter`, `history.toChanges`, `history.reenter` | `cycles` (3) |
+| `tabs` | `tab.toHistory.first`, `tab.toChanges`, `tab.toHistory`, `tab.rapid` | `rounds` (5), `rapid` (10) |
+| `refresh` | `refresh` (F5 with the Changes diff scrolled) | `repeat` (5) |
+| `select-file` | `changes.selectFile`, `history.enter`, `history.selectFile` | `files` (6), `historyFiles` (8), `historyCommitSubject` |
+| `select-commit` | `history.enter`, `history.selectCommit` | `commits` (6) |
+| `search` | `search.id`, `search.message`, `search.cancel`, `search.switchAway` | `searchId`, `searchMessage`, `searchAbsent` (enables cancel cases), `repeat` (2), `cancelRepeat` (3), `cancelAfterMs` (400) |
+| `large-diff` | `largeDiff.select/.scroll/.nextChange`, `longLines.select/.hscroll`, `wideCommit.select` | `scrollSteps` (25), `pages` (6), `hscrollSteps` (12), subjects |
+| `worktree-switch` | `worktree.switch` (every other worktree, then back) | `worktrees` (5), `rounds` (1) |
+| `repo-switch` | `repo.switch` (registered repository list) | `otherRepo` (required), `repeat` (3) |
+| `writes` | `write.stage`, `write.unstage`, `write.commit`, `write.push`, `write.fetch`, `write.branch` | `switchBranch` (`bench/other`) |
+
+Every scenario first records the startup milestones. Between actions the driver waits until the app is quiet (no read, write, diff load, syntax highlighting, warm-up, pending focus refresh or debounce timer) for 300 ms.
+
+## Results
+
+`results.json` holds, per milestone, `n`, `min`, `median`, `p95`, `max`, `mean`, the first run's values and every sample `[run, ms]`. **p95 uses the nearest-rank method: the sorted sample at rank ⌈0.95 n⌉; with fewer than 20 samples this is the maximum.** The sample count is always shown. Milestones with a target get `targetMs` and `verdict` (p95 ≤ target). It also holds UI stalls (total, worst, per run, by phase), memory per phase, Git processes (per run, slowest), boolean outcomes recorded at `done` (e.g. `viewportKept`), a per-milestone time attribution (`profile`), and per-run outcome, errors, timeouts and CPU load. A run counts as disturbed when processes outside the app's tree used more than 25 % of all logical processors during it.
+
+## Trace contract v1
+
+One JSON object per line (UTF-8). Every event has:
+
+| Field | Meaning |
+| --- | --- |
+| `utc` | Unix time in milliseconds as a double, from the precise system clock (`DateTime.UtcNow` = `GetSystemTimePreciseAsFileTime` on Windows; `CLOCK_REALTIME` elsewhere). The runner and the app share this base. |
+| `ev` | Event name (below). |
+| `scenario` | Scenario name. |
+
+Frontends must emit the events marked *required*; the rest are optional. Unknown events and fields must be ignored by consumers. Action `id`s are unique within a trace (numbers); startup events use the id `"startup"`.
+
+| `ev` | Fields | Written by | Meaning |
+| --- | --- | --- | --- |
+| `launch` *required* | `run`, `target`, `repo` | runner | Just before process creation. All startup milestones are measured from here. |
+| `window` *required* | | app | First rendered frame with the main window visible. |
+| `usable` *required* | | app | Workspace loaded (repository open, status applied, workspace visible and rendered) **and** an input-priority callback queued after that frame has run, i.e. input is accepted. |
+| `first` / `done` with `id:"startup"` | `name:"startup"` | app | First rendered frame of the automatic first diff; completion of that diff (including syntax highlighting). |
+| `action` *required* | `id`, `name` | app | The moment input is injected for a user action. |
+| `ack` *required* | `id` | app | First rendered frame after the action that shows any visible feedback (selection, tab, status text, progress). |
+| `first` | `id` | app | First rendered frame that contains useful content (first row, first diff lines). |
+| `mark` | `id`, `mark` | app | Named intermediate milestone of an action (e.g. `file`, `diff`, `content`, `status`). |
+| `done` *required* | `id`, optional outcome fields, `noFrame` | app | Completion: the action's work has finished (no read, write, diff load or highlighting in flight) and its content is rendered. If the end state changes nothing visible, the state time is used and `noFrame: true` is set. |
+| `stall` | `ms`, `at`, `phase` | app | UI thread could not run an input-priority callback for `ms` > 50 starting at `at`. |
+| `git` | `args`, `ms`, `exit`, `pid`, `ppid`, `top`, `endUtc` | runner or app | One Git child process (`utc` = process creation). `top` = direct child of the app. |
+| `mem` | `phase`, `workingSetMb`, `privateMb`, `managedMb` | app | At least at `usable` and at scenario end (`phase: "end"`). |
+| `end` *required* | `stallCount`, `worstStallMs` | app | Scenario finished; the runner stops the process after this. |
+| `op` | `ms`, `cat`, `prio`, `name`, `phase` | app | UI-thread work item ≥ 8 ms (WPF: dispatcher operation; category render/continuation/input/timer/other). |
+| `input` | `id`, `route` | app | How the input was injected. |
+| `env` | `dpiScale`, window size, render tier, runtime, missing state fields | app | Environment as seen by the app. |
+| `hook`, `attached`, `error`, `timeout`, `proc`, `load` | | either | Diagnostics: probe load time, errors, per-action timeouts with busy state, non-Git processes, run CPU load. |
+
+`action`, `ack`, `first`, `mark` and `done` may also carry `busy`: cumulative exclusive UI-thread milliseconds by category (`render`, `cont`, `input`, `timer`, `other`, `probe`) and `frames`; differences between two events attribute UI-thread time inside an interval.
+
+### How the WPF probe measures
+
+- **Rendered frame.** `Dispatcher.Hooks` reports every dispatcher operation. A frame is the completion of a `MediaContext.RenderMessageHandler` / `AnimatedRenderMessageHandler` operation, which runs layout and commits the frame to WPF's render thread. A milestone resolves at the end of the first such operation that *started after the action* and whose end state satisfies the condition: AvalonEdit `TextView.VisualLinesValid` with visual lines in every visible diff pane and a presented page (or the diff view's message for binary/empty diffs); list rows: the item container exists, is visible and has been laid out. The probe cannot observe DWM presentation (the private desktop is never composed), so "rendered" means committed by WPF's UI thread.
+- **Input.** Tabs and list rows through `SelectionItem.Select` on automation peers (the same `SelectJustThisItem` path a click uses); buttons through `ButtonAutomationPeer.Invoke` (queued at input priority like a click); ComboBox items by opening the drop-down (`ExpandCollapse`, not timed), selecting the item peer and closing as `ComboBox` does after a click; text through `ValuePattern.SetValue`; F5/Enter as routed `PreviewKeyDown`/`KeyDown` events (KeyBindings fire through `CommandManager`); menu items by raising `MenuItem.ClickEvent`; scrolling with `ScrollToVerticalOffset`/`ScrollToHorizontalOffset`. No private method is called.
+- **State.** In-flight work is read (never written) from private fields of `MainWindow` and `PatchView` by reflection (`_openRead`, `_refreshRead`, `_inventoryRead`, `_historyStart`, `_filesRead`, `_historyPaging`, `_writing`, `_reading`, `_highlighting`, ...). Missing fields are listed in the `env` event.
+- **Stalls.** A background thread posts an input-priority operation, records how long it waited, sleeps ~4 ms (high-resolution waitable timer) and repeats; waits over 50 ms are stalls (±5 ms).
+- **Git processes.** R32 strips `GIT_TRACE*` from its children, so the runner observes them from outside: the job object's completion port reports every new process in the tree; the runner opens it immediately and reads its command line (`NtQueryInformationProcess`), parent, and kernel creation/exit times and exit code (`GetProcessTimes`, `GetExitCodeProcess`). Git for Windows' `cmd\git.exe` wrapper appears as a top-level process with a nested `git.exe` child.
+- **Overhead.** Hook callbacks, the 4 ms heartbeat and the driver's quiet polling used 0.9-1.8 % of wall-clock time on the UI thread in trial runs (`busy.probe`, excluded from the other categories). The app's synchronous handlers for an injected input run inside the driver's dispatcher operation; the analysis moves that time (`input.utc - action.utc`) to "input handler". The probe loads before `Main`; its assembly load is part of `startup.hook`.

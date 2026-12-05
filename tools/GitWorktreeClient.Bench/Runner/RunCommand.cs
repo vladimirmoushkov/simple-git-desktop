@@ -26,7 +26,17 @@ internal static class RunCommand
         var repo = o.Get("repo") is { } r ? Path.GetFullPath(r) : fresh != null ? Path.Combine(fresh, "work") : throw new ArgumentException("--repo is required");
         var privateDesktop = !o.Has("no-private-desktop");
         var cooldown = TimeSpan.FromSeconds(double.Parse(o.Get("cooldown") ?? "2"));
+        var maxLoad = o.Get("max-load") is { } ml ? double.Parse(ml) : (double?)null;
+        var maxWait = TimeSpan.FromSeconds(double.Parse(o.Get("max-wait") ?? "600"));
         var options = new Dictionary<string, string>();
+        var extraEnvironment = new Dictionary<string, string>();
+        foreach (var pair in o.All("env"))
+        {
+            var equals = pair.IndexOf('=');
+            if (equals <= 0)
+                throw new ArgumentException("--env expects KEY=VALUE");
+            extraEnvironment[pair[..equals]] = pair[(equals + 1)..];
+        }
         foreach (var pair in o.All("set"))
         {
             var equals = pair.IndexOf('=');
@@ -53,6 +63,7 @@ internal static class RunCommand
             ["repo"] = repo,
             ["freshDisposable"] = fresh,
             ["recent"] = new JsonArray(recent.Select(p => (JsonNode)p).ToArray()),
+            ["environment"] = new JsonObject(extraEnvironment.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value))),
             ["options"] = new JsonObject(options.Select(pair => KeyValuePair.Create(pair.Key, (JsonNode?)pair.Value))),
             ["runsRequested"] = runs,
             ["privateDesktop"] = privateDesktop && OperatingSystem.IsWindows(),
@@ -69,11 +80,12 @@ internal static class RunCommand
                 DisposableFixture.Create(fresh, quiet: true);
                 Log($"run {run}: regenerated disposable fixture in {watch.Elapsed.TotalSeconds:F1} s");
             }
+            var preLoad = WaitForLoad(maxLoad, maxWait);
             var runDir = Path.Combine(outDir, $"run-{run:D2}");
             if (Directory.Exists(runDir))
                 Directory.Delete(runDir, recursive: true);
             Directory.CreateDirectory(runDir);
-            var summary = RunOnce(run, runDir, target, hook, repo, scenario, options, recent, timeout, privateDesktop);
+            var summary = RunOnce(run, runDir, target, hook, repo, scenario, options, recent, timeout, privateDesktop, preLoad, extraEnvironment);
             Log($"run {run}/{runs}: {summary}");
             if (run < runs)
                 Thread.Sleep(cooldown);
@@ -88,8 +100,21 @@ internal static class RunCommand
         return 0;
     }
 
+    /// <summary>Recomputes results.json and results.md from run-meta.json and the run-NN traces.</summary>
+    public static int Reanalyze(string outDir)
+    {
+        outDir = Path.GetFullPath(outDir);
+        var meta = JsonNode.Parse(File.ReadAllText(Path.Combine(outDir, "run-meta.json")))!.AsObject();
+        var results = Analysis.Analyze(outDir, meta);
+        File.WriteAllText(Path.Combine(outDir, "results.json"), results.ToJsonString(Json.Indented));
+        File.WriteAllText(Path.Combine(outDir, "results.md"), Report.Markdown(results));
+        Console.WriteLine(Report.Markdown(results));
+        return 0;
+    }
+
     private static string RunOnce(int run, string runDir, string target, string hook, string repo, string scenario,
-        Dictionary<string, string> options, List<string> recent, TimeSpan timeout, bool privateDesktop)
+        Dictionary<string, string> options, List<string> recent, TimeSpan timeout, bool privateDesktop, double? preLoad,
+        Dictionary<string, string> extraEnvironment)
     {
         var trace = Path.Combine(runDir, "trace.jsonl");
         var settings = Path.Combine(runDir, "settings.json");
@@ -106,6 +131,8 @@ internal static class RunCommand
         environment["GWC_BENCH_TRACE"] = trace;
         environment["GWC_BENCH_SCENARIO"] = scenario;
         environment["GWC_BENCH_OPTIONS"] = JsonSerializer.Serialize(options);
+        foreach (var (key, value) in extraEnvironment)
+            environment[key] = value.Replace("{run}", run.ToString("D2")).Replace("{runDir}", runDir);
 
         var launchUtc = Now();
         File.WriteAllText(trace, Line(launchUtc, "launch", scenario, w =>
@@ -197,12 +224,31 @@ internal static class RunCommand
                 else
                     w.WriteString(key, value?.ToString());
             w.WriteNumber("wallSeconds", Math.Round(watch.Elapsed.TotalSeconds, 2));
+            if (preLoad is { } busy)
+                w.WriteNumber("preRunBusyPercent", busy);
             w.WriteString("outcome", outcome);
         }));
         File.AppendAllText(trace, lines.ToString());
         var error = trace + ".error.txt";
         return $"{outcome}, {watch.Elapsed.TotalSeconds:F1} s, other load {load["otherPercent"]}%" +
                (File.Exists(error) ? " (probe error file present)" : "");
+    }
+
+    /// <summary>Samples machine CPU for 2 s; with --max-load, waits (up to --max-wait) for a quieter machine.</summary>
+    private static double? WaitForLoad(double? maxLoad, TimeSpan maxWait)
+    {
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            var busy = Machine.BusyPercent(TimeSpan.FromSeconds(2));
+            if (maxLoad == null || busy == null || busy <= maxLoad || watch.Elapsed > maxWait)
+            {
+                if (maxLoad != null && busy > maxLoad)
+                    Log($"machine still {busy}% busy after waiting {watch.Elapsed.TotalSeconds:F0} s; running anyway");
+                return busy;
+            }
+            Thread.Sleep(5000);
+        }
     }
 
     private static string WaitForEnd(string trace, TimeSpan timeout, Func<bool> exited)

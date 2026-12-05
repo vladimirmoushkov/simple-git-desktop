@@ -20,7 +20,7 @@ internal static class Analysis
 
     private sealed class ProfileRow
     {
-        public double Ms, Render, Cont, Input, Timer, Other, Frames, GitWallMs, GitCount, MaxStallMs;
+        public double Ms, Render, Cont, Input, Handler, Timer, Other, Frames, GitWallMs, GitCount, MaxStallMs;
         public string? LongestOp;
         public double LongestOpMs;
         public List<string> GitArgs = [];
@@ -91,6 +91,9 @@ internal static class Analysis
             var events = Read(tracePath);
             var launch = events.FirstOrDefault(e => e.Ev == "launch")?.Utc ?? events.FirstOrDefault()?.Utc ?? 0;
             var actions = new Dictionary<string, (string Name, double Utc, Busy Busy)>();
+            // The app's synchronous handlers for an injected input run inside the probe's own dispatcher operation;
+            // the probe stamps `input` when injection returns, so input.utc - action.utc is that handler time.
+            var handlerEnd = events.Where(e => e.Ev == "input").GroupBy(e => Id(e.E)).ToDictionary(g => g.Key, g => g.First().Utc);
             var stalls = events.Where(e => e.Ev == "stall")
                 .Select(e => (Ms: e.E.GetProperty("ms").GetDouble(), At: e.E.GetProperty("at").GetDouble(), Phase: Str(e.E, "phase") ?? "")).ToList();
             var ops = events.Where(e => e.Ev == "op")
@@ -147,6 +150,7 @@ internal static class Analysis
                             Timer = busy.Timer - action.Busy.Timer,
                             Other = busy.Other - action.Busy.Other,
                             Frames = busy.Frames - action.Busy.Frames,
+                            Handler = handlerEnd.TryGetValue(id, out var inputUtc) ? Math.Max(0, Math.Min(inputUtc, e.Utc) - action.Utc) : 0,
                         };
                         var window = (action.Utc, e.Utc);
                         var overlapping = gits.Where(g => g.Top && g.Start < window.Item2 && g.End > window.Item1).ToList();
@@ -250,6 +254,7 @@ internal static class Analysis
                     ["render"] = Median(rows.Select(r => r.Render)),
                     ["continuations"] = Median(rows.Select(r => r.Cont)),
                     ["input"] = Median(rows.Select(r => r.Input)),
+                    ["inputHandler"] = Median(rows.Select(r => r.Handler)),
                     ["timers"] = Median(rows.Select(r => r.Timer)),
                     ["other"] = Median(rows.Select(r => r.Other)),
                 },

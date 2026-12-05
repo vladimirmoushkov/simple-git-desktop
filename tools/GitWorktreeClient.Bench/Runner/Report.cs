@@ -57,14 +57,14 @@ internal static class Report
         {
             s.AppendLine("Where the time went for missed targets (medians across samples; UI busy = exclusive dispatcher time by category; Git = wall time of the app's Git child processes overlapping the interval):");
             s.AppendLine();
-            s.AppendLine("| Milestone | median | UI render | UI continuations | UI input | UI other | frames | Git wall (procs) | worst stall | Git commands | longest UI operations |");
+            s.AppendLine("| Milestone | median | UI render | UI continuations | UI input handler | UI other | frames | Git wall (procs) | worst stall | Git commands | longest UI operations |");
             s.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |");
             foreach (var m in missed)
             {
                 if (profile[m!["name"]!.GetValue<string>()] is not JsonObject p)
                     continue;
                 var busy = p["uiBusyMedianMs"]!;
-                s.AppendLine($"| {m["name"]} | {Num(p["medianMs"])} | {Num(busy["render"])} | {Num(busy["continuations"])} | {Num(busy["input"])} | {Num(Sum(busy["other"], busy["timers"]))} | {Num(p["framesMedian"])} | {Num(p["gitWallMedianMs"])} ({Num(p["gitProcessesMedian"])}) | {Num(p["maxStallMedianMs"])} | {string.Join(", ", p["gitCommands"]!.AsArray().Select(x => x!.GetValue<string>()))} | {string.Join("; ", p["longestOps"]!.AsArray().Select(x => x!.GetValue<string>()))} |");
+                s.AppendLine($"| {m["name"]} | {Num(p["medianMs"])} | {Num(busy["render"])} | {Num(busy["continuations"])} | {Num(Sum(busy["input"], busy["inputHandler"]))} | {Num(Sum(busy["other"], busy["timers"]))} | {Num(p["framesMedian"])} | {Num(p["gitWallMedianMs"])} ({Num(p["gitProcessesMedian"])}) | {Num(p["maxStallMedianMs"])} | {string.Join(", ", p["gitCommands"]!.AsArray().Select(x => x!.GetValue<string>()))} | {string.Join("; ", p["longestOps"]!.AsArray().Select(x => x!.GetValue<string>()))} |");
             }
             s.AppendLine();
         }

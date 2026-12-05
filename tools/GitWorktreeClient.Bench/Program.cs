@@ -17,6 +17,8 @@ namespace GitWorktreeClient.Bench
               run --target <exe> --scenario <name> --repo <path> --runs <n> --out <dir>
                   [--hook <probe.dll>] [--set key=value]... [--recent <checkout>]...
                   [--fresh-disposable <dir>] [--timeout <seconds>] [--label <text>] [--no-private-desktop]
+                  [--env KEY=VALUE]... [--max-load <percent> --max-wait <seconds>] [--cooldown <seconds>]
+              analyze <run-dir>                                  (recompute results.json/.md from the traces)
               report <results.json>                              (rewrite results.md)
               compare <resultsA.json> <resultsB.json> [--out <file.md>]
 
@@ -41,6 +43,7 @@ namespace GitWorktreeClient.Bench
                     "fixture" => Fixture(options),
                     "run" => RunCommand.Execute(options),
                     "report" => Report.Rewrite(options.Positional(0)),
+                    "analyze" => RunCommand.Reanalyze(options.Positional(0)),
                     "compare" => Compare.Execute(options.Positional(0), options.Positional(1), options.Get("out")),
                     _ => throw new ArgumentException($"Unknown command '{args[0]}'.\n{Usage}")
                 };

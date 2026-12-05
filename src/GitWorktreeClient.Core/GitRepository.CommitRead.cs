@@ -95,7 +95,7 @@ public sealed partial class GitRepository
         }
     }
 
-    private string? TryReadSmallCommitPatch(RepositoryLocation checkout, DiffRequest request, CancellationToken token)
+    internal string? TryReadSmallCommitPatch(RepositoryLocation checkout, DiffRequest request, CancellationToken token)
     {
         try
         {
@@ -111,13 +111,18 @@ public sealed partial class GitRepository
             var repo = lease.Repository;
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.Get<string>("core.attributesfile") != null ||
                 repo.Config.Get<int>("diff.interhunkcontext")?.Value > 0 || repo.Config.Get<string>("core.bigfilethreshold") != null ||
+                repo.Config.Get<string>("core.abbrev") != null || GitPatchFormat.NeedsQuoting(request.Path) ||
+                GitAbbreviation.Cached(checkout.CommonDirectory) is not { } abbreviation ||
                 !TryGetCommitTrees(repo, request.Commit!, request.Parent, out var before, out var after))
                 return null;
 
             var path = Path.GetFullPath(Path.Combine(request.Directory, request.Path));
+            var oldEntry = before?[request.Path];
+            var newEntry = after[request.Path];
             if (Path.GetRelativePath(request.Directory, path).Replace('\\', '/') != request.Path ||
                 !HasSimpleAttributes(index, repo, checkout, new FileInfo(path), systemFiles) ||
-                !IsPlainCommitText(before?[request.Path]) || !IsPlainCommitText(after[request.Path]))
+                !IsPlainCommitText(oldEntry, out var oldContent) || !IsPlainCommitText(newEntry, out _) ||
+                oldEntry == null && newEntry == null)
                 return null;
 
             token.ThrowIfCancellationRequested();
@@ -128,8 +133,15 @@ public sealed partial class GitRepository
                     Similarity = SimilarityOptions.None
                 });
             token.ThrowIfCancellationRequested();
-            return patch.LinesAdded + patch.LinesDeleted > 0 && patch.Content.Length <= SmallWorkingFileLimit * 2
-                ? patch.Content : null;
+            if (patch.LinesAdded + patch.LinesDeleted == 0)
+                return null;
+            var kind = oldEntry == null ? GitPatchFormat.Kind.Added : newEntry == null ? GitPatchFormat.Kind.Deleted : GitPatchFormat.Kind.Modified;
+            var oldId = oldEntry?.Target.Sha ?? new string('0', 40);
+            var newId = newEntry?.Target.Sha ?? new string('0', 40);
+            if (GitAbbreviation.Abbreviate(checkout.CommonDirectory, abbreviation.Packs, oldId, abbreviation.MinimumLength) is not { } oldName ||
+                GitAbbreviation.Abbreviate(checkout.CommonDirectory, abbreviation.Packs, newId, abbreviation.MinimumLength) is not { } newName)
+                return null;
+            return GitPatchFormat.Rebuild(patch.Content, GitPatchFormat.Header(request.Path, kind, oldName, newName), oldContent);
         }
         catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
         {
@@ -149,7 +161,13 @@ public sealed partial class GitRepository
         return after != null && (parent == null || before != null);
     }
 
-    private static bool IsPlainCommitText(TreeEntry? entry) => entry == null ||
-        entry is { Mode: Mode.NonExecutableFile, Target: Blob { Size: <= SmallWorkingFileLimit, IsBinary: false } blob } &&
-        IsSmallText(blob.GetContentStream());
+    /// <summary>A regular file whose content Git and libgit2 both treat as plain text (or no file).</summary>
+    private bool IsPlainCommitText(TreeEntry? entry, out byte[] content)
+    {
+        content = [];
+        if (entry == null)
+            return true;
+        return entry is { Mode: Mode.NonExecutableFile, Target: Blob { IsBinary: false } blob } && blob.Size <= ReadOptions.NativePatchByteLimit &&
+               ReadPlainText(blob.GetContentStream(), ReadOptions.NativePatchByteLimit) is { } bytes && (content = bytes) != null;
+    }
 }

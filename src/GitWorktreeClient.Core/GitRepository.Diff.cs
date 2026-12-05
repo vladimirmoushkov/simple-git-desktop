@@ -279,7 +279,7 @@ public sealed partial class GitRepository
         }
     }
 
-    private static IReadOnlyList<string> PatchArguments(DiffRequest request)
+    internal static IReadOnlyList<string> PatchArguments(DiffRequest request)
     {
         var flags = new[] { "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
             "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/", "--output-indicator-new=+",

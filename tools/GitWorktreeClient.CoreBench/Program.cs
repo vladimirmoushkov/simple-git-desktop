@@ -30,6 +30,38 @@ namespace GitWorktreeClient.CoreBench
                     int.Parse(count, CultureInfo.InvariantCulture));
                 return 0;
             }
+            if (args is ["patch-probe", var patchRepo, var patchCommits, ..])
+                return PatchProbe.Run(GitWorktreeClient.Core.GitRepository.FindGit()!, patchRepo,
+                    int.Parse(patchCommits, CultureInfo.InvariantCulture), args.Length > 3 ? long.Parse(args[3], CultureInfo.InvariantCulture) : 8 << 20);
+            if (args is ["probe-patch", var patchPath, var patchCommit, var patchFile])
+            {
+                var probe = new GitWorktreeClient.Core.GitRepository(GitWorktreeClient.Core.GitRepository.FindGit()!);
+                await probe.ConfirmLocationsAsync();
+                var location = await probe.OpenAsync(patchPath);
+                using var lg = new LibGit2Sharp.Repository(patchPath);
+                var commit = (LibGit2Sharp.Commit)lg.Lookup(patchCommit);
+                var request = new GitWorktreeClient.Core.DiffRequest(location.WorktreePath!, patchFile, null,
+                    GitWorktreeClient.Core.DiffKind.Commit, commit.Sha, commit.Parents.First().Sha);
+                for (var round = 0; round < 5; round++)
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    using (var raw = lg.Diff.Compare<LibGit2Sharp.Patch>(commit.Parents.First().Tree, commit.Tree, [patchFile]))
+                        _ = raw.Content.Length;
+                    var libgit2 = watch.Elapsed.TotalMilliseconds;
+                    var text = probe.TryReadSmallCommitPatch(location, request, CancellationToken.None);
+                    var native = watch.Elapsed.TotalMilliseconds - libgit2;
+                    var lines = 0;
+                    await foreach (var _ in probe.ReadPreviewDiffLinesAsync(location, request))
+                        lines++;
+                    var whole = watch.Elapsed.TotalMilliseconds - libgit2 - native;
+                    var cliLines = 0;
+                    var cliWatch = System.Diagnostics.Stopwatch.StartNew();
+                    await foreach (var _ in probe.ReadDiffLinesAsync(request))
+                        cliLines++;
+                    Console.WriteLine($"libgit2 patch {libgit2:F0} ms; native read {native:F0} ms ({text?.Length} chars); preview lines {whole:F0} ms ({lines}); git {cliWatch.Elapsed.TotalMilliseconds:F0} ms ({cliLines})");
+                }
+                return 0;
+            }
             if (args is ["probe-status", var probePath])
             {
                 var probe = new GitWorktreeClient.Core.GitRepository(GitWorktreeClient.Core.GitRepository.FindGit()!);

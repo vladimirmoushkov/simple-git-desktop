@@ -97,6 +97,7 @@ internal sealed class Sandbox : IDisposable
             StandardOutputEncoding = new UTF8Encoding(false)
         };
         info.Environment["LC_ALL"] = "C";
+        info.Environment["GIT_OPTIONAL_LOCKS"] = "0";
         foreach (var arg in args)
             info.ArgumentList.Add(arg);
         using var process = Process.Start(info)!;

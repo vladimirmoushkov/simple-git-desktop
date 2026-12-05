@@ -31,5 +31,13 @@ internal sealed class GitReadOptions
     public ReadRoute Status { get; set; } = ReadRoute.Auto;
     public ReadRoute CommitFiles { get; set; } = ReadRoute.Auto;
     public ReadRoute ObjectContent { get; set; } = ReadRoute.Auto;
+
+    /// <summary>
+    /// Largest blob or working file (each side) whose patch is computed in-process. libgit2's hunks were
+    /// byte-identical to Git's up to 4 MiB in every test, but above about 512 KiB a new <c>git diff</c>
+    /// process is as fast as libgit2 plus the guards on the reference machine (docs/perf/CORE.md).
+    /// </summary>
+    public const int DefaultNativePatchByteLimit = 512 * 1024;
+    public int NativePatchByteLimit { get; set; } = DefaultNativePatchByteLimit;
     public int NativeStatusEntryLimit { get; set; } = DefaultNativeStatusEntryLimit;
 }

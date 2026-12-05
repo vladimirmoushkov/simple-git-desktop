@@ -40,8 +40,8 @@ internal sealed class BenchDriver
         _ => scenario
     };
 
-    private Task<(double Utc, bool TimedOut)>? _launchFirst;
-    private Task<(double Utc, bool TimedOut)>? _launchDone;
+    private Task<Presented>? _launchFirst;
+    private Task<Presented>? _launchDone;
     private Task<bool>? _usable;
 
     public static void Start(MainWindow window, string scenario, IClassicDesktopStyleApplicationLifetime lifetime)
@@ -142,8 +142,8 @@ internal sealed class BenchDriver
             PerfTrace.Write("note", w => w.WriteString("text", "checkout has no changes; no first diff"));
             return id;
         }
-        PerfTrace.StartupMilestone("first", (await first.WaitAsync(StepTimeout)).Utc, "changes-diff");
-        PerfTrace.StartupMilestone("done", (await done.WaitAsync(StepTimeout)).Utc, "changes-diff");
+        EmitStartup("first", await first.WaitAsync(StepTimeout));
+        EmitStartup("done", await done.WaitAsync(StepTimeout));
         await Settle(500);
         return id;
     }
@@ -162,11 +162,11 @@ internal sealed class BenchDriver
         var firstDiff = Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
         var done = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         Inject(id, "history.enter", () => _input!.Click(_window.HistoryTab));
-        PerfTrace.Milestone("ack", id, (await ack.WaitAsync(StepTimeout)).Utc);
-        PerfTrace.Milestone("first", id, (await firstRow.WaitAsync(StepTimeout)).Utc, "commit-row");
-        PerfTrace.Milestone("mark", id, (await firstFile.WaitAsync(StepTimeout)).Utc, "file");
-        PerfTrace.Milestone("mark", id, (await firstDiff.WaitAsync(StepTimeout)).Utc, "diff");
-        PerfTrace.Milestone("done", id, (await done.WaitAsync(StepTimeout)).Utc, "diff-complete");
+        Emit("ack", id, await ack.WaitAsync(StepTimeout));
+        Emit("first", id, await firstRow.WaitAsync(StepTimeout), "commit-row");
+        Emit("mark", id, await firstFile.WaitAsync(StepTimeout), "file");
+        Emit("mark", id, await firstDiff.WaitAsync(StepTimeout), "diff");
+        Emit("done", id, await done.WaitAsync(StepTimeout), "diff-complete");
         await Settle(500);
 
         // Return to Changes: the completed comparison is retained, so its rows are in the tab's frame.
@@ -186,16 +186,16 @@ internal sealed class BenchDriver
         var complete = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         Inject(id, name, () => _input!.Click(tab));
         var acked = await ack.WaitAsync(StepTimeout);
-        PerfTrace.Milestone("ack", id, acked.Utc);
+        Emit("ack", id, acked);
         // A retained comparison is drawn in the same frame as the tab; otherwise wait for its first rows.
         var retained = pane.Diff.Document is { Before.Count: > 0 } document && document.IsComplete;
         var first = retained ? acked : await firstRows.WaitAsync(StepTimeout);
-        PerfTrace.Milestone("first", id, first.Utc, retained ? "retained-diff" : "diff");
+        Emit("first", id, first, retained ? "retained-diff" : "diff");
         if (!retained)
             first = await complete.WaitAsync(StepTimeout);
         else
             await WaitIdleAsync(pane);
-        PerfTrace.Milestone("done", id, retained ? (await FrameProbe.NextPresentedAsync(_window)).Utc : first.Utc);
+        Emit("done", id, retained ? await FrameProbe.NextPresentedAsync(_window) : first);
     }
 
     private async Task TabSwitchAsync(int launch)
@@ -241,11 +241,11 @@ internal sealed class BenchDriver
         var firstRows = Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
         var complete = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         var start = Inject(id, name, () => _input!.Click(row, new Point(row.Bounds.Width / 3, row.Bounds.Height / 2)));
-        PerfTrace.Milestone("ack", id, (await ack.WaitAsync(StepTimeout)).Utc);
+        Emit("ack", id, await ack.WaitAsync(StepTimeout));
         var first = await Task.WhenAny(firstRows, complete);
-        PerfTrace.Milestone("first", id, (await first.WaitAsync(StepTimeout)).Utc, "diff");
+        Emit("first", id, await first.WaitAsync(StepTimeout), "diff");
         var finished = await complete.WaitAsync(StepTimeout);
-        PerfTrace.Milestone("done", id, finished.Utc);
+        Emit("done", id, finished);
         await Settle(250);
         return finished.Utc - start;
     }
@@ -296,8 +296,8 @@ internal sealed class BenchDriver
             var moved = Presented(h => diff.ViewportChanged += h, h => diff.ViewportChanged -= h);
             var start = Inject(id, "largeDiff.thumbJump", () => _input!.Click(diff, diff.Bounds.Width - 6, y));
             var shown = await moved.WaitAsync(StepTimeout);
-            PerfTrace.Milestone("ack", id, shown.Utc);
-            PerfTrace.Milestone("done", id, shown.Utc);
+            Emit("ack", id, shown);
+            Emit("done", id, shown);
             jumps.Add(shown.Utc - start);
             await Settle(60);
         }
@@ -335,7 +335,7 @@ internal sealed class BenchDriver
             await NextFrame();
         }
         var stats = sampler.Stop();
-        PerfTrace.Milestone("done", id, (await FrameProbe.NextPresentedAsync(_window)).Utc);
+        Emit("done", id, await FrameProbe.NextPresentedAsync(_window));
         WriteFrames(phase, stats, null, StallMonitor.StallCount - stallsBefore);
     }
 
@@ -363,6 +363,27 @@ internal sealed class BenchDriver
 
     // ------------------------------------------------------------------ helpers
 
+    private static void Emit(string ev, int id, Presented frame, string? detail = null) =>
+        PerfTrace.Write(ev, w =>
+        {
+            w.WriteNumber("id", id);
+            if (detail != null)
+                w.WriteString(ev == "mark" ? "mark" : "name", detail);
+            if (frame.ProcessedUtc > 0)
+                w.WriteNumber("processedUtc", Math.Round(frame.ProcessedUtc, 3));
+            if (frame.TimedOut)
+                w.WriteBoolean("presentTimedOut", true);
+        }, frame.Utc);
+
+    private static void EmitStartup(string ev, Presented frame) =>
+        PerfTrace.Write(ev, w =>
+        {
+            w.WriteString("id", "startup");
+            w.WriteString("name", "startup");
+            if (frame.ProcessedUtc > 0)
+                w.WriteNumber("processedUtc", Math.Round(frame.ProcessedUtc, 3));
+        }, frame.Utc);
+
     private double Inject(int id, string name, Action inject)
     {
         var utc = PerfTrace.UtcNow();
@@ -373,13 +394,13 @@ internal sealed class BenchDriver
 
     private static string? Label => Environment.GetEnvironmentVariable("GWC_FRAME_TRACE") == "1" ? "milestone" : null;
 
-    private Task<(double Utc, bool TimedOut)> TabPresented() =>
+    private Task<Presented> TabPresented() =>
         Presented<object?>(h => _window.Tabs.SelectionChanged += (s, e) => h(null), _ => { });
 
     /// <summary>Completes with the presented-frame time after the event first fires.</summary>
-    private Task<(double Utc, bool TimedOut)> Presented<T>(Action<Action<T>> add, Action<Action<T>> remove)
+    private Task<Presented> Presented<T>(Action<Action<T>> add, Action<Action<T>> remove)
     {
-        var completion = new TaskCompletionSource<(double, bool)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<Presented>(TaskCreationOptions.RunContinuationsAsynchronously);
         var fired = 0;
         Action<T>? handler = null;
         handler = _ =>
@@ -394,9 +415,9 @@ internal sealed class BenchDriver
         return completion.Task;
     }
 
-    private Task<(double Utc, bool TimedOut)> Presented(Action<Action> add, Action<Action> remove)
+    private Task<Presented> Presented(Action<Action> add, Action<Action> remove)
     {
-        var completion = new TaskCompletionSource<(double, bool)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<Presented>(TaskCreationOptions.RunContinuationsAsynchronously);
         var fired = 0;
         Action? handler = null;
         handler = () =>

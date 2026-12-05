@@ -12,15 +12,17 @@ namespace GitWorktreeClient.Desktop.Bench;
 /// <c>Rendered</c> task completes, i.e. after the render thread drew the frame containing the change and
 /// presented it. The timestamp is taken in the continuation on the render thread.
 /// </summary>
+internal readonly record struct Presented(double Utc, bool TimedOut, double ProcessedUtc);
+
 internal static class FrameProbe
 {
-    public static Task<(double Utc, bool TimedOut)> NextPresentedAsync(TopLevel top, int timeoutMs = 5000, string? label = null)
+    public static Task<Presented> NextPresentedAsync(TopLevel top, int timeoutMs = 5000, string? label = null)
     {
-        var completion = new TaskCompletionSource<(double, bool)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<Presented>(TaskCreationOptions.RunContinuationsAsynchronously);
         var compositor = ElementComposition.GetElementVisual(top)?.Compositor;
         if (compositor == null)
         {
-            completion.SetResult((PerfTrace.UtcNow(), true));
+            completion.SetResult(new Presented(PerfTrace.UtcNow(), true, 0));
             return completion.Task;
         }
         var requested = PerfTrace.UtcNow();
@@ -30,9 +32,13 @@ internal static class FrameProbe
             batch.Processed.ContinueWith(_ => PerfTrace.Write("frame-trace", w => { w.WriteString("label", label); w.WriteString("stage", "processed"); w.WriteNumber("requested", Math.Round(requested, 3)); }), TaskContinuationOptions.ExecuteSynchronously);
             batch.Rendered.ContinueWith(_ => PerfTrace.Write("frame-trace", w => { w.WriteString("label", label); w.WriteString("stage", "rendered"); w.WriteNumber("requested", Math.Round(requested, 3)); }), TaskContinuationOptions.ExecuteSynchronously);
         }
-        batch.Rendered.ContinueWith(_ => completion.TrySetResult((PerfTrace.UtcNow(), false)),
+        // Processed: the render thread picked up the batch the UI thread committed (the nearest point to the
+        // R32 probe's "committed by the UI thread"). Rendered: the frame was drawn and presented.
+        var processed = 0.0;
+        batch.Processed.ContinueWith(_ => processed = PerfTrace.UtcNow(), TaskContinuationOptions.ExecuteSynchronously);
+        batch.Rendered.ContinueWith(_ => completion.TrySetResult(new Presented(PerfTrace.UtcNow(), false, processed)),
             TaskContinuationOptions.ExecuteSynchronously);
-        _ = Task.Delay(timeoutMs).ContinueWith(_ => completion.TrySetResult((PerfTrace.UtcNow(), true)));
+        _ = Task.Delay(timeoutMs).ContinueWith(_ => completion.TrySetResult(new Presented(PerfTrace.UtcNow(), true, processed)));
         return completion.Task;
     }
 }
@@ -151,7 +157,7 @@ internal static class TraceProbes
             var opened = PerfTrace.UtcNow();
             PerfTrace.Phase("window-opened");
             window.RequestAnimationFrame(_ => PerfTrace.Phase("first-animation-frame"));
-            var (utc, timedOut) = await FrameProbe.NextPresentedAsync(window);
+            var (utc, timedOut, _) = await FrameProbe.NextPresentedAsync(window);
             PerfTrace.Write("window", w =>
             {
                 w.WriteNumber("openedUtc", Math.Round(opened, 3));
@@ -162,7 +168,7 @@ internal static class TraceProbes
         window.Controller.Opened += async () =>
         {
             // Contract: the workspace frame is rendered and an input-priority callback queued after it has run.
-            var (presented, timedOut) = await FrameProbe.NextPresentedAsync(window);
+            var (presented, timedOut, _) = await FrameProbe.NextPresentedAsync(window);
             var accepted = await Dispatcher.UIThread.InvokeAsync(PerfTrace.UtcNow, DispatcherPriority.Input);
             PerfTrace.Write("usable", w =>
             {

@@ -70,6 +70,46 @@ public sealed partial class MainWindow : Window
         _busy.Tick += (_, _) => UpdateBusy();
         ConfigureChrome();
         UpdateCounts();
+        Controller.Opened += SchedulePrewarm;
+    }
+
+    /// <summary>
+    /// After the first diff has had time to show, lay out the hidden History pane once (transparent and not
+    /// hit-testable) so its templates are applied before the first switch, not during it.
+    /// </summary>
+    private void SchedulePrewarm()
+    {
+        Controller.Opened -= SchedulePrewarm;
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(400) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            PrewarmHistory();
+        };
+        timer.Start();
+    }
+
+    private void PrewarmHistory()
+    {
+        if (Controller.View == WorkspaceView.History)
+            return;
+        Control[] panes = [Get<Grid>("HistoryPane"), HistoryComparison];
+        foreach (var pane in panes)
+        {
+            pane.Opacity = 0;
+            pane.IsHitTestVisible = false;
+            pane.IsVisible = true;
+        }
+        RequestAnimationFrame(_ => Dispatcher.UIThread.Post(() =>
+        {
+            var history = Controller.View == WorkspaceView.History;
+            foreach (var pane in panes)
+            {
+                pane.IsVisible = history;
+                pane.Opacity = 1;
+                pane.IsHitTestVisible = true;
+            }
+        }, DispatcherPriority.Background));
     }
 
     public WorkspaceController Controller { get; }

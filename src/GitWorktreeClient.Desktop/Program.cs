@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using Avalonia;
+using GitWorktreeClient.Desktop.Platform;
 using GitWorktreeClient.Desktop.Shots;
+using GitWorktreeClient.Workspace.Settings;
 using GitWorktreeClient.Workspace.Diagnostics;
 
 namespace GitWorktreeClient.Desktop;
@@ -10,6 +12,10 @@ internal sealed record LaunchOptions(string? Repository, string? Bench, string? 
 internal static class Program
 {
     public static LaunchOptions Options { get; private set; } = new(null, null, null);
+
+    /// <summary>The settings store; read on a worker from the start of Main so it overlaps Avalonia setup.</summary>
+    public static SettingsStore Settings { get; private set; } = null!;
+    public static Task SettingsLoaded { get; private set; } = Task.CompletedTask;
 
     [STAThread]
     public static int Main(string[] args)
@@ -50,6 +56,8 @@ internal static class Program
         if (shots != null)
             return ShotRunner.Run(shots, repository);
 
+        Settings = new SettingsStore(SettingsLocation.Resolve());
+        SettingsLoaded = Task.Run(Settings.Load);
         try
         {
             PerfTrace.Phase("main");
@@ -71,47 +79,8 @@ internal static class Program
             // install without system fonts still starts.
             .With(new Avalonia.Media.FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
             .LogToTrace();
-        if (OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GWC_RENDER") == "software")
-            builder = builder.With(new X11PlatformOptions { RenderingMode = [X11RenderingMode.Software] });
-        // Diagnostics only: GWC_RENDER=software|angle|wgl|vulkan and GWC_COMPOSITION=winui|dcomp|lowlatency|redirection.
-        if (OperatingSystem.IsWindows() && (Environment.GetEnvironmentVariable("GWC_RENDER") is { Length: > 0 } ||
-                                           Environment.GetEnvironmentVariable("GWC_COMPOSITION") is { Length: > 0 }))
-        {
-            var options = new Win32PlatformOptions();
-            switch (Environment.GetEnvironmentVariable("GWC_RENDER"))
-            {
-                case "software": options.RenderingMode = [Win32RenderingMode.Software]; break;
-                case "angle": options.RenderingMode = [Win32RenderingMode.AngleEgl]; break;
-                case "wgl": options.RenderingMode = [Win32RenderingMode.Wgl]; break;
-                case "vulkan": options.RenderingMode = [Win32RenderingMode.Vulkan]; break;
-            }
-            switch (Environment.GetEnvironmentVariable("GWC_COMPOSITION"))
-            {
-                case "winui": options.CompositionMode = [Win32CompositionMode.WinUIComposition]; break;
-                case "dcomp": options.CompositionMode = [Win32CompositionMode.DirectComposition]; break;
-                case "lowlatency": options.CompositionMode = [Win32CompositionMode.LowLatencyDxgiSwapChain]; break;
-                case "redirection": options.CompositionMode = [Win32CompositionMode.RedirectionSurface]; break;
-            }
-            builder = builder.With(options);
-        }
-        else if (OperatingSystem.IsWindows() && PerfTrace.Enabled)
-        {
-            // Record which adapter ANGLE/D3D11 is offered (diagnostics for runs on a private desktop).
-            builder = builder.With(new Win32PlatformOptions
-            {
-                GraphicsAdapterSelectionCallback = adapters =>
-                {
-                    PerfTrace.Write("adapters", w =>
-                    {
-                        w.WriteStartArray("names");
-                        foreach (var adapter in adapters)
-                            w.WriteStringValue(adapter.Description);
-                        w.WriteEndArray();
-                    });
-                    return 0;
-                }
-            });
-        }
+        // OS-specific options (Linux software rendering, Win32 diagnostics) live in Platform/.
+        builder = PlatformBootstrap.Configure(builder);
         return builder;
     }
 }

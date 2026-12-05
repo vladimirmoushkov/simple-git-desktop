@@ -1,0 +1,56 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:input="using:GitWorktreeClient.Desktop.Input"
+             xmlns:shell="using:GitWorktreeClient.Workspace.Shell"
+             x:Class="GitWorktreeClient.Desktop.Views.StatusBar"
+             x:DataType="shell:StatusViewModel"
+             Height="24">
+  <!-- Status, 24 px, level 1: idle path, busy (after 150 ms) or error until dismissed. Owner: shell. -->
+  <DockPanel Margin="12,0,6,4">
+    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+      <Button Name="OpenFolderButton" Classes="chrome icon status" input:CommandBinder.Command="workspace.openFolder">
+        <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="14" />
+      </Button>
+      <Button Name="OpenTerminalButton" Classes="chrome icon status" input:CommandBinder.Command="workspace.openTerminal">
+        <gwc:Icon Data="{StaticResource IconTerminal}" Size="14" />
+      </Button>
+    </StackPanel>
+
+    <!-- One polite live region: assistive technology hears the busy text, errors and notices. -->
+    <Panel Name="Live" AutomationProperties.LiveSetting="Polite" AutomationProperties.Name="{Binding Announcement}">
+      <TextBlock Name="IdleText" Text="{Binding IdleText}" IsVisible="{Binding IsIdle}" FontSize="12"
+                 Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                 ToolTip.Tip="{Binding IdleText}" />
+
+      <!-- Busy: spinner, operation, determinate bar where Git reports progress, Cancel -->
+      <StackPanel Name="Busy" IsVisible="{Binding IsBusy}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <Arc Classes="spinner" Classes.spinning="{Binding IsBusy}" Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource GwcChromeAccent}"
+             StrokeThickness="1.5" VerticalAlignment="Center" IsVisible="{Binding IsBusy}">
+          <Arc.RenderTransform><RotateTransform /></Arc.RenderTransform>
+        </Arc>
+        <TextBlock Name="BusyText" Text="{Binding BusyText}" FontSize="12" Foreground="{DynamicResource GwcChromeText}"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="520" />
+        <ProgressBar Classes="status" Width="120" Height="3" MinHeight="3" Minimum="0" Maximum="100" Value="{Binding ProgressValue}"
+                     IsVisible="{Binding HasProgress}" VerticalAlignment="Center" />
+        <TextBlock Text="{Binding ProgressPercent}" IsVisible="{Binding HasProgress}" FontSize="12"
+                   Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" />
+        <Button Name="CancelButton" Classes="chrome" Height="20" MinHeight="0" Padding="8,0" FontSize="12" Content="Cancel"
+                VerticalAlignment="Center" IsVisible="{Binding CanCancel}" input:CommandBinder.Command="workspace.cancelOperation" />
+      </StackPanel>
+
+      <!-- Error: stays until dismissed or the next operation -->
+      <StackPanel Name="Error" IsVisible="{Binding IsError}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <gwc:Icon Data="{StaticResource IconError}" Size="13" Foreground="{DynamicResource GwcChromeDanger}" VerticalAlignment="Center" />
+        <TextBlock Name="ErrorText" Text="{Binding ErrorText}" FontSize="12" Foreground="{DynamicResource GwcChromeDanger}"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="640" ToolTip.Tip="{Binding ErrorTooltip}" />
+        <Button Name="DetailsButton" Classes="chrome" Height="20" MinHeight="0" Padding="8,0" FontSize="12" Content="Details"
+                VerticalAlignment="Center" input:CommandBinder.Command="workspace.showErrorDetails" />
+        <Button Name="DismissButton" Classes="chrome icon status" VerticalAlignment="Center"
+                input:CommandBinder.Command="workspace.dismissError" AutomationProperties.Name="Dismiss the error">
+          <gwc:Icon Data="{StaticResource IconClose}" Size="12" />
+        </Button>
+      </StackPanel>
+    </Panel>
+  </DockPanel>
+</UserControl>

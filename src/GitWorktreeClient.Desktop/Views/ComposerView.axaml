@@ -1,0 +1,46 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:input="using:GitWorktreeClient.Desktop.Input"
+             xmlns:shell="using:GitWorktreeClient.Workspace.Shell"
+             x:Class="GitWorktreeClient.Desktop.Views.ComposerView"
+             x:DataType="shell:ComposerViewModel">
+  <!-- Composer (docs/DESIGN.md "Sidebar"): message with the expand button in its corner, identity chip, Commit, and the
+       unpushed-commit strip. Owner: changes feature. -->
+  <Border Padding="8" BorderBrush="{DynamicResource GwcLine}" BorderThickness="0,1,0,0">
+    <StackPanel Spacing="8">
+      <Panel>
+        <TextBox Name="MessageBox" Text="{Binding Message}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64" MaxHeight="180"
+                 VerticalContentAlignment="Top" Padding="8,6,30,6" PlaceholderText="Commit message"
+                 AutomationProperties.Name="Commit message" />
+        <Button Classes="icon small" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,4,4,0"
+                input:CommandBinder.Command="changes.expandEditor">
+          <gwc:Icon Data="{StaticResource IconExpand}" Size="13" />
+        </Button>
+      </Panel>
+      <Grid ColumnDefinitions="*,Auto">
+        <Button Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" input:CommandBinder.Command="changes.chooseIdentity">
+          <StackPanel Orientation="Horizontal" Spacing="7">
+            <gwc:Icon Data="{StaticResource IconUser}" Size="18" Foreground="{DynamicResource GwcTextMuted}" />
+            <TextBlock Text="{Binding IdentityText}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            <gwc:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource GwcTextSubtle}" />
+          </StackPanel>
+        </Button>
+        <Button Name="CommitButton" Grid.Column="1" Classes="primary" MinWidth="112" Content="{Binding CommitText}"
+                input:CommandBinder.Command="changes.commit" />
+      </Grid>
+      <Border Background="{DynamicResource GwcPanelAltBg}" CornerRadius="6" Padding="8,5,4,5" IsVisible="{Binding HasPendingCommit}">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <gwc:Icon Data="{StaticResource IconArrowUp}" Size="14" Foreground="{DynamicResource GwcTextMuted}" Margin="0,0,8,0" VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <TextBlock Text="{Binding PendingCommit.Subject, FallbackValue=''}" TextTrimming="CharacterEllipsis" />
+            <TextBlock Classes="caption" Text="{Binding PendingCommit.RelativeDate, StringFormat='Not pushed · {0}', FallbackValue=''}" />
+          </StackPanel>
+          <Button Grid.Column="2" Classes="icon small" input:CommandBinder.Command="changes.undoLastCommit">
+            <gwc:Icon Data="{StaticResource IconUndo}" Size="14" />
+          </Button>
+        </Grid>
+      </Border>
+    </StackPanel>
+  </Border>
+</UserControl>

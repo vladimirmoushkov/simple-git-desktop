@@ -27,6 +27,10 @@ public sealed class Icon : Control
     public static readonly StyledProperty<double> StrokeProperty =
         AvaloniaProperty.Register<Icon, double>(nameof(Stroke), 2);
 
+    /// <summary>Resource key of the geometry (e.g. <c>IconFetch</c>), for icons that come from view-models.</summary>
+    public static readonly StyledProperty<string?> IconKeyProperty =
+        AvaloniaProperty.Register<Icon, string?>(nameof(IconKey));
+
     private Pen? _pen;
 
     static Icon()
@@ -40,6 +44,12 @@ public sealed class Icon : Control
     {
         get => GetValue(DataProperty);
         set => SetValue(DataProperty, value);
+    }
+
+    public string? IconKey
+    {
+        get => GetValue(IconKeyProperty);
+        set => SetValue(IconKeyProperty, value);
     }
 
     public IBrush? Foreground
@@ -67,6 +77,21 @@ public sealed class Icon : Control
         base.OnPropertyChanged(change);
         if (change.Property == ForegroundProperty || change.Property == StrokeProperty)
             _pen = null;
+        else if (change.Property == IconKeyProperty)
+            ResolveKey();
+    }
+
+    protected override void OnAttachedToLogicalTree(Avalonia.LogicalTree.LogicalTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToLogicalTree(e);
+        ResolveKey();
+    }
+
+    private void ResolveKey()
+    {
+        if (IconKey is { Length: > 0 } key)
+            Data = this.TryFindResource(key, out var value) && value is Geometry geometry ? geometry
+                : Application.Current?.TryFindResource(key, out var global) == true ? global as Geometry : null;
     }
 
     public override void Render(DrawingContext context)

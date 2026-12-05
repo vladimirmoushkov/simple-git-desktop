@@ -1,254 +1,40 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
         xmlns:views="using:GitWorktreeClient.Desktop.Views"
-        xmlns:wf="using:GitWorktreeClient.Workspace.Workflow"
+        xmlns:dialogs="using:GitWorktreeClient.Desktop.Views.Dialogs"
+        xmlns:shell="using:GitWorktreeClient.Workspace.Shell"
         x:Class="GitWorktreeClient.Desktop.MainWindow"
-        x:DataType="wf:WorkspaceController"
+        x:DataType="shell:ShellViewModel"
         Title="Git Worktree Client"
         Icon="avares://GitWorktreeClient.Desktop/Assets/GitWorktreeClient.ico"
         Width="1270" Height="810" MinWidth="1040" MinHeight="608"
         WindowStartupLocation="CenterScreen"
         FontFamily="{DynamicResource GwcUiFont}" FontSize="13"
         Background="{DynamicResource GwcPanelBg}" Foreground="{DynamicResource GwcText}">
-  <Window.DataTemplates>
-    <!-- File row, 26 px: name, directory in muted text, status letter -->
-    <DataTemplate DataType="wf:FileItem">
-      <Grid ColumnDefinitions="*,Auto,Auto" ToolTip.Tip="{Binding Tooltip}" Height="24">
-        <TextBlock TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
-          <Run Text="{Binding Name}" />
-          <Run Text="  " />
-          <Run Text="{Binding Directory}" FontSize="12" Foreground="{DynamicResource GwcTextMuted}" />
-        </TextBlock>
-        <TextBlock Grid.Column="2" Text="{Binding Letter}" Classes="status" Margin="6,0,2,0"
-                   Classes.added="{Binding IsAdded}" Classes.modified="{Binding IsModified}"
-                   Classes.deleted="{Binding IsDeleted}" Classes.renamed="{Binding IsRenamed}"
-                   Classes.conflict="{Binding IsConflict}"
-                   AutomationProperties.Name="{Binding StatusWord}" />
-      </Grid>
-    </DataTemplate>
-    <!-- Commit row, 44 px: subject, then short ID, author and relative date -->
-    <DataTemplate DataType="wf:CommitItem">
-      <StackPanel Margin="0,5,0,6" Spacing="2" ToolTip.Tip="{Binding Tooltip}">
-        <TextBlock Text="{Binding Subject}" TextTrimming="CharacterEllipsis" />
-        <TextBlock Classes="caption" TextTrimming="CharacterEllipsis">
-          <Run Text="{Binding ShortId}" FontFamily="{DynamicResource GwcMonoFont}" />
-          <Run Text="{Binding Byline}" />
-        </TextBlock>
-      </StackPanel>
-    </DataTemplate>
-  </Window.DataTemplates>
+  <!-- Thin host: every part is its own view with its own view-model (docs/DESIGN.md "Layout"). -->
+  <Grid Name="Root" RowDefinitions="44,24,*">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="382" MinWidth="258" MaxWidth="540" />
+      <ColumnDefinition Width="1" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
 
-  <Grid Name="Root" RowDefinitions="44,24,*" ColumnDefinitions="382,1,*">
     <!-- Level 1: title and status -->
-    <Border Name="TitleBackground" Grid.ColumnSpan="3" Grid.RowSpan="2" Background="{DynamicResource GwcChromeBg}" />
-    <Border Name="DragRegion" Grid.ColumnSpan="3" Background="Transparent" />
+    <Border Name="ChromeBand" Grid.ColumnSpan="3" Grid.RowSpan="2" Background="{DynamicResource GwcChromeBg}" />
+    <views:TitleBar Name="TitleBar" Grid.ColumnSpan="3" />
+    <views:StatusBar Name="StatusBar" Grid.Row="1" Grid.ColumnSpan="3" DataContext="{Binding Status}" />
 
-    <!-- Level 2: repository chip spans the sidebar -->
-    <Button Name="RepositoryChip" Classes="chip" Margin="8,0,7,0" VerticalAlignment="Center" HorizontalAlignment="Stretch"
-            ToolTip.Tip="Repositories" AutomationProperties.Name="Repository">
-      <Grid ColumnDefinitions="Auto,*,Auto">
-        <gwc:Icon Data="{StaticResource IconRepository}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
-        <TextBlock Name="RepositoryName" Grid.Column="1" Text="{Binding Session.RepositoryName, FallbackValue='Open a repository'}"
-                   FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="{x:Static TextTrimming.PrefixCharacterEllipsis}" />
-        <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
-      </Grid>
-    </Button>
-
-    <Grid Name="TitleRight" Grid.Column="2" ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto">
-      <Button Name="WorktreeChip" Classes="chip" Margin="8,0,0,0" MaxWidth="240" VerticalAlignment="Center"
-              ToolTip.Tip="Worktree" AutomationProperties.Name="Worktree" IsVisible="{Binding Session, Converter={x:Static ObjectConverters.IsNotNull}}">
-        <Grid ColumnDefinitions="Auto,*,Auto">
-          <gwc:Icon Data="{StaticResource IconWorktree}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
-          <TextBlock Grid.Column="1" Text="{Binding Session.WorktreeName, FallbackValue=''}" FontWeight="SemiBold" VerticalAlignment="Center"
-                     TextTrimming="{x:Static TextTrimming.PrefixCharacterEllipsis}" />
-          <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
-        </Grid>
-      </Button>
-      <Button Name="BranchChip" Grid.Column="1" Classes="chip" Margin="8,0,0,0" MaxWidth="300" VerticalAlignment="Center"
-              ToolTip.Tip="Branch" AutomationProperties.Name="Branch" IsVisible="{Binding Session, Converter={x:Static ObjectConverters.IsNotNull}}">
-        <Grid ColumnDefinitions="Auto,*,Auto">
-          <gwc:Icon Data="{StaticResource IconBranch}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
-          <TextBlock Grid.Column="1" Text="{Binding Session.BranchName, FallbackValue=''}" FontWeight="SemiBold" VerticalAlignment="Center"
-                     TextTrimming="{x:Static TextTrimming.PrefixCharacterEllipsis}" />
-          <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
-        </Grid>
-      </Button>
-
-      <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="32,0,6,0"
-                  IsVisible="{Binding Session, Converter={x:Static ObjectConverters.IsNotNull}}">
-        <Button Name="SyncButton" Classes="sync left">
-          <StackPanel Orientation="Horizontal" Spacing="6">
-            <gwc:Icon Name="SyncIcon" Data="{StaticResource IconFetch}" Size="15" />
-            <TextBlock Name="SyncVerb" Text="Fetch" VerticalAlignment="Center" />
-            <TextBlock Name="SyncCounts" FontWeight="Normal" VerticalAlignment="Center" />
-          </StackPanel>
-        </Button>
-        <Button Classes="sync right" Margin="1,0,0,0" ToolTip.Tip="Sync options" AutomationProperties.Name="Sync options">
-          <gwc:Icon Data="{StaticResource IconChevronDown}" Size="14" />
-        </Button>
-      </StackPanel>
-      <Button Grid.Column="4" Classes="chrome icon" Margin="0,0,4,0" VerticalAlignment="Center" ToolTip.Tip="Settings"
-              AutomationProperties.Name="Settings">
-        <gwc:Icon Data="{StaticResource IconSettings}" />
-      </Button>
-      <StackPanel Name="CaptionButtons" Grid.Column="5" Orientation="Horizontal">
-        <Button Name="MinimizeButton" Classes="caption" ToolTip.Tip="Minimize" AutomationProperties.Name="Minimize">
-          <Path Data="M0,5.5 H10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" Width="10" Height="10" />
-        </Button>
-        <Button Name="MaximizeButton" Classes="caption" ToolTip.Tip="Maximize" AutomationProperties.Name="Maximize">
-          <Path Data="M0.5,0.5 H9.5 V9.5 H0.5 Z" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" Width="10" Height="10" />
-        </Button>
-        <Button Name="CloseButton" Classes="caption close" ToolTip.Tip="Close" AutomationProperties.Name="Close">
-          <Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" Width="10" Height="10" />
-        </Button>
-      </StackPanel>
-    </Grid>
-
-    <!-- Status row: path while idle, progress after 150 ms, errors in ChromeDanger -->
-    <DockPanel Grid.Row="1" Grid.ColumnSpan="3" Margin="12,0,6,4">
-      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
-        <Button Classes="chrome icon status" ToolTip.Tip="Open the checkout folder" AutomationProperties.Name="Open the checkout folder">
-          <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="14" />
-        </Button>
-        <Button Classes="chrome icon status" ToolTip.Tip="Open a terminal in the checkout" AutomationProperties.Name="Open a terminal">
-          <gwc:Icon Data="{StaticResource IconTerminal}" Size="14" />
-        </Button>
-      </StackPanel>
-      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-        <ProgressBar Name="BusyBar" IsIndeterminate="True" Width="48" Height="3" MinWidth="0" IsVisible="False" VerticalAlignment="Center" />
-        <TextBlock Name="StatusText" Text="{Binding StatusText}" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}"
-                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-      </StackPanel>
-    </DockPanel>
-
-    <!-- Seam -->
+    <!-- Level 3: sidebar, seam, comparison (one pane per view so each keeps its own viewport) -->
+    <views:Sidebar Name="Sidebar" Grid.Row="2" />
     <Rectangle Grid.Row="2" Grid.Column="1" Fill="{DynamicResource GwcLine}" />
-    <GridSplitter Grid.Row="2" Grid.Column="1" Margin="-3,0" ResizeDirection="Columns" Background="Transparent" />
-
-    <!-- Level 3: sidebar -->
-    <DockPanel Grid.Row="2" Background="{DynamicResource GwcPanelBg}">
-      <Grid DockPanel.Dock="Top" Height="36" ColumnDefinitions="*,Auto">
-        <TabStrip Name="Tabs" Margin="4,0,0,0" VerticalAlignment="Bottom">
-          <TabStripItem Name="ChangesTab" AutomationProperties.Name="Changes">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <TextBlock Text="Changes" VerticalAlignment="Center" />
-              <Border Classes="badge" IsVisible="{Binding Session, Converter={x:Static ObjectConverters.IsNotNull}}">
-                <TextBlock Name="ChangesCount" />
-              </Border>
-            </StackPanel>
-          </TabStripItem>
-          <TabStripItem Name="HistoryTab" Content="History" AutomationProperties.Name="History" />
-        </TabStrip>
-        <Button Grid.Column="1" Classes="icon" Margin="0,0,6,0" VerticalAlignment="Center" ToolTip.Tip="Refresh (F5)"
-                AutomationProperties.Name="Refresh">
-          <gwc:Icon Data="{StaticResource IconRefresh}" Size="15" />
-        </Button>
-        <Rectangle Grid.ColumnSpan="2" Classes="hline" VerticalAlignment="Bottom" />
-      </Grid>
-
-      <Panel>
-        <!-- Changes -->
-        <DockPanel Name="ChangesPane">
-          <Border Name="Composer" DockPanel.Dock="Bottom" Padding="8" BorderBrush="{DynamicResource GwcLine}" BorderThickness="0,1,0,0">
-            <StackPanel Spacing="8">
-              <Panel>
-                <TextBox AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64" VerticalContentAlignment="Top" Padding="8,6,30,6"
-                         PlaceholderText="Commit message" AutomationProperties.Name="Commit message" />
-                <Button Classes="icon small" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,4,4,0"
-                        ToolTip.Tip="Expand the commit editor" AutomationProperties.Name="Expand the commit editor">
-                  <gwc:Icon Data="{StaticResource IconExpand}" Size="13" />
-                </Button>
-              </Panel>
-              <Grid ColumnDefinitions="*,Auto">
-                <Button Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" ToolTip.Tip="Commit identity">
-                  <StackPanel Orientation="Horizontal" Spacing="7">
-                    <gwc:Icon Data="{StaticResource IconUser}" Size="18" Foreground="{DynamicResource GwcTextMuted}" />
-                    <TextBlock Text="Git identity" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                    <gwc:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource GwcTextSubtle}" />
-                  </StackPanel>
-                </Button>
-                <Button Name="CommitButton" Grid.Column="1" Classes="primary" MinWidth="112" Content="Commit" IsEnabled="False"
-                        ToolTip.Tip="Stage files to commit" />
-              </Grid>
-            </StackPanel>
-          </Border>
-          <ScrollViewer HorizontalScrollBarVisibility="Disabled">
-            <StackPanel>
-              <Grid Height="28" ColumnDefinitions="Auto,Auto,*,Auto" Margin="12,4,6,0">
-                <TextBlock Classes="section" Text="Unstaged" VerticalAlignment="Center" />
-                <Border Grid.Column="1" Classes="badge" Margin="6,0,0,0"><TextBlock Name="UnstagedCount" /></Border>
-                <StackPanel Grid.Column="3" Orientation="Horizontal">
-                  <Button Classes="icon small" ToolTip.Tip="Stage all" AutomationProperties.Name="Stage all">
-                    <gwc:Icon Data="{StaticResource IconPlus}" Size="14" />
-                  </Button>
-                  <Button Classes="icon small" ToolTip.Tip="Selection" AutomationProperties.Name="Selection">
-                    <gwc:Icon Data="{StaticResource IconMore}" Size="14" />
-                  </Button>
-                </StackPanel>
-              </Grid>
-              <ListBox Name="UnstagedList" ItemsSource="{Binding Changes.Unstaged}" AutomationProperties.Name="Unstaged files" />
-              <Grid Name="StagedHeader" Height="28" ColumnDefinitions="Auto,Auto,*,Auto" Margin="12,6,6,0">
-                <TextBlock Classes="section" Text="Staged" VerticalAlignment="Center" />
-                <Border Grid.Column="1" Classes="badge" Margin="6,0,0,0"><TextBlock Name="StagedCount" /></Border>
-                <Button Grid.Column="3" Classes="icon small" ToolTip.Tip="Unstage all" AutomationProperties.Name="Unstage all">
-                  <gwc:Icon Data="{StaticResource IconMinus}" Size="14" />
-                </Button>
-              </Grid>
-              <ListBox Name="StagedList" ItemsSource="{Binding Changes.Staged}" AutomationProperties.Name="Staged files" />
-            </StackPanel>
-          </ScrollViewer>
-        </DockPanel>
-
-        <!-- History -->
-        <Grid Name="HistoryPane" IsVisible="False" RowDefinitions="Auto,*,Auto,Auto,Auto,*">
-          <TextBox Margin="8,8,8,6" PlaceholderText="Search commits by ID or message" AutomationProperties.Name="Search commits">
-            <TextBox.InnerLeftContent>
-              <gwc:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource GwcTextSubtle}" Margin="8,0,0,0" />
-            </TextBox.InnerLeftContent>
-          </TextBox>
-          <ListBox Name="CommitList" Grid.Row="1" ItemsSource="{Binding History.Commits}" AutomationProperties.Name="Commits" />
-          <Grid Grid.Row="2" Height="28" ColumnDefinitions="*,Auto" Margin="12,0,6,0">
-            <TextBlock Classes="caption" Text="{Binding History.Summary}" VerticalAlignment="Center" />
-            <StackPanel Grid.Column="1" Orientation="Horizontal">
-              <Button Classes="icon small" IsEnabled="False" ToolTip.Tip="Newer commits" AutomationProperties.Name="Newer commits">
-                <gwc:Icon Data="{StaticResource IconChevronLeft}" Size="14" />
-              </Button>
-              <Button Classes="icon small" IsEnabled="False" ToolTip.Tip="Older commits" AutomationProperties.Name="Older commits">
-                <gwc:Icon Data="{StaticResource IconChevronRight}" Size="14" />
-              </Button>
-            </StackPanel>
-          </Grid>
-          <Rectangle Grid.Row="3" Classes="hline" />
-          <StackPanel Grid.Row="4" Margin="12,8,8,6" Spacing="6">
-            <Grid ColumnDefinitions="*,Auto">
-              <StackPanel>
-                <TextBlock Text="{Binding History.SelectedCommit.Subject, FallbackValue='Select a commit'}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                <TextBlock Classes="caption">
-                  <Run Text="{Binding History.SelectedCommit.ShortId, FallbackValue=''}" FontFamily="{DynamicResource GwcMonoFont}" />
-                  <Run Text="  ·  " />
-                  <Run Text="{Binding History.FilesSummary}" />
-                </TextBlock>
-              </StackPanel>
-              <Button Grid.Column="1" Classes="icon small" VerticalAlignment="Top" ToolTip.Tip="Copy the commit ID" AutomationProperties.Name="Copy the commit ID">
-                <gwc:Icon Data="{StaticResource IconCopy}" Size="14" />
-              </Button>
-            </Grid>
-            <TextBox PlaceholderText="Filter changed files" AutomationProperties.Name="Filter changed files">
-              <TextBox.InnerLeftContent>
-                <gwc:Icon Data="{StaticResource IconFilter}" Size="14" Foreground="{DynamicResource GwcTextSubtle}" Margin="8,0,0,0" />
-              </TextBox.InnerLeftContent>
-            </TextBox>
-          </StackPanel>
-          <ListBox Name="CommitFiles" Grid.Row="5" ItemsSource="{Binding History.Files}" AutomationProperties.Name="Changed files" />
-        </Grid>
-      </Panel>
-    </DockPanel>
-
-    <!-- Level 3: comparison, one per view so each keeps its own viewport -->
-    <Panel Grid.Row="2" Grid.Column="2">
+    <GridSplitter Name="SidebarSplitter" Grid.Row="2" Grid.Column="1" Margin="-3,0" ResizeDirection="Columns"
+                  Background="Transparent" AutomationProperties.Name="Resize the sidebar" />
+    <Panel Name="ComparisonHost" Grid.Row="2" Grid.Column="2">
       <views:ComparisonPane Name="ChangesComparison" />
       <views:ComparisonPane Name="HistoryComparison" IsVisible="False" />
     </Panel>
+
+    <views:WelcomeView Name="Welcome" Grid.Row="2" Grid.ColumnSpan="3" IsVisible="{Binding ShowWelcome}" />
+    <dialogs:DialogHost Name="DialogLayer" Grid.RowSpan="3" Grid.ColumnSpan="3" />
   </Grid>
 </Window>

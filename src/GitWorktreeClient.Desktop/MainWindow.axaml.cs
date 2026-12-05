@@ -1,77 +1,217 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Chrome;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Markup.Xaml;
-using Avalonia.Media;
 using Avalonia.Threading;
+using GitWorktreeClient.Desktop.Input;
 using GitWorktreeClient.Desktop.Platform;
 using GitWorktreeClient.Desktop.Views;
+using GitWorktreeClient.Workspace.Commands;
 using GitWorktreeClient.Workspace.Comparison;
 using GitWorktreeClient.Workspace.Platform;
+using GitWorktreeClient.Workspace.Settings;
+using GitWorktreeClient.Workspace.Shell;
 using GitWorktreeClient.Workspace.Workflow;
 
 namespace GitWorktreeClient.Desktop;
 
-public sealed partial class MainWindow : Window
+/// <summary>
+/// The main window: a thin host that builds the <see cref="ShellViewModel"/>, places the views, applies the platform
+/// chrome, routes keyboard shortcuts and pane focus (F6), and keeps the comparison in step with the visible tab.
+/// </summary>
+public sealed partial class MainWindow : Window, ICommandHost
 {
-    private static readonly TimeSpan ProgressDelay = TimeSpan.FromMilliseconds(150);
-    private readonly DispatcherTimer _busy;
-    private bool _syncing;
+    private PixelPoint _normalPosition;
+    private Size _normalSize;
 
-    public MainWindow() : this(null) { }
+    /// <summary>For the XAML previewer only: a shell with throwaway settings.</summary>
+    public MainWindow() : this(PreviewSettings(), Task.CompletedTask, null, null) { }
 
-    internal MainWindow(ComparisonService? comparisons)
+    internal MainWindow(SettingsStore settings, Task settingsLoaded, ComparisonService? comparisons, ThemePreference? theme)
     {
+        var platform = PlatformServicesFactory.Create(() => this, theme ?? (settingsLoaded.IsCompleted ? settings.Current.Theme : ThemePreference.System));
+        Shell = new ShellViewModel(new AvaloniaUiDispatcher(), platform, settings, settingsLoaded, comparisons);
+        CommandBinder.Fallback = Shell.Commands;
         InitializeComponent();
         Workspace.Diagnostics.PerfTrace.Phase("window-xaml-loaded");
-        Controller = new WorkspaceController(new AvaloniaUiDispatcher(), new SystemGitDiscovery(), comparisons);
-        Controller.Prepare();
-        DataContext = Controller;
+        Shell.Workspace.Prepare();
+        DataContext = Shell;
 
-        ChangesComparison.Bind(Controller.Changes.Comparison);
-        HistoryComparison.Bind(Controller.History.Comparison);
-        ChangesComparison.OptionsChanged += () => Controller.Changes.Reveal();
-        HistoryComparison.OptionsChanged += () => Controller.History.SelectFile(Controller.History.SelectedFile);
+        TitleBar.Attach(Shell.Title, Shell.Commands);
+        Sidebar.Attach(Shell);
+        DialogLayer.Attach(Shell.Dialogs);
+        ChangesComparison.Bind(Shell.Changes.Comparison);
+        HistoryComparison.Bind(Shell.History.Comparison);
+        ChangesComparison.OptionsChanged += () => Shell.Changes.Reveal();
+        HistoryComparison.OptionsChanged += () => Shell.History.SelectFile(Shell.History.SelectedFile);
 
-        Tabs.SelectedIndex = 0;
-        Tabs.SelectionChanged += (_, _) =>
+        Sidebar.ViewSelected += view =>
         {
-            if (_syncing)
-                return;
-            var view = Tabs.SelectedIndex == 1 ? WorkspaceView.History : WorkspaceView.Changes;
             Workspace.Diagnostics.PerfTrace.Phase("tab-selected");
             ShowView(view);
-            Controller.SetView(view);
+            Shell.Workspace.SetView(view);
             Workspace.Diagnostics.PerfTrace.Phase("tab-handled");
         };
-        UnstagedList.SelectionChanged += (_, _) => OnChangeSelected(UnstagedList, StagedList);
-        StagedList.SelectionChanged += (_, _) => OnChangeSelected(StagedList, UnstagedList);
-        CommitList.SelectionChanged += (_, _) =>
+        Shell.Workspace.PropertyChanged += OnWorkspaceChanged;
+        KeyboardShortcuts.Attach(this, Shell.Commands, Shell.Dialogs);
+        AttachDesktopCommands();
+        WindowChromeAdapter.Apply(this, TitleBar.ChromeParts(ChromeBand));
+        RestoreLayout(settingsLoaded.IsCompleted ? settings.Current : null);
+        Root.ColumnDefinitions[0].PropertyChanged += (_, e) =>
         {
-            // A null selection comes from the list rebinding its items, not from the user.
-            if (!_syncing && CommitList.SelectedItem is CommitItem commit)
-                Controller.History.SelectCommit(commit);
+            if (e.Property == ColumnDefinition.WidthProperty)
+                TitleBar.SidebarWidth = Root.ColumnDefinitions[0].Width.Value;
         };
-        CommitFiles.SelectionChanged += (_, _) =>
+        PropertyChanged += (_, e) =>
         {
-            if (!_syncing && CommitFiles.SelectedItem is FileItem file)
-                Controller.History.SelectFile(file);
+            if (e.Property == WindowStateProperty || e.Property == BoundsProperty)
+                RememberNormalBounds();
         };
-
-        Controller.PropertyChanged += OnControllerChanged;
-        Controller.Changes.PropertyChanged += OnChangesChanged;
-        Controller.History.PropertyChanged += OnHistoryChanged;
-
-        _busy = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
-        _busy.Tick += (_, _) => UpdateBusy();
-        ConfigureChrome();
-        UpdateCounts();
-        Controller.Opened += SchedulePrewarm;
+        PositionChanged += (_, _) => RememberNormalBounds();
+        Closing += OnClosing;
+        Shell.Workspace.Opened += SchedulePrewarm;
     }
+
+    public ShellViewModel Shell { get; }
+
+    CommandRegistry? ICommandHost.Commands => Shell.Commands;
+
+    /// <summary>The workspace (bench driver and shots).</summary>
+    public WorkspaceController Controller => Shell.Workspace;
+
+    // Parts the bench driver drives with real input.
+    internal TabStrip Tabs => Sidebar.Tabs;
+    internal TabStripItem ChangesTab => Sidebar.ChangesTab;
+    internal TabStripItem HistoryTab => Sidebar.HistoryTab;
+    internal ListBox UnstagedList => Sidebar.Changes.UnstagedList;
+    internal ListBox CommitFiles => Sidebar.History.CommitFiles;
+
+    public ComparisonPane ActiveComparison => Shell.Workspace.View == WorkspaceView.History ? HistoryComparison : ChangesComparison;
+
+    private static SettingsStore PreviewSettings() =>
+        new(new SettingsLocation(Path.Combine(Path.GetTempPath(), "GitWorktreeClient-preview", "settings.json")));
+
+    /// <summary>Selects the History or Changes tab as a user would (the bench drives this through input).</summary>
+    public void SelectView(WorkspaceView view) => Sidebar.Tabs.SelectedIndex = view == WorkspaceView.History ? 1 : 0;
+
+    /// <summary>Switches the visible sidebar pane and comparison at once, in the same frame as the tab.</summary>
+    private void ShowView(WorkspaceView view)
+    {
+        var history = view == WorkspaceView.History;
+        Sidebar.ShowView(view);
+        ChangesComparison.IsVisible = !history;
+        HistoryComparison.IsVisible = history;
+        Shell.Commands[HistoryCommands.PreviousChange].Refresh();
+        Shell.Commands[HistoryCommands.NextChange].Refresh();
+    }
+
+    private void OnWorkspaceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(WorkspaceController.View):
+                // Ctrl+1 / Ctrl+2 change the view through the command; keep the tab and panes in step.
+                if (Sidebar.ChangesPane.IsVisible != (Shell.Workspace.View == WorkspaceView.Changes))
+                    ShowView(Shell.Workspace.View);
+                break;
+            case nameof(WorkspaceController.Session):
+                Title = Shell.Workspace.Session is { } session ? $"{session.RepositoryName} · Git Worktree Client" : "Git Worktree Client";
+                break;
+        }
+    }
+
+    // ------------------------------------------------------------------ commands that need the window
+
+    private void AttachDesktopCommands()
+    {
+        var commands = Shell.Commands;
+        commands[WorkspaceCommands.NextPane].SetHandler(_ => MovePaneFocus(1));
+        commands[WorkspaceCommands.PreviousPane].SetHandler(_ => MovePaneFocus(-1));
+        commands[HistoryCommands.PreviousChange].SetHandler(_ => ActiveComparison.PreviousChangeInDiff(),
+            _ => ActiveComparison.Position is var (current, total) && total > 0 && current > 1);
+        commands[HistoryCommands.NextChange].SetHandler(_ => ActiveComparison.NextChangeInDiff(),
+            _ => ActiveComparison.Position is var (current, total) && total > 0 && current < total);
+        foreach (var pane in new[] { ChangesComparison, HistoryComparison })
+            pane.PositionChanged += () =>
+            {
+                if (pane.IsVisible)
+                {
+                    commands[HistoryCommands.PreviousChange].Refresh();
+                    commands[HistoryCommands.NextChange].Refresh();
+                }
+            };
+    }
+
+    /// <summary>F6 / Shift+F6: title → sidebar → comparison (or the welcome actions when nothing is open).</summary>
+    private void MovePaneFocus(int direction)
+    {
+        Control[] panes = Shell.ShowWelcome
+            ? [TitleBar.FocusTarget, Welcome.FocusTarget]
+            : [TitleBar.FocusTarget, Sidebar.FocusTarget, ActiveComparison.Diff];
+        var containers = Shell.ShowWelcome
+            ? new Control[] { TitleBar, Welcome }
+            : [TitleBar, Sidebar, ActiveComparison];
+        var current = Array.FindIndex(containers, pane => pane.IsKeyboardFocusWithin);
+        var next = current < 0 ? (direction > 0 ? 0 : panes.Length - 1) : (current + direction + panes.Length) % panes.Length;
+        for (var attempt = 0; attempt < panes.Length; attempt++)
+        {
+            var target = panes[(next + attempt * direction + panes.Length * 2) % panes.Length];
+            if (target.IsEffectivelyVisible && target.IsEffectivelyEnabled && target.Focus(NavigationMethod.Tab))
+                return;
+        }
+    }
+
+    // ------------------------------------------------------------------ layout persistence
+
+    private void RestoreLayout(AppSettings? settings)
+    {
+        if (settings?.SidebarWidth is { } width)
+        {
+            var clamped = Math.Clamp(width, 258, 540);
+            Root.ColumnDefinitions[0].Width = new GridLength(clamped);
+            TitleBar.SidebarWidth = clamped;
+        }
+        if (settings?.Window is not { } placement || placement.Width < MinWidth || placement.Height < MinHeight)
+            return;
+        var position = new PixelPoint((int)placement.X, (int)placement.Y);
+        var visible = Screens.All.Any(screen => screen.WorkingArea.Contains(position + new PixelPoint(40, 20)));
+        if (!visible)
+            return;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Position = position;
+        Width = placement.Width;
+        Height = placement.Height;
+        if (placement.Maximized)
+            WindowState = WindowState.Maximized;
+    }
+
+    private void RememberNormalBounds()
+    {
+        if (WindowState != WindowState.Normal)
+            return;
+        _normalPosition = Position;
+        _normalSize = new Size(Width, Height);
+    }
+
+    private void OnClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (Shell.Operations.IsWriting && !e.IsProgrammatic)
+        {
+            // Closing during a write would abandon it half-way (R32 refuses too).
+            e.Cancel = true;
+            Shell.Operations.ShowNotice("A Git operation is running. Close the window once it finishes.");
+            return;
+        }
+        if (_normalSize.Width >= MinWidth)
+            Shell.SaveLayout(new WindowPlacement(_normalPosition.X, _normalPosition.Y, _normalSize.Width, _normalSize.Height,
+                WindowState == WindowState.Maximized), Root.ColumnDefinitions[0].Width.Value);
+        // The write runs on a worker; wait briefly so the last change is on disk before the process ends.
+        Shell.Settings.FlushAsync().Wait(TimeSpan.FromSeconds(2));
+    }
+
+    // ------------------------------------------------------------------ History pre-layout at idle
 
     /// <summary>
     /// After the first diff has had time to show, lay out the hidden History pane once (transparent and not
@@ -79,7 +219,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void SchedulePrewarm()
     {
-        Controller.Opened -= SchedulePrewarm;
+        Shell.Workspace.Opened -= SchedulePrewarm;
         var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(400) };
         timer.Tick += (_, _) =>
         {
@@ -91,9 +231,9 @@ public sealed partial class MainWindow : Window
 
     private void PrewarmHistory()
     {
-        if (Controller.View == WorkspaceView.History)
+        if (Shell.Workspace.View == WorkspaceView.History)
             return;
-        Control[] panes = [Get<Grid>("HistoryPane"), HistoryComparison];
+        Control[] panes = [Sidebar.History, HistoryComparison];
         foreach (var pane in panes)
         {
             pane.Opacity = 0;
@@ -102,7 +242,7 @@ public sealed partial class MainWindow : Window
         }
         RequestAnimationFrame(_ => Dispatcher.UIThread.Post(() =>
         {
-            var history = Controller.View == WorkspaceView.History;
+            var history = Shell.Workspace.View == WorkspaceView.History;
             foreach (var pane in panes)
             {
                 pane.IsVisible = history;
@@ -110,182 +250,5 @@ public sealed partial class MainWindow : Window
                 pane.IsHitTestVisible = true;
             }
         }, DispatcherPriority.Background));
-    }
-
-    public WorkspaceController Controller { get; }
-
-    public ComparisonPane ActiveComparison => Controller.View == WorkspaceView.History ? HistoryComparison : ChangesComparison;
-
-    private T Get<T>(string name) where T : Control => this.FindControl<T>(name)!;
-
-    /// <summary>Switches the visible sidebar pane and comparison at once, in the same frame as the tab.</summary>
-    private void ShowView(WorkspaceView view)
-    {
-        var history = view == WorkspaceView.History;
-        Get<DockPanel>("ChangesPane").IsVisible = !history;
-        Get<Grid>("HistoryPane").IsVisible = history;
-        ChangesComparison.IsVisible = !history;
-        HistoryComparison.IsVisible = history;
-    }
-
-    private void OnChangeSelected(ListBox list, ListBox other)
-    {
-        if (_syncing)
-            return;
-        if (list.SelectedItem is FileItem item)
-        {
-            _syncing = true;
-            other.SelectedItem = null;
-            _syncing = false;
-            Controller.Changes.Select(item);
-        }
-    }
-
-    private void OnControllerChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        switch (e.PropertyName)
-        {
-            case nameof(WorkspaceController.Session):
-                UpdateSync();
-                UpdateCounts();
-                if (Controller.Session is { } session)
-                    Title = $"{session.RepositoryName} · Git Worktree Client";
-                break;
-            case nameof(WorkspaceController.IsOpening):
-                UpdateBusy();
-                break;
-            case nameof(WorkspaceController.Error):
-                Get<TextBlock>("StatusText").Foreground = Controller.Error != null
-                    ? (IBrush)this.FindResource(ActualThemeVariant, "GwcChromeDanger")!
-                    : (IBrush)this.FindResource(ActualThemeVariant, "GwcChromeMuted")!;
-                break;
-        }
-    }
-
-    private void OnChangesChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName is nameof(ChangesWorkflow.Unstaged) or nameof(ChangesWorkflow.Staged))
-            UpdateCounts();
-        if (e.PropertyName == nameof(ChangesWorkflow.Selected))
-        {
-            var selected = Controller.Changes.Selected;
-            _syncing = true;
-            try
-            {
-                UnstagedList.SelectedItem = selected is { Staged: false } ? selected : null;
-                StagedList.SelectedItem = selected is { Staged: true } ? selected : null;
-            }
-            finally { _syncing = false; }
-        }
-    }
-
-    private void OnHistoryChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        _syncing = true;
-        try
-        {
-            switch (e.PropertyName)
-            {
-                case nameof(HistoryWorkflow.SelectedCommit):
-                    CommitList.SelectedItem = Controller.History.SelectedCommit;
-                    break;
-                case nameof(HistoryWorkflow.SelectedFile):
-                    CommitFiles.SelectedItem = Controller.History.SelectedFile;
-                    break;
-                case nameof(HistoryWorkflow.IsLoadingCommits):
-                case nameof(HistoryWorkflow.IsLoadingFiles):
-                    UpdateBusy();
-                    break;
-            }
-        }
-        finally { _syncing = false; }
-    }
-
-    private void UpdateCounts()
-    {
-        var changes = Controller.Changes;
-        Get<TextBlock>("ChangesCount").Text = changes.Count.ToString("N0");
-        Get<TextBlock>("UnstagedCount").Text = changes.Unstaged.Count.ToString("N0");
-        Get<TextBlock>("StagedCount").Text = changes.Staged.Count.ToString("N0");
-        var hasStaged = changes.Staged.Count > 0;
-        Get<Grid>("StagedHeader").IsVisible = hasStaged;
-        StagedList.IsVisible = hasStaged;
-        var commit = Get<Button>("CommitButton");
-        commit.Content = hasStaged ? $"Commit {changes.Staged.Count:N0} file{(changes.Staged.Count == 1 ? "" : "s")}" : "Commit";
-    }
-
-    private void UpdateSync()
-    {
-        var status = Controller.Session?.Status;
-        var (verb, icon, counts) = status switch
-        {
-            null => ("Fetch", "IconFetch", ""),
-            { Upstream: null, Branch: not null } => ("Publish", "IconPublish", ""),
-            { Behind: > 0 } s => ("Pull", "IconPull", s.Ahead > 0 ? $"↑{s.Ahead} ↓{s.Behind}" : $"↓{s.Behind}"),
-            { Ahead: > 0 } s => ("Push", "IconPush", $"↑{s.Ahead}"),
-            _ => ("Fetch", "IconFetch", "")
-        };
-        Get<TextBlock>("SyncVerb").Text = verb;
-        Get<TextBlock>("SyncCounts").Text = counts;
-        Get<Controls.Icon>("SyncIcon").Data = (Geometry)this.FindResource(icon)!;
-        ToolTip.SetTip(Get<Button>("SyncButton"), status?.Upstream is { } upstream ? $"{verb} · {upstream}" : verb);
-    }
-
-    /// <summary>The status-row progress bar appears only after an operation has run for 150 ms.</summary>
-    private void UpdateBusy()
-    {
-        var busy = Controller.IsOpening || Controller.History.IsLoadingCommits || Controller.History.IsLoadingFiles;
-        var bar = Get<ProgressBar>("BusyBar");
-        if (!busy)
-        {
-            _busy.Stop();
-            bar.IsVisible = false;
-            return;
-        }
-        var since = Controller.IsOpening ? Controller.ActivitySince : Stopwatch.GetTimestamp();
-        if (Stopwatch.GetElapsedTime(since) >= ProgressDelay || bar.IsVisible)
-            bar.IsVisible = true;
-        else if (!_busy.IsEnabled)
-            _busy.Start();
-    }
-
-    /// <summary>Selects the History or Changes tab as a user would (the bench drives this through input).</summary>
-    public void SelectView(WorkspaceView view) => Tabs.SelectedIndex = view == WorkspaceView.History ? 1 : 0;
-
-    private void ConfigureChrome()
-    {
-        var chrome = WindowChrome.Current;
-        var caption = Get<StackPanel>("CaptionButtons");
-        var drag = Get<Border>("DragRegion");
-        if (chrome.Kind == ChromeKind.SystemFrame)
-        {
-            caption.IsVisible = false;
-            return;
-        }
-
-        ExtendClientAreaToDecorationsHint = true;
-        ExtendClientAreaTitleBarHeightHint = 44;
-        if (chrome.Kind == ChromeKind.NativeLeft)
-        {
-            // macOS: native traffic lights at the left; the repository chip starts after them.
-            WindowDecorations = WindowDecorations.Full;
-            caption.IsVisible = false;
-            Get<Button>("RepositoryChip").Margin = new Thickness(chrome.LeadingInset, 0, 7, 0);
-        }
-        else
-        {
-            // Windows (and Linux with client decorations): our own 46 x 44 buttons. The roles give the
-            // platform non-client hit-testing, so snap layouts work on the maximize button.
-            WindowDecorations = WindowDecorations.BorderOnly;
-            WindowDecorationProperties.SetElementRole(Get<Button>("MinimizeButton"), WindowDecorationsElementRole.MinimizeButton);
-            WindowDecorationProperties.SetElementRole(Get<Button>("MaximizeButton"), WindowDecorationsElementRole.MaximizeButton);
-            WindowDecorationProperties.SetElementRole(Get<Button>("CloseButton"), WindowDecorationsElementRole.CloseButton);
-            Get<Button>("MinimizeButton").Click += (_, _) => WindowState = WindowState.Minimized;
-            Get<Button>("MaximizeButton").Click += (_, _) =>
-                WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-            Get<Button>("CloseButton").Click += (_, _) => Close();
-        }
-        WindowDecorationProperties.SetElementRole(drag, WindowDecorationsElementRole.TitleBar);
-        WindowDecorationProperties.SetElementRole(Get<Border>("TitleBackground"), WindowDecorationsElementRole.TitleBar);
     }
 }

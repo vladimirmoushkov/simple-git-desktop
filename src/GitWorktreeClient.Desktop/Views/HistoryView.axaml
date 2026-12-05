@@ -1,0 +1,82 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:input="using:GitWorktreeClient.Desktop.Input"
+             xmlns:wf="using:GitWorktreeClient.Workspace.Workflow"
+             x:Class="GitWorktreeClient.Desktop.Views.HistoryView"
+             x:DataType="wf:HistoryWorkflow">
+  <!-- History (docs/DESIGN.md "Sidebar"): search, commit list, range and pages, then the changed-files pane.
+       Owner: history feature. -->
+  <UserControl.DataTemplates>
+    <!-- Commit row, 44 px: subject, then short ID, author and relative date (absolute date in its tooltip) -->
+    <DataTemplate DataType="wf:CommitItem">
+      <StackPanel Margin="0,5,0,6" Spacing="2" ToolTip.Tip="{Binding Tooltip}">
+        <TextBlock Text="{Binding Subject}" TextTrimming="CharacterEllipsis" />
+        <StackPanel Orientation="Horizontal">
+          <TextBlock Classes="caption" Text="{Binding ShortId}" FontFamily="{DynamicResource GwcMonoFont}" />
+          <TextBlock Classes="caption" Text="{Binding AuthorPart}" TextTrimming="CharacterEllipsis" MaxWidth="180" />
+          <gwc:RelativeTime Timestamp="{Binding When}" Classes="caption" />
+        </StackPanel>
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="wf:FileItem">
+      <Grid ColumnDefinitions="*,Auto" Height="24" ToolTip.Tip="{Binding Tooltip}">
+        <gwc:PathLabel Path="{Binding Path}" VerticalAlignment="Center" />
+        <TextBlock Grid.Column="1" Text="{Binding Letter}" Classes="status" Margin="6,0,2,0"
+                   Classes.added="{Binding IsAdded}" Classes.modified="{Binding IsModified}"
+                   Classes.deleted="{Binding IsDeleted}" Classes.renamed="{Binding IsRenamed}"
+                   Classes.conflict="{Binding IsConflict}"
+                   AutomationProperties.Name="{Binding StatusWord}" />
+      </Grid>
+    </DataTemplate>
+  </UserControl.DataTemplates>
+
+  <Grid RowDefinitions="Auto,*,Auto,Auto,Auto,*">
+    <TextBox Name="SearchBox" Margin="8,8,8,6" PlaceholderText="Search commits by ID or message" AutomationProperties.Name="Search commits"
+             IsEnabled="False" ToolTip.Tip="Search: not available yet" ToolTip.ShowOnDisabled="True">
+      <TextBox.InnerLeftContent>
+        <gwc:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource GwcTextSubtle}" Margin="8,0,0,0" />
+      </TextBox.InnerLeftContent>
+    </TextBox>
+    <Panel Grid.Row="1">
+      <ListBox Name="CommitList" ItemsSource="{Binding Commits}" AutomationProperties.Name="Commits" />
+      <gwc:EmptyState DataContext="{Binding CommitsState}" />
+    </Panel>
+    <Grid Grid.Row="2" Height="28" ColumnDefinitions="*,Auto" Margin="12,0,6,0">
+      <TextBlock Classes="caption" Text="{Binding Summary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+      <StackPanel Grid.Column="1" Orientation="Horizontal">
+        <Button Classes="icon small" input:CommandBinder.Command="history.newer">
+          <gwc:Icon Data="{StaticResource IconChevronLeft}" Size="14" />
+        </Button>
+        <Button Classes="icon small" input:CommandBinder.Command="history.older">
+          <gwc:Icon Data="{StaticResource IconChevronRight}" Size="14" />
+        </Button>
+      </StackPanel>
+    </Grid>
+    <Rectangle Grid.Row="3" Classes="hline" />
+    <StackPanel Grid.Row="4" Margin="12,8,8,6" Spacing="6">
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel>
+          <TextBlock Text="{Binding SelectedCommit.Subject, FallbackValue='Select a commit'}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+          <TextBlock Classes="caption">
+            <Run Text="{Binding SelectedCommit.ShortId, FallbackValue=''}" FontFamily="{DynamicResource GwcMonoFont}" />
+            <Run Text="  ·  " />
+            <Run Text="{Binding FilesSummary}" />
+          </TextBlock>
+        </StackPanel>
+        <Button Grid.Column="1" Classes="icon small" VerticalAlignment="Top" input:CommandBinder.Command="history.copyCommitId">
+          <gwc:Icon Data="{StaticResource IconCopy}" Size="14" />
+        </Button>
+      </Grid>
+      <TextBox Name="FileFilterBox" Text="{Binding FileFilter}" PlaceholderText="Filter changed files" AutomationProperties.Name="Filter changed files">
+        <TextBox.InnerLeftContent>
+          <gwc:Icon Data="{StaticResource IconFilter}" Size="14" Foreground="{DynamicResource GwcTextSubtle}" Margin="8,0,0,0" />
+        </TextBox.InnerLeftContent>
+      </TextBox>
+    </StackPanel>
+    <Panel Grid.Row="5">
+      <ListBox Name="CommitFiles" ItemsSource="{Binding VisibleFiles}" AutomationProperties.Name="Changed files" />
+      <gwc:EmptyState DataContext="{Binding FilesState}" />
+    </Panel>
+  </Grid>
+</UserControl>

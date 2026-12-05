@@ -11,20 +11,32 @@ using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Dialogs;
+using GitWorktreeClient.Workspace.Operations;
+using GitWorktreeClient.Workspace.Platform;
+using GitWorktreeClient.Workspace.Selectors;
+using GitWorktreeClient.Workspace.Settings;
 using GitWorktreeClient.Workspace.Workflow;
 
 namespace GitWorktreeClient.Desktop.Shots;
 
 /// <summary>
 /// <c>--shots &lt;dir&gt; [--repo &lt;path&gt;]</c>: renders the real main window with real repository data through
-/// Avalonia.Headless (Skia) for design review: light and dark, 1040×608 and 1270×810, scale 1.0/1.5/2.0,
-/// Changes and History. Each window is rendered at each scale with <see cref="RenderTargetBitmap"/> at
-/// 96 × scale DPI, so layout is in device-independent pixels exactly as on a scaled display.
+/// Avalonia.Headless (Skia) for design review, in light and dark:
+/// <list type="bullet">
+/// <item>Changes and History at 1040×608 (the minimum window) and 1270×810, scale 1.0, 1.5 and 2.0;</item>
+/// <item>at 1270×810 and at the minimum size, scale 1.0 and 1.5: each selector flyout open, the sync menu, the status
+/// row busy and with an error, a confirmation dialog, the form dialog base, a message with details, and the welcome
+/// state;</item>
+/// <item>an icon contact sheet.</item>
+/// </list>
+/// Settings go to a throwaway file, so the user's settings are never read or written.
 /// </summary>
 internal static class ShotRunner
 {
     private static readonly (int Width, int Height)[] Sizes = [(1040, 608), (1270, 810)];
     private static readonly double[] Scales = [1.0, 1.5, 2.0];
+    private static readonly double[] StateScales = [1.0, 1.5];
 
     public static int Run(string directory, string? repository)
     {
@@ -38,54 +50,204 @@ internal static class ShotRunner
             .WithInterFont()
             .SetupWithoutStarting();
 
+        var settingsDirectory = Path.Combine(Path.GetTempPath(), $"gwc-shots-{Environment.ProcessId}");
         // One comparison cache for every window: the second and later windows reuse completed comparisons.
         var comparisons = new ComparisonService();
         var written = 0;
-        foreach (var (variant, theme) in new[] { (ThemeVariant.Light, "light"), (ThemeVariant.Dark, "dark") })
+        try
         {
-            Application.Current!.RequestedThemeVariant = variant;
-            foreach (var (width, height) in Sizes)
+            foreach (var (variant, theme, preference) in new[]
+                     {
+                         (ThemeVariant.Light, "light", ThemePreference.Light), (ThemeVariant.Dark, "dark", ThemePreference.Dark)
+                     })
             {
-                var window = new MainWindow(comparisons) { Width = width, Height = height };
-                window.Show();
-                window.Controller.Open(repository);
-                Pump(() => window.Controller.Session != null || window.Controller.Error != null, 30_000);
-                if (window.Controller.Error is { } error)
+                Application.Current!.RequestedThemeVariant = variant;
+                foreach (var (width, height) in Sizes)
                 {
-                    Console.Error.WriteLine($"Unable to open {repository}: {error}");
-                    return 1;
-                }
-                foreach (var view in new[] { WorkspaceView.Changes, WorkspaceView.History })
-                {
-                    if (view == WorkspaceView.History)
-                        window.SelectView(WorkspaceView.History);
-                    var pane = view == WorkspaceView.History ? window.HistoryComparison : window.ChangesComparison;
-                    var workflow = view == WorkspaceView.History ? window.Controller.History.Comparison : window.Controller.Changes.Comparison;
-                    Pump(() => workflow.Document is { Status: not ComparisonStatus.Loading } || workflow.Request == null && !workflow.IsLoading
-                        && (view == WorkspaceView.Changes || !window.Controller.History.IsLoadingCommits && !window.Controller.History.IsLoadingFiles), 60_000);
-                    // Let syntax colors for the visible range land.
-                    WaitForTokens(pane.Diff.Document);
-                    Pump(() => false, 120);
-                    foreach (var scale in Scales)
+                    var window = OpenWindow(settingsDirectory, preference, comparisons, width, height, repository);
+                    if (window == null)
+                        return 1;
+                    foreach (var view in new[] { WorkspaceView.Changes, WorkspaceView.History })
                     {
-                        // The compositor path a live window uses: scale the headless window and capture its frame.
-                        window.SetRenderScaling(scale);
-                        Pump(() => false, 60);
-                        using var bitmap = window.CaptureRenderedFrame() ?? throw new InvalidOperationException("No frame was rendered.");
-                        var file = Path.Combine(directory, $"{view.ToString().ToLowerInvariant()}-{theme}-{width}x{height}@{scale:0.0}x.png");
-                        bitmap.Save(file);
-                        written++;
-                        Console.WriteLine(file);
+                        if (view == WorkspaceView.History)
+                            window.SelectView(WorkspaceView.History);
+                        WaitForView(window, view);
+                        foreach (var scale in Scales)
+                            written += Capture(window, directory, $"{view.ToString().ToLowerInvariant()}-{theme}-{width}x{height}", scale);
                     }
+                    window.SelectView(WorkspaceView.Changes);
+                    WaitForView(window, WorkspaceView.Changes);
+                    written += States(window, directory, theme, width, height);
+                    Close(window);
+
+                    var welcome = OpenWindow(settingsDirectory, preference, comparisons, width, height, null)!;
+                    Pump(() => welcome.Shell.ShowWelcome, 5_000);
+                    foreach (var scale in StateScales)
+                        written += Capture(welcome, directory, $"welcome-{theme}-{width}x{height}", scale);
+                    Close(welcome);
                 }
-                window.SetRenderScaling(1);
-                window.Close();
-                Pump(() => false, 20);
+                written += WriteIconSheet(directory, theme);
             }
-            written += WriteIconSheet(directory, theme);
+        }
+        finally
+        {
+            try { Directory.Delete(settingsDirectory, recursive: true); }
+            catch (IOException) { }
         }
         Console.WriteLine($"{written} screenshots in {clock.Elapsed.TotalSeconds:0.0} s");
         return 0;
+    }
+
+    private static MainWindow? OpenWindow(string settingsDirectory, ThemePreference theme, ComparisonService comparisons,
+        int width, int height, string? repository)
+    {
+        // A fresh throwaway settings file per window: no recent entries, the theme forced for this render.
+        var file = Path.Combine(settingsDirectory, $"{Guid.NewGuid():N}.json");
+        var settings = new SettingsStore(new SettingsLocation(file));
+        settings.Load();
+        settings.Update(s => s.Theme = theme);
+        var window = new MainWindow(settings, Task.CompletedTask, comparisons, theme) { Width = width, Height = height };
+        window.Show();
+        window.Shell.Start(repository);
+        if (repository == null)
+            return window;
+        Pump(() => window.Controller.Session != null || window.Shell.Operations.Error != null, 30_000);
+        if (window.Shell.Operations.Error is { } error && window.Controller.Session == null)
+        {
+            Console.Error.WriteLine($"Unable to open {repository}: {error.Summary}");
+            return null;
+        }
+        return window;
+    }
+
+    private static void WaitForView(MainWindow window, WorkspaceView view)
+    {
+        var pane = view == WorkspaceView.History ? window.HistoryComparison : window.ChangesComparison;
+        var workflow = view == WorkspaceView.History ? window.Controller.History.Comparison : window.Controller.Changes.Comparison;
+        Pump(() => workflow.Document is { Status: not ComparisonStatus.Loading } || workflow.Request == null && !workflow.IsLoading
+            && (view == WorkspaceView.Changes || !window.Controller.History.IsLoadingCommits && !window.Controller.History.IsLoadingFiles), 60_000);
+        // Let syntax colors for the visible range land.
+        WaitForTokens(pane.Diff.Document);
+        Pump(() => false, 120);
+    }
+
+    /// <summary>The designed states on top of the Changes view.</summary>
+    private static int States(MainWindow window, string directory, string theme, int width, int height)
+    {
+        var shell = window.Shell;
+        var suffix = $"{theme}-{width}x{height}";
+        var count = 0;
+
+        // Selector flyouts: open each, wait for its rows.
+        var title = window.TitleBar;
+        foreach (var (name, flyout, selector) in new (string, Controls.SelectorFlyout?, ISelector)[]
+                 {
+                     ("repository", title.RepositoryFlyout, shell.Title.Repositories),
+                     ("worktree", title.WorktreeFlyout, shell.Title.Worktrees),
+                     ("branch", title.BranchFlyout, shell.Title.Branches)
+                 })
+        {
+            flyout!.Show();
+            Pump(() => selector.IsOpen && selector.VisibleItems.Count > 0, 15_000);
+            Pump(() => false, 150);
+            foreach (var scale in StateScales)
+                count += Capture(window, directory, $"flyout-{name}-{suffix}", scale);
+            flyout.Hide();
+            Pump(() => false, 80);
+        }
+
+        // Sync menu.
+        title.ShowSyncMenu();
+        Pump(() => false, 200);
+        foreach (var scale in StateScales)
+            count += Capture(window, directory, $"sync-menu-{suffix}", scale);
+        title.SyncMenu?.Hide();
+        Pump(() => false, 80);
+
+        // Status row busy (after the 150 ms delay), with determinate progress and Cancel.
+        var operation = shell.Operations.Start("Fetching origin · receiving objects", OperationOptions.Write);
+        operation.Report(progress: 0.42);
+        Pump(() => shell.Operations.IsProgressVisible, 2_000);
+        Pump(() => false, 120);
+        foreach (var scale in StateScales)
+            count += Capture(window, directory, $"status-busy-{suffix}", scale);
+        operation.Complete();
+
+        // Status row error with Details.
+        shell.Operations.ReportError(OperationError.FromText(
+            "Push was rejected because origin has commits you do not have.\n" +
+            "To github.com:example/orchard.git\n ! [rejected]        feature/redirect-table -> feature/redirect-table (fetch first)\n" +
+            "error: failed to push some refs to 'github.com:example/orchard.git'\n" +
+            "hint: Updates were rejected because the remote contains work that you do not have locally.", "Push"));
+        Pump(() => false, 120);
+        foreach (var scale in StateScales)
+            count += Capture(window, directory, $"status-error-{suffix}", scale);
+
+        // Message dialog with its details expanded (the error's Details button).
+        _ = shell.ShowErrorDetailsAsync();
+        if (shell.Dialogs.Current is MessageDialog details)
+            details.ShowDetails = true;
+        Pump(() => false, 150);
+        foreach (var scale in StateScales)
+            count += Capture(window, directory, $"dialog-details-{suffix}", scale);
+        shell.Dialogs.Current?.Cancel();
+        shell.Operations.DismissError();
+
+        // Destructive confirmation naming the exact target.
+        var checkout = shell.Workspace.Session?.CheckoutPath ?? @"C:\dev\orchard";
+        var worktree = Path.Combine(Path.GetDirectoryName(checkout) ?? checkout, "worktrees", "orchard-hotfix");
+        _ = shell.Dialogs.ConfirmAsync("Delete worktree orchard-hotfix?",
+            "The folder and every file in it are removed. Commits on its branch stay in the repository.",
+            worktree, "Delete worktree", destructive: true);
+        Pump(() => false, 150);
+        foreach (var scale in StateScales)
+            count += Capture(window, directory, $"dialog-confirm-{suffix}", scale);
+        shell.Dialogs.Current?.Cancel();
+
+        // The form dialog base, filled the way the New worktree dialog will be.
+        var branch = shell.Workspace.Session?.BranchName ?? "main";
+        _ = shell.Dialogs.ShowAsync(new SampleWorktreeDialog(shell.Workspace.Session?.RepositoryName ?? "orchard", branch,
+            Path.Combine(Path.GetDirectoryName(checkout) ?? checkout, "worktrees", $"{shell.Workspace.Session?.RepositoryName ?? "orchard"}-redirect-cleanup")));
+        Pump(() => false, 150);
+        foreach (var scale in StateScales)
+            count += Capture(window, directory, $"dialog-form-{suffix}", scale);
+        shell.Dialogs.Current?.Cancel();
+        Pump(() => false, 80);
+        return count;
+    }
+
+    /// <summary>A form dialog built only from the generic fields (what a feature agent writes).</summary>
+    private sealed class SampleWorktreeDialog : FormDialog
+    {
+        public SampleWorktreeDialog(string repository, string branch, string folder) : base("New worktree")
+        {
+            Subtitle = $"A second checkout of {repository} on its own branch.";
+            PrimaryText = "Create worktree";
+            Add(new TextField("Branch", "feature/redirect-cleanup", required: true));
+            Add(new ChoiceField("Start from", [branch, "main"]));
+            Add(new PathField("Folder", PathPickMode.Folder, folder, required: true) { Hint = "The folder is created. It must not exist yet." });
+            Add(new CheckField("Lock the worktree after creating it"));
+        }
+    }
+
+    private static int Capture(MainWindow window, string directory, string name, double scale)
+    {
+        // The compositor path a live window uses: scale the headless window and capture its frame.
+        window.SetRenderScaling(scale);
+        Pump(() => false, 60);
+        using var bitmap = window.CaptureRenderedFrame() ?? throw new InvalidOperationException("No frame was rendered.");
+        var file = Path.Combine(directory, $"{name}@{scale:0.0}x.png");
+        bitmap.Save(file);
+        Console.WriteLine(file);
+        window.SetRenderScaling(1);
+        return 1;
+    }
+
+    private static void Close(Window window)
+    {
+        window.SetRenderScaling(1);
+        window.Close();
+        Pump(() => false, 20);
     }
 
     /// <summary>

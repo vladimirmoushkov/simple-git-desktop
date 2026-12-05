@@ -1,0 +1,66 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:input="using:GitWorktreeClient.Desktop.Input"
+             xmlns:wf="using:GitWorktreeClient.Workspace.Workflow"
+             x:Class="GitWorktreeClient.Desktop.Views.ChangesView"
+             x:DataType="wf:ChangesWorkflow">
+  <!-- Changes lists (docs/DESIGN.md "Sidebar"). Owner: changes feature. Each list virtualizes; SectionsPanel keeps
+       them in one column. -->
+  <UserControl.DataTemplates>
+    <DataTemplate DataType="wf:FileItem">
+      <Grid ColumnDefinitions="*,Auto,Auto" Height="24" ToolTip.Tip="{Binding Tooltip}">
+        <gwc:PathLabel Path="{Binding Path}" VerticalAlignment="Center" />
+        <Button Grid.Column="1" Classes="icon small row-actions stage" Margin="4,0,2,0" CommandParameter="{Binding}"
+                input:CommandBinder.Command="changes.stageFile" IsVisible="{Binding !Staged}">
+          <gwc:Icon Data="{StaticResource IconPlus}" Size="14" />
+        </Button>
+        <Button Grid.Column="1" Classes="icon small row-actions unstage" Margin="4,0,2,0" CommandParameter="{Binding}"
+                input:CommandBinder.Command="changes.unstageFile" IsVisible="{Binding Staged}">
+          <gwc:Icon Data="{StaticResource IconMinus}" Size="14" />
+        </Button>
+        <TextBlock Grid.Column="2" Text="{Binding Letter}" Classes="status" Margin="6,0,2,0"
+                   Classes.added="{Binding IsAdded}" Classes.modified="{Binding IsModified}"
+                   Classes.deleted="{Binding IsDeleted}" Classes.renamed="{Binding IsRenamed}"
+                   Classes.conflict="{Binding IsConflict}"
+                   AutomationProperties.Name="{Binding StatusWord}" />
+      </Grid>
+    </DataTemplate>
+  </UserControl.DataTemplates>
+
+  <Panel>
+    <gwc:SectionsPanel Name="Sections">
+      <Grid Name="UnstagedHeader" Height="28" ColumnDefinitions="Auto,Auto,*,Auto" Margin="12,4,6,0" IsVisible="{Binding HasUnstaged}">
+        <TextBlock Classes="section" Text="Unstaged" VerticalAlignment="Center" />
+        <Border Grid.Column="1" Classes="badge" Margin="6,0,0,0"><TextBlock Text="{Binding Unstaged.Count}" /></Border>
+        <StackPanel Grid.Column="3" Orientation="Horizontal">
+          <Button Classes="icon small" input:CommandBinder.Command="changes.stageAll">
+            <gwc:Icon Data="{StaticResource IconPlus}" Size="14" />
+          </Button>
+          <Button Name="SelectionMenuButton" Classes="icon small" ToolTip.Tip="Selection" AutomationProperties.Name="Selection">
+            <gwc:Icon Data="{StaticResource IconMore}" Size="14" />
+            <Button.Flyout>
+              <MenuFlyout Placement="BottomEdgeAlignedRight">
+                <MenuItem input:CommandBinder.Command="changes.selectAll" />
+                <MenuItem input:CommandBinder.Command="changes.clearSelection" />
+                <MenuItem input:CommandBinder.Command="changes.invertSelection" />
+              </MenuFlyout>
+            </Button.Flyout>
+          </Button>
+        </StackPanel>
+      </Grid>
+      <ListBox Name="UnstagedList" gwc:SectionsPanel.Fill="True" ItemsSource="{Binding Unstaged}" SelectionMode="Multiple"
+               AutomationProperties.Name="Unstaged files" IsVisible="{Binding HasUnstaged}" />
+      <Grid Name="StagedHeader" Height="28" ColumnDefinitions="Auto,Auto,*,Auto" Margin="12,6,6,0" IsVisible="{Binding HasStaged}">
+        <TextBlock Classes="section" Text="Staged" VerticalAlignment="Center" />
+        <Border Grid.Column="1" Classes="badge" Margin="6,0,0,0"><TextBlock Text="{Binding Staged.Count}" /></Border>
+        <Button Grid.Column="3" Classes="icon small" input:CommandBinder.Command="changes.unstageAll">
+          <gwc:Icon Data="{StaticResource IconMinus}" Size="14" />
+        </Button>
+      </Grid>
+      <ListBox Name="StagedList" gwc:SectionsPanel.Fill="True" ItemsSource="{Binding Staged}" SelectionMode="Multiple"
+               AutomationProperties.Name="Staged files" IsVisible="{Binding HasStaged}" />
+    </gwc:SectionsPanel>
+    <gwc:EmptyState DataContext="{Binding ListState}" />
+  </Panel>
+</UserControl>

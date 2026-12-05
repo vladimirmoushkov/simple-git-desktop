@@ -1,51 +1,58 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
-using Avalonia.Threading;
 using GitWorktreeClient.Desktop.Controls;
 using GitWorktreeClient.Workspace.Comparison;
 using GitWorktreeClient.Workspace.Workflow;
 
 namespace GitWorktreeClient.Desktop.Views;
 
-/// <summary>Comparison header and the custom-drawn diff, bound to one view's <see cref="ComparisonWorkflow"/>.</summary>
+/// <summary>
+/// Comparison header and the custom-drawn diff, bound to one view's <see cref="ComparisonWorkflow"/>. The centered
+/// message (no selection, loading after 150 ms, no changes, error with Try again) comes from the workflow's state.
+/// Owner: history feature (toolbar and overflow commands).
+/// </summary>
 public sealed partial class ComparisonPane : UserControl
 {
-    private static readonly TimeSpan ProgressDelay = TimeSpan.FromMilliseconds(150);
-    private readonly DispatcherTimer _progress;
     private ComparisonWorkflow? _workflow;
 
     public ComparisonPane()
     {
         InitializeComponent();
-        _progress = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
-        _progress.Tick += (_, _) => UpdateMessage();
         Get<RadioButton>("UnifiedLayout").IsCheckedChanged += (_, _) => ApplyLayout();
         Get<RadioButton>("SplitLayout").IsCheckedChanged += (_, _) => ApplyLayout();
         Get<RadioButton>("StackedLayout").IsCheckedChanged += (_, _) => ApplyLayout();
         Get<ToggleButton>("IgnoreWhitespace").IsCheckedChanged += OnOptionChanged;
         Get<ToggleButton>("FullContext").IsCheckedChanged += OnOptionChanged;
-        Get<Button>("PreviousChange").Click += (_, _) => Diff.PreviousChange();
-        Get<Button>("NextChange").Click += (_, _) => Diff.NextChange();
         Diff.ViewportChanged += UpdatePosition;
     }
 
-
     /// <summary>Raised when whitespace or context options change, so the owner re-reads the comparison.</summary>
     public event Action? OptionsChanged;
+
+    /// <summary>Raised when the change position or count changes (previous/next commands re-evaluate).</summary>
+    public event Action? PositionChanged;
+
+    public ComparisonWorkflow? Workflow => _workflow;
 
     private T Get<T>(string name) where T : Control => this.FindControl<T>(name)!;
 
     public void Bind(ComparisonWorkflow workflow)
     {
         _workflow = workflow;
+        Message.DataContext = workflow.State;
         workflow.PropertyChanged += OnWorkflowChanged;
         workflow.DocumentUpdated += OnDocumentUpdated;
         Sync();
     }
+
+    public (int Current, int Total) Position => Diff.ChangePosition();
+
+    public void PreviousChangeInDiff() => Diff.PreviousChange();
+
+    public void NextChangeInDiff() => Diff.NextChange();
 
     private void OnWorkflowChanged(object? sender, PropertyChangedEventArgs e) => Sync();
 
@@ -53,7 +60,6 @@ public sealed partial class ComparisonPane : UserControl
     {
         Diff.Refresh();
         UpdateHeader();
-        UpdateMessage();
     }
 
     private void Sync()
@@ -63,9 +69,6 @@ public sealed partial class ComparisonPane : UserControl
         if (!ReferenceEquals(Diff.Document, _workflow.Document))
             Diff.Document = _workflow.Document;
         UpdateHeader();
-        UpdateMessage();
-        if (_workflow.IsLoading)
-            _progress.Start();
     }
 
     private void UpdateHeader()
@@ -78,7 +81,7 @@ public sealed partial class ComparisonPane : UserControl
             Get<TextBlock>("FileDirectory").Text = "";
             Get<TextBlock>("Additions").Text = "";
             Get<TextBlock>("Removals").Text = "";
-            Get<TextBlock>("ChangePosition").Text = "";
+            UpdatePosition();
             return;
         }
         var path = request.Path;
@@ -86,9 +89,10 @@ public sealed partial class ComparisonPane : UserControl
         var name = slash < 0 ? path : path[(slash + 1)..];
         Get<TextBlock>("FileName").Text = request.OldPath is { } old && old != path ? $"{old} → {name}" : name;
         Get<TextBlock>("FileDirectory").Text = slash < 0 ? "" : path[..slash];
-        var counted = document != null && ReferenceEquals(document.Request, request) || document?.Request == request;
-        Get<TextBlock>("Additions").Text = counted && document!.Additions + document.Removals > 0 ? $"+{document.Additions:N0}" : "";
-        Get<TextBlock>("Removals").Text = counted && document!.Additions + document.Removals > 0 ? $"−{document.Removals:N0}" : "";
+        var counted = document != null && (ReferenceEquals(document.Request, request) || document.Request == request);
+        // "+10 −2" with a true minus sign; a side with nothing is omitted.
+        Get<TextBlock>("Additions").Text = counted && document!.Additions > 0 ? $"+{document.Additions:N0}" : "";
+        Get<TextBlock>("Removals").Text = counted && document!.Removals > 0 ? $"−{document.Removals:N0}" : "";
         UpdatePosition();
     }
 
@@ -96,41 +100,7 @@ public sealed partial class ComparisonPane : UserControl
     {
         var (current, total) = Diff.ChangePosition();
         Get<TextBlock>("ChangePosition").Text = total == 0 ? "" : $"{current} / {total}";
-        Get<Button>("PreviousChange").IsEnabled = total > 0 && current > 1;
-        Get<Button>("NextChange").IsEnabled = total > 0 && current < total;
-    }
-
-    /// <summary>Centered message: placeholder, "Reading changes…" only after 150 ms, or no-changes text.</summary>
-    private void UpdateMessage()
-    {
-        if (_workflow == null)
-            return;
-        var document = _workflow.Document;
-        string message;
-        if (_workflow.IsLoading)
-        {
-            var waited = Stopwatch.GetElapsedTime(_workflow.LoadStarted);
-            message = waited >= ProgressDelay ? "Reading changes…" : "";
-            if (waited < ProgressDelay || document == null || document.Before.Count == 0)
-            {
-                if (!_progress.IsEnabled)
-                    _progress.Start();
-            }
-        }
-        else
-        {
-            _progress.Stop();
-            message = document switch
-            {
-                null => _workflow.Placeholder,
-                { Status: ComparisonStatus.Failed } failed => failed.Error is { } error ? $"Unable to load this comparison. {error.Split('\n')[0]}" : "Unable to load this comparison",
-                { Message: { } note } => note,
-                { Before.Count: 0 } => document.Request.IgnoreWhitespace ? "No changes with whitespace ignored" : "No textual changes",
-                _ => ""
-            };
-        }
-        if (Diff.Message != message)
-            Diff.Message = message;
+        PositionChanged?.Invoke();
     }
 
     private void ApplyLayout()

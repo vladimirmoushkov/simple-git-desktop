@@ -22,15 +22,14 @@ public sealed class App : Application
         {
             var options = Program.Options;
             PerfTrace.Phase("window-create");
-            var window = new MainWindow();
+            var window = new MainWindow(Program.Settings, Program.SettingsLoaded, null, null);
             PerfTrace.Phase("window-created");
             desktop.MainWindow = window;
             if (PerfTrace.Enabled)
                 TraceProbes.Attach(window);
             if (options.Bench is { } scenario)
                 BenchDriver.Start(window, scenario, desktop);
-            if (options.Repository is { } path)
-                window.Controller.Open(path);
+            window.Shell.Start(options.Repository);
             SyntaxService.Shared.Prewarm();
         }
         base.OnFrameworkInitializationCompleted();

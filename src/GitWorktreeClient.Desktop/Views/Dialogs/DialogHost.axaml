@@ -1,0 +1,126 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:dlg="using:GitWorktreeClient.Workspace.Dialogs"
+             xmlns:views="using:GitWorktreeClient.Desktop.Views.Dialogs"
+             x:Class="GitWorktreeClient.Desktop.Views.Dialogs.DialogHost"
+             x:DataType="dlg:DialogService"
+             IsVisible="{Binding IsOpen}">
+  <!-- In-window dialogs over a scrim (design/lab MainMock "DialogLayer"). One at a time; focus is trapped inside.
+       Body templates: confirmation, message with details, and the generic form. A feature dialog with its own body
+       registers a view in DialogViews (searched first). -->
+  <UserControl.DataTemplates>
+    <DataTemplate DataType="dlg:ConfirmationDialog">
+      <StackPanel Spacing="10">
+        <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+        <Border IsVisible="{Binding HasTarget}" Background="{DynamicResource GwcPanelAltBg}" CornerRadius="6" Padding="10,7">
+          <SelectableTextBlock Text="{Binding Target}" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12.5" TextWrapping="Wrap"
+                               AutomationProperties.Name="{Binding Target}" />
+        </Border>
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:MessageDialog">
+      <StackPanel Spacing="10">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <gwc:Icon Data="{StaticResource IconError}" Size="16" Foreground="{DynamicResource GwcDanger}" IsVisible="{Binding IsError}"
+                    VerticalAlignment="Top" Margin="0,1,0,0" />
+          <SelectableTextBlock Text="{Binding Message}" TextWrapping="Wrap" MaxWidth="480" />
+        </StackPanel>
+        <ToggleButton IsVisible="{Binding HasDetails}" IsChecked="{Binding ShowDetails}" Width="NaN" Padding="6,0"
+                      HorizontalAlignment="Left" Classes="details" AutomationProperties.Name="Show details">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <gwc:Icon Data="{StaticResource IconChevronRight}" Size="13" Classes="disclosure" />
+            <TextBlock Text="Details" VerticalAlignment="Center" />
+          </StackPanel>
+        </ToggleButton>
+        <Border IsVisible="{Binding ShowDetails}" Background="{DynamicResource GwcPanelAltBg}" CornerRadius="6" Padding="10,8">
+          <ScrollViewer MaxHeight="240" HorizontalScrollBarVisibility="Auto">
+            <SelectableTextBlock Text="{Binding Details}" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12" />
+          </ScrollViewer>
+        </Border>
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:FormDialog">
+      <ItemsControl ItemsSource="{Binding Fields}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate><StackPanel Spacing="14" /></ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+      </ItemsControl>
+    </DataTemplate>
+    <!-- Form fields: label above, hint or error below -->
+    <DataTemplate DataType="dlg:TextField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <TextBlock Classes="label" Text="{Binding Label}" />
+        <TextBox Text="{Binding Text}" PlaceholderText="{Binding Placeholder}" AcceptsReturn="{Binding IsMultiline}"
+                 TextWrapping="Wrap" Classes.mono="{Binding IsMonospace}" IsEnabled="{Binding IsEnabled}"
+                 AutomationProperties.Name="{Binding Label}" />
+        <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
+                   IsVisible="{Binding HintOrError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:PathField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <TextBlock Classes="label" Text="{Binding Label}" />
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBox Text="{Binding Text}" IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="{Binding Label}" />
+          <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" Command="{Binding Browse}" IsEnabled="{Binding IsEnabled}"
+                  ToolTip.Tip="{Binding BrowseTooltip}" AutomationProperties.Name="{Binding BrowseTooltip}">
+            <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
+          </Button>
+        </Grid>
+        <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
+                   IsVisible="{Binding HintOrError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:ChoiceField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <TextBlock Classes="label" Text="{Binding Label}" />
+        <ComboBox ItemsSource="{Binding Items}" SelectedItem="{Binding Selected}" HorizontalAlignment="Stretch"
+                  IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="{Binding Label}" />
+        <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
+                   IsVisible="{Binding HintOrError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:CheckField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <CheckBox Content="{Binding Label}" IsChecked="{Binding IsChecked}" IsEnabled="{Binding IsEnabled}" />
+        <TextBlock Classes="hint" Text="{Binding Hint}" TextWrapping="Wrap"
+                   IsVisible="{Binding Hint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:NoteField">
+      <TextBlock Classes="secondary" Text="{Binding Text}" TextWrapping="Wrap" />
+    </DataTemplate>
+  </UserControl.DataTemplates>
+  <Panel>
+    <Border Name="Scrim" Background="{DynamicResource GwcScrim}" />
+    <Border Name="Surface" Classes="dialog" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24"
+            KeyboardNavigation.TabNavigation="Cycle" Width="{Binding Current.Width, FallbackValue=440}"
+            AutomationProperties.Name="{Binding Current.Title, FallbackValue=''}">
+      <DockPanel DataContext="{Binding Current}" x:DataType="dlg:DialogViewModel">
+        <Border DockPanel.Dock="Bottom" Classes="dialog-footer">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="0,0,12,0">
+              <TextBlock Text="{Binding BusyText}" IsVisible="{Binding IsBusy}" Classes="secondary" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding Error}" IsVisible="{Binding HasError}" Classes="secondary error" TextWrapping="Wrap"
+                         VerticalAlignment="Center" AutomationProperties.LiveSetting="Assertive" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+              <Button Name="CancelButton" Content="{Binding CancelText}" IsVisible="{Binding HasCancel}" MinWidth="80"
+                      Command="{Binding Cancel}" />
+              <Button Name="PrimaryButton" Content="{Binding PrimaryText}" MinWidth="80" Command="{Binding Accept}"
+                      IsEnabled="{Binding CanAccept}" Classes.primary="{Binding !IsDestructive}" Classes.danger="{Binding IsDestructive}" />
+            </StackPanel>
+          </Grid>
+        </Border>
+        <StackPanel DockPanel.Dock="Top" Margin="20,18,20,0" Spacing="3">
+          <TextBlock Classes="title" Text="{Binding Title}" TextWrapping="Wrap" />
+          <TextBlock Classes="secondary" Text="{Binding Subtitle}" IsVisible="{Binding HasSubtitle}" TextWrapping="Wrap" />
+        </StackPanel>
+        <ScrollViewer Name="Body" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" MaxHeight="520">
+          <ContentControl Content="{Binding}" Margin="20,14,20,0" IsEnabled="{Binding !IsBusy}" />
+        </ScrollViewer>
+      </DockPanel>
+    </Border>
+  </Panel>
+</UserControl>

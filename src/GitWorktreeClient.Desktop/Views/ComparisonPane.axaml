@@ -1,8 +1,10 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:input="using:GitWorktreeClient.Desktop.Input"
              x:Class="GitWorktreeClient.Desktop.Views.ComparisonPane"
              Background="{DynamicResource GwcSurfaceBg}">
+  <!-- Comparison (docs/DESIGN.md "Comparison"). Owner: history feature (toolbar); the shell owns the frame. -->
   <DockPanel>
     <!-- Header, 40 px: name, directory, counts; layout segments, toggles, change navigation, overflow -->
     <Grid DockPanel.Dock="Top" Height="40" ColumnDefinitions="*,Auto" Margin="14,0,6,0">
@@ -14,7 +16,7 @@
         <TextBlock Name="Removals" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12"
                    Foreground="{DynamicResource GwcDiffRemovedMark}" Margin="6,0,0,0" VerticalAlignment="Center" />
       </StackPanel>
-      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="2">
+      <StackPanel Name="Toolbar" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="2">
         <Border Classes="segments" Margin="0,0,6,0">
           <StackPanel Orientation="Horizontal">
             <RadioButton Name="UnifiedLayout" Theme="{StaticResource GwcSegment}" ToolTip.Tip="Unified"
@@ -38,19 +40,31 @@
           <gwc:Icon Data="{StaticResource IconFullContext}" Size="15" />
         </ToggleButton>
         <Rectangle Classes="vline" Height="16" Margin="6,0" />
-        <Button Name="PreviousChange" Classes="icon" ToolTip.Tip="Previous change (Shift+F7)" AutomationProperties.Name="Previous change">
+        <Button Name="PreviousChange" Classes="icon" input:CommandBinder.Command="comparison.previousChange">
           <gwc:Icon Data="{StaticResource IconArrowUp}" Size="15" />
         </Button>
         <TextBlock Name="ChangePosition" Classes="caption" VerticalAlignment="Center" Margin="2,0" MinWidth="28" TextAlignment="Center" />
-        <Button Name="NextChange" Classes="icon" ToolTip.Tip="Next change (F7)" AutomationProperties.Name="Next change">
+        <Button Name="NextChange" Classes="icon" input:CommandBinder.Command="comparison.nextChange">
           <gwc:Icon Data="{StaticResource IconArrowDown}" Size="15" />
         </Button>
-        <Button Classes="icon" ToolTip.Tip="More" AutomationProperties.Name="More comparison actions">
+        <Button Name="MoreButton" Classes="icon" ToolTip.Tip="More" AutomationProperties.Name="More comparison actions">
           <gwc:Icon Data="{StaticResource IconMore}" Size="15" />
+          <Button.Flyout>
+            <MenuFlyout Placement="BottomEdgeAlignedRight">
+              <MenuItem input:CommandBinder.Command="comparison.revealFile" />
+              <MenuItem input:CommandBinder.Command="comparison.openExternally" />
+              <MenuItem input:CommandBinder.Command="comparison.copyPath" />
+              <Separator />
+              <MenuItem input:CommandBinder.Command="comparison.exportPatch" />
+            </MenuFlyout>
+          </Button.Flyout>
         </Button>
       </StackPanel>
     </Grid>
     <Rectangle DockPanel.Dock="Top" Classes="hline" />
-    <gwc:DiffView Name="Diff" />
+    <Panel>
+      <gwc:DiffView Name="Diff" />
+      <gwc:EmptyState Name="Message" />
+    </Panel>
   </DockPanel>
 </UserControl>

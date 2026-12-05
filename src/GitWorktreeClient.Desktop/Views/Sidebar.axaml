@@ -1,0 +1,39 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:input="using:GitWorktreeClient.Desktop.Input"
+             xmlns:views="using:GitWorktreeClient.Desktop.Views"
+             xmlns:shell="using:GitWorktreeClient.Workspace.Shell"
+             x:Class="GitWorktreeClient.Desktop.Views.Sidebar"
+             x:DataType="shell:ShellViewModel"
+             Background="{DynamicResource GwcPanelBg}">
+  <!-- Sidebar, level 3: tabs with refresh, then Changes (lists + composer) or History. Owner: shell (frame). -->
+  <DockPanel>
+    <Grid DockPanel.Dock="Top" Height="36" ColumnDefinitions="*,Auto">
+      <TabStrip Name="Tabs" Margin="4,0,0,0" VerticalAlignment="Bottom" KeyboardNavigation.TabNavigation="Once"
+                AutomationProperties.Name="Views">
+        <TabStripItem Name="ChangesTab" AutomationProperties.Name="Changes">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <TextBlock Text="Changes" VerticalAlignment="Center" />
+            <Border Classes="badge" IsVisible="{Binding ShowWorkspace}">
+              <TextBlock Text="{Binding Changes.Count}" />
+            </Border>
+          </StackPanel>
+        </TabStripItem>
+        <TabStripItem Name="HistoryTab" Content="History" AutomationProperties.Name="History" />
+      </TabStrip>
+      <Button Grid.Column="1" Classes="icon" Margin="0,0,6,0" VerticalAlignment="Center" input:CommandBinder.Command="workspace.refresh">
+        <gwc:Icon Data="{StaticResource IconRefresh}" Size="15" />
+      </Button>
+      <Rectangle Grid.ColumnSpan="2" Classes="hline" VerticalAlignment="Bottom" />
+    </Grid>
+
+    <Panel>
+      <DockPanel Name="ChangesPane">
+        <views:ComposerView Name="Composer" DockPanel.Dock="Bottom" DataContext="{Binding Composer}" />
+        <views:ChangesView Name="Changes" />
+      </DockPanel>
+      <views:HistoryView Name="History" IsVisible="False" />
+    </Panel>
+  </DockPanel>
+</UserControl>

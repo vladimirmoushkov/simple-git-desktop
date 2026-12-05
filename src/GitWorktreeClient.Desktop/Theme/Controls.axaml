@@ -580,4 +580,63 @@
   <Style Selector="ListBoxItem:pointerover Button.row-actions, ListBoxItem:selected Button.row-actions, ListBoxItem:focus-within Button.row-actions">
     <Setter Property="IsVisible" Value="True" />
   </Style>
+  <!-- ============================== Added by the shell ============================== -->
+
+  <!-- Selector flyout (repository, worktree, branch): raised surface, 8 px radius; the rows scroll inside -->
+  <Style Selector="FlyoutPresenter.selector">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Background" Value="{DynamicResource GwcRaisedBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource GwcPopupLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="MaxWidth" Value="482" />
+    <Setter Property="MaxHeight" Value="422" />
+    <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+    <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+  </Style>
+  <Style Selector="ListBox.selector ListBoxItem">
+    <Setter Property="Padding" Value="12,0,6,0" />
+  </Style>
+  <Style Selector="Button.footer-command">
+    <Setter Property="Height" Value="30" />
+  </Style>
+
+  <!-- Status row: spinner turns only while busy; determinate bar in the chrome accent -->
+  <Style Selector="Arc.spinner.spinning">
+    <Style.Animations>
+      <Animation Duration="0:0:0.9" IterationCount="INFINITE">
+        <KeyFrame Cue="0%"><Setter Property="RotateTransform.Angle" Value="0" /></KeyFrame>
+        <KeyFrame Cue="100%"><Setter Property="RotateTransform.Angle" Value="360" /></KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+  <Style Selector="ProgressBar.status">
+    <Setter Property="Foreground" Value="{DynamicResource GwcChromeAccent}" />
+    <Setter Property="Background" Value="{DynamicResource GwcSelectorBg}" />
+    <Setter Property="CornerRadius" Value="1.5" />
+    <Setter Property="MinWidth" Value="0" />
+  </Style>
+
+  <!-- Errors in dialog footers and under form fields -->
+  <Style Selector="TextBlock.hint.error, TextBlock.secondary.error">
+    <Setter Property="Foreground" Value="{DynamicResource GwcDanger}" />
+  </Style>
+  <Style Selector="TextBox.mono">
+    <Setter Property="FontFamily" Value="{DynamicResource GwcMonoFont}" />
+    <Setter Property="FontSize" Value="12.5" />
+  </Style>
+
+  <!-- Disclosure toggle (message details) -->
+  <Style Selector="ToggleButton.details">
+    <Setter Property="Width" Value="NaN" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcTextMuted}" />
+  </Style>
+  <Style Selector="ToggleButton.details:checked">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcText}" />
+  </Style>
+  <Style Selector="ToggleButton.details:checked gwc|Icon.disclosure">
+    <Setter Property="RenderTransform" Value="rotate(90deg)" />
+  </Style>
 </Styles>

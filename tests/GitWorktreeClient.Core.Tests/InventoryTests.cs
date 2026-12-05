@@ -82,27 +82,27 @@ public sealed class InventoryTests
         var location = await core.OpenAsync(repo);
         var first = await core.ReadInventoryAsync(location);
 
-        RepositoryChanges Step(Action change)
+        GitRepositoryChanges Step(Action change)
         {
             var before = core.ReadRepositoryStamp(location);
             change();
             return core.ReadRepositoryStamp(location).CompareTo(before);
         }
 
-        Assert.Equal(RepositoryChanges.None, Step(() => { }));
-        Assert.Equal(RepositoryChanges.None, Step(() => sandbox.Write(repo, "a.txt", "edited\n")));
-        Assert.True(Step(() => Sandbox.Run(repo, "add", "a.txt")).HasFlag(RepositoryChanges.Index));
+        Assert.Equal(GitRepositoryChanges.None, Step(() => { }));
+        Assert.Equal(GitRepositoryChanges.None, Step(() => sandbox.Write(repo, "a.txt", "edited\n")));
+        Assert.True(Step(() => Sandbox.Run(repo, "add", "a.txt")).HasFlag(GitRepositoryChanges.Index));
         var commit = Step(() => Sandbox.Run(repo, "commit", "--quiet", "-m", "c"));
-        Assert.True(commit.HasFlag(RepositoryChanges.References) && commit.HasFlag(RepositoryChanges.Index));
-        Assert.True(Step(() => Sandbox.Run(repo, "branch", "new")).HasFlag(RepositoryChanges.References));
-        Assert.True(Step(() => Sandbox.Run(repo, "pack-refs", "--all")).HasFlag(RepositoryChanges.References));
-        Assert.True(Step(() => Sandbox.Run(repo, "remote", "add", "origin", "https://example.invalid/o.git")).HasFlag(RepositoryChanges.Configuration));
-        Assert.True(Step(() => Sandbox.Run(repo, "worktree", "add", "--quiet", sandbox.Path("linked"), "new")).HasFlag(RepositoryChanges.Worktrees));
-        Assert.True(Step(() => Sandbox.Run(repo, "worktree", "lock", sandbox.Path("linked"))).HasFlag(RepositoryChanges.Worktrees));
-        Assert.True(Step(() => Sandbox.Run(repo, "checkout", "--quiet", "--detach")).HasFlag(RepositoryChanges.Head));
-        Assert.True(Step(() => File.WriteAllText(Path.Combine(repo, ".git", "FETCH_HEAD"), "x\n")).HasFlag(RepositoryChanges.FetchHead));
+        Assert.True(commit.HasFlag(GitRepositoryChanges.References) && commit.HasFlag(GitRepositoryChanges.Index));
+        Assert.True(Step(() => Sandbox.Run(repo, "branch", "new")).HasFlag(GitRepositoryChanges.References));
+        Assert.True(Step(() => Sandbox.Run(repo, "pack-refs", "--all")).HasFlag(GitRepositoryChanges.References));
+        Assert.True(Step(() => Sandbox.Run(repo, "remote", "add", "origin", "https://example.invalid/o.git")).HasFlag(GitRepositoryChanges.Configuration));
+        Assert.True(Step(() => Sandbox.Run(repo, "worktree", "add", "--quiet", sandbox.Path("linked"), "new")).HasFlag(GitRepositoryChanges.Worktrees));
+        Assert.True(Step(() => Sandbox.Run(repo, "worktree", "lock", sandbox.Path("linked"))).HasFlag(GitRepositoryChanges.Worktrees));
+        Assert.True(Step(() => Sandbox.Run(repo, "checkout", "--quiet", "--detach")).HasFlag(GitRepositoryChanges.Head));
+        Assert.True(Step(() => File.WriteAllText(Path.Combine(repo, ".git", "FETCH_HEAD"), "x\n")).HasFlag(GitRepositoryChanges.FetchHead));
         var linkedHead = Step(() => Sandbox.Run(sandbox.Path("linked"), "commit", "--quiet", "--allow-empty", "-m", "in linked"));
-        Assert.True(linkedHead.HasFlag(RepositoryChanges.References));
+        Assert.True(linkedHead.HasFlag(GitRepositoryChanges.References));
 
         var current = await core.ReadInventoryAsync(location);
         Assert.NotSame(first, current);

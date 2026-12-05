@@ -1,8 +1,8 @@
 namespace GitWorktreeClient.Core;
 
-/// <summary>What changed between two <see cref="RepositoryStamp"/>s.</summary>
+/// <summary>What changed between two <see cref="GitRepositoryStamp"/>s.</summary>
 [Flags]
-public enum RepositoryChanges
+public enum GitRepositoryChanges
 {
     None = 0,
     /// <summary>The checkout's HEAD file (branch switch, detach, commit on a detached HEAD).</summary>
@@ -18,7 +18,7 @@ public enum RepositoryChanges
     /// <summary>FETCH_HEAD (a fetch ran, even if it changed no reference).</summary>
     FetchHead = 32,
     All = Head | Index | References | Configuration | Worktrees | FetchHead,
-    /// <summary>The changes that can alter branches, worktrees or remotes (<see cref="RepositoryInventory"/>).</summary>
+    /// <summary>The changes that can alter branches, worktrees or remotes (<see cref="GitRepositoryInventory"/>).</summary>
     Inventory = References | Configuration | Worktrees
 }
 
@@ -28,32 +28,32 @@ public enum RepositoryChanges
 /// the corresponding reads cannot have changed; a different stamp means it may have. Working tree files are
 /// not covered: status must still be read when the user may have edited files.
 /// </summary>
-public sealed record RepositoryStamp(long Head, long Index, long References, long Configuration, long Worktrees, long FetchHead)
+public sealed record GitRepositoryStamp(long Head, long Index, long References, long Configuration, long Worktrees, long FetchHead)
 {
     /// <summary>The components that differ from <paramref name="previous"/> (everything when there is none).</summary>
-    public RepositoryChanges CompareTo(RepositoryStamp? previous)
+    public GitRepositoryChanges CompareTo(GitRepositoryStamp? previous)
     {
         if (previous == null)
-            return RepositoryChanges.All;
-        var changes = RepositoryChanges.None;
-        if (Head != previous.Head) changes |= RepositoryChanges.Head;
-        if (Index != previous.Index) changes |= RepositoryChanges.Index;
-        if (References != previous.References) changes |= RepositoryChanges.References;
-        if (Configuration != previous.Configuration) changes |= RepositoryChanges.Configuration;
-        if (Worktrees != previous.Worktrees) changes |= RepositoryChanges.Worktrees;
-        if (FetchHead != previous.FetchHead) changes |= RepositoryChanges.FetchHead;
+            return GitRepositoryChanges.All;
+        var changes = GitRepositoryChanges.None;
+        if (Head != previous.Head) changes |= GitRepositoryChanges.Head;
+        if (Index != previous.Index) changes |= GitRepositoryChanges.Index;
+        if (References != previous.References) changes |= GitRepositoryChanges.References;
+        if (Configuration != previous.Configuration) changes |= GitRepositoryChanges.Configuration;
+        if (Worktrees != previous.Worktrees) changes |= GitRepositoryChanges.Worktrees;
+        if (FetchHead != previous.FetchHead) changes |= GitRepositoryChanges.FetchHead;
         return changes;
     }
 }
 
 /// <summary>Branches, worktrees and remotes as <c>ListBranchesAsync</c>, <c>ListWorktreesAsync</c> and <c>ListRemotesAsync</c> return them.</summary>
-public sealed record RepositoryInventory(IReadOnlyList<BranchReference> Branches, IReadOnlyList<Worktree> Worktrees,
-    IReadOnlyList<string> Remotes, RepositoryStamp Stamp);
+public sealed record GitRepositoryInventory(IReadOnlyList<BranchReference> Branches, IReadOnlyList<Worktree> Worktrees,
+    IReadOnlyList<string> Remotes, GitRepositoryStamp Stamp);
 
 /// <summary>Builds stamps from the file system.</summary>
 internal static class StampReader
 {
-    public static RepositoryStamp Read(RepositoryLocation repository, IReadOnlyList<string> sharedConfigFiles)
+    public static GitRepositoryStamp Read(RepositoryLocation repository, IReadOnlyList<string> sharedConfigFiles)
     {
         var common = repository.CommonDirectory;
         var git = repository.GitDirectory;
@@ -98,7 +98,7 @@ internal static class StampReader
         }
 
         var fetch = new Fnv().Add(FileStamps.Of(Path.Combine(git, "FETCH_HEAD"))).Add(FileStamps.Of(Path.Combine(common, "FETCH_HEAD")));
-        return new RepositoryStamp(new Fnv().Add(FileStamps.Of(Path.Combine(git, "HEAD"))).Value,
+        return new GitRepositoryStamp(new Fnv().Add(FileStamps.Of(Path.Combine(git, "HEAD"))).Value,
             new Fnv().Add(FileStamps.Of(Path.Combine(git, "index"))).Value,
             references.Value, configuration.Value, worktrees.Value, fetch.Value);
     }

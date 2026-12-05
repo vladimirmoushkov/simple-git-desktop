@@ -7,10 +7,10 @@ public sealed partial class GitRepository
 {
     /// <summary>
     /// File system fingerprint of the repository (no Git process). Compare two stamps with
-    /// <see cref="RepositoryStamp.CompareTo"/>; <see cref="RepositoryChanges.Inventory"/> tells whether
+    /// <see cref="GitRepositoryStamp.CompareTo"/>; <see cref="GitRepositoryChanges.Inventory"/> tells whether
     /// branches, worktrees or remotes can have changed.
     /// </summary>
-    public RepositoryStamp ReadRepositoryStamp(RepositoryLocation repository) =>
+    public GitRepositoryStamp ReadRepositoryStamp(RepositoryLocation repository) =>
         StampReader.Read(repository, SharedConfigFiles());
 
     /// <summary>
@@ -18,19 +18,19 @@ public sealed partial class GitRepository
     /// and <see cref="ListRemotesAsync"/>. Read in-process (no Git process) when the repository's layout and
     /// configuration are ones whose answer this library reproduces exactly; otherwise with the three Git commands in parallel.
     /// </summary>
-    public Task<RepositoryInventory> ReadInventoryAsync(RepositoryLocation repository, CancellationToken token = default) =>
+    public Task<GitRepositoryInventory> ReadInventoryAsync(RepositoryLocation repository, CancellationToken token = default) =>
         ReadInventoryAsync(repository, null, token);
 
     /// <summary>
     /// As <see cref="ReadInventoryAsync(RepositoryLocation, CancellationToken)"/>, but returns <paramref name="previous"/>
     /// itself (no work beyond the stamp) when nothing that affects the inventory changed since it was read.
     /// </summary>
-    public async Task<RepositoryInventory> ReadInventoryAsync(RepositoryLocation repository, RepositoryInventory? previous,
+    public async Task<GitRepositoryInventory> ReadInventoryAsync(RepositoryLocation repository, GitRepositoryInventory? previous,
         CancellationToken token = default)
     {
         // The stamp is taken first: a change during the read makes the next comparison differ.
         var stamp = ReadRepositoryStamp(repository);
-        if (previous != null && (stamp.CompareTo(previous.Stamp) & RepositoryChanges.Inventory) == 0)
+        if (previous != null && (stamp.CompareTo(previous.Stamp) & GitRepositoryChanges.Inventory) == 0)
             return previous with { Stamp = stamp };
         if (ReadOptions.Inventory != ReadRoute.Command &&
             await Task.Run(() => TryReadInventory(repository, stamp, token), token).ConfigureAwait(false) is { } native)
@@ -40,10 +40,10 @@ public sealed partial class GitRepository
         var worktrees = ListWorktreesAsync(repository, token);
         var remotes = ListRemotesAsync(repository, token);
         await Task.WhenAll(branches, worktrees, remotes).ConfigureAwait(false);
-        return new RepositoryInventory(branches.Result, worktrees.Result, remotes.Result, stamp);
+        return new GitRepositoryInventory(branches.Result, worktrees.Result, remotes.Result, stamp);
     }
 
-    internal RepositoryInventory? TryReadInventory(RepositoryLocation repository, RepositoryStamp stamp, CancellationToken token)
+    internal GitRepositoryInventory? TryReadInventory(RepositoryLocation repository, GitRepositoryStamp stamp, CancellationToken token)
     {
         try
         {
@@ -92,7 +92,7 @@ public sealed partial class GitRepository
                 .Select(name => (Key: Encoding.UTF8.GetBytes(name), Name: name)).ToList();
             remotes.Sort((left, right) => left.Key.AsSpan().SequenceCompareTo(right.Key));
 
-            return new RepositoryInventory(branches.Select(item => item.Branch).ToArray(),
+            return new GitRepositoryInventory(branches.Select(item => item.Branch).ToArray(),
                 worktrees.Items.Select(item => item.Worktree).ToArray(), remotes.Select(item => item.Name).ToArray(), stamp);
         }
         catch (Exception ex) when (IsNativeWorkspaceReadError(ex) || ex is FormatException)

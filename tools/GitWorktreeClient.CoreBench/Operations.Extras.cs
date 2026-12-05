@@ -42,11 +42,11 @@ internal sealed partial class Operations
             await Forced(A.ReadRoute.Command).ReadDiffSideAsync(request, false, token) ?? "<null>"]));
     }
 
-    private A.RepositoryInventory? _previousInventory;
+    private A.GitRepositoryInventory? _previousInventory;
 
     private IEnumerable<Strategy> ExtraInventoryStrategies()
     {
-        static string Describe(A.RepositoryInventory inventory) =>
+        static string Describe(A.GitRepositoryInventory inventory) =>
             Text([Text(inventory.Branches), Text(inventory.Worktrees), Text(inventory.Remotes)]);
         yield return new Strategy("current: ReadInventoryAsync", async token => Describe(await _after.ReadInventoryAsync(_location, token)));
         yield return new Strategy("current: unchanged since last read", async token =>

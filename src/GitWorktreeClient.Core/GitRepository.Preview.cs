@@ -7,14 +7,16 @@ public sealed partial class GitRepository
 {
     private const int SmallWorkingFileLimit = 64 * 1024;
     private const int SmallWorkingLineLimit = 2500;
+
+
     private static readonly UTF8Encoding PreviewEncoding = new(false, true);
 
-    private string? TryReadSmallWorkingPatch(RepositoryLocation checkout, DiffRequest request, CancellationToken token)
+    internal string? TryReadSmallWorkingPatch(RepositoryLocation checkout, DiffRequest request, CancellationToken token)
     {
         try
         {
             if (_git.StandardAttributeFiles() is not { } systemFiles ||
-                !TryGetWorkingFile(request, out var file))
+                !TryGetWorkingFile(request, ReadOptions.NativePatchByteLimit, out var file))
                 return null;
 
             var writeTime = file.LastWriteTimeUtc;
@@ -30,15 +32,19 @@ public sealed partial class GitRepository
                 !PathText.Same(repo.Info.Path, checkout.GitDirectory, paths) ||
                 repo.Config.Get<string>("core.attributesfile") != null ||
                 repo.Config.Get<int>("diff.interhunkcontext")?.Value > 0 ||
-                repo.Config.Get<string>("core.bigfilethreshold") != null)
+                repo.Config.Get<string>("core.bigfilethreshold") != null ||
+                repo.Config.Get<string>("core.abbrev") != null || GitPatchFormat.NeedsQuoting(request.Path) ||
+                GitAbbreviation.Cached(checkout.CommonDirectory) is not { } abbreviation ||
+                IsExecutableForGit(repo, file))
                 return null;
 
             // The parsed index is current (checked by size and write time); a reused handle's Index object may not be.
             if (_indexes.Read(indexPath) is not { } index || index.Extensions.Contains("link") || index.Extensions.Contains("sdir") ||
                 index.Find(request.Path) is not { Mode: 0x81A4, AssumeValid: false, SkipWorktree: false, IntentToAdd: false } entry ||
-                repo.Lookup<Blob>(entry.ObjectId) is not { Size: <= SmallWorkingFileLimit, IsBinary: false } blob ||
+                repo.Lookup<Blob>(entry.ObjectId) is not { IsBinary: false } blob || blob.Size > ReadOptions.NativePatchByteLimit ||
                 !HasSimpleAttributes(index, repo, checkout, file, systemFiles) ||
-                !IsSmallText(file.OpenRead()) || !IsSmallText(blob.GetContentStream()))
+                ReadPlainText(file.OpenRead(), ReadOptions.NativePatchByteLimit) == null ||
+                ReadPlainText(blob.GetContentStream(), ReadOptions.NativePatchByteLimit) is not { } oldContent)
                 return null;
 
             token.ThrowIfCancellationRequested();
@@ -55,7 +61,13 @@ public sealed partial class GitRepository
                 return null;
 
             token.ThrowIfCancellationRequested();
-            return patch.Content.Length <= SmallWorkingFileLimit * 2 ? patch.Content : null;
+            if (patch[request.Path] is not { Status: ChangeKind.Modified, Mode: Mode.NonExecutableFile, OldMode: Mode.NonExecutableFile } change ||
+                change.OldOid.Sha != entry.ObjectId ||
+                GitAbbreviation.Abbreviate(checkout.CommonDirectory, abbreviation.Packs, change.OldOid.Sha, abbreviation.MinimumLength) is not { } oldName ||
+                GitAbbreviation.Abbreviate(checkout.CommonDirectory, abbreviation.Packs, change.Oid.Sha, abbreviation.MinimumLength) is not { } newName ||
+                change.Oid.Sha == new string('0', 40))
+                return null;
+            return GitPatchFormat.Rebuild(patch.Content, GitPatchFormat.Header(request.Path, GitPatchFormat.Kind.Modified, oldName, newName), oldContent);
         }
         catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
         {
@@ -64,13 +76,44 @@ public sealed partial class GitRepository
         }
     }
 
-    private static bool TryGetWorkingFile(DiffRequest request, out FileInfo file)
+    private static bool TryGetWorkingFile(DiffRequest request, long limit, out FileInfo file)
     {
         var path = Path.GetFullPath(Path.Combine(request.Directory, request.Path));
         file = new FileInfo(path);
         var relative = Path.GetRelativePath(request.Directory, path);
-        return relative.Replace('\\', '/') == request.Path && file.Exists && file.Length <= SmallWorkingFileLimit &&
+        return relative.Replace('\\', '/') == request.Path && file.Exists && file.Length <= limit &&
             (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline)) == 0;
+    }
+
+    /// <summary>With core.filemode, an executable working file makes Git print "old mode/new mode" lines.</summary>
+    private static bool IsExecutableForGit(Repository repo, FileInfo file) =>
+        !OperatingSystem.IsWindows() && repo.Config.Get<bool>("core.filemode")?.Value != false &&
+        (File.GetUnixFileMode(file.FullName) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+
+    /// <summary>
+    /// The content when Git and libgit2 both treat it as plain text and the preview reader splits it into
+    /// the same lines as Git's output: no NUL byte, valid non-empty UTF-8, carriage returns only before
+    /// line feeds. Null otherwise.
+    /// </summary>
+    private static byte[]? ReadPlainText(Stream source, long limit)
+    {
+        using (source)
+        {
+            if (source.Length > limit)
+                return null;
+            var bytes = new byte[(int)source.Length];
+            source.ReadExactly(bytes);
+            var text = bytes.AsSpan();
+            if (source.ReadByte() != -1 || text.Contains((byte)0) || PreviewEncoding.GetCharCount(text) == 0)
+                return null;
+            while (text.IndexOf((byte)'\r') is var carriageReturn && carriageReturn >= 0)
+            {
+                if (carriageReturn + 1 == text.Length || text[carriageReturn + 1] != (byte)'\n')
+                    return null;
+                text = text[(carriageReturn + 2)..];
+            }
+            return bytes;
+        }
     }
 
     private static bool IsSmallText(Stream source)

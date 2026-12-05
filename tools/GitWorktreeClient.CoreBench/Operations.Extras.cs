@@ -42,14 +42,21 @@ internal sealed partial class Operations
             await Forced(A.ReadRoute.Command).ReadDiffSideAsync(request, false, token) ?? "<null>"]));
     }
 
+    private A.GitRepositoryInventory? _previousInventory;
+
     private IEnumerable<Strategy> ExtraInventoryStrategies()
     {
-        yield break;
+        static string Describe(A.GitRepositoryInventory inventory) =>
+            Text([Text(inventory.Branches), Text(inventory.Worktrees), Text(inventory.Remotes)]);
+        yield return new Strategy("current: ReadInventoryAsync", async token => Describe(await _after.ReadInventoryAsync(_location, token)));
+        yield return new Strategy("current: unchanged since last read", async token =>
+            Describe(_previousInventory = await _after.ReadInventoryAsync(_location, _previousInventory, token)));
     }
 
     private IEnumerable<Operation> ExtraOperations()
     {
-        yield break;
+        yield return new Operation(_name, "stamp", "ReadRepositoryStamp",
+            [new Strategy("current", _ => Task.FromResult(_after.ReadRepositoryStamp(_location).ToString()))]);
     }
 
     private void DisposeExtras()

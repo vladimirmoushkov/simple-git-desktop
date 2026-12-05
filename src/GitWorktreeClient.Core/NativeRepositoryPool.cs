@@ -86,6 +86,15 @@ internal sealed class NativeRepositoryPool : IDisposable
             return new Lease(this, key, reused);
 
         var repository = new Repository(key);
+        // libgit2 (LibGit2Sharp 0.32) does not load the repository's own configuration when opened on a linked
+        // worktree: only system and global levels are present. Reads that depend on configuration must not use
+        // such a handle; commit and reference reads open the common directory instead.
+        if (!PathText.Same(location.CommonDirectory, location.GitDirectory, PathText.Default) &&
+            !repository.Config.Any(entry => entry.Level == ConfigurationLevel.Local))
+        {
+            repository.Dispose();
+            throw new NotSupportedException("libgit2 does not read this linked worktree's repository configuration.");
+        }
         lock (_idle)
             Opened++;
         return new Lease(this, key, new Handle(repository, stamp, CommonKey(location)));

@@ -74,6 +74,25 @@ public sealed record DiffRequest(
     string Directory, string Path, string? OldPath, DiffKind Kind,
     string? Commit = null, string? Parent = null, bool IgnoreWhitespace = false, bool FullContext = false);
 
+/// <summary>
+/// How patch lines are delivered. <see cref="LineLimit"/>: characters kept per line; longer lines are cut and end
+/// with "  [line shortened]". <see cref="KeepCarriageReturn"/>: keep the "\r" of a CRLF line at the end of
+/// <see cref="PatchLine.Text"/> (otherwise removed, as before), so a CRLF/LF-only change stays visible with its direction.
+/// </summary>
+public sealed record PatchReadOptions(int LineLimit = PatchReadOptions.DefaultLineLimit, bool KeepCarriageReturn = false)
+{
+    /// <summary>The limit of every overload without options (and of R32).</summary>
+    public const int DefaultLineLimit = 8192;
+
+    /// <summary>One mebibyte of characters per line: complete lines for the fixtures' 10k-20k-character lines and beyond.</summary>
+    public const int CompleteLineLimit = 1024 * 1024;
+
+    public static PatchReadOptions Default { get; } = new();
+
+    /// <summary>Complete lines (up to <see cref="CompleteLineLimit"/>) with carriage returns kept.</summary>
+    public static PatchReadOptions Complete { get; } = new(CompleteLineLimit, KeepCarriageReturn: true);
+}
+
 public enum PatchLineKind
 {
     Plain, Header, Hunk, Added, Removed, Context

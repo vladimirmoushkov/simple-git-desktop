@@ -104,6 +104,30 @@ public sealed class StatusEquivalenceTests
     }
 
     [Fact]
+    public async Task Linked_worktrees_use_git_because_libgit2_misses_their_repository_configuration()
+    {
+        using var sandbox = new Sandbox();
+        var remote = sandbox.Path("remote.git");
+        Sandbox.Run(sandbox.Root, "init", "--quiet", "--bare", "--initial-branch=main", remote);
+        var repo = sandbox.Init(autocrlf: true);
+        sandbox.Write(repo, "a.txt", "1\r\n");
+        sandbox.Commit(repo, "one");
+        Sandbox.Run(repo, "remote", "add", "origin", remote);
+        Sandbox.Run(repo, "push", "--quiet", "origin", "main:feature");
+        var linked = sandbox.Path("linked");
+        Sandbox.Run(repo, "worktree", "add", "--quiet", "--track", "-b", "feature", linked, "origin/feature");
+        sandbox.Write(linked, "a.txt", "2\r\n");
+        sandbox.Commit(linked, "ahead");
+        sandbox.Write(linked, "b.txt", "untracked\r\n");
+
+        using var core = await TestEnvironment.CoreAsync(options => options.Status = ReadRoute.Native);
+        var native = await AssertEquivalentAsync(core, linked);
+        Assert.Null(native);
+        var status = await core.ReadWorkspaceStatusAsync(await core.OpenAsync(linked));
+        Assert.Equal(("origin/feature", 1), (status.Upstream, status.Ahead));
+    }
+
+    [Fact]
     public async Task Route_choice_follows_the_index_header()
     {
         using var sandbox = new Sandbox();

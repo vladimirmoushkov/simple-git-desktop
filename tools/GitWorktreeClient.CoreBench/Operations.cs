@@ -145,6 +145,7 @@ internal sealed partial class Operations : IDisposable
             var request = new A.DiffRequest(_location.WorktreePath ?? _location.GitDirectory, chosen.Path, null, A.DiffKind.Commit,
                 chosen.Commit.Id, chosen.Commit.Parents.FirstOrDefault());
             yield return Op(operation, $"{chosen.Path} @ {chosen.Commit.Id[..8]}",
+                new Strategy("git diff (reference)", token => Lines(_after.ReadDiffLinesAsync(request, token))),
                 new Strategy("R32", token => Lines(_before.ReadPreviewDiffLinesAsync(_beforeLocation, Convert(request), token))),
                 new Strategy("current", token => Lines(_after.ReadPreviewDiffLinesAsync(_location, request, token))));
             yield return Op("side", $"old+new source {chosen.Path}",
@@ -158,6 +159,7 @@ internal sealed partial class Operations : IDisposable
         {
             var request = new A.DiffRequest(_location.WorktreePath, _worktreeFile, null, A.DiffKind.Worktree);
             yield return Op("worktree-patch", _worktreeFile,
+                new Strategy("git diff (reference)", token => Lines(_after.ReadDiffLinesAsync(request, token))),
                 new Strategy("R32", token => Lines(_before.ReadPreviewDiffLinesAsync(_beforeLocation, Convert(request), token))),
                 new Strategy("current", token => Lines(_after.ReadPreviewDiffLinesAsync(_location, request, token))));
         }

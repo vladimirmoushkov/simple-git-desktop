@@ -8,7 +8,8 @@ if (Environment.GetEnvironmentVariable("WORKTREE_SSH_FIXTURE_LOG") is { Length: 
     return;
 }
 
-var executable = GitRepository.FindGit() ?? throw new InvalidOperationException("Git for Windows is required.");
+var executable = Environment.GetEnvironmentVariable("GWC_TEST_GIT") is { Length: > 0 } chosenGit ? chosenGit
+    : GitRepository.FindGit() ?? throw new InvalidOperationException("Git is required.");
 var temporaryRoot = Path.GetFullPath(Path.GetTempPath());
 var workspace = Path.GetFullPath(Path.Combine(temporaryRoot, $"GitWorktreeClientTest-{Guid.NewGuid():N}"));
 if (!string.Equals(Path.GetDirectoryName(workspace)?.TrimEnd(Path.DirectorySeparatorChar),
@@ -31,7 +32,7 @@ try
     Check(GitRepository.IsSmallRemoteRewrite(5, 5) && !GitRepository.IsSmallRemoteRewrite(1, 6) &&
         !GitRepository.IsSmallRemoteRewrite(6, 1), "Remote rewrite limits large divergence on either side");
     await git.ValidateExecutableAsync(CancellationToken.None);
-    var invalidExecutable = Path.Combine(workspace, "invalid-git.exe");
+    var invalidExecutable = Path.Combine(workspace, OperatingSystem.IsWindows() ? "invalid-git.exe" : "invalid-git");
     await File.WriteAllTextAsync(invalidExecutable, "fixture file, not an executable");
     await ExpectedGitFailure(() => new GitRepository(invalidExecutable).ValidateExecutableAsync(CancellationToken.None),
         "Git executable validation rejects an existing invalid executable");
@@ -106,7 +107,7 @@ try
         await git.ResolveTipAsync(main) == initial, "Undo with a clean index leaves a tracked file unstaged");
     await File.WriteAllTextAsync(Path.Combine(project, file), originalContent);
 
-    var sshProbe = Path.Combine(AppContext.BaseDirectory, "GitWorktreeClient.IntegrationTests.exe");
+    var sshProbe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "GitWorktreeClient.IntegrationTests.exe" : "GitWorktreeClient.IntegrationTests");
     var sshLog = Path.Combine(workspace, "ssh arguments.txt");
     var keyFile = Path.Combine(workspace, "fixture's key path");
     await File.WriteAllTextAsync(keyFile, "The fixture SSH executable records arguments only.");
@@ -400,7 +401,14 @@ try
     Check(undo.Head == baseTip && undo.Changes.Count == 5 && undo.Changes.All(change => change.IsStaged) &&
           File.Exists(Path.Combine(editingPath, "two.txt")), "Undo keeps the files and index while moving the branch back");
 
-    Console.WriteLine("Git Credential Manager executable is reachable on this installation: " + await git.CredentialManagerVersionAsync());
+    try
+    {
+        Console.WriteLine("Git Credential Manager executable is reachable on this installation: " + await git.CredentialManagerVersionAsync());
+    }
+    catch (GitException) when (!OperatingSystem.IsWindows())
+    {
+        Console.WriteLine("Git Credential Manager is not installed here (optional outside Git for Windows).");
+    }
     passed = true;
 }
 finally

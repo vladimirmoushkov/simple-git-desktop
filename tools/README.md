@@ -16,6 +16,20 @@ $bench = "artifacts/build/bench/bin/GitWorktreeClient.Bench/release/gwc-bench.ex
 
 The runner finds the probe at `artifacts/build/bench/bin/GitWorktreeClient.WpfProbe/release/GitWorktreeClient.WpfProbe.dll` (or pass `--hook`).
 
+## Core micro-benchmark (`gwc-corebench`)
+
+`GitWorktreeClient.CoreBench` times `GitWorktreeClient.Core` operations in-process, R32's Core (compiled from commit 327aa91 under the name `GitWorktreeClient.Core.Baseline` by `Baseline/*.csproj`, which runs `git archive` at build time) against the current Core, interleaved round by round. Results and method: `docs/perf/CORE.md`.
+
+```powershell
+dotnet build tools/GitWorktreeClient.CoreBench -c Release --artifacts-path artifacts/build/core
+$core = "artifacts/build/core/bin/GitWorktreeClient.CoreBench/release/gwc-corebench.exe"
+& $core core --n 20 --repo ref=C:\dev\reference-repo --repo large=C:\dev\gwc-fixtures\large\repo [--ops status,files,...] --out r.json --md r.md
+& $core synth C:\dev\gwc-fixtures\synth\s8000 8000        # synthetic checkout with N tracked files (status crossover)
+& $core patch-probe <repo> <commits>                      # libgit2 patch text vs `git diff`, read-only
+```
+
+Operations: `open`, `reopen`, `status`, `history`, `files`, `patch-small`, `patch-large`, `side`, `worktree-patch`, `inventory`, `stamp`. Every repository is only read.
+
 ## Fixtures
 
 ```powershell

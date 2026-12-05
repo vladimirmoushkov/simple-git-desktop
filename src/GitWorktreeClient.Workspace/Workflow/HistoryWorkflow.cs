@@ -42,7 +42,7 @@ public sealed class HistoryWorkflow : ObservableObject
         new(FileListCacheEntries, FileListCacheBytes, EstimateFiles);
     private PagedStream<Commit>? _stream;
     private (string Repository, string Tip, string? Query)? _streamKey;
-    private int? _pageSize;
+    private int? _pageSize = GitRepository.HistoryPageSize;
     private int _pageNumber;
     private HistoryPage? _page;
     private HistoryPageKey? _reading;
@@ -877,8 +877,8 @@ public sealed class HistoryWorkflow : ObservableObject
             return _stream;
         DisposeStream();
         _streamKey = key;
-        // Core's default page size; the summary learns it from the first full page.
-        return _stream = session.Git.OpenHistory(session.Location, tip, search: query);
+        // Core's page size (inconsistency 13: never a local constant).
+        return _stream = session.Git.OpenHistory(session.Location, tip, GitRepository.HistoryPageSize, search: query);
     }
 
     private void DisposeStream()

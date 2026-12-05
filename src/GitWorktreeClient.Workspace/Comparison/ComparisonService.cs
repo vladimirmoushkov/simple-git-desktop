@@ -65,7 +65,7 @@ public sealed class ComparisonService
             Diagnostics.PerfTrace.Phase("comparison-read-start");
             try
             {
-                await ComparisonBuilder.BuildAsync(git.ReadPreviewDiffLinesAsync(checkout, request, token), document, token)
+                await ComparisonBuilder.BuildAsync(git.ReadPreviewDiffLinesAsync(checkout, request, PatchReadOptions.Complete, token), document, token)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }

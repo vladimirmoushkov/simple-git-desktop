@@ -107,9 +107,7 @@ public static class HistoryActions
         {
             var session = shell.Workspace.Session!;
             var commit = history.SelectedCommits[0].Commit;
-            var git = await Task.Run(() => shell.Platform.Git.FindGit()).ConfigureAwait(true)
-                      ?? throw new ShellLaunchException("Git was not found.");
-            await shell.Platform.Shell.RunInTerminalAsync(session.CheckoutPath, git,
+            await shell.Platform.Shell.RunInTerminalAsync(session.CheckoutPath, session.Git.ExecutablePath,
                 ["--no-pager", "show", "--no-ext-diff", "--stat", "--format=fuller", commit.Id, "--"]).ConfigureAwait(true);
         }, _ => TerminalBlocked() == null, _ => TerminalBlocked());
 

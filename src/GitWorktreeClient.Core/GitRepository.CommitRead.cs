@@ -5,7 +5,8 @@ namespace GitWorktreeClient.Core;
 
 public sealed partial class GitRepository
 {
-    private const int RecentHistoryLimit = 32;
+    /// <summary>Commits read in-process before `git log --skip` takes over; above the first page (200) so it needs no process.</summary>
+    private const int RecentHistoryLimit = 256;
     private sealed record RecentHistory(IReadOnlyList<Commit> Commits, bool Complete);
 
     private RecentHistory? TryReadRecentHistory(RepositoryLocation checkout, string tip, CancellationToken token)
@@ -20,36 +21,79 @@ public sealed partial class GitRepository
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.GetValueOrDefault("log.showSignature", false))
                 return null;
 
+            // Git's default `git log <tip>` order (revision.c, no limiting options): pop the newest commit from a list
+            // sorted by committer date, where a parent is inserted after every queued commit with the same or a newer
+            // date; parents are queued once. `git log --skip=N` continues the same walk.
             var commits = new List<Commit>(RecentHistoryLimit);
-            var current = repo.Lookup<LibGit2Sharp.Commit>(tip);
-            while (current != null)
+            var first = repo.Lookup<LibGit2Sharp.Commit>(tip);
+            if (first == null)
+                return null;
+            var queue = new LinkedList<(LibGit2Sharp.Commit Commit, long Date)>();
+            queue.AddFirst((first, first.Committer.When.ToUnixTimeSeconds()));
+            var seen = new HashSet<string>(StringComparer.Ordinal) { first.Sha };
+            while (queue.First is { } next && commits.Count < RecentHistoryLimit)
             {
                 token.ThrowIfCancellationRequested();
+                var current = next.Value.Commit;
                 if (!string.IsNullOrEmpty(current.Encoding) &&
                     !string.Equals(current.Encoding, "UTF-8", StringComparison.OrdinalIgnoreCase))
                     break;
+                queue.RemoveFirst();
 
                 var parents = current.Parents.ToArray();
                 var author = current.Author;
                 commits.Add(new Commit(current.Sha, parents.Select(parent => parent.Sha).ToArray(), author.Name,
-                    author.When.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture), current.MessageShort));
+                    GitStrictIsoDate(author.When), GitSubject(current.Message)));
 
-                if (parents.Length == 0)
-                    return new RecentHistory(commits, Complete: true);
-
-                // Every emitted commit has an unambiguous position in Git's walk. Git resumes at the first branch point.
-                if (parents.Length != 1 || commits.Count == RecentHistoryLimit)
-                    break;
-
-                current = parents[0];
+                foreach (var parent in parents)
+                {
+                    if (!seen.Add(parent.Sha))
+                        continue;
+                    var date = parent.Committer.When.ToUnixTimeSeconds();
+                    var position = queue.First;
+                    while (position != null && position.Value.Date >= date)
+                        position = position.Next;
+                    if (position == null)
+                        queue.AddLast((parent, date));
+                    else
+                        queue.AddBefore(position, (parent, date));
+                }
             }
 
-            return commits.Count > 0 ? new RecentHistory(commits, Complete: false) : null;
+            if (queue.Count == 0 && commits.Count > 0)
+                return new RecentHistory(commits, Complete: true);            return commits.Count > 0 ? new RecentHistory(commits, Complete: false) : null;
         }
         catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// pretty.c format_subject for %s: skip blank lines, then join the lines of the first paragraph with one
+    /// space, each without trailing white space.
+    /// </summary>
+    internal static string GitStrictIsoDate(DateTimeOffset when) =>
+        when.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) +
+        (when.Offset == TimeSpan.Zero ? "Z" : when.ToString("zzz", CultureInfo.InvariantCulture));
+
+    internal static string GitSubject(string message)
+    {
+        var lines = message.Split('\n');
+        var index = 0;
+        while (index < lines.Length && lines[index].Trim(' ', '\t', '\r', '\v', '\f').Length == 0)
+            index++;
+        var subject = new System.Text.StringBuilder();
+        for (; index < lines.Length; index++)
+        {
+            var line = lines[index].TrimEnd(' ', '\t', '\r', '\v', '\f');
+            if (line.Length == 0)
+                break;
+            if (subject.Length > 0)
+                subject.Append(' ');
+            subject.Append(line);
+        }
+        return subject.ToString();
     }
 
     private IReadOnlyList<CommitFile>? TryListPlainCommitFiles(RepositoryLocation checkout, string id, string? parent,

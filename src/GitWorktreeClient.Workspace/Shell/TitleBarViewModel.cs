@@ -28,7 +28,8 @@ public sealed class TitleBarViewModel : ObservableObject
     private readonly OperationTracker _operations;
     private readonly LatestRequest _remoteRead = new();
     private string? _cachedCommonDirectory;
-    private (string CommonDirectory, IReadOnlyList<string> Names, string Stamp)? _remotes;
+    private (string CommonDirectory, IReadOnlyList<string> Names)? _remotes;
+    private InventoryEntry? _inventory;
     private string _repositoryText = "Open a repository";
     private string _repositoryTooltip = "Choose a repository";
     private string _worktreeText = "";
@@ -181,31 +182,32 @@ public sealed class TitleBarViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Reads the remotes off the UI thread. Unless <paramref name="force"/>d, a repository whose configuration file is
-    /// unchanged since the last read is not asked again (every refresh changes the session).
+    /// Reads the remotes off the UI thread from the repository's inventory (Core's <see cref="GitRepositoryInventory"/>):
+    /// while its stamp shows no change to references, configuration or worktrees, nothing is read again (every refresh
+    /// changes the session). <paramref name="force"/> re-reads (after remotes were edited).
     /// </summary>
     private void ReadRemotes(WorkspaceSession? session, bool force)
     {
         if (session == null)
             return;
         var ticket = _remoteRead.Begin();
-        var known = _remotes is { } cached && PathKeys.Same(cached.CommonDirectory, session.Location.CommonDirectory) && !force
-            ? cached.Stamp : null;
+        if (force)
+            _inventory = null;
         _ = Task.Run(async () =>
         {
             try
             {
-                var stamp = ConfigStamp(session.Location.CommonDirectory);
-                if (known != null && stamp == known)
-                    return;
-                var names = await session.Git.ListRemotesAsync(session.Location, ticket.Token).ConfigureAwait(false);
+                var names = (await InventoryAsync(session, ticket.Token).ConfigureAwait(false)).Remotes;
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent || _workspace.Session is not { } current ||
                         !PathKeys.Same(current.Location.CommonDirectory, session.Location.CommonDirectory))
                         return;
-                    _remotes = (session.Location.CommonDirectory, names, stamp);
-                    Raise(nameof(Remotes));
+                    var changed = _remotes is not { } known || !PathKeys.Same(known.CommonDirectory, session.Location.CommonDirectory) ||
+                                  !known.Names.SequenceEqual(names);
+                    _remotes = (session.Location.CommonDirectory, names);
+                    if (changed)
+                        Raise(nameof(Remotes));
                     Sync.Update(current, names);
                 });
             }
@@ -218,7 +220,7 @@ public sealed class TitleBarViewModel : ObservableObject
                     if (ticket.IsCurrent && _workspace.Session is { } current &&
                         PathKeys.Same(current.Location.CommonDirectory, session.Location.CommonDirectory) && Remotes == null)
                     {
-                        _remotes = (session.Location.CommonDirectory, Array.Empty<string>(), "");
+                        _remotes = (session.Location.CommonDirectory, Array.Empty<string>());
                         Sync.Update(current, []);
                     }
                 });
@@ -226,19 +228,29 @@ public sealed class TitleBarViewModel : ObservableObject
         }, ticket.Token);
     }
 
-    /// <summary>Size and time of the repository's config file (remotes live there).</summary>
-    private static string ConfigStamp(string commonDirectory)
+    /// <summary>The cached inventory and the repository it belongs to (replaced as a whole; read from workers).</summary>
+    private sealed record InventoryEntry(string CommonDirectory, GitRepositoryInventory Inventory);
+
+    /// <summary>
+    /// Branches, worktrees and remotes of the open repository. Core compares its file-system stamp with the cached
+    /// inventory's and returns the cached one when nothing that affects them changed (no Git process, no repository
+    /// read); otherwise it reads them again. Worker threads.
+    /// </summary>
+    private async Task<GitRepositoryInventory> InventoryAsync(WorkspaceSession session, CancellationToken token)
     {
-        try
-        {
-            var info = new FileInfo(Path.Combine(commonDirectory, "config"));
-            return info.Exists ? $"{info.Length}:{info.LastWriteTimeUtc.Ticks}" : "-";
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return "?";
-        }
+        var common = session.Location.CommonDirectory;
+        var previous = Volatile.Read(ref _inventory) is { } cached && PathKeys.Same(cached.CommonDirectory, common) ? cached.Inventory : null;
+        var inventory = await session.Git.ReadInventoryAsync(session.Location, previous, token).ConfigureAwait(false);
+        Volatile.Write(ref _inventory, new InventoryEntry(common, inventory));
+        return inventory;
     }
+
+    /// <summary>
+    /// The flyout rows' stamp: Core's <see cref="GitRepositoryStamp"/> components that can change worktree and branch rows
+    /// (HEAD, references, configuration, worktree metadata), and the checkout (rows mark the current one).
+    /// </summary>
+    internal static string RowStamp(string checkout, GitRepositoryStamp stamp) =>
+        $"{checkout}|{stamp.Head:x}|{stamp.References:x}|{stamp.Configuration:x}|{stamp.Worktrees:x}";
 
     /// <summary>The repository flyout opened: rows come from the registry at once (no disk or Git access).</summary>
     public void LoadRepositories()
@@ -286,14 +298,13 @@ public sealed class TitleBarViewModel : ObservableObject
     private Task<string> ReadStampAsync(CancellationToken token)
     {
         var session = _workspace.Session ?? throw new InvalidOperationException("No repository is open.");
-        var generation = _workspace.Generation;
-        return Task.Run(() => $"{session.CheckoutPath}|{RepositoryStamp.Read(session.Location, generation)}", token);
+        return Task.Run(() => RowStamp(session.CheckoutPath, session.Git.ReadRepositoryStamp(session.Location)), token);
     }
 
     private async Task<IReadOnlyList<WorktreeItem>> ReadWorktreesAsync(CancellationToken token)
     {
         var session = _workspace.Session ?? throw new InvalidOperationException("No repository is open.");
-        var trees = await session.Git.ListWorktreesAsync(session.Location, token).ConfigureAwait(false);
+        var trees = (await InventoryAsync(session, token).ConfigureAwait(false)).Worktrees;
         return trees.Select(tree =>
         {
             var item = new WorktreeItem(tree, PathKeys.Same(tree.Path, session.CheckoutPath));
@@ -318,7 +329,7 @@ public sealed class TitleBarViewModel : ObservableObject
     {
         var session = _workspace.Session ?? throw new InvalidOperationException("No repository is open.");
         var detailsRead = BranchInventory.ReadAsync(session.Location, token);
-        var branches = await session.Git.ListBranchesAsync(session.Location, token).ConfigureAwait(false);
+        var branches = (await InventoryAsync(session, token).ConfigureAwait(false)).Branches;
         var details = await detailsRead.ConfigureAwait(false);
         var current = session.Status.Branch;
         var list = branches.Select(branch =>

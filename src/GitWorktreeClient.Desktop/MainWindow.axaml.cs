@@ -71,6 +71,8 @@ public sealed partial class MainWindow : Window, ICommandHost
         };
         PositionChanged += (_, _) => RememberNormalBounds();
         Closing += OnClosing;
+        Activated += (_, _) => Shell.WindowActivated();
+        Deactivated += (_, _) => Shell.WindowDeactivated();
         Shell.Workspace.Opened += SchedulePrewarm;
     }
 

@@ -28,6 +28,18 @@
     </DataTemplate>
   </UserControl.DataTemplates>
 
+  <UserControl.Resources>
+    <!-- One shared context menu for both lists (not one per row): it acts on the selection. -->
+    <MenuFlyout x:Key="FileMenu">
+      <MenuItem input:CommandBinder.Command="changes.stageSelected" />
+      <MenuItem input:CommandBinder.Command="changes.unstageSelected" />
+      <Separator />
+      <MenuItem input:CommandBinder.Command="comparison.revealFile" />
+      <MenuItem input:CommandBinder.Command="comparison.openExternally" />
+      <MenuItem input:CommandBinder.Command="comparison.copyPath" />
+    </MenuFlyout>
+  </UserControl.Resources>
+
   <Panel>
     <gwc:SectionsPanel Name="Sections">
       <Grid Name="UnstagedHeader" Height="28" ColumnDefinitions="Auto,Auto,*,Auto" Margin="12,4,6,0" IsVisible="{Binding HasUnstaged}">
@@ -50,7 +62,7 @@
         </StackPanel>
       </Grid>
       <ListBox Name="UnstagedList" gwc:SectionsPanel.Fill="True" ItemsSource="{Binding Unstaged}" SelectionMode="Multiple"
-               AutomationProperties.Name="Unstaged files" IsVisible="{Binding HasUnstaged}" />
+               AutomationProperties.Name="Unstaged files" IsVisible="{Binding HasUnstaged}" ContextFlyout="{StaticResource FileMenu}" />
       <Grid Name="StagedHeader" Height="28" ColumnDefinitions="Auto,Auto,*,Auto" Margin="12,6,6,0" IsVisible="{Binding HasStaged}">
         <TextBlock Classes="section" Text="Staged" VerticalAlignment="Center" />
         <Border Grid.Column="1" Classes="badge" Margin="6,0,0,0"><TextBlock Text="{Binding Staged.Count}" /></Border>
@@ -59,7 +71,7 @@
         </Button>
       </Grid>
       <ListBox Name="StagedList" gwc:SectionsPanel.Fill="True" ItemsSource="{Binding Staged}" SelectionMode="Multiple"
-               AutomationProperties.Name="Staged files" IsVisible="{Binding HasStaged}" />
+               AutomationProperties.Name="Staged files" IsVisible="{Binding HasStaged}" ContextFlyout="{StaticResource FileMenu}" />
     </gwc:SectionsPanel>
     <gwc:EmptyState DataContext="{Binding ListState}" />
   </Panel>

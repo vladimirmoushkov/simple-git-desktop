@@ -39,7 +39,16 @@
       </TextBox.InnerLeftContent>
     </TextBox>
     <Panel Grid.Row="1">
-      <ListBox Name="CommitList" ItemsSource="{Binding Commits}" AutomationProperties.Name="Commits" />
+      <ListBox Name="CommitList" ItemsSource="{Binding Commits}" AutomationProperties.Name="Commits">
+        <ListBox.ContextFlyout>
+          <MenuFlyout>
+            <MenuItem input:CommandBinder.Command="history.copyCommitId" />
+            <Separator />
+            <MenuItem input:CommandBinder.Command="history.undoCommit" />
+            <MenuItem input:CommandBinder.Command="history.squash" />
+          </MenuFlyout>
+        </ListBox.ContextFlyout>
+      </ListBox>
       <gwc:EmptyState DataContext="{Binding CommitsState}" />
     </Panel>
     <Grid Grid.Row="2" Height="28" ColumnDefinitions="*,Auto" Margin="12,0,6,0">
@@ -75,7 +84,15 @@
       </TextBox>
     </StackPanel>
     <Panel Grid.Row="5">
-      <ListBox Name="CommitFiles" ItemsSource="{Binding VisibleFiles}" AutomationProperties.Name="Changed files" />
+      <ListBox Name="CommitFiles" ItemsSource="{Binding VisibleFiles}" AutomationProperties.Name="Changed files">
+        <ListBox.ContextFlyout>
+          <MenuFlyout>
+            <MenuItem input:CommandBinder.Command="comparison.revealFile" />
+            <MenuItem input:CommandBinder.Command="comparison.openExternally" />
+            <MenuItem input:CommandBinder.Command="comparison.copyPath" />
+          </MenuFlyout>
+        </ListBox.ContextFlyout>
+      </ListBox>
       <gwc:EmptyState DataContext="{Binding FilesState}" />
     </Panel>
   </Grid>

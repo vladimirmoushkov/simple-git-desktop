@@ -132,6 +132,8 @@ public sealed class ShellViewModel : ObservableObject
 
     private void OnWorkspaceChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(WorkspaceController.View))
+            RefreshFileCommands();
         if (e.PropertyName is nameof(WorkspaceController.Session) or nameof(WorkspaceController.IsOpening))
         {
             RaiseShellState();
@@ -167,12 +169,71 @@ public sealed class ShellViewModel : ObservableObject
                 Workspace.Open(folder);
         }, _ => !Operations.IsWriting);
 
+        // The file of the visible comparison (overflow menu and file context menus).
+        Commands[HistoryCommands.RevealFile].SetHandler(_ => Platform.Shell.RevealFileAsync(ActiveFilePath()!),
+            _ => ActiveFilePath() != null, _ => "Select a file");
+        Commands[HistoryCommands.OpenFileExternally].SetHandler(_ => Platform.Shell.OpenFileAsync(ActiveFilePath()!),
+            _ => ActiveFilePath() != null, _ => "Select a file");
+        Commands[HistoryCommands.CopyPath].SetHandler(async _ =>
+        {
+            var path = ActiveFilePath()!;
+            await Platform.Clipboard.SetTextAsync(path).ConfigureAwait(true);
+            Operations.ShowNotice($"Copied {path}");
+        }, _ => ActiveFilePath() != null, _ => "Select a file");
+        foreach (var comparison in new[] { Workspace.Changes.Comparison, Workspace.History.Comparison })
+            comparison.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(ComparisonWorkflow.Request))
+                    RefreshFileCommands();
+            };
+
         Commands[HistoryCommands.CopyCommitId].SetHandler(async _ =>
         {
             var commit = Workspace.History.SelectedCommit!.Commit;
             await Platform.Clipboard.SetTextAsync(commit.Id).ConfigureAwait(true);
             Operations.ShowNotice($"Copied {commit.ShortId}");
         }, _ => Workspace.History.SelectedCommit != null, _ => "Select a commit");
+    }
+
+    /// <summary>Full path of the file in the visible comparison, or null.</summary>
+    public string? ActiveFilePath()
+    {
+        var comparison = Workspace.View == WorkspaceView.History ? Workspace.History.Comparison : Workspace.Changes.Comparison;
+        return comparison.Request is { } request && Workspace.HasSession
+            ? Path.GetFullPath(Path.Combine(request.Directory, request.Path))
+            : null;
+    }
+
+    private void RefreshFileCommands()
+    {
+        Commands[HistoryCommands.RevealFile].Refresh();
+        Commands[HistoryCommands.OpenFileExternally].Refresh();
+        Commands[HistoryCommands.CopyPath].Refresh();
+    }
+
+    // ------------------------------------------------------------------ refresh when the window comes back
+
+    private ITimer? _activationRefresh;
+    private bool _wasDeactivated;
+
+    /// <summary>The window lost activation: the next activation refreshes (R32's focus refresh).</summary>
+    public void WindowDeactivated() => _wasDeactivated = true;
+
+    /// <summary>
+    /// The window was activated again: after 500 ms (so a quick Alt+Tab does not read twice) the open checkout is
+    /// re-read as background work, which never clears an error that is shown (inconsistency 2).
+    /// </summary>
+    public void WindowActivated()
+    {
+        if (!_wasDeactivated)
+            return;
+        _wasDeactivated = false;
+        _activationRefresh?.Dispose();
+        _activationRefresh = Time.CreateTimer(_ => Ui.Post(() =>
+        {
+            if (!Dialogs.IsOpen && !Operations.IsWriting && Workspace.HasSession && !Workspace.IsOpening)
+                Workspace.Refresh(background: true);
+        }), null, TimeSpan.FromMilliseconds(500), Timeout.InfiniteTimeSpan);
     }
 
     public Task ShowErrorDetailsAsync()

@@ -116,9 +116,13 @@ public sealed class ComparisonWorkflow : ObservableObject
         Diagnostics.PerfTrace.Phase("comparison-show");
         Request = request;
         _loadStarted = Stopwatch.GetTimestamp();
-        IsLoading = true;
-        State.ShowLoading("Reading changes…");
         var displayed = _document;
+        // Revalidating the comparison that is already shown (a refresh): nothing visible changes unless the key does.
+        if (displayed is not { IsComplete: true } || displayed.Request != request)
+        {
+            IsLoading = true;
+            State.ShowLoading("Reading changes…");
+        }
         if (request.Kind == DiffKind.Commit)
         {
             // A commit comparison's key is object IDs only (no disk access) and Start only queues the read, so there is
@@ -211,7 +215,14 @@ public sealed class ComparisonWorkflow : ObservableObject
             DocumentUpdated?.Invoke(document);
             DocumentCompleted?.Invoke(document);
         }
+        Presented?.Invoke(document);
     }
+
+    /// <summary>
+    /// Raised on the UI thread whenever a request was answered: a new or cached document, or the shown one revalidated
+    /// unchanged (the refresh bench's "done" for an unchanged checkout).
+    /// </summary>
+    public event Action<ComparisonDocument?>? Presented;
 
     private void OnDocumentChanged(ComparisonDocument document)
     {

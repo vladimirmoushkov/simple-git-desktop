@@ -1,30 +1,71 @@
+using System.ComponentModel;
+using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Commands;
+using GitWorktreeClient.Workspace.Settings;
 using GitWorktreeClient.Workspace.Threading;
 using GitWorktreeClient.Workspace.Workflow;
 
 namespace GitWorktreeClient.Workspace.Shell;
 
+/// <summary>One entry of the identity picker.</summary>
+public sealed record IdentityOption(string Label, string? Detail, IdentityChoice? Choice, bool IsChecked, bool IsSeparator = false,
+    string? CommandId = null)
+{
+    public bool IsCommand => CommandId != null;
+}
+
 /// <summary>
-/// The commit composer: message, identity chip, Commit button and the unpushed-commit strip. The shell provides the
-/// layout and states; committing, identities and the expanded editor are the changes feature's (stubs for now).
+/// The commit composer: the message (a draft per checkout, kept across view and repository switches and restarts
+/// until committed), the identity chip and its picker, the Commit button with its count and enable rule, the
+/// summary-length hint, and the unpushed-commit strip with Undo. Writes run through <see cref="ChangesActions"/>. UI thread.
 /// </summary>
 public sealed class ComposerViewModel : ObservableObject
 {
-    private readonly ChangesWorkflow _changes;
-    private string _message = "";
+    public const int SummaryLimit = 72;
 
-    public ComposerViewModel(ChangesWorkflow changes, CommandRegistry commands)
+    private readonly ShellViewModel _shell;
+    private readonly ChangesWorkflow _changes;
+    private readonly LatestRequest _authorRead = new();
+    private readonly LatestRequest _pendingRead = new();
+    private string _message = "";
+    private string? _draftKey;
+    private int _draftRevision;
+    private ConfiguredGitAuthor? _gitAuthor;
+    private string? _gitAuthorError;
+    private string? _authorFor;
+    private long _authorReadAt;
+    private ResolvedIdentity _identity = new(new GitIdentity("", ""), "Reading the commit identity…", null);
+    private IdentityChoice _choice = IdentityChoice.Automatic;
+    private CommitItem? _pending;
+    private (string Checkout, string Head, bool LocalOnly)? _pendingKey;
+
+    public ComposerViewModel(ShellViewModel shell)
     {
-        _changes = changes;
+        _shell = shell;
+        _changes = shell.Workspace.Changes;
+        var commands = shell.Commands;
         Commit = commands[ChangesCommands.Commit];
         Expand = commands[ChangesCommands.ExpandEditor];
         ChooseIdentity = commands[ChangesCommands.ChooseIdentity];
         UndoLastCommit = commands[ChangesCommands.UndoLastCommit];
-        changes.PropertyChanged += (_, e) =>
+        Drafts = new DraftStore(shell.Settings.Location.File is { Length: > 0 } file ? DraftStore.PathBeside(file) : null, shell.Time);
+        _ = Drafts.LoadAsync().ContinueWith(_ => shell.Ui.Post(OnDraftsLoaded), TaskScheduler.Default);
+        Actions = new ChangesActions(shell, this);
+
+        _changes.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName is nameof(ChangesWorkflow.Staged))
-                Raise(nameof(CommitText));
+            if (e.PropertyName is nameof(ChangesWorkflow.Staged) or nameof(ChangesWorkflow.HasConflicts))
+                RaiseCommitState();
         };
+        shell.Workspace.PropertyChanged += OnWorkspaceChanged;
+        shell.Workspace.Opened += () => { ReadAuthor(force: true); UpdatePending(); };
+        shell.Workspace.Refreshed += () => { ReadAuthor(force: false); UpdatePending(); };
+        shell.Settings.Changed += () =>
+        {
+            UpdateIdentity();
+            Raise(nameof(IdentityOptions));
+        };
+        shell.Operations.StateChanged += () => Raise(nameof(CanUndo));
     }
 
     public AppCommand Commit { get; }
@@ -32,7 +73,98 @@ public sealed class ComposerViewModel : ObservableObject
     public AppCommand ChooseIdentity { get; }
     public AppCommand UndoLastCommit { get; }
 
-    public string Message { get => _message; set => Set(ref _message, value ?? ""); }
+    internal ChangesActions Actions { get; }
+    public DraftStore Drafts { get; }
+
+    // ------------------------------------------------------------------ message and draft
+
+    /// <summary>The commit message of the open checkout (its draft).</summary>
+    public string Message
+    {
+        get => _message;
+        set
+        {
+            if (!Set(ref _message, value ?? ""))
+                return;
+            _draftRevision++;
+            if (_draftKey != null)
+                Drafts.Set(_draftKey, _message);
+            RaiseMessageState();
+        }
+    }
+
+    /// <summary>Bumped by every edit; a commit clears the draft only if it is unchanged since submission.</summary>
+    public int DraftRevision => _draftRevision;
+
+    /// <summary>The draft key of the open checkout (its Git directory), or null.</summary>
+    public string? DraftKey => _draftKey;
+
+    /// <summary>Raised when the composer wants keyboard focus in the message field (after Undo, after the editor).</summary>
+    public event Action? FocusMessageRequested;
+
+    internal void RequestMessageFocus() => FocusMessageRequested?.Invoke();
+
+    internal void Post(Action action) => _shell.Ui.Post(action);
+
+    /// <summary>The first line of the message, trimmed.</summary>
+    public string Summary => (_message.Split('\n', 2)[0]).Trim();
+
+    public int SummaryLength => System.Globalization.StringInfo.ParseCombiningCharacters(Summary).Length;
+
+    public bool IsSummaryLong => SummaryLength > SummaryLimit;
+
+    /// <summary>"Summary 46 / 72"; shown under the field only when the summary is too long, always in the editor.</summary>
+    public string SummaryHint => $"Summary {SummaryLength} / {SummaryLimit}";
+
+    public string StagedHint => _changes.Staged.Count switch
+    {
+        0 => "Nothing staged",
+        1 => "1 file staged",
+        var count => $"{count:N0} files staged"
+    };
+
+    /// <summary>Stores <paramref name="text"/> as the draft of another checkout (the checkout changed meanwhile).</summary>
+    internal void StoreDraft(string key, string text, bool onlyIfEmpty)
+    {
+        if (_draftKey != null && PathKeys.Same(key, _draftKey))
+        {
+            if (!onlyIfEmpty || string.IsNullOrWhiteSpace(_message))
+                Message = text;
+            return;
+        }
+        if (!onlyIfEmpty || string.IsNullOrWhiteSpace(Drafts.Get(key)))
+            Drafts.Set(key, text);
+    }
+
+    /// <summary>After a commit: clears the submitted draft unless it was edited meanwhile (R32's revision rule).</summary>
+    internal void ClearSubmittedDraft(string key, string submitted, int revision)
+    {
+        if (_draftKey != null && PathKeys.Same(key, _draftKey))
+        {
+            if (_draftRevision == revision && _message == submitted)
+                Message = "";
+            return;
+        }
+        if (Drafts.Get(key) == submitted)
+            Drafts.Remove(key);
+    }
+
+    private void OnDraftsLoaded()
+    {
+        // The checkout opened before the drafts file was read: show its draft unless the user has typed already.
+        if (_draftKey != null && _message.Length == 0 && Drafts.Get(_draftKey) is { Length: > 0 } saved)
+            SetMessageFromDraft(saved);
+    }
+
+    private void SetMessageFromDraft(string text)
+    {
+        if (!Set(ref _message, text, nameof(Message)))
+            return;
+        _draftRevision++;
+        RaiseMessageState();
+    }
+
+    // ------------------------------------------------------------------ commit enablement
 
     public string CommitText => _changes.Staged.Count switch
     {
@@ -41,10 +173,305 @@ public sealed class ComposerViewModel : ObservableObject
         var count => $"Commit {count:N0} files"
     };
 
-    /// <summary>The identity the next commit uses (the changes feature resolves it).</summary>
-    public string IdentityText { get; set; } = "Git identity";
+    /// <summary>Why Commit is disabled right now (its tooltip), or null when it can commit.</summary>
+    public string? CommitBlockedReason
+    {
+        get
+        {
+            if (_shell.Workspace.Session is not { } session)
+                return "Open a repository first";
+            if (session.Location.WorktreePath == null)
+                return "A bare repository has no working tree to commit from";
+            if (_changes.HasConflicts)
+                return "Resolve the conflicts before committing";
+            if (_changes.Staged.Count == 0)
+                return "Stage the files to commit";
+            if (string.IsNullOrWhiteSpace(_message))
+                return "Write a commit message";
+            if (!_identity.IsUsable)
+                return _gitAuthor == null && _gitAuthorError == null ? "Reading the commit identity…" : "Choose a commit identity";
+            return null;
+        }
+    }
+
+    public bool CanCommit => CommitBlockedReason == null;
+
+    private void RaiseMessageState()
+    {
+        Raise(nameof(Summary));
+        Raise(nameof(SummaryLength));
+        Raise(nameof(IsSummaryLong));
+        Raise(nameof(SummaryHint));
+        RaiseCommitState();
+    }
+
+    private void RaiseCommitState()
+    {
+        Raise(nameof(CommitText));
+        Raise(nameof(StagedHint));
+        Raise(nameof(CommitBlockedReason));
+        Raise(nameof(CanCommit));
+        Raise(nameof(UndoTooltip));
+        Commit.Refresh();
+        CommitStateChanged?.Invoke();
+    }
+
+    /// <summary>Raised when <see cref="CanCommit"/> or <see cref="CommitText"/> may have changed (the editor follows it).</summary>
+    public event Action? CommitStateChanged;
+
+    // ------------------------------------------------------------------ identity
+
+    public ResolvedIdentity Identity => _identity;
+    public IdentityChoice Choice => _choice;
+    public bool HasIdentity => _identity.IsUsable;
+    public string IdentityName => _identity.IsUsable ? _identity.Effective.Name : "No commit identity";
+    public string IdentityEmail => _identity.Effective.Email;
+    public string IdentityInitials => CommitIdentity.Initials(_identity.IsUsable ? _identity.Effective.Name : null);
+
+    /// <summary>Kept for the shell's original binding: the identity shown on the chip.</summary>
+    public string IdentityText => IdentityName;
+
+    /// <summary>"Name &lt;email&gt;" and where it comes from (R32's tooltip), or the read error.</summary>
+    public string IdentityTooltip => _gitAuthorError is { } error
+        ? $"{_identity.Display}\n{_identity.Source}\nGit configuration could not be read: {error}"
+        : $"{_identity.Display}\n{_identity.Source}";
+
+    /// <summary>Accessible name of the chip.</summary>
+    public string IdentityAccessibleName => $"Commit identity: {_identity.Display}";
+
+    /// <summary>The picker: Automatic, App default (when set), saved profiles, the explicit choice, Edit identities….</summary>
+    public IReadOnlyList<IdentityOption> IdentityOptions
+    {
+        get
+        {
+            var settings = _shell.Settings.Current;
+            var appDefault = CommitIdentity.AppDefaultOf(settings);
+            var automatic = CommitIdentity.Resolve(IdentityChoice.Automatic, _gitAuthor, appDefault);
+            var options = new List<IdentityOption>
+            {
+                new("Automatic", automatic.IsUsable ? $"{automatic.Display} · {automatic.Source}" : automatic.Source,
+                    IdentityChoice.Automatic, _choice.Mode == IdentityMode.Automatic)
+            };
+            if (appDefault != null)
+                options.Add(new IdentityOption("App default", $"{appDefault.Name} <{appDefault.Email}>", IdentityChoice.AppDefault,
+                    _choice.Mode == IdentityMode.AppDefault));
+            var profiles = CommitIdentity.Profiles(settings).ToList();
+            if (_choice is { Mode: IdentityMode.Explicit, Identity: { } chosen } && !profiles.Contains(chosen))
+                profiles.Insert(0, chosen);
+            if (profiles.Count > 0)
+                options.Add(new IdentityOption("", null, null, false, IsSeparator: true));
+            foreach (var profile in profiles)
+                options.Add(new IdentityOption(profile.Name, profile.Email, new IdentityChoice(IdentityMode.Explicit, profile),
+                    _choice.Mode == IdentityMode.Explicit && _choice.Identity == profile));
+            options.Add(new IdentityOption("", null, null, false, IsSeparator: true));
+            options.Add(new IdentityOption("Edit identities…", null, null, false, CommandId: SettingsCommands.EditIdentities));
+            return options;
+        }
+    }
+
+    /// <summary>Raised when the chip asks for the picker (the view opens it at the chip).</summary>
+    public event Action? IdentityPickerRequested;
+
+    internal void RequestIdentityPicker()
+    {
+        Raise(nameof(IdentityOptions));
+        IdentityPickerRequested?.Invoke();
+    }
+
+    /// <summary>Stores the choice for this repository (persists across restarts) and re-resolves.</summary>
+    public void Choose(IdentityChoice choice)
+    {
+        if (_shell.Workspace.Session is not { } session)
+            return;
+        CommitIdentity.Store(_shell.Settings, session.Location.CommonDirectory, choice);
+        UpdateIdentity();
+        Raise(nameof(IdentityOptions));
+    }
+
+    /// <summary>Re-reads Git's configured author (on open; on refresh at most every 10 s).</summary>
+    private void ReadAuthor(bool force)
+    {
+        if (_shell.Workspace.Session is not { } session)
+            return;
+        var checkout = session.Location;
+        var now = _shell.Time.GetTimestamp();
+        if (!force && _authorFor == checkout.GitDirectory && _shell.Time.GetElapsedTime(_authorReadAt, now) < TimeSpan.FromSeconds(10))
+            return;
+        if (force || _authorFor != checkout.GitDirectory)
+        {
+            _gitAuthor = null;
+            _gitAuthorError = null;
+            UpdateIdentity();
+        }
+        _authorFor = checkout.GitDirectory;
+        _authorReadAt = now;
+        var ticket = _authorRead.Begin();
+        var git = session.Git;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var author = await git.GetConfiguredAuthorAsync(checkout, ticket.Token).ConfigureAwait(false);
+                _shell.Ui.Post(() =>
+                {
+                    if (!ticket.IsCurrent || _shell.Workspace.Session?.Location.GitDirectory != checkout.GitDirectory)
+                        return;
+                    _gitAuthor = author;
+                    _gitAuthorError = null;
+                    UpdateIdentity();
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) when (Operations.OperationTracker.IsReportable(ex))
+            {
+                _shell.Ui.Post(() =>
+                {
+                    if (!ticket.IsCurrent)
+                        return;
+                    _gitAuthor = new ConfiguredGitAuthor(new GitIdentity("", ""), null);
+                    _gitAuthorError = Operations.OperationError.From(ex).Summary;
+                    UpdateIdentity();
+                });
+            }
+        }, ticket.Token);
+    }
+
+    private void UpdateIdentity()
+    {
+        var settings = _shell.Settings.Current;
+        _choice = _shell.Workspace.Session is { } session
+            ? CommitIdentity.ChoiceFor(settings, session.Location.CommonDirectory)
+            : IdentityChoice.Automatic;
+        _identity = _gitAuthor == null && _gitAuthorError == null && _choice.Mode == IdentityMode.Automatic
+            ? new ResolvedIdentity(new GitIdentity("", ""), "Reading the commit identity…", null)
+            : CommitIdentity.Resolve(_choice, _gitAuthor, CommitIdentity.AppDefaultOf(settings));
+        Raise(nameof(Identity));
+        Raise(nameof(Choice));
+        Raise(nameof(HasIdentity));
+        Raise(nameof(IdentityName));
+        Raise(nameof(IdentityText));
+        Raise(nameof(IdentityEmail));
+        Raise(nameof(IdentityInitials));
+        Raise(nameof(IdentityTooltip));
+        Raise(nameof(IdentityAccessibleName));
+        RaiseCommitState();
+    }
+
+    // ------------------------------------------------------------------ unpushed-commit strip
 
     /// <summary>The newest unpushed commit, shown in a strip with Undo (null hides the strip).</summary>
-    public CommitItem? PendingCommit { get; set; }
-    public bool HasPendingCommit => PendingCommit != null;
+    public CommitItem? PendingCommit
+    {
+        get => _pending;
+        private set
+        {
+            if (!Set(ref _pending, value))
+                return;
+            Raise(nameof(HasPendingCommit));
+            Raise(nameof(PendingCaption));
+            Raise(nameof(PendingTooltip));
+            Raise(nameof(UndoTooltip));
+            Raise(nameof(CanUndo));
+            UndoLastCommit.Refresh();
+        }
+    }
+
+    public bool HasPendingCommit => _pending != null;
+
+    public string PendingCaption => _pending == null ? ""
+        : _shell.Workspace.Session?.Status.Upstream == null ? $"Not published · {_pending.RelativeDate}" : $"Not pushed · {_pending.RelativeDate}";
+
+    public string PendingTooltip => _pending == null ? "" : $"{_pending.ShortId} · {_pending.Subject}\n{_pending.Author} · {_pending.AbsoluteDate}";
+
+    /// <summary>Undo is possible: the strip shows HEAD of a branch, nothing is being written, no merge or rebase is in progress.</summary>
+    public bool CanUndo => _pending != null && !_shell.Operations.IsWriting && _shell.Workspace.Session is { IsDetached: false } session
+                           && session.Status.Operation == null && session.Status.Head == _pending.Commit.Id;
+
+    /// <summary>What Undo will actually do (inconsistency 5: it depends on the index).</summary>
+    public string UndoTooltip => _pending == null ? "Undo the latest local commit"
+        : _changes.Staged.Count > 0
+            ? $"Undo “{_pending.Subject}”. Its changes are staged together with the files already staged."
+            : $"Undo “{_pending.Subject}”. Its changes return to Unstaged; the files are not touched.";
+
+    /// <summary>The commit this session made (it shows in the strip even when the branch tracks a remote).</summary>
+    internal string? RecentCommit { get; set; }
+
+    /// <summary>
+    /// R32's eligibility: a branch with a HEAD and either no upstream, commits ahead of it, or this session's own commit
+    /// at HEAD. Identical requests are not read again.
+    /// </summary>
+    internal void UpdatePending()
+    {
+        if (_shell.Workspace.Session is not { } session || session.Status is not { Head: { } head, Branch: not null } status ||
+            !(status.Upstream == null || status.Ahead > 0 || head == RecentCommit))
+        {
+            _pendingRead.Cancel();
+            _pendingKey = null;
+            PendingCommit = null;
+            return;
+        }
+        var localOnly = status.Upstream == null && head != RecentCommit;
+        var key = (session.Location.GitDirectory, head, localOnly);
+        if (_pendingKey == key)
+            return;
+        _pendingKey = key;
+        if (_pending?.Commit.Id != head)
+            PendingCommit = null;
+        var ticket = _pendingRead.Begin();
+        var git = session.Git;
+        var checkout = session.Location;
+        var now = _shell.Time.GetUtcNow();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var commit = await git.ReadPendingTipAsync(checkout, head, localOnly, ticket.Token).ConfigureAwait(false);
+                var item = commit != null && commit.Id == head ? new CommitItem(commit, now) : null;
+                _shell.Ui.Post(() =>
+                {
+                    if (ticket.IsCurrent && _shell.Workspace.Session?.Location.GitDirectory == checkout.GitDirectory)
+                        PendingCommit = item;
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) when (Operations.OperationTracker.IsReportable(ex))
+            {
+                _shell.Ui.Post(() =>
+                {
+                    if (ticket.IsCurrent)
+                    {
+                        _pendingKey = null;
+                        PendingCommit = null;
+                    }
+                });
+            }
+        }, ticket.Token);
+    }
+
+    // ------------------------------------------------------------------ checkout changes
+
+    private void OnWorkspaceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(WorkspaceController.Session))
+            return;
+        var key = _shell.Workspace.Session?.Location.GitDirectory;
+        if (key != null && _draftKey != null && PathKeys.Same(key, _draftKey))
+        {
+            RaiseCommitState();
+            return;
+        }
+        // Another checkout: its own draft, identity and strip.
+        _draftKey = key;
+        Raise(nameof(DraftKey));
+        SetMessageFromDraft(key != null ? Drafts.Get(key) : "");
+        _pendingRead.Cancel();
+        _pendingKey = null;
+        PendingCommit = null;
+        RecentCommit = null;
+        _gitAuthor = null;
+        _gitAuthorError = null;
+        _authorFor = null;
+        UpdateIdentity();
+        Raise(nameof(IdentityOptions));
+    }
 }

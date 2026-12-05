@@ -38,7 +38,7 @@ public sealed class ShellViewModel : ObservableObject
         Workspace = new WorkspaceController(ui, platform.Git, Operations, settings, settingsLoaded, comparisons, Time);
         Title = new TitleBarViewModel(ui, Workspace, Commands, Time);
         Status = new StatusViewModel(Operations, Workspace, Commands);
-        Composer = new ComposerViewModel(Workspace.Changes, Commands);
+        Composer = new ComposerViewModel(this);
 
         Commands.SetContext(() => Workspace.HasSession, () => Operations.IsWriting);
         Commands.Failed += (command, exception) =>

@@ -34,7 +34,9 @@ internal static class Program
 
         string? repository = null;
         string? shots = null;
+        string? changesShots = null;
         var selfCheck = false;
+        var changesCheck = false;
         for (var index = 0; index < args.Length; index++)
         {
             switch (args[index])
@@ -44,6 +46,13 @@ internal static class Program
                     break;
                 case "--selfcheck":
                     selfCheck = true;
+                    break;
+                // Changes feature: its own renders and interaction checks (Shots/ChangesShots.cs, ChangesSelfCheck.cs).
+                case "--shots-changes" when index + 1 < args.Length:
+                    changesShots = args[++index];
+                    break;
+                case "--selfcheck-changes":
+                    changesCheck = true;
                     break;
                 case "--repo" when index + 1 < args.Length:
                     repository = args[++index];
@@ -61,6 +70,10 @@ internal static class Program
             return ShotRunner.Run(shots, repository);
         if (selfCheck)
             return SelfCheck.Run(repository);
+        if (changesShots != null)
+            return ChangesShots.Run(changesShots, repository);
+        if (changesCheck)
+            return ChangesSelfCheck.Run(repository);
 
         Settings = new SettingsStore(SettingsLocation.Resolve());
         SettingsLoaded = Task.Run(Settings.Load);

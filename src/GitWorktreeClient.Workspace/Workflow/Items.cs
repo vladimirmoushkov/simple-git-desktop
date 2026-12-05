@@ -38,6 +38,13 @@ public sealed class FileItem
     public string Tooltip { get; }
     public bool HasDirectory => Directory.Length > 0;
 
+    /// <summary>What a screen reader says for the row: "README.md in docs, Modified, staged".</summary>
+    public string AccessibleName => (HasDirectory ? $"{Name} in {Directory}, {StatusWord}" : $"{Name}, {StatusWord}") +
+                                    (Change == null ? "" : Staged ? ", staged" : "");
+
+    /// <summary>Accessible name of the row's stage or unstage button ("Stage README.md").</summary>
+    public string StageActionName => Staged ? $"Unstage {Name}" : $"Stage {Name}";
+
     /// <summary>Same file in the same state (a refresh can keep the row object).</summary>
     public bool SameAs(FileItem other) =>
         Staged == other.Staged && Equals(Change, other.Change) && Equals(CommitFile, other.CommitFile);

@@ -34,6 +34,13 @@ public sealed class AppSettings
     public string? DefaultAuthorEmail { get; set; }
     public List<GitIdentity> AuthorProfiles { get; set; } = [];
     public Dictionary<string, GitIdentity> AuthorByRepository { get; set; } = new(PathKeys.Comparer);
+
+    /// <summary>
+    /// Repositories (common directories) whose commit identity follows the app default (Changes' identity picker,
+    /// "App default"). An addition: R32 pinned a copy into <see cref="AuthorByRepository"/> instead (inconsistency 16).
+    /// </summary>
+    public List<string> AuthorFollowsDefault { get; set; } = [];
+
     public List<SavedRemoteAuthentication> RemoteAuthentications { get; set; } = [];
     public List<RecentRepository> Recent { get; set; } = [];
 
@@ -64,6 +71,7 @@ public sealed class AppSettings
     internal void Normalize()
     {
         AuthorProfiles ??= [];
+        AuthorFollowsDefault ??= [];
         RemoteAuthentications ??= [];
         Recent ??= [];
         var authors = new Dictionary<string, GitIdentity>(PathKeys.Comparer);

@@ -161,13 +161,8 @@ public sealed class ShellViewModel : ObservableObject
         Commands[WorkspaceCommands.ShowErrorDetails].SetHandler(_ => ShowErrorDetailsAsync(), _ => Operations.HasError);
         Commands[WorkspaceCommands.DismissError].SetHandler(_ => Operations.DismissError(), _ => Operations.HasError);
 
-        Commands[RepositoryCommands.AddExisting].SetHandler(async _ =>
-        {
-            var folder = await Platform.Files.PickFolderAsync("Open a repository or worktree", Workspace.Session?.CheckoutPath)
-                .ConfigureAwait(true);
-            if (folder != null)
-                Workspace.Open(folder);
-        }, _ => !Operations.IsWriting);
+        // Title bar: repository registry, worktrees, branches and sync (header feature).
+        Title.AttachActions(Dialogs, Platform);
 
         // The file of the visible comparison (overflow menu and file context menus).
         Commands[HistoryCommands.RevealFile].SetHandler(_ => Platform.Shell.RevealFileAsync(ActiveFilePath()!),

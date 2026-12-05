@@ -1,40 +1,42 @@
-using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Commands;
+using GitWorktreeClient.Workspace.Header;
 using GitWorktreeClient.Workspace.Threading;
 using GitWorktreeClient.Workspace.Workflow;
 
 namespace GitWorktreeClient.Workspace.Shell;
 
 /// <summary>
-/// The sync button: the verb (Fetch, Pull, Push, Publish), its counts and the menu items' visibility, from the
-/// checkout's status. The primary segment runs the command of the current verb. Owner: header feature.
+/// The sync button: the verb (Fetch, Pull, Push, Publish, Resolve, Add remote…), its counts and tooltip, and the
+/// state of the menu items, computed by <see cref="SyncRules"/> from the checkout's status and the repository's
+/// remotes. The primary segment runs the command of the current verb; the chevron segment, Down / Alt+Down on the
+/// primary segment and <see cref="RepositoryCommands.ShowSyncMenu"/> open the menu (no hold-to-open timing).
+/// Owner: header feature. UI thread.
 /// </summary>
 public sealed class SyncViewModel : ObservableObject
 {
     private readonly CommandRegistry _commands;
-    private string _verb = "Fetch";
-    private string _icon = "IconFetch";
-    private string _counts = "";
-    private string _tooltip = "Fetch";
-    private string _verbCommand = RepositoryCommands.Fetch;
+    private SyncState _state = SyncState.Hidden;
 
     public SyncViewModel(CommandRegistry commands)
     {
         _commands = commands;
         _commands[RepositoryCommands.SyncPrimary].SetHandler(
-            _ => _commands[_verbCommand].ExecuteAsync(),
-            _ => _commands[_verbCommand].CanExecute(null),
-            _ => _commands[_verbCommand].Tooltip);
+            _ => VerbCommand is { } id ? _commands[id].ExecuteAsync() : Task.CompletedTask,
+            _ => VerbCommand is { } id && _commands[id].CanExecute(null),
+            _ => _state.Verb == SyncVerb.Pending ? SyncRules.ReadingRemotes : VerbCommand is { } id ? _commands[id].Tooltip : null);
     }
 
-    public string Verb { get => _verb; private set => Set(ref _verb, value); }
-    public string Icon { get => _icon; private set => Set(ref _icon, value); }
-    public string Counts { get => _counts; private set { if (Set(ref _counts, value)) Raise(nameof(HasCounts)); } }
-    public bool HasCounts => _counts.Length > 0;
-    public string Tooltip { get => _tooltip; private set => Set(ref _tooltip, value); }
+    public SyncState State => _state;
+    public SyncVerb Verb => _state.Verb;
+    public string Label => _state.Label;
+    public string Icon => _state.Icon;
+    public string Counts => _state.Counts;
+    public bool HasCounts => _state.Counts.Length > 0;
+    public string Tooltip => _state.Tooltip;
+    public bool IsVisible => _state.IsVisible;
 
-    /// <summary>"Rewrite remote branch…" applies: behind by 1–5 and ahead by at most 5 (R32 rule, inconsistency 1 fixed).</summary>
-    public bool CanRewriteRemote { get; private set; }
+    /// <summary>"Rewrite remote branch…" applies (inconsistency 1 corrected).</summary>
+    public bool CanRewriteRemote => _state.CanRewrite;
 
     public AppCommand Primary => _commands[RepositoryCommands.SyncPrimary];
 
@@ -45,40 +47,38 @@ public sealed class SyncViewModel : ObservableObject
         _commands[RepositoryCommands.RewriteRemote]
     ];
 
-    /// <summary>R32's rules (PARITY §4) with inconsistency 1 fixed: rewrite is offered when ahead and behind are both ≤ 5.</summary>
-    public void Update(WorkspaceSession? session)
+    /// <summary>The command the primary segment runs for the current verb, or null (hidden or pending).</summary>
+    public string? VerbCommand => _state.Verb switch
     {
-        var status = session?.Status;
-        (string verb, string icon, string command) = status switch
-        {
-            null => ("Fetch", "IconFetch", RepositoryCommands.Fetch),
-            { Upstream: null, Branch: not null, Head: not null } => ("Publish", "IconPublish", RepositoryCommands.Push),
-            { Behind: > 0 } => ("Pull", "IconPull", RepositoryCommands.Pull),
-            { Ahead: > 0 } => ("Push", "IconPush", RepositoryCommands.Push),
-            _ => ("Fetch", "IconFetch", RepositoryCommands.Fetch)
-        };
-        _verbCommand = command;
-        Verb = verb;
-        Icon = icon;
-        Counts = status switch
-        {
-            { Ahead: > 0, Behind: > 0 } s => $"↑{s.Ahead} ↓{s.Behind}",
-            { Ahead: > 0 } s => $"↑{s.Ahead}",
-            { Behind: > 0 } s => $"↓{s.Behind}",
-            _ => ""
-        };
-        Tooltip = status switch
-        {
-            { Upstream: { } upstream } s when s.Ahead + s.Behind > 0 => $"{verb} · {s.Ahead} ahead, {s.Behind} behind {upstream} at last fetch",
-            { Upstream: { } upstream } => $"{verb} · in sync with {upstream} at last fetch",
-            { Branch: not null } => $"{verb} · this branch has no upstream",
-            _ => verb
-        };
-        Primary.Label = verb;
-        Primary.Description = Tooltip;
-        // The menu shows Fetch, Pull and Push as designed; the feature decides their enabled state in its handlers.
-        CanRewriteRemote = status is { Upstream: not null, Branch: not null, Head: not null, Operation: null }
-            and { Behind: > 0 and <= 5, Ahead: <= 5 };
+        SyncVerb.Fetch => RepositoryCommands.Fetch,
+        SyncVerb.Pull => RepositoryCommands.Pull,
+        SyncVerb.Push or SyncVerb.Publish => RepositoryCommands.Push,
+        SyncVerb.Resolve => WorkspaceCommands.OpenTerminal,
+        SyncVerb.Configure => SettingsCommands.ConfigureRemote,
+        _ => null
+    };
+
+    /// <summary>Recomputes the state; <paramref name="remotes"/> is null while the repository's remotes are being read.</summary>
+    public void Update(WorkspaceSession? session, IReadOnlyList<string>? remotes) =>
+        Apply(SyncRules.Compute(session?.Status, session is { Location.IsBare: false }, remotes));
+
+    /// <summary>Shows a computed state (also used by the renders to show every verb).</summary>
+    public void Apply(SyncState state)
+    {
+        if (state == _state)
+            return;
+        _state = state;
+        Primary.Label = state.Label;
+        Primary.Description = state.Tooltip;
+        var push = _commands[RepositoryCommands.Push];
+        push.Label = state.PushPublishes ? "Publish…" : "Push";
+        push.Description = state.PushPublishes ? "Publish this branch to a remote and track it" : "Push this branch to its upstream";
+        foreach (var name in new[] { nameof(State), nameof(Verb), nameof(Label), nameof(Icon), nameof(Counts), nameof(HasCounts),
+                     nameof(Tooltip), nameof(IsVisible), nameof(CanRewriteRemote), nameof(VerbCommand) })
+            Raise(name);
         Primary.Refresh();
+        foreach (var id in new[] { RepositoryCommands.Fetch, RepositoryCommands.Pull, RepositoryCommands.Push,
+                     RepositoryCommands.RewriteRemote, RepositoryCommands.ShowSyncMenu })
+            _commands[id].Refresh();
     }
 }

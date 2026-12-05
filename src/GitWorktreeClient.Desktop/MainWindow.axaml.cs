@@ -211,11 +211,11 @@ public sealed partial class MainWindow : Window, ICommandHost
 
     private void OnClosing(object? sender, WindowClosingEventArgs e)
     {
-        if (Shell.Operations.IsWriting && !e.IsProgrammatic)
+        // One rule (inconsistency 20, Header.CloseGuard): cancellable work is cancelled; a write that must finish
+        // finishes first and the window then closes by itself.
+        if (!e.IsProgrammatic && Shell.Title.Actions?.CloseGuard is { } guard && !guard.RequestClose(Close))
         {
-            // Closing during a write would abandon it half-way (R32 refuses too).
             e.Cancel = true;
-            Shell.Operations.ShowNotice("A Git operation is running. Close the window once it finishes.");
             return;
         }
         if (_normalSize.Width >= MinWidth)

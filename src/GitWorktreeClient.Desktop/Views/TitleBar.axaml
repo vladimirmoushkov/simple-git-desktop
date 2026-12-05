@@ -34,7 +34,7 @@
       </Button>
       <Button Name="BranchChip" Grid.Column="1" Classes="chip" Margin="8,0,0,0" MaxWidth="300" VerticalAlignment="Center"
               ToolTip.Tip="{Binding BranchTooltip}" AutomationProperties.Name="Branch"
-              AutomationProperties.HelpText="{Binding BranchText}" IsVisible="{Binding HasSession}" IsEnabled="{Binding CanSwitch}">
+              AutomationProperties.HelpText="{Binding BranchText}" IsVisible="{Binding ShowBranch}" IsEnabled="{Binding CanSwitchBranch}">
         <Grid ColumnDefinitions="Auto,*,Auto">
           <gwc:Icon Data="{StaticResource IconBranch}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
           <gwc:MiddleTrimmedText Grid.Column="1" Text="{Binding BranchText}" FontWeight="SemiBold" VerticalAlignment="Center" />
@@ -46,16 +46,18 @@
       <Border Grid.Column="2" MinWidth="32" Background="Transparent" />
 
       <StackPanel Name="SyncGroup" Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
-                  IsVisible="{Binding HasSession}">
+                  IsVisible="{Binding Sync.IsVisible}">
+        <!-- Primary segment: the verb chosen from the status and remotes (SyncRules); Down or Alt+Down opens the menu. -->
         <Button Name="SyncButton" Classes="sync left" input:CommandBinder.Command="sync.primary"
-                ToolTip.Tip="{Binding Sync.Primary.Tooltip}" AutomationProperties.Name="{Binding Sync.Verb}">
+                AutomationProperties.Name="{Binding Sync.Label}" AutomationProperties.HelpText="{Binding Sync.Tooltip}">
           <StackPanel Orientation="Horizontal" Spacing="6">
             <gwc:Icon IconKey="{Binding Sync.Icon}" Size="15" />
-            <TextBlock Text="{Binding Sync.Verb}" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding Sync.Label}" VerticalAlignment="Center" />
             <TextBlock Text="{Binding Sync.Counts}" IsVisible="{Binding Sync.HasCounts}" FontWeight="Normal" VerticalAlignment="Center" />
           </StackPanel>
         </Button>
-        <Button Name="SyncMenuButton" Classes="sync right" Margin="1,0,0,0" ToolTip.Tip="Sync options"
+        <!-- Chevron segment: the sync menu (Fetch, Pull, Push, Rewrite remote branch…). -->
+        <Button Name="SyncMenuButton" Classes="sync right" Margin="1,0,0,0" input:CommandBinder.Command="sync.showMenu"
                 AutomationProperties.Name="Sync options">
           <gwc:Icon Data="{StaticResource IconChevronDown}" Size="14" />
         </Button>

@@ -127,8 +127,12 @@ public sealed class WorkspaceController : ObservableObject
                 if (_view == WorkspaceView.Changes &&
                     ChangesWorkflow.RequestFor(unstaged.FirstOrDefault() ?? staged.FirstOrDefault(), location) is { } first)
                     Changes.Comparison.Prefetch(git, location, first, status.Head, ticket.Token);
-                var main = remembered?.MainPath ?? location.CommandDirectory;
-                var session = CreateSession(git, location, status, main, remembered?.Alias);
+                // A linked worktree of a registered repository takes the repository's caption and main path (R32
+                // registered linked worktrees after its inventory read); otherwise the main checkout is the folder
+                // holding the common .git directory.
+                var registered = remembered ?? FindRecentByCommonDirectory(location.CommonDirectory);
+                var main = registered?.MainPath ?? MainPathOf(location);
+                var session = CreateSession(git, location, status, main, registered?.Alias);
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent)
@@ -143,8 +147,7 @@ public sealed class WorkspaceController : ObservableObject
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Opened?.Invoke();
-                    if (remembered != null || PathKeys.Same(location.CommonDirectory, location.GitDirectory))
-                        Settings.RememberRecent(location, main);
+                    Settings.RememberRecent(location, main);
                 });
             }
             catch (OperationCanceledException) { }
@@ -219,6 +222,36 @@ public sealed class WorkspaceController : ObservableObject
         }, ticket.Token);
     }
 
+    /// <summary>The Git client for work that has no checkout yet (clone, initialize); null when Git was not found.</summary>
+    internal Task<GitRepository?> GetGitAsync()
+    {
+        Prepare();
+        return _git!;
+    }
+
+    /// <summary>
+    /// Closes the open checkout and returns to the welcome state (the repository was removed from the list): pending
+    /// opens and refreshes are cancelled and the lists, history and comparisons are cleared.
+    /// </summary>
+    public void Close()
+    {
+        _open.Cancel();
+        _refresh.Cancel();
+        if (_opening is { } opening)
+        {
+            _opening = null;
+            opening.Complete();
+        }
+        IsOpening = false;
+        if (_session == null)
+            return;
+        Interlocked.Increment(ref _generation);
+        History.Reset();
+        Session = null;
+        Changes.Load([], [], selectFirst: false, replaced: true);
+        Changes.ShowWelcomeState();
+    }
+
     public void SetView(WorkspaceView view)
     {
         if (view == _view)
@@ -247,6 +280,27 @@ public sealed class WorkspaceController : ObservableObject
         {
             return null;
         }
+    }
+
+    private RecentRepository? FindRecentByCommonDirectory(string commonDirectory)
+    {
+        try
+        {
+            return Settings.Current.Recent.ToArray().FirstOrDefault(entry => PathKeys.Same(entry.CommonDirectory, commonDirectory));
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The main checkout (Git's first worktree): the folder holding <c>.git</c>, or the bare repository itself.</summary>
+    internal static string MainPathOf(RepositoryLocation location)
+    {
+        var common = Path.TrimEndingDirectorySeparator(location.CommonDirectory);
+        return string.Equals(Path.GetFileName(common), ".git", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetDirectoryName(common) ?? location.CommandDirectory
+            : common;
     }
 
     private static WorkspaceSession CreateSession(GitRepository git, RepositoryLocation location, RepositoryStatus status,

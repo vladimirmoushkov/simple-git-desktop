@@ -5,7 +5,7 @@
              xmlns:cmd="using:GitWorktreeClient.Workspace.Commands"
              x:Class="GitWorktreeClient.Desktop.Controls.SelectorPanel"
              x:DataType="sel:ISelector"
-             MinWidth="320" MaxWidth="480" MaxHeight="420">
+             MinWidth="320" MaxWidth="480" MaxHeight="420" KeyboardNavigation.TabNavigation="Cycle">
   <!-- The flyout of the repository, worktree and branch chips (docs/DESIGN.md, "Flyout"). -->
   <DockPanel>
     <TextBox Name="FilterBox" DockPanel.Dock="Top" Margin="8,8,8,6" Text="{Binding Filter}"
@@ -26,7 +26,7 @@
                     AutomationProperties.Name="{Binding Label}">
               <StackPanel Orientation="Horizontal" Spacing="8">
                 <gwc:Icon IconKey="{Binding Icon}" Size="15" Foreground="{DynamicResource GwcTextMuted}" />
-                <TextBlock Text="{Binding Label}" VerticalAlignment="Center" />
+                <AccessText Text="{Binding Converter={x:Static gwc:SelectorPanel.AccessTextOf}}" VerticalAlignment="Center" />
               </StackPanel>
             </Button>
           </DataTemplate>
@@ -43,7 +43,8 @@
                   AutomationProperties.Name="{Binding AccessibleName}">
               <StackPanel Spacing="2">
                 <StackPanel Orientation="Horizontal" Spacing="8">
-                  <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="260" />
+                  <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="260"
+                             Classes.muted="{Binding !IsEnabled}" />
                   <TextBlock Text="{Binding Detail}" Classes="muted" IsVisible="{Binding HasDetail}" TextTrimming="CharacterEllipsis" MaxWidth="200" />
                   <ItemsControl ItemsSource="{Binding Tags}" IsVisible="{Binding HasTags}" VerticalAlignment="Center">
                     <ItemsControl.ItemsPanel>

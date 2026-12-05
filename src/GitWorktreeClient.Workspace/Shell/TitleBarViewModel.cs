@@ -1,7 +1,10 @@
 using System.ComponentModel;
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Commands;
+using GitWorktreeClient.Workspace.Dialogs;
+using GitWorktreeClient.Workspace.Header;
 using GitWorktreeClient.Workspace.Operations;
+using GitWorktreeClient.Workspace.Platform;
 using GitWorktreeClient.Workspace.Selectors;
 using GitWorktreeClient.Workspace.Settings;
 using GitWorktreeClient.Workspace.Threading;
@@ -12,14 +15,20 @@ namespace GitWorktreeClient.Workspace.Shell;
 /// <summary>
 /// Title bar: the repository, worktree and branch chips with their selectors, and the sync button.
 /// Selecting a repository or worktree opens it through the latest-wins path; branch switching and every row and
-/// footer action are commands (<see cref="RepositoryCommands"/>). Owner: header feature. UI thread.
+/// footer action are commands (<see cref="RepositoryCommands"/>, implemented by <see cref="HeaderActions"/>).
+/// Rows are read off the UI thread when a flyout opens, cached, and invalidated when the repository changes.
+/// The repository's remotes are read in the background and cached per repository, so switching worktrees never
+/// shows a provisional sync verb. Owner: header feature. UI thread.
 /// </summary>
 public sealed class TitleBarViewModel : ObservableObject
 {
+    private readonly IUiDispatcher _ui;
     private readonly WorkspaceController _workspace;
     private readonly CommandRegistry _commands;
     private readonly OperationTracker _operations;
+    private readonly LatestRequest _remoteRead = new();
     private string? _cachedCommonDirectory;
+    private (string CommonDirectory, IReadOnlyList<string> Names, string Stamp)? _remotes;
     private string _repositoryText = "Open a repository";
     private string _repositoryTooltip = "Choose a repository";
     private string _worktreeText = "";
@@ -29,13 +38,14 @@ public sealed class TitleBarViewModel : ObservableObject
 
     public TitleBarViewModel(IUiDispatcher ui, WorkspaceController workspace, CommandRegistry commands, TimeProvider time)
     {
+        _ui = ui;
         _workspace = workspace;
         _commands = commands;
         _operations = workspace.Operations;
         Sync = new SyncViewModel(commands);
 
         Repositories = new SelectorViewModel<RepositoryItem>(ui, "Repositories", "Find a repository",
-            "Add an existing checkout or clone a repository.", null, null, AcceptRepositoryAsync,
+            "Add an existing checkout or clone a repository.", null, ReadRepositoriesAsync, AcceptRepositoryAsync,
             [commands[RepositoryCommands.AddExisting], commands[RepositoryCommands.Clone], commands[RepositoryCommands.Initialize]],
             time);
         Worktrees = new SelectorViewModel<WorktreeItem>(ui, "Worktrees", "Find a worktree", "No worktrees",
@@ -43,9 +53,14 @@ public sealed class TitleBarViewModel : ObservableObject
         Branches = new SelectorViewModel<BranchItem>(ui, "Branches", "Find a branch", "No local branches",
             ReadStampAsync, ReadBranchesAsync, AcceptBranchAsync, [commands[RepositoryCommands.NewBranch]], time);
 
+        // Rows from the registry show at once; the read then checks which folders still exist (off the UI thread).
         Repositories.BeforeOpen = LoadRepositories;
         workspace.PropertyChanged += OnWorkspaceChanged;
-        _operations.StateChanged += () => Raise(nameof(CanSwitch));
+        _operations.StateChanged += () =>
+        {
+            Raise(nameof(CanSwitch));
+            Raise(nameof(CanSwitchBranch));
+        };
         Update();
     }
 
@@ -54,10 +69,38 @@ public sealed class TitleBarViewModel : ObservableObject
     public SelectorViewModel<BranchItem> Branches { get; }
     public SyncViewModel Sync { get; }
 
+    /// <summary>The header's command handlers (set by <see cref="AttachActions"/>).</summary>
+    public HeaderActions? Actions { get; private set; }
+
+    /// <summary>
+    /// The authentication slot of the clone dialog. The settings feature sets it to a factory of its authentication
+    /// fields; without it the clone uses Git's defaults.
+    /// </summary>
+    public Func<IAuthenticationChoice>? AuthenticationChoice { get; set; }
+
+    /// <summary>
+    /// A repository was removed from the list (UI thread, common directory). Its registry entry, saved identity and
+    /// saved authentication are already gone; owners of per-repository memory (the composer's draft) drop theirs.
+    /// </summary>
+    public event Action<string>? RepositoryRemoved;
+
+    internal void RaiseRepositoryRemoved(string commonDirectory) => RepositoryRemoved?.Invoke(commonDirectory);
+
     public bool HasSession => _workspace.HasSession;
+
+    /// <summary>The branch chip is shown for a checkout with a working tree (not for a bare repository).</summary>
+    public bool ShowBranch => _workspace.Session is { Location.IsBare: false };
 
     /// <summary>Switching checkout is disabled while a write runs (inconsistency 9).</summary>
     public bool CanSwitch => !_operations.IsWriting;
+
+    /// <summary>The branch chip: also disabled while a merge, rebase or other operation is in progress (R32).</summary>
+    public bool CanSwitchBranch => !_operations.IsWriting && _workspace.Session is { Status.Operation: null };
+
+    /// <summary>The repository's remotes, or null while they are being read.</summary>
+    public IReadOnlyList<string>? Remotes =>
+        _remotes is { } remotes && _workspace.Session is { } session && PathKeys.Same(remotes.CommonDirectory, session.Location.CommonDirectory)
+            ? remotes.Names : null;
 
     public string RepositoryText { get => _repositoryText; private set => Set(ref _repositoryText, value); }
     public string RepositoryTooltip { get => _repositoryTooltip; private set => Set(ref _repositoryTooltip, value); }
@@ -65,6 +108,28 @@ public sealed class TitleBarViewModel : ObservableObject
     public string WorktreeTooltip { get => _worktreeTooltip; private set => Set(ref _worktreeTooltip, value); }
     public string BranchText { get => _branchText; private set => Set(ref _branchText, value); }
     public string BranchTooltip { get => _branchTooltip; private set => Set(ref _branchTooltip, value); }
+
+    /// <summary>Connects the command handlers that need dialogs and the platform (called once by the shell).</summary>
+    public HeaderActions AttachActions(DialogService dialogs, PlatformServices platform) =>
+        Actions ??= new HeaderActions(this, _workspace, _commands, dialogs, platform);
+
+    /// <summary>Closes whichever selector flyout is open (an action is about to show a dialog).</summary>
+    public void CloseFlyouts()
+    {
+        Repositories.RequestClose();
+        Worktrees.RequestClose();
+        Branches.RequestClose();
+    }
+
+    /// <summary>A write changed refs or worktrees: cached rows are re-read (now if a flyout is open).</summary>
+    public void InvalidateLists()
+    {
+        Worktrees.Refresh();
+        Branches.Refresh();
+    }
+
+    /// <summary>Re-reads the remotes (after a remote was added or removed).</summary>
+    public void RefreshRemotes() => ReadRemotes(_workspace.Session, force: true);
 
     private void OnWorkspaceChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -76,15 +141,22 @@ public sealed class TitleBarViewModel : ObservableObject
     {
         var session = _workspace.Session;
         Raise(nameof(HasSession));
-        Sync.Update(session);
+        Raise(nameof(ShowBranch));
+        Raise(nameof(CanSwitchBranch));
         if (session == null)
         {
+            _remoteRead.Cancel();
+            Sync.Update(null, null);
             RepositoryText = "Open a repository";
             RepositoryTooltip = $"Choose a repository ({_commands[RepositoryCommands.ShowRepositories].GestureText})";
             WorktreeText = BranchText = "";
+            _cachedCommonDirectory = null;
+            Worktrees.Invalidate();
+            Branches.Invalidate();
             return;
         }
-        if (_cachedCommonDirectory != null && !PathKeys.Same(_cachedCommonDirectory, session.Location.CommonDirectory))
+        var sameRepository = _cachedCommonDirectory != null && PathKeys.Same(_cachedCommonDirectory, session.Location.CommonDirectory);
+        if (_cachedCommonDirectory != null && !sameRepository)
         {
             Worktrees.Invalidate();
             Branches.Invalidate();
@@ -93,27 +165,122 @@ public sealed class TitleBarViewModel : ObservableObject
         RepositoryText = session.RepositoryName;
         RepositoryTooltip = $"{session.RepositoryName}\n{session.MainPath}";
         WorktreeText = session.WorktreeName;
-        WorktreeTooltip = $"Choose or manage a worktree\n{session.CheckoutPath}";
+        var state = session.Location.IsBare ? "bare repository" : PathKeys.Same(session.CheckoutPath, session.MainPath) ? "main worktree" : "linked worktree";
+        WorktreeTooltip = $"Choose or manage a worktree ({_commands[RepositoryCommands.ShowWorktrees].GestureText})\n{session.CheckoutPath}\n{state}";
         BranchText = session.BranchName;
-        BranchTooltip = session.Status.Upstream is { } upstream
-            ? $"Choose or manage a branch\n{session.BranchName} → {upstream}"
-            : $"Choose or manage a branch\n{session.BranchName}";
+        BranchTooltip = session.Status switch
+        {
+            { Operation: { } operation } => $"{operation}. Continue in a terminal.\n{session.BranchName}",
+            { Upstream: { } upstream } => $"Choose or manage a branch ({_commands[RepositoryCommands.ShowBranches].GestureText})\n{session.BranchName} → {upstream}",
+            _ => $"Choose or manage a branch ({_commands[RepositoryCommands.ShowBranches].GestureText})\n{session.BranchName}"
+        };
+        // Remotes: the cached list of this repository is used at once (no provisional verb when switching worktrees);
+        // a new repository shows the neutral pending state until its remotes are read.
+        Sync.Update(session, Remotes);
+        ReadRemotes(session, force: false);
     }
 
-    /// <summary>The repository flyout opened: rows come from the registry in settings (no Git process).</summary>
+    /// <summary>
+    /// Reads the remotes off the UI thread. Unless <paramref name="force"/>d, a repository whose configuration file is
+    /// unchanged since the last read is not asked again (every refresh changes the session).
+    /// </summary>
+    private void ReadRemotes(WorkspaceSession? session, bool force)
+    {
+        if (session == null)
+            return;
+        var ticket = _remoteRead.Begin();
+        var known = _remotes is { } cached && PathKeys.Same(cached.CommonDirectory, session.Location.CommonDirectory) && !force
+            ? cached.Stamp : null;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var stamp = ConfigStamp(session.Location.CommonDirectory);
+                if (known != null && stamp == known)
+                    return;
+                var names = await session.Git.ListRemotesAsync(session.Location, ticket.Token).ConfigureAwait(false);
+                _ui.Post(() =>
+                {
+                    if (!ticket.IsCurrent || _workspace.Session is not { } current ||
+                        !PathKeys.Same(current.Location.CommonDirectory, session.Location.CommonDirectory))
+                        return;
+                    _remotes = (session.Location.CommonDirectory, names, stamp);
+                    Raise(nameof(Remotes));
+                    Sync.Update(current, names);
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) when (OperationTracker.IsReportable(ex))
+            {
+                // Unknown remotes must not leave the button pending forever: treat as none (Add remote… then explains).
+                _ui.Post(() =>
+                {
+                    if (ticket.IsCurrent && _workspace.Session is { } current &&
+                        PathKeys.Same(current.Location.CommonDirectory, session.Location.CommonDirectory) && Remotes == null)
+                    {
+                        _remotes = (session.Location.CommonDirectory, Array.Empty<string>(), "");
+                        Sync.Update(current, []);
+                    }
+                });
+            }
+        }, ticket.Token);
+    }
+
+    /// <summary>Size and time of the repository's config file (remotes live there).</summary>
+    private static string ConfigStamp(string commonDirectory)
+    {
+        try
+        {
+            var info = new FileInfo(Path.Combine(commonDirectory, "config"));
+            return info.Exists ? $"{info.Length}:{info.LastWriteTimeUtc.Ticks}" : "-";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "?";
+        }
+    }
+
+    /// <summary>The repository flyout opened: rows come from the registry at once (no disk or Git access).</summary>
     public void LoadRepositories()
+    {
+        _registryRows = RegistryRows(check: false);
+        Repositories.SetItems(_registryRows);
+    }
+
+    private RepositoryItem[] _registryRows = [];
+
+    private RepositoryItem[] RegistryRows(bool check)
     {
         var session = _workspace.Session;
         var entries = _workspace.Settings.Current.Recent.ToList();
         if (session != null && !entries.Any(entry => PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory)))
             entries.Insert(0, new RecentRepository(session.Location.CommonDirectory, session.MainPath, session.CheckoutPath));
-        var items = entries.Select(entry =>
+        var removable = _commands[RepositoryCommands.RemoveRepository];
+        var settings = _commands[RepositoryCommands.RepositorySettings];
+        return entries.Select(entry =>
         {
-            var item = new RepositoryItem(entry, session != null && PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory));
-            item.SetActions([_commands[RepositoryCommands.RepositorySettings], _commands[RepositoryCommands.RemoveRepository]]);
+            var current = session != null && PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory);
+            var item = check ? RepositoryItem.Check(entry, current) : new RepositoryItem(entry, current);
+            item.SetActions(item.IsMissing ? [removable] : [settings, removable]);
             return item;
         }).ToArray();
-        Repositories.SetItems(items);
+    }
+
+    private Task<IReadOnlyList<RepositoryItem>> ReadRepositoriesAsync(CancellationToken token)
+    {
+        // Runs on a worker: it works on the snapshot taken on the UI thread when the flyout opened.
+        var rows = _registryRows;
+        return Task.Run<IReadOnlyList<RepositoryItem>>(() =>
+        {
+            return rows.Select(row =>
+            {
+                token.ThrowIfCancellationRequested();
+                var item = RepositoryItem.Check(row.Entry, row.IsCurrent);
+                item.SetActions(row.Actions.Select(action => action.Command)
+                    .Where(command => !item.IsMissing || command.Id != RepositoryCommands.RepositorySettings));
+                return item;
+            }).ToArray();
+        }, token);
     }
 
     private Task<string> ReadStampAsync(CancellationToken token)
@@ -130,10 +297,19 @@ public sealed class TitleBarViewModel : ObservableObject
         return trees.Select(tree =>
         {
             var item = new WorktreeItem(tree, PathKeys.Same(tree.Path, session.CheckoutPath));
-            if (item.IsLinked)
-                item.SetActions([
-                    _commands[tree.IsLocked ? RepositoryCommands.UnlockWorktree : RepositoryCommands.LockWorktree],
-                    _commands[RepositoryCommands.MoveWorktree], _commands[RepositoryCommands.DeleteWorktree]]);
+            // R32 rules (MainWindow.Worktrees.cs:12-27), per row: lock and move an unlocked linked worktree, unlock a
+            // locked one, delete a linked, unlocked, present one. The main checkout, a bare repository and a missing
+            // worktree have no actions.
+            var actions = new List<AppCommand>(3);
+            if (WorktreeRules.CanUnlock(tree))
+                actions.Add(_commands[RepositoryCommands.UnlockWorktree]);
+            if (WorktreeRules.CanLock(tree))
+                actions.Add(_commands[RepositoryCommands.LockWorktree]);
+            if (WorktreeRules.CanMove(tree))
+                actions.Add(_commands[RepositoryCommands.MoveWorktree]);
+            if (WorktreeRules.CanDelete(tree))
+                actions.Add(_commands[RepositoryCommands.DeleteWorktree]);
+            item.SetActions(actions);
             return item;
         }).ToArray();
     }
@@ -141,14 +317,24 @@ public sealed class TitleBarViewModel : ObservableObject
     private async Task<IReadOnlyList<BranchItem>> ReadBranchesAsync(CancellationToken token)
     {
         var session = _workspace.Session ?? throw new InvalidOperationException("No repository is open.");
+        var detailsRead = BranchInventory.ReadAsync(session.Location, token);
         var branches = await session.Git.ListBranchesAsync(session.Location, token).ConfigureAwait(false);
+        var details = await detailsRead.ConfigureAwait(false);
         var current = session.Status.Branch;
         var list = branches.Select(branch =>
         {
             var isCurrent = branch.Name == current;
-            var item = new BranchItem(branch, isCurrent, session.CheckoutPath);
+            var item = new BranchItem(branch, isCurrent, session.CheckoutPath, details.Tracking.GetValueOrDefault(branch.Name));
             if (!isCurrent)
-                item.SetActions([_commands[RepositoryCommands.MergeBranch], _commands[RepositoryCommands.DeleteBranch]]);
+            {
+                // Merge needs a current branch; delete only a branch no worktree has checked out (R32).
+                var actions = new List<AppCommand>(2);
+                if (current != null)
+                    actions.Add(_commands[RepositoryCommands.MergeBranch]);
+                if (branch.WorktreePath == null)
+                    actions.Add(_commands[RepositoryCommands.DeleteBranch]);
+                item.SetActions(actions);
+            }
             return item;
         }).ToList();
         // An unborn current branch is not listed by for-each-ref: show it first (R32 behaviour).
@@ -159,14 +345,15 @@ public sealed class TitleBarViewModel : ObservableObject
 
     private Task AcceptRepositoryAsync(RepositoryItem item)
     {
-        if (!item.IsCurrent)
+        // Latest request wins: Open cancels any open still running.
+        if (!item.IsCurrent && !item.IsMissing)
             _workspace.Open(item.OpenPath);
         return Task.CompletedTask;
     }
 
     private Task AcceptWorktreeAsync(WorktreeItem item)
     {
-        if (!item.IsCurrent)
+        if (!item.IsCurrent && item.IsEnabled)
             _workspace.Open(item.Tree.Path);
         return Task.CompletedTask;
     }
@@ -179,8 +366,9 @@ public sealed class TitleBarViewModel : ObservableObject
         if (item.IsCheckedOutElsewhere(session.CheckoutPath))
         {
             // Routing (R32): a branch checked out in another worktree opens that worktree.
-            _operations.ShowNotice($"{item.Branch.Name} is checked out in {item.Branch.WorktreePath}");
-            _workspace.Open(item.Branch.WorktreePath!);
+            Actions?.OpenWithNotice(item.Branch.WorktreePath!, $"{item.Branch.Name} is already checked out in {item.Branch.WorktreePath}.");
+            if (Actions == null)
+                _workspace.Open(item.Branch.WorktreePath!);
             return;
         }
         var command = _commands[RepositoryCommands.SwitchBranch];

@@ -35,6 +35,7 @@ internal static class Program
         string? repository = null;
         string? shots = null;
         var selfCheck = false;
+        string? area = null;
         for (var index = 0; index < args.Length; index++)
         {
             switch (args[index])
@@ -44,6 +45,9 @@ internal static class Program
                     break;
                 case "--selfcheck":
                     selfCheck = true;
+                    break;
+                case "--area" when index + 1 < args.Length:
+                    area = args[++index];
                     break;
                 case "--repo" when index + 1 < args.Length:
                     repository = args[++index];
@@ -57,10 +61,11 @@ internal static class Program
         var bench = PerfTrace.BenchScenario;
         Options = new LaunchOptions(repository, bench, shots);
 
+        // --area header: the title bar's renders and checks (repositories, worktrees, branches, sync) on a disposable fixture.
         if (shots != null)
-            return ShotRunner.Run(shots, repository);
+            return area == "header" ? HeaderShots.Run(shots) : ShotRunner.Run(shots, repository);
         if (selfCheck)
-            return SelfCheck.Run(repository);
+            return area == "header" ? HeaderSelfCheck.Run() : SelfCheck.Run(repository);
 
         Settings = new SettingsStore(SettingsLocation.Resolve());
         SettingsLoaded = Task.Run(Settings.Load);

@@ -64,6 +64,19 @@ Each run is a fresh process. On Windows the runner creates a desktop with `Creat
 
 Every scenario first records the startup milestones. Between actions the driver waits until the app is quiet (no read, write, diff load, syntax highlighting, warm-up, pending focus refresh or debounce timer) for 300 ms.
 
+### Sampled profiles
+
+`--env` values may contain `{run}` and `{runDir}`. To record an EventPipe CPU sample profile of every run and digest the UI thread inside trace intervals:
+
+```powershell
+& $bench run ... --env DOTNET_EnableEventPipe=1 --env "DOTNET_EventPipeOutputPath={runDir}\profile.nettrace" `
+    --env "DOTNET_EventPipeConfig=Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Windows-DotNETRuntime:0x4c14fccbd:5"
+dotnet build tools/GitWorktreeClient.ProfileDigest -c Release --artifacts-path artifacts/build/bench
+artifacts/build/bench/bin/GitWorktreeClient.ProfileDigest/release/gwc-profile-digest.exe <out>/run-01 <out>/run-02 --action history.enter --milestone first
+```
+
+`gwc-profile-digest` aligns samples to the trace by absolute time, picks the thread that runs the dispatcher loop, and classifies each ~1 ms sample (WPF render pass: layout vs render/commit, XAML load, window show, app code by outermost app method, idle waiting for messages, runtime start). Profiled runs are slower; use them for attribution, not for the baseline numbers.
+
 ## Results
 
 `results.json` holds, per milestone, `n`, `min`, `median`, `p95`, `max`, `mean`, the first run's values and every sample `[run, ms]`. **p95 uses the nearest-rank method: the sorted sample at rank ⌈0.95 n⌉; with fewer than 20 samples this is the maximum.** The sample count is always shown. Milestones with a target get `targetMs` and `verdict` (p95 ≤ target). It also holds UI stalls (total, worst, per run, by phase), memory per phase, Git processes (per run, slowest), boolean outcomes recorded at `done` (e.g. `viewportKept`), a per-milestone time attribution (`profile`), and per-run outcome, errors, timeouts and CPU load. A run counts as disturbed when processes outside the app's tree used more than 25 % of all logical processors during it.

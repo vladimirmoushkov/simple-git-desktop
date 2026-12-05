@@ -186,10 +186,40 @@ internal static class SettingsSelfCheck
         Press(window, Key.Escape);
         Pump(100);
 
+        // ---------------------------------------------------------------- the authentication field in a form (clone dialog)
+        var form = new EmbedForm(feature);
+        _ = dialogs.ShowAsync(form);
+        Pump(300);
+        Check("the authentication fields render inside a form dialog", window.DialogLayer.GetVisualDescendants().OfType<Views.Dialogs.AuthenticationFieldsView>().Any());
+        form.Auth.Fields.Mode = form.Auth.Fields.Modes.Single(mode => mode.Kind == Core.GitAuthenticationKind.HttpsGcm);
+        form.Url.Text = "git@github.com:example/orchard.git";
+        Pump(100);
+        Check("the field follows the URL and blocks a mismatched mode", form.Auth.ValidationError == "Choose an HTTPS URL for Git Credential Manager." && !form.CanAccept);
+        form.Url.Text = "https://github.com/example/orchard.git";
+        Pump(100);
+        Check("a matching URL clears it", form.Auth.ValidationError == null && form.CanAccept &&
+                                          form.Auth.Authentication?.Kind == Core.GitAuthenticationKind.HttpsGcm);
+        form.Cancel();
+        Pump(50);
+
         window.Close();
         Pump(50);
         Console.WriteLine(_failures == 0 ? "All settings checks passed." : $"{_failures} settings check(s) failed.");
         return _failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>A form like the clone dialog: a URL field and the authentication field after it.</summary>
+    internal sealed class EmbedForm : FormDialog
+    {
+        public EmbedForm(SettingsFeature feature) : base("Clone repository")
+        {
+            Url = Add(new TextField("Repository URL", required: true));
+            Auth = Add(feature.CreateAuthenticationField(Url));
+            PrimaryText = "Clone";
+        }
+
+        public TextField Url { get; }
+        public AuthenticationFormField Auth { get; }
     }
 
     private static object? Focused(TopLevel top) => top.FocusManager?.GetFocusedElement();

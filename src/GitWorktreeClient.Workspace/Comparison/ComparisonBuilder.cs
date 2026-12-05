@@ -74,7 +74,7 @@ public static class ComparisonBuilder
             if (row.Before is { Kind: PatchLineKind.Context } context)
             {
                 FlushUnifiedRun();
-                AddBoth(Record(context));
+                AddBoth(Record(context, Expand(context.Text), null));
                 return;
             }
 
@@ -82,33 +82,36 @@ public static class ComparisonBuilder
                 FlushUnifiedRun();
             var blockStart = !_inRun;
             _inRun = true;
-            var oldRow = row.Before is { } old ? Record(old) : DiffRow.Filler;
-            var newRow = row.After is { } added ? Record(added) : DiffRow.Filler;
+            // One row object per line, shared by the split and unified lists (block starts are kept
+            // in SplitBlocks/UnifiedBlocks), so a large patch allocates as little as possible.
+            var oldText = row.Before is { } old ? Expand(old.Text) : null;
+            var newText = row.After is { } added ? Expand(added.Text) : null;
             ChangedSpan[]? oldSpans = null, newSpans = null;
-            if (oldRow.IsChange && newRow.IsChange)
-                (oldSpans, newSpans) = InlineDifference(oldRow.Text, newRow.Text);
+            if (row.Before is { Kind: PatchLineKind.Removed } && row.After is { Kind: PatchLineKind.Added })
+                (oldSpans, newSpans) = InlineDifference(oldText!, newText!);
+            var oldRow = row.Before is { } before ? Record(before, oldText!, oldSpans) : DiffRow.Filler;
+            var newRow = row.After is { } after ? Record(after, newText!, newSpans) : DiffRow.Filler;
 
-            document.Before.Add(oldRow.With(oldSpans, blockStart));
-            document.After.Add(newRow.With(newSpans, blockStart));
+            document.Before.Add(oldRow);
+            document.After.Add(newRow);
             if (blockStart)
                 document.SplitBlocks.Add(document.Before.Count - 1);
             if (oldRow.IsChange)
             {
-                _unifiedBefore.Add(oldRow.With(oldSpans, false));
+                _unifiedBefore.Add(oldRow);
                 document.Removals++;
             }
             if (newRow.IsChange)
             {
-                _unifiedAfter.Add(newRow.With(newSpans, false));
+                _unifiedAfter.Add(newRow);
                 document.Additions++;
             }
         }
 
-        private DiffRow Record(PatchLine line)
+        private DiffRow Record(PatchLine line, string text, ChangedSpan[]? inline)
         {
             var index = document.Sources.Count;
-            var text = Expand(line.Text);
-            var row = new DiffRow(text, line.Kind, line.OldLine ?? 0, line.NewLine ?? 0, index);
+            var row = new DiffRow(text, line.Kind, line.OldLine ?? 0, line.NewLine ?? 0, index, inline);
             document.Sources.Add(row);
             document.OldPosition.Add(row.OldLine > 0 ? document.OldSide.Count : -1);
             if (row.OldLine > 0)
@@ -137,10 +140,7 @@ public static class ComparisonBuilder
         {
             if (!_inRun)
                 return;
-            if (_unifiedBefore.Count > 0)
-                _unifiedBefore[0] = _unifiedBefore[0].With(_unifiedBefore[0].Inline, true);
-            else if (_unifiedAfter.Count > 0)
-                _unifiedAfter[0] = _unifiedAfter[0].With(_unifiedAfter[0].Inline, true);
+
             if (_unifiedBefore.Count + _unifiedAfter.Count > 0)
                 document.UnifiedBlocks.Add(document.Unified.Count);
             foreach (var row in _unifiedBefore)

@@ -52,6 +52,7 @@ internal static class Program
 
         try
         {
+            PerfTrace.Phase("main");
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
         finally
@@ -61,9 +62,51 @@ internal static class Program
     }
 
     // Used by the previewer and by the desktop entry point.
-    public static AppBuilder BuildAvaloniaApp() =>
-        AppBuilder.Configure<App>()
+    public static AppBuilder BuildAvaloniaApp()
+    {
+        var builder = AppBuilder.Configure<App>()
             .UsePlatformDetect()
             .WithInterFont()
             .LogToTrace();
+        // Diagnostics only: GWC_RENDER=software|angle|wgl|vulkan and GWC_COMPOSITION=winui|dcomp|lowlatency|redirection.
+        if (OperatingSystem.IsWindows() && (Environment.GetEnvironmentVariable("GWC_RENDER") is { Length: > 0 } ||
+                                           Environment.GetEnvironmentVariable("GWC_COMPOSITION") is { Length: > 0 }))
+        {
+            var options = new Win32PlatformOptions();
+            switch (Environment.GetEnvironmentVariable("GWC_RENDER"))
+            {
+                case "software": options.RenderingMode = [Win32RenderingMode.Software]; break;
+                case "angle": options.RenderingMode = [Win32RenderingMode.AngleEgl]; break;
+                case "wgl": options.RenderingMode = [Win32RenderingMode.Wgl]; break;
+                case "vulkan": options.RenderingMode = [Win32RenderingMode.Vulkan]; break;
+            }
+            switch (Environment.GetEnvironmentVariable("GWC_COMPOSITION"))
+            {
+                case "winui": options.CompositionMode = [Win32CompositionMode.WinUIComposition]; break;
+                case "dcomp": options.CompositionMode = [Win32CompositionMode.DirectComposition]; break;
+                case "lowlatency": options.CompositionMode = [Win32CompositionMode.LowLatencyDxgiSwapChain]; break;
+                case "redirection": options.CompositionMode = [Win32CompositionMode.RedirectionSurface]; break;
+            }
+            builder = builder.With(options);
+        }
+        else if (OperatingSystem.IsWindows() && PerfTrace.Enabled)
+        {
+            // Record which adapter ANGLE/D3D11 is offered (diagnostics for runs on a private desktop).
+            builder = builder.With(new Win32PlatformOptions
+            {
+                GraphicsAdapterSelectionCallback = adapters =>
+                {
+                    PerfTrace.Write("adapters", w =>
+                    {
+                        w.WriteStartArray("names");
+                        foreach (var adapter in adapters)
+                            w.WriteStringValue(adapter.Description);
+                        w.WriteEndArray();
+                    });
+                    return 0;
+                }
+            });
+        }
+        return builder;
+    }
 }

@@ -77,13 +77,16 @@ public sealed class WorkspaceController : ObservableObject
             {
                 var git = await gitTask.ConfigureAwait(false)
                           ?? throw new GitException("Git was not found. Install Git and make sure it is on PATH.", -1);
+                Diagnostics.PerfTrace.Phase("git-ready");
                 var full = Path.GetFullPath(path);
                 var remembered = _settings.ReadRecent().FirstOrDefault(entry =>
                     SamePath(entry.CheckoutPath, full) || SamePath(entry.MainPath, full));
                 var location = remembered == null
                     ? await git.OpenAsync(full, ticket.Token).ConfigureAwait(false)
                     : await git.ReopenWorkspaceAsync(full, remembered.CommonDirectory, ticket.Token).ConfigureAwait(false);
+                Diagnostics.PerfTrace.Phase(remembered == null ? "repository-opened" : "repository-reopened");
                 var status = await git.ReadWorkspaceStatusAsync(location, ticket.Token).ConfigureAwait(false);
+                Diagnostics.PerfTrace.Phase("status-read");
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
                 var main = remembered?.MainPath ?? location.CommandDirectory;
                 var session = new WorkspaceSession(git, location, status,

@@ -67,6 +67,7 @@ public sealed class ComparisonWorkflow : ObservableObject
         }
 
         var ticket = _latest.Begin();
+        Diagnostics.PerfTrace.Phase("comparison-show");
         Request = request;
         _loadStarted = Stopwatch.GetTimestamp();
         IsLoading = true;
@@ -76,6 +77,7 @@ public sealed class ComparisonWorkflow : ObservableObject
             try
             {
                 var key = ComparisonService.CreateKey(checkout, request, head);
+                Diagnostics.PerfTrace.Phase("comparison-key");
                 if (!ticket.IsCurrent)
                     return;
                 if (displayed is { IsComplete: true } same && same.Key == key)

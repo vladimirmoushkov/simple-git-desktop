@@ -75,6 +75,11 @@ internal sealed class BenchDriver
                 w.WriteNumber("scaling", _window.RenderScaling);
             });
             var launch = await ColdFirstDiffAsync();
+            // Frame cadence with nothing changing: shows whether this desktop throttles presentation.
+            var idle = new FrameSampler(_window);
+            idle.Start();
+            await Settle(500);
+            WriteFrames("idle-raf", idle.Stop(), null);
             switch (_scenario)
             {
                 case "cold-first-diff":
@@ -257,7 +262,6 @@ internal sealed class BenchDriver
         var diff = pane.Diff;
 
         PerfTrace.Memory("large-before");
-        GC.Collect();
         if (!ReferenceEquals(changes.Selected, large))
             await SelectFileAsync("large-select", _window.UnstagedList, large, pane);
         else
@@ -284,7 +288,9 @@ internal sealed class BenchDriver
         var jumps = new List<double>();
         for (var jump = 0; jump < 30; jump++)
         {
-            var y = 8 + random.NextDouble() * Math.Max(1, diff.Bounds.Height - 30);
+            // Alternate between the lower and upper half of the track so the click never lands on the thumb.
+            var half = (diff.Bounds.Height - 40) / 2;
+            var y = 12 + (jump % 2 == 0 ? half : 0) + random.NextDouble() * (half - 24);
             var id = PerfTrace.NextActionId();
             var moved = Presented(h => diff.ViewportChanged += h, h => diff.ViewportChanged -= h);
             var start = Inject(id, "thumb-jump", () => _input!.Click(diff, diff.Bounds.Width - 6, y));
@@ -364,6 +370,8 @@ internal sealed class BenchDriver
         return utc;
     }
 
+    private static string? Label => Environment.GetEnvironmentVariable("GWC_FRAME_TRACE") == "1" ? "milestone" : null;
+
     private Task<(double Utc, bool TimedOut)> TabPresented() =>
         Presented<object?>(h => _window.Tabs.SelectionChanged += (s, e) => h(null), _ => { });
 
@@ -379,7 +387,7 @@ internal sealed class BenchDriver
                 return;
             remove(handler!);
             // Requested inside the handler, so the batch is the one carrying this change.
-            FrameProbe.NextPresentedAsync(_window).ContinueWith(task => completion.TrySetResult(task.Result));
+            FrameProbe.NextPresentedAsync(_window, label: Label).ContinueWith(task => completion.TrySetResult(task.Result));
         };
         add(handler);
         return completion.Task;
@@ -395,7 +403,7 @@ internal sealed class BenchDriver
             if (Interlocked.Exchange(ref fired, 1) != 0)
                 return;
             remove(handler!);
-            FrameProbe.NextPresentedAsync(_window).ContinueWith(task => completion.TrySetResult(task.Result));
+            FrameProbe.NextPresentedAsync(_window, label: Label).ContinueWith(task => completion.TrySetResult(task.Result));
         };
         add(handler);
         return completion.Task;

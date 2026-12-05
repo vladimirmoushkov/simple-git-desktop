@@ -235,6 +235,18 @@ public sealed class DiffView : Control
 
     public override void Render(DrawingContext context)
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        try { RenderCore(context); }
+        finally
+        {
+            var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if (ms > 16 && GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Enabled)
+                GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Write("slow-render", w => { w.WriteNumber("ms", Math.Round(ms, 1)); w.WriteNumber("offsetY", _offsetY); w.WriteNumber("cache", _cache.Count); });
+        }
+    }
+
+    private void RenderCore(DrawingContext context)
+    {
         var bounds = new Rect(Bounds.Size);
         if (_palette.Surface == null)
             _palette = Palette.Resolve(this);
@@ -247,6 +259,8 @@ public sealed class DiffView : Control
         }
 
         UpdateRowCount();
+        if (!_signaledFirst)
+            GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Phase("diff-render-start");
         var content = ContentBounds;
         var panes = Panes(document, content);
         var minSource = int.MaxValue;
@@ -274,6 +288,7 @@ public sealed class DiffView : Control
 
         if (drew && !_signaledFirst)
         {
+            GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Phase("diff-render-end");
             _signaledFirst = true;
             FirstRowsRendered?.Invoke(document);
         }
@@ -873,6 +888,8 @@ public sealed class DiffView : Control
     {
         private readonly Dictionary<(DiffRow Row, int Window, bool Colored), LinkedListNode<((DiffRow, int, bool) Key, RowVisual Value)>> _map = new();
         private readonly LinkedList<((DiffRow, int, bool) Key, RowVisual Value)> _order = new();
+
+        public int Count => _map.Count;
 
         public void Clear()
         {

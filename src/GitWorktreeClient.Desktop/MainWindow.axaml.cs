@@ -27,6 +27,7 @@ public sealed partial class MainWindow : Window
     internal MainWindow(ComparisonService? comparisons)
     {
         InitializeComponent();
+        Workspace.Diagnostics.PerfTrace.Phase("window-xaml-loaded");
         Controller = new WorkspaceController(new AvaloniaUiDispatcher(), new SystemGitDiscovery(), comparisons);
         Controller.Prepare();
         DataContext = Controller;
@@ -42,8 +43,10 @@ public sealed partial class MainWindow : Window
             if (_syncing)
                 return;
             var view = Tabs.SelectedIndex == 1 ? WorkspaceView.History : WorkspaceView.Changes;
+            Workspace.Diagnostics.PerfTrace.Phase("tab-selected");
             ShowView(view);
             Controller.SetView(view);
+            Workspace.Diagnostics.PerfTrace.Phase("tab-handled");
         };
         UnstagedList.SelectionChanged += (_, _) => OnChangeSelected(UnstagedList, StagedList);
         StagedList.SelectionChanged += (_, _) => OnChangeSelected(StagedList, UnstagedList);

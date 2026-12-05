@@ -9,14 +9,21 @@ namespace GitWorktreeClient.Desktop;
 
 public sealed class App : Application
 {
-    public override void Initialize() => AvaloniaXamlLoader.Load(this);
+    public override void Initialize()
+    {
+        PerfTrace.Phase("app-initialize");
+        AvaloniaXamlLoader.Load(this);
+        PerfTrace.Phase("app-resources-loaded");
+    }
 
     public override void OnFrameworkInitializationCompleted()
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             var options = Program.Options;
+            PerfTrace.Phase("window-create");
             var window = new MainWindow();
+            PerfTrace.Phase("window-created");
             desktop.MainWindow = window;
             if (PerfTrace.Enabled)
                 TraceProbes.Attach(window);

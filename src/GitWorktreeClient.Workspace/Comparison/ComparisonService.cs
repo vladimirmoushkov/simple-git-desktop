@@ -62,12 +62,14 @@ public sealed class ComparisonService
         var document = new ComparisonDocument(key, request);
         completion = Task.Run(async () =>
         {
+            Diagnostics.PerfTrace.Phase("comparison-read-start");
             try
             {
                 await ComparisonBuilder.BuildAsync(git.ReadPreviewDiffLinesAsync(checkout, request, token), document, token)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
+            Diagnostics.PerfTrace.Phase("comparison-read-end");
 
             if (!document.IsComplete || token.IsCancellationRequested)
                 return;

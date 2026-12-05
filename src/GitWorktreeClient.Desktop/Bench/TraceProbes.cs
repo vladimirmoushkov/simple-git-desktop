@@ -14,7 +14,7 @@ namespace GitWorktreeClient.Desktop.Bench;
 /// </summary>
 internal static class FrameProbe
 {
-    public static Task<(double Utc, bool TimedOut)> NextPresentedAsync(TopLevel top, int timeoutMs = 5000)
+    public static Task<(double Utc, bool TimedOut)> NextPresentedAsync(TopLevel top, int timeoutMs = 5000, string? label = null)
     {
         var completion = new TaskCompletionSource<(double, bool)>(TaskCreationOptions.RunContinuationsAsynchronously);
         var compositor = ElementComposition.GetElementVisual(top)?.Compositor;
@@ -23,7 +23,13 @@ internal static class FrameProbe
             completion.SetResult((PerfTrace.UtcNow(), true));
             return completion.Task;
         }
+        var requested = PerfTrace.UtcNow();
         var batch = compositor.RequestCompositionBatchCommitAsync();
+        if (label != null)
+        {
+            batch.Processed.ContinueWith(_ => PerfTrace.Write("frame-trace", w => { w.WriteString("label", label); w.WriteString("stage", "processed"); w.WriteNumber("requested", Math.Round(requested, 3)); }), TaskContinuationOptions.ExecuteSynchronously);
+            batch.Rendered.ContinueWith(_ => PerfTrace.Write("frame-trace", w => { w.WriteString("label", label); w.WriteString("stage", "rendered"); w.WriteNumber("requested", Math.Round(requested, 3)); }), TaskContinuationOptions.ExecuteSynchronously);
+        }
         batch.Rendered.ContinueWith(_ => completion.TrySetResult((PerfTrace.UtcNow(), false)),
             TaskContinuationOptions.ExecuteSynchronously);
         _ = Task.Delay(timeoutMs).ContinueWith(_ => completion.TrySetResult((PerfTrace.UtcNow(), true)));
@@ -78,6 +84,8 @@ internal sealed class StallMonitor
                 {
                     w.WriteNumber("ms", Math.Round(waited, 1));
                     w.WriteNumber("at", Math.Round(at, 3));
+                    w.WriteNumber("gcPauseTotalMs", Math.Round(GC.GetTotalPauseDuration().TotalMilliseconds, 1));
+                    w.WriteNumber("gen2", GC.CollectionCount(2));
                 });
             }
             Thread.Sleep(10);
@@ -141,6 +149,8 @@ internal static class TraceProbes
                 return;
             shown = true;
             var opened = PerfTrace.UtcNow();
+            PerfTrace.Phase("window-opened");
+            window.RequestAnimationFrame(_ => PerfTrace.Phase("first-animation-frame"));
             var (utc, timedOut) = await FrameProbe.NextPresentedAsync(window);
             PerfTrace.Write("window", w =>
             {

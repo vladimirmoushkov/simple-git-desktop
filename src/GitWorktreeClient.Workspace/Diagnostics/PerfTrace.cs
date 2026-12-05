@@ -103,6 +103,13 @@ public static class PerfTrace
         });
     }
 
+    /// <summary>Startup and internal phase marks (only when tracing).</summary>
+    public static void Phase(string name)
+    {
+        if (Lines != null)
+            Write("phase", w => w.WriteString("name", name));
+    }
+
     public static async Task FlushAsync()
     {
         if (Lines == null || Writer == null)

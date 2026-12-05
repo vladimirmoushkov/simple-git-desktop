@@ -49,8 +49,6 @@ public sealed class DiffRow
     public bool IsChange => Kind is PatchLineKind.Added or PatchLineKind.Removed;
     public bool IsNote => SourceIndex < 0 && !IsFiller;
 
-    internal DiffRow With(ChangedSpan[]? inline, bool blockStart) =>
-        new(Text, Kind, OldLine, NewLine, SourceIndex, inline, blockStart, IsFiller, HiddenLines);
 
     internal static readonly DiffRow Filler = new("", PatchLineKind.Plain, 0, 0, -1, isFiller: true);
 

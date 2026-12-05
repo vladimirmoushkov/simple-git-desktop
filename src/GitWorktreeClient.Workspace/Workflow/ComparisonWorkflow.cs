@@ -1,0 +1,182 @@
+using System.Diagnostics;
+using GitWorktreeClient.Core;
+using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Threading;
+
+namespace GitWorktreeClient.Workspace.Workflow;
+
+/// <summary>
+/// The selected comparison of one view. Latest request wins: a newer selection cancels the older read and an
+/// older result is never shown. Completed comparisons come from <see cref="ComparisonService"/>'s cache.
+/// All members are used on the UI thread; reads run on workers and results are posted back.
+/// </summary>
+public sealed class ComparisonWorkflow : ObservableObject
+{
+    private readonly IUiDispatcher _ui;
+    private readonly ComparisonService _service;
+    private readonly LatestRequest _latest = new();
+    private ComparisonDocument? _document;
+    private DiffRequest? _request;
+    private string _placeholder;
+    private bool _isLoading;
+    private long _loadStarted;
+    private int _updatePosted;
+    private int _tokensPosted;
+
+    public ComparisonWorkflow(IUiDispatcher ui, ComparisonService service, string placeholder)
+    {
+        _ui = ui;
+        _service = service;
+        _placeholder = placeholder;
+    }
+
+    public ComparisonDocument? Document { get => _document; private set => Set(ref _document, value); }
+    public DiffRequest? Request { get => _request; private set => Set(ref _request, value); }
+    public string Placeholder { get => _placeholder; private set => Set(ref _placeholder, value); }
+    public bool IsLoading { get => _isLoading; private set => Set(ref _isLoading, value); }
+
+    /// <summary>Stopwatch timestamp of the current read, for the 150 ms progress rule.</summary>
+    public long LoadStarted => _loadStarted;
+
+    public bool IgnoreWhitespace { get; set; }
+    public bool FullContext { get; set; }
+
+    /// <summary>Raised on the UI thread when rows or tokens of the current document arrive (coalesced).</summary>
+    public event Action<ComparisonDocument>? DocumentUpdated;
+
+    /// <summary>Raised on the UI thread when the current document reads to the end (or fails).</summary>
+    public event Action<ComparisonDocument>? DocumentCompleted;
+
+    public DiffRequest WithOptions(DiffRequest request) =>
+        request with { IgnoreWhitespace = IgnoreWhitespace, FullContext = FullContext };
+
+    /// <summary>True when the current document is a completed comparison for this request.</summary>
+    public bool IsShowingCompleted(DiffRequest request) =>
+        _document is { IsComplete: true } document && document.Request == WithOptions(request);
+
+    public void Show(GitRepository git, RepositoryLocation checkout, DiffRequest request, string? head)
+    {
+        request = WithOptions(request);
+        if (_document is { IsComplete: true } current && current.Request == request && current.Key.IsImmutable)
+        {
+            // Returning to an unchanged commit comparison reuses it without reading.
+            _latest.Cancel();
+            Request = request;
+            IsLoading = false;
+            return;
+        }
+
+        var ticket = _latest.Begin();
+        Request = request;
+        _loadStarted = Stopwatch.GetTimestamp();
+        IsLoading = true;
+        var displayed = _document;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var key = ComparisonService.CreateKey(checkout, request, head);
+                if (!ticket.IsCurrent)
+                    return;
+                if (displayed is { IsComplete: true } same && same.Key == key)
+                {
+                    _ui.Post(() => { if (ticket.IsCurrent) Present(same); });
+                    return;
+                }
+                if (_service.TryGetCached(key, out var cached))
+                {
+                    _ui.Post(() => { if (ticket.IsCurrent) Present(cached); });
+                    return;
+                }
+                var document = _service.Start(git, checkout, key, request, ticket.Token, out _);
+                _ui.Post(() => { if (ticket.IsCurrent) Present(document); });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or GitException or ArgumentException)
+            {
+                _ui.Post(() =>
+                {
+                    if (!ticket.IsCurrent)
+                        return;
+                    Present(null);
+                    Placeholder = "Unable to load this comparison";
+                });
+            }
+        }, ticket.Token);
+    }
+
+    /// <summary>Clears the comparison and cancels any read.</summary>
+    public void Clear(string placeholder)
+    {
+        _latest.Cancel();
+        Request = null;
+        Present(null);
+        Placeholder = placeholder;
+    }
+
+    /// <summary>Leaving the view: an unfinished read is cancelled; a completed comparison stays for the return.</summary>
+    public void Suspend(string placeholder)
+    {
+        if (_document is { IsComplete: true } && !_isLoading)
+            return;
+        Clear(placeholder);
+    }
+
+    private void Present(ComparisonDocument? document)
+    {
+        if (!ReferenceEquals(_document, document))
+        {
+            if (_document != null)
+            {
+                _document.Changed -= OnDocumentChanged;
+                _document.Tokens.Updated -= OnTokensUpdated;
+            }
+            if (document != null)
+            {
+                document.Changed += OnDocumentChanged;
+                document.Tokens.Updated += OnTokensUpdated;
+            }
+            Document = document;
+        }
+        IsLoading = document is { Status: ComparisonStatus.Loading };
+        if (document != null && document.Status != ComparisonStatus.Loading)
+        {
+            DocumentUpdated?.Invoke(document);
+            DocumentCompleted?.Invoke(document);
+        }
+    }
+
+    private void OnDocumentChanged(ComparisonDocument document)
+    {
+        if (Interlocked.Exchange(ref _updatePosted, 1) != 0 && document.Status == ComparisonStatus.Loading)
+            return;
+        _ui.Post(() =>
+        {
+            Volatile.Write(ref _updatePosted, 0);
+            if (!ReferenceEquals(document, _document))
+                return;
+            var finished = document.Status != ComparisonStatus.Loading;
+            if (finished && IsLoading)
+            {
+                IsLoading = false;
+                if (document.Status == ComparisonStatus.Failed)
+                    Placeholder = "Unable to load this comparison";
+                DocumentUpdated?.Invoke(document);
+                DocumentCompleted?.Invoke(document);
+                return;
+            }
+            DocumentUpdated?.Invoke(document);
+        });
+    }
+
+    private void OnTokensUpdated(ComparisonDocument document)
+    {
+        if (Interlocked.Exchange(ref _tokensPosted, 1) != 0)
+            return;
+        _ui.Post(() =>
+        {
+            Volatile.Write(ref _tokensPosted, 0);
+            if (ReferenceEquals(document, _document))
+                DocumentUpdated?.Invoke(document);
+        });
+    }
+}

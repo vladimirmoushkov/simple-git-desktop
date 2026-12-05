@@ -67,7 +67,12 @@ internal static class Program
         var builder = AppBuilder.Configure<App>()
             .UsePlatformDetect()
             .WithInterFont()
+            // The bundled Inter is the default family on every OS, so metrics match and a minimal Linux
+            // install without system fonts still starts.
+            .With(new Avalonia.Media.FontManagerOptions { DefaultFamilyName = "fonts:Inter#Inter" })
             .LogToTrace();
+        if (OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("GWC_RENDER") == "software")
+            builder = builder.With(new X11PlatformOptions { RenderingMode = [X11RenderingMode.Software] });
         // Diagnostics only: GWC_RENDER=software|angle|wgl|vulkan and GWC_COMPOSITION=winui|dcomp|lowlatency|redirection.
         if (OperatingSystem.IsWindows() && (Environment.GetEnvironmentVariable("GWC_RENDER") is { Length: > 0 } ||
                                            Environment.GetEnvironmentVariable("GWC_COMPOSITION") is { Length: > 0 }))

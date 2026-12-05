@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="GitWorktreeClient.Bench/GitWorktreeClient.Bench.csproj" />
+  <Project Path="GitWorktreeClient.WpfProbe/GitWorktreeClient.WpfProbe.csproj" />
+</Solution>

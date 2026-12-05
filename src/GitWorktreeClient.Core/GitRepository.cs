@@ -7,6 +7,11 @@ namespace GitWorktreeClient.Core;
 public sealed partial class GitRepository
 {
     private readonly GitProcess _git;
+    private readonly IndexCache _indexes = new();
+    private readonly RouteSelector _statusRoutes = new(GitReadOptions.DefaultNativeFastEnoughMs);
+
+    /// <summary>Read strategy switches (internal: benchmark and equivalence tests force single routes).</summary>
+    internal GitReadOptions ReadOptions { get; } = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _writes =
         new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 

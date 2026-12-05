@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RootNamespace>GitWorktreeClient.CoreBench</RootNamespace>
+    <AssemblyName>gwc-corebench</AssemblyName>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Baseline/**" />
+    <None Remove="Baseline/**" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/GitWorktreeClient.Core/GitWorktreeClient.Core.csproj" />
+    <!-- R32 Core from Git history, renamed; reached only through the "baseline" alias. -->
+    <ProjectReference Include="Baseline/GitWorktreeClient.Core.Baseline.csproj" Aliases="baseline" />
+  </ItemGroup>
+</Project>

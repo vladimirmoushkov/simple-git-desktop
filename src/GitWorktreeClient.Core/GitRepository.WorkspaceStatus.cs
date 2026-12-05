@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+using System.Diagnostics;
 using LibGit2Sharp;
 
 namespace GitWorktreeClient.Core;
@@ -40,17 +40,40 @@ public sealed partial class GitRepository
 
     public async Task<RepositoryStatus> ReadWorkspaceStatusAsync(RepositoryLocation checkout, CancellationToken token = default)
     {
-        if (checkout.WorktreePath != null)
+        var started = Stopwatch.GetTimestamp();
+        var native = checkout.WorktreePath != null && UseNativeStatus(checkout);
+        if (native)
         {
             var read = Task.Run(() => TryReadWorkspaceStatus(checkout, token), token);
-            if (await read.WaitAsync(token).ConfigureAwait(false) is { } status)
+            var status = await read.WaitAsync(token).ConfigureAwait(false);
+            _statusRoutes.Record(checkout.GitDirectory, native: true,
+                status == null ? double.PositiveInfinity : Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            if (status != null)
                 return status;
+            started = Stopwatch.GetTimestamp();
         }
 
-        return await GetStatusAsync(checkout, token).ConfigureAwait(false);
+        var result = await GetStatusAsync(checkout, token).ConfigureAwait(false);
+        if (checkout.WorktreePath != null)
+            _statusRoutes.Record(checkout.GitDirectory, native: false, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        return result;
     }
 
-    private RepositoryStatus? TryReadWorkspaceStatus(RepositoryLocation checkout, CancellationToken token)
+    /// <summary>
+    /// Native status only pays off on small indexes: libgit2's status and the attribute pre-checks grow
+    /// with the entry and directory count much faster than Git's own status (docs/perf/CORE.md has the
+    /// crossover). The header read is 12 bytes; above the limit no native pre-check runs at all. Below it
+    /// the route is chosen per repository from observed times (<see cref="RouteSelector"/>).
+    /// </summary>
+    private bool UseNativeStatus(RepositoryLocation checkout) => ReadOptions.Status switch
+    {
+        ReadRoute.Native => true,
+        ReadRoute.Command or ReadRoute.Helper => false,
+        _ => GitIndexFile.ReadHeader(Path.Combine(checkout.GitDirectory, "index")) is { } header &&
+             header.Count <= ReadOptions.NativeStatusEntryLimit && _statusRoutes.PreferNative(checkout.GitDirectory)
+    };
+
+    internal RepositoryStatus? TryReadWorkspaceStatus(RepositoryLocation checkout, CancellationToken token)
     {
         try
         {
@@ -61,7 +84,8 @@ public sealed partial class GitRepository
             var directory = checkout.WorktreePath!;
             var indexPath = Path.Combine(checkout.GitDirectory, "index");
             var indexStamp = IndexStamp(indexPath);
-            if (indexStamp == null || File.Exists(indexPath + ".lock") || !HasSimpleIndex(indexPath))
+            if (indexStamp == null || File.Exists(indexPath + ".lock") || _indexes.Read(indexPath) is not { } index ||
+                !HasSimpleIndex(index) || IndexStamp(indexPath) != indexStamp)
                 return null;
 
             using var repo = new Repository(directory);
@@ -69,7 +93,7 @@ public sealed partial class GitRepository
                 !SamePreviewPath(repo.Info.WorkingDirectory, directory) ||
                 !SamePreviewPath(repo.Info.Path, checkout.GitDirectory) ||
                 !SupportsWorkspaceStatus(repo.Config) ||
-                !SupportsWorkspaceAttributes(repo, checkout, systemDirectories, token))
+                !SupportsWorkspaceAttributes(repo, checkout, index, systemDirectories, token))
                 return null;
 
             var head = repo.Head;
@@ -132,15 +156,10 @@ public sealed partial class GitRepository
         return index.Exists ? (index.Length, index.LastWriteTimeUtc) : null;
     }
 
-    private static bool HasSimpleIndex(string path)
-    {
-        // Versions 3 and 4 can carry intent-to-add and skip-worktree entry flags.
-        // Leave those indexes to Git so the staged and unstaged labels remain authoritative.
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        Span<byte> header = stackalloc byte[8];
-        stream.ReadExactly(header);
-        return header[..4].SequenceEqual("DIRC"u8) && BinaryPrimitives.ReadUInt32BigEndian(header[4..]) == 2;
-    }
+    // Versions 3 and 4 can carry intent-to-add and skip-worktree entry flags, and a split or sparse
+    // index needs Git's own expansion. Leave those to Git so the staged and unstaged labels remain authoritative.
+    private static bool HasSimpleIndex(GitIndexFile index) =>
+        index.Version == 2 && !index.Extensions.Contains("link") && !index.Extensions.Contains("sdir");
 
     private static bool SupportsWorkspaceStatus(Configuration config) =>
         config.Get<bool>("core.sparsecheckout")?.Value != true &&
@@ -157,7 +176,7 @@ public sealed partial class GitRepository
         !config.Any(entry => entry.Key.StartsWith("filter.", StringComparison.OrdinalIgnoreCase) &&
                              !entry.Key.StartsWith("filter.lfs.", StringComparison.OrdinalIgnoreCase));
 
-    private static bool SupportsWorkspaceAttributes(Repository repo, RepositoryLocation checkout,
+    private static bool SupportsWorkspaceAttributes(Repository repo, RepositoryLocation checkout, GitIndexFile index,
         IReadOnlyList<string> systemDirectories, CancellationToken token)
     {
         foreach (var attrs in SharedAttributeFiles(checkout, systemDirectories))
@@ -166,13 +185,12 @@ public sealed partial class GitRepository
 
         // Check the working attribute file at each ancestor of a tracked path, including
         // attributes which exist on disk but are excluded from Git's untracked-file list.
-        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "" };
-        var index = repo.Index;
-        foreach (var entry in index)
+        // Ordinal on every platform: checking a directory twice is harmless, skipping one is not.
+        var directories = new HashSet<string>(StringComparer.Ordinal) { "" };
+        foreach (var entry in index.Entries)
         {
             token.ThrowIfCancellationRequested();
-            if (entry.StageLevel != StageLevel.Staged || entry.AssumeUnchanged ||
-                entry.Mode is not (Mode.NonExecutableFile or Mode.ExecutableFile))
+            if (entry.Stage != 0 || entry.AssumeValid || !entry.IsRegularFile)
                 return false;
             var relative = entry.Path;
             while (relative.LastIndexOf('/') is var split && split >= 0)
@@ -192,8 +210,8 @@ public sealed partial class GitRepository
             var path = Path.Combine(directory.FullName, ".gitattributes");
             var indexPath = relative.Length == 0 ? ".gitattributes" : $"{relative}/.gitattributes";
             if (!HasSimpleAttributes(path, name: null) ||
-                !File.Exists(path) && index[indexPath] is { } attributes &&
-                (repo.Lookup<Blob>(attributes.Id) is not { Size: <= SmallWorkingFileLimit, IsBinary: false } source ||
+                !File.Exists(path) && index.AttributesEntry(indexPath) is { } attributes &&
+                (repo.Lookup<Blob>(attributes.ObjectId) is not { Size: <= SmallWorkingFileLimit, IsBinary: false } source ||
                  !HasSimpleAttributes(new StreamReader(source.GetContentStream(), PreviewEncoding), name: null)))
                 return false;
         }

@@ -1,0 +1,366 @@
+using System.Diagnostics;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
+using Avalonia.Styling;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using GitWorktreeClient.Core;
+using GitWorktreeClient.Workspace.Commands;
+using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Dialogs;
+using GitWorktreeClient.Workspace.Platform;
+using GitWorktreeClient.Workspace.Settings;
+using GitWorktreeClient.Workspace.Workflow;
+
+namespace GitWorktreeClient.Desktop.Shots;
+
+/// <summary>
+/// <c>--selfcheck-changes --repo &lt;disposable checkout&gt;</c>: drives the Changes view headlessly with real key and
+/// pointer input against a disposable repository (it stages, unstages, commits and undoes, so it refuses a checkout
+/// without the <c>.gwc-changes-fixture</c> marker from <c>Shots/New-ChangesFixture.ps1</c>). Checks extended selection,
+/// row actions, keyboard staging, the selection after writes, refresh with nothing changed, commit and undo, drafts
+/// across views and checkouts, the identity picker's persistence, and the expanded editor. Exit code 0 when all pass.
+/// </summary>
+internal static class ChangesSelfCheck
+{
+    private static int _failures;
+
+    public static int Run(string? repository)
+    {
+        if (repository == null || FindMarker(repository) == null)
+        {
+            Console.Error.WriteLine("--selfcheck-changes writes to the repository: pass --repo <checkout made by Shots/New-ChangesFixture.ps1>");
+            return 2;
+        }
+        AppBuilder.Configure<App>()
+            .UseSkia()
+            .UseHarfBuzz()
+            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
+            .WithInterFont()
+            .SetupWithoutStarting();
+        Application.Current!.RequestedThemeVariant = ThemeVariant.Light;
+        var directory = Path.Combine(Path.GetTempPath(), $"gwc-selfcheck-changes-{Environment.ProcessId}");
+        try
+        {
+            var settings = new SettingsStore(new SettingsLocation(Path.Combine(directory, "settings.json")));
+            settings.Load();
+            settings.Update(s =>
+            {
+                s.AuthorProfiles = [new GitIdentity("Robin Check", "robin@example.invalid")];
+                s.DefaultAuthorName = "Default Person";
+                s.DefaultAuthorEmail = "default@example.invalid";
+            });
+            var window = new MainWindow(settings, Task.CompletedTask, null, ThemePreference.Light) { Width = 1270, Height = 810 };
+            window.Show();
+            window.Shell.Start(repository);
+            Pump(() => window.Controller.Session != null, 30_000);
+            Check("workspace opens", window.Controller.Session != null);
+            if (window.Controller.Session == null)
+                return 1;
+            var shell = window.Shell;
+            var changes = shell.Changes;
+            var composer = shell.Composer;
+            var view = window.Sidebar.Changes;
+            Pump(() => changes.Comparison.Document is { Status: not ComparisonStatus.Loading } && composer.HasIdentity, 20_000);
+            Pump(() => false, 200);
+
+            // ---- opening selects the first uncommitted file
+            Check("opening selects the first unstaged file", ReferenceEquals(changes.Selected, changes.Unstaged.FirstOrDefault()) &&
+                changes.Comparison.Request?.Path == changes.Unstaged.FirstOrDefault()?.Path);
+            Check("the staged section shows with staged files", view.StagedList.IsEffectivelyVisible && changes.Staged.Count > 0);
+            Check("rows are 26 px", Row(view.UnstagedList, 0) is { } firstRow && Math.Abs(firstRow.Bounds.Height - 26) < 0.5);
+
+            // ---- row action only on hover, focus or selection
+            var restingRow = Row(view.UnstagedList, 1);
+            var selectedRow = Row(view.UnstagedList, 0);
+            Check("row action hidden on a resting row", restingRow != null && !RowAction(restingRow).IsVisible);
+            Check("row action shown on the selected row", selectedRow != null && RowAction(selectedRow).IsVisible);
+
+            // ---- extended selection: click, Shift+Down, Ctrl+A, Ctrl+click
+            Click(window, Row(view.UnstagedList, 0)!);
+            Press(window, Key.Down, RawInputModifiers.Shift);
+            Press(window, Key.Down, RawInputModifiers.Shift);
+            Check("Shift+Down extends the selection", changes.Selection is { Section: ChangeSection.Unstaged, Count: 3 } &&
+                ReferenceEquals(changes.Selected, changes.Unstaged[2]));
+            Check("the comparison follows the most recently added file", changes.Comparison.Request?.Path == changes.Unstaged[2].Path);
+            Check("the context menu counts the selection", shell.Commands[ChangesCommands.StageSelected].Label == "Stage 3 files" &&
+                !shell.Commands[ChangesCommands.UnstageSelected].IsVisible);
+            RightClick(window, Row(view.UnstagedList, 1)!);
+            Check("right-clicking a selected row keeps the multi-selection", changes.Selection.Count == 3);
+            var fileMenu = (MenuFlyout)view.UnstagedList.ContextFlyout!;
+            Pump(() => fileMenu.IsOpen, 1_000);
+            Check("the context menu opens with the exact count", fileMenu.IsOpen &&
+                fileMenu.Items.OfType<MenuItem>().First().Header as string == "_Stage 3 files");
+            fileMenu.Hide();
+            Pump(() => false, 50);
+            RightClick(window, Row(view.UnstagedList, 5)!);
+            Check("right-clicking an unselected row selects just that row", changes.Selection.Count == 1 &&
+                ReferenceEquals(changes.Selected, changes.Unstaged[5]));
+            fileMenu.Hide();
+            Pump(() => false, 50);
+            Click(window, Row(view.UnstagedList, 0)!);
+            Press(window, Key.A, RawInputModifiers.Control);
+            Check("Ctrl+A selects every unstaged file", changes.Selection.Count == changes.Unstaged.Count);
+            Click(window, Row(view.UnstagedList, 1)!);
+            Click(window, Row(view.UnstagedList, 3)!, RawInputModifiers.Control);
+            Check("Ctrl+click adds to the selection", changes.Selection.Count == 2);
+            Check("selecting in Unstaged clears Staged", view.StagedList.Selection.Count == 0);
+
+            // ---- section menu commands
+            shell.Commands[ChangesCommands.InvertSelection].Execute("unstaged");
+            Pump(() => false, 50);
+            Check("Invert selection", changes.Selection.Count == changes.Unstaged.Count - 2 && view.UnstagedList.Selection.Count == changes.Unstaged.Count - 2);
+            shell.Commands[ChangesCommands.ClearSelection].Execute("unstaged");
+            Pump(() => false, 50);
+            Check("Clear selection", changes.Selection.IsEmpty && view.UnstagedList.Selection.Count == 0);
+
+            // ---- Space stages the focused row and the selection moves to the next file
+            Click(window, Row(view.UnstagedList, 0)!);
+            var first = changes.Unstaged[0];
+            var second = changes.Unstaged[1];
+            var stagedBefore = changes.Staged.Count;
+            Press(window, Key.Space);
+            WaitIdle(shell);
+            Check("Space stages the focused file", changes.Staged.Any(item => item.Path == first.Path) &&
+                (changes.Unstaged.All(item => item.Path != first.Path) || first.IsModified && changes.Staged.Count > stagedBefore));
+            Check("the selection moves to the next file", changes.Selected?.Path == second.Path && !changes.Selected.Staged);
+            Check("the comparison follows the new selection", changes.Comparison.Request?.Path == second.Path);
+            Check("keyboard focus stays on the list", view.UnstagedList.IsKeyboardFocusWithin);
+
+            // ---- Enter on a staged row unstages it
+            var stagedRow = Row(view.StagedList, 0)!;
+            var stagedItem = (FileItem)stagedRow.DataContext!;
+            Click(window, stagedRow);
+            Check("selecting in Staged clears Unstaged", view.UnstagedList.Selection.Count == 0 && changes.Selection.Section == ChangeSection.Staged);
+            Press(window, Key.Enter);
+            WaitIdle(shell);
+            Check("Enter unstages the focused staged file", changes.Staged.All(item => item.Path != stagedItem.Path || item.OldPath != stagedItem.OldPath));
+
+            // ---- refresh with nothing changed changes nothing visible
+            Pump(() => changes.Comparison.Document is { Status: not ComparisonStatus.Loading }, 10_000);
+            var unstagedList = changes.Unstaged;
+            var stagedList = changes.Staged;
+            var selection = changes.Selection;
+            var document = changes.Comparison.Document;
+            var offset = window.ChangesComparison.Diff.VerticalOffset;
+            Press(window, Key.F5);
+            WaitIdle(shell);
+            Pump(() => false, 150);
+            Check("F5 keeps the lists", ReferenceEquals(unstagedList, changes.Unstaged) && ReferenceEquals(stagedList, changes.Staged));
+            Check("F5 keeps the selection", ReferenceEquals(selection, changes.Selection) || selection.Equals(changes.Selection));
+            Check("F5 keeps the comparison and its viewport", ReferenceEquals(document, changes.Comparison.Document) &&
+                window.ChangesComparison.Diff.VerticalOffset == offset && !changes.Comparison.State.IsVisible);
+
+            // ---- refresh after an edit re-reads the shown file and keeps its viewport
+            if (changes.Unstaged.FirstOrDefault(item => item.Path == "src/app/Large.cs") is { } large)
+            {
+                changes.Select(large);
+                Pump(() => changes.Comparison.Document is { IsComplete: true } loaded && loaded.Request.Path == large.Path, 10_000);
+                Pump(() => false, 100);
+                var diff = window.ChangesComparison.Diff;
+                diff.ScrollTo(300);
+                var scrolled = diff.VerticalOffset;
+                var shown = changes.Comparison.Document;
+                File.AppendAllText(Path.Combine(window.Controller.Session!.CheckoutPath, "src", "app", "Large.cs"), "\n    var extra = 1;\n");
+                Press(window, Key.F5);
+                WaitIdle(shell);
+                Pump(() => changes.Comparison.Document is { IsComplete: true } reread && !ReferenceEquals(reread, shown), 10_000);
+                Pump(() => false, 100);
+                Check("F5 after an edit re-reads the file and keeps its viewport", scrolled > 0 &&
+                    !ReferenceEquals(shown, changes.Comparison.Document) && Math.Abs(diff.VerticalOffset - scrolled) < 1 &&
+                    changes.Selected?.Path == large.Path);
+            }
+            else
+                Check("the fixture has src/app/Large.cs", false);
+
+            // ---- drafts survive view switches and checkout switches
+            composer.Message = "Draft kept across views";
+            Press(window, Key.D2, RawInputModifiers.Control);
+            Press(window, Key.D1, RawInputModifiers.Control);
+            Check("the draft survives a view switch", composer.Message == "Draft kept across views");
+            var main = window.Controller.Session!.CheckoutPath;
+            // The fixture's linked worktree sits beside the main checkout (a .git file, not a folder).
+            var linked = Directory.GetDirectories(Path.GetDirectoryName(main)!)
+                .FirstOrDefault(path => !PathKeys.Same(path, main) && File.Exists(Path.Combine(path, ".git")));
+            Check("the fixture has a linked worktree", linked != null);
+            if (linked != null)
+            {
+                window.Controller.Open(linked);
+                Pump(() => PathKeys.Same(window.Controller.Session?.CheckoutPath, linked), 30_000);
+                Check("another checkout has its own draft", composer.Message == "");
+                Pump(() => window.Controller.History.SelectedFile != null, 10_000);
+                Check("a clean checkout shows the first file of its tip commit (History)", window.Controller.View == WorkspaceView.History &&
+                    window.Controller.History.SelectedCommit != null && window.Controller.History.SelectedFile != null);
+                composer.Message = "Draft of the linked worktree";
+                window.Controller.Open(main);
+                Pump(() => PathKeys.Same(window.Controller.Session?.CheckoutPath, main), 30_000);
+                Press(window, Key.D1, RawInputModifiers.Control);
+                Pump(() => false, 100);
+                Check("the draft returns with its checkout", composer.Message == "Draft kept across views");
+            }
+            composer.Drafts.Flush();
+            Check("drafts are written to disk", composer.Drafts.File is { } draftsFile && File.ReadAllText(draftsFile).Contains("Draft kept across views"));
+
+            // ---- identity picker: explicit profile, App default following the default, Automatic
+            var session = window.Controller.Session!;
+            var robin = composer.IdentityOptions.First(option => option.Label == "Robin Check");
+            composer.Choose(robin.Choice!);
+            Check("an explicit identity is used and saved for the repository", composer.IdentityName == "Robin Check" &&
+                settings.Current.AuthorByRepository.ContainsKey(PathKeys.Normalize(session.Location.CommonDirectory)));
+            composer.Choose(IdentityChoice.AppDefault);
+            settings.Update(s => s.DefaultAuthorName = "Default Renamed");
+            Pump(() => false, 50);
+            Check("App default follows a later default change (inconsistency 16)", composer.IdentityName == "Default Renamed" &&
+                !settings.Current.AuthorByRepository.ContainsKey(PathKeys.Normalize(session.Location.CommonDirectory)));
+            composer.Choose(IdentityChoice.Automatic);
+            Pump(() => composer.HasIdentity, 5_000);
+            Check("Automatic uses Git's identity", composer.IdentityName == "Alex Morgan");
+            window.Sidebar.Composer.ShowIdentityPicker();
+            Pump(() => false, 150);
+            Check("the identity picker opens with Automatic checked", window.Sidebar.Composer.IdentityPicker is { IsOpen: true } picker &&
+                picker.Items.OfType<MenuItem>().First().IsChecked);
+            window.Sidebar.Composer.IdentityPicker?.Hide();
+            Pump(() => false, 50);
+            // Keyboard: Enter on the chip opens the picker, arrows move, Enter chooses.
+            window.Sidebar.Composer.IdentityChip.Focus(NavigationMethod.Tab);
+            Press(window, Key.Enter);
+            Pump(() => window.Sidebar.Composer.IdentityPicker?.IsOpen == true, 1_000);
+            Pump(() => false, 100);
+            Press(window, Key.Down);
+            Press(window, Key.Down);
+            Press(window, Key.Enter);
+            Pump(() => false, 100);
+            Check("the identity picker works from the keyboard", window.Sidebar.Composer.IdentityPicker == null &&
+                composer.Choice.Mode != IdentityMode.Automatic);
+            composer.Choose(IdentityChoice.Automatic);
+            Pump(() => composer.HasIdentity, 5_000);
+
+            // ---- the expanded editor edits the same draft; Preview never rewrites the text
+            const string markdown = "Strike ~~this~~ and keep \\*escapes\\*\n\n### Level three\n\n- item";
+            composer.Message = markdown;
+            _ = shell.Commands[ChangesCommands.ExpandEditor].ExecuteAsync();
+            Pump(() => shell.Dialogs.Current is CommitEditorDialog, 2_000);
+            var editor = shell.Dialogs.Current as CommitEditorDialog;
+            Check("the expanded editor opens with the draft", editor?.Text == markdown);
+            if (editor != null)
+            {
+                editor.IsPreview = true;
+                Pump(() => !editor.IsRendering && editor.Preview.Count > 0, 5_000);
+                Check("Preview renders strikethrough as strikethrough", editor.Preview.SelectMany(block => block.Runs).Any(run => run.Strike && run.Text == "this"));
+                editor.IsPreview = false;
+                Pump(() => false, 50);
+                Press(window, Key.Escape);
+                Pump(() => false, 100);
+                Check("Escape closes the editor and keeps the text unchanged", shell.Dialogs.Current == null && composer.Message == markdown);
+            }
+
+            // ---- commit (Ctrl+Enter) and the unpushed strip
+            composer.Message = "Commit from the self-check";
+            Check("Commit is enabled with staged files, a message and an identity", shell.Commands[ChangesCommands.Commit].IsEnabled);
+            Pump(() => false, 100);
+            var focused = window.Sidebar.Composer.MessageBox.Focus(NavigationMethod.Tab);
+            Check("the message field takes focus", focused && window.Sidebar.Composer.MessageBox.IsKeyboardFocusWithin);
+            if (!focused)
+            {
+                var box = window.Sidebar.Composer.MessageBox;
+                Console.WriteLine($"      visible={box.IsEffectivelyVisible} enabled={box.IsEffectivelyEnabled} focusable={box.Focusable} " +
+                                  $"active={window.IsActive} focus={window.FocusManager?.GetFocusedElement()} dialogLayer={window.DialogLayer.IsVisible}");
+            }
+            Press(window, Key.Enter, RawInputModifiers.Control);
+            WaitIdle(shell);
+            Pump(() => composer.PendingCommit?.Subject == "Commit from the self-check", 10_000);
+            Check("Ctrl+Enter commits and clears the draft", composer.Message == "" && changes.Staged.Count == 0);
+            if (composer.Message != "")
+                Console.WriteLine($"      message='{composer.Message}' staged={changes.Staged.Count} error={shell.Operations.Error?.Details} " +
+                                  $"notice={shell.Operations.Notice} focus={window.FocusManager?.GetFocusedElement()} dialog={shell.Dialogs.Current}");
+            Check("the unpushed strip shows the new commit", composer.PendingCommit?.Subject == "Commit from the self-check");
+            Check("Commit is disabled with nothing staged", !shell.Commands[ChangesCommands.Commit].IsEnabled &&
+                shell.Commands[ChangesCommands.Commit].Tooltip == "Stage the files to commit");
+            Check("the Undo tooltip says the changes return to Unstaged", composer.UndoTooltip.Contains("return to Unstaged"));
+
+            // ---- undo: confirmation names the commit, Cancel is the default, changes return to Unstaged
+            var undo = shell.Commands[ChangesCommands.UndoLastCommit].ExecuteAsync();
+            Pump(() => shell.Dialogs.Current is ConfirmationDialog, 2_000);
+            var confirm = shell.Dialogs.Current as ConfirmationDialog;
+            Check("undo asks first, naming the commit, with Cancel as the default", confirm is { IsDestructive: true, Default: DialogDefault.Cancel } &&
+                confirm.Target?.Contains("Commit from the self-check") == true);
+            confirm?.Accept();
+            Pump(() => undo.IsCompleted, 10_000);
+            WaitIdle(shell);
+            Check("undo returns the message to the composer", composer.Message == "Commit from the self-check");
+            Check("with a clean index the changes return to Unstaged", changes.Staged.Count == 0 && changes.Unstaged.Count > 0 &&
+                shell.Operations.Notice == "Commit undone · changes unstaged");
+
+            window.Close();
+            Pump(() => false, 50);
+        }
+        finally
+        {
+            try { Directory.Delete(directory, recursive: true); }
+            catch (IOException) { }
+        }
+        Console.WriteLine(_failures == 0 ? "All Changes checks passed." : $"{_failures} Changes check(s) failed.");
+        return _failures == 0 ? 0 : 1;
+    }
+
+    private static string? FindMarker(string path)
+    {
+        for (var directory = new DirectoryInfo(Path.GetFullPath(path)); directory != null; directory = directory.Parent)
+            if (File.Exists(Path.Combine(directory.FullName, ".gwc-changes-fixture")))
+                return directory.FullName;
+        return null;
+    }
+
+    private static ListBoxItem? Row(ListBox list, int index)
+    {
+        if (index >= list.ItemCount)
+            return null;
+        list.ScrollIntoView(index);
+        Pump(() => list.ContainerFromIndex(index) != null, 1_000);
+        return list.ContainerFromIndex(index) as ListBoxItem;
+    }
+
+    private static Button RowAction(ListBoxItem row) =>
+        row.GetVisualDescendants().OfType<Button>().First(button => button.Classes.Contains("row-actions"));
+
+    private static void WaitIdle(Workspace.Shell.ShellViewModel shell)
+    {
+        Pump(() => false, 50);
+        Pump(() => !shell.Operations.IsBusy, 20_000);
+        Pump(() => false, 150);
+    }
+
+    private static void Click(Window window, Control target, RawInputModifiers modifiers = RawInputModifiers.None)
+    {
+        var point = target.TranslatePoint(new Point(target.Bounds.Width / 3, target.Bounds.Height / 2), window) ?? default;
+        window.MouseDown(point, MouseButton.Left, modifiers);
+        window.MouseUp(point, MouseButton.Left, modifiers);
+        Pump(() => false, 40);
+    }
+
+    private static void RightClick(Window window, Control target)
+    {
+        var point = target.TranslatePoint(new Point(target.Bounds.Width / 3, target.Bounds.Height / 2), window) ?? default;
+        window.MouseDown(point, MouseButton.Right);
+        window.MouseUp(point, MouseButton.Right);
+        Pump(() => false, 80);
+    }
+
+    private static void Press(Window window, Key key, RawInputModifiers modifiers = RawInputModifiers.None)
+    {
+        window.KeyPress(key, modifiers, PhysicalKey.None, null);
+        window.KeyRelease(key, modifiers, PhysicalKey.None, null);
+        Pump(() => false, 40);
+    }
+
+    private static void Check(string name, bool passed)
+    {
+        Console.WriteLine($"{(passed ? "PASS" : "FAIL")}  {name}");
+        if (!passed)
+            _failures++;
+    }
+
+    private static void Pump(Func<bool> done, int timeoutMs) => ChangesShots.Pump(done, timeoutMs);
+}

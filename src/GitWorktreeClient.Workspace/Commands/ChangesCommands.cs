@@ -23,8 +23,10 @@ public static class ChangesCommands
     {
         registry.Register(StageAll, "Stage all", "Stage all", null, "IconPlus", CommandFlags.Write);
         registry.Register(UnstageAll, "Unstage all", "Unstage all", null, "IconMinus", CommandFlags.Write);
-        registry.Register(StageSelected, "Stage selected", "Stage the selected files", null, "IconPlus", CommandFlags.Write);
-        registry.Register(UnstageSelected, "Unstage selected", "Unstage the selected files", null, "IconMinus", CommandFlags.Write);
+        registry.Register(StageSelected, "Stage selected files", "Stage the selected files", null, "IconPlus", CommandFlags.Write,
+            accessKey: 'S', accessScope: "changes-menu");
+        registry.Register(UnstageSelected, "Unstage selected files", "Unstage the selected files", null, "IconMinus", CommandFlags.Write,
+            accessKey: 'U', accessScope: "changes-menu");
         registry.Register(StageFile, "Stage", "Stage this file", null, "IconPlus", CommandFlags.Write);
         registry.Register(UnstageFile, "Unstage", "Unstage this file", null, "IconMinus", CommandFlags.Write);
         registry.Register(SelectAll, "Select all", "Select every file in this section", null, "IconSelectAll", CommandFlags.NeedsWorkspace);

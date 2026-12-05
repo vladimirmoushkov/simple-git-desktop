@@ -12,5 +12,7 @@
   <ItemGroup>
     <ProjectReference Include="../GitWorktreeClient.Core/GitWorktreeClient.Core.csproj" />
     <PackageReference Include="TextMateSharp.Grammars" Version="2.0.5" />
+    <!-- Commit message preview (read-only rendering of the user's Markdown; R32 uses the same version). -->
+    <PackageReference Include="Markdig" Version="1.6.0" />
   </ItemGroup>
 </Project>

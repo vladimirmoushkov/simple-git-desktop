@@ -1,0 +1,325 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace GitWorktreeClient.Core;
+
+internal sealed record GitResult(int ExitCode, string Output, string Error)
+{
+    public void EnsureSuccess(params int[] alsoAccepted)
+    {
+        if (ExitCode == 0 || alsoAccepted.Contains(ExitCode))
+            return;
+
+        var message = Error.Trim();
+        if (message.Length == 0)
+            message = Output.Trim();
+
+        throw new GitException(message.Length > 0 ? GitProcess.SafeError(message) : $"Git exited with code {ExitCode}.",
+            ExitCode);
+    }
+}
+
+internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<string, string>? environment)
+{
+    private static readonly UTF8Encoding GitEncoding = new(false);
+    private readonly Lazy<(string Executable, string UnixBin)?> _localReadClient = new(() => FindLocalReadClient(executable));
+
+    private static (string Executable, string UnixBin)? FindLocalReadClient(string path)
+    {
+        var commands = Path.GetDirectoryName(path);
+        if (!OperatingSystem.IsWindows() || !string.Equals(Path.GetFileName(path), "git.exe", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFileName(commands), "cmd", StringComparison.OrdinalIgnoreCase) ||
+            Path.GetDirectoryName(commands) is not { } root || !File.Exists(Path.Combine(root, "git-bash.exe")))
+            return null;
+
+        var unix = Path.Combine(root, "usr", "bin");
+        foreach (var target in new[] { "ucrt64", "mingw64", "clangarm64", "mingw32" })
+        {
+            var native = Path.Combine(root, target, "bin", "git.exe");
+            if (File.Exists(native))
+                return (native, unix);
+        }
+        return null;
+    }
+
+    public IReadOnlyList<string>? StandardAttributesDirectories()
+    {
+        if (_localReadClient.Value is not { } backend)
+            return null;
+        string? Variable(string key) => environment?.GetValueOrDefault(key) ?? Environment.GetEnvironmentVariable(key);
+        if (new[] { "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS",
+            "GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL", "GIT_ATTR_SOURCE", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE" }
+            .Any(key => !string.IsNullOrEmpty(Variable(key))))
+            return null;
+        if (int.TryParse(Variable("GIT_CONFIG_COUNT"), out var count))
+        {
+            if (count is < 0 or > 64)
+                return null;
+            for (var index = 0; index < count; index++)
+            {
+                var key = Variable($"GIT_CONFIG_KEY_{index}")?.ToLowerInvariant();
+                if (key == null || !(key is "core.fsmonitor" or "core.hookspath" or "core.untrackedcache" ||
+                    new[] { "protocol.", "maintenance.", "gc.", "credential." }.Any(prefix => key.StartsWith(prefix, StringComparison.Ordinal))))
+                    return null;
+            }
+        }
+
+        return [Path.GetFullPath(Path.Combine(backend.UnixBin, "..", "..", "etc")),
+            Path.GetFullPath(Path.Combine(Path.GetDirectoryName(backend.Executable)!, "..", "etc"))];
+    }
+
+    public static IEnumerable<string> ExistingExecutables()
+    {
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        var homes = new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) };
+
+        var candidates = path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => directory.Trim().Trim('"'))
+            .Where(Path.IsPathFullyQualified)
+            .Select(directory => Path.Combine(directory, "git.exe"))
+            .Concat(homes.Where(home => home.Length > 0).Select(home => Path.Combine(home, "Git", "cmd", "git.exe")))
+            .Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs", "Git", "cmd", "git.exe"))
+            .Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "scoop", "apps", "git", "current", "cmd", "git.exe"));
+        return candidates.Distinct(StringComparer.OrdinalIgnoreCase).Where(File.Exists);
+    }
+
+    public async Task<GitResult> RunAsync(string directory, IReadOnlyList<string> args,
+        CancellationToken token, bool readOnly = true, bool literalPaths = false, bool interactive = false,
+        int outputLimit = 32 * 1024 * 1024, string? standardInput = null,
+        IReadOnlyDictionary<string, string>? commandEnvironment = null, string? indexFile = null)
+    {
+        using var process = await Task.Run(
+            () => Start(directory, args, readOnly, literalPaths, interactive, standardInput != null, commandEnvironment, indexFile), token)
+            .ConfigureAwait(false);
+        using var registration = token.Register(static state => TryStop((Process)state!), process);
+        using var outputReader = process.StandardOutput;
+        using var errorReader = process.StandardError;
+        var reads = Task.WhenAll(ReadLimitedAsync(outputReader, outputLimit), ReadLimitedAsync(errorReader, 16 * 1024));
+        var input = standardInput == null ? Task.CompletedTask : WriteInputAsync(process, standardInput, token);
+        await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+        // A helper can still hold an inherited pipe after Git has exited.
+        var streams = await reads.WaitAsync(token).ConfigureAwait(false);
+        var stdout = streams[0];
+        var stderr = streams[1];
+        token.ThrowIfCancellationRequested();
+        try { await input.ConfigureAwait(false); }
+        catch (IOException) when (process.ExitCode != 0) { }
+        if (stdout.IsTruncated)
+            throw new GitException("Git returned more data than this view can display.", process.ExitCode);
+        return new GitResult(process.ExitCode, stdout.Text, stderr.Text);
+    }
+
+    public async IAsyncEnumerable<string> StreamAsync(string directory, IReadOnlyList<string> args,
+        char delimiter, int segmentLimit, bool literalPaths = false, bool allowCodeOne = false,
+        [EnumeratorCancellation] CancellationToken token = default, bool flushRecords = false)
+    {
+        var overrides = flushRecords ? new Dictionary<string, string> { ["GIT_FLUSH"] = "1" } : null;
+        using var process = await Task.Run(() => Start(directory, args, readOnly: true, literalPaths, interactive: false,
+                commandEnvironment: overrides), token)
+            .ConfigureAwait(false);
+        using var registration = token.Register(static state => TryStop((Process)state!), process);
+        var error = ReadLimitedAsync(process.StandardError, 16 * 1024);
+        try
+        {
+            await foreach (var record in SplitOutputAsync(process.StandardOutput, delimiter, segmentLimit, token)
+                               .ConfigureAwait(false))
+                yield return record;
+
+            await process.WaitForExitAsync(token).ConfigureAwait(false);
+            var stderr = await error.ConfigureAwait(false);
+            var result = new GitResult(process.ExitCode, "", stderr.Text);
+            if (allowCodeOne)
+                result.EnsureSuccess(1);
+            else
+                result.EnsureSuccess();
+        }
+        finally
+        {
+            TryStop(process);
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            await error.ConfigureAwait(false);
+        }
+    }
+
+    public async Task CopyOutputAsync(string directory, IReadOnlyList<string> args, Stream destination,
+        bool allowCodeOne, CancellationToken token)
+    {
+        using var process = await Task.Run(() => Start(directory, args, readOnly: true, literalPaths: true, interactive: false), token)
+            .ConfigureAwait(false);
+        using var registration = token.Register(static state => TryStop((Process)state!), process);
+        var error = ReadLimitedAsync(process.StandardError, 16 * 1024);
+        try
+        {
+            await process.StandardOutput.BaseStream.CopyToAsync(destination, token).ConfigureAwait(false);
+            await process.WaitForExitAsync(token).ConfigureAwait(false);
+            var stderr = await error.ConfigureAwait(false);
+            var result = new GitResult(process.ExitCode, "", stderr.Text);
+            if (allowCodeOne)
+                result.EnsureSuccess(1);
+            else
+                result.EnsureSuccess();
+        }
+        finally
+        {
+            TryStop(process);
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            await error.ConfigureAwait(false);
+        }
+    }
+
+    private Process Start(string directory, IReadOnlyList<string> args, bool readOnly, bool literalPaths, bool interactive,
+        bool redirectInput = false, IReadOnlyDictionary<string, string>? commandEnvironment = null, string? indexFile = null)
+    {
+        var native = readOnly && !interactive && args.Count > 0 && args[0] is ("rev-parse" or "status" or "log" or "diff" or "diff-tree" or "cat-file")
+            ? _localReadClient.Value : null;
+        var info = new ProcessStartInfo
+        {
+            FileName = native?.Executable ?? executable,
+            WorkingDirectory = directory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = redirectInput,
+            StandardInputEncoding = redirectInput ? GitEncoding : null,
+            StandardOutputEncoding = GitEncoding,
+            StandardErrorEncoding = GitEncoding
+        };
+        info.ArgumentList.Add("--no-pager");
+        info.ArgumentList.Add("-c");
+        info.ArgumentList.Add("color.ui=false");
+        info.ArgumentList.Add("-c");
+        info.ArgumentList.Add("core.quotepath=false");
+        if (literalPaths)
+            info.ArgumentList.Add("--literal-pathspecs");
+
+        foreach (var argument in args)
+            info.ArgumentList.Add(argument);
+
+        if (environment is not null)
+        {
+            foreach (var pair in environment)
+                info.Environment[pair.Key] = pair.Value;
+        }
+        if (commandEnvironment != null)
+        {
+            foreach (var pair in commandEnvironment)
+                info.Environment[pair.Key] = pair.Value;
+        }
+        if (native is { } backend)
+        {
+            info.Environment.TryGetValue("PATH", out var path);
+            info.Environment["PATH"] = $"{Path.GetDirectoryName(backend.Executable)}{Path.PathSeparator}{backend.UnixBin}{Path.PathSeparator}{path}";
+        }
+
+        foreach (var variable in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX" })
+            info.Environment.Remove(variable);
+        if (indexFile != null)
+            info.Environment["GIT_INDEX_FILE"] = indexFile;
+
+        info.Environment["LC_ALL"] = "C";
+        info.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        if (readOnly)
+            info.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+        if (!interactive)
+            info.Environment["GCM_INTERACTIVE"] = "0";
+
+        foreach (var key in info.Environment.Keys
+                     .Where(key => key.StartsWith("GIT_TRACE", StringComparison.OrdinalIgnoreCase)
+                                   || key.StartsWith("GCM_TRACE", StringComparison.OrdinalIgnoreCase)
+                                   || key.Equals("GIT_CURL_VERBOSE", StringComparison.OrdinalIgnoreCase))
+                     .ToArray())
+            info.Environment.Remove(key);
+
+        try
+        {
+            return Process.Start(info) ?? throw new GitException("Git failed to start.", -1);
+        }
+        catch (Win32Exception ex)
+        {
+            throw new GitException($"Unable to start Git in {directory}. {ex.Message}", -1);
+        }
+    }
+
+    private static async Task WriteInputAsync(Process process, string input, CancellationToken token)
+    {
+        await using var writer = process.StandardInput;
+        await writer.WriteAsync(input.AsMemory(), token).ConfigureAwait(false);
+    }
+
+    private static async Task<(string Text, bool IsTruncated)> ReadLimitedAsync(StreamReader reader, int limit)
+    {
+        var buffer = new char[4096];
+        var text = new StringBuilder(Math.Min(limit, 4096));
+        var truncated = false;
+        int read;
+        while ((read = await reader.ReadAsync(buffer.AsMemory()).ConfigureAwait(false)) > 0)
+        {
+            var take = Math.Min(read, limit - text.Length);
+            text.Append(buffer, 0, take);
+            truncated |= take != read;
+        }
+        return (text.ToString(), truncated);
+    }
+
+    private static async IAsyncEnumerable<string> SplitOutputAsync(StreamReader reader, char delimiter, int limit,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        var buffer = new char[8192];
+        var text = new StringBuilder(160);
+        var truncated = false;
+        int read;
+        while ((read = await reader.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(false)) > 0)
+        {
+            var offset = 0;
+            while (offset < read)
+            {
+                var boundary = Array.IndexOf(buffer, delimiter, offset, read - offset);
+                var count = boundary < 0 ? read - offset : boundary - offset;
+                var take = Math.Min(count, Math.Max(0, limit - text.Length));
+                text.Append(buffer, offset, take);
+                truncated |= count > take;
+
+                if (boundary < 0)
+                    break;
+                yield return FinishSegment(text, delimiter, truncated);
+                text.Clear();
+                truncated = false;
+                offset = boundary + 1;
+            }
+        }
+
+        if (text.Length > 0 || truncated)
+            yield return FinishSegment(text, delimiter, truncated);
+    }
+
+    private static string FinishSegment(StringBuilder text, char delimiter, bool truncated)
+    {
+        if (delimiter == '\n' && text.Length > 0 && text[^1] == '\r')
+            text.Length--;
+        return truncated ? text + "  [line shortened]" : text.ToString();
+    }
+
+    private static void TryStop(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException) { }
+        catch (Win32Exception) { }
+    }
+
+    internal static string SafeError(string message) => UrlUserInfo().Replace(message, "$1");
+
+    [GeneratedRegex(@"(?i)(https?://)[^\s/@]+@")]
+    private static partial Regex UrlUserInfo();
+}

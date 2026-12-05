@@ -1,0 +1,231 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace GitWorktreeClient.Core;
+
+public sealed partial class GitRepository
+{
+    private const int SyntaxSourceLimit = 2 * 1024 * 1024;
+
+    public async Task<IReadOnlyList<CommitFile>> ListCommitFilesAsync(RepositoryLocation repository,
+        Commit commit, string? parent, CancellationToken token = default)
+    {
+        ValidateCommitParent(commit, parent);
+        if (commit.Id.Length == 40 &&
+            await Task.Run(() => TryListPlainCommitFiles(repository, commit.Id, parent, token), token)
+                .ConfigureAwait(false) is { } filesFromTree)
+            return filesFromTree;
+
+        var args = parent == null
+            ? new[] { "diff-tree", "--root", "--no-commit-id", "-r", "--name-status", "-z", "-M", "-l500",
+                commit.Id, "--" }
+            : new[] { "diff", "--name-status", "-z", "-M", "-l500", parent, commit.Id, "--" };
+        var result = await _git.RunAsync(repository.CommandDirectory, args, token).ConfigureAwait(false);
+        result.EnsureSuccess();
+        var fields = result.Output.Split('\0');
+        var files = new List<CommitFile>(fields.Length / 2);
+        for (var index = 0; index + 1 < fields.Length && fields[index].Length > 0;)
+        {
+            var code = fields[index++][0];
+            var first = fields[index++];
+            if (code is 'R' or 'C' && index < fields.Length)
+                files.Add(new CommitFile(fields[index++], first, code));
+            else
+                files.Add(new CommitFile(first, null, code));
+        }
+        return files;
+    }
+
+    public PagedStream<PatchLine> OpenDiff(DiffRequest request, int pageSize = 400) =>
+        new(token => StreamPatchAsync(request, token), pageSize);
+
+    public IAsyncEnumerable<PatchLine> ReadDiffLinesAsync(DiffRequest request, CancellationToken token = default) =>
+        StreamPatchAsync(request, token);
+
+    public async IAsyncEnumerable<PatchLine> ReadPreviewDiffLinesAsync(RepositoryLocation checkout, DiffRequest request,
+        [EnumeratorCancellation] CancellationToken token = default)
+    {
+        string? preview = null;
+        if (request is { OldPath: null, FullContext: false, IgnoreWhitespace: false } && checkout.WorktreePath == request.Directory)
+        {
+            if (request.Kind == DiffKind.Worktree)
+                preview = await Task.Run(() => TryReadSmallWorkingPatch(checkout, request, token), token).ConfigureAwait(false);
+            else if (request is { Kind: DiffKind.Commit, Commit.Length: 40 } && checkout.WorktreePath != null)
+                preview = await Task.Run(() => TryReadSmallCommitPatch(checkout, request, token), token).ConfigureAwait(false);
+        }
+        var lines = preview == null ? ReadGitPatchAsync(request, token) : ReadPreviewPatchAsync(preview, token);
+        await foreach (var line in ParsePatchAsync(lines).ConfigureAwait(false))
+            yield return line;
+    }
+
+    public Task ExportDiffAsync(DiffRequest request, Stream destination, CancellationToken token = default) =>
+        _git.CopyOutputAsync(request.Directory, PatchArguments(request), destination, request.Kind == DiffKind.Untracked,
+            token);
+
+    public async Task<string?> ReadDiffSideAsync(DiffRequest request, bool old, CancellationToken token = default)
+    {
+        var path = old ? request.OldPath ?? request.Path : request.Path;
+        if (!old && request.Kind is DiffKind.Worktree or DiffKind.Untracked)
+        {
+            var filePath = Path.GetFullPath(Path.Combine(request.Directory, path));
+            var relative = Path.GetRelativePath(request.Directory, filePath);
+            if (Path.IsPathRooted(relative) || relative == ".." ||
+                relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+                return null;
+
+            try
+            {
+                var info = new FileInfo(filePath);
+                if (!info.Exists || info.Length > SyntaxSourceLimit ||
+                    info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    return null;
+                using var input = new FileStream(filePath, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, 4096, useAsync: true);
+                var length = input.Length;
+                if (length > SyntaxSourceLimit)
+                    return null;
+                using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                var buffer = new char[(int)length + 1];
+                var count = await reader.ReadBlockAsync(buffer.AsMemory(), token).ConfigureAwait(false);
+                var source = count < buffer.Length && input.Length <= SyntaxSourceLimit ? new string(buffer, 0, count) : null;
+                return source?.Contains('\0') == false ? source : null;
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        string? revision = request.Kind switch
+        {
+            DiffKind.Untracked => null,
+            DiffKind.Worktree => "",
+            DiffKind.Index => old ? "HEAD" : "",
+            DiffKind.Commit => old ? request.Parent : request.Commit,
+            _ => throw new ArgumentOutOfRangeException(nameof(request))
+        };
+        if (revision == null)
+            return null;
+
+        var objectSpec = $"{revision}:{path}";
+        var size = await _git.RunAsync(request.Directory, ["cat-file", "-s", objectSpec], token).ConfigureAwait(false);
+        if (size.ExitCode != 0 || !long.TryParse(size.Output, CultureInfo.InvariantCulture, out var bytes) ||
+            bytes > SyntaxSourceLimit)
+            return null;
+
+        var body = await _git.RunAsync(request.Directory, ["cat-file", "blob", objectSpec], token,
+            outputLimit: SyntaxSourceLimit + 1).ConfigureAwait(false);
+        return body.ExitCode == 0 && !body.Output.Contains('\0') ? body.Output : null;
+    }
+
+    private async IAsyncEnumerable<PatchLine> StreamPatchAsync(DiffRequest request,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        await foreach (var line in ParsePatchAsync(ReadGitPatchAsync(request, token)).ConfigureAwait(false))
+            yield return line;
+    }
+
+    private IAsyncEnumerable<string> ReadGitPatchAsync(DiffRequest request, CancellationToken token) =>
+        _git.StreamAsync(request.Directory, PatchArguments(request), '\n', 8192, literalPaths: true,
+            allowCodeOne: request.Kind == DiffKind.Untracked, token: token);
+
+    private static async IAsyncEnumerable<string> ReadPreviewPatchAsync(string patch,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        using var lines = new StringReader(patch);
+        while (await lines.ReadLineAsync(token).ConfigureAwait(false) is { } line)
+            yield return line;
+    }
+
+    private static async IAsyncEnumerable<PatchLine> ParsePatchAsync(IAsyncEnumerable<string> lines)
+    {
+        var oldLine = 0;
+        var newLine = 0;
+        var oldRemaining = 0;
+        var newRemaining = 0;
+        await foreach (var line in lines.ConfigureAwait(false))
+        {
+            if (HunkHeader().Match(line) is { Success: true } match)
+            {
+                oldLine = ParseNumber(match.Groups[1].Value);
+                oldRemaining = match.Groups[2].Success ? ParseNumber(match.Groups[2].Value) : 1;
+                newLine = ParseNumber(match.Groups[3].Value);
+                newRemaining = match.Groups[4].Success ? ParseNumber(match.Groups[4].Value) : 1;
+                yield return new PatchLine(line, PatchLineKind.Hunk);
+            }
+            else if (line.Length > 0 && (oldRemaining > 0 || newRemaining > 0))
+            {
+                switch (line[0])
+                {
+                    case '+':
+                        newRemaining--;
+                        yield return new PatchLine(line, PatchLineKind.Added, NewLine: newLine++);
+                        break;
+                    case '-':
+                        oldRemaining--;
+                        yield return new PatchLine(line, PatchLineKind.Removed, oldLine++);
+                        break;
+                    case ' ':
+                        oldRemaining--;
+                        newRemaining--;
+                        yield return new PatchLine(line, PatchLineKind.Context, oldLine++, newLine++);
+                        break;
+                    default:
+                        yield return new PatchLine(line, PatchLineKind.Plain);
+                        break;
+                }
+            }
+            else
+            {
+                var kind = line.StartsWith('\\') ? PatchLineKind.Plain : PatchLineKind.Header;
+                yield return new PatchLine(line, kind);
+            }
+        }
+    }
+
+    private static IReadOnlyList<string> PatchArguments(DiffRequest request)
+    {
+        var flags = new[] { "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+            "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/", "--output-indicator-new=+",
+            "--output-indicator-old=-", "--output-indicator-context= ", "--submodule=short", "-M", "-l500",
+            request.FullContext ? "--unified=1000000" : "--unified=3" };
+        if (request.IgnoreWhitespace)
+            flags = [.. flags, "--ignore-all-space"];
+        string[] paths = request.OldPath is { } old && old != request.Path ? [old, request.Path] : [request.Path];
+
+        if (request.Kind == DiffKind.Untracked)
+            return ["diff", "--no-index", .. flags, "--", "/dev/null", request.Path];
+
+        if (request.Kind == DiffKind.Commit)
+        {
+            EnsureObjectId(request.Commit ?? "");
+            if (request.Parent == null)
+                return ["diff-tree", "--root", "--no-commit-id", "-r", "-p", .. flags, request.Commit!, "--", .. paths];
+
+            EnsureObjectId(request.Parent);
+            return ["diff", .. flags, request.Parent, request.Commit!, "--", .. paths];
+        }
+
+        return request.Kind == DiffKind.Index
+            ? ["diff", "--cached", .. flags, "--", .. paths]
+            : ["diff", .. flags, "--", .. paths];
+    }
+
+    private static void ValidateCommitParent(Commit commit, string? parent)
+    {
+        EnsureObjectId(commit.Id);
+        if (parent == null && commit.Parents.Count == 0)
+            return;
+
+        if (parent == null || !commit.Parents.Contains(parent, StringComparer.Ordinal))
+            throw new ArgumentException("Choose a parent of the selected commit.", nameof(parent));
+
+        EnsureObjectId(parent);
+    }
+
+    private static int ParseNumber(string value) =>
+        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+
+    [GeneratedRegex(@"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")]
+    private static partial Regex HunkHeader();
+}

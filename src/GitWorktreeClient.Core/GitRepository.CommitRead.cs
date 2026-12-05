@@ -1,0 +1,151 @@
+using LibGit2Sharp;
+using CultureInfo = System.Globalization.CultureInfo;
+
+namespace GitWorktreeClient.Core;
+
+public sealed partial class GitRepository
+{
+    private const int RecentHistoryLimit = 32;
+    private sealed record RecentHistory(IReadOnlyList<Commit> Commits, bool Complete);
+
+    private RecentHistory? TryReadRecentHistory(RepositoryLocation checkout, string tip, CancellationToken token)
+    {
+        try
+        {
+            if (_git.StandardAttributesDirectories() == null)
+                return null;
+
+            using var repo = new Repository(checkout.CommandDirectory);
+            if (!CanReadCommitObjects(repo, checkout) || repo.Config.GetValueOrDefault("log.showSignature", false))
+                return null;
+
+            var commits = new List<Commit>(RecentHistoryLimit);
+            var current = repo.Lookup<LibGit2Sharp.Commit>(tip);
+            while (current != null)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!string.IsNullOrEmpty(current.Encoding) &&
+                    !string.Equals(current.Encoding, "UTF-8", StringComparison.OrdinalIgnoreCase))
+                    break;
+
+                var parents = current.Parents.ToArray();
+                var author = current.Author;
+                commits.Add(new Commit(current.Sha, parents.Select(parent => parent.Sha).ToArray(), author.Name,
+                    author.When.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture), current.MessageShort));
+
+                if (parents.Length == 0)
+                    return new RecentHistory(commits, Complete: true);
+
+                // Every emitted commit has an unambiguous position in Git's walk. Git resumes at the first branch point.
+                if (parents.Length != 1 || commits.Count == RecentHistoryLimit)
+                    break;
+
+                current = parents[0];
+            }
+
+            return commits.Count > 0 ? new RecentHistory(commits, Complete: false) : null;
+        }
+        catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
+        {
+            return null;
+        }
+    }
+
+    private IReadOnlyList<CommitFile>? TryListPlainCommitFiles(RepositoryLocation checkout, string id, string? parent,
+        CancellationToken token)
+    {
+        try
+        {
+            if (_git.StandardAttributesDirectories() == null)
+                return null;
+
+            using var repo = new Repository(checkout.CommandDirectory);
+            if (!CanReadCommitObjects(repo, checkout) || repo.Config.Get<string>("diff.orderFile") != null ||
+                repo.Config.GetValueOrDefault("diff.relative", false) || !TryGetCommitTrees(repo, id, parent, out var before, out var after))
+                return null;
+
+            token.ThrowIfCancellationRequested();
+            using var changes = repo.Diff.Compare<TreeChanges>(before, after, new CompareOptions { Similarity = SimilarityOptions.None });
+            // Git supplies rename pairing, type changes and submodule metadata for these cases.
+            if (changes.Added.Any() && changes.Deleted.Any())
+                return null;
+
+            var files = new List<CommitFile>(changes.Count);
+            foreach (var change in changes)
+            {
+                token.ThrowIfCancellationRequested();
+                if (change.Mode == Mode.GitLink || change.OldMode == Mode.GitLink)
+                    return null;
+
+                var code = change.Status switch
+                {
+                    ChangeKind.Added => 'A', ChangeKind.Modified => 'M', ChangeKind.Deleted => 'D', _ => '\0'
+                };
+                if (code == '\0')
+                    return null;
+                files.Add(new CommitFile(change.Path, null, code));
+            }
+            return files;
+        }
+        catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
+        {
+            return null;
+        }
+    }
+
+    private string? TryReadSmallCommitPatch(RepositoryLocation checkout, DiffRequest request, CancellationToken token)
+    {
+        try
+        {
+            EnsureObjectId(request.Commit!);
+            if (request.Parent != null)
+                EnsureObjectId(request.Parent);
+
+            if (_git.StandardAttributesDirectories() is not { } systemDirectories)
+                return null;
+
+            using var repo = new Repository(checkout.CommandDirectory);
+            if (!CanReadCommitObjects(repo, checkout) || repo.Config.Get<string>("core.attributesfile") != null ||
+                repo.Config.Get<int>("diff.interhunkcontext")?.Value > 0 || repo.Config.Get<string>("core.bigfilethreshold") != null ||
+                !TryGetCommitTrees(repo, request.Commit!, request.Parent, out var before, out var after))
+                return null;
+
+            var path = Path.GetFullPath(Path.Combine(request.Directory, request.Path));
+            if (Path.GetRelativePath(request.Directory, path).Replace('\\', '/') != request.Path ||
+                !HasSimpleAttributes(repo.Index, repo, checkout, new FileInfo(path), systemDirectories) ||
+                !IsPlainCommitText(before?[request.Path]) || !IsPlainCommitText(after[request.Path]))
+                return null;
+
+            token.ThrowIfCancellationRequested();
+            using var patch = repo.Diff.Compare<Patch>(before, after, [request.Path],
+                new ExplicitPathsOptions { ShouldFailOnUnmatchedPath = false }, new CompareOptions
+                {
+                    IndentHeuristic = repo.Config.GetValueOrDefault("diff.indentheuristic", true),
+                    Similarity = SimilarityOptions.None
+                });
+            token.ThrowIfCancellationRequested();
+            return patch.LinesAdded + patch.LinesDeleted > 0 && patch.Content.Length <= SmallWorkingFileLimit * 2
+                ? patch.Content : null;
+        }
+        catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
+        {
+            return null;
+        }
+    }
+
+    private static bool CanReadCommitObjects(Repository repo, RepositoryLocation checkout) =>
+        SamePreviewPath(repo.Info.Path, checkout.GitDirectory) && repo.Info.IsBare == checkout.IsBare &&
+        !repo.Info.IsShallow && !File.Exists(Path.Combine(checkout.CommonDirectory, "info", "grafts")) &&
+        !repo.Refs.FromGlob("refs/replace/*").Any();
+
+    private static bool TryGetCommitTrees(Repository repo, string id, string? parent, out Tree? before, out Tree after)
+    {
+        before = parent == null ? null : repo.Lookup<LibGit2Sharp.Commit>(parent)?.Tree;
+        after = repo.Lookup<LibGit2Sharp.Commit>(id)?.Tree!;
+        return after != null && (parent == null || before != null);
+    }
+
+    private static bool IsPlainCommitText(TreeEntry? entry) => entry == null ||
+        entry is { Mode: Mode.NonExecutableFile, Target: Blob { Size: <= SmallWorkingFileLimit, IsBinary: false } blob } &&
+        IsSmallText(blob.GetContentStream());
+}

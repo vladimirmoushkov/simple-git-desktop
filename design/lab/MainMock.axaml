@@ -71,7 +71,24 @@
           <gwc:Icon Data="{StaticResource IconTerminal}" Size="14" />
         </Button>
       </StackPanel>
-      <TextBlock Text="C:\dev\reference-repo" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+      <TextBlock Name="StatusIdle" Text="C:\dev\reference-repo" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+      <!-- Busy: spinner, operation, determinate bar where Git reports progress, Cancel -->
+      <StackPanel Name="StatusBusy" IsVisible="False" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <Arc Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource GwcChromeAccent}" StrokeThickness="1.5" VerticalAlignment="Center" />
+        <TextBlock Text="Fetching origin · receiving objects" FontSize="12" Foreground="{DynamicResource GwcChromeText}" VerticalAlignment="Center" />
+        <Panel Width="120" Height="3" VerticalAlignment="Center">
+          <Border Background="{DynamicResource GwcSelectorBg}" CornerRadius="1.5" />
+          <Border Background="{DynamicResource GwcChromeAccent}" CornerRadius="1.5" Width="50" HorizontalAlignment="Left" />
+        </Panel>
+        <TextBlock Text="42%" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" />
+        <Button Classes="chrome" Height="20" MinHeight="0" Padding="8,0" FontSize="12" Content="Cancel" VerticalAlignment="Center" />
+      </StackPanel>
+      <!-- Error: stays until dismissed or the next operation -->
+      <StackPanel Name="StatusError" IsVisible="False" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+        <gwc:Icon Data="{StaticResource IconError}" Size="13" Foreground="{DynamicResource GwcChromeDanger}" />
+        <TextBlock Text="Push was rejected because origin has commits you do not have." FontSize="12" Foreground="{DynamicResource GwcChromeDanger}" VerticalAlignment="Center" />
+        <Button Classes="chrome" Height="20" MinHeight="0" Padding="8,0" FontSize="12" Content="Details" VerticalAlignment="Center" />
+      </StackPanel>
     </DockPanel>
 
     <!-- Seam -->
@@ -268,5 +285,115 @@
         </Button>
       </StackPanel>
     </Border>
+    <!-- Sync menu: right edges aligned with the sync button, opens below the title -->
+    <Border Name="SyncMenu" IsVisible="False" Grid.Row="1" Grid.RowSpan="2" Grid.Column="2" Width="250" Margin="0,-3,174,0"
+            HorizontalAlignment="Right" VerticalAlignment="Top" Padding="4"
+            Background="{DynamicResource GwcRaisedBg}" BorderBrush="{DynamicResource GwcPopupLine}" BorderThickness="1" CornerRadius="8">
+      <StackPanel>
+        <MenuItem Header="Fetch" InputGesture="Ctrl+Shift+F">
+          <MenuItem.Icon><gwc:Icon Data="{StaticResource IconFetch}" Size="15" /></MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="Pull" InputGesture="Ctrl+Shift+L">
+          <MenuItem.Icon><gwc:Icon Data="{StaticResource IconPull}" Size="15" /></MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="Push" InputGesture="Ctrl+Shift+P">
+          <MenuItem.Icon><gwc:Icon Data="{StaticResource IconPush}" Size="15" /></MenuItem.Icon>
+        </MenuItem>
+        <Separator />
+        <MenuItem Header="Rewrite remote branch…" IsEnabled="False" />
+      </StackPanel>
+    </Border>
+
+    <!-- Welcome: nothing open -->
+    <Border Name="Welcome" IsVisible="False" Grid.Row="2" Grid.ColumnSpan="3" Background="{DynamicResource GwcPanelBg}">
+      <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Width="420" Spacing="6">
+        <gwc:Icon Data="{StaticResource IconWorktree}" Size="32" Stroke="1.5" Foreground="{DynamicResource GwcAccent}" HorizontalAlignment="Left" Margin="0,0,0,8" />
+        <TextBlock Classes="title" Text="Open a repository" />
+        <TextBlock Classes="muted" TextWrapping="Wrap" Text="Add a checkout you already have, clone one, or start a new repository. Its worktrees and branches appear in the title bar." />
+        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,14,0,0">
+          <Button Classes="primary" Content="Add existing…" />
+          <Button Content="Clone…" />
+          <Button Content="Initialize…" />
+        </StackPanel>
+      </StackPanel>
+    </Border>
+
+    <!-- Dialog over a scrim -->
+    <Panel Name="DialogLayer" IsVisible="False" Grid.RowSpan="3" Grid.ColumnSpan="3">
+      <Border Background="{DynamicResource GwcScrim}" />
+      <Border Classes="dialog" Width="440" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <StackPanel>
+          <StackPanel Margin="20,18,20,4" Spacing="14">
+            <StackPanel Spacing="3">
+              <TextBlock Classes="title" Text="New worktree" />
+              <TextBlock Classes="secondary" Text="A second checkout of reference-repo on its own branch." />
+            </StackPanel>
+            <StackPanel>
+              <TextBlock Classes="label" Text="Branch" />
+              <TextBox Text="feature/redirect-cleanup" />
+            </StackPanel>
+            <StackPanel>
+              <TextBlock Classes="label" Text="Start from" />
+              <ComboBox HorizontalAlignment="Stretch" SelectedIndex="0">
+                <ComboBoxItem Content="import-legacy-next-docs" />
+                <ComboBoxItem Content="main" />
+              </ComboBox>
+            </StackPanel>
+            <StackPanel>
+              <TextBlock Classes="label" Text="Folder" />
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBox Text="C:\dev\worktrees\reference-repo-redirect-cleanup" />
+                <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" ToolTip.Tip="Choose a folder">
+                  <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
+                </Button>
+              </Grid>
+              <TextBlock Classes="hint" Text="The folder is created. It must not exist yet." />
+            </StackPanel>
+            <CheckBox Content="Lock the worktree after creating it" />
+          </StackPanel>
+          <Border Classes="dialog-footer">
+            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+              <Button Content="Cancel" MinWidth="80" />
+              <Button Classes="primary" Content="Create worktree" MinWidth="80" />
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Border>
+    </Panel>
+
+    <!-- Expanded commit editor over a scrim -->
+    <Panel Name="EditorLayer" IsVisible="False" Grid.Row="2" Grid.ColumnSpan="3">
+      <Border Background="{DynamicResource GwcScrim}" />
+      <Border Classes="dialog" Width="720" Height="440" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <DockPanel>
+          <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="20,14,10,10">
+            <TextBlock Classes="title" Text="Commit message" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2">
+              <Border Classes="segments" Margin="0,0,6,0">
+                <StackPanel Orientation="Horizontal">
+                  <RadioButton Theme="{StaticResource GwcSegment}" Width="NaN" Padding="10,0" GroupName="editor" IsChecked="True" Content="Write" />
+                  <RadioButton Theme="{StaticResource GwcSegment}" Width="NaN" Padding="10,0" GroupName="editor" Content="Preview" />
+                </StackPanel>
+              </Border>
+              <Button Classes="icon" ToolTip.Tip="Collapse the editor">
+                <gwc:Icon Data="{StaticResource IconCollapse}" Size="15" />
+              </Button>
+            </StackPanel>
+          </Grid>
+          <Border DockPanel.Dock="Bottom" Classes="dialog-footer">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Classes="secondary" Text="Summary 46 / 72 · 1 file staged" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                <Button Content="Close" MinWidth="80" />
+                <Button Classes="primary" Content="Commit 1 file" MinWidth="80" />
+              </StackPanel>
+            </Grid>
+          </Border>
+          <TextBox Margin="20,0,20,16" AcceptsReturn="True" TextWrapping="Wrap" VerticalContentAlignment="Top" Padding="10,8"
+                   FontFamily="{DynamicResource GwcMonoFont}" FontSize="12.5"
+                   Text="Add redirect table for the old documentation URLs&#10;&#10;The generated level was named `docs\` on the previous host, so old&#10;links still arrive there. Add a redirect table and note where the&#10;publish root is configured.&#10;&#10;- `/docs/*` now redirects to `/guide/`&#10;- README explains the host configuration" />
+        </DockPanel>
+      </Border>
+    </Panel>
   </Grid>
 </Window>

@@ -22,7 +22,7 @@ internal static class Program
         foreach (var (variant, name) in new[] { (ThemeVariant.Light, "light"), (ThemeVariant.Dark, "dark") })
         {
             Application.Current!.RequestedThemeVariant = variant;
-            foreach (var view in new[] { "changes", "history", "flyout" })
+            foreach (var view in new[] { "changes", "history", "flyout", "busy", "error", "welcome", "dialog", "editor" })
             {
                 foreach (var (w, h, scale) in new[] { (1270, 810, 1.5), (1040, 608, 1.0) })
                 {

@@ -446,6 +446,52 @@
     <Setter Property="FontFamily" Value="{DynamicResource GwcMonoFont}" />
   </Style>
 
+  <Style Selector="TextBlock.title">
+    <Setter Property="FontSize" Value="16" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <!-- Form label above a field, and the hint under it -->
+  <Style Selector="TextBlock.label">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcTextMuted}" />
+    <Setter Property="Margin" Value="0,0,0,4" />
+  </Style>
+  <Style Selector="TextBlock.hint">
+    <Setter Property="FontSize" Value="11.5" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcTextSubtle}" />
+    <Setter Property="Margin" Value="0,4,0,0" />
+  </Style>
+
+  <!-- Dialog surface and its action row -->
+  <Style Selector="Border.dialog">
+    <Setter Property="Background" Value="{DynamicResource GwcRaisedBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource GwcPopupLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="ClipToBounds" Value="True" />
+  </Style>
+  <Style Selector="Border.dialog-footer">
+    <Setter Property="Background" Value="{DynamicResource GwcPanelBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource GwcLine}" />
+    <Setter Property="BorderThickness" Value="0,1,0,0" />
+    <Setter Property="Padding" Value="20,12" />
+    <Setter Property="Margin" Value="0,14,0,0" />
+  </Style>
+
+  <Style Selector="ComboBox">
+    <Setter Property="MinHeight" Value="28" />
+    <Setter Property="Padding" Value="8,3,0,4" />
+    <Setter Property="FontSize" Value="13" />
+  </Style>
+  <Style Selector="CheckBox">
+    <Setter Property="MinHeight" Value="24" />
+    <Setter Property="FontSize" Value="13" />
+  </Style>
+  <Style Selector="MenuItem">
+    <Setter Property="FontSize" Value="13" />
+  </Style>
+
   <!-- File status letters: M A D R U and ! for conflicts -->
   <Style Selector="TextBlock.status">
     <Setter Property="FontFamily" Value="{DynamicResource GwcMonoFont}" />

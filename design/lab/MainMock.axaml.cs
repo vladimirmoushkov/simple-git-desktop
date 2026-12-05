@@ -60,10 +60,30 @@ public partial class MainMock : Window
         {
             Tabs.SelectedIndex = 0;
         }
-        if (view == "flyout")
+        switch (view)
         {
-            Flyout.IsVisible = true;
-            WorktreeChip.Classes.Add("open");
+            case "flyout":
+                Flyout.IsVisible = true;
+                WorktreeChip.Classes.Add("open");
+                break;
+            case "busy":
+                StatusIdle.IsVisible = false;
+                StatusBusy.IsVisible = true;
+                SyncMenu.IsVisible = true;
+                break;
+            case "error":
+                StatusIdle.IsVisible = false;
+                StatusError.IsVisible = true;
+                break;
+            case "welcome":
+                Welcome.IsVisible = true;
+                break;
+            case "dialog":
+                DialogLayer.IsVisible = true;
+                break;
+            case "editor":
+                EditorLayer.IsVisible = true;
+                break;
         }
 
         BuildDiff();

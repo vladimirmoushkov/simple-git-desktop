@@ -68,7 +68,72 @@ FLUENT_BRUSHES = {
     "SystemControlBackgroundBaseLowBrush": "PanelAltBg",
     "SystemControlErrorTextForegroundBrush": "Danger",
     "SystemControlDisabledBaseMediumLowBrush": "TextDisabled",
+    "SystemControlForegroundBaseMediumLowBrush": "Line",
+    # Combo box
+    "ComboBoxBackground": "FieldBg",
+    "ComboBoxBackgroundPointerOver": "FieldBg",
+    "ComboBoxBackgroundPressed": "FieldBg",
+    "ComboBoxBackgroundUnfocused": "FieldBg",
+    "ComboBoxBackgroundDisabled": "PanelAltBg",
+    "ComboBoxBorderBrush": "LineStrong",
+    "ComboBoxBorderBrushPointerOver": "TextSubtle",
+    "ComboBoxBorderBrushPressed": "Accent",
+    "ComboBoxBorderBrushDisabled": "Line",
+    "ComboBoxBackgroundBorderBrushFocused": "Accent",
+    "ComboBoxBackgroundBorderBrushUnfocused": "LineStrong",
+    "ComboBoxForeground": "Text",
+    "ComboBoxForegroundFocused": "Text",
+    "ComboBoxForegroundFocusedPressed": "Text",
+    "ComboBoxForegroundDisabled": "TextDisabled",
+    "ComboBoxPlaceHolderForeground": "TextSubtle",
+    "ComboBoxPlaceHolderForegroundFocusedPressed": "TextSubtle",
+    "ComboBoxDropDownGlyphForeground": "TextMuted",
+    "ComboBoxDropDownGlyphForegroundFocused": "TextMuted",
+    "ComboBoxDropDownGlyphForegroundFocusedPressed": "Text",
+    "ComboBoxDropDownGlyphForegroundDisabled": "TextDisabled",
+    "ComboBoxDropDownBackground": "RaisedBg",
+    "ComboBoxDropDownBorderBrush": "PopupLine",
+    "ComboBoxItemBackgroundPointerOver": "RowHover",
+    "ComboBoxItemBackgroundPressed": "RowSelectedInactive",
+    "ComboBoxItemBackgroundSelected": "RowSelected",
+    "ComboBoxItemBackgroundSelectedPointerOver": "RowSelected",
+    "ComboBoxItemBackgroundSelectedPressed": "RowSelected",
+    "ComboBoxItemForeground": "Text",
+    "ComboBoxItemForegroundPointerOver": "Text",
+    "ComboBoxItemForegroundPressed": "Text",
+    "ComboBoxItemForegroundSelected": "Text",
+    "ComboBoxItemForegroundSelectedPointerOver": "Text",
+    "ComboBoxItemForegroundSelectedPressed": "Text",
+    "ComboBoxItemForegroundDisabled": "TextDisabled",
 }
+
+# Check box: the same token for every interaction state unless listed.
+for _state in ("Unchecked", "Checked", "Indeterminate"):
+    for _suffix in ("", "PointerOver", "Pressed"):
+        FLUENT_BRUSHES[f"CheckBoxForeground{_state}{_suffix}"] = "Text"
+    FLUENT_BRUSHES[f"CheckBoxForeground{_state}Disabled"] = "TextDisabled"
+    for _suffix in ("", "PointerOver", "Pressed"):
+        FLUENT_BRUSHES[f"CheckBoxCheckGlyphForeground{_state}{_suffix}"] = "AccentText"
+    FLUENT_BRUSHES[f"CheckBoxCheckGlyphForeground{_state}Disabled"] = "PanelBg"
+FLUENT_BRUSHES.update({
+    "CheckBoxCheckBackgroundFillUnchecked": "FieldBg",
+    "CheckBoxCheckBackgroundFillUncheckedPointerOver": "FieldBg",
+    "CheckBoxCheckBackgroundFillUncheckedPressed": "RowHover",
+    "CheckBoxCheckBackgroundFillUncheckedDisabled": "PanelAltBg",
+    "CheckBoxCheckBackgroundStrokeUnchecked": "LineStrong",
+    "CheckBoxCheckBackgroundStrokeUncheckedPointerOver": "TextSubtle",
+    "CheckBoxCheckBackgroundStrokeUncheckedPressed": "TextSubtle",
+    "CheckBoxCheckBackgroundStrokeUncheckedDisabled": "Line",
+})
+for _state in ("Checked", "Indeterminate"):
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundFill{_state}"] = "Accent"
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundFill{_state}PointerOver"] = "AccentHover"
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundFill{_state}Pressed"] = "AccentPressed"
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundFill{_state}Disabled"] = "TextDisabled"
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundStroke{_state}"] = "Accent"
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundStroke{_state}PointerOver"] = "AccentHover"
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundStroke{_state}Pressed"] = "AccentPressed"
+    FLUENT_BRUSHES[f"CheckBoxCheckBackgroundStroke{_state}Disabled"] = "TextDisabled"
 
 # Fluent color resource -> palette token.
 FLUENT_COLORS = {

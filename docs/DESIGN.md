@@ -8,7 +8,7 @@ This is the design for the portable frontend. It keeps the R32 layout: a dark ti
 | --- | --- | --- |
 | Selectors are two-line outlined boxes with a "Current worktree" caption | Tall header (60 px), names cut to `import-legacy-…`, the worktree box repeats the branch | One-line chips with a leading icon, 30 px high. The worktree chip shows the worktree, the branch chip shows the branch. Long names trim in the middle |
 | Selector dropdown is a combo popup with an unlabeled icon row above the items | Narrower than its content, actions have no names, no search | One flyout component for all three selectors: filter field, two-line rows, row actions on hover and focus, labeled commands in a footer |
-| Sync menu opens over the status row and toolbar, right edge misaligned | Looks detached | Menu aligns to the left edge of the whole sync button and opens below the header |
+| Sync menu opens over the status row and toolbar, right edge misaligned | Looks detached | Menu aligns to the right edge of the whole sync button and opens below the title, with an icon and shortcut on each item |
 | Commit subject and commit details render white on a pale band | Unreadable | Every text and surface pair is checked for contrast in `design/contrast-checks.json` |
 | Selected rows are saturated indigo with white text | The loudest thing on screen is the selection, the status word loses contrast | Tinted selection with an accent bar and normal text. Focus is a separate ring |
 | File status is a grey word (`Modified`, `Untracked`) | Low contrast, wide, pushes the path out | One colored letter (M A D R U !) with the full word in the tooltip and accessible name |
@@ -92,3 +92,8 @@ Opens under the chip, left edges aligned, at least 320 px and at most 480 px wid
 - Branch rows: name, upstream and ahead or behind counts, and the worktree that has it checked out. Row actions: merge into current, delete. Footer: New branch.
 
 Destructive actions are never the default and always confirm with the exact target named.
+
+## Reference renders
+
+`design/lab` renders a static mock of the main window with the real theme files, in light and dark, for Changes, History, an open selector flyout, the busy and error status rows with the sync menu, the welcome state, a dialog and the expanded commit editor. `MainMock.axaml` is the reference for spacing and for which style class each element uses. Run `dotnet run --project design/lab -c Release -- design/lab/shots`.
+

@@ -40,8 +40,8 @@ public sealed class SettingsFeature
 
     public ToolDiscovery Discovery { get; internal set; }
 
-    /// <summary>Tests: replaces the discovery result (for example one that never completes).</summary>
-    internal void SetTools(Task<ToolCatalog> tools) => _tools = tools;
+    /// <summary>Tests and screenshots: replaces the discovery result (for example one that never completes).</summary>
+    public void SetTools(Task<ToolCatalog> tools) => _tools = tools;
     public OsFamily Os => Discovery.Probe.Os;
     public SettingsStore Settings => _shell.Settings;
     public DialogService Dialogs => _shell.Dialogs;
@@ -158,7 +158,8 @@ public sealed class SettingsFeature
             editor.Offer(new DetectedIdentity(global, "Git global configuration"));
     }
 
-    public Task ShowGitHubAccountsAsync() => Dialogs.ShowOverAsync(new GitHubAccountsDialog(this));
+    /// <param name="backend">GCM access (tests and screenshots pass a fake; null uses Git's credential-manager).</param>
+    public Task ShowGitHubAccountsAsync(IGitHubAccounts? backend = null) => Dialogs.ShowOverAsync(new GitHubAccountsDialog(this, backend));
 
     /// <summary>
     /// Repository settings for a registered repository (or the open one). One at a time: a second request while it is

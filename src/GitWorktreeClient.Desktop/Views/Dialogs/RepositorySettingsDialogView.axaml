@@ -88,6 +88,8 @@
       </StackPanel>
 
       <dialogs:AuthenticationFieldsView DataContext="{Binding Authentication}" />
+      <TextBlock Classes="hint error" Text="{Binding RemoteError}" TextWrapping="Wrap" Margin="0,-8,0,0"
+                 IsVisible="{Binding RemoteError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
 
       <StackPanel IsVisible="{Binding ShowAccount}">
         <Label Classes="field" Content="HTTPS a_ccount" Target="{Binding #AccountBox}" />
@@ -99,7 +101,7 @@
         <TextBlock Classes="hint" Text="Reading GitHub accounts…" IsVisible="{Binding IsLoadingAccounts}" />
       </StackPanel>
 
-      <StackPanel Orientation="Horizontal" Spacing="6">
+      <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,0,2">
         <Button Name="CheckButton" Content="Chec_k connection" Command="{Binding CheckConnectionAsync}" IsEnabled="{Binding CanCheck}"
                 ToolTip.Tip="Run git ls-remote with the saved URL and authentication" />
         <Button Name="AccountsButton" Content="_GitHub accounts…" Command="{Binding ShowGitHubAccountsAsync}"

@@ -6,6 +6,25 @@ using GitWorktreeClient.Workspace.Platform;
 
 namespace GitWorktreeClient.Workspace.Settings;
 
+/// <summary>What the accounts dialog needs from Git Credential Manager (a fake in tests and screenshots).</summary>
+public interface IGitHubAccounts
+{
+    /// <summary>GCM's version; throws when GCM is missing or Git cannot run it.</summary>
+    Task<string> VersionAsync(CancellationToken token);
+    Task<IReadOnlyList<string>> ListAsync(CancellationToken token);
+    Task SignInAsync(CancellationToken token);
+    Task ForgetAsync(string account);
+}
+
+/// <summary>GCM through Git (<c>git credential-manager github …</c>, Core).</summary>
+public sealed class GitCredentialManagerAccounts(GitRepository git) : IGitHubAccounts
+{
+    public Task<string> VersionAsync(CancellationToken token) => git.CredentialManagerVersionAsync(token);
+    public Task<IReadOnlyList<string>> ListAsync(CancellationToken token) => git.ListGitHubAccountsAsync(token);
+    public Task SignInAsync(CancellationToken token) => git.SignInToGitHubAsync(token);
+    public Task ForgetAsync(string account) => git.ForgetGitHubAccountAsync(account);
+}
+
 /// <summary>
 /// GitHub accounts through Git Credential Manager (R32's <c>AccountsWindow</c>): it first checks for GCM (and says so
 /// when it is missing), lists the saved github.com accounts, signs in through the browser and forgets an account after
@@ -25,10 +44,14 @@ public sealed class GitHubAccountsDialog : DialogViewModel
     private string _status = "Checking for Git Credential Manager…";
     private bool _statusIsError;
     private string? _managerPath;
+    private readonly IGitHubAccounts? _backend;
+    private IGitHubAccounts? _accounts;
 
-    public GitHubAccountsDialog(SettingsFeature feature) : base("GitHub accounts")
+    /// <param name="backend">GCM access; by default Git's <c>credential-manager</c> command through Core.</param>
+    public GitHubAccountsDialog(SettingsFeature feature, IGitHubAccounts? backend = null) : base("GitHub accounts")
     {
         _feature = feature;
+        _backend = backend;
         Width = 480;
         PrimaryText = "Close";
         CancelText = null;
@@ -65,7 +88,7 @@ public sealed class GitHubAccountsDialog : DialogViewModel
 
     public Task SignInAsync() => RunAsync(async token =>
     {
-        var git = await _feature.GitAsync().ConfigureAwait(true) ?? throw new InvalidOperationException("Choose Git in Settings.");
+        var git = _accounts ?? throw new InvalidOperationException("Git Credential Manager is not available.");
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         _signInCancel = cancel;
         var operation = _feature.Operations.Start("Waiting for sign-in…", OperationOptions.Read, cancel.Token);
@@ -73,7 +96,7 @@ public sealed class GitHubAccountsDialog : DialogViewModel
         Status = "Waiting for the browser sign-in…";
         try
         {
-            await git.SignInToGitHubAsync(operation.Token).ConfigureAwait(true);
+            await git.SignInAsync(operation.Token).ConfigureAwait(true);
             operation.Complete("Signed in to GitHub");
         }
         catch (OperationCanceledException)
@@ -112,8 +135,8 @@ public sealed class GitHubAccountsDialog : DialogViewModel
             return;
         await RunAsync(async token =>
         {
-            var git = await _feature.GitAsync().ConfigureAwait(true) ?? throw new InvalidOperationException("Choose Git in Settings.");
-            await git.ForgetGitHubAccountAsync(account).ConfigureAwait(true);
+            var git = _accounts ?? throw new InvalidOperationException("Git Credential Manager is not available.");
+            await git.ForgetAsync(account).ConfigureAwait(true);
             _feature.Operations.ShowNotice($"Forgot {account} on github.com");
             await RefreshAsync(git, token).ConfigureAwait(true);
         }).ConfigureAwait(true);
@@ -128,11 +151,12 @@ public sealed class GitHubAccountsDialog : DialogViewModel
     private async Task LoadAsync(CancellationToken token)
     {
         var manager = await Task.Run(() => _feature.Discovery.CredentialManager(_feature.GitPath), token).ConfigureAwait(true);
-        var git = await _feature.GitAsync().ConfigureAwait(true) ?? throw new InvalidOperationException("Choose Git in Settings.");
+        var git = _backend ?? (await _feature.GitAsync().ConfigureAwait(true) is { } repository
+            ? new GitCredentialManagerAccounts(repository) : throw new InvalidOperationException("Choose Git in Settings."));
         string version;
         try
         {
-            version = await git.CredentialManagerVersionAsync(token).ConfigureAwait(true);
+            version = await git.VersionAsync(token).ConfigureAwait(true);
         }
         catch (GitException)
         {
@@ -142,13 +166,14 @@ public sealed class GitHubAccountsDialog : DialogViewModel
                 : manager.Description);
         }
         ManagerPath = manager.Path is { } path ? $"Git Credential Manager {version.Split(' ', 2)[0]} · {path}" : $"Git Credential Manager {version}";
+        _accounts = git;
         IsAvailable = true;
         await RefreshAsync(git, token).ConfigureAwait(true);
     }
 
-    private async Task RefreshAsync(GitRepository git, CancellationToken token)
+    private async Task RefreshAsync(IGitHubAccounts git, CancellationToken token)
     {
-        var accounts = await git.ListGitHubAccountsAsync(token).ConfigureAwait(true);
+        var accounts = await git.ListAsync(token).ConfigureAwait(true);
         var selected = _selected;
         Accounts.Clear();
         foreach (var account in accounts)

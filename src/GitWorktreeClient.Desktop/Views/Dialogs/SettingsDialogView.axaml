@@ -67,21 +67,21 @@
       <Border Classes="segments" HorizontalAlignment="Left">
         <StackPanel Orientation="Horizontal">
           <RadioButton Name="SystemTheme" Theme="{StaticResource GwcSegment}" GroupName="theme" IsChecked="{Binding IsSystemTheme}"
-                       ToolTip.Tip="Follow the system setting" AutomationProperties.Name="System theme" Padding="10,0">
+                       ToolTip.Tip="Follow the system setting" AutomationProperties.Name="System theme" Width="NaN" Padding="10,0">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <gwc:Icon Data="{StaticResource IconMonitor}" Size="14" />
               <TextBlock Text="System" VerticalAlignment="Center" />
             </StackPanel>
           </RadioButton>
           <RadioButton Theme="{StaticResource GwcSegment}" GroupName="theme" IsChecked="{Binding IsLightTheme}"
-                       AutomationProperties.Name="Light theme" Padding="10,0">
+                       AutomationProperties.Name="Light theme" Width="NaN" Padding="10,0">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <gwc:Icon Data="{StaticResource IconSun}" Size="14" />
               <TextBlock Text="Light" VerticalAlignment="Center" />
             </StackPanel>
           </RadioButton>
           <RadioButton Theme="{StaticResource GwcSegment}" GroupName="theme" IsChecked="{Binding IsDarkTheme}"
-                       AutomationProperties.Name="Dark theme" Padding="10,0">
+                       AutomationProperties.Name="Dark theme" Width="NaN" Padding="10,0">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <gwc:Icon Data="{StaticResource IconMoon}" Size="14" />
               <TextBlock Text="Dark" VerticalAlignment="Center" />

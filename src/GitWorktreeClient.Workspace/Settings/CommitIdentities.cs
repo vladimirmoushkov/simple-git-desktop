@@ -142,10 +142,22 @@ public static class CommitIdentities
         foreach (var (directory, identity) in settings.AuthorByRepository)
         {
             var name = settings.Recent.FirstOrDefault(entry => PathKeys.Same(entry.CommonDirectory, directory))?.Caption
-                       ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(directory));
+                       ?? RepositoryName(directory);
             Offer(identity, $"Saved for {name}");
         }
         return result;
+    }
+
+    /// <summary>"orchard" for <c>…/orchard/.git</c> and for a bare <c>…/orchard.git</c>.</summary>
+    private static string RepositoryName(string commonDirectory)
+    {
+        var trimmed = Path.TrimEndingDirectorySeparator(commonDirectory);
+        var name = Path.GetFileName(trimmed);
+        if (string.Equals(name, ".git", StringComparison.OrdinalIgnoreCase))
+            name = Path.GetFileName(Path.GetDirectoryName(trimmed) ?? trimmed);
+        else if (name.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            name = name[..^4];
+        return name.Length > 0 ? name : commonDirectory;
     }
 
     /// <summary>Forgets a repository's identity choice (it is removed from the list).</summary>

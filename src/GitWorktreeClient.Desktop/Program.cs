@@ -35,6 +35,7 @@ internal static class Program
         string? repository = null;
         string? shots = null;
         var selfCheck = false;
+        string? area = null;
         for (var index = 0; index < args.Length; index++)
         {
             switch (args[index])
@@ -44,6 +45,10 @@ internal static class Program
                     break;
                 case "--selfcheck":
                     selfCheck = true;
+                    break;
+                case "--area" when index + 1 < args.Length:
+                    // A feature area's own renders and checks (--shots dir --area settings, --selfcheck --area settings).
+                    area = args[++index];
                     break;
                 case "--repo" when index + 1 < args.Length:
                     repository = args[++index];
@@ -57,6 +62,10 @@ internal static class Program
         var bench = PerfTrace.BenchScenario;
         Options = new LaunchOptions(repository, bench, shots);
 
+        if (shots != null && area == "settings")
+            return SettingsShots.Run(shots);
+        if (selfCheck && area == "settings")
+            return SettingsSelfCheck.Run();
         if (shots != null)
             return ShotRunner.Run(shots, repository);
         if (selfCheck)

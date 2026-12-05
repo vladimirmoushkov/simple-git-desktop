@@ -64,7 +64,10 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
         Authentication.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(AuthenticationFieldsViewModel.ValidationError))
+            {
                 RaiseCanAccept();
+                Raise(nameof(RemoteError));
+            }
             if (e.PropertyName == nameof(AuthenticationFieldsViewModel.UsesHttpsAccount))
                 RaiseRemoteState();
         };
@@ -141,6 +144,10 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
     public bool CanCheck => _isReady && !_isWorking && HasRemote;
     public bool HasUnsavedRemoteChanges => _savedRemote != null &&
         (_savedRemote.Url != _url.Trim() || _savedRemote.Account != EffectiveAccount() || Authentication.Value != Normalized(_savedAuthentication));
+
+    /// <summary>Why the remote cannot be saved as entered (mode and URL do not fit, a path is missing), shown once.</summary>
+    public string? RemoteError => _isReady && !_isWorking && RemoteProblem() is { } problem &&
+        problem != Authentication.ClientError && problem != Authentication.KeyError && problem != RemoteNameError ? problem : null;
 
     public string? Status { get => _status; private set { if (Set(ref _status, value)) Raise(nameof(HasStatus)); } }
     public bool HasStatus => !string.IsNullOrEmpty(_status);
@@ -440,11 +447,19 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
         CanCancelWork = true;
         SetStatus(caption);
         var token = operation?.Token ?? work.Token;
+        // The dialog's status follows the tracked operation ("Waiting for sign-in…" after 2 s).
+        System.ComponentModel.PropertyChangedEventHandler follow = (_, e) =>
+        {
+            if (e.PropertyName == nameof(Operation.Text) && operation is { State: OperationState.Running } && ReferenceEquals(_work, work))
+                SetStatus(operation.Text);
+        };
+        if (operation != null)
+            operation.PropertyChanged += follow;
         try
         {
             var notice = await action(operation, token).ConfigureAwait(true);
             operation?.Complete(notice);
-            if (Status == caption)
+            if (Status == caption || Status == SignInWatch.Text)
                 SetStatus(null);
         }
         catch (OperationCanceledException)
@@ -461,6 +476,8 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
         }
         finally
         {
+            if (operation != null)
+                operation.PropertyChanged -= follow;
             if (ReferenceEquals(_work, work))
             {
                 _work = null;
@@ -558,5 +575,6 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
         Raise(nameof(CanEditRemote));
         Raise(nameof(CanCheck));
         Raise(nameof(RemoteNameError));
+        Raise(nameof(RemoteError));
     }
 }

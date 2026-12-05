@@ -480,7 +480,7 @@ public sealed class HeaderGitTests
         harness.Settings.Update(settings =>
         {
             settings.AuthorByRepository[common] = new GitIdentity("A", "a@example.invalid");
-            RepositoryRegistry.SetAuthentication(settings, common, "origin", new GitAuthentication(GitAuthenticationKind.HttpsGcm));
+            RemoteAuthenticationStore.Set(settings, common, "origin", new GitAuthentication(GitAuthenticationKind.HttpsGcm));
         });
         string? removed = null;
         harness.Title.RepositoryRemoved += directory => removed = directory;

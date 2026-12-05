@@ -22,6 +22,8 @@
     <None Include="Assets/Fonts/JetBrainsMono-OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
           Link="licenses/JetBrainsMono-OFL.txt" />
     <None Include="Bench/Run-PrivateDesktop.ps1" />
+    <!-- The headless checks make their fixture with it when no repository is given (Shots/AreaRunner.cs); not published. -->
+    <None Update="Shots/New-ChangesFixture.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
   </ItemGroup>
   <!-- Native packages ship large .pdb files (libSkiaSharp.pdb alone is 80 MB); they are not needed at runtime. -->
   <Target Name="RemoveNativeSymbolsFromPublish" AfterTargets="Publish">

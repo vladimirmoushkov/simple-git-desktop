@@ -15,7 +15,7 @@ using GitWorktreeClient.Workspace.Workflow;
 namespace GitWorktreeClient.Desktop.Shots;
 
 /// <summary>
-/// <c>--shots-changes &lt;dir&gt; --repo &lt;checkout&gt;</c>: renders the Changes feature's surfaces through Avalonia.Headless,
+/// <c>--shots &lt;dir&gt; --area changes [--repo &lt;checkout&gt;]</c>: renders the Changes feature's surfaces through Avalonia.Headless,
 /// light and dark, at 1270×810 and the minimum 1040×608, scale 1.0 and 1.5: the lists with staged and unstaged
 /// files and the unpushed strip, a multi-selection, the file context menu, the identity picker, the expanded editor
 /// in Write and Preview, and the undo confirmation. Use a checkout with staged and unstaged changes and a local commit
@@ -37,7 +37,7 @@ internal static class ChangesShots
     {
         if (repository == null)
         {
-            Console.Error.WriteLine("--shots-changes needs --repo <checkout>");
+            Console.Error.WriteLine("--shots --area changes needs --repo <checkout>");
             return 2;
         }
         Directory.CreateDirectory(directory);

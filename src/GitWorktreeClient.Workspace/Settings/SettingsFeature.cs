@@ -175,6 +175,7 @@ public sealed class SettingsFeature
     {
         if (_repositoryDialog is { IsClosed: false })
             return;
+        _shell.Title.CloseFlyouts();
         var session = Workspace.Session;
         if (entry == null)
         {
@@ -209,11 +210,16 @@ public sealed class SettingsFeature
         Workspace.UseGit(path);
     }
 
-    /// <summary>After a repository save: refresh the open checkout if it is that repository and idle (R32).</summary>
+    /// <summary>
+    /// After a repository save: the title bar re-reads the remotes (the sync verb follows an added or removed remote) and
+    /// the open checkout refreshes if it is that repository and idle (R32).
+    /// </summary>
     internal void RepositorySaved(string commonDirectory)
     {
-        if (Workspace.Session is { } session && PathKeys.Same(session.Location.CommonDirectory, commonDirectory) &&
-            !Workspace.IsOpening && !Operations.IsWriting)
+        if (Workspace.Session is not { } session || !PathKeys.Same(session.Location.CommonDirectory, commonDirectory))
+            return;
+        _shell.Title.RefreshRemotes();
+        if (!Workspace.IsOpening && !Operations.IsWriting)
             Workspace.Refresh(background: true);
     }
 

@@ -15,6 +15,12 @@ public interface IAuthenticationChoice
 
     /// <summary>The chosen authentication; null for Git's defaults.</summary>
     GitAuthentication? Authentication { get; }
+
+    /// <summary>The repository URL changed (the mode must fit it).</summary>
+    void SetUrl(string url);
+
+    /// <summary>Re-checks the fields (paths on a worker) before the clone starts; the first problem, or null.</summary>
+    Task<string?> CheckAsync(CancellationToken token);
 }
 
 /// <summary>
@@ -43,7 +49,10 @@ public sealed class CloneDialog : FormDialog
         Url.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(TextField.Text))
+            {
                 SuggestDestination();
+                Authentication?.SetUrl(Url.Text.Trim());
+            }
         };
         Destination.PropertyChanged += (_, e) =>
         {
@@ -74,6 +83,11 @@ public sealed class CloneDialog : FormDialog
         if (problem != null)
         {
             Error = problem;
+            return false;
+        }
+        if (Authentication != null && await Authentication.CheckAsync(token).ConfigureAwait(true) is { } authenticationProblem)
+        {
+            Error = authenticationProblem;
             return false;
         }
         if (Authentication?.Authentication is { } authentication)

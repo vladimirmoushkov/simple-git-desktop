@@ -91,6 +91,27 @@ public sealed class DraftStore
 
     public void Remove(string key) => Set(key, "");
 
+    /// <summary>
+    /// Removes the drafts of every checkout of a repository: its main checkout (Git directory = common directory) and
+    /// its linked worktrees (<c>&lt;common&gt;/worktrees/&lt;name&gt;</c>). Returns how many were removed.
+    /// </summary>
+    public int RemoveRepository(string commonDirectory)
+    {
+        var common = PathKeys.Normalize(commonDirectory);
+        var linked = common + Path.DirectorySeparatorChar + "worktrees" + Path.DirectorySeparatorChar;
+        int removed;
+        lock (_gate)
+        {
+            var keys = _drafts.Keys.Where(key => PathKeys.Same(key, common) || key.StartsWith(linked, PathKeys.Comparison)).ToArray();
+            foreach (var key in keys)
+                _drafts.Remove(key);
+            removed = keys.Length;
+        }
+        if (removed > 0)
+            ScheduleSave();
+        return removed;
+    }
+
     /// <summary>Writes pending changes now (synchronously). Safe from any thread.</summary>
     public void Flush()
     {

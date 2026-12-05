@@ -33,12 +33,14 @@ public sealed partial class HeaderActions
     private readonly DialogService _dialogs;
     private readonly PlatformServices _platform;
     private readonly OperationTracker _operations;
+    private readonly SettingsFeature _settings;
     private (string Path, string Notice)? _pendingNotice;
 
     internal HeaderActions(TitleBarViewModel title, WorkspaceController workspace, CommandRegistry commands, DialogService dialogs,
-        PlatformServices platform)
+        PlatformServices platform, SettingsFeature settings)
     {
         _title = title;
+        _settings = settings;
         _workspace = workspace;
         _commands = commands;
         _dialogs = dialogs;
@@ -156,9 +158,6 @@ public sealed partial class HeaderActions
         }
         return null;
     }
-
-    private IReadOnlyDictionary<string, GitAuthentication> Profiles(WorkspaceSession session) =>
-        RepositoryRegistry.TransportProfiles(_workspace.Settings.Current, session.Location.CommonDirectory);
 
     private static T? Item<T>(object? parameter) where T : SelectorItem => parameter as T;
 

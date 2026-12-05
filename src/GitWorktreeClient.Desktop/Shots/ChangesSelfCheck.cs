@@ -17,7 +17,7 @@ using GitWorktreeClient.Workspace.Workflow;
 namespace GitWorktreeClient.Desktop.Shots;
 
 /// <summary>
-/// <c>--selfcheck-changes --repo &lt;disposable checkout&gt;</c>: drives the Changes view headlessly with real key and
+/// <c>--selfcheck --area changes [--repo &lt;disposable checkout&gt;]</c>: drives the Changes view headlessly with real key and
 /// pointer input against a disposable repository (it stages, unstages, commits and undoes, so it refuses a checkout
 /// without the <c>.gwc-changes-fixture</c> marker from <c>Shots/New-ChangesFixture.ps1</c>). Checks extended selection,
 /// row actions, keyboard staging, the selection after writes, refresh with nothing changed, commit and undo, drafts
@@ -31,7 +31,7 @@ internal static class ChangesSelfCheck
     {
         if (repository == null || FindMarker(repository) == null)
         {
-            Console.Error.WriteLine("--selfcheck-changes writes to the repository: pass --repo <checkout made by Shots/New-ChangesFixture.ps1>");
+            Console.Error.WriteLine("--selfcheck --area changes writes to the repository: pass --repo <checkout made by Shots/New-ChangesFixture.ps1>");
             return 2;
         }
         AppBuilder.Configure<App>()

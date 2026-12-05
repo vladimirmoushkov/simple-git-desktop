@@ -4,43 +4,21 @@ using GitWorktreeClient.Workspace.Settings;
 namespace GitWorktreeClient.Workspace.Header;
 
 /// <summary>
-/// The repository registry in settings: removal (with everything saved for the repository), saved authentication per
-/// remote, and the names the clone and worktree dialogs suggest. Pure functions over <see cref="AppSettings"/>; call
-/// them inside <see cref="SettingsStore.Update"/>.
+/// The repository registry's entries in settings and the names the clone and worktree dialogs suggest. What else is
+/// saved per repository (identity choice, remote authentication) belongs to the settings feature
+/// (<see cref="SettingsFeature.ForgetRepository"/>, <see cref="RemoteAuthenticationStore"/>).
 /// </summary>
 public static class RepositoryRegistry
 {
     /// <summary>
-    /// Removes every registry entry of the repository and what is saved for it: the per-repository commit identity
-    /// and the saved authentication of each remote (inconsistency 10: R32 left both behind). Returns the caption of
-    /// the removed entry, or null when it was not registered.
+    /// Removes every registry entry of the repository (call inside <see cref="SettingsStore.Update"/>). Returns the
+    /// caption of the removed entry, or null when it was not registered.
     /// </summary>
-    public static string? Remove(AppSettings settings, string commonDirectory)
+    public static string? RemoveEntry(AppSettings settings, string commonDirectory)
     {
         var entry = settings.Recent.FirstOrDefault(item => PathKeys.Same(item.CommonDirectory, commonDirectory));
         settings.Recent.RemoveAll(item => PathKeys.Same(item.CommonDirectory, commonDirectory));
-        foreach (var key in settings.AuthorByRepository.Keys.Where(key => PathKeys.Same(key, commonDirectory)).ToArray())
-            settings.AuthorByRepository.Remove(key);
-        settings.RemoteAuthentications.RemoveAll(item => PathKeys.Same(item.CommonDirectory, commonDirectory));
         return entry?.Caption;
-    }
-
-    /// <summary>The latest saved authentication per remote of the repository (R32 <c>TransportProfiles</c>).</summary>
-    public static IReadOnlyDictionary<string, GitAuthentication> TransportProfiles(AppSettings settings, string commonDirectory) =>
-        settings.RemoteAuthentications.Where(item => PathKeys.Same(item.CommonDirectory, commonDirectory))
-            .GroupBy(item => item.Remote, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.Last().Authentication, StringComparer.Ordinal);
-
-    public static GitAuthentication? Authentication(AppSettings settings, string commonDirectory, string remote) =>
-        settings.RemoteAuthentications.LastOrDefault(item => PathKeys.Same(item.CommonDirectory, commonDirectory) && item.Remote == remote)
-            ?.Authentication;
-
-    /// <summary>Saves (or with Git defaults, forgets) the authentication of one remote.</summary>
-    public static void SetAuthentication(AppSettings settings, string commonDirectory, string remote, GitAuthentication? authentication)
-    {
-        settings.RemoteAuthentications.RemoveAll(item => PathKeys.Same(item.CommonDirectory, commonDirectory) && item.Remote == remote);
-        if (authentication is { Kind: not GitAuthenticationKind.GitDefaults })
-            settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(commonDirectory, remote, authentication));
     }
 
     /// <summary>"orchard" for <c>https://host/team/orchard.git</c> or <c>git@host:team/orchard.git</c>; null when unclear.</summary>

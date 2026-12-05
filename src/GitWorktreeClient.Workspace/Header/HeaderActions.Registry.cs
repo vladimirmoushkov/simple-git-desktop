@@ -93,23 +93,37 @@ public sealed partial class HeaderActions
         var text = $"Cloning {name}…";
         var operation = _operations.Start(text, OperationOptions.Write, token);
         var clock = StartClock();
+        string? phase = null;
         dialog.ShowProgress(text);
+        // The dialog shows Git's phase ("Cloning orchard · Receiving objects 45%") or the elapsed time before Git reports.
+        using var progress = new GitOperationProgress(operation, text, _workspace.Time,
+            AuthenticationRules.MayPrompt(authentication, url), shown => Volatile.Write(ref phase, shown));
         using var ticker = _workspace.Time.CreateTimer(_ => _workspace.Ui.Post(() =>
         {
             if (operation.IsRunning && !dialog.IsClosed)
-                dialog.ShowProgress($"{text} {clock.Elapsed.TotalSeconds:0} s");
-        }), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+                dialog.ShowProgress(Volatile.Read(ref phase) ?? $"{text} {clock.Elapsed.TotalSeconds:0} s");
+        }), null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
         try
         {
-            var location = await git.CloneAsync(url, destination, operation.Token, authentication).ConfigureAwait(true);
+            // On macOS and Linux an OpenSSH mode runs through a Git instance of its own (settings area).
+            var route = await Task.Run(() => _settings.Route(git, authentication), operation.Token).ConfigureAwait(true);
+            RepositoryLocation location;
+            try
+            {
+                location = await route.Git.CloneAsync(url, destination, progress, operation.Token, route.Authentication).ConfigureAwait(true);
+            }
+            finally
+            {
+                if (route.UsesOwnEnvironment)
+                    route.Git.Dispose();
+            }
             if (authentication is { Kind: not GitAuthenticationKind.GitDefaults })
             {
                 // R32: a chosen authentication is saved for origin (or the first remote).
                 var remotes = await git.ListRemotesAsync(location, CancellationToken.None).ConfigureAwait(true);
                 var remote = remotes.Contains("origin") ? "origin" : remotes.FirstOrDefault();
                 if (remote != null)
-                    _workspace.Settings.Update(settings =>
-                        RepositoryRegistry.SetAuthentication(settings, location.CommonDirectory, remote, authentication));
+                    RemoteAuthenticationStore.Save(_workspace.Settings, location.CommonDirectory, remote, authentication);
             }
             operation.Complete("Repository cloned");
             dialog.ClonedPath = destination;
@@ -192,7 +206,8 @@ public sealed partial class HeaderActions
         if (Session is { } open && PathKeys.Same(open.Location.CommonDirectory, common) || _workspace.IsOpening && session != null &&
             PathKeys.Same(session.Location.CommonDirectory, common))
             _workspace.Close();
-        _workspace.Settings.Update(settings => RepositoryRegistry.Remove(settings, common));
+        _workspace.Settings.Update(settings => RepositoryRegistry.RemoveEntry(settings, common));
+        _settings.ForgetRepository(common);
         _title.RaiseRepositoryRemoved(common);
         _title.LoadRepositories();
         _operations.ShowNotice($"Removed {caption} from the list");

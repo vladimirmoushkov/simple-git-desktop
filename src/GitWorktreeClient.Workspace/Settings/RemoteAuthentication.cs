@@ -234,11 +234,14 @@ public static class RepositoryPreferences
     /// Clears a repository's saved commit identity choice and every saved remote authentication (call when it is removed
     /// from the list; inconsistency 10). Schedules the save. UI thread.
     /// </summary>
-    public static void Forget(SettingsStore store, string commonDirectory) => store.Update(settings =>
+    public static void Forget(SettingsStore store, string commonDirectory) => store.Update(settings => Forget(settings, commonDirectory));
+
+    /// <summary>As <see cref="Forget(SettingsStore, string)"/> on a settings object (inside <see cref="SettingsStore.Update"/>).</summary>
+    public static void Forget(AppSettings settings, string commonDirectory)
     {
         CommitIdentities.Forget(settings, commonDirectory);
         RemoteAuthenticationStore.Forget(settings, commonDirectory);
-    });
+    }
 
     /// <summary>Sets the alias of a registered repository (empty clears it). Returns false when it is not registered.</summary>
     public static bool SetAlias(AppSettings settings, string commonDirectory, string? alias)

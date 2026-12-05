@@ -212,3 +212,17 @@ public sealed class NoteField : FormField
     public string Text { get; }
     public override string? ValidationError => null;
 }
+
+/// <summary>
+/// A field whose body is another view-model with its own view (the settings area's authentication fields inside the
+/// clone dialog). <paramref name="validate"/> supplies the validation; call <see cref="Revalidate"/> when it may have changed.
+/// </summary>
+public sealed class ContentField(object content, Func<string?> validate) : FormField("")
+{
+    public object Content { get; } = content;
+
+    public override string? ValidationError => validate();
+
+    /// <summary>The content changed: the dialog re-evaluates whether it can accept.</summary>
+    public void Revalidate() => Changed();
+}

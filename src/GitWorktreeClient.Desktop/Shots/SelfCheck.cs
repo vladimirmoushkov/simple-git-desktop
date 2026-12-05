@@ -17,7 +17,7 @@ using GitWorktreeClient.Workspace.Workflow;
 namespace GitWorktreeClient.Desktop.Shots;
 
 /// <summary>
-/// <c>--selfcheck --repo &lt;checkout with linked worktrees&gt;</c>: drives the real window headlessly with key input and
+/// <c>--selfcheck [--area shell] [--repo &lt;checkout with linked worktrees&gt;]</c>: drives the real window headlessly with key input and
 /// checks the shell's interaction contract: view shortcuts, F5, F6 pane focus, the worktree flyout's keyboard (focus
 /// in the filter, typing filters, arrows, Enter switches, Escape returns focus), dialog focus (destructive → Cancel,
 /// Tab stays inside, Esc cancels, Enter accepts, focus returns), Cancel acknowledged at once, and error persistence.

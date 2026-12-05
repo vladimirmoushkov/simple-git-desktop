@@ -66,8 +66,9 @@ public sealed class ShellViewModel : ObservableObject
                 Commands[HistoryCommands.CopyCommitId].Refresh();
         };
         settings.WriteFailed += problem => Operations.ReportError(new OperationError(problem.Message, problem.Message, "Settings"));
-        AttachHandlers();
         SettingsFeature = new SettingsFeature(this, git);
+        AttachHandlers();
+        ConnectAreas();
     }
 
     /// <summary>Settings, identities, repository settings, remotes and authentication (settings feature).</summary>
@@ -167,7 +168,7 @@ public sealed class ShellViewModel : ObservableObject
         Commands[WorkspaceCommands.DismissError].SetHandler(_ => Operations.DismissError(), _ => Operations.HasError);
 
         // Title bar: repository registry, worktrees, branches and sync (header feature).
-        Title.AttachActions(Dialogs, Platform);
+        Title.AttachActions(Dialogs, Platform, SettingsFeature);
 
         // The file of the visible comparison (overflow menu and file context menus).
         Commands[HistoryCommands.RevealFile].SetHandler(_ => Platform.Shell.RevealFileAsync(ActiveFilePath()!),
@@ -193,6 +194,16 @@ public sealed class ShellViewModel : ObservableObject
             await Platform.Clipboard.SetTextAsync(commit.Id).ConfigureAwait(true);
             Operations.ShowNotice($"Copied {commit.ShortId}");
         }, _ => Workspace.History.SelectedCommit != null, _ => "Select a commit");
+    }
+
+    /// <summary>
+    /// The seams between areas: the clone dialog's authentication comes from the settings area; removing a repository
+    /// drops the composer's drafts of its checkouts.
+    /// </summary>
+    private void ConnectAreas()
+    {
+        Title.AuthenticationChoice = () => new CloneAuthentication(SettingsFeature.CreateAuthenticationFields());
+        Title.RepositoryRemoved += Composer.ForgetRepository;
     }
 
     /// <summary>Full path of the file in the visible comparison, or null.</summary>

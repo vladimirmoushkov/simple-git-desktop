@@ -151,6 +151,17 @@ public sealed class ComposerViewModel : ObservableObject
             Drafts.Remove(key);
     }
 
+    /// <summary>
+    /// A repository was removed from the list: its unsent messages are forgotten (every checkout of it). The open
+    /// checkout's message is cleared too if it belongs to that repository.
+    /// </summary>
+    public void ForgetRepository(string commonDirectory)
+    {
+        Drafts.RemoveRepository(commonDirectory);
+        if (_shell.Workspace.Session is { } session && PathKeys.Same(session.Location.CommonDirectory, commonDirectory))
+            SetMessageFromDraft("");
+    }
+
     private void OnDraftsLoaded()
     {
         // The checkout opened before the drafts file was read: show its draft unless the user has typed already.

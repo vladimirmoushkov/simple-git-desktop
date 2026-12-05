@@ -1,6 +1,7 @@
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Commands;
 using GitWorktreeClient.Workspace.Operations;
+using GitWorktreeClient.Workspace.Settings;
 using GitWorktreeClient.Workspace.Workflow;
 
 namespace GitWorktreeClient.Workspace.Header;
@@ -21,51 +22,41 @@ public sealed partial class HeaderActions
             _ => NotReadyReason() ?? sync.State.RewriteBlocked);
     }
 
-    /// <summary>Fetch: cancellable, with the saved authentication per remote (R32).</summary>
+    /// <summary>Fetch: cancellable while data moves, with the saved authentication per remote and Git's progress.</summary>
     private async Task FetchAsync()
     {
         if (Session is not { } session)
             return;
-        var profiles = Profiles(session);
-        await RunWriteAsync("Fetching…", operation => session.Git.FetchAsync(session.Location, operation.Token, profiles),
-            "Fetch completed", OperationOptions.Write).ConfigureAwait(true);
+        await RunTransportAsync(session, null, "Fetching…", "Fetching", (transport, progress, token) =>
+            transport.Git.FetchAsync(session.Location, progress, token, transport.Profiles), "Fetch completed").ConfigureAwait(true);
     }
 
     /// <summary>
-    /// Pull (inconsistency 19: R32's pull could not be cancelled). The network transfer is a cancellable fetch of the
-    /// branch's remote (atomic: a cancel leaves the refs as they were); the fast-forward that follows is a local write
-    /// that must finish, so Cancel is withdrawn for it ("Fast-forwarding…").
-    /// <para>Core: <c>PullAsync</c> has no CancellationToken yet; with one, the second phase becomes cancellable too
-    /// (<see cref="SyncTransport.PullAsync"/> is the one line to change).</para>
+    /// Pull (inconsistency 19: R32's pull could not be cancelled): one fast-forward pull with Git's progress. Core keeps
+    /// it cancellable while the fetch transfers data; once the working tree is updated it runs to completion and the
+    /// status row says "Finishing…" without Cancel.
     /// </summary>
     private async Task PullAsync()
     {
-        if (Session is not { Status: { Branch: { } branch, Upstream: { } upstream } } session)
+        if (Session is not { Status: { Branch: not null, Upstream: { } upstream } } session)
             return;
-        var profiles = Profiles(session);
-        await RunWriteAsync("Pulling…", async operation =>
-        {
-            operation.Report($"Fetching {upstream}…");
-            await session.Git.FetchAsync(session.Location, operation.Token, profiles).ConfigureAwait(true);
-            operation.Token.ThrowIfCancellationRequested();
-            operation.EnterFinishing($"Fast-forwarding {branch} to {upstream}…");
-            await SyncTransport.PullAsync(session.Git, session.Location, profiles, CancellationToken.None).ConfigureAwait(true);
-        }, "Pull completed", OperationOptions.Write).ConfigureAwait(true);
+        await RunTransportAsync(session, RemoteOf(upstream), "Pulling…", $"Pulling {upstream}", (transport, progress, token) =>
+            transport.Git.PullAsync(session.Location, progress, token, transport.Profiles), "Pull completed").ConfigureAwait(true);
     }
 
     /// <summary>
     /// Push, or Publish for a branch without an upstream: choose the remote (origin or the first one), push and track
-    /// it. With no remote it goes to "Add remote…" instead of pointing to a terminal (inconsistency 21).
+    /// it. Cancellable until every object is sent (then the remote decides: "Finishing…"). With no remote it goes to
+    /// "Add remote…" instead of pointing to a terminal (inconsistency 21).
     /// </summary>
     private async Task PushAsync()
     {
         if (Session is not { Status: { Branch: { } branch } status } session)
             return;
-        var profiles = Profiles(session);
-        if (status.Upstream != null)
+        if (status.Upstream is { } upstream)
         {
-            await RunWriteAsync($"Pushing {branch}…", _ => SyncTransport.PushAsync(session.Git, session.Location, branch, null, profiles,
-                CancellationToken.None), "Push completed", SyncTransport.PushOptions).ConfigureAwait(true);
+            await RunTransportAsync(session, RemoteOf(upstream), $"Pushing {branch}…", $"Pushing {branch}", (transport, progress, token) =>
+                transport.Git.PushAsync(session.Location, branch, null, progress, token, transport.Profiles), "Push completed").ConfigureAwait(true);
             return;
         }
         var remotes = _title.Remotes ?? await ReadAsync("Reading remotes…",
@@ -83,8 +74,9 @@ public sealed partial class HeaderActions
         if (!await _dialogs.ShowAsync(dialog).ConfigureAwait(true) || dialog.Remote.Selected is not string remote ||
             !remotes.Contains(remote) || !CanStillWrite(session))
             return;
-        await RunWriteAsync($"Publishing {branch} to {remote}…", _ => SyncTransport.PushAsync(session.Git, session.Location, branch, remote,
-            profiles, CancellationToken.None), $"Published {branch} to {remote}", SyncTransport.PushOptions).ConfigureAwait(true);
+        await RunTransportAsync(session, remote, $"Publishing {branch} to {remote}…", $"Publishing {branch}", (transport, progress, token) =>
+                transport.Git.PushAsync(session.Location, branch, remote, progress, token, transport.Profiles),
+            $"Published {branch} to {remote}").ConfigureAwait(true);
     }
 
     /// <summary>
@@ -115,41 +107,103 @@ public sealed partial class HeaderActions
         }
         if (!CanStillWrite(session))
             return;
-        var authentication = RepositoryRegistry.Authentication(_workspace.Settings.Current, session.Location.CommonDirectory, rewrite.Remote);
-        await RunWriteAsync($"Rewriting {rewrite.Remote}/{dialog.RemoteBranch}…", async _ =>
+        await RunTransportAsync(session, rewrite.Remote, $"Rewriting {rewrite.Remote}/{dialog.RemoteBranch}…",
+            $"Rewriting {rewrite.Remote}/{dialog.RemoteBranch}", async (transport, progress, token) =>
+            {
+                try
+                {
+                    await SyncTransport.RewriteRemoteAsync(transport.Git, session.Location, rewrite, transport.Single, progress, token)
+                        .ConfigureAwait(true);
+                }
+                catch (GitException ex) when (SyncTransport.IsStaleLease(ex))
+                {
+                    throw new GitException(
+                        $"{rewrite.Remote}/{dialog.RemoteBranch} moved after your last fetch, so Git refused to replace it. " +
+                        $"Fetch, review the new commits and try again.\n\n{ex.Message}", ex.ExitCode);
+                }
+            }, "Remote branch rewritten", SyncTransport.RewriteOptions).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Runs a transport of the open repository as a write: the saved authentication of <paramref name="remote"/> (null:
+    /// the remote Git picks), Git's phase and percent in the status row, "Waiting for sign-in…" while a prompt may be
+    /// open, and Cancel until Core says the operation must finish.
+    /// </summary>
+    private Task<bool> RunTransportAsync(WorkspaceSession session, string? remote, string text, string subject,
+        Func<SyncTransport.Plan, IProgress<GitProgress>, CancellationToken, Task> work, string notice, OperationOptions? options = null) =>
+        RunWriteAsync(text, async operation =>
         {
-            try
-            {
-                await session.Git.RewriteRemoteAsync(session.Location, rewrite, authentication).ConfigureAwait(true);
-            }
-            catch (GitException ex) when (SyncTransport.IsStaleLease(ex))
-            {
-                throw new GitException(
-                    $"{rewrite.Remote}/{dialog.RemoteBranch} moved after your last fetch, so Git refused to replace it. " +
-                    $"Fetch, review the new commits and try again.\n\n{ex.Message}", ex.ExitCode);
-            }
-        }, "Remote branch rewritten", OperationOptions.UncancellableWrite).ConfigureAwait(true);
+            using var transport = await SyncTransport.PlanAsync(_settings, session, remote ?? DefaultRemote(session)).ConfigureAwait(true);
+            using var progress = new GitOperationProgress(operation, subject, _workspace.Time, transport.MayPrompt);
+            await work(transport, progress, operation.Token).ConfigureAwait(true);
+        }, notice, options ?? OperationOptions.Write);
+
+    /// <summary>The remote of an upstream such as "origin/main" (the longest known remote name that prefixes it).</summary>
+    private string? RemoteOf(string upstream) =>
+        _title.Remotes?.Where(name => upstream.StartsWith(name + "/", StringComparison.Ordinal)).MaxBy(name => name.Length)
+        ?? (upstream.IndexOf('/') is > 0 and var slash ? upstream[..slash] : null);
+
+    /// <summary>The remote a plain <c>git fetch</c> uses: the branch's, the only one, or origin (as Core picks it).</summary>
+    private string? DefaultRemote(WorkspaceSession session)
+    {
+        if (session.Status.Upstream is { } upstream)
+            return RemoteOf(upstream);
+        return _title.Remotes switch
+        {
+            [var only] => only,
+            { } names when names.Contains("origin") => "origin",
+            _ => null
+        };
     }
 }
 
-/// <summary>
-/// The transport calls whose Core methods do not take a CancellationToken yet (PullAsync, PushAsync). Callers pass a
-/// token already; when Core gains the overloads, only these lines change, and <see cref="PushOptions"/> becomes
-/// <see cref="OperationOptions.Write"/>.
-/// </summary>
+/// <summary>The Git instance and saved authentication for one transport, and the Core calls without an overload yet.</summary>
 public static class SyncTransport
 {
-    /// <summary>Push is not cancellable until Core's PushAsync takes a token.</summary>
-    public static OperationOptions PushOptions { get; } = OperationOptions.UncancellableWrite;
+    /// <summary>
+    /// Rewrite is not cancellable until Core's <c>RewriteRemoteAsync</c> takes progress and a token; then
+    /// <see cref="RewriteRemoteAsync"/> calls it and this becomes <see cref="OperationOptions.Write"/>.
+    /// </summary>
+    public static OperationOptions RewriteOptions { get; } = OperationOptions.UncancellableWrite;
 
-    public static Task PullAsync(GitRepository git, RepositoryLocation location, IReadOnlyDictionary<string, GitAuthentication> profiles,
-        CancellationToken token) => git.PullAsync(location, profiles);
-
-    public static Task PushAsync(GitRepository git, RepositoryLocation location, string branch, string? remote,
-        IReadOnlyDictionary<string, GitAuthentication> profiles, CancellationToken token) =>
-        git.PushAsync(location, branch, remote, profiles);
+    public static Task RewriteRemoteAsync(GitRepository git, RepositoryLocation location, RemoteRewrite rewrite,
+        GitAuthentication? authentication, IProgress<GitProgress> progress, CancellationToken token) =>
+        git.RewriteRemoteAsync(location, rewrite, authentication);
 
     /// <summary>Git's answer when a force-with-lease push finds the remote branch moved: "! [rejected] … (stale info)".</summary>
     public static bool IsStaleLease(GitException exception) =>
         exception.Message.Contains("stale info", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// What a transport runs with. <see cref="Profiles"/> goes to Core's fetch, pull and push, <see cref="Single"/> to
+    /// calls for one remote. On macOS and Linux an OpenSSH mode runs through a Git instance of its own
+    /// (<see cref="SettingsFeature.Route"/>), disposed with the plan.
+    /// </summary>
+    public sealed record Plan(GitRepository Git, IReadOnlyDictionary<string, GitAuthentication> Profiles, GitAuthentication? Single,
+        bool MayPrompt, bool OwnsGit) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (OwnsGit)
+                Git.Dispose();
+        }
+    }
+
+    /// <summary>The saved authentication of the repository for a transport to <paramref name="remote"/> (null: Git's choice).</summary>
+    public static async Task<Plan> PlanAsync(SettingsFeature settings, WorkspaceSession session, string? remote)
+    {
+        var saved = settings.AuthenticationFor(session.Location.CommonDirectory);
+        var single = remote != null ? saved.GetValueOrDefault(remote) : null;
+        var mayPrompt = AuthenticationRules.MayPrompt(single, null);
+        if (saved.Values.All(mode => AuthenticationRules.CoreSupports(mode, settings.Os)))
+            return new Plan(session.Git, saved, single, mayPrompt, false);
+        // Core cannot run some saved mode here (OpenSSH on macOS and Linux): the remote's own mode goes through a routed
+        // Git (created on a worker); the others are left out, so Core never applies a mode it cannot run.
+        var route = await Task.Run(() => settings.Route(session.Git, single)).ConfigureAwait(true);
+        var usable = saved.Where(entry => entry.Key != remote && AuthenticationRules.CoreSupports(entry.Value, settings.Os))
+            .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
+        if (!route.UsesOwnEnvironment && single != null)
+            usable[remote!] = single;
+        return new Plan(route.Git, usable, route.Authentication, mayPrompt, route.UsesOwnEnvironment);
+    }
 }

@@ -3,6 +3,7 @@
              xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
              xmlns:dlg="using:GitWorktreeClient.Workspace.Dialogs"
              xmlns:views="using:GitWorktreeClient.Desktop.Views.Dialogs"
+             xmlns:settings="using:GitWorktreeClient.Workspace.Settings"
              x:Class="GitWorktreeClient.Desktop.Views.Dialogs.DialogHost"
              x:DataType="dlg:DialogService"
              IsVisible="{Binding IsOpen}">
@@ -87,6 +88,13 @@
         <TextBlock Classes="hint" Text="{Binding Hint}" TextWrapping="Wrap"
                    IsVisible="{Binding Hint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
       </StackPanel>
+    </DataTemplate>
+    <!-- A field whose body is another view (the settings area's authentication fields in the clone dialog) -->
+    <DataTemplate DataType="dlg:ContentField">
+      <ContentControl Content="{Binding Content}" IsVisible="{Binding IsVisible}" IsEnabled="{Binding IsEnabled}" />
+    </DataTemplate>
+    <DataTemplate DataType="settings:AuthenticationFieldsViewModel">
+      <views:AuthenticationFieldsView />
     </DataTemplate>
     <DataTemplate DataType="dlg:NoteField">
       <TextBlock Classes="secondary" Text="{Binding Text}" TextWrapping="Wrap" />

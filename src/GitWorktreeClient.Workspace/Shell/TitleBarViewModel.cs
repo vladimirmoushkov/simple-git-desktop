@@ -110,8 +110,8 @@ public sealed class TitleBarViewModel : ObservableObject
     public string BranchTooltip { get => _branchTooltip; private set => Set(ref _branchTooltip, value); }
 
     /// <summary>Connects the command handlers that need dialogs and the platform (called once by the shell).</summary>
-    public HeaderActions AttachActions(DialogService dialogs, PlatformServices platform) =>
-        Actions ??= new HeaderActions(this, _workspace, _commands, dialogs, platform);
+    public HeaderActions AttachActions(DialogService dialogs, PlatformServices platform, SettingsFeature settings) =>
+        Actions ??= new HeaderActions(this, _workspace, _commands, dialogs, platform, settings);
 
     /// <summary>Closes whichever selector flyout is open (an action is about to show a dialog).</summary>
     public void CloseFlyouts()

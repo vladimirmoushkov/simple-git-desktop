@@ -233,11 +233,12 @@ public sealed class RepositoryRegistryTests
         settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(@"C:\dev\orchard\.git", "origin", Gcm));
         settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(@"C:\dev\atlas\.git", "origin", Gcm));
 
-        Assert.Equal("Orchard", RepositoryRegistry.Remove(settings, @"C:\DEV\Orchard\.git\"));
+        Assert.Equal("Orchard", RepositoryRegistry.RemoveEntry(settings, @"C:\DEV\Orchard\.git\"));
+        RepositoryPreferences.Forget(settings, @"C:\DEV\Orchard\.git\");
         Assert.Equal([@"C:\dev\atlas\.git"], settings.Recent.Select(entry => entry.CommonDirectory));
         Assert.Equal([@"C:\dev\atlas\.git"], settings.AuthorByRepository.Keys);
         Assert.Equal([@"C:\dev\atlas\.git"], settings.RemoteAuthentications.Select(item => item.CommonDirectory));
-        Assert.Null(RepositoryRegistry.Remove(settings, @"C:\dev\nothing\.git"));
+        Assert.Null(RepositoryRegistry.RemoveEntry(settings, @"C:\dev\nothing\.git"));
     }
 
     [Fact]
@@ -248,13 +249,13 @@ public sealed class RepositoryRegistryTests
         settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(@"C:\r\.git", "origin", Gcm));
         settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(@"C:\r\.git", "origin", key));
         settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(@"C:\other\.git", "origin", Gcm));
-        Assert.Equal(key, RepositoryRegistry.TransportProfiles(settings, @"C:\r\.git")["origin"]);
-        Assert.Equal(key, RepositoryRegistry.Authentication(settings, @"C:\r\.git", "origin"));
-        RepositoryRegistry.SetAuthentication(settings, @"C:\r\.git", "origin", new GitAuthentication(GitAuthenticationKind.GitDefaults));
-        Assert.Null(RepositoryRegistry.Authentication(settings, @"C:\r\.git", "origin"));
-        RepositoryRegistry.SetAuthentication(settings, @"C:\r\.git", "upstream", Gcm);
-        Assert.Equal(Gcm, RepositoryRegistry.Authentication(settings, @"C:\r\.git", "upstream"));
-        Assert.Single(RepositoryRegistry.TransportProfiles(settings, @"C:\other\.git"));
+        Assert.Equal(key, RemoteAuthenticationStore.ForRepository(settings, @"C:\r\.git")["origin"]);
+        Assert.Equal(key, RemoteAuthenticationStore.Get(settings, @"C:\r\.git", "origin"));
+        RemoteAuthenticationStore.Set(settings, @"C:\r\.git", "origin", new GitAuthentication(GitAuthenticationKind.GitDefaults));
+        Assert.Null(RemoteAuthenticationStore.Get(settings, @"C:\r\.git", "origin"));
+        RemoteAuthenticationStore.Set(settings, @"C:\r\.git", "upstream", Gcm);
+        Assert.Equal(Gcm, RemoteAuthenticationStore.Get(settings, @"C:\r\.git", "upstream"));
+        Assert.Single(RemoteAuthenticationStore.ForRepository(settings, @"C:\other\.git"));
     }
 
     [Theory]

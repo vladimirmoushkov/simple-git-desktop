@@ -51,6 +51,7 @@
           <gwc:Icon Data="{StaticResource IconMore}" Size="15" />
           <Button.Flyout>
             <MenuFlyout Placement="BottomEdgeAlignedRight">
+              <MenuItem input:CommandBinder.Command="comparison.openInEditor" />
               <MenuItem input:CommandBinder.Command="comparison.revealFile" />
               <MenuItem input:CommandBinder.Command="comparison.openExternally" />
               <MenuItem input:CommandBinder.Command="comparison.copyPath" />

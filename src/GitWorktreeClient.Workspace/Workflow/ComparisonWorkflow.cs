@@ -17,6 +17,7 @@ namespace GitWorktreeClient.Workspace.Workflow;
 public sealed class ComparisonWorkflow : ObservableObject
 {
     private readonly IUiDispatcher _ui;
+    private readonly TimeProvider? _time;
     private readonly ComparisonService _service;
     private readonly LatestRequest _latest = new();
     private ComparisonDocument? _document;
@@ -32,6 +33,7 @@ public sealed class ComparisonWorkflow : ObservableObject
     public ComparisonWorkflow(IUiDispatcher ui, ComparisonService service, string placeholder, TimeProvider? time = null)
     {
         _ui = ui;
+        _time = time;
         _service = service;
         _placeholder = placeholder;
         State = new ViewState(ui, time);
@@ -79,13 +81,29 @@ public sealed class ComparisonWorkflow : ObservableObject
 
     private Operation? _reading;
 
+    private ITimer? _readingTimer;
+    private ITimer? _contextTimer;
+
+    /// <summary>
+    /// Most comparisons finish in a few frames: the operation (and the command refresh it causes) starts only when the
+    /// read is still running after 120 ms; its text then shows after the tracker's own 150 ms.
+    /// </summary>
     private void BeginReading(RequestTicket ticket, DiffRequest request)
     {
         EndReading();
         if (Tracker == null)
             return;
+        _readingTimer = (_time ?? TimeProvider.System).CreateTimer(_ => _ui.Post(() =>
+        {
+            if (ticket.IsCurrent && _isLoading && _reading == null && Request == request)
+                StartReading(ticket, request);
+        }), null, TimeSpan.FromMilliseconds(120), Timeout.InfiniteTimeSpan);
+    }
+
+    private void StartReading(RequestTicket ticket, DiffRequest request)
+    {
         var name = Path.GetFileName(request.Path);
-        var operation = _reading = Tracker.Start($"Reading the comparison of {name}…", OperationOptions.BackgroundRead);
+        var operation = _reading = Tracker!.Start($"Reading the comparison of {name}…", OperationOptions.BackgroundRead);
         operation.Token.Register(() => _ui.Post(() =>
         {
             if (!ReferenceEquals(_reading, operation))
@@ -104,6 +122,8 @@ public sealed class ComparisonWorkflow : ObservableObject
 
     private void EndReading()
     {
+        _readingTimer?.Dispose();
+        _readingTimer = null;
         var operation = _reading;
         _reading = null;
         operation?.Complete();
@@ -294,8 +314,15 @@ public sealed class ComparisonWorkflow : ObservableObject
                 document.Tokens.Updated += OnTokensUpdated;
             }
             Document = document;
+            _contextTimer?.Dispose();
+            // The full files for syntax context are read a moment later, so they never compete with the first frame
+            // (patch-text colors show meanwhile); a selection that moves on before then reads nothing.
             if (document != null)
-                LoadSyntaxContext(document);
+                _contextTimer = (_time ?? TimeProvider.System).CreateTimer(_ => _ui.Post(() =>
+                {
+                    if (ReferenceEquals(_document, document))
+                        LoadSyntaxContext(document);
+                }), null, TimeSpan.FromMilliseconds(250), Timeout.InfiniteTimeSpan);
         }
         IsLoading = document is { Status: ComparisonStatus.Loading };
         if (document is not { Status: ComparisonStatus.Loading })

@@ -130,6 +130,9 @@ public sealed partial class HistoryView : UserControl
         if (_syncing || _workflow == null)
             return;
         var selected = CommitList.SelectedItems?.OfType<CommitItem>().ToArray() ?? [];
+        // Rows replaced under the selection (a new page or search): not a deselection by the user.
+        if (selected.Length == 0 && e.RemovedItems.OfType<CommitItem>().All(item => !_workflow.Commits.Contains(item)))
+            return;
         var primary = e.AddedItems.OfType<CommitItem>().LastOrDefault() is { } added && selected.Contains(added)
             ? added
             : _workflow.SelectedCommit is { } current && selected.Contains(current) ? current : selected.FirstOrDefault();

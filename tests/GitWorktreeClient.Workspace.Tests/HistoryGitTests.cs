@@ -347,6 +347,58 @@ public sealed class HistoryGitTests
         Assert.True(history.Undo.Allowed);
     }
 
+    /// <summary>The shared medium fixture, read-only: the first page, the total and changed files match the command line.</summary>
+    [Fact]
+    public void Medium_fixture_history_matches_the_command_line()
+    {
+        const string fixture = @"C:\dev\gwc-fixtures\medium\repo";
+        if (!Directory.Exists(fixture))
+        {
+            Assert.Skip("The medium fixture is not on this machine.");
+            return;
+        }
+        using var git = new GitSandbox(); // only for the Git executable and the isolated configuration
+        using var harness = new WorkspaceHarness(fixture);
+        harness.EnterHistory();
+        var history = harness.History;
+        var tip = harness.Controller.Session!.Status.Head!;
+        string Cli(params string[] args) => RunIn(git.Executable, fixture, args);
+
+        var expected = Cli("log", "-z", "--format=%H", "-n", "200", tip, "--").Split('\0', StringSplitOptions.RemoveEmptyEntries)
+            .Select(id => id.Trim()).ToArray();
+        Assert.Equal(expected, history.Commits.Select(c => c.Commit.Id));
+        var total = long.Parse(Cli("rev-list", "--count", tip, "--").Trim());
+        Assert.True(harness.Ui.Pump(() => history.Summary.Contains(" of ", StringComparison.Ordinal) || total <= 200), history.Summary);
+        Assert.EndsWith($" of {total:N0}", history.Summary);
+
+        foreach (var item in history.Commits.Where(c => c.Commit.Parents.Count == 1).Take(3))
+        {
+            history.SelectCommit(item);
+            Assert.True(harness.Ui.Pump(() => !history.IsLoadingFiles));
+            var files = Cli("-c", "core.quotepath=false", "diff", "--name-only", "-z", "-M", item.Commit.Parents[0], item.Commit.Id, "--")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(files.Order(), history.Files.Select(f => f.Path).Order());
+        }
+    }
+
+    private static string RunIn(string executable, string directory, string[] args)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo(executable)
+        {
+            WorkingDirectory = directory, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+            CreateNoWindow = true, StandardOutputEncoding = Encoding.UTF8
+        };
+        info.ArgumentList.Add("--no-optional-locks");
+        foreach (var arg in args)
+            info.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(info)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+        return output.Result;
+    }
+
     [Fact]
     public void Copy_messages_are_read_in_history_order()
     {

@@ -1219,7 +1219,9 @@ public sealed class DiffView : Control
         }
         var hoverV = VerticalTrack(bounds, ContentBounds).Contains(point);
         var hoverH = NeedsHorizontalBar(bounds.Width) && HorizontalTrack(bounds).Contains(point);
-        Cursor = !hoverV && !hoverH && HitText(point) != null ? TextCursor : null;
+        var cursor = !hoverV && !hoverH && HitText(point) != null ? TextCursor : null;
+        if (!ReferenceEquals(Cursor, cursor))
+            Cursor = cursor;
         if (hoverV != _hoverV || hoverH != _hoverH)
         {
             _hoverV = hoverV;

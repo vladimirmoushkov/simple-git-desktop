@@ -316,7 +316,9 @@ public sealed class HistoryWorkflow : ObservableObject
         var bare = session.Location.IsBare;
         var selected = _selectedCommits.Select(item => item.Commit).ToArray();
         Undo = HistoryRules.CanUndo(selected, session.Status, bare, busy);
-        (var squash, _squashPlan) = HistoryRules.CanSquash(selected, LoadedChain(session), session.Status, bare, busy);
+        // The chain is built only when a squash is possible at all (two or more selected).
+        (var squash, _squashPlan) = HistoryRules.CanSquash(selected, selected.Length >= 2 ? LoadedChain(session) : [],
+            session.Status, bare, busy);
         Squash = squash;
         Raise(nameof(SquashPlan));
         Raise(nameof(SquashLabel));
@@ -522,6 +524,8 @@ public sealed class HistoryWorkflow : ObservableObject
             // Unchanged History: keep rows, selection, scroll positions and the completed comparison.
             UpdateMarks(session);
             RefreshEligibility();
+            if (shown is { Query: null, HasNext: true })
+                ReadCount(session, tip); // a count cancelled by leaving resumes (no-op when known)
             if (_selectedFile != null)
                 ShowFile(_selectedFile);
             else if (_selectedCommit != null && _fileItems.Count == 0 && !_isLoadingFiles)

@@ -16,11 +16,25 @@ public interface IAuthenticationChoice
     /// <summary>The chosen authentication; null for Git's defaults.</summary>
     GitAuthentication? Authentication { get; }
 
-    /// <summary>The repository URL changed (the mode must fit it).</summary>
-    void SetUrl(string url);
-
-    /// <summary>Re-checks the fields (paths on a worker) before the clone starts; the first problem, or null.</summary>
-    Task<string?> CheckAsync(CancellationToken token);
+    /// <summary>
+    /// Checks the choice against <paramref name="url"/> before the clone starts (on a worker); the first problem, or
+    /// null. By default Core's <see cref="GitAuthentication.Validate"/>; the settings area applies its per-OS rules
+    /// instead (Core accepts only <c>.exe</c> SSH clients, which is wrong on macOS and Linux).
+    /// </summary>
+    async Task<string?> CheckAsync(string url, CancellationToken token)
+    {
+        if (Authentication is not { } authentication)
+            return null;
+        try
+        {
+            await Task.Run(() => authentication.Validate(url), token).ConfigureAwait(true);
+            return null;
+        }
+        catch (ArgumentException ex)
+        {
+            return ex.Message;
+        }
+    }
 }
 
 /// <summary>
@@ -50,10 +64,7 @@ public sealed class CloneDialog : FormDialog
         Url.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(TextField.Text))
-            {
                 SuggestDestination();
-                Authentication?.SetUrl(Url.Text.Trim());
-            }
         };
         Destination.PropertyChanged += (_, e) =>
         {
@@ -86,22 +97,10 @@ public sealed class CloneDialog : FormDialog
             Error = problem;
             return false;
         }
-        if (Authentication != null && await Authentication.CheckAsync(token).ConfigureAwait(true) is { } authenticationProblem)
+        if (Authentication != null && await Authentication.CheckAsync(Url.Text.Trim(), token).ConfigureAwait(true) is { } authenticationProblem)
         {
             Error = authenticationProblem;
             return false;
-        }
-        if (Authentication?.Authentication is { } authentication)
-        {
-            try
-            {
-                await Task.Run(() => authentication.Validate(Url.Text.Trim()), token).ConfigureAwait(true);
-            }
-            catch (ArgumentException ex)
-            {
-                Error = ex.Message;
-                return false;
-            }
         }
         return Run == null || await Run(this, token).ConfigureAwait(true);
     }

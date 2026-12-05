@@ -202,7 +202,7 @@ public sealed class ShellViewModel : ObservableObject
     /// </summary>
     private void ConnectAreas()
     {
-        Title.AuthenticationChoice = () => new CloneAuthentication(SettingsFeature.CreateAuthenticationFields());
+        Title.AuthenticationChoice = url => new SettingsAuthenticationChoice(SettingsFeature.CreateAuthenticationField(url));
         Title.RepositoryRemoved += Composer.ForgetRepository;
     }
 

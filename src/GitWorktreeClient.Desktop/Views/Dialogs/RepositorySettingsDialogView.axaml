@@ -8,9 +8,6 @@
   <!-- Repository settings. Access keys: A Alias, I Commit identity, D Edit identities, R Remote, N Remote name,
        U Repository URL, T Authentication, S/P client and key (AuthenticationFieldsView), C HTTPS account,
        K Check connection, G GitHub accounts. -->
-  <UserControl.Styles>
-    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Views/Dialogs/SettingsStyles.axaml" />
-  </UserControl.Styles>
   <StackPanel Spacing="14">
     <StackPanel>
       <Label Classes="field" Content="_Alias" Target="{Binding #AliasBox}" />

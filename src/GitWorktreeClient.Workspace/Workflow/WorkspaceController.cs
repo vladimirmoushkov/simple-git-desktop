@@ -270,7 +270,7 @@ public sealed class WorkspaceController : ObservableObject
         View = view;
         if (view == WorkspaceView.History)
         {
-            Changes.Comparison.Suspend("Select a changed file");
+            Changes.Comparison.Suspend(ChangesWorkflow.ComparisonPlaceholder);
             History.Enter();
         }
         else

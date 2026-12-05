@@ -5,9 +5,6 @@
              x:Class="GitWorktreeClient.Desktop.Views.Dialogs.SettingsDialogView"
              x:DataType="settings:SettingsDialog">
   <!-- Settings. Access keys: G Git executable, E Editor, I Default commit identity, D Edit identities, H Theme. -->
-  <UserControl.Styles>
-    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Views/Dialogs/SettingsStyles.axaml" />
-  </UserControl.Styles>
   <StackPanel Spacing="14">
     <StackPanel>
       <Label Classes="field" Content="_Git executable" Target="{Binding #GitBox}" />
@@ -57,7 +54,7 @@
                 ToolTip.Tip="Add, edit or remove commit identity profiles" />
       </Grid>
       <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding !HasIdentityEdits}"
-                 Text="Commits use this identity unless Git's worktree or repository configuration, or the repository's own setting, supplies one." />
+                 Text="Fills in what Git's configuration leaves unset, and is used by repositories set to App default." />
       <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding HasIdentityEdits}"
                  Text="Identity changes are saved when you save Settings." />
     </StackPanel>

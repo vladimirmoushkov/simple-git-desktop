@@ -5,9 +5,6 @@
              x:Class="GitWorktreeClient.Desktop.Views.Dialogs.GitHubAccountsDialogView"
              x:DataType="settings:GitHubAccountsDialog">
   <!-- GitHub accounts. Access keys: V Saved accounts, S Sign in, F Forget, C Cancel sign-in. -->
-  <UserControl.Styles>
-    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Views/Dialogs/SettingsStyles.axaml" />
-  </UserControl.Styles>
   <StackPanel Spacing="12">
     <TextBlock Text="{Binding StoreText}" TextWrapping="Wrap" />
     <TextBlock Classes="caption" Text="{Binding ManagerPath}" TextWrapping="Wrap"

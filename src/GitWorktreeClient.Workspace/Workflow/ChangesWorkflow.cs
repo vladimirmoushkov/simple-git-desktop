@@ -170,6 +170,9 @@ public sealed class ChangesWorkflow : ObservableObject
         return new DiffRequest(directory, change.Path, change.OldPath, kind);
     }
 
+    /// <summary>The comparison's text while no file is selected (also with no changes at all).</summary>
+    public const string ComparisonPlaceholder = "Select a file to compare";
+
     private void ShowSelection()
     {
         if (_owner.View != WorkspaceView.Changes)
@@ -177,7 +180,8 @@ public sealed class ChangesWorkflow : ObservableObject
         if (_owner.Session is { } session && RequestFor(Selected) is { } request)
             Comparison.Show(session.Git, session.Location, request, session.Status.Head);
         else
-            Comparison.Clear(Count == 0 ? "No changes in this checkout" : "Select a changed file");
+            // The lists say "No changes in this checkout"; the comparison stays quiet (one muted line, not a repeat).
+            Comparison.Clear(ComparisonPlaceholder);
     }
 
     /// <summary>

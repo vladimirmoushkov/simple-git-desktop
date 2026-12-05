@@ -450,12 +450,50 @@
     <Setter Property="FontSize" Value="16" />
     <Setter Property="FontWeight" Value="SemiBold" />
   </Style>
-  <!-- Form label above a field, and the hint under it -->
+  <!-- Form label above a field, and the hint under it. Dialog fields use Label.field (its access key focuses the
+       field); TextBlock.label is the same look where nothing is focused. -->
   <Style Selector="TextBlock.label">
     <Setter Property="FontSize" Value="12" />
     <Setter Property="FontWeight" Value="Medium" />
     <Setter Property="Foreground" Value="{DynamicResource GwcTextMuted}" />
     <Setter Property="Margin" Value="0,0,0,4" />
+  </Style>
+  <Style Selector="Label.field">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcTextMuted}" />
+    <Setter Property="Margin" Value="0,0,0,4" />
+    <Setter Property="Padding" Value="0" />
+  </Style>
+  <!-- A group heading inside a dialog ("Remote") -->
+  <Style Selector="TextBlock.group">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource GwcText}" />
+  </Style>
+  <!-- What was detected for a choice (an authentication mode's agent or client): a quiet panel with a state icon -->
+  <Style Selector="Border.detection">
+    <Setter Property="Background" Value="{DynamicResource GwcPanelAltBg}" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="10,7" />
+  </Style>
+  <Style Selector="Border.detection gwc|Icon.ok">
+    <Setter Property="Foreground" Value="{DynamicResource GwcSuccess}" />
+  </Style>
+  <Style Selector="Border.detection gwc|Icon.problem">
+    <Setter Property="Foreground" Value="{DynamicResource GwcWarning}" />
+  </Style>
+  <!-- Inline busy strip inside a dialog section: spinner, text, Cancel -->
+  <Style Selector="Arc.dialog-spinner">
+    <Setter Property="Stroke" Value="{DynamicResource GwcAccent}" />
+  </Style>
+  <!-- A framed list inside a dialog (identities, accounts) -->
+  <Style Selector="ListBox.plain">
+    <Setter Property="Background" Value="{DynamicResource GwcSurfaceBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource GwcLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="2" />
   </Style>
   <Style Selector="TextBlock.hint">
     <Setter Property="FontSize" Value="11.5" />
@@ -579,6 +617,14 @@
   </Style>
   <Style Selector="ListBoxItem:pointerover Button.row-actions, ListBoxItem:selected Button.row-actions, ListBoxItem:focus-within Button.row-actions">
     <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <!-- The same rule for cards in a plain item list (detected identities): the action keeps its place in the tab
+       order, so it is transparent rather than hidden until the card is hovered or holds focus -->
+  <Style Selector="Border.card-row Button.row-actions">
+    <Setter Property="Opacity" Value="0" />
+  </Style>
+  <Style Selector="Border.card-row:pointerover Button.row-actions, Border.card-row:focus-within Button.row-actions">
+    <Setter Property="Opacity" Value="1" />
   </Style>
   <!-- ============================== Added by the shell ============================== -->
 

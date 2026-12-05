@@ -48,11 +48,11 @@
         </ItemsControl.ItemsPanel>
       </ItemsControl>
     </DataTemplate>
-    <!-- Form fields: label above, hint or error below -->
+    <!-- Form fields: label above (an access key in the label focuses the field), hint or error below -->
     <DataTemplate DataType="dlg:TextField">
       <StackPanel IsVisible="{Binding IsVisible}">
-        <TextBlock Classes="label" Text="{Binding Label}" />
-        <TextBox Text="{Binding Text}" PlaceholderText="{Binding Placeholder}" AcceptsReturn="{Binding IsMultiline}"
+        <Label Classes="field" Content="{Binding Label}" Target="{Binding #Input}" />
+        <TextBox Name="Input" Text="{Binding Text}" PlaceholderText="{Binding Placeholder}" AcceptsReturn="{Binding IsMultiline}"
                  TextWrapping="Wrap" Classes.mono="{Binding IsMonospace}" IsEnabled="{Binding IsEnabled}"
                  AutomationProperties.Name="{Binding Label}" />
         <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
@@ -61,9 +61,9 @@
     </DataTemplate>
     <DataTemplate DataType="dlg:PathField">
       <StackPanel IsVisible="{Binding IsVisible}">
-        <TextBlock Classes="label" Text="{Binding Label}" />
+        <Label Classes="field" Content="{Binding Label}" Target="{Binding #Input}" />
         <Grid ColumnDefinitions="*,Auto">
-          <TextBox Text="{Binding Text}" IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="{Binding Label}" />
+          <TextBox Name="Input" Text="{Binding Text}" IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="{Binding Label}" />
           <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" Command="{Binding Browse}" IsEnabled="{Binding IsEnabled}"
                   ToolTip.Tip="{Binding BrowseTooltip}" AutomationProperties.Name="{Binding BrowseTooltip}">
             <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
@@ -75,8 +75,8 @@
     </DataTemplate>
     <DataTemplate DataType="dlg:ChoiceField">
       <StackPanel IsVisible="{Binding IsVisible}">
-        <TextBlock Classes="label" Text="{Binding Label}" />
-        <ComboBox ItemsSource="{Binding Items}" SelectedItem="{Binding Selected}" HorizontalAlignment="Stretch"
+        <Label Classes="field" Content="{Binding Label}" Target="{Binding #Input}" />
+        <ComboBox Name="Input" ItemsSource="{Binding Items}" SelectedItem="{Binding Selected}" HorizontalAlignment="Stretch"
                   IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="{Binding Label}" />
         <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
                    IsVisible="{Binding HintOrError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />

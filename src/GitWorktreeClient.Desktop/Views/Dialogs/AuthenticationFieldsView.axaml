@@ -6,9 +6,6 @@
              x:DataType="settings:AuthenticationFieldsViewModel">
   <!-- The authentication fields of one remote (Repository settings; the clone dialog embeds this view too).
        Access keys used here: Alt+T (Authentication), Alt+S (SSH or Plink client), Alt+P (Private key file). -->
-  <UserControl.Styles>
-    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Views/Dialogs/SettingsStyles.axaml" />
-  </UserControl.Styles>
   <StackPanel Spacing="14">
     <StackPanel>
       <Label Classes="field" Content="Au_thentication" Target="{Binding #ModeBox}" />

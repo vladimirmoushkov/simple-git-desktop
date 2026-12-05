@@ -5,9 +5,6 @@
              x:Class="GitWorktreeClient.Desktop.Views.Dialogs.IdentitiesDialogView"
              x:DataType="settings:IdentitiesDialog">
   <!-- Commit identities. Access keys: P Profiles list, A Add, E Edit, R Remove. Double-click or Enter on a row edits it. -->
-  <UserControl.Styles>
-    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Views/Dialogs/SettingsStyles.axaml" />
-  </UserControl.Styles>
   <StackPanel Spacing="14">
     <StackPanel>
       <Label Classes="field" Content="_Profiles" Target="{Binding #Profiles}" />
@@ -42,13 +39,13 @@
         </ItemsControl.ItemsPanel>
         <ItemsControl.ItemTemplate>
           <DataTemplate x:DataType="settings:DetectedIdentity">
-            <Border Classes="detection">
+            <Border Classes="detection card-row">
               <Grid ColumnDefinitions="*,Auto">
                 <StackPanel Spacing="1" VerticalAlignment="Center">
                   <TextBlock Text="{Binding Caption}" TextTrimming="CharacterEllipsis" />
                   <TextBlock Text="{Binding Source}" Classes="secondary" />
                 </StackPanel>
-                <Button Grid.Column="1" Content="Add" Margin="8,0,0,0" VerticalAlignment="Center" Click="OnAddSuggestion"
+                <Button Grid.Column="1" Classes="row-actions" Content="Add" Margin="8,0,0,0" VerticalAlignment="Center" Click="OnAddSuggestion"
                         ToolTip.Tip="Save this identity as a profile" AutomationProperties.Name="{Binding Caption, StringFormat='Add {0}'}" />
               </Grid>
             </Border>

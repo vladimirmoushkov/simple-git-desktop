@@ -1,6 +1,12 @@
 using System.Diagnostics;
 using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Documents;
 using Avalonia.Headless;
+using Avalonia.Layout;
+using Avalonia.Markup.Xaml;
+using Avalonia.Markup.Xaml.MarkupExtensions;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -76,9 +82,71 @@ internal static class ShotRunner
                 window.Close();
                 Pump(() => false, 20);
             }
+            written += WriteIconSheet(directory, theme);
         }
         Console.WriteLine($"{written} screenshots in {clock.Elapsed.TotalSeconds:0.0} s");
         return 0;
+    }
+
+    /// <summary>
+    /// Contact sheet of every icon in Theme/Icons.axaml at 16 px and 32 px with its key, drawn by the shared
+    /// <see cref="Controls.Icon"/> control (stroked, 2 grid units, round caps), at scale 1.0 and 2.0.
+    /// </summary>
+    private static int WriteIconSheet(string directory, string theme)
+    {
+        var icons = (ResourceDictionary)AvaloniaXamlLoader.Load(new Uri("avares://GitWorktreeClient.Desktop/Theme/Icons.axaml"));
+        var names = icons.Keys.OfType<string>().Where(key => icons[key] is Geometry).OrderBy(key => key, StringComparer.Ordinal).ToArray();
+        var panel = new WrapPanel { Margin = new Thickness(16) };
+        foreach (var name in names)
+        {
+            var geometry = (Geometry)icons[name]!;
+            var tile = new Border
+            {
+                Width = 148, Height = 76, Margin = new Thickness(0, 0, 8, 8), CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1), Padding = new Thickness(10, 8),
+                [!Border.BorderBrushProperty] = new DynamicResourceExtension("GwcLine"),
+                [!Border.BackgroundProperty] = new DynamicResourceExtension("GwcSurfaceBg"),
+                Child = new StackPanel
+                {
+                    Spacing = 6,
+                    Children =
+                    {
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal, Spacing = 14,
+                            Children =
+                            {
+                                new Controls.Icon { Data = geometry, Size = 16, VerticalAlignment = VerticalAlignment.Center },
+                                new Controls.Icon { Data = geometry, Size = 32, VerticalAlignment = VerticalAlignment.Center }
+                            }
+                        },
+                        new TextBlock { Text = name.StartsWith("Icon", StringComparison.Ordinal) ? name[4..] : name, FontSize = 11 }
+                    }
+                }
+            };
+            panel.Children.Add(tile);
+        }
+        var window = new Window
+        {
+            Width = 1300, Height = 16 + (names.Length + 7) / 8 * 84 + 24, Content = panel,
+            [!Window.BackgroundProperty] = new DynamicResourceExtension("GwcPanelBg"),
+            [!TextElement.ForegroundProperty] = new DynamicResourceExtension("GwcText"),
+            [!TextElement.FontFamilyProperty] = new DynamicResourceExtension("GwcUiFont")
+        };
+        window.Show();
+        var count = 0;
+        foreach (var scale in new[] { 1.0, 2.0 })
+        {
+            window.SetRenderScaling(scale);
+            Pump(() => false, 80);
+            using var bitmap = window.CaptureRenderedFrame() ?? throw new InvalidOperationException("No frame was rendered.");
+            var file = Path.Combine(directory, $"icons-{theme}@{scale:0.0}x.png");
+            bitmap.Save(file);
+            Console.WriteLine($"{file} ({names.Length} icons)");
+            count++;
+        }
+        window.Close();
+        return count;
     }
 
     private static void WaitForTokens(ComparisonDocument? document)

@@ -12,10 +12,11 @@ public sealed partial class GitRepository
     {
         try
         {
-            if (_git.StandardAttributesDirectories() == null)
+            if (_git.StandardAttributeFiles() == null)
                 return null;
 
-            using var repo = new Repository(checkout.CommandDirectory);
+            using var lease = _handles.Open(checkout.CommandDirectory, checkout);
+            var repo = lease.Repository;
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.GetValueOrDefault("log.showSignature", false))
                 return null;
 
@@ -56,10 +57,11 @@ public sealed partial class GitRepository
     {
         try
         {
-            if (_git.StandardAttributesDirectories() == null)
+            if (_git.StandardAttributeFiles() == null)
                 return null;
 
-            using var repo = new Repository(checkout.CommandDirectory);
+            using var lease = _handles.Open(checkout.CommandDirectory, checkout);
+            var repo = lease.Repository;
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.Get<string>("diff.orderFile") != null ||
                 repo.Config.GetValueOrDefault("diff.relative", false) || !TryGetCommitTrees(repo, id, parent, out var before, out var after))
                 return null;
@@ -101,10 +103,12 @@ public sealed partial class GitRepository
             if (request.Parent != null)
                 EnsureObjectId(request.Parent);
 
-            if (_git.StandardAttributesDirectories() is not { } systemDirectories)
+            if (_git.StandardAttributeFiles() is not { } systemFiles ||
+                _indexes.Read(Path.Combine(checkout.GitDirectory, "index")) is not { } index)
                 return null;
 
-            using var repo = new Repository(checkout.CommandDirectory);
+            using var lease = _handles.Open(checkout.CommandDirectory, checkout);
+            var repo = lease.Repository;
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.Get<string>("core.attributesfile") != null ||
                 repo.Config.Get<int>("diff.interhunkcontext")?.Value > 0 || repo.Config.Get<string>("core.bigfilethreshold") != null ||
                 !TryGetCommitTrees(repo, request.Commit!, request.Parent, out var before, out var after))
@@ -112,7 +116,7 @@ public sealed partial class GitRepository
 
             var path = Path.GetFullPath(Path.Combine(request.Directory, request.Path));
             if (Path.GetRelativePath(request.Directory, path).Replace('\\', '/') != request.Path ||
-                !HasSimpleAttributes(repo.Index, repo, checkout, new FileInfo(path), systemDirectories) ||
+                !HasSimpleAttributes(index, repo, checkout, new FileInfo(path), systemFiles) ||
                 !IsPlainCommitText(before?[request.Path]) || !IsPlainCommitText(after[request.Path]))
                 return null;
 
@@ -134,7 +138,7 @@ public sealed partial class GitRepository
     }
 
     private static bool CanReadCommitObjects(Repository repo, RepositoryLocation checkout) =>
-        SamePreviewPath(repo.Info.Path, checkout.GitDirectory) && repo.Info.IsBare == checkout.IsBare &&
+        PathText.Same(repo.Info.Path, checkout.GitDirectory, PathText.For(repo)) && repo.Info.IsBare == checkout.IsBare &&
         !repo.Info.IsShallow && !File.Exists(Path.Combine(checkout.CommonDirectory, "info", "grafts")) &&
         !repo.Refs.FromGlob("refs/replace/*").Any();
 

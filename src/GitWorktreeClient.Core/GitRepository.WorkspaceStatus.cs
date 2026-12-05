@@ -16,7 +16,7 @@ public sealed partial class GitRepository
     {
         try
         {
-            if (_git.StandardAttributesDirectories() == null)
+            if (_git.StandardAttributeFiles() == null)
                 return null;
             var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
             var gitDirectory = Path.Combine(directory, ".git");
@@ -26,10 +26,13 @@ public sealed partial class GitRepository
                 File.GetAttributes(gitDirectory).HasFlag(FileAttributes.ReparsePoint))
                 return null;
 
-            using var repo = new Repository(directory);
-            return !repo.Info.IsBare && SamePreviewPath(repo.Info.WorkingDirectory, directory) &&
-                SamePreviewPath(repo.Info.Path, gitDirectory) && repo.Config.Get<string>("core.worktree") == null
-                ? new RepositoryLocation(gitDirectory, gitDirectory, directory, false)
+            var candidate = new RepositoryLocation(gitDirectory, gitDirectory, directory, false);
+            using var lease = _handles.Open(directory, candidate);
+            var repo = lease.Repository;
+            var paths = PathText.For(repo);
+            return !repo.Info.IsBare && PathText.Same(repo.Info.WorkingDirectory, directory, paths) &&
+                PathText.Same(repo.Info.Path, gitDirectory, paths) && repo.Config.Get<string>("core.worktree") == null
+                ? candidate
                 : null;
         }
         catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
@@ -77,7 +80,7 @@ public sealed partial class GitRepository
     {
         try
         {
-            if (_git.StandardAttributesDirectories() is not { } systemDirectories ||
+            if (_git.StandardAttributeFiles() is not { } systemFiles ||
                 Operation(checkout.GitDirectory) != null)
                 return null;
 
@@ -88,12 +91,14 @@ public sealed partial class GitRepository
                 !HasSimpleIndex(index) || IndexStamp(indexPath) != indexStamp)
                 return null;
 
-            using var repo = new Repository(directory);
+            using var lease = _handles.Open(directory, checkout);
+            var repo = lease.Repository;
+            var paths = PathText.For(repo);
             if (repo.Info.IsBare || repo.Info.IsHeadUnborn || repo.Info.IsShallow ||
-                !SamePreviewPath(repo.Info.WorkingDirectory, directory) ||
-                !SamePreviewPath(repo.Info.Path, checkout.GitDirectory) ||
+                !PathText.Same(repo.Info.WorkingDirectory, directory, paths) ||
+                !PathText.Same(repo.Info.Path, checkout.GitDirectory, paths) ||
                 !SupportsWorkspaceStatus(repo.Config) ||
-                !SupportsWorkspaceAttributes(repo, checkout, index, systemDirectories, token))
+                !SupportsWorkspaceAttributes(repo, checkout, index, systemFiles, token))
                 return null;
 
             var head = repo.Head;
@@ -148,7 +153,7 @@ public sealed partial class GitRepository
 
     private static bool IsNativeWorkspaceReadError(Exception error) =>
         error is LibGit2SharpException or IOException or UnauthorizedAccessException or NotSupportedException or
-            DllNotFoundException or TypeInitializationException or BadImageFormatException or ArgumentException;
+            DllNotFoundException or TypeInitializationException or BadImageFormatException or ArgumentException or ObjectDisposedException;
 
     private static (long Length, DateTime WriteTime)? IndexStamp(string path)
     {
@@ -177,9 +182,9 @@ public sealed partial class GitRepository
                              !entry.Key.StartsWith("filter.lfs.", StringComparison.OrdinalIgnoreCase));
 
     private static bool SupportsWorkspaceAttributes(Repository repo, RepositoryLocation checkout, GitIndexFile index,
-        IReadOnlyList<string> systemDirectories, CancellationToken token)
+        IReadOnlyList<string> systemFiles, CancellationToken token)
     {
-        foreach (var attrs in SharedAttributeFiles(checkout, systemDirectories))
+        foreach (var attrs in SharedAttributeFiles(checkout, systemFiles))
             if (!HasSimpleAttributes(attrs, name: null))
                 return false;
 

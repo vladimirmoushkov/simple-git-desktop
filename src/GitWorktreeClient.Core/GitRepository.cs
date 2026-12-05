@@ -9,6 +9,8 @@ public sealed partial class GitRepository
     private readonly GitProcess _git;
     private readonly IndexCache _indexes = new();
     private readonly RouteSelector _statusRoutes = new(GitReadOptions.DefaultNativeFastEnoughMs);
+    private readonly NativeRepositoryPool _handles;
+    private readonly GitHelperPool _helpers;
 
     /// <summary>Read strategy switches (internal: benchmark and equivalence tests force single routes).</summary>
     internal GitReadOptions ReadOptions { get; } = new();
@@ -20,7 +22,12 @@ public sealed partial class GitRepository
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable))
             throw new FileNotFoundException("Choose the absolute path to the Git for Windows executable.", executable);
         _git = new GitProcess(executable, environment);
+        _handles = new NativeRepositoryPool(SharedConfigFiles);
+        _helpers = new GitHelperPool(_git, SharedConfigFiles);
     }
+
+    private IReadOnlyList<string> SharedConfigFiles() => _git.Locations.Current is { } locations
+        ? [.. locations.ConfigGlobal, locations.ConfigSystem ?? ""] : [];
 
     public static string? FindGit() => GitProcess.ExistingExecutables().FirstOrDefault();
     public static IReadOnlyList<string> FindGitExecutables() => GitProcess.ExistingExecutables().ToArray();
@@ -424,6 +431,9 @@ public sealed partial class GitRepository
     {
         var gate = _writes.GetOrAdd(repository.CommonDirectory, static _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(token).ConfigureAwait(false);
+        // Long-lived readers keep pack files and Git directories open; Windows cannot delete or move open
+        // files, so a write (and the automatic maintenance it may start) never runs alongside them.
+        ReleaseReaders(repository);
         try { await action().ConfigureAwait(false); }
         finally { gate.Release(); }
     }

@@ -13,7 +13,7 @@ public sealed partial class GitRepository
     {
         try
         {
-            if (_git.StandardAttributesDirectories() is not { } systemDirectories ||
+            if (_git.StandardAttributeFiles() is not { } systemFiles ||
                 !TryGetWorkingFile(request, out var file))
                 return null;
 
@@ -23,18 +23,21 @@ public sealed partial class GitRepository
             var indexWrite = File.GetLastWriteTimeUtc(indexPath);
             token.ThrowIfCancellationRequested();
 
-            using var repo = new Repository(checkout.WorktreePath!);
-            if (!SamePreviewPath(repo.Info.WorkingDirectory, checkout.WorktreePath!) ||
-                !SamePreviewPath(repo.Info.Path, checkout.GitDirectory) ||
+            using var lease = _handles.Open(checkout.WorktreePath!, checkout);
+            var repo = lease.Repository;
+            var paths = PathText.For(repo);
+            if (!PathText.Same(repo.Info.WorkingDirectory, checkout.WorktreePath!, paths) ||
+                !PathText.Same(repo.Info.Path, checkout.GitDirectory, paths) ||
                 repo.Config.Get<string>("core.attributesfile") != null ||
                 repo.Config.Get<int>("diff.interhunkcontext")?.Value > 0 ||
                 repo.Config.Get<string>("core.bigfilethreshold") != null)
                 return null;
 
-            var index = repo.Index;
-            if (index[request.Path] is not { Mode: Mode.NonExecutableFile, StageLevel: StageLevel.Staged, AssumeUnchanged: false } entry ||
-                repo.Lookup<Blob>(entry.Id) is not { Size: <= SmallWorkingFileLimit, IsBinary: false } blob ||
-                !HasSimpleAttributes(index, repo, checkout, file, systemDirectories) ||
+            // The parsed index is current (checked by size and write time); a reused handle's Index object may not be.
+            if (_indexes.Read(indexPath) is not { } index || index.Extensions.Contains("link") || index.Extensions.Contains("sdir") ||
+                index.Find(request.Path) is not { Mode: 0x81A4, AssumeValid: false, SkipWorktree: false, IntentToAdd: false } entry ||
+                repo.Lookup<Blob>(entry.ObjectId) is not { Size: <= SmallWorkingFileLimit, IsBinary: false } blob ||
+                !HasSimpleAttributes(index, repo, checkout, file, systemFiles) ||
                 !IsSmallText(file.OpenRead()) || !IsSmallText(blob.GetContentStream()))
                 return null;
 
@@ -92,10 +95,10 @@ public sealed partial class GitRepository
         }
     }
 
-    private static bool HasSimpleAttributes(LibGit2Sharp.Index index, Repository repo, RepositoryLocation checkout,
-        FileInfo file, IReadOnlyList<string> systemDirectories)
+    private static bool HasSimpleAttributes(GitIndexFile index, Repository repo, RepositoryLocation checkout,
+        FileInfo file, IReadOnlyList<string> systemFiles)
     {
-        foreach (var attributes in SharedAttributeFiles(checkout, systemDirectories))
+        foreach (var attributes in SharedAttributeFiles(checkout, systemFiles))
             if (!HasSimpleAttributes(attributes, file.Name))
                 return false;
 
@@ -107,20 +110,20 @@ public sealed partial class GitRepository
             var path = Path.Combine(parent.FullName, ".gitattributes");
             var indexPath = Path.GetRelativePath(root, path).Replace('\\', '/');
             if (!HasSimpleAttributes(path, file.Name) ||
-                !File.Exists(path) && index[indexPath] is { } attributes &&
-                (repo.Lookup<Blob>(attributes.Id) is not { Size: <= SmallWorkingFileLimit, IsBinary: false } source ||
+                !File.Exists(path) && index.AttributesEntry(indexPath) is { } attributes &&
+                (repo.Lookup<Blob>(attributes.ObjectId) is not { Size: <= SmallWorkingFileLimit, IsBinary: false } source ||
                  !HasSimpleAttributes(new StreamReader(source.GetContentStream(), PreviewEncoding), file.Name)))
                 return false;
-            if (SamePreviewPath(parent.FullName, root))
+            if (PathText.Same(parent.FullName, root, PathText.For(repo)))
                 return true;
         }
         return false;
     }
 
-    private static IEnumerable<string> SharedAttributeFiles(RepositoryLocation checkout, IReadOnlyList<string> systemDirectories)
+    private static IEnumerable<string> SharedAttributeFiles(RepositoryLocation checkout, IReadOnlyList<string> systemFiles)
     {
-        foreach (var directory in systemDirectories)
-            yield return Path.Combine(directory, "gitattributes");
+        foreach (var file in systemFiles)
+            yield return file;
         yield return Path.Combine(checkout.CommonDirectory, "info", "attributes");
         if (!SamePreviewPath(checkout.CommonDirectory, checkout.GitDirectory))
             yield return Path.Combine(checkout.GitDirectory, "info", "attributes");
@@ -161,7 +164,6 @@ public sealed partial class GitRepository
         return true;
     }
 
-    private static bool SamePreviewPath(string left, string right) =>
-        string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
-            Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)), StringComparison.OrdinalIgnoreCase);
+    /// <summary>Path equality without a repository at hand: the platform's default case rule.</summary>
+    private static bool SamePreviewPath(string left, string right) => PathText.Same(left, right, PathText.Default);
 }

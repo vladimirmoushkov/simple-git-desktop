@@ -13,11 +13,68 @@ public sealed partial class GitRepository
         Commit commit, string? parent, CancellationToken token = default)
     {
         ValidateCommitParent(commit, parent);
-        if (commit.Id.Length == 40 &&
+        var route = ReadOptions.CommitFiles == ReadRoute.Auto ? CommitFilesRoute(repository) : ReadOptions.CommitFiles;
+        if (route == ReadRoute.Native && commit.Id.Length == 40 &&
             await Task.Run(() => TryListPlainCommitFiles(repository, commit.Id, parent, token), token)
                 .ConfigureAwait(false) is { } filesFromTree)
             return filesFromTree;
+        if (route is ReadRoute.Native or ReadRoute.Helper &&
+            await TryListCommitFilesWithHelperAsync(repository, commit.Id, parent, token).ConfigureAwait(false) is { } filesFromHelper)
+            return filesFromHelper;
 
+        return await ListCommitFilesWithProcessAsync(repository, commit, parent, token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A running diff-tree helper answers in a few milliseconds on any repository size. Without one, small
+    /// repositories are answered in-process (libgit2's tree comparison grows with the tree, not the change),
+    /// and larger ones start the helper, which costs one process start like the command line and makes the
+    /// following selections cheap.
+    /// </summary>
+    private ReadRoute CommitFilesRoute(RepositoryLocation repository)
+    {
+        if (_helpers.IsWarm<DiffTreeHelper>(repository))
+            return ReadRoute.Helper;
+        var index = repository.WorktreePath == null ? null : GitIndexFile.ReadHeader(Path.Combine(repository.GitDirectory, "index"));
+        return index is { } header && header.Count <= ReadOptions.NativeStatusEntryLimit ? ReadRoute.Native : ReadRoute.Helper;
+    }
+
+    internal async Task<IReadOnlyList<CommitFile>?> TryListCommitFilesWithHelperAsync(RepositoryLocation repository,
+        string commit, string? parent, CancellationToken token)
+    {
+        // `git diff A B` (porcelain, used by the command route for a parent) differs from diff-tree only
+        // through these settings and submodule ignore rules; leave those cases to the command line.
+        if (parent != null && !PorcelainDiffMatchesPlumbing(repository))
+            return null;
+        var (answered, changes) = await _helpers.TryUseAsync<DiffTreeHelper, IReadOnlyList<DiffTreeHelper.RawChange>>(repository,
+            (helper, limit) => helper.ChangesAsync(commit.ToLowerInvariant(), parent?.ToLowerInvariant(), limit), token).ConfigureAwait(false);
+        if (!answered || parent != null && changes.Any(change => change.SourceMode == "160000" || change.TargetMode == "160000"))
+            return null;
+        return changes.Select(change => new CommitFile(change.Path, change.OldPath, change.Status)).ToArray();
+    }
+
+    private bool PorcelainDiffMatchesPlumbing(RepositoryLocation repository)
+    {
+        try
+        {
+            if (_git.StandardAttributeFiles() == null)
+                return false;
+            using var lease = _handles.Open(repository.CommandDirectory, repository);
+            var config = lease.Repository.Config;
+            return config.Get<string>("diff.relative") == null && config.Get<string>("diff.orderFile") == null &&
+                   config.Get<string>("diff.ignoreSubmodules") == null && config.Get<string>("diff.external") == null &&
+                   !config.Any(entry => entry.Key.StartsWith("submodule.", StringComparison.OrdinalIgnoreCase) &&
+                                        entry.Key.EndsWith(".ignore", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
+        {
+            return false;
+        }
+    }
+
+    internal async Task<IReadOnlyList<CommitFile>> ListCommitFilesWithProcessAsync(RepositoryLocation repository,
+        Commit commit, string? parent, CancellationToken token)
+    {
         var args = parent == null
             ? new[] { "diff-tree", "--root", "--no-commit-id", "-r", "--name-status", "-z", "-M", "-l500",
                 commit.Id, "--" }
@@ -108,6 +165,10 @@ public sealed partial class GitRepository
             return null;
 
         var objectSpec = $"{revision}:{path}";
+        if (ReadOptions.ObjectContent != ReadRoute.Command && request.Directory == Path.GetFullPath(request.Directory) &&
+            await TryReadSourceWithHelperAsync(request, revision, path, objectSpec, token).ConfigureAwait(false) is { } answer)
+            return answer.Source;
+
         var size = await _git.RunAsync(request.Directory, ["cat-file", "-s", objectSpec], token).ConfigureAwait(false);
         if (size.ExitCode != 0 || !long.TryParse(size.Output, CultureInfo.InvariantCulture, out var bytes) ||
             bytes > SyntaxSourceLimit)
@@ -116,6 +177,41 @@ public sealed partial class GitRepository
         var body = await _git.RunAsync(request.Directory, ["cat-file", "blob", objectSpec], token,
             outputLimit: SyntaxSourceLimit + 1).ConfigureAwait(false);
         return body.ExitCode == 0 && !body.Output.Contains('\0') ? body.Output : null;
+    }
+
+    private sealed record SourceAnswer(string? Source);
+
+    /// <summary>
+    /// The same answer as <c>cat-file -s</c> plus <c>cat-file blob</c>, from the long-lived cat-file helper.
+    /// Index paths (":path") are resolved through the parsed index, because a long-lived Git process reads
+    /// the index once; HEAD and object IDs are resolved by Git on every request. Null: use the command line.
+    /// </summary>
+    private async Task<SourceAnswer?> TryReadSourceWithHelperAsync(DiffRequest request, string revision, string path, string objectSpec,
+        CancellationToken token)
+    {
+        if (RepositoryLayout.Locate(request.Directory) is not { } location)
+            return null;
+        var name = objectSpec;
+        if (revision.Length == 0)
+        {
+            if (location.WorktreePath == null || _indexes.Read(Path.Combine(location.GitDirectory, "index")) is not { } index ||
+                index.Extensions.Contains("link") || index.Extensions.Contains("sdir"))
+                return null;
+            if (index.Find(path) is not { } entry)
+                return new SourceAnswer(null);
+            name = entry.ObjectId;
+        }
+
+        var (answered, blob) = await _helpers.TryUseAsync<CatFileHelper, (CatFileHelper.ObjectInfo? Info, byte[]? Content)>(location,
+            (helper, limit) => helper.ReadBlobAsync(name, SyntaxSourceLimit, limit), token).ConfigureAwait(false);
+        if (!answered)
+            return null;
+        if (blob.Content == null)
+            return new SourceAnswer(null);
+        // Decode exactly as Process.StandardOutput does for the command line (UTF-8, byte order marks honoured).
+        using var reader = new StreamReader(new MemoryStream(blob.Content), new UTF8Encoding(false), detectEncodingFromByteOrderMarks: true);
+        var text = await reader.ReadToEndAsync(token).ConfigureAwait(false);
+        return new SourceAnswer(text.Contains('\0') ? null : text);
     }
 
     private async IAsyncEnumerable<PatchLine> StreamPatchAsync(DiffRequest request,

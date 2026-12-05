@@ -29,5 +29,7 @@ internal sealed class GitReadOptions
     public const double DefaultNativeFastEnoughMs = 50;
 
     public ReadRoute Status { get; set; } = ReadRoute.Auto;
+    public ReadRoute CommitFiles { get; set; } = ReadRoute.Auto;
+    public ReadRoute ObjectContent { get; set; } = ReadRoute.Auto;
     public int NativeStatusEntryLimit { get; set; } = DefaultNativeStatusEntryLimit;
 }

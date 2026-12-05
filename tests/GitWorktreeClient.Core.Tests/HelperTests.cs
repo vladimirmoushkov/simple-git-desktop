@@ -1,0 +1,98 @@
+using System.Diagnostics;
+
+namespace GitWorktreeClient.Core.Tests;
+
+public sealed class HelperTests
+{
+    [Fact]
+    public async Task Cancelled_requests_never_leave_bytes_for_the_next_request()
+    {
+        using var sandbox = new Sandbox();
+        var repo = sandbox.Init();
+        var large = new string('L', 1_900_000) + "\n";
+        sandbox.Write(repo, "large.txt", large);
+        sandbox.Write(repo, "small.txt", "small\n");
+        var tip = sandbox.Commit(repo);
+        using var core = await TestEnvironment.CoreAsync(options => options.ObjectContent = ReadRoute.Helper);
+        var location = await core.OpenAsync(repo);
+        var largeRequest = new DiffRequest(repo, "large.txt", null, DiffKind.Commit, tip);
+        var smallRequest = new DiffRequest(repo, "small.txt", null, DiffKind.Commit, tip);
+        Assert.Equal("small\n", await core.ReadDiffSideAsync(smallRequest, old: false));
+
+        var cancellations = 0;
+        for (var round = 0; round < 20; round++)
+        {
+            using var cancel = new CancellationTokenSource();
+            var read = core.ReadDiffSideAsync(largeRequest, old: false, cancel.Token);
+            cancel.CancelAfter(round % 4); // 0..3 ms: before, during and after the response
+            try
+            {
+                Assert.Equal(large, await read);
+            }
+            catch (OperationCanceledException)
+            {
+                cancellations++;
+            }
+            // Whatever happened, the next answer is exactly the next object.
+            Assert.Equal("small\n", await core.ReadDiffSideAsync(smallRequest, old: false));
+        }
+        Assert.True(cancellations > 0, "some requests were cancelled");
+    }
+
+    [Fact]
+    public async Task Helpers_stop_on_close_and_dispose_and_never_lock_the_index()
+    {
+        using var sandbox = new Sandbox();
+        var repo = sandbox.Init();
+        sandbox.Write(repo, "a.txt", "a\n");
+        var tip = sandbox.Commit(repo);
+        var core = await TestEnvironment.CoreAsync();
+        var location = await core.OpenAsync(repo);
+        await core.WarmUpAsync(location);
+        Assert.Equal(2, core.HelpersStarted);
+        var running = Process.GetProcesses().Count(process => SafeName(process) == "git");
+
+        // Helpers run with GIT_OPTIONAL_LOCKS=0 and never write: Git can take the index lock meanwhile.
+        sandbox.Write(repo, "a.txt", "b\n");
+        Sandbox.Run(repo, "add", "a.txt");
+        Assert.False(File.Exists(Path.Combine(repo, ".git", "index.lock")));
+
+        core.CloseRepository(location);
+        Assert.Equal("a\n", await core.ReadDiffSideAsync(new DiffRequest(repo, "a.txt", null, DiffKind.Commit, tip), old: false));
+        Assert.Equal(3, core.HelpersStarted); // restarted on demand after close
+        core.Dispose();
+        await Task.Delay(500);
+        Assert.Equal(0, CountHelpers());
+        _ = running;
+    }
+
+    [Fact]
+    public async Task A_write_through_the_library_releases_helpers_first()
+    {
+        using var sandbox = new Sandbox();
+        var repo = sandbox.Init();
+        sandbox.Write(repo, "a.txt", "a\n");
+        sandbox.Commit(repo);
+        using var core = await TestEnvironment.CoreAsync();
+        var location = await core.OpenAsync(repo);
+        await core.WarmUpAsync(location);
+        Assert.True(CountHelpers() >= 2);
+        var linked = sandbox.Path("linked");
+        await core.AddWorktreeAsync(location, linked, "feature", "main");
+        var worktree = (await core.ListWorktreesAsync(location)).Single(item => item.Branch == "feature");
+        await core.WarmUpAsync(await core.OpenAsync(linked));
+        // Removing a linked worktree works although helpers were running for it.
+        await core.RemoveWorktreeAsync(location, worktree);
+        Assert.False(Directory.Exists(linked));
+    }
+
+    private static int CountHelpers() => HelperRegistryCount();
+
+    private static int HelperRegistryCount() => HelperRegistry.Count;
+
+    private static string SafeName(Process process)
+    {
+        try { return process.ProcessName; }
+        catch (InvalidOperationException) { return ""; }
+    }
+}

@@ -41,10 +41,32 @@ public static class GitProcessObserver
     }
 }
 
-internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<string, string>? environment)
+internal sealed partial class GitProcess
 {
     private static readonly UTF8Encoding GitEncoding = new(false);
-    private readonly Lazy<(string Executable, string UnixBin)?> _localReadClient = new(() => FindLocalReadClient(executable));
+    private readonly string executable;
+    private readonly IReadOnlyDictionary<string, string>? environment;
+    private readonly Lazy<(string Executable, string UnixBin)?> _localReadClient;
+    private readonly GitLocationResolver _locations;
+
+    public GitProcess(string executable, IReadOnlyDictionary<string, string>? environment)
+    {
+        this.executable = executable;
+        this.environment = environment;
+        _localReadClient = new(() => FindLocalReadClient(executable));
+        _locations = new GitLocationResolver(executable, environment, async (directory, args, token) =>
+        {
+            var result = await RunAsync(directory, args, token).ConfigureAwait(false);
+            return result.ExitCode == 0 ? result.Output : null;
+        });
+    }
+
+    public string Executable => executable;
+
+    /// <summary>The real Git binary behind Git for Windows' <c>cmd\git.exe</c> wrapper, and its Unix tools directory.</summary>
+    internal (string Executable, string UnixBin)? LocalClient => _localReadClient.Value;
+
+    internal GitLocationResolver Locations => _locations;
 
     private static (string Executable, string UnixBin)? FindLocalReadClient(string path)
     {
@@ -55,7 +77,7 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
             return null;
 
         var unix = Path.Combine(root, "usr", "bin");
-        foreach (var target in new[] { "ucrt64", "mingw64", "clangarm64", "mingw32" })
+        foreach (var target in GitInstallation.MingwDirectories)
         {
             var native = Path.Combine(root, target, "bin", "git.exe");
             if (File.Exists(native))
@@ -64,13 +86,17 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
         return null;
     }
 
-    public IReadOnlyList<string>? StandardAttributesDirectories()
+    /// <summary>
+    /// The system and global attribute files Git reads, when the native fast paths may run: the selected
+    /// Git's file locations are known (<see cref="GitLocations"/>), libgit2 reads the same configuration
+    /// files, and no environment variable changes what Git reads. Null means "use Git's command line".
+    /// </summary>
+    public IReadOnlyList<string>? StandardAttributeFiles()
     {
-        if (_localReadClient.Value is not { } backend)
-            return null;
         string? Variable(string key) => environment?.GetValueOrDefault(key) ?? Environment.GetEnvironmentVariable(key);
-        if (new[] { "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS",
-            "GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL", "GIT_ATTR_SOURCE", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE" }
+        if (new[] { "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_NOSYSTEM",
+            "GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL", "GIT_ATTR_SOURCE", "GIT_ATTR_NOSYSTEM", "GIT_REPLACE_REF_BASE",
+            "GIT_NO_REPLACE_OBJECTS", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE" }
             .Any(key => !string.IsNullOrEmpty(Variable(key))))
             return null;
         if (int.TryParse(Variable("GIT_CONFIG_COUNT"), out var count))
@@ -86,8 +112,19 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
             }
         }
 
-        return [Path.GetFullPath(Path.Combine(backend.UnixBin, "..", "..", "etc")),
-            Path.GetFullPath(Path.Combine(Path.GetDirectoryName(backend.Executable)!, "..", "etc"))];
+        if (OperatingSystem.IsWindows() && Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData) is { Length: > 0 } programData &&
+            File.Exists(Path.Combine(programData, "Git", "config")))
+            return null; // Read by one implementation and not necessarily the other.
+        if (_locations.Current is not { AttributesSystem: { } system } locations || !LibGit2Search.TryAlign(locations))
+            return null;
+
+        var files = new List<string> { system };
+        if (locations.AttributesGlobal is { } global)
+            files.Add(global);
+        // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
+        if (_localReadClient.Value is { } backend)
+            files.Add(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(backend.Executable)!, "..", "etc", "gitattributes")));
+        return files;
     }
 
     public static IEnumerable<string> ExistingExecutables()
@@ -208,6 +245,10 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
             await error.ConfigureAwait(false);
         }
     }
+
+    /// <summary>Starts a long-lived read-only helper (binary standard streams; never takes optional locks).</summary>
+    public Process StartHelper(string directory, IReadOnlyList<string> args) =>
+        Start(directory, args, readOnly: true, literalPaths: false, interactive: false, redirectInput: true);
 
     private Process Start(string directory, IReadOnlyList<string> args, bool readOnly, bool literalPaths, bool interactive,
         bool redirectInput = false, IReadOnlyDictionary<string, string>? commandEnvironment = null, string? indexFile = null)

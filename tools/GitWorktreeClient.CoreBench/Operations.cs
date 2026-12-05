@@ -148,10 +148,10 @@ internal sealed partial class Operations : IDisposable
                 new Strategy("R32", token => Lines(_before.ReadPreviewDiffLinesAsync(_beforeLocation, Convert(request), token))),
                 new Strategy("current", token => Lines(_after.ReadPreviewDiffLinesAsync(_location, request, token))));
             yield return Op("side", $"old+new source {chosen.Path}",
-                new Strategy("R32", async token => Text([await _before.ReadDiffSideAsync(Convert(request), true, token) ?? "<null>",
+                [new Strategy("R32", async token => Text([await _before.ReadDiffSideAsync(Convert(request), true, token) ?? "<null>",
                     await _before.ReadDiffSideAsync(Convert(request), false, token) ?? "<null>"])),
                 new Strategy("current", async token => Text([await _after.ReadDiffSideAsync(request, true, token) ?? "<null>",
-                    await _after.ReadDiffSideAsync(request, false, token) ?? "<null>"])));
+                    await _after.ReadDiffSideAsync(request, false, token) ?? "<null>"])), .. ExtraSideStrategies(request)]);
         }
 
         if (_worktreeFile != null && _location.WorktreePath != null)

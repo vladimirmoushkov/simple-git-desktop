@@ -2,22 +2,21 @@ using A = GitWorktreeClient.Core;
 
 namespace GitWorktreeClient.CoreBench;
 
-/// <summary>Strategy-specific series (forced native, forced command line, helpers) for the current Core.</summary>
+/// <summary>Strategy-specific series (forced native, helper or command line) for the current Core.</summary>
 internal sealed partial class Operations
 {
-    private A.GitRepository? _forcedNative, _forcedCommand;
+    private readonly Dictionary<A.ReadRoute, A.GitRepository> _forced = [];
 
+    /// <summary>A separate Core instance whose reads all use one route (own handle and helper pools).</summary>
     private A.GitRepository Forced(A.ReadRoute route)
     {
-        if (route == A.ReadRoute.Native)
-            return _forcedNative ??= Configure(new A.GitRepository(_git), route);
-        return _forcedCommand ??= Configure(new A.GitRepository(_git), route);
-
-        static A.GitRepository Configure(A.GitRepository repository, A.ReadRoute route)
-        {
-            repository.ReadOptions.Status = route;
+        if (_forced.TryGetValue(route, out var repository))
             return repository;
-        }
+        repository = new A.GitRepository(_git);
+        repository.ReadOptions.Status = route == A.ReadRoute.Helper ? A.ReadRoute.Command : route;
+        repository.ReadOptions.CommitFiles = route;
+        repository.ReadOptions.ObjectContent = route == A.ReadRoute.Native ? A.ReadRoute.Command : route;
+        return _forced[route] = repository;
     }
 
     private IEnumerable<Strategy> ExtraStatusStrategies()
@@ -30,7 +29,17 @@ internal sealed partial class Operations
 
     private IEnumerable<Strategy> ExtraFileStrategies(A.Commit commit, string? parent)
     {
-        yield break;
+        yield return new Strategy("current: native", async token => Text(await Forced(A.ReadRoute.Native).ListCommitFilesAsync(_location, commit, parent, token)));
+        yield return new Strategy("current: helper", async token => Text(await Forced(A.ReadRoute.Helper).ListCommitFilesAsync(_location, commit, parent, token)));
+        yield return new Strategy("current: new process", async token => Text(await Forced(A.ReadRoute.Command).ListCommitFilesAsync(_location, commit, parent, token)));
+    }
+
+    private IEnumerable<Strategy> ExtraSideStrategies(A.DiffRequest request)
+    {
+        yield return new Strategy("current: helper", async token => Text([await Forced(A.ReadRoute.Helper).ReadDiffSideAsync(request, true, token) ?? "<null>",
+            await Forced(A.ReadRoute.Helper).ReadDiffSideAsync(request, false, token) ?? "<null>"]));
+        yield return new Strategy("current: new process", async token => Text([await Forced(A.ReadRoute.Command).ReadDiffSideAsync(request, true, token) ?? "<null>",
+            await Forced(A.ReadRoute.Command).ReadDiffSideAsync(request, false, token) ?? "<null>"]));
     }
 
     private IEnumerable<Strategy> ExtraInventoryStrategies()
@@ -45,5 +54,8 @@ internal sealed partial class Operations
 
     private void DisposeExtras()
     {
+        foreach (var repository in _forced.Values)
+            repository.Dispose();
+        _after.Dispose();
     }
 }

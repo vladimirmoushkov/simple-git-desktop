@@ -117,6 +117,7 @@ internal sealed class BenchDriver
             PerfTrace.Write("end", w =>
             {
                 w.WriteNumber("exit", exit);
+                w.WriteNumber("stallCount", StallMonitor.StallCount);
                 w.WriteNumber("stalls", StallMonitor.StallCount);
                 w.WriteNumber("worstStallMs", Math.Round(StallMonitor.WorstStallMs, 1));
             });
@@ -160,20 +161,20 @@ internal sealed class BenchDriver
         var firstFile = Presented(h => history.FilesApplied += h, h => history.FilesApplied -= h);
         var firstDiff = Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
         var done = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
-        Inject(id, "history-enter", () => _input!.Click(_window.HistoryTab));
+        Inject(id, "history.enter", () => _input!.Click(_window.HistoryTab));
         PerfTrace.Milestone("ack", id, (await ack.WaitAsync(StepTimeout)).Utc);
         PerfTrace.Milestone("first", id, (await firstRow.WaitAsync(StepTimeout)).Utc, "commit-row");
-        PerfTrace.Milestone("mark", id, (await firstFile.WaitAsync(StepTimeout)).Utc, "first-file");
-        PerfTrace.Milestone("mark", id, (await firstDiff.WaitAsync(StepTimeout)).Utc, "first-diff");
+        PerfTrace.Milestone("mark", id, (await firstFile.WaitAsync(StepTimeout)).Utc, "file");
+        PerfTrace.Milestone("mark", id, (await firstDiff.WaitAsync(StepTimeout)).Utc, "diff");
         PerfTrace.Milestone("done", id, (await done.WaitAsync(StepTimeout)).Utc, "diff-complete");
         await Settle(500);
 
         // Return to Changes: the completed comparison is retained, so its rows are in the tab's frame.
-        await SwitchAndMeasureAsync("changes-return", _window.ChangesTab, _window.ChangesComparison);
+        await SwitchAndMeasureAsync("history.toChanges", _window.ChangesTab, _window.ChangesComparison);
         await Settle(500);
 
         // Re-enter History: completed page, file list and comparison are reused.
-        await SwitchAndMeasureAsync("history-reenter", _window.HistoryTab, pane);
+        await SwitchAndMeasureAsync("history.reenter", _window.HistoryTab, pane);
     }
 
     /// <summary>Tab click → ack (tab and pane switched, presented); first/done when the pane's diff is visible.</summary>
@@ -200,12 +201,12 @@ internal sealed class BenchDriver
     private async Task TabSwitchAsync(int launch)
     {
         // Warm both views once, then alternate.
-        await SwitchAndMeasureAsync("history-enter", _window.HistoryTab, _window.HistoryComparison);
+        await SwitchAndMeasureAsync("history.enter", _window.HistoryTab, _window.HistoryComparison);
         await Settle(400);
         for (var round = 0; round < 10; round++)
         {
             var toHistory = round % 2 == 1;
-            await SwitchAndMeasureAsync(toHistory ? "tab-history" : "tab-changes",
+            await SwitchAndMeasureAsync(toHistory ? "tab.toHistory" : "tab.toChanges",
                 toHistory ? _window.HistoryTab : _window.ChangesTab,
                 toHistory ? _window.HistoryComparison : _window.ChangesComparison);
             await Settle(300);
@@ -218,15 +219,15 @@ internal sealed class BenchDriver
         var changes = _window.Controller.Changes;
         var unstaged = changes.Unstaged.ToArray();
         for (var index = 1; index < Math.Min(unstaged.Length, 11); index++)
-            await SelectFileAsync("changes-file", _window.UnstagedList, unstaged[index], _window.ChangesComparison);
+            await SelectFileAsync("changes.selectFile", _window.UnstagedList, unstaged[index], _window.ChangesComparison);
         if (unstaged.Length > 1)
-            await SelectFileAsync("changes-file", _window.UnstagedList, unstaged[0], _window.ChangesComparison);
+            await SelectFileAsync("changes.selectFile", _window.UnstagedList, unstaged[0], _window.ChangesComparison);
 
-        await SwitchAndMeasureAsync("history-enter", _window.HistoryTab, _window.HistoryComparison);
+        await SwitchAndMeasureAsync("history.enter", _window.HistoryTab, _window.HistoryComparison);
         await Settle(400);
         var files = _window.Controller.History.Files.ToArray();
         for (var index = 1; index < Math.Min(files.Length, 11); index++)
-            await SelectFileAsync("history-file", _window.CommitFiles, files[index], _window.HistoryComparison);
+            await SelectFileAsync("history.selectFile", _window.CommitFiles, files[index], _window.HistoryComparison);
     }
 
     private async Task<double> SelectFileAsync(string name, ListBox list, FileItem item, ComparisonPane pane)
@@ -263,7 +264,7 @@ internal sealed class BenchDriver
 
         PerfTrace.Memory("large-before");
         if (!ReferenceEquals(changes.Selected, large))
-            await SelectFileAsync("large-select", _window.UnstagedList, large, pane);
+            await SelectFileAsync("largeDiff.select", _window.UnstagedList, large, pane);
         else
             PerfTrace.Write("note", w => w.WriteString("text", "large file was auto-selected at launch; select timing is the launch diff"));
         PerfTrace.Memory("large-loaded");
@@ -293,7 +294,7 @@ internal sealed class BenchDriver
             var y = 12 + (jump % 2 == 0 ? half : 0) + random.NextDouble() * (half - 24);
             var id = PerfTrace.NextActionId();
             var moved = Presented(h => diff.ViewportChanged += h, h => diff.ViewportChanged -= h);
-            var start = Inject(id, "thumb-jump", () => _input!.Click(diff, diff.Bounds.Width - 6, y));
+            var start = Inject(id, "largeDiff.thumbJump", () => _input!.Click(diff, diff.Bounds.Width - 6, y));
             var shown = await moved.WaitAsync(StepTimeout);
             PerfTrace.Milestone("ack", id, shown.Utc);
             PerfTrace.Milestone("done", id, shown.Utc);
@@ -311,7 +312,7 @@ internal sealed class BenchDriver
         // Very long lines: horizontal wheel across 10k+ character lines.
         if (longPath != null && all.FirstOrDefault(item => item.Path == longPath) is { } longFile)
         {
-            await SelectFileAsync("long-select", _window.UnstagedList, longFile, pane);
+            await SelectFileAsync("longLines.select", _window.UnstagedList, longFile, pane);
             await ScrollPhaseAsync("long-vertical", diff, 60, () => _input!.Wheel(diff, -1, horizontal: false));
             diff.ScrollTo(0);
             await Settle(100);
@@ -327,7 +328,7 @@ internal sealed class BenchDriver
         var worstBefore = StallMonitor.WorstStallMs;
         sampler.Start();
         var id = PerfTrace.NextActionId();
-        PerfTrace.Action(id, $"scroll-{phase}");
+        PerfTrace.Action(id, $"scroll.{phase}");
         for (var count = 0; count < steps; count++)
         {
             step();

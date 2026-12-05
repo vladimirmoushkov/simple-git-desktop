@@ -161,8 +161,14 @@ internal static class TraceProbes
         };
         window.Controller.Opened += async () =>
         {
-            var (utc, timedOut) = await FrameProbe.NextPresentedAsync(window);
-            PerfTrace.Write("usable", w => w.WriteBoolean("presentTimedOut", timedOut), utc);
+            // Contract: the workspace frame is rendered and an input-priority callback queued after it has run.
+            var (presented, timedOut) = await FrameProbe.NextPresentedAsync(window);
+            var accepted = await Dispatcher.UIThread.InvokeAsync(PerfTrace.UtcNow, DispatcherPriority.Input);
+            PerfTrace.Write("usable", w =>
+            {
+                w.WriteNumber("presentedUtc", Math.Round(presented, 3));
+                w.WriteBoolean("presentTimedOut", timedOut);
+            }, accepted);
             PerfTrace.Memory("usable");
         };
     }

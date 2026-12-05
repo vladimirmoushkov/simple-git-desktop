@@ -22,13 +22,15 @@ public sealed record WorkspaceSession(GitRepository Git, RepositoryLocation Loca
 /// Git, disk and comparison work runs on workers and posts results through <see cref="IUiDispatcher"/>.
 /// Opening and refreshing are latest-request-wins and are reported through <see cref="OperationTracker"/>.
 /// </summary>
-public sealed class WorkspaceController : ObservableObject
+public sealed class WorkspaceController : ObservableObject, IDisposable
 {
     private readonly IUiDispatcher _ui;
     private readonly IGitDiscovery _discovery;
     private readonly Task _settingsLoaded;
     private readonly LatestRequest _open = new();
     private readonly LatestRequest _refresh = new();
+    private readonly LatestRequest _warmUp = new();
+    private readonly List<GitRepository> _retired = [];
     private Task<GitRepository?>? _git;
     private WorkspaceSession? _session;
     private WorkspaceView _view = WorkspaceView.Changes;
@@ -89,6 +91,13 @@ public sealed class WorkspaceController : ObservableObject
     /// </summary>
     public void UseGit(string? path)
     {
+        // The previous instance stops its helpers once nothing uses it (after the reopen, or now without a checkout).
+        if (_git is { } previous)
+            _ = previous.ContinueWith(task =>
+            {
+                if (task.IsCompletedSuccessfully && task.Result is { } old)
+                    _ui.Post(() => Retire(old));
+            }, TaskScheduler.Default);
         _git = Task.Run(() => (path ?? _discovery.FindGit()) is { } found ? new GitRepository(found) : null);
         if (_session is { } session && !_isOpening)
             Open(session.CheckoutPath);
@@ -149,7 +158,9 @@ public sealed class WorkspaceController : ObservableObject
                     if (!ticket.IsCurrent)
                         return;
                     Interlocked.Increment(ref _generation);
+                    var previous = _session;
                     Session = session;
+                    Release(previous, session);
                     IsOpening = false;
                     _opening = null;
                     operation.Complete();
@@ -159,6 +170,7 @@ public sealed class WorkspaceController : ObservableObject
                         History.Enter();
                     Opened?.Invoke();
                     Settings.RememberRecent(location, main);
+                    WarmUp(session);
                 });
             }
             catch (OperationCanceledException) { }
@@ -258,9 +270,81 @@ public sealed class WorkspaceController : ObservableObject
             return;
         Interlocked.Increment(ref _generation);
         History.Reset();
+        var closed = _session;
         Session = null;
+        Release(closed, null);
         Changes.Load([], [], selectFirst: false, replaced: true);
         Changes.ShowWelcomeState();
+    }
+
+    // ------------------------------------------------------------------ Core lifetime
+
+    /// <summary>
+    /// After a checkout opens: at idle, Core starts the History helpers (<see cref="GitRepository.WarmUpAsync"/>) so the
+    /// first History selection is cheap. Optional and idempotent; a newer open cancels it.
+    /// </summary>
+    private void WarmUp(WorkspaceSession session)
+    {
+        var ticket = _warmUp.Begin();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1.5), Time, ticket.Token).ConfigureAwait(false);
+                await session.Git.WarmUpAsync(session.Location, ticket.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException || OperationTracker.IsReportable(ex)) { }
+        }, ticket.Token);
+    }
+
+    /// <summary>
+    /// The UI left <paramref name="previous"/>: when <paramref name="next"/> is another repository (or nothing), Core
+    /// stops that repository's helpers and closes its handles (<see cref="GitRepository.CloseRepository"/>); another
+    /// worktree of the same repository keeps them. A Git instance replaced in Settings is disposed. Off the UI thread.
+    /// </summary>
+    private void Release(WorkspaceSession? previous, WorkspaceSession? next)
+    {
+        if (previous == null)
+            return;
+        if (next != null && ReferenceEquals(previous.Git, next.Git) &&
+            PathKeys.Same(previous.Location.CommonDirectory, next.Location.CommonDirectory))
+            return;
+        if (next == null || ReferenceEquals(previous.Git, next.Git))
+            _ = Task.Run(() => previous.Git.CloseRepository(previous.Location));
+        DisposeRetired(next?.Git);
+    }
+
+    /// <summary>A Git instance replaced in Settings: disposed now unless the open checkout still uses it.</summary>
+    private void Retire(GitRepository old)
+    {
+        if (!_retired.Contains(old))
+            _retired.Add(old);
+        DisposeRetired(_session?.Git);
+    }
+
+    private void DisposeRetired(GitRepository? inUse)
+    {
+        foreach (var old in _retired.Where(git => !ReferenceEquals(git, inUse)).ToArray())
+        {
+            _retired.Remove(old);
+            _ = Task.Run(old.Dispose);
+        }
+    }
+
+    /// <summary>The app exits: pending work is cancelled and every Git instance stops its helpers and closes its handles.</summary>
+    public void Dispose()
+    {
+        _open.Cancel();
+        _refresh.Cancel();
+        _warmUp.Cancel();
+        var instances = _retired.ToList();
+        _retired.Clear();
+        if (_git is { IsCompletedSuccessfully: true, Result: { } current })
+            instances.Add(current);
+        if (_session?.Git is { } open)
+            instances.Add(open);
+        foreach (var git in instances.Distinct())
+            git.Dispose();
     }
 
     public void SetView(WorkspaceView view)

@@ -18,11 +18,7 @@ public sealed class SettingsAuthenticationChoice(AuthenticationFormField field) 
 
     public GitAuthentication? Authentication => Field.Authentication;
 
-    /// <summary>
-    /// The settings area's rules for this OS (<see cref="AuthenticationRules.Problem"/>), paths checked again on a
-    /// worker. Not Core's <c>Validate</c>, which refuses SSH clients without <c>.exe</c> on macOS and Linux; the clone
-    /// itself goes through <see cref="SettingsFeature.Route"/> there.
-    /// </summary>
+    /// <summary>The settings area's rules for this OS (<see cref="AuthenticationRules.Problem"/>), paths checked again on a worker.</summary>
     public Task<string?> CheckAsync(string url, CancellationToken token)
     {
         Field.Fields.Url = url;

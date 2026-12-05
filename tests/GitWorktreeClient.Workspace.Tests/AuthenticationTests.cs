@@ -107,12 +107,15 @@ public sealed class AuthenticationTests
     public void Ssh_urls(string url, bool ssh) => Assert.Equal(ssh, RemoteUrls.IsSsh(url));
 
     [Fact]
-    public void Core_runs_every_mode_on_windows_and_this_layer_runs_ssh_modes_elsewhere()
+    public void Core_runs_every_mode_itself_except_Pageant_outside_Windows()
     {
+        // Integration: Core on main accepts SSH clients without .exe outside Windows, so the OpenSSH modes no longer need
+        // this layer's own environment there (they did when the settings area was written).
         Assert.True(AuthenticationRules.CoreSupports(new GitAuthentication(GitAuthenticationKind.Pageant, Plink), OsFamily.Windows));
         Assert.True(AuthenticationRules.CoreSupports(new GitAuthentication(GitAuthenticationKind.HttpsGcm), OsFamily.Linux));
-        Assert.False(AuthenticationRules.CoreSupports(new GitAuthentication(GitAuthenticationKind.OpenSshKey, "/usr/bin/ssh", "/k"), OsFamily.Linux));
-        Assert.False(AuthenticationRules.CoreSupports(new GitAuthentication(GitAuthenticationKind.OpenSshAgent, "/usr/bin/ssh"), OsFamily.MacOS));
+        Assert.True(AuthenticationRules.CoreSupports(new GitAuthentication(GitAuthenticationKind.OpenSshKey, "/usr/bin/ssh", "/k"), OsFamily.Linux));
+        Assert.True(AuthenticationRules.CoreSupports(new GitAuthentication(GitAuthenticationKind.OpenSshAgent, "/usr/bin/ssh"), OsFamily.MacOS));
+        Assert.False(AuthenticationRules.CoreSupports(new GitAuthentication(GitAuthenticationKind.Pageant, "/usr/bin/plink"), OsFamily.Linux));
     }
 
     // ------------------------------------------------------------------ persistence

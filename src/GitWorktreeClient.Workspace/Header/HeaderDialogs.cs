@@ -18,8 +18,8 @@ public interface IAuthenticationChoice
 
     /// <summary>
     /// Checks the choice against <paramref name="url"/> before the clone starts (on a worker); the first problem, or
-    /// null. By default Core's <see cref="GitAuthentication.Validate"/>; the settings area applies its per-OS rules
-    /// instead (Core accepts only <c>.exe</c> SSH clients, which is wrong on macOS and Linux).
+    /// null. By default Core's <see cref="GitAuthentication.Validate"/>; the settings area applies its own per-OS rules
+    /// (which also check the paths and say which client is missing).
     /// </summary>
     async Task<string?> CheckAsync(string url, CancellationToken token)
     {

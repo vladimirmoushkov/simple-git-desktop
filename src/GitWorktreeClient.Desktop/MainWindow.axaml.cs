@@ -71,6 +71,8 @@ public sealed partial class MainWindow : Window, ICommandHost
         };
         PositionChanged += (_, _) => RememberNormalBounds();
         Closing += OnClosing;
+        // Core's Git instances stop their helper processes and close their handles (drafts are written first).
+        Closed += (_, _) => Shell.Shutdown();
         Activated += (_, _) => Shell.WindowActivated();
         Deactivated += (_, _) => Shell.WindowDeactivated();
         Shell.Workspace.Opened += SchedulePrewarm;

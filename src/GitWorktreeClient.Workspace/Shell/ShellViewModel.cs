@@ -247,6 +247,17 @@ public sealed class ShellViewModel : ObservableObject
         }), null, TimeSpan.FromMilliseconds(500), Timeout.InfiniteTimeSpan);
     }
 
+    /// <summary>
+    /// The window is closing for good: drafts are written, and every Git instance stops its helper processes and closes
+    /// its repository handles (Core's <see cref="Core.GitRepository.Dispose"/>).
+    /// </summary>
+    public void Shutdown()
+    {
+        Composer.Drafts.Flush();
+        SettingsFeature.Shutdown();
+        Workspace.Dispose();
+    }
+
     public Task ShowErrorDetailsAsync()
     {
         if (Operations.Error is not { } error)

@@ -105,18 +105,8 @@ public sealed partial class HeaderActions
         }), null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
         try
         {
-            // On macOS and Linux an OpenSSH mode runs through a Git instance of its own (settings area).
-            var route = await Task.Run(() => _settings.Route(git, authentication), operation.Token).ConfigureAwait(true);
-            RepositoryLocation location;
-            try
-            {
-                location = await route.Git.CloneAsync(url, destination, progress, operation.Token, route.Authentication).ConfigureAwait(true);
-            }
-            finally
-            {
-                if (route.UsesOwnEnvironment)
-                    route.Git.Dispose();
-            }
+            // Core runs every saved mode itself (an executable SSH client on every OS since main 116359b).
+            var location = await git.CloneAsync(url, destination, progress, operation.Token, authentication).ConfigureAwait(true);
             if (authentication is { Kind: not GitAuthenticationKind.GitDefaults })
             {
                 // R32: a chosen authentication is saved for origin (or the first remote).

@@ -175,35 +175,21 @@ public static class SyncTransport
         exception.Message.Contains("stale info", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// What a transport runs with. <see cref="Profiles"/> goes to Core's fetch, pull and push, <see cref="Single"/> to
-    /// calls for one remote. On macOS and Linux an OpenSSH mode runs through a Git instance of its own
-    /// (<see cref="SettingsFeature.Route"/>), disposed with the plan.
+    /// What a transport runs with: the session's Git, the saved authentication by remote (<see cref="Profiles"/>, for
+    /// Core's fetch, pull and push) and the one remote's (<see cref="Single"/>). Core runs every saved mode itself
+    /// (main 116359b accepts executable SSH clients on macOS and Linux), so no routed Git instance is needed.
     /// </summary>
     public sealed record Plan(GitRepository Git, IReadOnlyDictionary<string, GitAuthentication> Profiles, GitAuthentication? Single,
-        bool MayPrompt, bool OwnsGit) : IDisposable
+        bool MayPrompt) : IDisposable
     {
-        public void Dispose()
-        {
-            if (OwnsGit)
-                Git.Dispose();
-        }
+        public void Dispose() { }
     }
 
     /// <summary>The saved authentication of the repository for a transport to <paramref name="remote"/> (null: Git's choice).</summary>
-    public static async Task<Plan> PlanAsync(SettingsFeature settings, WorkspaceSession session, string? remote)
+    public static Task<Plan> PlanAsync(SettingsFeature settings, WorkspaceSession session, string? remote)
     {
         var saved = settings.AuthenticationFor(session.Location.CommonDirectory);
         var single = remote != null ? saved.GetValueOrDefault(remote) : null;
-        var mayPrompt = AuthenticationRules.MayPrompt(single, null);
-        if (saved.Values.All(mode => AuthenticationRules.CoreSupports(mode, settings.Os)))
-            return new Plan(session.Git, saved, single, mayPrompt, false);
-        // Core cannot run some saved mode here (OpenSSH on macOS and Linux): the remote's own mode goes through a routed
-        // Git (created on a worker); the others are left out, so Core never applies a mode it cannot run.
-        var route = await Task.Run(() => settings.Route(session.Git, single)).ConfigureAwait(true);
-        var usable = saved.Where(entry => entry.Key != remote && AuthenticationRules.CoreSupports(entry.Value, settings.Os))
-            .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
-        if (!route.UsesOwnEnvironment && single != null)
-            usable[remote!] = single;
-        return new Plan(route.Git, usable, route.Authentication, mayPrompt, route.UsesOwnEnvironment);
+        return Task.FromResult(new Plan(session.Git, saved, single, AuthenticationRules.MayPrompt(single, null)));
     }
 }

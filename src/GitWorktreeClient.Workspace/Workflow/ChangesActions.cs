@@ -79,7 +79,8 @@ public sealed class ChangesActions
         string? tip = null;
         var ok = await WriteAsync(session, "Committing…", async () =>
             {
-                await session.Git.CommitAsync(session.Location, message, identity).ConfigureAwait(false);
+                // Core's tracked commit: a stopped Git's lock files are reported; no Cancel once it runs.
+                await session.Git.CommitAsync(session.Location, message, identity, null, CancellationToken.None).ConfigureAwait(false);
                 tip = await session.Git.ResolveTipAsync(session.Location).ConfigureAwait(false);
             },
             (unstaged, staged) => _changes.Selection.Section == ChangeSection.Unstaged && !_changes.Selection.IsEmpty

@@ -147,13 +147,12 @@ public static class AuthenticationRules
         "'" + (os == OsFamily.Windows ? path.Replace('\\', '/') : path).Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
 
     /// <summary>
-    /// Whether Core can run this mode itself. Core accepts an SSH client only when it ends in <c>.exe</c>, so on macOS
-    /// and Linux the OpenSSH modes run through <see cref="TransportRoute"/> with this layer's environment instead
-    /// (Core change requested: accept any existing executable outside Windows).
+    /// Whether Core can run this mode itself. Core (main 116359b) accepts an executable SSH client on every OS
+    /// (<c>.exe</c> on Windows, an execute permission elsewhere), so every mode goes straight to Core except Pageant
+    /// outside Windows, which Core refuses (only that case still uses <see cref="TransportRoute"/>'s own environment).
     /// </summary>
     public static bool CoreSupports(GitAuthentication? authentication, OsFamily os) =>
-        authentication == null || authentication.Kind is GitAuthenticationKind.GitDefaults or GitAuthenticationKind.HttpsGcm ||
-        os == OsFamily.Windows;
+        authentication is not { Kind: GitAuthenticationKind.Pageant } || os == OsFamily.Windows;
 
     /// <summary>A transport that can open a sign-in prompt or wait for a security-key touch.</summary>
     public static bool MayPrompt(GitAuthentication? authentication, string? url) =>

@@ -16,7 +16,7 @@ namespace GitWorktreeClient.Workspace.Settings;
 /// <list type="bullet">
 /// <item><see cref="OpenInEditorAsync"/>: opens a file in the editor chosen in Settings (Export patch, Open in editor).</item>
 /// <item><see cref="ForgetRepository"/>: clears a removed repository's identity and remote authentication.</item>
-/// <item><see cref="AuthenticationFor(string)"/> / <see cref="Route"/>: the saved mode per remote for fetch, pull, push,
+/// <item><see cref="AuthenticationFor(string)"/>: the saved mode per remote for fetch, pull, push,
 /// rewrite and clone.</item>
 /// <item><see cref="CreateAuthenticationFields"/>: the reusable authentication fields (the clone dialog embeds them).</item>
 /// </list>
@@ -132,13 +132,6 @@ public sealed class SettingsFeature
     public GitAuthentication? AuthenticationFor(string commonDirectory, string remote) =>
         RemoteAuthenticationStore.Get(Settings.Current, commonDirectory, remote);
 
-    /// <summary>
-    /// The Git instance and Core authentication for one remote command (see <see cref="TransportRoute"/>). Call off the
-    /// UI thread when it may create a Git instance (OpenSSH modes on macOS and Linux).
-    /// </summary>
-    public TransportRoute Route(GitRepository session, GitAuthentication? authentication) =>
-        TransportRoute.For(session, GitPath, authentication, Os);
-
     /// <summary>New authentication fields bound to this machine's discovery and the Git in use.</summary>
     public AuthenticationFieldsViewModel CreateAuthenticationFields() =>
         new(Ui, Discovery, () => GitPath) { Files = Files };
@@ -204,6 +197,14 @@ public sealed class SettingsFeature
 
     /// <summary>The repository dialog that is open, if any (tests and shots).</summary>
     public RepositorySettingsDialog? OpenRepositoryDialog => _repositoryDialog is { IsClosed: false } dialog ? dialog : null;
+
+    /// <summary>The app exits: the Git instance this feature made for itself (no checkout open) stops its helpers.</summary>
+    public void Shutdown()
+    {
+        if (_gitInstance is { Git: { IsCompletedSuccessfully: true, Result: { } own } } && !ReferenceEquals(own, Workspace.Session?.Git))
+            own.Dispose();
+        _gitInstance = null;
+    }
 
     /// <summary>Settings changed the Git executable: reopen the checkout with it.</summary>
     internal void UseGit(string? path)

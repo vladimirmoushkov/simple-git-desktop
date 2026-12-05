@@ -1,0 +1,159 @@
+using System.Diagnostics;
+using Avalonia.Controls;
+using Avalonia.Rendering.Composition;
+using Avalonia.Threading;
+using GitWorktreeClient.Workspace.Diagnostics;
+
+namespace GitWorktreeClient.Desktop.Bench;
+
+/// <summary>
+/// "Presented frame" probe. After a UI change, <see cref="NextPresentedAsync"/> asks the compositor for the
+/// next composition batch (<c>Compositor.RequestCompositionBatchCommitAsync</c>) and completes when that batch's
+/// <c>Rendered</c> task completes, i.e. after the render thread drew the frame containing the change and
+/// presented it. The timestamp is taken in the continuation on the render thread.
+/// </summary>
+internal static class FrameProbe
+{
+    public static Task<(double Utc, bool TimedOut)> NextPresentedAsync(TopLevel top, int timeoutMs = 5000)
+    {
+        var completion = new TaskCompletionSource<(double, bool)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var compositor = ElementComposition.GetElementVisual(top)?.Compositor;
+        if (compositor == null)
+        {
+            completion.SetResult((PerfTrace.UtcNow(), true));
+            return completion.Task;
+        }
+        var batch = compositor.RequestCompositionBatchCommitAsync();
+        batch.Rendered.ContinueWith(_ => completion.TrySetResult((PerfTrace.UtcNow(), false)),
+            TaskContinuationOptions.ExecuteSynchronously);
+        _ = Task.Delay(timeoutMs).ContinueWith(_ => completion.TrySetResult((PerfTrace.UtcNow(), true)));
+        return completion.Task;
+    }
+}
+
+/// <summary>
+/// Background heartbeat: posts a no-op to the UI thread at input priority and reports any wait over 50 ms
+/// as a <c>stall</c> event (<c>ms</c>, and <c>at</c> = Unix ms when the post was made).
+/// </summary>
+internal sealed class StallMonitor
+{
+    private static StallMonitor? _current;
+    private volatile bool _running = true;
+    private readonly Thread _thread;
+
+    private StallMonitor()
+    {
+        _thread = new Thread(Run) { IsBackground = true, Name = "Stall monitor" };
+        _thread.Start();
+    }
+
+    public static int StallCount;
+    public static double WorstStallMs;
+
+    public static void Start() => _current ??= new StallMonitor();
+
+    public static void Stop()
+    {
+        if (_current != null)
+            _current._running = false;
+    }
+
+    private void Run()
+    {
+        using var executed = new ManualResetEventSlim(false);
+        while (_running)
+        {
+            executed.Reset();
+            var at = PerfTrace.UtcNow();
+            var posted = Stopwatch.GetTimestamp();
+            Dispatcher.UIThread.Post(() => executed.Set(), DispatcherPriority.Input);
+            executed.Wait();
+            var waited = Stopwatch.GetElapsedTime(posted).TotalMilliseconds;
+            if (waited > 50)
+            {
+                Interlocked.Increment(ref StallCount);
+                if (waited > WorstStallMs)
+                    WorstStallMs = waited;
+                PerfTrace.Write("stall", w =>
+                {
+                    w.WriteNumber("ms", Math.Round(waited, 1));
+                    w.WriteNumber("at", Math.Round(at, 3));
+                });
+            }
+            Thread.Sleep(10);
+        }
+    }
+}
+
+/// <summary>Frame interval statistics from consecutive <c>RequestAnimationFrame</c> callbacks while sampling.</summary>
+internal sealed class FrameSampler(TopLevel top)
+{
+    private readonly List<double> _intervals = [];
+    private long _last;
+    private bool _running;
+
+    public void Start()
+    {
+        _intervals.Clear();
+        _last = 0;
+        _running = true;
+        top.RequestAnimationFrame(Tick);
+    }
+
+    private void Tick(TimeSpan _)
+    {
+        if (!_running)
+            return;
+        var now = Stopwatch.GetTimestamp();
+        if (_last != 0)
+            _intervals.Add(Stopwatch.GetElapsedTime(_last, now).TotalMilliseconds);
+        _last = now;
+        top.RequestAnimationFrame(Tick);
+    }
+
+    public (int Count, double Median, double P95, double Max) Stop()
+    {
+        _running = false;
+        if (_intervals.Count == 0)
+            return (0, 0, 0, 0);
+        var sorted = _intervals.OrderBy(value => value).ToArray();
+        return (sorted.Length, Percentile(sorted, 50), Percentile(sorted, 95), sorted[^1]);
+    }
+
+    /// <summary>Nearest-rank percentile.</summary>
+    public static double Percentile(double[] sorted, double percent)
+    {
+        var rank = (int)Math.Ceiling(percent / 100 * sorted.Length);
+        return sorted[Math.Clamp(rank - 1, 0, sorted.Length - 1)];
+    }
+}
+
+/// <summary>Always-on probes when tracing: first window frame, usable, stalls, memory.</summary>
+internal static class TraceProbes
+{
+    public static void Attach(MainWindow window)
+    {
+        StallMonitor.Start();
+        var shown = false;
+        window.Opened += async (_, _) =>
+        {
+            if (shown)
+                return;
+            shown = true;
+            var opened = PerfTrace.UtcNow();
+            var (utc, timedOut) = await FrameProbe.NextPresentedAsync(window);
+            PerfTrace.Write("window", w =>
+            {
+                w.WriteNumber("openedUtc", Math.Round(opened, 3));
+                w.WriteBoolean("presentTimedOut", timedOut);
+                w.WriteNumber("scaling", window.RenderScaling);
+            }, utc);
+        };
+        window.Controller.Opened += async () =>
+        {
+            var (utc, timedOut) = await FrameProbe.NextPresentedAsync(window);
+            PerfTrace.Write("usable", w => w.WriteBoolean("presentTimedOut", timedOut), utc);
+            PerfTrace.Memory("usable");
+        };
+    }
+}

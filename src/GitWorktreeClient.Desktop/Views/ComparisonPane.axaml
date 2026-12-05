@@ -1,0 +1,56 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             x:Class="GitWorktreeClient.Desktop.Views.ComparisonPane"
+             Background="{DynamicResource GwcSurfaceBg}">
+  <DockPanel>
+    <!-- Header, 40 px: name, directory, counts; layout segments, toggles, change navigation, overflow -->
+    <Grid DockPanel.Dock="Top" Height="40" ColumnDefinitions="*,Auto" Margin="14,0,6,0">
+      <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ClipToBounds="True">
+        <TextBlock Name="FileName" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <TextBlock Name="FileDirectory" Classes="muted" Margin="8,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <TextBlock Name="Additions" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12"
+                   Foreground="{DynamicResource GwcDiffAddedMark}" Margin="14,0,0,0" VerticalAlignment="Center" />
+        <TextBlock Name="Removals" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12"
+                   Foreground="{DynamicResource GwcDiffRemovedMark}" Margin="6,0,0,0" VerticalAlignment="Center" />
+      </StackPanel>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="2">
+        <Border Classes="segments" Margin="0,0,6,0">
+          <StackPanel Orientation="Horizontal">
+            <RadioButton Name="UnifiedLayout" Theme="{StaticResource GwcSegment}" ToolTip.Tip="Unified"
+                         AutomationProperties.Name="Unified layout">
+              <gwc:Icon Data="{StaticResource IconLayoutUnified}" Size="15" />
+            </RadioButton>
+            <RadioButton Name="SplitLayout" Theme="{StaticResource GwcSegment}" IsChecked="True" ToolTip.Tip="Side by side"
+                         AutomationProperties.Name="Side by side layout">
+              <gwc:Icon Data="{StaticResource IconLayoutSplit}" Size="15" />
+            </RadioButton>
+            <RadioButton Name="StackedLayout" Theme="{StaticResource GwcSegment}" ToolTip.Tip="Stacked"
+                         AutomationProperties.Name="Stacked layout">
+              <gwc:Icon Data="{StaticResource IconLayoutStacked}" Size="15" />
+            </RadioButton>
+          </StackPanel>
+        </Border>
+        <ToggleButton Name="IgnoreWhitespace" ToolTip.Tip="Ignore whitespace changes" AutomationProperties.Name="Ignore whitespace changes">
+          <gwc:Icon Data="{StaticResource IconWhitespace}" Size="15" />
+        </ToggleButton>
+        <ToggleButton Name="FullContext" ToolTip.Tip="Show the whole file" AutomationProperties.Name="Show the whole file">
+          <gwc:Icon Data="{StaticResource IconFullContext}" Size="15" />
+        </ToggleButton>
+        <Rectangle Classes="vline" Height="16" Margin="6,0" />
+        <Button Name="PreviousChange" Classes="icon" ToolTip.Tip="Previous change (Shift+F7)" AutomationProperties.Name="Previous change">
+          <gwc:Icon Data="{StaticResource IconArrowUp}" Size="15" />
+        </Button>
+        <TextBlock Name="ChangePosition" Classes="caption" VerticalAlignment="Center" Margin="2,0" MinWidth="28" TextAlignment="Center" />
+        <Button Name="NextChange" Classes="icon" ToolTip.Tip="Next change (F7)" AutomationProperties.Name="Next change">
+          <gwc:Icon Data="{StaticResource IconArrowDown}" Size="15" />
+        </Button>
+        <Button Classes="icon" ToolTip.Tip="More" AutomationProperties.Name="More comparison actions">
+          <gwc:Icon Data="{StaticResource IconMore}" Size="15" />
+        </Button>
+      </StackPanel>
+    </Grid>
+    <Rectangle DockPanel.Dock="Top" Classes="hline" />
+    <gwc:DiffView Name="Diff" />
+  </DockPanel>
+</UserControl>

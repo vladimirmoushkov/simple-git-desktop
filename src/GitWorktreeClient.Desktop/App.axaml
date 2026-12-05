@@ -1,0 +1,21 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="GitWorktreeClient.Desktop.App"
+             Name="Git Worktree Client"
+             RequestedThemeVariant="Default">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceInclude Source="avares://GitWorktreeClient.Desktop/Theme/Palette.axaml" />
+        <ResourceInclude Source="avares://GitWorktreeClient.Desktop/Theme/Icons.axaml" />
+      </ResourceDictionary.MergedDictionaries>
+      <!-- Both fonts ship with the app so metrics match on every OS. -->
+      <FontFamily x:Key="GwcUiFont">fonts:Inter#Inter</FontFamily>
+      <FontFamily x:Key="GwcMonoFont">avares://GitWorktreeClient.Desktop/Assets/Fonts#JetBrains Mono</FontFamily>
+    </ResourceDictionary>
+  </Application.Resources>
+  <Application.Styles>
+    <FluentTheme />
+    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Theme/Controls.axaml" />
+  </Application.Styles>
+</Application>

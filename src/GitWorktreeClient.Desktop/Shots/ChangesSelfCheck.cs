@@ -223,6 +223,19 @@ internal static class ChangesSelfCheck
                 picker.Items.OfType<MenuItem>().First().IsChecked);
             window.Sidebar.Composer.IdentityPicker?.Hide();
             Pump(() => false, 50);
+            // Keyboard: Enter on the chip opens the picker, arrows move, Enter chooses.
+            window.Sidebar.Composer.IdentityChip.Focus(NavigationMethod.Tab);
+            Press(window, Key.Enter);
+            Pump(() => window.Sidebar.Composer.IdentityPicker?.IsOpen == true, 1_000);
+            Pump(() => false, 100);
+            Press(window, Key.Down);
+            Press(window, Key.Down);
+            Press(window, Key.Enter);
+            Pump(() => false, 100);
+            Check("the identity picker works from the keyboard", window.Sidebar.Composer.IdentityPicker == null &&
+                composer.Choice.Mode != IdentityMode.Automatic);
+            composer.Choose(IdentityChoice.Automatic);
+            Pump(() => composer.HasIdentity, 5_000);
 
             // ---- the expanded editor edits the same draft; Preview never rewrites the text
             const string markdown = "Strike ~~this~~ and keep \\*escapes\\*\n\n### Level three\n\n- item";

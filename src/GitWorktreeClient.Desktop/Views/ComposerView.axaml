@@ -16,7 +16,7 @@
     <StackPanel Spacing="8">
       <StackPanel Spacing="3">
         <Panel>
-          <TextBox Name="MessageBox" Text="{Binding Message}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64" MaxHeight="180"
+          <TextBox Name="MessageBox" Text="{Binding Message}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64" MaxHeight="132"
                    VerticalContentAlignment="Top" Padding="8,8,32,8" PlaceholderText="Commit message"
                    AutomationProperties.Name="Commit message" />
           <Button Name="ExpandButton" Classes="icon small" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,4,4,0"

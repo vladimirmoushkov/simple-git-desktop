@@ -1,0 +1,94 @@
+# Git Worktree Client interface design
+
+This is the design for the portable frontend. It keeps the R32 layout: a dark title and status area, medium-tone repository, worktree and branch selectors, and lighter working surfaces, with the file list on the left and the comparison on the right. The comparison is the reason the app exists, so every other element is quieter than the code.
+
+## Flaws in R32 this design fixes
+
+| R32 | Problem | Decision |
+| --- | --- | --- |
+| Selectors are two-line outlined boxes with a "Current worktree" caption | Tall header (60 px), names cut to `import-legacy-…`, the worktree box repeats the branch | One-line chips with a leading icon, 30 px high. The worktree chip shows the worktree, the branch chip shows the branch. Long names trim in the middle |
+| Selector dropdown is a combo popup with an unlabeled icon row above the items | Narrower than its content, actions have no names, no search | One flyout component for all three selectors: filter field, two-line rows, row actions on hover and focus, labeled commands in a footer |
+| Sync menu opens over the status row and toolbar, right edge misaligned | Looks detached | Menu aligns to the left edge of the whole sync button and opens below the header |
+| Commit subject and commit details render white on a pale band | Unreadable | Every text and surface pair is checked for contrast in `design/contrast-checks.json` |
+| Selected rows are saturated indigo with white text | The loudest thing on screen is the selection, the status word loses contrast | Tinted selection with an accent bar and normal text. Focus is a separate ring |
+| File status is a grey word (`Modified`, `Untracked`) | Low contrast, wide, pushes the path out | One colored letter (M A D R U !) with the full word in the tooltip and accessible name |
+| Path is one string trimmed at the end | The file name disappears first | File name first in normal text, directory after it in muted text, the directory trims first |
+| Explorer and terminal icons appear in the status row and again in the comparison toolbar | Same two icons twice within 60 px | Status row keeps them for the checkout. File-level reveal, terminal, copy path and open externally move to the comparison's overflow menu and the file context menu |
+| Ten unlabeled toolbar icons above the comparison | Hard to parse | Layout becomes one three-segment control. Whitespace and full context are toggles. Previous and next change show a position. Everything else is in the overflow menu |
+| Undo and squash sit under the commit list, away from the commits | Misplaced | They are row actions on eligible commits and a selection bar when several commits are selected, as well as context menu entries |
+| Parent picker is always shown | Empty control for ordinary commits | Shown only for merge commits |
+| Commit dates are raw ISO text | Hard to scan | Relative date in the row, absolute local date in the tooltip |
+| Empty side of an aligned change is blank | Looks like an empty file region | Hatched filler |
+| Scrollbars are thick and saturated | Compete with the code | Thin neutral scrollbars. The overview ruler keeps the change marks |
+| Commit button looks the same enabled and disabled | No clear primary action | Filled accent when it can commit, flat and muted when it cannot |
+
+## Tokens
+
+Colors live in `design/palette.json` and are generated into `src/GitWorktreeClient.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 94 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
+
+| Level | Role | Light | Dark |
+| --- | --- | --- | --- |
+| 1 | Title and status (`ChromeBg`) | `#171B29` | `#0B0D13` |
+| 2 | Selectors (`SelectorBg`) | `#30374F` | `#232A40` |
+| 3 | Lists and bands (`PanelBg`, `PanelAltBg`) | `#F3F5F9`, `#E9EDF4` | `#1B1F2A`, `#222734` |
+| 3 | Comparison (`SurfaceBg`) | `#FFFFFF` | `#161922` |
+
+Indigo (`Accent`) is used only for the primary action, selection, focus and links. Green and red are reserved for additions and removals. Amber, blue and orange appear only as file status letters.
+
+- Type: Inter for the interface at 13 px, 12 px for secondary text, 11 px for captions. JetBrains Mono for code at 12.5 px with a 20 px line. Both fonts ship with the app so metrics match on every OS.
+- Spacing steps: 4, 8, 12, 16 px. Rows: 26 px for files, 44 px for commits. Controls: 28 px in panels, 30 px in the title.
+- Radius: 4 px rows, 6 px controls, 8 px flyouts and dialogs.
+- Icons: one outline set at 16 px on a 1.5 px stroke, drawn as vector paths so they are sharp at every scale. Every icon button has a tooltip and an accessible name.
+
+## States
+
+| State | Rows | Buttons and fields |
+| --- | --- | --- |
+| Rest | Transparent | Flat, or filled for the primary action |
+| Hover | `RowHover` | One step lighter or darker fill |
+| Selected | `RowSelected` with a 2 px accent bar at the left edge | Checked toggles use `AccentSoft` with accent icon |
+| Selected, pane inactive | `RowSelectedInactive`, bar in `LineStrong` | — |
+| Keyboard focus | 1.5 px `FocusRing` inside the row, shown only for keyboard focus | 1.5 px `FocusRing` outside the control with a 1 px gap |
+| Disabled | Text in `TextDisabled`, no hover | Text in `TextDisabled`, flat fill, no hover, arrow cursor |
+| Pressed | — | One step past hover |
+
+Hover never looks like selection and selection never looks like focus. Disabled never relies on opacity alone.
+
+## Layout
+
+Minimum window 1040 × 608. The sidebar is 382 px by default and resizes between 258 and 540 px.
+
+### Title, 44 px, level 1
+
+Left to right: repository chip (spans the sidebar width), worktree chip, branch chip, drag region, sync button, settings, window controls. Chips are 30 px high with 8 px between them and 8 px from the window edges and the sidebar seam. The sync button is the only light element in the title: icon, verb (Fetch, Pull, Push, Publish) and counts such as `↑1 ↓2`, with a separate chevron segment for the menu. The drag region between the branch chip and the sync button is never narrower than 32 px.
+
+- Windows: custom minimize, maximize and close at the right, 46 × 44 px, close turns red on hover. Snap layouts work on the maximize button.
+- macOS: native traffic lights at the left. The repository chip starts after them. No custom window buttons.
+- Linux: custom controls at the right when the window manager allows client decorations, otherwise the system frame with the same title row beneath it.
+
+### Status, 24 px, level 1
+
+Left: the checkout path while idle. During work it shows a spinner, the operation text and a determinate bar where Git reports progress, then Cancel. Errors show in `ChromeDanger` with Details. Right: open the checkout in the file manager and in a terminal. Progress appears only after 150 ms so short reads do not flash.
+
+### Sidebar, level 3
+
+- Tabs: Changes with a count, and History. Text tabs with an accent underline, 32 px. Refresh sits at the right of the tab row for both tabs.
+- Changes: `Unstaged` and `Staged` section headers at 28 px with a count. The header shows Stage all or Unstage all, and a menu with Select all, Clear selection and Invert selection. Each row shows a stage or unstage button on hover and focus. Multi-select, the context menu with exact counts, and keyboard staging stay.
+- Composer: message field with the expand button inside its top-right corner, 8 px text padding. Below it the identity chip on the left and the Commit button on the right. The unpushed-commit strip under it uses normal text colors and has Undo at its right.
+- History: search field with a search icon and a clear button. Commit rows have the subject on the first line and the short ID, author and relative date on the second. The footer shows the range and the page buttons together. The changed-files pane below has the commit subject, a copy-ID button, the filter field, and the parent picker for merges.
+
+### Comparison, level 3
+
+- Header, 40 px: file name, then directory in muted text, then `+10 −2` in green and red. For renames `old → new`. Right side: layout segments (Unified, Split, Stacked), whitespace toggle, full-context toggle, previous and next change with `2 / 5`, overflow menu.
+- Body: line numbers, then a 16 px marker column with `+` or `−` beside the text, then code. Added and removed lines are tinted across the full width with a stronger tint on the changed characters. Collapsed context is a slim band with the count of hidden lines. Both split orientations scroll together on both axes. Shift plus wheel scrolls sideways.
+- No selection, loading over 150 ms, binary files, too-large files and errors each have a centered message with one suggested action, in the same place as the code.
+
+## Flyout for repository, worktree and branch
+
+Opens under the chip, left edges aligned, at least 320 px and at most 480 px wide, up to 420 px high. Focus starts in the filter field. Typing filters, arrows move, Enter selects, Escape closes and returns focus to the chip.
+
+- Repository rows: alias or folder name, then the path. Row actions: settings, remove from list. Footer: Add existing, Clone, Initialize.
+- Worktree rows: folder name and branch or detached commit, then the path, with Main, Locked and Missing badges. Row actions: lock or unlock, move, delete. Footer: New worktree.
+- Branch rows: name, upstream and ahead or behind counts, and the worktree that has it checked out. Row actions: merge into current, delete. Footer: New branch.
+
+Destructive actions are never the default and always confirm with the exact target named.

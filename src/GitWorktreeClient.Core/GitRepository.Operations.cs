@@ -53,6 +53,30 @@ public sealed partial class GitRepository
                 TrackedOperation.Push, progress, token, AuthenticationFor(authentication, firstRemote)).ConfigureAwait(false);
         }, token, progress);
 
+    /// <summary>
+    /// <see cref="RewriteRemoteAsync(RepositoryLocation, RemoteRewrite, GitAuthentication?)"/> with progress. The checks
+    /// (checkout, upstream, push URL, divergence) run first and honour <paramref name="token"/>; the push itself uses the
+    /// same lease (<c>--force-with-lease</c>) and push phase rules: cancellable until every object is written. A stopped
+    /// push changes neither repository, and the prepared rewrite stays valid for a later attempt.
+    /// </summary>
+    public Task RewriteRemoteAsync(RepositoryLocation repository, RemoteRewrite rewrite, IProgress<GitProgress>? progress,
+        CancellationToken token, GitAuthentication? authentication = null) =>
+        InWriteLockAsync(repository, async () =>
+        {
+            EnsureObjectId(rewrite.ExpectedRemoteCommit);
+            token.ThrowIfCancellationRequested();
+            var directory = await VerifyCheckoutAsync(repository, rewrite.Branch, rewrite.LocalCommit).ConfigureAwait(false);
+            var upstream = await FindUpstreamAsync(directory, rewrite.Branch, token).ConfigureAwait(false);
+            if (upstream == null || upstream.Remote == "." || upstream.Remote != rewrite.Remote || upstream.RemoteRef != rewrite.RemoteRef ||
+                await ReadPushUrlAsync(directory, rewrite.Remote, token).ConfigureAwait(false) != rewrite.PushUrl)
+                throw new GitException("The upstream changed. Review the current target before rewriting it.", 1);
+            await RequireSmallRewriteAsync(directory, rewrite.LocalCommit, rewrite.ExpectedRemoteCommit, token).ConfigureAwait(false);
+            await RunTrackedAsync(repository, directory,
+                ["push", "--progress", $"--force-with-lease={rewrite.RemoteRef}:{rewrite.ExpectedRemoteCommit}", "--",
+                    rewrite.Remote, $"{rewrite.LocalCommit}:{rewrite.RemoteRef}"],
+                TrackedOperation.Push, progress, token, authentication).ConfigureAwait(false);
+        }, token, progress);
+
     /// <summary>Clone with progress. Cancellable throughout: the new directory is removed.</summary>
     public async Task<RepositoryLocation> CloneAsync(string remote, string directory, IProgress<GitProgress>? progress,
         CancellationToken token, GitAuthentication? authentication = null)

@@ -31,6 +31,12 @@ public sealed partial class GitRepository
     private IReadOnlyList<string> SharedConfigFiles() => _git.Locations.Current is { } locations
         ? [.. locations.ConfigGlobal, locations.ConfigSystem ?? ""] : [];
 
+    /// <summary>The page size History uses by default (<see cref="OpenHistory"/>).</summary>
+    public const int HistoryPageSize = 200;
+
+    /// <summary>The Git executable this instance was created with (for example to open a terminal with the same Git).</summary>
+    public string ExecutablePath => _git.Executable;
+
     public static string? FindGit() => GitProcess.ExistingExecutables().FirstOrDefault();
     public static IReadOnlyList<string> FindGitExecutables() => GitProcess.ExistingExecutables().ToArray();
 
@@ -347,7 +353,7 @@ public sealed partial class GitRepository
             await RunMutationAsync(directory, args, false, false).ConfigureAwait(false);
         });
 
-    public PagedStream<Commit> OpenHistory(RepositoryLocation repository, string tip, int pageSize = 200,
+    public PagedStream<Commit> OpenHistory(RepositoryLocation repository, string tip, int pageSize = HistoryPageSize,
         string? search = null) => new(token => StreamHistoryAsync(repository, tip, search, token), pageSize);
 
     public async Task<Commit?> ReadPendingTipAsync(RepositoryLocation repository, string tip, bool localOnly, CancellationToken token)

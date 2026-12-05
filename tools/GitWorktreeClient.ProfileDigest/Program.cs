@@ -30,6 +30,7 @@ if (dirs.Count == 0)
 
 var intervals = new Dictionary<string, List<Dictionary<string, double>>>();
 var frames = new Dictionary<string, Dictionary<string, int>>();
+var backgroundFrames = new Dictionary<string, Dictionary<string, int>>();
 foreach (var dir in dirs)
 {
     var nettrace = Path.Combine(dir, "profile.nettrace");
@@ -40,7 +41,7 @@ foreach (var dir in dirs)
         continue;
     }
     var windows = Windows(traceFile, actionName, milestone);
-    var samples = UiThreadSamples(nettrace);
+    var (samples, background) = ThreadSamples(nettrace);
     Console.Error.WriteLine($"{dir}: {samples.Count} UI-thread samples, {windows.Count} intervals");
     foreach (var (label, start, end) in windows)
     {
@@ -59,6 +60,19 @@ foreach (var dir in dirs)
         foreach (var sample in inside)
             foreach (var name in sample.Frames.Where(Interesting).Distinct())
                 counts[name] = counts.GetValueOrDefault(name) + 1;
+        // Background threads: samples whose stack contains app code, keyed by the innermost app/LibGit2Sharp frame.
+        if (!backgroundFrames.TryGetValue(label, out var bg))
+            backgroundFrames[label] = bg = new();
+        foreach (var sample in background.Where(s => s.Utc >= start && s.Utc < end))
+        {
+            var key = sample.Frames.FirstOrDefault(f => f.StartsWith("GitWorktreeClient.", StringComparison.Ordinal) && !f.Contains("WpfProbe"))
+                      ?? sample.Frames.FirstOrDefault(f => f.StartsWith("LibGit2Sharp.", StringComparison.Ordinal));
+            if (key == null)
+                continue;
+            var native = sample.Frames.FirstOrDefault(f => f.StartsWith("LibGit2Sharp.", StringComparison.Ordinal));
+            var label2 = Shorten(key) + (native != null && !key.StartsWith("LibGit2Sharp", StringComparison.Ordinal) ? " → " + Shorten(native) : "");
+            bg[label2] = bg.GetValueOrDefault(label2) + 1;
+        }
     }
 }
 
@@ -85,6 +99,14 @@ foreach (var (label, list) in intervals)
     foreach (var (name, count) in frames[label].Where(f => f.Value < total * 0.97).OrderByDescending(f => f.Value).Take(top))
         output.AppendLine($"- {count} ({count / Math.Max(1, total):P0}) {name}");
     output.AppendLine();
+    if (backgroundFrames.TryGetValue(label, out var bgCounts) && bgCounts.Count > 0)
+    {
+        output.AppendLine($"Background threads running app or LibGit2Sharp code (samples summed over {list.Count} intervals; innermost app frame → innermost LibGit2Sharp frame):");
+        output.AppendLine();
+        foreach (var (name, count) in bgCounts.OrderByDescending(f => f.Value).Take(top))
+            output.AppendLine($"- {count} {name}");
+        output.AppendLine();
+    }
 }
 Console.WriteLine(output);
 return 0;
@@ -117,7 +139,7 @@ static List<(string Label, double Start, double End)> Windows(string traceFile, 
     return result;
 }
 
-static List<(double Utc, List<string> Frames)> UiThreadSamples(string nettrace)
+static (List<(double Utc, List<string> Frames)> Ui, List<(double Utc, List<string> Frames)> Background) ThreadSamples(string nettrace)
 {
     var etlx = TraceLog.CreateFromEventPipeDataFile(nettrace);
     using var log = new TraceLog(etlx);
@@ -139,7 +161,8 @@ static List<(double Utc, List<string> Frames)> UiThreadSamples(string nettrace)
     var ui = byThread.OrderByDescending(t => t.Value.Count(s => s.Item2.Any(f => f.Contains("Dispatcher.PushFrameImpl", StringComparison.Ordinal) ||
                                                                                  f.Contains("Application.Run", StringComparison.Ordinal))))
         .FirstOrDefault();
-    return ui.Value ?? [];
+    var others = byThread.Where(t => t.Key != ui.Key).SelectMany(t => t.Value).ToList();
+    return (ui.Value ?? [], others);
 }
 
 static string Classify(List<string> frames)

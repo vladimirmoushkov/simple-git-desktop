@@ -115,9 +115,19 @@ internal sealed class Session(UiMonitor monitor)
             Trace.Error($"{name} #{id}: never started");
         else if (doneTask != null)
             await Await(doneTask);
+        // After completion, a milestone whose state was reached without a later frame will not resolve; give the
+        // remaining ack/first/marks a short grace instead of the full timeout and record what was missing.
+        var finished = doneTask is { IsCompleted: true };
         foreach (var task in pending)
         {
-            if (!task.IsCompleted && !await Await(task))
+            if (task.IsCompleted)
+                continue;
+            if (finished)
+            {
+                if (await Task.WhenAny(task, Task.Delay(1000)) != task)
+                    Trace.Emit("missing", Trace.Now(), w => { w.WriteNumber("id", id); w.WriteString("name", name); });
+            }
+            else if (!await Await(task))
                 break;
         }
         foreach (var task in pending.Where(t => !t.IsCompleted))

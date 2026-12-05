@@ -86,7 +86,7 @@ foreach ($item in $plan) {
     $cliArgs = @('run', '--target', $exe, '--scenario', $scenario, '--runs', $count, '--out', (Join-Path $Out $name), '--label', $name, '--hook', $hook) + $extra
     if ($repo) { $cliArgs += @('--repo', $repo) }
     Write-Host "== $name ($scenario, $count runs)"
-    & $bench @cliArgs | Out-Null
+    & $bench @cliArgs *> (Join-Path $Out "$name.log")
     if ($LASTEXITCODE -ne 0) { Write-Warning "$name exited with $LASTEXITCODE" }
 }
 

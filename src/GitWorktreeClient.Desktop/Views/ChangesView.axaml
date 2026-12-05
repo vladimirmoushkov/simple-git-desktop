@@ -35,7 +35,6 @@
       <MenuItem input:CommandBinder.Command="changes.stageSelected" />
       <MenuItem input:CommandBinder.Command="changes.unstageSelected" />
       <Separator />
-      <MenuItem input:CommandBinder.Command="comparison.openInEditor" />
       <MenuItem input:CommandBinder.Command="comparison.revealFile" />
       <MenuItem input:CommandBinder.Command="comparison.openExternally" />
       <MenuItem input:CommandBinder.Command="comparison.copyPath" />

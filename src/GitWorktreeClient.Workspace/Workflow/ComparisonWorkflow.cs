@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Shell;
 using GitWorktreeClient.Workspace.Threading;
 
 namespace GitWorktreeClient.Workspace.Workflow;
@@ -23,12 +24,29 @@ public sealed class ComparisonWorkflow : ObservableObject
     private int _updatePosted;
     private int _tokensPosted;
 
-    public ComparisonWorkflow(IUiDispatcher ui, ComparisonService service, string placeholder)
+    private (GitRepository Git, RepositoryLocation Checkout, DiffRequest Request, string? Head)? _last;
+
+    public ComparisonWorkflow(IUiDispatcher ui, ComparisonService service, string placeholder, TimeProvider? time = null)
     {
         _ui = ui;
         _service = service;
         _placeholder = placeholder;
+        State = new ViewState(ui, time);
+        State.ShowEmpty(placeholder);
+        Retry = new RelayCommand(() =>
+        {
+            if (_last is { } last)
+            {
+                Present(null);
+                Show(last.Git, last.Checkout, last.Request, last.Head);
+            }
+        });
     }
+
+    /// <summary>The centered message shown instead of the comparison (no selection, loading, empty, error).</summary>
+    public ViewState State { get; }
+
+    private RelayCommand Retry { get; }
 
     public ComparisonDocument? Document { get => _document; private set => Set(ref _document, value); }
     public DiffRequest? Request { get => _request; private set => Set(ref _request, value); }
@@ -57,6 +75,7 @@ public sealed class ComparisonWorkflow : ObservableObject
     public void Show(GitRepository git, RepositoryLocation checkout, DiffRequest request, string? head)
     {
         request = WithOptions(request);
+        _last = (git, checkout, request, head);
         if (_document is { IsComplete: true } current && current.Request == request && current.Key.IsImmutable)
         {
             // Returning to an unchanged commit comparison reuses it without reading.
@@ -71,6 +90,7 @@ public sealed class ComparisonWorkflow : ObservableObject
         Request = request;
         _loadStarted = Stopwatch.GetTimestamp();
         IsLoading = true;
+        State.ShowLoading("Reading changes…");
         var displayed = _document;
         _ = Task.Run(() =>
         {
@@ -101,6 +121,7 @@ public sealed class ComparisonWorkflow : ObservableObject
                         return;
                     Present(null);
                     Placeholder = "Unable to load this comparison";
+                    State.ShowError($"Unable to load this comparison. {Operations.OperationError.From(ex).Summary}", "Try again", Retry);
                 });
             }
         }, ticket.Token);
@@ -110,9 +131,11 @@ public sealed class ComparisonWorkflow : ObservableObject
     public void Clear(string placeholder)
     {
         _latest.Cancel();
+        _last = null;
         Request = null;
         Present(null);
         Placeholder = placeholder;
+        State.ShowEmpty(placeholder);
     }
 
     /// <summary>Leaving the view: an unfinished read is cancelled; a completed comparison stays for the return.</summary>
@@ -140,6 +163,7 @@ public sealed class ComparisonWorkflow : ObservableObject
             Document = document;
         }
         IsLoading = document is { Status: ComparisonStatus.Loading };
+        UpdateState();
         if (document != null && document.Status != ComparisonStatus.Loading)
         {
             DocumentUpdated?.Invoke(document);
@@ -157,11 +181,14 @@ public sealed class ComparisonWorkflow : ObservableObject
             if (!ReferenceEquals(document, _document))
                 return;
             var finished = document.Status != ComparisonStatus.Loading;
+            if (finished || document.Before.Count > 0)
+                UpdateState();
             if (finished && IsLoading)
             {
                 IsLoading = false;
                 if (document.Status == ComparisonStatus.Failed)
                     Placeholder = "Unable to load this comparison";
+                UpdateState();
                 DocumentUpdated?.Invoke(document);
                 DocumentCompleted?.Invoke(document);
                 return;
@@ -180,5 +207,37 @@ public sealed class ComparisonWorkflow : ObservableObject
             if (ReferenceEquals(document, _document))
                 DocumentUpdated?.Invoke(document);
         });
+    }
+
+    /// <summary>Maps the shown document to the centered message (or none when rows are shown).</summary>
+    private void UpdateState()
+    {
+        var document = _document;
+        if (document == null)
+        {
+            if (!_isLoading && State.Kind == ViewStateKind.Loading)
+                State.ShowEmpty(_placeholder);
+            return;
+        }
+        switch (document)
+        {
+            case { Status: ComparisonStatus.Loading, Before.Count: 0 }:
+                State.ShowLoading("Reading changes…");
+                break;
+            case { Status: ComparisonStatus.Failed }:
+                State.ShowError(document.Error is { } error
+                    ? $"Unable to load this comparison. {Operations.OperationError.FromText(error).Summary}"
+                    : "Unable to load this comparison", "Try again", Retry);
+                break;
+            case { Message: { } note }:
+                State.ShowEmpty(note);
+                break;
+            case { Status: not ComparisonStatus.Loading, Before.Count: 0 }:
+                State.ShowEmpty(document.Request.IgnoreWhitespace ? "No changes with whitespace ignored" : "No textual changes");
+                break;
+            default:
+                State.ShowContent();
+                break;
+        }
     }
 }

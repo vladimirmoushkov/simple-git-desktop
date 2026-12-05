@@ -38,6 +38,10 @@ public sealed class FileItem
     public string Tooltip { get; }
     public bool HasDirectory => Directory.Length > 0;
 
+    /// <summary>Same file in the same state (a refresh can keep the row object).</summary>
+    public bool SameAs(FileItem other) =>
+        Staged == other.Staged && Equals(Change, other.Change) && Equals(CommitFile, other.CommitFile);
+
     // Flags for style classes (status letter colors).
     public bool IsAdded => StatusKind is FileStatusKind.Added or FileStatusKind.Untracked;
     public bool IsModified => StatusKind == FileStatusKind.Modified;
@@ -80,33 +84,27 @@ public sealed class CommitItem
         Subject = commit.Subject.Length > 0 ? commit.Subject : "(no message)";
         var date = DateTimeOffset.TryParse(commit.Date, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed)
             ? parsed : (DateTimeOffset?)null;
+        When = date;
         RelativeDate = date is { } value ? Relative(now - value) : commit.Date;
-        AbsoluteDate = date?.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.CurrentCulture) ?? commit.Date;
+        AbsoluteDate = date is { } local ? Formatting.RelativeTimeFormatter.Absolute(local, CultureInfo.CurrentCulture) : commit.Date;
         Meta = $"{commit.ShortId} · {commit.Author} · {RelativeDate}";
         Tooltip = $"{commit.Id}\n{commit.Author}\n{AbsoluteDate}";
     }
 
     public Commit Commit { get; }
     public string Subject { get; }
+    /// <summary>The commit date, for the relative-date control (its tooltip shows the absolute local date).</summary>
+    public DateTimeOffset? When { get; }
     public string RelativeDate { get; }
     public string AbsoluteDate { get; }
     public string Meta { get; }
     public string Tooltip { get; }
     public string ShortId => Commit.ShortId;
     public string Byline => $"  ·  {Commit.Author}  ·  {RelativeDate}";
+    public string Author => Commit.Author;
+    /// <summary>"  ·  Author  ·  " between the short ID and the relative date.</summary>
+    public string AuthorPart => $"  ·  {Commit.Author}  ·  ";
     public string? FirstParent => Commit.Parents.Count > 0 ? Commit.Parents[0] : null;
 
-    public static string Relative(TimeSpan age)
-    {
-        if (age < TimeSpan.Zero)
-            age = TimeSpan.Zero;
-        if (age.TotalMinutes < 1) return "just now";
-        if (age.TotalHours < 1) return Plural((int)age.TotalMinutes, "minute");
-        if (age.TotalDays < 1) return Plural((int)age.TotalHours, "hour");
-        if (age.TotalDays < 30) return Plural((int)age.TotalDays, "day");
-        if (age.TotalDays < 365) return Plural((int)(age.TotalDays / 30), "month");
-        return Plural((int)(age.TotalDays / 365), "year");
-
-        static string Plural(int value, string unit) => $"{value} {unit}{(value == 1 ? "" : "s")} ago";
-    }
+    public static string Relative(TimeSpan age) => Formatting.RelativeTimeFormatter.Relative(age);
 }

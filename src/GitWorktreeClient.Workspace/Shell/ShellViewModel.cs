@@ -1,0 +1,185 @@
+using System.ComponentModel;
+using GitWorktreeClient.Workspace.Commands;
+using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Dialogs;
+using GitWorktreeClient.Workspace.Operations;
+using GitWorktreeClient.Workspace.Platform;
+using GitWorktreeClient.Workspace.Settings;
+using GitWorktreeClient.Workspace.Threading;
+using GitWorktreeClient.Workspace.Workflow;
+
+namespace GitWorktreeClient.Workspace.Shell;
+
+/// <summary>
+/// The root view-model of the main window: commands, operations, dialogs, settings and the workspace with its
+/// title, status, Changes, composer and History parts. Frontend-neutral; the window is a thin host over it. UI thread.
+/// </summary>
+public sealed class ShellViewModel : ObservableObject
+{
+    private readonly Task _settingsLoaded;
+    private bool _starting = true;
+
+    public ShellViewModel(IUiDispatcher ui, PlatformServices platform, SettingsStore settings, Task settingsLoaded,
+        ComparisonService? comparisons = null, TimeProvider? time = null)
+    {
+        Ui = ui;
+        Platform = platform;
+        Settings = settings;
+        Time = time ?? TimeProvider.System;
+        _settingsLoaded = settingsLoaded;
+        Operations = new OperationTracker(ui, Time);
+        Commands = new CommandRegistry(OsInfo.Current);
+        WorkspaceCommands.Register(Commands);
+        RepositoryCommands.Register(Commands);
+        ChangesCommands.Register(Commands);
+        HistoryCommands.Register(Commands);
+        SettingsCommands.Register(Commands);
+        Dialogs = new DialogService(platform.Files);
+        Workspace = new WorkspaceController(ui, platform.Git, Operations, settings, settingsLoaded, comparisons, Time);
+        Title = new TitleBarViewModel(ui, Workspace, Commands, Time);
+        Status = new StatusViewModel(Operations, Workspace, Commands);
+        Composer = new ComposerViewModel(Workspace.Changes, Commands);
+
+        Commands.SetContext(() => Workspace.HasSession, () => Operations.IsWriting);
+        Commands.Failed += (command, exception) =>
+        {
+            if (OperationTracker.IsReportable(exception))
+                Operations.ReportError(exception, command.Label);
+            else
+                Operations.ReportError(new OperationError($"{command.Label} failed: {exception.Message}", exception.ToString(), command.Label));
+        };
+        Operations.StateChanged += Commands.RefreshAll;
+        Operations.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(OperationTracker.Error) or nameof(OperationTracker.Current))
+            {
+                Commands[WorkspaceCommands.ShowErrorDetails].Refresh();
+                Commands[WorkspaceCommands.DismissError].Refresh();
+                Commands[WorkspaceCommands.CancelOperation].Refresh();
+            }
+        };
+        Workspace.PropertyChanged += OnWorkspaceChanged;
+        Workspace.History.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(HistoryWorkflow.SelectedCommit))
+                Commands[HistoryCommands.CopyCommitId].Refresh();
+        };
+        settings.WriteFailed += problem => Operations.ReportError(new OperationError(problem.Message, problem.Message, "Settings"));
+        AttachHandlers();
+    }
+
+    public IUiDispatcher Ui { get; }
+    public PlatformServices Platform { get; }
+    public SettingsStore Settings { get; }
+    public TimeProvider Time { get; }
+    public OperationTracker Operations { get; }
+    public CommandRegistry Commands { get; }
+    public DialogService Dialogs { get; }
+    public WorkspaceController Workspace { get; }
+    public TitleBarViewModel Title { get; }
+    public StatusViewModel Status { get; }
+    public ComposerViewModel Composer { get; }
+    public ChangesWorkflow Changes => Workspace.Changes;
+    public HistoryWorkflow History => Workspace.History;
+
+    /// <summary>Nothing is open and nothing is opening: the welcome state replaces the sidebar and comparison.</summary>
+    public bool ShowWelcome => !_starting && !Workspace.HasSession && !Workspace.IsOpening;
+
+    public bool ShowWorkspace => Workspace.HasSession;
+
+    /// <summary>
+    /// Opens <paramref name="path"/>, or the last checkout in the registry that still exists (R32 startup rule),
+    /// or shows the welcome state. Also applies the saved theme and reports a settings problem.
+    /// </summary>
+    public void Start(string? path)
+    {
+        if (path != null)
+        {
+            Workspace.Open(path);
+            _starting = false;
+        }
+        _ = StartAfterSettingsAsync(path == null);
+    }
+
+    private async Task StartAfterSettingsAsync(bool openRecent)
+    {
+        await _settingsLoaded.ConfigureAwait(true);
+        Platform.Theme.Preference = Settings.Current.Theme;
+        if (Settings.Problem is { } problem)
+            Operations.ReportError(new OperationError(problem.Message, problem.PreservedPath is { } preserved
+                ? $"{problem.Message}\n\nThe unreadable file was kept as {preserved}." : problem.Message, "Settings"));
+        if (openRecent)
+        {
+            var recent = Settings.Current.Recent.ToArray();
+            var existing = await Task.Run(() => recent.Select(entry =>
+                    Directory.Exists(entry.CheckoutPath) ? entry.CheckoutPath : Directory.Exists(entry.MainPath) ? entry.MainPath : null)
+                .FirstOrDefault(candidate => candidate != null)).ConfigureAwait(true);
+            if (existing != null && !Workspace.HasSession && !Workspace.IsOpening)
+                Workspace.Open(existing);
+        }
+        _starting = false;
+        RaiseShellState();
+    }
+
+    /// <summary>Remembers window placement and sidebar width (written atomically off the UI thread).</summary>
+    public void SaveLayout(WindowPlacement? window, double? sidebarWidth) => Settings.Update(settings =>
+    {
+        if (window != null)
+            settings.Window = window;
+        if (sidebarWidth is { } width)
+            settings.SidebarWidth = Math.Round(width);
+    });
+
+    private void OnWorkspaceChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(WorkspaceController.Session) or nameof(WorkspaceController.IsOpening))
+        {
+            RaiseShellState();
+            Commands.RefreshAll();
+        }
+    }
+
+    private void RaiseShellState()
+    {
+        Raise(nameof(ShowWelcome));
+        Raise(nameof(ShowWorkspace));
+    }
+
+    private void AttachHandlers()
+    {
+        Commands[WorkspaceCommands.Refresh].SetHandler(_ => Workspace.Refresh(), _ => !Workspace.IsOpening);
+        Commands[WorkspaceCommands.ShowChanges].SetHandler(_ => Workspace.SetView(WorkspaceView.Changes));
+        Commands[WorkspaceCommands.ShowHistory].SetHandler(_ => Workspace.SetView(WorkspaceView.History));
+        Commands[WorkspaceCommands.OpenFolder].SetHandler(
+            _ => Platform.Shell.OpenFolderAsync(Workspace.Session!.CheckoutPath));
+        Commands[WorkspaceCommands.OpenTerminal].SetHandler(
+            _ => Platform.Shell.OpenTerminalAsync(Workspace.Session!.CheckoutPath));
+        Commands[WorkspaceCommands.CancelOperation].SetHandler(_ => Operations.Cancel(),
+            _ => Operations.Current?.CanCancel == true, _ => "Nothing to cancel");
+        Commands[WorkspaceCommands.ShowErrorDetails].SetHandler(_ => ShowErrorDetailsAsync(), _ => Operations.HasError);
+        Commands[WorkspaceCommands.DismissError].SetHandler(_ => Operations.DismissError(), _ => Operations.HasError);
+
+        Commands[RepositoryCommands.AddExisting].SetHandler(async _ =>
+        {
+            var folder = await Platform.Files.PickFolderAsync("Open a repository or worktree", Workspace.Session?.CheckoutPath)
+                .ConfigureAwait(true);
+            if (folder != null)
+                Workspace.Open(folder);
+        }, _ => !Operations.IsWriting);
+
+        Commands[HistoryCommands.CopyCommitId].SetHandler(async _ =>
+        {
+            var commit = Workspace.History.SelectedCommit!.Commit;
+            await Platform.Clipboard.SetTextAsync(commit.Id).ConfigureAwait(true);
+            Operations.ShowNotice($"Copied {commit.ShortId}");
+        }, _ => Workspace.History.SelectedCommit != null, _ => "Select a commit");
+    }
+
+    public Task ShowErrorDetailsAsync()
+    {
+        if (Operations.Error is not { } error)
+            return Task.CompletedTask;
+        return Dialogs.ShowMessageAsync(error.Operation is { Length: > 0 } operation ? operation.TrimEnd('…') : "Operation details",
+            error.Summary, error.Details, isError: true);
+    }
+}

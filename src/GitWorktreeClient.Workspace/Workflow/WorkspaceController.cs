@@ -1,7 +1,8 @@
-using System.Diagnostics;
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Operations;
 using GitWorktreeClient.Workspace.Platform;
+using GitWorktreeClient.Workspace.Settings;
 using GitWorktreeClient.Workspace.Threading;
 
 namespace GitWorktreeClient.Workspace.Workflow;
@@ -10,51 +11,71 @@ public enum WorkspaceView { Changes, History }
 
 /// <summary>An open checkout: the Git client, its location and the last status read.</summary>
 public sealed record WorkspaceSession(GitRepository Git, RepositoryLocation Location, RepositoryStatus Status,
-    string RepositoryName, string WorktreeName, string BranchName);
+    string RepositoryName, string WorktreeName, string BranchName, string MainPath)
+{
+    public string CheckoutPath => Location.CommandDirectory;
+    public bool IsDetached => Status.Branch == null;
+}
 
 /// <summary>
 /// Opens a checkout and owns the Changes and History workflows. All public members are for the UI thread;
 /// Git, disk and comparison work runs on workers and posts results through <see cref="IUiDispatcher"/>.
+/// Opening and refreshing are latest-request-wins and are reported through <see cref="OperationTracker"/>.
 /// </summary>
 public sealed class WorkspaceController : ObservableObject
 {
     private readonly IUiDispatcher _ui;
     private readonly IGitDiscovery _discovery;
-    private readonly WorkspaceSettings _settings;
+    private readonly Task _settingsLoaded;
     private readonly LatestRequest _open = new();
+    private readonly LatestRequest _refresh = new();
     private Task<GitRepository?>? _git;
     private WorkspaceSession? _session;
     private WorkspaceView _view = WorkspaceView.Changes;
-    private string _statusText = "Ready";
-    private string? _error;
     private bool _isOpening;
-    private long _activitySince;
+    private int _generation;
+    private Operation? _opening;
 
-    public WorkspaceController(IUiDispatcher ui, IGitDiscovery discovery, ComparisonService? comparisons = null,
-        WorkspaceSettings? settings = null)
+    public WorkspaceController(IUiDispatcher ui, IGitDiscovery discovery, OperationTracker operations, SettingsStore settings,
+        Task? settingsLoaded = null, ComparisonService? comparisons = null, TimeProvider? time = null)
     {
         _ui = ui;
         _discovery = discovery;
-        _settings = settings ?? new WorkspaceSettings();
+        Operations = operations;
+        Settings = settings;
+        Time = time ?? TimeProvider.System;
+        _settingsLoaded = settingsLoaded ?? Task.CompletedTask;
         Comparisons = comparisons ?? new ComparisonService();
         Changes = new ChangesWorkflow(this, ui, Comparisons);
         History = new HistoryWorkflow(this, ui, Comparisons);
     }
 
+    public OperationTracker Operations { get; }
+    public SettingsStore Settings { get; }
+    public TimeProvider Time { get; }
+    internal IUiDispatcher Ui => _ui;
     public ComparisonService Comparisons { get; }
     public ChangesWorkflow Changes { get; }
     public HistoryWorkflow History { get; }
 
-    public WorkspaceSession? Session { get => _session; private set => Set(ref _session, value); }
+    public WorkspaceSession? Session
+    {
+        get => _session;
+        private set { if (Set(ref _session, value)) Raise(nameof(HasSession)); }
+    }
+
+    public bool HasSession => _session != null;
     public WorkspaceView View { get => _view; private set => Set(ref _view, value); }
-    public string StatusText { get => _statusText; private set => Set(ref _statusText, value); }
-    public string? Error { get => _error; private set => Set(ref _error, value); }
     public bool IsOpening { get => _isOpening; private set => Set(ref _isOpening, value); }
-    /// <summary>Stopwatch timestamp the current activity began, for the 150 ms progress rule.</summary>
-    public long ActivitySince => _activitySince;
+
+    /// <summary>Changes on every open and refresh; part of the selectors' repository stamp.</summary>
+    public int Generation => Volatile.Read(ref _generation);
 
     /// <summary>Raised on the UI thread once the checkout's lists are applied (the "usable" milestone).</summary>
     public event Action? Opened;
+
+    /// <summary>Raised on the UI thread after a refresh applied a new status.</summary>
+    public event Action? Refreshed;
 
     /// <summary>Starts Git discovery early so it overlaps window creation.</summary>
     public void Prepare()
@@ -62,14 +83,28 @@ public sealed class WorkspaceController : ObservableObject
         _git ??= Task.Run(() => _discovery.FindGit() is { } path ? new GitRepository(path) : null);
     }
 
+    /// <summary>Opens a checkout (latest request wins). Cancel in the status row stops it.</summary>
     public void Open(string path)
     {
         Prepare();
         var ticket = _open.Begin();
+        _refresh.Cancel();
         IsOpening = true;
-        Error = null;
-        _activitySince = Stopwatch.GetTimestamp();
-        StatusText = $"Opening {Path.GetFileName(Path.TrimEndingDirectorySeparator(path))}…";
+        _opening?.Complete();
+        var operation = _opening = Operations.Start($"Opening {Name(path)}…", OperationOptions.Read);
+        operation.Token.Register(() => _ui.Post(() =>
+        {
+            if (!ticket.IsCurrent)
+                return;
+            _open.Cancel();
+            IsOpening = false;
+            _opening = null;
+            operation.Cancelled();
+            if (_session == null)
+                Changes.ShowWelcomeState();
+        }));
+        if (_session == null)
+            Changes.ShowOpeningState();
         var gitTask = _git!;
         _ = Task.Run(async () =>
         {
@@ -79,8 +114,8 @@ public sealed class WorkspaceController : ObservableObject
                           ?? throw new GitException("Git was not found. Install Git and make sure it is on PATH.", -1);
                 Diagnostics.PerfTrace.Phase("git-ready");
                 var full = Path.GetFullPath(path);
-                var remembered = _settings.ReadRecent().FirstOrDefault(entry =>
-                    SamePath(entry.CheckoutPath, full) || SamePath(entry.MainPath, full));
+                await _settingsLoaded.ConfigureAwait(false);
+                var remembered = FindRecent(full);
                 var location = remembered == null
                     ? await git.OpenAsync(full, ticket.Token).ConfigureAwait(false)
                     : await git.ReopenWorkspaceAsync(full, remembered.CommonDirectory, ticket.Token).ConfigureAwait(false);
@@ -89,35 +124,92 @@ public sealed class WorkspaceController : ObservableObject
                 Diagnostics.PerfTrace.Phase("status-read");
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
                 var main = remembered?.MainPath ?? location.CommandDirectory;
-                var session = new WorkspaceSession(git, location, status,
-                    Name(remembered?.Alias is { Length: > 0 } alias ? alias : Name(main)),
-                    Name(location.CommandDirectory),
-                    status.Branch ?? (status.Head is { Length: >= 8 } head ? $"Detached at {head[..8]}" : "No branch"));
+                var session = CreateSession(git, location, status, main, remembered?.Alias);
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent)
                         return;
+                    Interlocked.Increment(ref _generation);
                     Session = session;
                     IsOpening = false;
-                    StatusText = location.CommandDirectory;
+                    _opening = null;
+                    operation.Complete();
                     History.Reset();
-                    Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes);
+                    Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: true);
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Opened?.Invoke();
+                    if (remembered != null || PathKeys.Same(location.CommonDirectory, location.GitDirectory))
+                        Settings.RememberRecent(location, main);
                 });
-                if (remembered == null && SamePath(location.CommonDirectory, location.GitDirectory))
-                    await _settings.RememberAsync(location, main).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex) when (ex is GitException or IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception ex) when (OperationTracker.IsReportable(ex))
             {
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent)
                         return;
                     IsOpening = false;
-                    ReportError(ex.Message);
+                    _opening = null;
+                    operation.Fail(ex);
+                    if (_session == null)
+                        Changes.ShowWelcomeState();
+                });
+            }
+        }, ticket.Token);
+    }
+
+    /// <summary>
+    /// Re-reads the status of the open checkout (F5, after writes, or automatically with <paramref name="background"/>)
+    /// and applies it keeping the selection and the shown comparison when unchanged.
+    /// </summary>
+    public void Refresh(bool background = false)
+    {
+        if (_session is not { } session || _isOpening)
+            return;
+        var ticket = _refresh.Begin();
+        Interlocked.Increment(ref _generation);
+        var operation = Operations.Start("Refreshing changes…", background ? OperationOptions.BackgroundRead : OperationOptions.Read);
+        operation.Token.Register(() => _ui.Post(() =>
+        {
+            if (!ticket.IsCurrent)
+                return;
+            _refresh.Cancel();
+            operation.Cancelled();
+        }));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var status = await session.Git.ReadWorkspaceStatusAsync(session.Location, ticket.Token).ConfigureAwait(false);
+                var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
+                var next = CreateSession(session.Git, session.Location, status, session.MainPath,
+                    session.RepositoryName == Name(session.MainPath) ? null : session.RepositoryName);
+                _ui.Post(() =>
+                {
+                    if (!ticket.IsCurrent || !ReferenceEquals(_session, session))
+                    {
+                        operation.Complete();
+                        return;
+                    }
+                    Session = next;
+                    operation.Complete();
+                    Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false);
+                    if (_view == WorkspaceView.History)
+                        History.Enter();
+                    Refreshed?.Invoke();
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) when (OperationTracker.IsReportable(ex))
+            {
+                _ui.Post(() =>
+                {
+                    if (ticket.IsCurrent)
+                        operation.Fail(ex);
+                    else
+                        operation.Complete();
                 });
             }
         }, ticket.Token);
@@ -140,17 +232,27 @@ public sealed class WorkspaceController : ObservableObject
         }
     }
 
-    internal void ReportError(string message)
+    private RecentRepository? FindRecent(string full)
     {
-        Error = message.Split('\n')[0];
-        StatusText = Error;
+        try
+        {
+            return Settings.Current.Recent.ToArray().FirstOrDefault(entry =>
+                PathKeys.Same(entry.CheckoutPath, full) || PathKeys.Same(entry.MainPath, full));
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
     }
 
-    private static string Name(string path) =>
-        Path.GetFileName(Path.TrimEndingDirectorySeparator(path)) is { Length: > 0 } name ? name : path;
+    private static WorkspaceSession CreateSession(GitRepository git, RepositoryLocation location, RepositoryStatus status,
+        string main, string? alias) =>
+        new(git, location, status,
+            alias is { Length: > 0 } ? alias : Name(main),
+            Name(location.CommandDirectory),
+            status.Branch ?? (status.Head is { Length: >= 8 } head ? $"Detached at {head[..8]}" : "No branch"),
+            main);
 
-    private static bool SamePath(string? left, string? right) =>
-        left != null && right != null && string.Equals(
-            Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
-            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    internal static string Name(string path) =>
+        Path.GetFileName(Path.TrimEndingDirectorySeparator(path)) is { Length: > 0 } name ? name : path;
 }

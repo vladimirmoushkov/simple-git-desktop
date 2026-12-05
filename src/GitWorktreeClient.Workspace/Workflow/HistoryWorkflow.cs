@@ -1,6 +1,8 @@
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Caching;
 using GitWorktreeClient.Workspace.Comparison;
+using GitWorktreeClient.Workspace.Operations;
+using GitWorktreeClient.Workspace.Shell;
 using GitWorktreeClient.Workspace.Threading;
 
 namespace GitWorktreeClient.Workspace.Workflow;
@@ -38,13 +40,73 @@ public sealed class HistoryWorkflow : ObservableObject
     {
         _owner = owner;
         _ui = ui;
-        Comparison = new ComparisonWorkflow(ui, service, "Select a file from this commit");
+        Comparison = new ComparisonWorkflow(ui, service, "Select a file from this commit", owner.Time);
+        CommitsState = new ViewState(ui, owner.Time);
+        FilesState = new ViewState(ui, owner.Time);
+    }
+
+    /// <summary>Loading, empty and error message for the commit list.</summary>
+    public ViewState CommitsState { get; }
+
+    /// <summary>Loading, empty and error message for the changed-files list.</summary>
+    public ViewState FilesState { get; }
+
+    private Operation? _commitsOperation;
+    private Operation? _filesOperation;
+    private string _fileFilter = "";
+
+    /// <summary>Filters the changed files by path (case-insensitive substring).</summary>
+    public string FileFilter
+    {
+        get => _fileFilter;
+        set
+        {
+            if (Set(ref _fileFilter, value ?? ""))
+                ApplyFileFilter();
+        }
+    }
+
+    /// <summary>The changed files shown (filtered).</summary>
+    public IReadOnlyList<FileItem> VisibleFiles { get => _visibleFiles; private set => Set(ref _visibleFiles, value); }
+    private IReadOnlyList<FileItem> _visibleFiles = [];
+
+    private void ApplyFileFilter()
+    {
+        var filter = _fileFilter.Trim();
+        VisibleFiles = filter.Length == 0 ? _fileItems
+            : _fileItems.Where(file => file.Path.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (_fileItems.Count > 0 && _visibleFiles.Count == 0)
+            FilesState.ShowEmpty($"No changed file matches “{filter}”");
+        else if (_fileItems.Count > 0)
+            FilesState.ShowContent();
+    }
+
+    private void EndCommitsOperation(bool cancelled = false)
+    {
+        var operation = _commitsOperation;
+        _commitsOperation = null;
+        if (cancelled) operation?.Cancelled(); else operation?.Complete();
+    }
+
+    private void EndFilesOperation(bool cancelled = false)
+    {
+        var operation = _filesOperation;
+        _filesOperation = null;
+        if (cancelled) operation?.Cancelled(); else operation?.Complete();
     }
 
     public ComparisonWorkflow Comparison { get; }
     public IReadOnlyList<CommitItem> Commits { get => _commits; private set => Set(ref _commits, value); }
     public CommitItem? SelectedCommit { get => _selectedCommit; private set => Set(ref _selectedCommit, value); }
-    public IReadOnlyList<FileItem> Files { get => _fileItems; private set => Set(ref _fileItems, value); }
+    public IReadOnlyList<FileItem> Files
+    {
+        get => _fileItems;
+        private set
+        {
+            if (Set(ref _fileItems, value))
+                ApplyFileFilter();
+        }
+    }
     public FileItem? SelectedFile { get => _selectedFile; private set => Set(ref _selectedFile, value); }
     public bool IsLoadingCommits { get => _isLoadingCommits; private set => Set(ref _isLoadingCommits, value); }
     public bool IsLoadingFiles { get => _isLoadingFiles; private set => Set(ref _isLoadingFiles, value); }
@@ -74,6 +136,10 @@ public sealed class HistoryWorkflow : ObservableObject
         IsLoadingCommits = IsLoadingFiles = false;
         Summary = "Commits at the selected checkout";
         FilesSummary = "";
+        EndCommitsOperation();
+        EndFilesOperation();
+        CommitsState.ShowContent();
+        FilesState.ShowContent();
         Comparison.Clear("Select a file from this commit");
     }
 
@@ -86,6 +152,7 @@ public sealed class HistoryWorkflow : ObservableObject
         if (tip == null)
         {
             Summary = "This checkout has no commits";
+            CommitsState.ShowEmpty("This checkout has no commits");
             return;
         }
 
@@ -120,6 +187,8 @@ public sealed class HistoryWorkflow : ObservableObject
             Files = [];
             SelectedFile = null;
             Summary = "Commits at the selected checkout";
+            CommitsState.ShowContent();
+            EndCommitsOperation();
         }
         if (IsLoadingFiles)
         {
@@ -128,6 +197,8 @@ public sealed class HistoryWorkflow : ObservableObject
             Files = [];
             SelectedFile = null;
             FilesSummary = "";
+            FilesState.ShowContent();
+            EndFilesOperation();
         }
         Comparison.Suspend("Select a file from this commit");
     }
@@ -149,6 +220,20 @@ public sealed class HistoryWorkflow : ObservableObject
         var stream = _stream ??= session.Git.OpenHistory(session.Location, tip, PageSize);
         _streamTip = tip;
         var partialApplied = 0;
+        CommitsState.ShowLoading("Reading commits…");
+        EndCommitsOperation();
+        var operation = _commitsOperation = _owner.Operations.Start("Reading commits…", OperationOptions.BackgroundRead);
+        operation.Token.Register(() => _ui.Post(() =>
+        {
+            if (!ticket.IsCurrent || !ReferenceEquals(_commitsOperation, operation))
+                return;
+            _commitsRead.Cancel();
+            IsLoadingCommits = false;
+            _page = null;
+            Summary = "Reading commits was cancelled";
+            CommitsState.ShowEmpty("Reading commits was cancelled", "Try again", new RelayCommand(Enter));
+            EndCommitsOperation(cancelled: true);
+        }));
         _ = Task.Run(async () =>
         {
             try
@@ -165,6 +250,7 @@ public sealed class HistoryWorkflow : ObservableObject
                         if (!ticket.IsCurrent || _commits.Count > 0)
                             return;
                         Commits = rows;
+                        CommitsState.ShowContent();
                         CommitsApplied?.Invoke();
                         if (_selectedCommit == null && rows.Length > 0)
                             SelectCommit(rows[0]);
@@ -191,7 +277,10 @@ public sealed class HistoryWorkflow : ObservableObject
                         return;
                     IsLoadingCommits = false;
                     Summary = "Unable to read history";
-                    _owner.ReportError(ex.Message);
+                    CommitsState.ShowError("Unable to read history", "Try again", new RelayCommand(Enter));
+                    var failed = _commitsOperation;
+                    _commitsOperation = null;
+                    failed?.Fail(ex);
                 });
             }
         }, ticket.Token);
@@ -201,6 +290,11 @@ public sealed class HistoryWorkflow : ObservableObject
     {
         _page = page;
         IsLoadingCommits = false;
+        EndCommitsOperation();
+        if (page.Commits.Count == 0)
+            CommitsState.ShowEmpty("No commits");
+        else
+            CommitsState.ShowContent();
         var hadRows = _commits.Count > 0;
         var selectedId = _selectedCommit?.Commit.Id;
         if (!_commits.SequenceEqual(page.Commits))
@@ -226,11 +320,15 @@ public sealed class HistoryWorkflow : ObservableObject
         SelectedCommit = commit;
         Files = [];
         SelectedFile = null;
+        _fileFilter = "";
+        Raise(nameof(FileFilter));
         if (commit == null)
         {
             _filesRead.Cancel();
             IsLoadingFiles = false;
             FilesSummary = "";
+            EndFilesOperation();
+            FilesState.ShowContent();
             Comparison.Clear("Select a commit");
             return;
         }
@@ -245,6 +343,7 @@ public sealed class HistoryWorkflow : ObservableObject
         if (_files.TryGet((commit.Commit.Id, parent), out var cached))
         {
             _filesRead.Cancel();
+            EndFilesOperation();
             ApplyFiles(cached, selectFirst);
             return;
         }
@@ -252,7 +351,21 @@ public sealed class HistoryWorkflow : ObservableObject
         var ticket = _filesRead.Begin();
         IsLoadingFiles = true;
         FilesSummary = "Reading changed files…";
+        FilesState.ShowLoading("Reading changed files…");
         Comparison.Clear("Select a file from this commit");
+        EndFilesOperation();
+        var operation = _filesOperation = _owner.Operations.Start("Reading files in this commit…", OperationOptions.BackgroundRead);
+        operation.Token.Register(() => _ui.Post(() =>
+        {
+            if (!ticket.IsCurrent || !ReferenceEquals(_filesOperation, operation))
+                return;
+            _filesRead.Cancel();
+            IsLoadingFiles = false;
+            FilesSummary = "";
+            FilesState.ShowEmpty("Reading changed files was cancelled", "Try again",
+                new RelayCommand(() => { if (_selectedCommit is { } again) LoadFiles(again, selectFirst: true); }));
+            EndFilesOperation(cancelled: true);
+        }));
         _ = Task.Run(async () =>
         {
             try
@@ -276,7 +389,11 @@ public sealed class HistoryWorkflow : ObservableObject
                         return;
                     IsLoadingFiles = false;
                     FilesSummary = "Unable to load changed files";
-                    _owner.ReportError(ex.Message);
+                    FilesState.ShowError("Unable to load the changed files", "Try again",
+                        new RelayCommand(() => { if (_selectedCommit is { } again) LoadFiles(again, selectFirst: true); }));
+                    var failed = _filesOperation;
+                    _filesOperation = null;
+                    failed?.Fail(ex);
                 });
             }
         }, ticket.Token);
@@ -285,7 +402,12 @@ public sealed class HistoryWorkflow : ObservableObject
     private void ApplyFiles(FileItem[] items, bool selectFirst)
     {
         IsLoadingFiles = false;
+        EndFilesOperation();
         Files = items;
+        if (items.Length == 0)
+            FilesState.ShowEmpty("This commit has no file changes");
+        else
+            ApplyFileFilter();
         FilesSummary = $"{items.Length:N0} changed file{(items.Length == 1 ? "" : "s")}";
         FilesApplied?.Invoke();
         if (selectFirst && items.Length > 0)

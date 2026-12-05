@@ -244,7 +244,20 @@ public sealed class SettingsStore
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temporary, file, overwrite: true);
+            // A reader (R32, an indexer, antivirus) holding the file open makes the replace fail for a moment on
+            // Windows; retry briefly instead of losing the update.
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temporary, file, overwrite: true);
+                    break;
+                }
+                catch (Exception ex) when (attempt < 8 && ex is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(10 * attempt);
+                }
+            }
         }
         finally
         {

@@ -13,6 +13,7 @@ public interface ISelector
     IReadOnlyList<SelectorItem> VisibleItems { get; }
     SelectorItem? Highlighted { get; set; }
     int HighlightedIndex { get; }
+    bool IsLoading { get; }
     bool IsLoadingVisible { get; }
     string? Message { get; }
     bool HasMessage { get; }
@@ -177,6 +178,25 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
     {
         IsOpen = false;
         IsLoadingVisible = false;
+    }
+
+    /// <summary>Asks the flyout to close (before an action opens a dialog over the window).</summary>
+    public void RequestClose()
+    {
+        if (_isOpen)
+            CloseRequested?.Invoke();
+    }
+
+    /// <summary>Re-reads the rows now if the flyout is open (after a write changed them); otherwise on the next open.</summary>
+    public void Refresh()
+    {
+        _stamp = null;
+        if (_isOpen)
+        {
+            BeforeOpen?.Invoke();
+            if (_read != null)
+                Reload();
+        }
     }
 
     private void Reload()

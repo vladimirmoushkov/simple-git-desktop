@@ -2,11 +2,14 @@ using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Data.Converters;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using GitWorktreeClient.Desktop.Input;
+using GitWorktreeClient.Workspace.Commands;
 using GitWorktreeClient.Workspace.Selectors;
 
 namespace GitWorktreeClient.Desktop.Controls;
@@ -40,6 +43,10 @@ public sealed partial class SelectorPanel : UserControl
             }
         }, RoutingStrategies.Tunnel);
     }
+
+    /// <summary>A footer command's label with its access-key marker ("C_lone…"), so Alt+key works inside the flyout.</summary>
+    public static readonly IValueConverter AccessTextOf = new FuncValueConverter<AppCommand?, string>(command =>
+        command == null ? "" : CommandBinder.Fallback?.AccessText(command) ?? command.Label);
 
     /// <summary>The panel asks its flyout to close (Escape).</summary>
     public event Action? CloseRequested;
@@ -161,6 +168,9 @@ public sealed class SelectorFlyout
     }
 
     public bool IsOpen => _flyout.IsOpen;
+
+    /// <summary>The flyout's content (checks and renders).</summary>
+    public SelectorPanel Panel => _panel;
 
     public void Toggle()
     {

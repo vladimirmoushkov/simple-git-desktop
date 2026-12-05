@@ -58,7 +58,8 @@ public sealed class ComposerViewModel : ObservableObject
                 RaiseCommitState();
         };
         shell.Workspace.PropertyChanged += OnWorkspaceChanged;
-        shell.Workspace.Opened += () => { ReadAuthor(force: true); UpdatePending(); };
+        // After the first comparison of a newly opened checkout (R32 defers these reads behind the preview too).
+        shell.Workspace.Opened += () => AfterFirstComparison(() => { ReadAuthor(force: true); UpdatePending(); });
         shell.Workspace.Refreshed += () => { ReadAuthor(force: false); UpdatePending(); };
         shell.Settings.Changed += () =>
         {
@@ -166,6 +167,9 @@ public sealed class ComposerViewModel : ObservableObject
 
     // ------------------------------------------------------------------ commit enablement
 
+    /// <summary>The Commit button's text with its access key (Alt+M): "Co_mmit 3 files".</summary>
+    public string CommitAccessText => "Co_m" + CommitText[3..];
+
     public string CommitText => _changes.Staged.Count switch
     {
         0 => "Commit",
@@ -208,6 +212,7 @@ public sealed class ComposerViewModel : ObservableObject
     private void RaiseCommitState()
     {
         Raise(nameof(CommitText));
+        Raise(nameof(CommitAccessText));
         Raise(nameof(StagedHint));
         Raise(nameof(CommitBlockedReason));
         Raise(nameof(CanCommit));
@@ -446,6 +451,32 @@ public sealed class ComposerViewModel : ObservableObject
                 });
             }
         }, ticket.Token);
+    }
+
+    /// <summary>Runs <paramref name="action"/> once the Changes comparison has loaded (at most 1 s later), so the
+    /// identity and pending-commit reads do not compete with the first diff.</summary>
+    private void AfterFirstComparison(Action action)
+    {
+        var comparison = _changes.Comparison;
+        if (!comparison.IsLoading)
+        {
+            action();
+            return;
+        }
+        var done = false;
+        ITimer? timer = null;
+        void Run()
+        {
+            if (done)
+                return;
+            done = true;
+            comparison.DocumentCompleted -= OnCompleted;
+            timer?.Dispose();
+            action();
+        }
+        void OnCompleted(Comparison.ComparisonDocument _) => Run();
+        comparison.DocumentCompleted += OnCompleted;
+        timer = _shell.Time.CreateTimer(_ => _shell.Ui.Post(Run), null, TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
     }
 
     // ------------------------------------------------------------------ checkout changes

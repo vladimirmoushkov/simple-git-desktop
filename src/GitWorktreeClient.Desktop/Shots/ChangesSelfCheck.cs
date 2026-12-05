@@ -153,6 +153,28 @@ internal static class ChangesSelfCheck
             Check("F5 keeps the comparison and its viewport", ReferenceEquals(document, changes.Comparison.Document) &&
                 window.ChangesComparison.Diff.VerticalOffset == offset && !changes.Comparison.State.IsVisible);
 
+            // ---- refresh after an edit re-reads the shown file and keeps its viewport
+            if (changes.Unstaged.FirstOrDefault(item => item.Path == "src/app/Large.cs") is { } large)
+            {
+                changes.Select(large);
+                Pump(() => changes.Comparison.Document is { IsComplete: true } loaded && loaded.Request.Path == large.Path, 10_000);
+                Pump(() => false, 100);
+                var diff = window.ChangesComparison.Diff;
+                diff.ScrollTo(300);
+                var scrolled = diff.VerticalOffset;
+                var shown = changes.Comparison.Document;
+                File.AppendAllText(Path.Combine(window.Controller.Session!.CheckoutPath, "src", "app", "Large.cs"), "\n    var extra = 1;\n");
+                Press(window, Key.F5);
+                WaitIdle(shell);
+                Pump(() => changes.Comparison.Document is { IsComplete: true } reread && !ReferenceEquals(reread, shown), 10_000);
+                Pump(() => false, 100);
+                Check("F5 after an edit re-reads the file and keeps its viewport", scrolled > 0 &&
+                    !ReferenceEquals(shown, changes.Comparison.Document) && Math.Abs(diff.VerticalOffset - scrolled) < 1 &&
+                    changes.Selected?.Path == large.Path);
+            }
+            else
+                Check("the fixture has src/app/Large.cs", false);
+
             // ---- drafts survive view switches and checkout switches
             composer.Message = "Draft kept across views";
             Press(window, Key.D2, RawInputModifiers.Control);

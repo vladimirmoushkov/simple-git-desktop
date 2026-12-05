@@ -32,11 +32,15 @@ internal abstract class InputInjector
     public abstract void Click(Control target, double x, double y);
     public abstract void Wheel(Control target, double notches, bool horizontal);
 
+    /// <summary>Presses and releases a function key (F5 = 5) on the window.</summary>
+    public abstract void FunctionKey(int number);
+
     private sealed class Win32Injector(Window window, nint hwnd) : InputInjector
     {
         private const uint WM_MOUSEMOVE = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
         private const uint WM_MOUSEWHEEL = 0x020A, WM_MOUSEHWHEEL = 0x020E;
         private const int MK_LBUTTON = 0x0001;
+        private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101;
 
         public override string Kind => "win32-postmessage";
 
@@ -61,6 +65,15 @@ internal abstract class InputInjector
             PostMessageW(hwnd, WM_LBUTTONUP, 0, lParam);
         }
 
+        public override void FunctionKey(int number)
+        {
+            // VK_F1 = 0x70; scan codes F1-F10 = 0x3B-0x44. lParam: repeat 1, scan code; key up adds previous-state and transition bits.
+            var vk = (nint)(0x70 + number - 1);
+            var scan = (0x3B + number - 1) << 16;
+            PostMessageW(hwnd, WM_KEYDOWN, vk, 1 | scan);
+            PostMessageW(hwnd, WM_KEYUP, vk, unchecked((nint)(0xC0000001u | (uint)scan)));
+        }
+
         public override void Wheel(Control target, double notches, bool horizontal)
         {
             var screen = target.PointToScreen(new Point(target.Bounds.Width / 2, target.Bounds.Height / 2));
@@ -80,6 +93,8 @@ internal abstract class InputInjector
         [DllImport("libX11.so.6")] private static extern int XFlush(nint display);
         [DllImport("libXtst.so.6")] private static extern int XTestFakeMotionEvent(nint display, int screen, int x, int y, ulong delay);
         [DllImport("libXtst.so.6")] private static extern int XTestFakeButtonEvent(nint display, uint button, bool press, ulong delay);
+        [DllImport("libXtst.so.6")] private static extern int XTestFakeKeyEvent(nint display, uint keycode, bool press, ulong delay);
+        [DllImport("libX11.so.6")] private static extern byte XKeysymToKeycode(nint display, ulong keysym);
 
         public static X11Injector? TryCreate(Window window)
         {
@@ -103,6 +118,14 @@ internal abstract class InputInjector
             Move(target, x, y);
             XTestFakeButtonEvent(display, 1, true, 0);
             XTestFakeButtonEvent(display, 1, false, 0);
+            XFlush(display);
+        }
+
+        public override void FunctionKey(int number)
+        {
+            var keycode = XKeysymToKeycode(display, 0xFFBEu + (ulong)(number - 1)); // XK_F1 = 0xFFBE
+            XTestFakeKeyEvent(display, keycode, true, 0);
+            XTestFakeKeyEvent(display, keycode, false, 0);
             XFlush(display);
         }
 

@@ -335,6 +335,31 @@ public sealed class ChangesGitTests : IAsyncLifetime
         Assert.True(await app.Get(() => app.Changes.Selection.IsEmpty));
     }
 
+    [Fact]
+    public async Task A_selection_made_while_Git_reads_after_a_write_is_respected()
+    {
+        var repo = TestGit.NewRepository(_root, "respect", ("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n"));
+        TestGit.Write(repo, "a.txt", "a changed\n");
+        TestGit.Write(repo, "b.txt", "b changed\n");
+        TestGit.Write(repo, "c.txt", "c changed\n");
+        await using var app = await ChangesHarness.OpenAsync(repo, Settings);
+        await app.DoAsync(async () =>
+        {
+            await app.Composer.Actions.StageAsync([app.Unstaged("a.txt")]);
+            // The refresh that follows the write is still reading: the user picks c.txt.
+            app.Changes.Select(app.Unstaged("c.txt"));
+            return true;
+        });
+        await app.WhenIdleAsync();
+        Assert.Equal("c.txt", await app.Get(() => app.Changes.Selected?.Path));
+        Assert.Equal("c.txt", await app.Get(() => app.Changes.Comparison.Request?.Path));
+
+        // Without the user's choice the selection moves to the file that took a.txt's place.
+        await app.DoAsync(() => app.Composer.Actions.StageAsync([app.Unstaged("c.txt")]));
+        await app.WhenIdleAsync();
+        Assert.Equal("b.txt", await app.Get(() => app.Changes.Selected?.Path));
+    }
+
     private static async Task<bool> UndoAsync(ChangesHarness app)
     {
         var undo = await app.Get(() => app.Composer.Actions.UndoAsync());

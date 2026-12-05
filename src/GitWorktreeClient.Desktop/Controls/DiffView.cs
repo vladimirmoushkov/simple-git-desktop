@@ -98,6 +98,10 @@ public sealed class DiffView : Control
         base.OnPropertyChanged(change);
         if (change.Property == DocumentProperty)
         {
+            // The same file re-read (a refresh after an edit): come back to the same place once its rows are in.
+            var keep = change.OldValue is ComparisonDocument previous && change.NewValue is ComparisonDocument next &&
+                       previous.Request == next.Request && (_offsetY > 0 || _offsetX > 0);
+            _restore = keep ? (_offsetY, _offsetX) : null;
             _offsetY = _offsetX = 0;
             _signaledFirst = _signaledComplete = false;
             _cache.Clear();
@@ -147,7 +151,18 @@ public sealed class DiffView : Control
         var document = Document;
         _rowCount = document == null ? 0 : LayoutMode == ComparisonLayout.Unified ? document.Unified.Count : document.Before.Count;
         ClampOffsets();
+        if (_restore is { } restore && document != null && (document.IsComplete || MaxOffsetY >= restore.Y))
+        {
+            _restore = null;
+            _offsetY = restore.Y;
+            _offsetX = restore.X;
+            ClampOffsets();
+            ViewportChanged?.Invoke();
+        }
     }
+
+    /// <summary>Viewport to return to when a refreshed document of the same file has enough rows (cleared by any scroll).</summary>
+    private (double Y, double X)? _restore;
 
     // ----- geometry -----
 
@@ -231,6 +246,7 @@ public sealed class DiffView : Control
 
     public void ScrollTo(double y, double? x = null)
     {
+        _restore = null;
         var oldY = _offsetY;
         var oldX = _offsetX;
         _offsetY = Math.Round(y);
@@ -696,6 +712,7 @@ public sealed class DiffView : Control
 
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
     {
+        _restore = null;
         base.OnPointerWheelChanged(e);
         var dx = e.Delta.X;
         var dy = e.Delta.Y;

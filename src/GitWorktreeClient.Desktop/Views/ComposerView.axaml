@@ -41,7 +41,8 @@
             <gwc:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource GwcTextSubtle}" />
           </StackPanel>
         </Button>
-        <Button Name="CommitButton" Grid.Column="1" Classes="primary" MinWidth="112" Content="{Binding CommitText}"
+        <Button Name="CommitButton" Grid.Column="1" Classes="primary" MinWidth="112" Content="{Binding CommitAccessText}"
+                AutomationProperties.Name="{Binding CommitText}"
                 input:CommandBinder.Command="changes.commit" />
       </Grid>
       <Border Name="PendingStrip" Background="{DynamicResource GwcPanelAltBg}" CornerRadius="6" Padding="8,5,4,5"

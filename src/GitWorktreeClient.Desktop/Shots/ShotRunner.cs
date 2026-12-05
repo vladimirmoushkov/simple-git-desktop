@@ -62,15 +62,17 @@ internal static class ShotRunner
                     Pump(() => false, 120);
                     foreach (var scale in Scales)
                     {
-                        var pixels = new PixelSize((int)Math.Round(width * scale), (int)Math.Round(height * scale));
-                        using var bitmap = new RenderTargetBitmap(pixels, new Vector(96 * scale, 96 * scale));
-                        bitmap.Render(window);
+                        // The compositor path a live window uses: scale the headless window and capture its frame.
+                        window.SetRenderScaling(scale);
+                        Pump(() => false, 60);
+                        using var bitmap = window.CaptureRenderedFrame() ?? throw new InvalidOperationException("No frame was rendered.");
                         var file = Path.Combine(directory, $"{view.ToString().ToLowerInvariant()}-{theme}-{width}x{height}@{scale:0.0}x.png");
                         bitmap.Save(file);
                         written++;
                         Console.WriteLine(file);
                     }
                 }
+                window.SetRenderScaling(1);
                 window.Close();
                 Pump(() => false, 20);
             }

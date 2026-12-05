@@ -1,24 +1,35 @@
 #!/bin/sh
-# Usage (inside the container): run-xvfb.sh <scenario> <runs> <checkout> [KEY=VALUE ...]
-# Copies read-only mounted checkouts from /in/<name> to /work/<name> first (the host repository is never written),
-# starts Xvfb on :99 (1920x1080x24, software rendering), then runs the scenario <runs> times plus one warm-up,
-# writing /out/<scenario>-NN.jsonl. Extra KEY=VALUE pairs are exported (e.g. GWC_BENCH_FILE=big/Large.cs).
+# Container entry point. Starts Xvfb on :99 (1920x1080x24) and runs either
+#   run-xvfb.sh bench <gwc-bench run arguments...>      (gwc-bench mounted at /bench, results under /out)
+#   run-xvfb.sh <scenario> <runs> <checkout> [KEY=VALUE ...]   (plain loop writing /out/<scenario>-NN.jsonl)
+# Read-only mounted checkouts under /in/<name> are copied to /work/<name> first, so the host repository is
+# never written; the copy's index stat data is refreshed once, as on any Linux checkout.
 set -eu
-scenario="$1"; runs="$2"; checkout="$3"; shift 3
-for pair in "$@"; do export "$pair"; done
 
-if [ ! -d "/work/$checkout" ]; then
-  mkdir -p /work
-  cp -a "/in/$checkout" "/work/$checkout"
-  # Refresh the index stat data for this filesystem once (what any Linux checkout already has).
-  git -C "/work/$checkout" status --porcelain >/dev/null 2>&1 || true
-fi
+for source in /in/*; do
+  [ -d "$source" ] || continue
+  name=$(basename "$source")
+  if [ ! -d "/work/$name" ]; then
+    mkdir -p /work
+    cp -a "$source" "/work/$name"
+    git -C "/work/$name" status --porcelain >/dev/null 2>&1 || true
+  fi
+done
 
 Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 xvfb=$!
 export DISPLAY=:99
 for i in $(seq 1 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
 
+if [ "$1" = "bench" ]; then
+  shift
+  /bench/gwc-bench run "$@" || echo "gwc-bench exit $?"
+  kill "$xvfb" 2>/dev/null || true
+  exit 0
+fi
+
+scenario="$1"; runs="$2"; checkout="$3"; shift 3
+for pair in "$@"; do export "$pair"; done
 mkdir -p /out
 settings="/tmp/settings-$scenario.json"
 rm -f "$settings"

@@ -55,3 +55,21 @@ $slow = $events | Where-Object ev -eq 'slow-render'
 if ($slow) { Write-Output ("`nDiff render passes over 16 ms: {0} across all runs; median {1:N1} ms, worst {2:N1} ms" -f $slow.Count, (Rank ($slow.ms) 50), ($slow.ms | Measure-Object -Maximum).Maximum) }
 $stalls = $events | Where-Object ev -eq 'stall'
 if ($stalls) { Write-Output ("UI stalls over 50 ms: {0} across all runs; median {1:N0} ms, worst {2:N0} ms" -f $stalls.Count, (Rank ($stalls.ms) 50), ($stalls.ms | Measure-Object -Maximum).Maximum) }
+
+# Milestones measured to the batch "processed" point (render thread picked up the committed frame).
+$actions = @{}
+foreach ($e in ($events | Where-Object ev -eq 'action')) { $actions["$($e._trace)|$($e.id)"] = $e }
+$processed = foreach ($e in ($events | Where-Object { $_.ev -in 'ack', 'first', 'done' -and $null -ne $_.processedUtc })) {
+    $key = "$($e._trace)|$($e.id)"
+    if ($actions.ContainsKey($key)) {
+        [pscustomobject]@{ Name = "$($actions[$key].name).$($e.ev)"; Processed = $e.processedUtc - $actions[$key].utc; Rendered = $e.utc - $actions[$key].utc }
+    }
+}
+if ($processed) {
+    Write-Output "`n| Milestone | n | processed median | processed p95 | rendered median | rendered p95 |"
+    Write-Output '| --- | ---: | ---: | ---: | ---: | ---: |'
+    foreach ($group in ($processed | Group-Object Name | Sort-Object Name)) {
+        $p = @($group.Group | ForEach-Object Processed); $r = @($group.Group | ForEach-Object Rendered)
+        Write-Output ("| {0} | {1} | {2:N1} | {3:N1} | {4:N1} | {5:N1} |" -f $group.Name, $p.Count, (Rank $p 50), (Rank $p 95), (Rank $r 50), (Rank $r 95))
+    }
+}

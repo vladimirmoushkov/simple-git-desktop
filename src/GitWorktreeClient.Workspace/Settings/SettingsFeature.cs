@@ -234,19 +234,7 @@ public sealed class SettingsFeature
         commands[RepositoryCommands.RepositorySettings].SetHandler(
             parameter => OpenRepositorySettingsAsync((parameter as RepositoryItem)?.Entry ?? parameter as RecentRepository),
             parameter => (parameter is RepositoryItem or RecentRepository || Workspace.HasSession) && _repositoryDialog is not { IsClosed: false });
-        commands[SettingsCommands.OpenInEditor].SetHandler(_ => OpenInEditorAsync(_shell.ActiveFilePath()!),
-            _ => _shell.ActiveFilePath() != null, _ => "Select a file");
-        foreach (var comparison in new[] { Workspace.Changes.Comparison, Workspace.History.Comparison })
-            comparison.PropertyChanged += (_, e) =>
-            {
-                if (e.PropertyName == nameof(ComparisonWorkflow.Request))
-                    commands[SettingsCommands.OpenInEditor].Refresh();
-            };
-        Workspace.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName == nameof(WorkspaceController.View))
-                commands[SettingsCommands.OpenInEditor].Refresh();
-        };
+        // "Open in editor" (comparison.openInEditor) belongs to the history feature; it delegates to OpenInEditorAsync.
         Dialogs.Changed += () => commands[SettingsCommands.OpenSettings].Refresh();
         Workspace.Opened += PrewarmAfterOpen;
     }

@@ -32,6 +32,8 @@ public sealed class DiffView : Control
     private const double CodePadding = 8;
     private const double VBarWidth = 12;
     private const double HBarHeight = 10;
+    private const double RulerWidth = 4;
+    private const double RulerOpacity = 0.5;
     private const int WindowAlign = 256;
     private const int LongLine = 2048;
     private const int FallbackLimit = 2000;
@@ -54,6 +56,13 @@ public sealed class DiffView : Control
     private bool _hoverH;
     private bool _signaledFirst;
     private bool _signaledComplete;
+    private GlyphRun? _plusRun;
+    private GlyphRun? _minusRun;
+    private readonly Dictionary<int, FormattedText> _bandsByCount = new();
+    private readonly Dictionary<string, FormattedText> _bandsByText = new(StringComparer.Ordinal);
+
+    /// <summary>The removed-line marker: a true minus sign, not a hyphen.</summary>
+    internal const string MinusSign = "−";
 
     public DiffView()
     {
@@ -113,6 +122,8 @@ public sealed class DiffView : Control
         base.OnAttachedToVisualTree(e);
         ActualThemeVariantChanged += OnThemeChanged;
         _palette = Palette.Resolve(this);
+        _bandsByCount.Clear();
+        _bandsByText.Clear();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -126,6 +137,8 @@ public sealed class DiffView : Control
         _palette = Palette.Resolve(this);
         _rulerKey = null;
         _cache.Clear();
+        _bandsByCount.Clear();
+        _bandsByText.Clear();
         InvalidateVisual();
     }
 
@@ -338,8 +351,11 @@ public sealed class DiffView : Control
             var rowRect = new Rect(pane.Bounds.X, top, pane.Bounds.Width, LineHeight);
             if (row.IsNote)
             {
+                // Collapsed context: a band across gutter and code with a centered count, not code text.
                 context.FillRectangle(_palette.HunkBg!, rowRect);
-                DrawSimple(context, row.Text, new Point(codeLeft + CodePadding, top), _palette.HunkText!);
+                var band = Band(row);
+                context.DrawText(band, new Point(Math.Round(pane.Bounds.X + (pane.Bounds.Width - band.Width) / 2),
+                    Math.Round(top + (LineHeight - band.Height) / 2)));
                 continue;
             }
 
@@ -363,9 +379,10 @@ public sealed class DiffView : Control
             }
             else
                 DrawNumber(context, pane.Before ? row.OldLine : row.NewLine, pane.Bounds.X + pane.NumberWidth - 8, top);
-            if (mark != null)
-                DrawSimple(context, row.Kind == PatchLineKind.Added ? "+" : "−",
-                    new Point(pane.Bounds.X + gutter - MarkerWidth + (MarkerWidth - _font.CharWidth) / 2, top), mark);
+            if (mark != null && Marker(row.Kind == PatchLineKind.Added) is { } marker)
+                using (context.PushTransform(Matrix.CreateTranslation(
+                           pane.Bounds.X + gutter - MarkerWidth + (MarkerWidth - _font.CharWidth) / 2, top)))
+                    context.DrawGlyphRun(mark, marker);
 
             if (row.SourceIndex >= 0)
             {
@@ -502,14 +519,39 @@ public sealed class DiffView : Control
             context.DrawGlyphRun(_palette.LineNumber!, run);
     }
 
-    private void DrawSimple(DrawingContext context, string text, Point origin, IBrush brush)
+    /// <summary>The "+" or true minus (U+2212) marker run, shaped once.</summary>
+    private GlyphRun? Marker(bool added) => added
+        ? _plusRun ??= _font.CreateRun("+", 0, 1)
+        : _minusRun ??= _font.CreateRun(MinusSign, 0, 1);
+
+    /// <summary>Centered band text for a collapsed-context row, cached per hidden-line count (or note text).</summary>
+    private FormattedText Band(DiffRow row)
     {
-        using var run = _font.CreateRun(text, 0, text.Length);
-        if (run == null)
-            return;
-        using (context.PushTransform(Matrix.CreateTranslation(origin.X, origin.Y)))
-            context.DrawGlyphRun(brush, run);
+        if (row.Kind == PatchLineKind.Hunk)
+        {
+            var hidden = row.HiddenLines;
+            if (!_bandsByCount.TryGetValue(hidden, out var counted))
+            {
+                if (_bandsByCount.Count > 256)
+                    _bandsByCount.Clear();
+                var text = hidden > 0
+                    ? $"⋯  {hidden.ToString("N0", CultureInfo.CurrentCulture)} unchanged line{(hidden == 1 ? "" : "s")}"
+                    : "⋯";
+                _bandsByCount[hidden] = counted = BandText(text);
+            }
+            return counted;
+        }
+        if (!_bandsByText.TryGetValue(row.Text, out var noted))
+        {
+            if (_bandsByText.Count > 64)
+                _bandsByText.Clear();
+            _bandsByText[row.Text] = noted = BandText(row.Text);
+        }
+        return noted;
     }
+
+    private FormattedText BandText(string text) =>
+        new(text, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, _palette.UiTypeface, 11.5, _palette.HunkText);
 
     private void DrawMessage(DrawingContext context, Rect bounds, string message)
     {
@@ -565,17 +607,19 @@ public sealed class DiffView : Control
 
     private void DrawVerticalBar(DrawingContext context, ComparisonDocument document, Rect bounds, Rect content)
     {
+        // Transparent track: a thin neutral thumb, with the overview ruler's change marks in a 4 px lane beside it.
         var track = VerticalTrack(bounds, content);
-        context.FillRectangle(_palette.Gutter!, track);
-        context.FillRectangle(_palette.Line!, new Rect(track.X, track.Y, 1, track.Height));
+        var lane = track.Right - RulerWidth;
         foreach (var (y, height, brush) in Ruler(document, track))
-            context.FillRectangle(brush, new Rect(track.X + 2, track.Y + y, track.Width - 4, height));
+            context.FillRectangle(brush, new Rect(lane, track.Y + y, RulerWidth, height));
         var (thumbTop, thumbHeight) = VerticalThumb(track);
         if (thumbHeight > 0)
         {
-            var width = _hoverV || _drag == Drag.Vertical ? 8 : 6;
-            context.DrawRectangle(_hoverV || _drag == Drag.Vertical ? _palette.ThumbHover : _palette.Thumb, null,
-                new RoundedRect(new Rect(track.X + (track.Width - width) / 2 + 0.5, thumbTop, width, thumbHeight), width / 2.0));
+            var active = _hoverV || _drag == Drag.Vertical;
+            var width = active ? 8 : 6;
+            var left = active ? track.X : track.X + 1;
+            context.DrawRectangle(active ? _palette.ThumbHover : _palette.Thumb, null,
+                new RoundedRect(new Rect(left, thumbTop, width, thumbHeight), width / 2.0));
         }
     }
 
@@ -640,8 +684,6 @@ public sealed class DiffView : Control
     private void DrawHorizontalBar(DrawingContext context, Rect bounds, Rect content)
     {
         var track = HorizontalTrack(bounds);
-        context.FillRectangle(_palette.Gutter!, track);
-        context.FillRectangle(_palette.Line!, new Rect(track.X, track.Y, track.Width, 1));
         var (left, width) = HorizontalThumb(track);
         if (width <= 0)
             return;
@@ -847,6 +889,7 @@ public sealed class DiffView : Control
         public IBrush? FillerBg, HunkBg, HunkText, LineNumber, Thumb, ThumbHover;
         public IPen? HatchPen;
         public IBrush[] CodeBrushes;
+        public Typeface UiTypeface;
 
         public readonly IBrush Code(SyntaxClass kind) => CodeBrushes[(int)kind];
 
@@ -861,11 +904,14 @@ public sealed class DiffView : Control
             IBrush Soft(string key)
             {
                 var brush = Get(key);
-                return brush is ISolidColorBrush solid ? new ImmutableSolidColorBrush(solid.Color, 0.85) : brush;
+                return brush is ISolidColorBrush solid ? new ImmutableSolidColorBrush(solid.Color, RulerOpacity) : brush;
             }
             var hatch = Get("DiffFillerHatch");
+            var ui = control.TryFindResource("GwcUiFont", control.ActualThemeVariant, out var family) && family is FontFamily uiFamily
+                ? uiFamily : FontFamily.Default;
             return new Palette
             {
+                UiTypeface = new Typeface(ui),
                 Surface = Get("SurfaceBg"), Gutter = Get("DiffGutterBg"), Line = Get("Line"), LineStrong = Get("LineStrong"),
                 Muted = Get("TextMuted"), Text = Get("CodeText"),
                 AddedBg = Get("DiffAddedBg"), AddedGutter = Get("DiffAddedGutter"), AddedMark = Get("DiffAddedMark"),

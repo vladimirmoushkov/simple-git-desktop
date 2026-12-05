@@ -74,9 +74,9 @@ public sealed class TitleBarViewModel : ObservableObject
 
     /// <summary>
     /// The authentication slot of the clone dialog. The settings feature sets it to a factory of its authentication
-    /// fields; without it the clone uses Git's defaults.
+    /// fields, which receives the dialog's URL field (the fields follow its text); without it the clone uses Git's defaults.
     /// </summary>
-    public Func<IAuthenticationChoice>? AuthenticationChoice { get; set; }
+    public Func<TextField, IAuthenticationChoice>? AuthenticationChoice { get; set; }
 
     /// <summary>
     /// A repository was removed from the list (UI thread, common directory). Its registry entry, saved identity and

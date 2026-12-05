@@ -48,6 +48,7 @@ public sealed partial class DialogHost : UserControl
     private DialogService? _service;
     private IInputElement? _returnFocus;
     private DialogViewModel? _shown;
+    private readonly Dictionary<DialogViewModel, IInputElement?> _coveredFocus = [];
 
     public DialogHost()
     {
@@ -70,10 +71,21 @@ public sealed partial class DialogHost : UserControl
         if (e.PropertyName != nameof(DialogService.Current) || _service == null)
             return;
         var next = _service.Current;
+        var focused = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement();
         if (_shown == null && next != null)
-            _returnFocus = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement();
+            _returnFocus = focused;
+        else if (_shown is { IsClosed: false } covered && next != null)
+            _coveredFocus[covered] = focused;      // a dialog opened over this one (DialogService.ShowOverAsync)
         _shown = next;
-        if (next != null)
+        if (next != null && _coveredFocus.Remove(next, out var previous))
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (previous is InputElement { IsEffectivelyVisible: true, IsEffectivelyEnabled: true } element && element.IsAttachedToVisualTree())
+                    element.Focus(NavigationMethod.Tab);
+                else
+                    FocusInitial(next);
+            }, DispatcherPriority.Loaded);
+        else if (next != null)
             Dispatcher.UIThread.Post(() => FocusInitial(next), DispatcherPriority.Loaded);
         else
         {

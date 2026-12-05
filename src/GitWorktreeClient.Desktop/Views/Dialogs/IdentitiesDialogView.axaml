@@ -1,0 +1,61 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:settings="using:GitWorktreeClient.Workspace.Settings"
+             x:Class="GitWorktreeClient.Desktop.Views.Dialogs.IdentitiesDialogView"
+             x:DataType="settings:IdentitiesDialog">
+  <!-- Commit identities. Access keys: P Profiles list, A Add, E Edit, R Remove. Double-click or Enter on a row edits it. -->
+  <UserControl.Styles>
+    <StyleInclude Source="avares://GitWorktreeClient.Desktop/Views/Dialogs/SettingsStyles.axaml" />
+  </UserControl.Styles>
+  <StackPanel Spacing="14">
+    <StackPanel>
+      <Label Classes="field" Content="_Profiles" Target="{Binding #Profiles}" />
+      <Panel>
+        <ListBox Name="Profiles" Classes="plain" ItemsSource="{Binding Editor.Entries}" SelectedItem="{Binding Editor.Selected}"
+                 MinHeight="132" MaxHeight="220" AutomationProperties.Name="Commit identity profiles">
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="settings:IdentityEntry">
+              <StackPanel Margin="6,3" Spacing="1">
+                <TextBlock Text="{Binding Name}" FontWeight="Medium" TextTrimming="CharacterEllipsis" />
+                <TextBlock Text="{Binding Email}" Classes="secondary" TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <TextBlock Classes="secondary" IsVisible="{Binding Editor.IsEmpty}" TextWrapping="Wrap" Margin="14" VerticalAlignment="Center"
+                   HorizontalAlignment="Center" TextAlignment="Center" IsHitTestVisible="False"
+                   Text="No profiles yet. Add one, or add a detected identity below." />
+      </Panel>
+      <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,8,0,0">
+        <Button Name="AddButton" Content="_Add…" Command="{Binding AddAsync}" ToolTip.Tip="Add a profile" />
+        <Button Name="EditButton" Content="_Edit…" Click="OnEdit" IsEnabled="{Binding Editor.HasSelection}" ToolTip.Tip="Edit the selected profile" />
+        <Button Name="RemoveButton" Content="_Remove…" Click="OnRemove" IsEnabled="{Binding Editor.HasSelection}" ToolTip.Tip="Remove the selected profile" />
+      </StackPanel>
+    </StackPanel>
+
+    <StackPanel IsVisible="{Binding Editor.HasSuggestions}" Spacing="6">
+      <TextBlock Classes="label" Text="Detected on this computer" Margin="0" />
+      <ItemsControl ItemsSource="{Binding Editor.Suggestions}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate><StackPanel Spacing="4" /></ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="settings:DetectedIdentity">
+            <Border Classes="detection">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Spacing="1" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding Caption}" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding Source}" Classes="secondary" />
+                </StackPanel>
+                <Button Grid.Column="1" Content="Add" Margin="8,0,0,0" VerticalAlignment="Center" Click="OnAddSuggestion"
+                        ToolTip.Tip="Save this identity as a profile" AutomationProperties.Name="{Binding Caption, StringFormat='Add {0}'}" />
+              </Grid>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+      <TextBlock Classes="hint" Text="Detected identities are not saved unless you add them." TextWrapping="Wrap" />
+    </StackPanel>
+  </StackPanel>
+</UserControl>

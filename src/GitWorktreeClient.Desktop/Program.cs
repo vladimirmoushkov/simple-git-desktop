@@ -71,6 +71,10 @@ internal static class Program
         Options = new LaunchOptions(repository, bench, shots);
 
         // --area header: the title bar's renders and checks (repositories, worktrees, branches, sync) on a disposable fixture.
+        if (shots != null && area == "settings")
+            return SettingsShots.Run(shots);
+        if (selfCheck && area == "settings")
+            return SettingsSelfCheck.Run();
         if (shots != null)
             return area == "header" ? HeaderShots.Run(shots) : ShotRunner.Run(shots, repository);
         if (selfCheck)

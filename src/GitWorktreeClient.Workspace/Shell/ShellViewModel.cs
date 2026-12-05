@@ -35,7 +35,8 @@ public sealed class ShellViewModel : ObservableObject
         HistoryCommands.Register(Commands);
         SettingsCommands.Register(Commands);
         Dialogs = new DialogService(platform.Files);
-        Workspace = new WorkspaceController(ui, platform.Git, Operations, settings, settingsLoaded, comparisons, Time);
+        var git = new SavedGitDiscovery(platform.Git, settings, settingsLoaded);
+        Workspace = new WorkspaceController(ui, git, Operations, settings, settingsLoaded, comparisons, Time);
         Title = new TitleBarViewModel(ui, Workspace, Commands, Time);
         Status = new StatusViewModel(Operations, Workspace, Commands);
         Composer = new ComposerViewModel(this);
@@ -66,7 +67,11 @@ public sealed class ShellViewModel : ObservableObject
         };
         settings.WriteFailed += problem => Operations.ReportError(new OperationError(problem.Message, problem.Message, "Settings"));
         AttachHandlers();
+        SettingsFeature = new SettingsFeature(this, git);
     }
+
+    /// <summary>Settings, identities, repository settings, remotes and authentication (settings feature).</summary>
+    public SettingsFeature SettingsFeature { get; }
 
     public IUiDispatcher Ui { get; }
     public PlatformServices Platform { get; }

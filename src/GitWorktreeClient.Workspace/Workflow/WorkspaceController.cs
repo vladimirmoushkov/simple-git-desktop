@@ -83,6 +83,17 @@ public sealed class WorkspaceController : ObservableObject
         _git ??= Task.Run(() => _discovery.FindGit() is { } path ? new GitRepository(path) : null);
     }
 
+    /// <summary>
+    /// Settings chose another Git executable: later reads use it, and the open checkout is reopened with it (R32
+    /// recreated its Git instance on Save). Null goes back to discovery.
+    /// </summary>
+    public void UseGit(string? path)
+    {
+        _git = Task.Run(() => (path ?? _discovery.FindGit()) is { } found ? new GitRepository(found) : null);
+        if (_session is { } session && !_isOpening)
+            Open(session.CheckoutPath);
+    }
+
     /// <summary>Opens a checkout (latest request wins). Cancel in the status row stops it.</summary>
     public void Open(string path)
     {

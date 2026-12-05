@@ -27,15 +27,7 @@ internal static class GitSandbox
             : Path.GetTempPath();
         Root = Path.Combine(temp, $"gwc-header-tests-{Environment.ProcessId}");
         Directory.CreateDirectory(Root);
-        var global = Path.Combine(Root, "gitconfig");
-        File.WriteAllText(global,
-            "[user]\n\tname = Header Tests\n\temail = header-tests@example.invalid\n[init]\n\tdefaultBranch = main\n" +
-            "[advice]\n\tdetachedHead = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n" +
-            "[protocol \"file\"]\n\tallow = always\n[protocol \"ext\"]\n\tallow = always\n[credential]\n\thelper =\n" +
-            "[core]\n\tautocrlf = false\n");
-        Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", global);
-        Environment.SetEnvironmentVariable("GIT_TERMINAL_PROMPT", "0");
-        Environment.SetEnvironmentVariable("GCM_INTERACTIVE", "never");
+        TestGitConfig.Ensure();
         Git = Environment.GetEnvironmentVariable("GWC_TEST_GIT") is { Length: > 0 } chosen ? chosen
             : GitRepository.FindGit() ?? throw new InvalidOperationException("Git is required for these tests.");
         AppDomain.CurrentDomain.ProcessExit += (_, _) => DeleteDirectory(Root);

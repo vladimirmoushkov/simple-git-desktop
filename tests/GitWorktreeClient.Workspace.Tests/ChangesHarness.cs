@@ -67,15 +67,8 @@ internal sealed class TestUiThread : IUiDispatcher, IDisposable
 /// <summary>Git on disposable repositories under %TEMP% with an isolated (empty) global configuration.</summary>
 internal static class TestGit
 {
-    private static readonly Lazy<string> GlobalConfig = new(() =>
-    {
-        var file = Path.Combine(Path.GetTempPath(), $"gwc-changes-tests-gitconfig-{Environment.ProcessId}");
-        File.WriteAllText(file, "[user]\n\tname = Test Author\n\temail = test@example.invalid\n[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n");
-        // Process-wide: the app's GitRepository inherits it. Never the user's global configuration.
-        Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", file);
-        Environment.SetEnvironmentVariable("GIT_CONFIG_NOSYSTEM", "1");
-        return file;
-    });
+    // Process-wide (the app's GitRepository inherits it) and shared with the header sandbox. Never the user's configuration.
+    private static readonly Lazy<string> GlobalConfig = new(TestGitConfig.Ensure);
 
     public static string Executable { get; } = GitRepository.FindGit() ?? throw new InvalidOperationException("Git is required for these tests.");
 

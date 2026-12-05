@@ -1,6 +1,24 @@
 namespace GitWorktreeClient.Workspace.Platform;
 
-// Platform adapter contracts. Implementations live in each frontend (Windows, macOS, Linux).
+// Platform adapter contracts. Implementations live in the frontend (src/GitWorktreeClient.Desktop/Platform), one small
+// adapter per concern and per OS. Nothing in Workspace knows which OS it runs on except through these.
+
+/// <summary>The OS family, for gesture text (Ctrl on Windows and Linux, Cmd on macOS) and per-OS wording.</summary>
+public enum OsFamily { Windows, MacOS, Linux }
+
+public static class OsInfo
+{
+    public static OsFamily Current { get; } = OperatingSystem.IsWindows() ? OsFamily.Windows
+        : OperatingSystem.IsMacOS() ? OsFamily.MacOS : OsFamily.Linux;
+
+    /// <summary>"Explorer", "Finder" or "the file manager", for menu text.</summary>
+    public static string FileManagerName(OsFamily os) => os switch
+    {
+        OsFamily.Windows => "Explorer",
+        OsFamily.MacOS => "Finder",
+        _ => "the file manager"
+    };
+}
 
 /// <summary>Finds the Git executable (git.exe from Git for Windows, /usr/bin/git, Homebrew, ...).</summary>
 public interface IGitDiscovery
@@ -26,21 +44,56 @@ public interface IClipboardService
     Task SetTextAsync(string text);
 }
 
-/// <summary>Opens a folder in the file manager or a terminal at a path.</summary>
+/// <summary>A launch that could not be started (no file manager, no terminal, missing path).</summary>
+public sealed class ShellLaunchException(string message, Exception? inner = null) : Exception(message, inner);
+
+/// <summary>
+/// Opens folders, files, terminals and links with the OS. Every method starts the process off the calling thread and
+/// completes when it has been started; failures throw <see cref="ShellLaunchException"/> with a user-facing message.
+/// </summary>
 public interface IShellLauncher
 {
-    void OpenFolder(string path);
-    void OpenTerminal(string path);
-    void OpenFile(string path);
+    /// <summary>Opens a folder in Explorer, Finder or the Linux file manager.</summary>
+    Task OpenFolderAsync(string path);
+
+    /// <summary>Opens the containing folder with the file selected where the file manager supports it.</summary>
+    Task RevealFileAsync(string path);
+
+    /// <summary>Opens a terminal whose working directory is <paramref name="directory"/>.</summary>
+    Task OpenTerminalAsync(string directory);
+
+    /// <summary>Opens a file with its default application.</summary>
+    Task OpenFileAsync(string path);
+
+    /// <summary>Opens an http(s) link in the default browser.</summary>
+    Task OpenUriAsync(Uri uri);
+}
+
+/// <summary>A file type filter for the pickers: a name and glob patterns such as <c>*.exe</c>.</summary>
+public sealed record FileFilter(string Name, IReadOnlyList<string> Patterns);
+
+/// <summary>Native file and folder pickers. They return null when the user cancels.</summary>
+public interface IFilePicker
+{
+    Task<string?> PickFolderAsync(string title, string? startDirectory = null);
+    Task<string?> PickFileAsync(string title, string? startDirectory = null, IReadOnlyList<FileFilter>? filters = null);
+    Task<string?> PickSaveFileAsync(string title, string? suggestedName = null, string? startDirectory = null,
+        IReadOnlyList<FileFilter>? filters = null);
 }
 
 public enum ThemePreference { System, Light, Dark }
 
-/// <summary>Reports the OS light/dark preference and its changes.</summary>
+/// <summary>Reports the OS light/dark preference and its changes (raised on the UI thread).</summary>
 public interface IThemeSource
 {
     bool IsDark { get; }
     event Action? Changed;
+}
+
+/// <summary>Applies the user's theme choice; with <see cref="ThemePreference.System"/> it follows the OS live.</summary>
+public interface IThemeService : IThemeSource
+{
+    ThemePreference Preference { get; set; }
 }
 
 public enum ChromeKind
@@ -60,3 +113,12 @@ public interface IWindowChrome
     /// <summary>Space to leave at the left of the title row (traffic lights).</summary>
     double LeadingInset { get; }
 }
+
+/// <summary>The adapters a frontend hands to the shell.</summary>
+public sealed record PlatformServices(
+    IGitDiscovery Git,
+    IShellLauncher Shell,
+    IClipboardService Clipboard,
+    IFilePicker Files,
+    IThemeService Theme,
+    IWindowChrome Chrome);

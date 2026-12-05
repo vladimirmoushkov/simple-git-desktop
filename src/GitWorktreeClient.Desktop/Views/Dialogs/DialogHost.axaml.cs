@@ -22,11 +22,20 @@ public static class DialogViews
 
     public static void Register<TDialog>(Func<Control> create) where TDialog : DialogViewModel => Views[typeof(TDialog)] = create;
 
+    private static readonly Dictionary<Type, Func<FormField, Control>> Fields = [];
+
+    /// <summary>A view for a feature's own <see cref="FormField"/> type inside any form dialog (built per field).</summary>
+    public static void RegisterField<TField>(Func<TField, Control> create) where TField : FormField =>
+        Fields[typeof(TField)] = field => create((TField)field);
+
     internal sealed class Locator : IDataTemplate
     {
-        public bool Match(object? data) => data != null && Find(data.GetType()) != null;
+        public bool Match(object? data) =>
+            data != null && (Find(data.GetType()) != null || data is FormField field && Fields.ContainsKey(field.GetType()));
 
-        public Control? Build(object? data) => data != null ? Find(data.GetType())?.Invoke() : null;
+        public Control? Build(object? data) => data is FormField field && Fields.TryGetValue(field.GetType(), out var view)
+            ? view(field)
+            : data != null ? Find(data.GetType())?.Invoke() : null;
 
         private static Func<Control>? Find(Type type)
         {

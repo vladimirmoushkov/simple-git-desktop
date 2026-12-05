@@ -143,6 +143,10 @@ public sealed class SettingsFeature
     public AuthenticationFieldsViewModel CreateAuthenticationFields() =>
         new(Ui, Discovery, () => GitPath) { Files = Files };
 
+    /// <summary>The authentication fields as a form field that follows <paramref name="url"/> (clone dialog).</summary>
+    public AuthenticationFormField CreateAuthenticationField(TextField? url = null) => new(CreateAuthenticationFields(), url);
+
+
     // ------------------------------------------------------------------ dialogs
 
     public Task OpenSettingsAsync() => Dialogs.ShowAsync(new SettingsDialog(this));

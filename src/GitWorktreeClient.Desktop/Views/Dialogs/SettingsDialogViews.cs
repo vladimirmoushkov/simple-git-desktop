@@ -9,6 +9,7 @@ namespace GitWorktreeClient.Desktop.Views.Dialogs;
 /// </summary>
 internal static class SettingsDialogViews
 {
+
     [ModuleInitializer]
     internal static void Register()
     {
@@ -16,6 +17,8 @@ internal static class SettingsDialogViews
         DialogViews.Register<IdentitiesDialog>(() => new IdentitiesDialogView());
         DialogViews.Register<RepositorySettingsDialog>(() => new RepositorySettingsDialogView());
         DialogViews.Register<GitHubAccountsDialog>(() => new GitHubAccountsDialogView());
+        // AuthenticationFormField inside any form dialog (the clone dialog embeds the authentication fields this way).
+        DialogViews.RegisterField<AuthenticationFormField>(field => new AuthenticationFieldsView { DataContext = field.Fields });
         // Load the views' XAML once at idle (SettingsFeature calls this after the first checkout opened).
         SettingsFeature.ViewPrewarm = () =>
         {

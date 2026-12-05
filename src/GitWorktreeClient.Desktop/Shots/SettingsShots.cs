@@ -205,6 +205,14 @@ internal static class SettingsShots
         SettingsFixture.Pump(() => dialogs.Current is GitHubAccountsDialog { IsWorking: false }, 5_000);
         count += Shot("accounts-missing");
         CloseAll();
+        // The authentication fields embedded in a form dialog (how the clone dialog uses them).
+        var embed = new SettingsSelfCheck.EmbedForm(feature);
+        _ = dialogs.ShowAsync(embed);
+        embed.Url.Text = "git@github.com:example/orchard.git";
+        embed.Auth.Fields.Mode = embed.Auth.Fields.Modes.Single(mode => mode.Kind == GitAuthenticationKind.OpenSshAgent);
+        SettingsFixture.Pump(() => !embed.Auth.Fields.IsDetecting, 5_000);
+        count += Shot("clone-form-authentication");
+        CloseAll();
         shell.Operations.DismissError();
         return count;
     }

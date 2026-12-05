@@ -22,6 +22,25 @@ internal sealed record GitResult(int ExitCode, string Output, string Error)
     }
 }
 
+/// <summary>
+/// Optional observer for every Git child process. Off by default (null); a frontend's tracing
+/// sets it to record the arguments, wall time from start to exit, and exit code.
+/// </summary>
+public static class GitProcessObserver
+{
+    public static Action<IReadOnlyList<string>, double, int>? Completed { get; set; }
+
+    internal static void Report(IReadOnlyList<string> args, long started, Process process)
+    {
+        if (Completed is not { } observer)
+            return;
+        int exit;
+        try { exit = process.HasExited ? process.ExitCode : -1; }
+        catch (InvalidOperationException) { exit = -1; }
+        observer(args, Stopwatch.GetElapsedTime(started).TotalMilliseconds, exit);
+    }
+}
+
 internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<string, string>? environment)
 {
     private static readonly UTF8Encoding GitEncoding = new(false);
@@ -77,6 +96,17 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
         var homes = new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) };
 
+        if (!OperatingSystem.IsWindows())
+        {
+            // Portable frontends: Git is "git" on PATH (or the usual system locations) outside Windows.
+            return path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .Select(directory => directory.Trim().Trim('"'))
+                .Where(Path.IsPathFullyQualified)
+                .Append("/usr/bin").Append("/usr/local/bin").Append("/opt/homebrew/bin")
+                .Select(directory => Path.Combine(directory, "git"))
+                .Distinct(StringComparer.Ordinal).Where(File.Exists);
+        }
+
         var candidates = path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Select(directory => directory.Trim().Trim('"'))
             .Where(Path.IsPathFullyQualified)
@@ -94,9 +124,11 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
         int outputLimit = 32 * 1024 * 1024, string? standardInput = null,
         IReadOnlyDictionary<string, string>? commandEnvironment = null, string? indexFile = null)
     {
+        var started = Stopwatch.GetTimestamp();
         using var process = await Task.Run(
             () => Start(directory, args, readOnly, literalPaths, interactive, standardInput != null, commandEnvironment, indexFile), token)
             .ConfigureAwait(false);
+        using var observed = Observe(args, started, process);
         using var registration = token.Register(static state => TryStop((Process)state!), process);
         using var outputReader = process.StandardOutput;
         using var errorReader = process.StandardError;
@@ -120,9 +152,11 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
         [EnumeratorCancellation] CancellationToken token = default, bool flushRecords = false)
     {
         var overrides = flushRecords ? new Dictionary<string, string> { ["GIT_FLUSH"] = "1" } : null;
+        var started = Stopwatch.GetTimestamp();
         using var process = await Task.Run(() => Start(directory, args, readOnly: true, literalPaths, interactive: false,
                 commandEnvironment: overrides), token)
             .ConfigureAwait(false);
+        using var observed = Observe(args, started, process);
         using var registration = token.Register(static state => TryStop((Process)state!), process);
         var error = ReadLimitedAsync(process.StandardError, 16 * 1024);
         try
@@ -150,8 +184,10 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
     public async Task CopyOutputAsync(string directory, IReadOnlyList<string> args, Stream destination,
         bool allowCodeOne, CancellationToken token)
     {
+        var started = Stopwatch.GetTimestamp();
         using var process = await Task.Run(() => Start(directory, args, readOnly: true, literalPaths: true, interactive: false), token)
             .ConfigureAwait(false);
+        using var observed = Observe(args, started, process);
         using var registration = token.Register(static state => TryStop((Process)state!), process);
         var error = ReadLimitedAsync(process.StandardError, 16 * 1024);
         try
@@ -246,6 +282,14 @@ internal sealed partial class GitProcess(string executable, IReadOnlyDictionary<
         {
             throw new GitException($"Unable to start Git in {directory}. {ex.Message}", -1);
         }
+    }
+
+    private static ProcessObservation? Observe(IReadOnlyList<string> args, long started, Process process) =>
+        GitProcessObserver.Completed == null ? null : new ProcessObservation(args, started, process);
+
+    private sealed class ProcessObservation(IReadOnlyList<string> args, long started, Process process) : IDisposable
+    {
+        public void Dispose() => GitProcessObserver.Report(args, started, process);
     }
 
     private static async Task WriteInputAsync(Process process, string input, CancellationToken token)

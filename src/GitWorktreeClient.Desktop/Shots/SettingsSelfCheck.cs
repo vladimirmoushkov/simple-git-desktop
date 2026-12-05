@@ -37,6 +37,8 @@ internal static class SettingsSelfCheck
         var dialogs = shell.Dialogs;
 
         // ---------------------------------------------------------------- Settings
+        // A user opens Settings seconds after the window, not within 2 s: let the idle prewarm run first.
+        Pump(3_000);
         var never = new TaskCompletionSource<ToolCatalog>();
         feature.SetTools(never.Task);
         window.TitleBar.FocusTarget.Focus(NavigationMethod.Tab);

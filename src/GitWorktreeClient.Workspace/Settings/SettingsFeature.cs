@@ -59,6 +59,12 @@ public sealed class SettingsFeature
     /// <summary>Installed Git and editors, discovered once per session on a worker.</summary>
     public Task<ToolCatalog> Tools => _tools ??= Task.Run(Discovery.Discover);
 
+    /// <summary>
+    /// Set by the frontend: builds the dialog views once (UI thread, at idle after the first checkout opened) so the
+    /// first Settings or Repository settings opens without loading its views.
+    /// </summary>
+    public static Action? ViewPrewarm { get; set; }
+
     /// <summary>Starts discovery early (at idle after startup) so Settings has its lists ready.</summary>
     public void Prewarm() => _ = Tools;
 
@@ -251,6 +257,8 @@ public sealed class SettingsFeature
         _ = Task.Run(async () =>
         {
             await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            if (ViewPrewarm is { } prewarm)
+                Ui.Post(prewarm);
             var catalog = await Tools.ConfigureAwait(false);
             if (catalog.Git.Count > 1 || catalog.Editors.Count > 1)
                 Ui.Post(() => _shell.Commands[SettingsCommands.OpenSettings].Description = "Settings and available tools");

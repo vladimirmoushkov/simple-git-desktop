@@ -16,5 +16,12 @@ internal static class SettingsDialogViews
         DialogViews.Register<IdentitiesDialog>(() => new IdentitiesDialogView());
         DialogViews.Register<RepositorySettingsDialog>(() => new RepositorySettingsDialogView());
         DialogViews.Register<GitHubAccountsDialog>(() => new GitHubAccountsDialogView());
+        // Load the views' XAML once at idle (SettingsFeature calls this after the first checkout opened).
+        SettingsFeature.ViewPrewarm = () =>
+        {
+            _ = new SettingsDialogView();
+            _ = new RepositorySettingsDialogView();
+            _ = new IdentitiesDialogView();
+        };
     }
 }

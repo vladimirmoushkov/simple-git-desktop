@@ -135,99 +135,76 @@ public sealed class ChangeSelectionTests
     }
 }
 
-public sealed class CommitIdentityTests
+public sealed class ComposerIdentityTests
 {
     private static readonly GitIdentity Robin = new("Robin Example", "robin@example.invalid");
-    private static readonly GitIdentity Default = new("Default Person", "default@example.invalid");
+    private const string Repository = @"C:\dev\orchard\.git";
 
     private static ConfiguredGitAuthor Git(string name, string email, string? scope = "global") =>
         new(new GitIdentity(name, email), email.Length > 0 ? scope : null, name.Length > 0 ? scope : null);
 
-    [Fact]
-    public void Automatic_follows_Git_precedence_with_the_app_default_as_fallback()
+    private static AppSettings Settings(bool withDefault = true) => new()
     {
-        var local = CommitIdentity.Resolve(IdentityChoice.Automatic, Git("Local Name", "local@example.invalid", "local"), Default);
-        Assert.Equal("Local Name", local.Effective.Name);
+        DefaultAuthorName = withDefault ? "Default Person" : null,
+        DefaultAuthorEmail = withDefault ? "default@example.invalid" : null,
+        AuthorProfiles = [Robin]
+    };
+
+    [Fact]
+    public void Automatic_uses_the_settings_rules_and_passes_no_override_when_Git_already_gives_it()
+    {
+        var local = ComposerIdentity.Resolve(Settings(), Repository, Git("Local Name", "local@example.invalid", "local"));
+        Assert.Equal("Local Name", local.Identity!.Name);
         Assert.Equal("Git repository configuration", local.Source);
         Assert.Null(local.Override);
 
-        var worktree = CommitIdentity.Resolve(IdentityChoice.Automatic, Git("W", "w@example.invalid", "worktree"), null);
-        Assert.Equal("Git worktree configuration", worktree.Source);
+        // R32's inheritance: the app default wins over the global identity, so the commit passes it.
+        var global = ComposerIdentity.Resolve(Settings(), Repository, Git("Global", "global@example.invalid"));
+        Assert.Equal("Default Person", global.Identity!.Name);
+        Assert.Equal(global.Identity, global.Override);
 
-        var global = CommitIdentity.Resolve(IdentityChoice.Automatic, Git("Global", "global@example.invalid"), Default);
-        Assert.Equal("Global", global.Effective.Name);
-        Assert.Null(global.Override);
+        var noDefault = ComposerIdentity.Resolve(Settings(withDefault: false), Repository, Git("Global", "global@example.invalid"));
+        Assert.Equal("Global", noDefault.Identity!.Name);
+        Assert.Null(noDefault.Override);
 
-        // Git has only an email: the app default fills the name, and the commit passes the combined identity.
-        var partial = CommitIdentity.Resolve(IdentityChoice.Automatic, Git("", "only@example.invalid"), Default);
-        Assert.Equal(new GitIdentity("Default Person", "only@example.invalid"), partial.Effective);
-        Assert.Equal(partial.Effective, partial.Override);
-
-        var none = CommitIdentity.Resolve(IdentityChoice.Automatic, Git("", ""), Default);
-        Assert.Equal(Default, none.Effective);
-        Assert.True(none.IsUsable);
-
-        var unusable = CommitIdentity.Resolve(IdentityChoice.Automatic, Git("", ""), null);
-        Assert.False(unusable.IsUsable);
-        Assert.Equal("No commit identity", unusable.Display);
+        var none = ComposerIdentity.Resolve(Settings(withDefault: false), Repository, Git("", ""));
+        Assert.False(none.IsUsable);
+        Assert.Equal("No commit identity", none.Display);
     }
 
     [Fact]
-    public void An_explicit_identity_wins_and_is_passed_unless_Git_already_uses_it()
+    public void A_profile_and_App_default_are_passed_to_the_commit_and_App_default_follows_the_default()
     {
-        var chosen = CommitIdentity.Resolve(new IdentityChoice(IdentityMode.Explicit, Robin), Git("Other", "other@example.invalid", "local"), Default);
-        Assert.Equal(Robin, chosen.Effective);
+        var settings = Settings();
+        CommitIdentities.SetChoice(settings, Repository, RepositoryIdentityChoice.For(Robin));
+        var chosen = ComposerIdentity.Resolve(settings, Repository, Git("Other", "other@example.invalid", "local"));
+        Assert.Equal(Robin, chosen.Identity);
         Assert.Equal(Robin, chosen.Override);
-        var same = CommitIdentity.Resolve(new IdentityChoice(IdentityMode.Explicit, Robin), Git(Robin.Name, Robin.Email.ToUpperInvariant()), null);
-        Assert.Null(same.Override);
+
+        CommitIdentities.SetChoice(settings, Repository, RepositoryIdentityChoice.AppDefault);
+        Assert.Empty(settings.AuthorByRepository);
+        settings.DefaultAuthorName = "Renamed";
+        Assert.Equal("Renamed", ComposerIdentity.Resolve(settings, Repository, Git("Git", "git@example.invalid", "local")).Identity!.Name);
     }
 
     [Fact]
-    public void App_default_follows_the_current_default_and_falls_back_to_Git_without_one()
+    public void Previewing_a_choice_does_not_store_it()
     {
-        var withDefault = CommitIdentity.Resolve(IdentityChoice.AppDefault, Git("Git", "git@example.invalid", "local"), Default);
-        Assert.Equal(Default, withDefault.Effective);
-        Assert.Equal(Default, withDefault.Override);
-        var renamed = CommitIdentity.Resolve(IdentityChoice.AppDefault, Git("Git", "git@example.invalid", "local"), Default with { Name = "Renamed" });
-        Assert.Equal("Renamed", renamed.Effective.Name);
-        var without = CommitIdentity.Resolve(IdentityChoice.AppDefault, Git("Git", "git@example.invalid", "local"), null);
-        Assert.Equal("Git", without.Effective.Name);
-        Assert.StartsWith("App default is not set", without.Source);
-    }
-
-    [Fact]
-    public void Choices_are_stored_per_repository_and_App_default_is_not_a_pinned_copy()
-    {
-        var root = Path.Combine(Path.GetTempPath(), $"gwc-identity-{Guid.NewGuid():N}");
-        var store = new SettingsStore(new SettingsLocation(Path.Combine(root, "settings.json")));
-        store.Load();
-        const string repository = @"C:\dev\orchard\.git";
-        CommitIdentity.Store(store, repository, new IdentityChoice(IdentityMode.Explicit, Robin));
-        Assert.Equal(new IdentityChoice(IdentityMode.Explicit, Robin), CommitIdentity.ChoiceFor(store.Current, repository + "\\"));
-        CommitIdentity.Store(store, repository, IdentityChoice.AppDefault);
-        Assert.Empty(store.Current.AuthorByRepository);
-        Assert.Equal(IdentityChoice.AppDefault, CommitIdentity.ChoiceFor(store.Current, repository));
-        CommitIdentity.Store(store, repository, IdentityChoice.Automatic);
-        Assert.Empty(store.Current.AuthorFollowsDefault);
-        Assert.Equal(IdentityChoice.Automatic, CommitIdentity.ChoiceFor(store.Current, repository));
-
-        // Survives a restart (the JSON round trip).
-        CommitIdentity.Store(store, repository, IdentityChoice.AppDefault);
-        store.FlushAsync().Wait(TestContext.Current.CancellationToken);
-        var reloaded = new SettingsStore(store.Location);
-        reloaded.Load();
-        Assert.Equal(IdentityChoice.AppDefault, CommitIdentity.ChoiceFor(reloaded.Current, repository));
-        Directory.Delete(root, recursive: true);
+        var settings = Settings();
+        var preview = ComposerIdentity.Preview(settings, Repository, Git("Local", "local@example.invalid", "local"), RepositoryIdentityChoice.For(Robin));
+        Assert.Equal(Robin, preview.Identity);
+        Assert.Equal(RepositoryIdentityChoice.Automatic, CommitIdentities.ChoiceFor(settings, Repository));
     }
 
     [Fact]
     public void Profiles_are_the_saved_complete_ones_without_duplicates()
     {
+        var other = new GitIdentity("Default Person", "default@example.invalid");
         var settings = new AppSettings
         {
-            AuthorProfiles = [Robin, Robin with { Email = "ROBIN@example.invalid" }, new GitIdentity("", "x@example.invalid"), Default]
+            AuthorProfiles = [Robin, Robin with { Email = "ROBIN@example.invalid" }, new GitIdentity("", "x@example.invalid"), other]
         };
-        Assert.Equal([Robin, Default], CommitIdentity.Profiles(settings));
+        Assert.Equal([Robin, other], CommitIdentity.Profiles(settings));
     }
 
     [Theory]

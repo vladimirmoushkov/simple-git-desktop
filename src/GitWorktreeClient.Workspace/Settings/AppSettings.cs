@@ -34,15 +34,15 @@ public sealed class AppSettings
     public string? DefaultAuthorEmail { get; set; }
     public List<GitIdentity> AuthorProfiles { get; set; } = [];
     public Dictionary<string, GitIdentity> AuthorByRepository { get; set; } = new(PathKeys.Comparer);
-
-    /// <summary>
-    /// Repositories (common directories) whose commit identity follows the app default (Changes' identity picker,
-    /// "App default"). An addition: R32 pinned a copy into <see cref="AuthorByRepository"/> instead (inconsistency 16).
-    /// </summary>
-    public List<string> AuthorFollowsDefault { get; set; } = [];
-
     public List<SavedRemoteAuthentication> RemoteAuthentications { get; set; } = [];
     public List<RecentRepository> Recent { get; set; } = [];
+
+    /// <summary>
+    /// Repositories (common directories) whose commit identity is "App default": they follow
+    /// <see cref="DefaultAuthorName"/>/<see cref="DefaultAuthorEmail"/> as it changes instead of pinning a copy
+    /// (inconsistency 16). R32 does not know this list and reads these repositories as Automatic.
+    /// </summary>
+    public List<string> FollowDefaultIdentity { get; set; } = [];
 
     [JsonConverter(typeof(ThemePreferenceConverter))]
     public ThemePreference Theme { get; set; }
@@ -71,9 +71,10 @@ public sealed class AppSettings
     internal void Normalize()
     {
         AuthorProfiles ??= [];
-        AuthorFollowsDefault ??= [];
         RemoteAuthentications ??= [];
         Recent ??= [];
+        FollowDefaultIdentity = (FollowDefaultIdentity ?? []).Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(PathKeys.Normalize).Distinct(PathKeys.Comparer).ToList();
         var authors = new Dictionary<string, GitIdentity>(PathKeys.Comparer);
         foreach (var entry in AuthorByRepository ?? [])
             authors[PathKeys.Normalize(entry.Key)] = entry.Value;

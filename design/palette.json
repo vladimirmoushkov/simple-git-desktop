@@ -70,7 +70,14 @@
     "CodeFunction": "#6B4E00",
     "CodeTag": "#16695C",
     "ScrollThumb": "#A9B1C3",
-    "ScrollThumbHover": "#7C869C"
+    "ScrollThumbHover": "#7C869C",
+    "SelectionBg": "#C9D1F8",
+    "TooltipBg": "#1C2233",
+    "TooltipText": "#F3F4FA",
+    "PopupLine": "#C1C8D8",
+    "Scrim": "#66101422",
+    "CaptionCloseHover": "#C42B1C",
+    "CaptionCloseText": "#FFFFFF"
   },
   "dark": {
     "ChromeBg": "#0B0D13",
@@ -143,6 +150,13 @@
     "CodeFunction": "#E8D48A",
     "CodeTag": "#7FD8C6",
     "ScrollThumb": "#4A5266",
-    "ScrollThumbHover": "#6A748B"
+    "ScrollThumbHover": "#6A748B",
+    "SelectionBg": "#3A4578",
+    "TooltipBg": "#2E3443",
+    "TooltipText": "#F0F2F8",
+    "PopupLine": "#3D4457",
+    "Scrim": "#99060810",
+    "CaptionCloseHover": "#C42B1C",
+    "CaptionCloseText": "#FFFFFF"
   }
 }

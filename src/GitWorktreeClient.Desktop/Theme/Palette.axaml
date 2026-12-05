@@ -145,6 +145,83 @@
       <SolidColorBrush x:Key="GwcScrollThumb" Color="#A9B1C3" />
       <Color x:Key="GwcScrollThumbHoverColor">#7C869C</Color>
       <SolidColorBrush x:Key="GwcScrollThumbHover" Color="#7C869C" />
+      <Color x:Key="GwcSelectionBgColor">#C9D1F8</Color>
+      <SolidColorBrush x:Key="GwcSelectionBg" Color="#C9D1F8" />
+      <Color x:Key="GwcTooltipBgColor">#1C2233</Color>
+      <SolidColorBrush x:Key="GwcTooltipBg" Color="#1C2233" />
+      <Color x:Key="GwcTooltipTextColor">#F3F4FA</Color>
+      <SolidColorBrush x:Key="GwcTooltipText" Color="#F3F4FA" />
+      <Color x:Key="GwcPopupLineColor">#C1C8D8</Color>
+      <SolidColorBrush x:Key="GwcPopupLine" Color="#C1C8D8" />
+      <Color x:Key="GwcScrimColor">#66101422</Color>
+      <SolidColorBrush x:Key="GwcScrim" Color="#66101422" />
+      <Color x:Key="GwcCaptionCloseHoverColor">#C42B1C</Color>
+      <SolidColorBrush x:Key="GwcCaptionCloseHover" Color="#C42B1C" />
+      <Color x:Key="GwcCaptionCloseTextColor">#FFFFFF</Color>
+      <SolidColorBrush x:Key="GwcCaptionCloseText" Color="#FFFFFF" />
+      <!-- Stock control resources -->
+      <SolidColorBrush x:Key="TextControlBackground" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="#E9EDF4" />
+      <SolidColorBrush x:Key="TextControlBorderBrush" Color="#77829A" />
+      <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#667086" />
+      <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#3F51C7" />
+      <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="#D5DBE7" />
+      <SolidColorBrush x:Key="TextControlForeground" Color="#1C2233" />
+      <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#1C2233" />
+      <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#1C2233" />
+      <SolidColorBrush x:Key="TextControlForegroundDisabled" Color="#9AA2B4" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#667086" />
+      <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#C9D1F8" />
+      <SolidColorBrush x:Key="TextControlButtonForeground" Color="#586178" />
+      <SolidColorBrush x:Key="TextControlButtonForegroundPointerOver" Color="#1C2233" />
+      <SolidColorBrush x:Key="TextControlButtonForegroundPressed" Color="#1C2233" />
+      <SolidColorBrush x:Key="TextControlButtonBackgroundPointerOver" Color="#E7EBF3" />
+      <SolidColorBrush x:Key="TextControlButtonBackgroundPressed" Color="#DDE3FA" />
+      <SolidColorBrush x:Key="ToolTipBackground" Color="#1C2233" />
+      <SolidColorBrush x:Key="ToolTipForeground" Color="#F3F4FA" />
+      <SolidColorBrush x:Key="ToolTipBorderBrush" Color="#1C2233" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#C1C8D8" />
+      <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPointerOver" Color="#E7EBF3" />
+      <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPressed" Color="#DDE3FA" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForeground" Color="#1C2233" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForegroundPointerOver" Color="#1C2233" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForegroundPressed" Color="#1C2233" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForegroundDisabled" Color="#9AA2B4" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForeground" Color="#667086" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForegroundPointerOver" Color="#667086" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForegroundPressed" Color="#667086" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForegroundDisabled" Color="#9AA2B4" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevron" Color="#586178" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronPointerOver" Color="#1C2233" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronPressed" Color="#1C2233" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronSubMenuOpened" Color="#1C2233" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronDisabled" Color="#9AA2B4" />
+      <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="FlyoutBorderThemeBrush" Color="#C1C8D8" />
+      <SolidColorBrush x:Key="ScrollBarPanningThumbBackground" Color="#A9B1C3" />
+      <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#7C869C" />
+      <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#7C869C" />
+      <SolidColorBrush x:Key="ScrollBarButtonArrowForeground" Color="#667086" />
+      <SolidColorBrush x:Key="ScrollBarButtonArrowForegroundPointerOver" Color="#1C2233" />
+      <SolidColorBrush x:Key="ScrollBarButtonArrowForegroundPressed" Color="#1C2233" />
+      <SolidColorBrush x:Key="SystemControlForegroundBaseHighBrush" Color="#1C2233" />
+      <SolidColorBrush x:Key="SystemControlBackgroundAltHighBrush" Color="#F3F5F9" />
+      <SolidColorBrush x:Key="SystemRegionBrush" Color="#F3F5F9" />
+      <SolidColorBrush x:Key="SystemControlHighlightAccentBrush" Color="#3F51C7" />
+      <SolidColorBrush x:Key="SystemControlBackgroundBaseLowBrush" Color="#E9EDF4" />
+      <SolidColorBrush x:Key="SystemControlErrorTextForegroundBrush" Color="#B3261E" />
+      <SolidColorBrush x:Key="SystemControlDisabledBaseMediumLowBrush" Color="#9AA2B4" />
+      <Color x:Key="SystemAccentColor">#3F51C7</Color>
+      <Color x:Key="SystemAccentColorDark1">#3445B4</Color>
+      <Color x:Key="SystemAccentColorDark2">#2B3A9E</Color>
+      <Color x:Key="SystemAccentColorDark3">#2B3A9E</Color>
+      <Color x:Key="SystemAccentColorLight1">#3445B4</Color>
+      <Color x:Key="SystemAccentColorLight2">#3445B4</Color>
+      <Color x:Key="SystemAccentColorLight3">#3445B4</Color>
+      <Color x:Key="ScrollBarThumbBackgroundColor">#A9B1C3</Color>
     </ResourceDictionary>
     <ResourceDictionary x:Key="Dark">
       <Color x:Key="GwcChromeBgColor">#0B0D13</Color>
@@ -289,6 +366,83 @@
       <SolidColorBrush x:Key="GwcScrollThumb" Color="#4A5266" />
       <Color x:Key="GwcScrollThumbHoverColor">#6A748B</Color>
       <SolidColorBrush x:Key="GwcScrollThumbHover" Color="#6A748B" />
+      <Color x:Key="GwcSelectionBgColor">#3A4578</Color>
+      <SolidColorBrush x:Key="GwcSelectionBg" Color="#3A4578" />
+      <Color x:Key="GwcTooltipBgColor">#2E3443</Color>
+      <SolidColorBrush x:Key="GwcTooltipBg" Color="#2E3443" />
+      <Color x:Key="GwcTooltipTextColor">#F0F2F8</Color>
+      <SolidColorBrush x:Key="GwcTooltipText" Color="#F0F2F8" />
+      <Color x:Key="GwcPopupLineColor">#3D4457</Color>
+      <SolidColorBrush x:Key="GwcPopupLine" Color="#3D4457" />
+      <Color x:Key="GwcScrimColor">#99060810</Color>
+      <SolidColorBrush x:Key="GwcScrim" Color="#99060810" />
+      <Color x:Key="GwcCaptionCloseHoverColor">#C42B1C</Color>
+      <SolidColorBrush x:Key="GwcCaptionCloseHover" Color="#C42B1C" />
+      <Color x:Key="GwcCaptionCloseTextColor">#FFFFFF</Color>
+      <SolidColorBrush x:Key="GwcCaptionCloseText" Color="#FFFFFF" />
+      <!-- Stock control resources -->
+      <SolidColorBrush x:Key="TextControlBackground" Color="#12151D" />
+      <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#12151D" />
+      <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#12151D" />
+      <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="#222734" />
+      <SolidColorBrush x:Key="TextControlBorderBrush" Color="#6A748B" />
+      <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#8992A7" />
+      <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#8FA0FF" />
+      <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="#2E3443" />
+      <SolidColorBrush x:Key="TextControlForeground" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="TextControlForegroundDisabled" Color="#5F6779" />
+      <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#8992A7" />
+      <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#3A4578" />
+      <SolidColorBrush x:Key="TextControlButtonForeground" Color="#A7AFC2" />
+      <SolidColorBrush x:Key="TextControlButtonForegroundPointerOver" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="TextControlButtonForegroundPressed" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="TextControlButtonBackgroundPointerOver" Color="#262B39" />
+      <SolidColorBrush x:Key="TextControlButtonBackgroundPressed" Color="#2B3358" />
+      <SolidColorBrush x:Key="ToolTipBackground" Color="#2E3443" />
+      <SolidColorBrush x:Key="ToolTipForeground" Color="#F0F2F8" />
+      <SolidColorBrush x:Key="ToolTipBorderBrush" Color="#2E3443" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#252A38" />
+      <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#3D4457" />
+      <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPointerOver" Color="#262B39" />
+      <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPressed" Color="#2B3358" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForeground" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForegroundPointerOver" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForegroundPressed" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="MenuFlyoutItemForegroundDisabled" Color="#5F6779" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForeground" Color="#8992A7" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForegroundPointerOver" Color="#8992A7" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForegroundPressed" Color="#8992A7" />
+      <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForegroundDisabled" Color="#5F6779" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevron" Color="#A7AFC2" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronPointerOver" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronPressed" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronSubMenuOpened" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="MenuFlyoutSubItemChevronDisabled" Color="#5F6779" />
+      <SolidColorBrush x:Key="FlyoutPresenterBackground" Color="#252A38" />
+      <SolidColorBrush x:Key="FlyoutBorderThemeBrush" Color="#3D4457" />
+      <SolidColorBrush x:Key="ScrollBarPanningThumbBackground" Color="#4A5266" />
+      <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#6A748B" />
+      <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#6A748B" />
+      <SolidColorBrush x:Key="ScrollBarButtonArrowForeground" Color="#8992A7" />
+      <SolidColorBrush x:Key="ScrollBarButtonArrowForegroundPointerOver" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="ScrollBarButtonArrowForegroundPressed" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="SystemControlForegroundBaseHighBrush" Color="#E6E9F2" />
+      <SolidColorBrush x:Key="SystemControlBackgroundAltHighBrush" Color="#1B1F2A" />
+      <SolidColorBrush x:Key="SystemRegionBrush" Color="#1B1F2A" />
+      <SolidColorBrush x:Key="SystemControlHighlightAccentBrush" Color="#8FA0FF" />
+      <SolidColorBrush x:Key="SystemControlBackgroundBaseLowBrush" Color="#222734" />
+      <SolidColorBrush x:Key="SystemControlErrorTextForegroundBrush" Color="#FF8A80" />
+      <SolidColorBrush x:Key="SystemControlDisabledBaseMediumLowBrush" Color="#5F6779" />
+      <Color x:Key="SystemAccentColor">#8FA0FF</Color>
+      <Color x:Key="SystemAccentColorDark1">#A3B1FF</Color>
+      <Color x:Key="SystemAccentColorDark2">#7C8EF5</Color>
+      <Color x:Key="SystemAccentColorDark3">#7C8EF5</Color>
+      <Color x:Key="SystemAccentColorLight1">#A3B1FF</Color>
+      <Color x:Key="SystemAccentColorLight2">#A3B1FF</Color>
+      <Color x:Key="SystemAccentColorLight3">#A3B1FF</Color>
+      <Color x:Key="ScrollBarThumbBackgroundColor">#4A5266</Color>
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>
 </ResourceDictionary>

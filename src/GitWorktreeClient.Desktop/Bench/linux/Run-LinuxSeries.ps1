@@ -32,7 +32,7 @@ foreach ($scenario in $Scenarios) {
         -v "${Repo}:/in/${repoName}:ro" -v "${fixturePath}:/in/large-fixture:ro" `
         -v "${benchPath}:/bench:ro" -v "${outPath}:/out" -e GWC_RENDER=software `
         gwc-proto-linux bench --target /app/GitWorktreeClient.Desktop --hook /app/GitWorktreeClient.Desktop.dll `
-        --scenario $scenario --repo $checkout --recent $checkout --runs $Runs --out "/out/$scenario" --timeout 300 `
+        --scenario $scenario --repo $checkout --recent $checkout --runs $Runs --out "/tmp/results/$scenario" --timeout 300 `
         --label 'avalonia-linux-xvfb-software' @extra 2>&1 | Out-File (Join-Path $outPath "$scenario.log")
     Write-Host "$scenario finished"
 }

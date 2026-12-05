@@ -23,7 +23,10 @@ for i in $(seq 1 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.1; done
 
 if [ "$1" = "bench" ]; then
   shift
+  # Results are written inside the container and copied out at the end: tailing a trace through a
+  # Docker Desktop bind mount while the app appends to it can fail with ENODATA.
   /bench/gwc-bench run "$@" || echo "gwc-bench exit $?"
+  if [ -d /tmp/results ]; then cp -a /tmp/results/. /out/; fi
   kill "$xvfb" 2>/dev/null || true
   exit 0
 fi

@@ -74,7 +74,8 @@ public sealed class ComposerViewModel : ObservableObject
     public AppCommand ChooseIdentity { get; }
     public AppCommand UndoLastCommit { get; }
 
-    internal ChangesActions Actions { get; }
+    /// <summary>Stage, unstage, commit and undo (History's undo can call <see cref="ChangesActions.UndoAsync"/>).</summary>
+    public ChangesActions Actions { get; }
     public DraftStore Drafts { get; }
 
     // ------------------------------------------------------------------ message and draft

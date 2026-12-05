@@ -59,7 +59,7 @@ public sealed partial class GitRepository
         {
             if (_git.StandardAttributeFiles() == null)
                 return false;
-            using var lease = _handles.Open(repository.CommandDirectory, repository);
+            using var lease = _handles.Open(ObjectDirectory(repository), repository);
             var config = lease.Repository.Config;
             return config.Get<string>("diff.relative") == null && config.Get<string>("diff.orderFile") == null &&
                    config.Get<string>("diff.ignoreSubmodules") == null && config.Get<string>("diff.external") == null &&

@@ -15,7 +15,7 @@ public sealed partial class GitRepository
             if (_git.StandardAttributeFiles() == null)
                 return null;
 
-            using var lease = _handles.Open(checkout.CommandDirectory, checkout);
+            using var lease = _handles.Open(ObjectDirectory(checkout), checkout);
             var repo = lease.Repository;
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.GetValueOrDefault("log.showSignature", false))
                 return null;
@@ -60,7 +60,7 @@ public sealed partial class GitRepository
             if (_git.StandardAttributeFiles() == null)
                 return null;
 
-            using var lease = _handles.Open(checkout.CommandDirectory, checkout);
+            using var lease = _handles.Open(ObjectDirectory(checkout), checkout);
             var repo = lease.Repository;
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.Get<string>("diff.orderFile") != null ||
                 repo.Config.GetValueOrDefault("diff.relative", false) || !TryGetCommitTrees(repo, id, parent, out var before, out var after))
@@ -107,7 +107,7 @@ public sealed partial class GitRepository
                 _indexes.Read(Path.Combine(checkout.GitDirectory, "index")) is not { } index)
                 return null;
 
-            using var lease = _handles.Open(checkout.CommandDirectory, checkout);
+            using var lease = _handles.Open(ObjectDirectory(checkout), checkout);
             var repo = lease.Repository;
             if (!CanReadCommitObjects(repo, checkout) || repo.Config.Get<string>("core.attributesfile") != null ||
                 repo.Config.Get<int>("diff.interhunkcontext")?.Value > 0 || repo.Config.Get<string>("core.bigfilethreshold") != null ||
@@ -149,8 +149,16 @@ public sealed partial class GitRepository
         }
     }
 
+    /// <summary>
+    /// Where commit, object and reference reads open libgit2: the common directory of a linked worktree
+    /// (a handle on the worktree lacks the repository configuration), otherwise the checkout or Git directory.
+    /// </summary>
+    private static string ObjectDirectory(RepositoryLocation checkout) =>
+        PathText.Same(checkout.CommonDirectory, checkout.GitDirectory, PathText.Default) ? checkout.CommandDirectory : checkout.CommonDirectory;
+
     private static bool CanReadCommitObjects(Repository repo, RepositoryLocation checkout) =>
-        PathText.Same(repo.Info.Path, checkout.GitDirectory, PathText.For(repo)) && repo.Info.IsBare == checkout.IsBare &&
+        (PathText.Same(repo.Info.Path, checkout.GitDirectory, PathText.For(repo)) && repo.Info.IsBare == checkout.IsBare ||
+         PathText.Same(repo.Info.Path, checkout.CommonDirectory, PathText.For(repo)) && !PathText.Same(checkout.CommonDirectory, checkout.GitDirectory, PathText.Default)) &&
         !repo.Info.IsShallow && !File.Exists(Path.Combine(checkout.CommonDirectory, "info", "grafts")) &&
         !repo.Refs.FromGlob("refs/replace/*").Any();
 

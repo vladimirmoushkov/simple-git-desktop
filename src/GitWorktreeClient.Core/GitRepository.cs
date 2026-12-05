@@ -20,7 +20,9 @@ public sealed partial class GitRepository
     public GitRepository(string executable, IReadOnlyDictionary<string, string>? environment = null)
     {
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable))
-            throw new FileNotFoundException("Choose the absolute path to the Git for Windows executable.", executable);
+            throw new FileNotFoundException(OperatingSystem.IsWindows()
+                ? "Choose the absolute path to the Git for Windows executable."
+                : "Choose the absolute path to the git program.", executable);
         _git = new GitProcess(executable, environment);
         _handles = new NativeRepositoryPool(SharedConfigFiles);
         _helpers = new GitHelperPool(_git, SharedConfigFiles);

@@ -134,15 +134,7 @@ internal sealed partial class GitProcess
             Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) };
 
         if (!OperatingSystem.IsWindows())
-        {
-            // Portable frontends: Git is "git" on PATH (or the usual system locations) outside Windows.
-            return path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-                .Select(directory => directory.Trim().Trim('"'))
-                .Where(Path.IsPathFullyQualified)
-                .Append("/usr/bin").Append("/usr/local/bin").Append("/opt/homebrew/bin")
-                .Select(directory => Path.Combine(directory, "git"))
-                .Distinct(StringComparer.Ordinal).Where(File.Exists);
-        }
+            return UnixExecutables(path);
 
         var candidates = path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
             .Select(directory => directory.Trim().Trim('"'))
@@ -154,6 +146,25 @@ internal sealed partial class GitProcess
             .Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 "scoop", "apps", "git", "current", "cmd", "git.exe"));
         return candidates.Distinct(StringComparer.OrdinalIgnoreCase).Where(File.Exists);
+    }
+
+    /// <summary>
+    /// Git outside Windows: PATH first, then distribution packages (/usr/bin), Homebrew (/opt/homebrew on Apple
+    /// silicon, /usr/local on Intel, /home/linuxbrew), MacPorts (/opt/local) and Xcode or its command line tools.
+    /// On macOS /usr/bin/git is a stub that starts the Xcode tools' git (or asks to install them with a dialog), so
+    /// it is replaced by the tools' own binary when present and skipped when not.
+    /// </summary>
+    private static IEnumerable<string> UnixExecutables(string path)
+    {
+        var xcode = new[] { "/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git" };
+        var candidates = path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => directory.Trim().Trim('"'))
+            .Where(Path.IsPathFullyQualified)
+            .Concat(["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/opt/local/bin"])
+            .Select(directory => Path.Combine(directory, "git"));
+        if (OperatingSystem.IsMacOS())
+            candidates = candidates.SelectMany(candidate => candidate == "/usr/bin/git" ? xcode : [candidate]).Concat(xcode);
+        return candidates.Distinct(StringComparer.Ordinal).Where(File.Exists);
     }
 
     public async Task<GitResult> RunAsync(string directory, IReadOnlyList<string> args,
@@ -319,6 +330,40 @@ internal sealed partial class GitProcess
         return new GitResult(process.ExitCode, stdout, messages.ToString());
     }
 
+    internal static bool UsesLocalClient(IReadOnlyList<string> args, bool interactive)
+    {
+        if (interactive || args.Count == 0)
+            return false;
+        var command = args.SkipWhile((argument, index) => argument == "-c" || index > 0 && args[index - 1] == "-c").FirstOrDefault();
+        return command is not (null or "--version" or "credential-manager" or "fetch" or "pull" or "push" or "clone" or "ls-remote" or "remote-https" or "submodule");
+    }
+
+    /// <summary>
+    /// What Git for Windows' git-wrapper sets before starting the real binary (compared variable by variable
+    /// through a hook in GitWorktreeClient.Core.Tests): MSYSTEM for the binary's toolchain, MSYS=disable_pcon,
+    /// and PATH starting with &lt;mingw&gt;\bin, usr\bin and %HOME%\bin.
+    /// </summary>
+    private static void ApplyWrapperEnvironment(ProcessStartInfo info, (string Executable, string UnixBin) backend)
+    {
+        var bin = Path.GetDirectoryName(backend.Executable)!;
+        var system = Path.GetFileName(Path.GetDirectoryName(bin))?.ToUpperInvariant();
+        if (!info.Environment.ContainsKey("MSYSTEM") && system != null)
+            info.Environment["MSYSTEM"] = system;
+        if (!info.Environment.ContainsKey("MSYS"))
+            info.Environment["MSYS"] = "disable_pcon";
+        info.Environment.TryGetValue("HOME", out var home);
+        if (string.IsNullOrEmpty(home))
+        {
+            info.Environment.TryGetValue("HOMEDRIVE", out var drive);
+            info.Environment.TryGetValue("HOMEPATH", out var homePath);
+            home = !string.IsNullOrEmpty(drive) && !string.IsNullOrEmpty(homePath) && Directory.Exists(drive + homePath)
+                ? drive + homePath
+                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+        info.Environment.TryGetValue("PATH", out var path);
+        info.Environment["PATH"] = string.Join(Path.PathSeparator, bin, backend.UnixBin, Path.Combine(home, "bin"), path);
+    }
+
     /// <summary>Starts a long-lived read-only helper (binary standard streams; never takes optional locks).</summary>
     public Process StartHelper(string directory, IReadOnlyList<string> args) =>
         Start(directory, args, readOnly: true, literalPaths: false, interactive: false, redirectInput: true);
@@ -326,8 +371,10 @@ internal sealed partial class GitProcess
     private Process Start(string directory, IReadOnlyList<string> args, bool readOnly, bool literalPaths, bool interactive,
         bool redirectInput = false, IReadOnlyDictionary<string, string>? commandEnvironment = null, string? indexFile = null)
     {
-        var native = readOnly && !interactive && args.Count > 0 && args[0] is ("rev-parse" or "status" or "log" or "diff" or "diff-tree" or "cat-file")
-            ? _localReadClient.Value : null;
+        // Git for Windows' cmd\git.exe only prepares the environment and starts <mingw>\bin\git.exe. Local commands
+        // (reads and writes, including hooks) start the real binary with the wrapper's environment, saving one
+        // process each. Network operations, credential helpers and the version check keep the selected executable.
+        var native = UsesLocalClient(args, interactive) ? _localReadClient.Value : null;
         var info = new ProcessStartInfo
         {
             FileName = native?.Executable ?? executable,
@@ -363,10 +410,7 @@ internal sealed partial class GitProcess
                 info.Environment[pair.Key] = pair.Value;
         }
         if (native is { } backend)
-        {
-            info.Environment.TryGetValue("PATH", out var path);
-            info.Environment["PATH"] = $"{Path.GetDirectoryName(backend.Executable)}{Path.PathSeparator}{backend.UnixBin}{Path.PathSeparator}{path}";
-        }
+            ApplyWrapperEnvironment(info, backend);
 
         foreach (var variable in new[] { "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
                      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX" })

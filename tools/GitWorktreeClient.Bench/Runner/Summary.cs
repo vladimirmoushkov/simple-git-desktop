@@ -11,7 +11,8 @@ internal static class Summary
     {
         var extra = include == null ? null : new Regex(include);
         var files = Directory.GetFiles(Path.GetFullPath(root), "results.json", SearchOption.AllDirectories)
-            .Where(f => !f.Contains(Path.DirectorySeparatorChar + "_tools" + Path.DirectorySeparatorChar))
+            .Where(f => !f.Contains(Path.DirectorySeparatorChar + "_tools" + Path.DirectorySeparatorChar) &&
+                        !f.Contains(Path.DirectorySeparatorChar + "profiles" + Path.DirectorySeparatorChar))
             .OrderBy(f => f, StringComparer.Ordinal).ToList();
         var results = files.Select(f => JsonNode.Parse(File.ReadAllText(f))!.AsObject()).ToList();
         var s = new StringBuilder();

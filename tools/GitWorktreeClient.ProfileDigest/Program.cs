@@ -180,7 +180,9 @@ static string Classify(List<string> frames)
         return "XAML/BAML load";
     if (Has("Window.Show") || Has("Window.ShowHelper") || Has("Window.CreateSourceWindow"))
         return "window creation and show";
-    var app = frames.LastOrDefault(f => f.StartsWith("GitWorktreeClient.", StringComparison.Ordinal) && !f.StartsWith("GitWorktreeClient.WpfProbe", StringComparison.Ordinal));
+    // Outermost app frame below App.Main (frames are leaf-first).
+    var app = frames.LastOrDefault(f => f.StartsWith("GitWorktreeClient.", StringComparison.Ordinal) && !f.StartsWith("GitWorktreeClient.WpfProbe", StringComparison.Ordinal) &&
+                                        !f.StartsWith("GitWorktreeClient.App.App.Main", StringComparison.Ordinal));
     if (frames.Any(f => f.StartsWith("GitWorktreeClient.WpfProbe", StringComparison.Ordinal)) && app == null)
         return "benchmark probe";
     if (app != null)

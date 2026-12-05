@@ -34,12 +34,16 @@ internal static class Program
 
         string? repository = null;
         string? shots = null;
+        var selfCheck = false;
         for (var index = 0; index < args.Length; index++)
         {
             switch (args[index])
             {
                 case "--shots" when index + 1 < args.Length:
                     shots = args[++index];
+                    break;
+                case "--selfcheck":
+                    selfCheck = true;
                     break;
                 case "--repo" when index + 1 < args.Length:
                     repository = args[++index];
@@ -55,6 +59,8 @@ internal static class Program
 
         if (shots != null)
             return ShotRunner.Run(shots, repository);
+        if (selfCheck)
+            return SelfCheck.Run(repository);
 
         Settings = new SettingsStore(SettingsLocation.Resolve());
         SettingsLoaded = Task.Run(Settings.Load);

@@ -158,9 +158,21 @@ public sealed partial class MainWindow : Window, ICommandHost
         for (var attempt = 0; attempt < panes.Length; attempt++)
         {
             var target = panes[(next + attempt * direction + panes.Length * 2) % panes.Length];
-            if (target.IsEffectivelyVisible && target.IsEffectivelyEnabled && target.Focus(NavigationMethod.Tab))
+            if (target.IsEffectivelyVisible && target.IsEffectivelyEnabled && FocusInto(target))
                 return;
         }
+    }
+
+    /// <summary>Focuses a pane's target; a list takes focus on its selected (or first) row, as keyboard users expect.</summary>
+    private static bool FocusInto(Control target)
+    {
+        if (target is ListBox list)
+        {
+            var row = (list.SelectedItem != null ? list.ContainerFromItem(list.SelectedItem) : null) ?? list.ContainerFromIndex(0);
+            if (row != null && row.Focus(NavigationMethod.Tab))
+                return true;
+        }
+        return target.Focus(NavigationMethod.Tab);
     }
 
     // ------------------------------------------------------------------ layout persistence

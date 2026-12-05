@@ -197,7 +197,7 @@ internal sealed partial class GitProcess
 
     public async IAsyncEnumerable<string> StreamAsync(string directory, IReadOnlyList<string> args,
         char delimiter, int segmentLimit, bool literalPaths = false, bool allowCodeOne = false,
-        [EnumeratorCancellation] CancellationToken token = default, bool flushRecords = false)
+        [EnumeratorCancellation] CancellationToken token = default, bool flushRecords = false, bool keepCarriageReturn = false)
     {
         var overrides = flushRecords ? new Dictionary<string, string> { ["GIT_FLUSH"] = "1" } : null;
         var started = Stopwatch.GetTimestamp();
@@ -209,7 +209,7 @@ internal sealed partial class GitProcess
         var error = ReadLimitedAsync(process.StandardError, 16 * 1024);
         try
         {
-            await foreach (var record in SplitOutputAsync(process.StandardOutput, delimiter, segmentLimit, token)
+            await foreach (var record in SplitOutputAsync(process.StandardOutput, delimiter, segmentLimit, keepCarriageReturn, token)
                                .ConfigureAwait(false))
                 yield return record;
 
@@ -471,8 +471,11 @@ internal sealed partial class GitProcess
         return (text.ToString(), truncated);
     }
 
+    /// <summary>Appended to a line longer than the caller's limit.</summary>
+    internal const string ShortenedLineMarker = "  [line shortened]";
+
     private static async IAsyncEnumerable<string> SplitOutputAsync(StreamReader reader, char delimiter, int limit,
-        [EnumeratorCancellation] CancellationToken token)
+        bool keepCarriageReturn, [EnumeratorCancellation] CancellationToken token)
     {
         var buffer = new char[8192];
         var text = new StringBuilder(160);
@@ -491,7 +494,7 @@ internal sealed partial class GitProcess
 
                 if (boundary < 0)
                     break;
-                yield return FinishSegment(text, delimiter, truncated);
+                yield return FinishSegment(text, delimiter, truncated, keepCarriageReturn);
                 text.Clear();
                 truncated = false;
                 offset = boundary + 1;
@@ -499,14 +502,14 @@ internal sealed partial class GitProcess
         }
 
         if (text.Length > 0 || truncated)
-            yield return FinishSegment(text, delimiter, truncated);
+            yield return FinishSegment(text, delimiter, truncated, keepCarriageReturn);
     }
 
-    private static string FinishSegment(StringBuilder text, char delimiter, bool truncated)
+    private static string FinishSegment(StringBuilder text, char delimiter, bool truncated, bool keepCarriageReturn)
     {
-        if (delimiter == '\n' && text.Length > 0 && text[^1] == '\r')
+        if (!keepCarriageReturn && delimiter == '\n' && text.Length > 0 && text[^1] == '\r')
             text.Length--;
-        return truncated ? text + "  [line shortened]" : text.ToString();
+        return truncated ? text + ShortenedLineMarker : text.ToString();
     }
 
     private static void TryStop(Process process)

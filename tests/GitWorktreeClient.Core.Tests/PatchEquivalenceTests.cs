@@ -106,6 +106,49 @@ public sealed class PatchEquivalenceTests
     }
 
     [Fact]
+    public async Task Patch_read_options_deliver_complete_lines_and_carriage_returns_on_both_routes()
+    {
+        using var sandbox = new Sandbox();
+        var repo = sandbox.Init();
+        sandbox.Write(repo, "long.txt", Lines(6, index => new string((char)('a' + index), 10_000 + index * 3_000)));
+        sandbox.Write(repo, "eol.txt", "one\ntwo\nthree\n");
+        var first = sandbox.Commit(repo, "base");
+        sandbox.Write(repo, "long.txt", Lines(6, index => new string((char)('a' + index), 10_000 + index * 3_000) + (index == 2 ? "!" : "")));
+        sandbox.Write(repo, "eol.txt", "one\r\ntwo\nthree\n");
+        var second = sandbox.Commit(repo, "edit");
+        using var core = await TestEnvironment.CoreAsync();
+        var location = await core.OpenAsync(repo);
+
+        async Task<string[]> Read(IAsyncEnumerable<PatchLine> lines)
+        {
+            var result = new List<string>();
+            await foreach (var line in lines)
+                result.Add($"{line.Kind}|{line.OldLine}|{line.NewLine}|{line.Text}");
+            return [.. result];
+        }
+
+        foreach (var path in new[] { "long.txt", "eol.txt" })
+        {
+            var request = new DiffRequest(repo, path, null, DiffKind.Commit, second, first);
+            Assert.NotNull(core.TryReadSmallCommitPatch(location, request, CancellationToken.None)); // in-process route available
+            foreach (var options in new[] { PatchReadOptions.Default, PatchReadOptions.Complete, new PatchReadOptions(100) })
+                Assert.Equal(await Read(core.ReadDiffLinesAsync(request, options)), await Read(core.ReadPreviewDiffLinesAsync(location, request, options)));
+        }
+
+        var longRequest = new DiffRequest(repo, "long.txt", null, DiffKind.Commit, second, first);
+        var complete = await Read(core.ReadPreviewDiffLinesAsync(location, longRequest, PatchReadOptions.Complete));
+        Assert.Contains(complete, line => line.EndsWith(new string('c', 16_000) + "!", StringComparison.Ordinal));
+        Assert.DoesNotContain(complete, line => line.EndsWith("[line shortened]", StringComparison.Ordinal));
+        Assert.Contains(await Read(core.ReadPreviewDiffLinesAsync(location, longRequest)), line => line.EndsWith("  [line shortened]", StringComparison.Ordinal));
+
+        var eolRequest = new DiffRequest(repo, "eol.txt", null, DiffKind.Commit, second, first);
+        var kept = await Read(core.ReadPreviewDiffLinesAsync(location, eolRequest, PatchReadOptions.Complete));
+        Assert.Contains("Added||1|+one\r", kept);
+        Assert.Contains("Removed|1||-one", kept);
+        Assert.DoesNotContain(await Read(core.ReadPreviewDiffLinesAsync(location, eolRequest)), line => line.Contains('\r'));
+    }
+
+    [Fact]
     public async Task Index_abbreviations_follow_the_object_count_and_stay_unique()
     {
         using var sandbox = new Sandbox();

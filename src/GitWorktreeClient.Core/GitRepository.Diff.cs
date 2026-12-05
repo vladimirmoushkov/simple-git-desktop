@@ -96,13 +96,28 @@ public sealed partial class GitRepository
     }
 
     public PagedStream<PatchLine> OpenDiff(DiffRequest request, int pageSize = 400) =>
-        new(token => StreamPatchAsync(request, token), pageSize);
+        new(token => StreamPatchAsync(request, PatchReadOptions.Default, token), pageSize);
+
+    /// <summary>As <see cref="OpenDiff(DiffRequest, int)"/>, with a per-line limit and carriage-return handling of the caller's choice.</summary>
+    public PagedStream<PatchLine> OpenDiff(DiffRequest request, PatchReadOptions options, int pageSize = 400) =>
+        new(token => StreamPatchAsync(request, options, token), pageSize);
 
     public IAsyncEnumerable<PatchLine> ReadDiffLinesAsync(DiffRequest request, CancellationToken token = default) =>
-        StreamPatchAsync(request, token);
+        StreamPatchAsync(request, PatchReadOptions.Default, token);
 
+    /// <summary>As <see cref="ReadDiffLinesAsync(DiffRequest, CancellationToken)"/>, with <paramref name="options"/>.</summary>
+    public IAsyncEnumerable<PatchLine> ReadDiffLinesAsync(DiffRequest request, PatchReadOptions options, CancellationToken token = default) =>
+        StreamPatchAsync(request, options, token);
+
+    public IAsyncEnumerable<PatchLine> ReadPreviewDiffLinesAsync(RepositoryLocation checkout, DiffRequest request,
+        CancellationToken token = default) => ReadPreviewDiffLinesAsync(checkout, request, PatchReadOptions.Default, token);
+
+    /// <summary>
+    /// As <see cref="ReadPreviewDiffLinesAsync(RepositoryLocation, DiffRequest, CancellationToken)"/>, with <paramref name="options"/>.
+    /// The in-process and the Git route split, shorten and keep carriage returns identically.
+    /// </summary>
     public async IAsyncEnumerable<PatchLine> ReadPreviewDiffLinesAsync(RepositoryLocation checkout, DiffRequest request,
-        [EnumeratorCancellation] CancellationToken token = default)
+        PatchReadOptions options, [EnumeratorCancellation] CancellationToken token = default)
     {
         string? preview = null;
         if (request is { OldPath: null, FullContext: false, IgnoreWhitespace: false } && checkout.WorktreePath == request.Directory)
@@ -112,7 +127,7 @@ public sealed partial class GitRepository
             else if (request is { Kind: DiffKind.Commit, Commit.Length: 40 } && checkout.WorktreePath != null)
                 preview = await Task.Run(() => TryReadSmallCommitPatch(checkout, request, token), token).ConfigureAwait(false);
         }
-        var lines = preview == null ? ReadGitPatchAsync(request, token) : ReadPreviewPatchAsync(preview, token);
+        var lines = preview == null ? ReadGitPatchAsync(request, options, token) : ReadPreviewPatchAsync(preview, options, token);
         await foreach (var line in ParsePatchAsync(lines).ConfigureAwait(false))
             yield return line;
     }
@@ -214,23 +229,38 @@ public sealed partial class GitRepository
         return new SourceAnswer(text.Contains('\0') ? null : text);
     }
 
-    private async IAsyncEnumerable<PatchLine> StreamPatchAsync(DiffRequest request,
+    private async IAsyncEnumerable<PatchLine> StreamPatchAsync(DiffRequest request, PatchReadOptions options,
         [EnumeratorCancellation] CancellationToken token)
     {
-        await foreach (var line in ParsePatchAsync(ReadGitPatchAsync(request, token)).ConfigureAwait(false))
+        await foreach (var line in ParsePatchAsync(ReadGitPatchAsync(request, options, token)).ConfigureAwait(false))
             yield return line;
     }
 
-    private IAsyncEnumerable<string> ReadGitPatchAsync(DiffRequest request, CancellationToken token) =>
-        _git.StreamAsync(request.Directory, PatchArguments(request), '\n', 8192, literalPaths: true,
-            allowCodeOne: request.Kind == DiffKind.Untracked, token: token);
+    private IAsyncEnumerable<string> ReadGitPatchAsync(DiffRequest request, PatchReadOptions options, CancellationToken token) =>
+        _git.StreamAsync(request.Directory, PatchArguments(request), '\n', options.LineLimit, literalPaths: true,
+            allowCodeOne: request.Kind == DiffKind.Untracked, token: token, keepCarriageReturn: options.KeepCarriageReturn);
 
-    private static async IAsyncEnumerable<string> ReadPreviewPatchAsync(string patch,
+    /// <summary>Splits an in-process patch exactly as <see cref="GitProcess.StreamAsync"/> splits Git's output.</summary>
+    private static async IAsyncEnumerable<string> ReadPreviewPatchAsync(string patch, PatchReadOptions options,
         [EnumeratorCancellation] CancellationToken token)
     {
-        using var lines = new StringReader(patch);
-        while (await lines.ReadLineAsync(token).ConfigureAwait(false) is { } line)
-            yield return line;
+        var start = 0;
+        while (start < patch.Length)
+        {
+            token.ThrowIfCancellationRequested();
+            var end = patch.IndexOf('\n', start);
+            var line = patch.AsSpan(start, (end < 0 ? patch.Length : end) - start);
+            var truncated = line.Length > options.LineLimit;
+            if (truncated)
+                line = line[..options.LineLimit];
+            if (!options.KeepCarriageReturn && line.EndsWith("\r"))
+                line = line[..^1];
+            yield return truncated ? string.Concat(line, GitProcess.ShortenedLineMarker) : line.ToString();
+            if (end < 0)
+                break;
+            start = end + 1;
+        }
+        await Task.CompletedTask.ConfigureAwait(false);
     }
 
     private static async IAsyncEnumerable<PatchLine> ParsePatchAsync(IAsyncEnumerable<string> lines)

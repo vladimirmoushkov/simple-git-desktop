@@ -143,6 +143,66 @@ public sealed class OperationTests
     }
 
     [Fact]
+    public async Task Remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing()
+    {
+        using var sandbox = new Sandbox();
+        var bare = sandbox.Path("remote.git");
+        Sandbox.Run(sandbox.Root, "init", "--quiet", "--bare", "--initial-branch=main", bare);
+        var local = sandbox.Init("local");
+        sandbox.Write(local, "a.txt", "a\n");
+        sandbox.Commit(local, "base");
+        sandbox.Write(local, "b.txt", "published\n");
+        sandbox.Commit(local, "published");
+        Sandbox.Run(local, "remote", "add", "origin", bare);
+        Sandbox.Run(local, "push", "--quiet", "-u", "origin", "main");
+        // Rewrite the published commit locally (one behind, one ahead) with a large replacement.
+        Sandbox.Run(local, "reset", "--quiet", "--hard", "HEAD~1");
+        WriteRandom(sandbox, local, 10, 1_000_000);
+        var rewritten = sandbox.Commit(local, "rewritten");
+
+        using var core = await TestEnvironment.CoreAsync();
+        var location = await core.OpenAsync(local);
+
+        // A stale lease: the remote moves after the rewrite was prepared.
+        var stale = await core.PrepareRemoteRewriteAsync(location, "main", rewritten);
+        var other = sandbox.Path("other");
+        Sandbox.Run(sandbox.Root, "clone", "--quiet", bare, other);
+        sandbox.Write(other, "c.txt", "someone else\n");
+        sandbox.Commit(other, "someone else");
+        Sandbox.Run(other, "push", "--quiet", "origin", "main");
+        var advanced = Sandbox.Run(bare, "rev-parse", "main").Trim();
+        await Assert.ThrowsAsync<GitException>(() => core.RewriteRemoteAsync(location, stale, null, CancellationToken.None));
+        Assert.Equal(advanced, Sandbox.Run(bare, "rev-parse", "main").Trim());
+
+        // A fresh lease, cancelled while objects are written: nothing changes and the lease stays usable.
+        await core.FetchAsync(location, null, CancellationToken.None);
+        var lease = await core.PrepareRemoteRewriteAsync(location, "main", rewritten);
+        Sandbox.Run(local, "config", "remote.origin.receivepack", Throttle(sandbox, "git-receive-pack", input: true));
+        var remoteBefore = Sandbox.Run(bare, "for-each-ref");
+        var localBefore = Sandbox.Run(local, "for-each-ref");
+        using var cancel = new CancellationTokenSource();
+        var recorder = new Recorder
+        {
+            OnReport = report =>
+            {
+                if (report is { Phase: "Writing objects", Percent: > 0 and < 50, CanCancel: true })
+                    cancel.Cancel();
+            }
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => core.RewriteRemoteAsync(location, lease, recorder, cancel.Token));
+        Assert.Equal(remoteBefore, Sandbox.Run(bare, "for-each-ref"));
+        Assert.Equal(localBefore, Sandbox.Run(local, "for-each-ref"));
+        AssertConsistent(bare);
+        AssertConsistent(Path.Combine(local, ".git"));
+
+        Sandbox.Run(local, "config", "--unset", "remote.origin.receivepack");
+        var progress = new Recorder();
+        await core.RewriteRemoteAsync(location, lease, progress, CancellationToken.None);
+        Assert.Equal(rewritten, Sandbox.Run(bare, "rev-parse", "main").Trim());
+        Assert.Contains(progress.Reports, report => report.Phase == "Writing objects");
+    }
+
+    [Fact]
     public async Task A_cancellation_during_local_reference_updates_is_ignored_and_the_fetch_completes()
     {
         using var sandbox = new Sandbox();

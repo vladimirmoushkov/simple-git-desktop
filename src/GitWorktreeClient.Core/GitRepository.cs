@@ -427,9 +427,12 @@ public sealed partial class GitRepository
         bool literal = false, bool interactive = false, string? standardInput = null) => InWriteLockAsync(repository, () =>
         RunMutationAsync(workingTree ? RequireWorktree(repository) : repository.CommandDirectory, args, literal, interactive, standardInput));
 
-    private async Task InWriteLockAsync(RepositoryLocation repository, Func<Task> action, CancellationToken token = default)
+    private async Task InWriteLockAsync(RepositoryLocation repository, Func<Task> action, CancellationToken token = default,
+        IProgress<GitProgress>? progress = null)
     {
         var gate = _writes.GetOrAdd(repository.CommonDirectory, static _ => new SemaphoreSlim(1, 1));
+        if (progress != null && gate.CurrentCount == 0)
+            progress.Report(new GitProgress(GitProgress.Waiting, null, null, null, CanCancel: true));
         await gate.WaitAsync(token).ConfigureAwait(false);
         // Long-lived readers keep pack files and Git directories open; Windows cannot delete or move open
         // files, so a write (and the automatic maintenance it may start) never runs alongside them.

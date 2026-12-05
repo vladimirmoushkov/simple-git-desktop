@@ -246,6 +246,79 @@ internal sealed partial class GitProcess
         }
     }
 
+    /// <summary>
+    /// Runs a long write or transfer with Git's progress on standard error. Progress lines are reported through
+    /// <paramref name="tracker"/> and left out of the error text. Cancellation stops Git (gracefully, see
+    /// <see cref="ProcessTree"/>) only while the tracker says the current phase is cancellable; later requests
+    /// are ignored and the operation completes. Returns null after a cancellation that stopped Git.
+    /// </summary>
+    public async Task<GitResult?> RunTrackedAsync(string directory, IReadOnlyList<string> args, ProgressTracker tracker,
+        CancellationToken token, bool interactive, IReadOnlyDictionary<string, string>? commandEnvironment = null)
+    {
+        var started = Stopwatch.GetTimestamp();
+        token.ThrowIfCancellationRequested();
+        using var process = Start(directory, args, readOnly: false, literalPaths: false, interactive: interactive,
+            commandEnvironment: commandEnvironment);
+        using var observed = Observe(args, started, process);
+        tracker.Start();
+        var output = ReadLimitedAsync(process.StandardOutput, 1024 * 1024);
+        var messages = new StringBuilder();
+        var errors = Task.Run(async () =>
+        {
+            var buffer = new char[4096];
+            var line = new StringBuilder();
+            int read;
+            while ((read = await process.StandardError.ReadAsync(buffer.AsMemory()).ConfigureAwait(false)) > 0)
+            {
+                for (var index = 0; index < read; index++)
+                {
+                    var c = buffer[index];
+                    if (c is not ('\r' or '\n'))
+                    {
+                        line.Append(c);
+                        continue;
+                    }
+                    if (line.Length == 0)
+                        continue;
+                    var text = line.ToString();
+                    line.Clear();
+                    if (!tracker.Observe(text) && messages.Length < 16 * 1024)
+                        messages.Append(text).Append('\n');
+                }
+            }
+            if (line.Length > 0 && !tracker.Observe(line.ToString()) && messages.Length < 16 * 1024)
+                messages.Append(line).Append('\n');
+        });
+
+        var stopped = false;
+        Task? stopping = null;
+        using (token.Register(() =>
+               {
+                   lock (tracker.Gate)
+                   {
+                       if (!tracker.CanCancel)
+                       {
+                           tracker.ReportFinishing();
+                           return;
+                       }
+                       stopped = true;
+                       stopping = ProcessTree.StopAsync(process, Task.WhenAll(output, errors));
+                   }
+               }))
+        {
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            // A helper can keep an inherited pipe open after Git exits; never wait for it beyond the grace period.
+            await Task.WhenAny(Task.WhenAll(output, errors), Task.Delay(stopped ? ProcessTree.Grace : TimeSpan.FromSeconds(30)))
+                .ConfigureAwait(false);
+        }
+        if (stopping != null)
+            await stopping.ConfigureAwait(false);
+        if (stopped)
+            return null;
+        var stdout = output.IsCompletedSuccessfully ? output.Result.Text : "";
+        return new GitResult(process.ExitCode, stdout, messages.ToString());
+    }
+
     /// <summary>Starts a long-lived read-only helper (binary standard streams; never takes optional locks).</summary>
     public Process StartHelper(string directory, IReadOnlyList<string> args) =>
         Start(directory, args, readOnly: true, literalPaths: false, interactive: false, redirectInput: true);

@@ -28,7 +28,7 @@ public sealed class TitleBarViewModel : ObservableObject
     private readonly OperationTracker _operations;
     private readonly LatestRequest _remoteRead = new();
     private string? _cachedCommonDirectory;
-    private (string CommonDirectory, IReadOnlyList<string> Names)? _remotes;
+    private (string CommonDirectory, IReadOnlyList<string> Names, string Stamp)? _remotes;
     private string _repositoryText = "Open a repository";
     private string _repositoryTooltip = "Choose a repository";
     private string _worktreeText = "";
@@ -129,7 +129,7 @@ public sealed class TitleBarViewModel : ObservableObject
     }
 
     /// <summary>Re-reads the remotes (after a remote was added or removed).</summary>
-    public void RefreshRemotes() => ReadRemotes(_workspace.Session, keepKnown: true);
+    public void RefreshRemotes() => ReadRemotes(_workspace.Session, force: true);
 
     private void OnWorkspaceChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -177,27 +177,34 @@ public sealed class TitleBarViewModel : ObservableObject
         // Remotes: the cached list of this repository is used at once (no provisional verb when switching worktrees);
         // a new repository shows the neutral pending state until its remotes are read.
         Sync.Update(session, Remotes);
-        ReadRemotes(session, keepKnown: true);
+        ReadRemotes(session, force: false);
     }
 
-    private void ReadRemotes(WorkspaceSession? session, bool keepKnown)
+    /// <summary>
+    /// Reads the remotes off the UI thread. Unless <paramref name="force"/>d, a repository whose configuration file is
+    /// unchanged since the last read is not asked again (every refresh changes the session).
+    /// </summary>
+    private void ReadRemotes(WorkspaceSession? session, bool force)
     {
         if (session == null)
             return;
         var ticket = _remoteRead.Begin();
-        if (!keepKnown)
-            _remotes = null;
+        var known = _remotes is { } cached && PathKeys.Same(cached.CommonDirectory, session.Location.CommonDirectory) && !force
+            ? cached.Stamp : null;
         _ = Task.Run(async () =>
         {
             try
             {
+                var stamp = ConfigStamp(session.Location.CommonDirectory);
+                if (known != null && stamp == known)
+                    return;
                 var names = await session.Git.ListRemotesAsync(session.Location, ticket.Token).ConfigureAwait(false);
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent || _workspace.Session is not { } current ||
                         !PathKeys.Same(current.Location.CommonDirectory, session.Location.CommonDirectory))
                         return;
-                    _remotes = (session.Location.CommonDirectory, names);
+                    _remotes = (session.Location.CommonDirectory, names, stamp);
                     Raise(nameof(Remotes));
                     Sync.Update(current, names);
                 });
@@ -211,12 +218,26 @@ public sealed class TitleBarViewModel : ObservableObject
                     if (ticket.IsCurrent && _workspace.Session is { } current &&
                         PathKeys.Same(current.Location.CommonDirectory, session.Location.CommonDirectory) && Remotes == null)
                     {
-                        _remotes = (session.Location.CommonDirectory, Array.Empty<string>());
+                        _remotes = (session.Location.CommonDirectory, Array.Empty<string>(), "");
                         Sync.Update(current, []);
                     }
                 });
             }
         }, ticket.Token);
+    }
+
+    /// <summary>Size and time of the repository's config file (remotes live there).</summary>
+    private static string ConfigStamp(string commonDirectory)
+    {
+        try
+        {
+            var info = new FileInfo(Path.Combine(commonDirectory, "config"));
+            return info.Exists ? $"{info.Length}:{info.LastWriteTimeUtc.Ticks}" : "-";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "?";
+        }
     }
 
     /// <summary>The repository flyout opened: rows come from the registry at once (no disk or Git access).</summary>

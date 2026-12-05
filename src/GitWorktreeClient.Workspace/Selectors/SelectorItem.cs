@@ -68,10 +68,10 @@ public sealed class SelectorRowAction : ICommand
     public string Label => Command.Label;
 
     public string Tooltip => Command.IsImplemented
-        ? $"{Command.Label} {Item.Title}"
+        ? $"{Command.Label.TrimEnd('…')} {Item.Title}"
         : $"{Command.Label}: {AppCommand.NotAvailable}";
 
-    public string AccessibleName => $"{Command.Label} {Item.Title}";
+    public string AccessibleName => $"{Command.Label.TrimEnd('…')} {Item.Title}";
 
     public event EventHandler? CanExecuteChanged
     {

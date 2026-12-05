@@ -9,12 +9,19 @@ public sealed partial class GitRepository
     private const int RecentHistoryLimit = 256;
     private sealed record RecentHistory(IReadOnlyList<Commit> Commits, bool Complete);
 
+    internal object? TryReadRecentHistoryForTests(RepositoryLocation checkout, string tip) => TryReadRecentHistory(checkout, tip, CancellationToken.None);
+
     private RecentHistory? TryReadRecentHistory(RepositoryLocation checkout, string tip, CancellationToken token)
     {
         try
         {
             if (_git.StandardAttributeFiles() == null)
                 return null;
+
+            // %aI prints UTC as "+00:00" up to Git 2.43 and as "Z" from (at least) 2.46; 2.44 and 2.45 are not verified.
+            if (_git.Locations.Current?.GitVersion is not { } gitVersion)
+                return null;
+            bool? zulu = gitVersion >= new System.Version(2, 46) ? true : gitVersion < new System.Version(2, 44) ? false : null;
 
             using var lease = _handles.Open(ObjectDirectory(checkout), checkout);
             var repo = lease.Repository;
@@ -36,14 +43,15 @@ public sealed partial class GitRepository
                 token.ThrowIfCancellationRequested();
                 var current = next.Value.Commit;
                 if (!string.IsNullOrEmpty(current.Encoding) &&
-                    !string.Equals(current.Encoding, "UTF-8", StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(current.Encoding, "UTF-8", StringComparison.OrdinalIgnoreCase) ||
+                    zulu == null && current.Author.When.Offset == TimeSpan.Zero)
                     break;
                 queue.RemoveFirst();
 
                 var parents = current.Parents.ToArray();
                 var author = current.Author;
                 commits.Add(new Commit(current.Sha, parents.Select(parent => parent.Sha).ToArray(), author.Name,
-                    GitStrictIsoDate(author.When), GitSubject(current.Message)));
+                    GitStrictIsoDate(author.When, zulu == true), GitSubject(current.Message)));
 
                 foreach (var parent in parents)
                 {
@@ -73,9 +81,9 @@ public sealed partial class GitRepository
     /// pretty.c format_subject for %s: skip blank lines, then join the lines of the first paragraph with one
     /// space, each without trailing white space.
     /// </summary>
-    internal static string GitStrictIsoDate(DateTimeOffset when) =>
+    internal static string GitStrictIsoDate(DateTimeOffset when, bool zulu) =>
         when.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) +
-        (when.Offset == TimeSpan.Zero ? "Z" : when.ToString("zzz", CultureInfo.InvariantCulture));
+        (zulu && when.Offset == TimeSpan.Zero ? "Z" : when.ToString("zzz", CultureInfo.InvariantCulture));
 
     internal static string GitSubject(string message)
     {

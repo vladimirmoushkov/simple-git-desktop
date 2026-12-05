@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using LibGit2Sharp;
+using Version = System.Version;
 
 namespace GitWorktreeClient.Core;
 
@@ -11,11 +12,21 @@ namespace GitWorktreeClient.Core;
 /// platform and for every installation (Git for Windows, distribution packages, Homebrew, Xcode tools).
 /// </summary>
 internal sealed record GitLocations(string? AttributesSystem, string? AttributesGlobal, string? ConfigSystem,
-    IReadOnlyList<string> ConfigGlobal)
+    IReadOnlyList<string> ConfigGlobal, Version? GitVersion = null)
 {
+    /// <summary>"git version 2.46.2.windows.1" → 2.46.2.</summary>
+    public static Version? ParseVersion(string text)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(text, @"git version (\d+)\.(\d+)(?:\.(\d+))?");
+        return match.Success
+            ? new System.Version(int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value), match.Groups[3].Success ? int.Parse(match.Groups[3].Value) : 0)
+            : null;
+    }
+
     public static GitLocations? Parse(string output)
     {
         string? attributesSystem = null, attributesGlobal = null, configSystem = null;
+        Version? version = null;
         var global = new List<string>();
         foreach (var line in output.Split('\n'))
         {
@@ -29,11 +40,13 @@ internal sealed record GitLocations(string? AttributesSystem, string? Attributes
                 configSystem = Value(text);
             else if (text.StartsWith("GIT_CONFIG_GLOBAL=", StringComparison.Ordinal))
                 global.Add(Value(text));
+            else if (text.StartsWith("git version ", StringComparison.Ordinal))
+                version = ParseVersion(text);
         }
         return attributesSystem == null || configSystem == null || global.Count == 0
             ? null
             : new GitLocations(Normalize(attributesSystem), attributesGlobal == null ? null : Normalize(attributesGlobal),
-                Normalize(configSystem), global.Select(Normalize).ToArray());
+                Normalize(configSystem), global.Select(Normalize).ToArray(), version);
     }
 
     private static string Normalize(string path) =>
@@ -100,7 +113,8 @@ internal sealed class GitLocationResolver(string executable, IReadOnlyDictionary
         try
         {
             var output = await runGit(Path.GetTempPath(), ["var", "-l"], CancellationToken.None).ConfigureAwait(false);
-            var confirmed = output == null ? null : GitLocations.Parse(output);
+            var version = await runGit(Path.GetTempPath(), ["version"], CancellationToken.None).ConfigureAwait(false);
+            var confirmed = output == null ? null : GitLocations.Parse(output + "\n" + version?.Trim());
             lock (_gate)
             {
                 _locations = confirmed;
@@ -174,6 +188,8 @@ internal sealed class GitLocationResolver(string executable, IReadOnlyDictionary
             text.Append($"GIT_CONFIG_SYSTEM={locations.ConfigSystem}\n");
             foreach (var global in locations.ConfigGlobal)
                 text.Append($"GIT_CONFIG_GLOBAL={global}\n");
+            if (locations.GitVersion != null)
+                text.Append($"git version {locations.GitVersion}\n");
             entries[CacheKey()] = text.ToString();
             var temporary = path + "." + Environment.ProcessId + ".tmp";
             File.WriteAllText(temporary, JsonSerializer.Serialize(entries));

@@ -25,6 +25,7 @@ public sealed class HistoryTests
         }
         var expected = GitLog(repo, tip, commits.Count);
         Assert.Equal(expected.TrimEnd('\0'), Describe(commits).TrimEnd('\0'));
+        Assert.NotNull(core.TryReadRecentHistoryForTests(location, tip)); // the in-process walk really answered
     }
 
     [Fact]
@@ -96,9 +97,10 @@ public sealed class HistoryTests
     [Fact]
     public void Dates_follow_strict_iso_8601()
     {
-        Assert.Equal("2020-09-13T12:26:40Z", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.Zero)));
-        Assert.Equal("2020-09-13T12:26:40+05:30", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.FromMinutes(330))));
-        Assert.Equal("2020-09-13T12:26:40-07:00", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.FromHours(-7))));
+        Assert.Equal("2020-09-13T12:26:40Z", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.Zero), zulu: true));
+        Assert.Equal("2020-09-13T12:26:40+00:00", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.Zero), zulu: false));
+        Assert.Equal("2020-09-13T12:26:40+05:30", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.FromMinutes(330)), zulu: true));
+        Assert.Equal("2020-09-13T12:26:40-07:00", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.FromHours(-7)), zulu: true));
     }
 
     [Theory]

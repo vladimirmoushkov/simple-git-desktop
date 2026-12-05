@@ -57,6 +57,8 @@ internal static class Program
         var bench = PerfTrace.BenchScenario;
         Options = new LaunchOptions(repository, bench, shots);
 
+        if (HistoryShots.TryRun(args, out var historyExit))
+            return historyExit;
         if (shots != null)
             return ShotRunner.Run(shots, repository);
         if (selfCheck)

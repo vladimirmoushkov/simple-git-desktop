@@ -68,6 +68,12 @@ internal sealed class LinuxShellLauncher : IShellLauncher
     public Task OpenUriAsync(Uri uri) => ProcessLauncher.RunAsync(() =>
         XdgOpen(ProcessLauncher.RequireWebUri(uri).AbsoluteUri));
 
+    // History feature: "Show commit in terminal".
+    public bool CanRunInTerminal => true;
+
+    public Task RunInTerminalAsync(string directory, string program, IReadOnlyList<string> arguments) =>
+        TerminalCommand.RunLinuxAsync(directory, program, arguments);
+
     private static void XdgOpen(string target)
     {
         var xdg = ProcessLauncher.FindOnPath("xdg-open")

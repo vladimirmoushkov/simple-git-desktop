@@ -8,7 +8,7 @@ namespace GitWorktreeClient.Workspace.Comparison;
 /// <remarks>Ported from the R32 WPF client (DiffAlignment.cs). <see cref="HiddenLines"/> is new: the number of
 /// unchanged new-side lines a hunk gap skips, so the collapsed band can show a count.</remarks>
 public sealed record AlignedDiffRow(PatchLine? Before = null, PatchLine? After = null,
-    bool BlockStart = false, string? Note = null, string? Message = null, int HiddenLines = 0);
+    bool BlockStart = false, string? Note = null, string? Message = null, int HiddenLines = 0, string? HeaderLine = null);
 
 public static class DiffAlignment
 {
@@ -76,8 +76,8 @@ public static class DiffAlignment
                         var text when text.StartsWith("old mode ", StringComparison.Ordinal) => "File permissions changed",
                         _ => null
                     };
-                    if (message != null)
-                        yield return new AlignedDiffRow(Message: message);
+                    // Every header line goes to the builder (modes, renames, submodules); the message keeps R32's text.
+                    yield return new AlignedDiffRow(Message: message, HeaderLine: line.Text);
                     break;
             }
         }

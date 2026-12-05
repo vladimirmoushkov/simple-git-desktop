@@ -66,6 +66,8 @@ public sealed class ShellViewModel : ObservableObject
         };
         settings.WriteFailed += problem => Operations.ReportError(new OperationError(problem.Message, problem.Message, "Settings"));
         AttachHandlers();
+        // History and comparison commands (history feature); replaces the file-command handlers above.
+        HistoryActions.Attach(this);
     }
 
     public IUiDispatcher Ui { get; }

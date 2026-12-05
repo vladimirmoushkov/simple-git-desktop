@@ -38,6 +38,12 @@ public sealed class FileItem
     public string Tooltip { get; }
     public bool HasDirectory => Directory.Length > 0;
 
+    /// <summary>A rename or copy with a different source path: rows show "old → new".</summary>
+    public bool HasOldPath => OldPath != null && OldPath != Path;
+
+    /// <summary>"old/path → new/path" for renames, else the path.</summary>
+    public string RenameText => HasOldPath ? $"{OldPath} → {Path}" : Path;
+
     /// <summary>Same file in the same state (a refresh can keep the row object).</summary>
     public bool SameAs(FileItem other) =>
         Staged == other.Staged && Equals(Change, other.Change) && Equals(CommitFile, other.CommitFile);
@@ -76,8 +82,11 @@ public sealed class FileItem
 }
 
 /// <summary>A commit row: subject, then short ID, author and relative date.</summary>
-public sealed class CommitItem
+public sealed class CommitItem : Threading.ObservableObject
 {
+    private bool _isUnpushed;
+    private bool _canUndo;
+
     public CommitItem(Commit commit, DateTimeOffset now)
     {
         Commit = commit;
@@ -105,6 +114,14 @@ public sealed class CommitItem
     /// <summary>"  ·  Author  ·  " between the short ID and the relative date.</summary>
     public string AuthorPart => $"  ·  {Commit.Author}  ·  ";
     public string? FirstParent => Commit.Parents.Count > 0 ? Commit.Parents[0] : null;
+    public bool IsMerge => Commit.Parents.Count > 1;
+    public bool IsRoot => Commit.Parents.Count == 0;
+
+    /// <summary>The commit is on this branch but not on its upstream (History shows a mark).</summary>
+    public bool IsUnpushed { get => _isUnpushed; set => Set(ref _isUnpushed, value); }
+
+    /// <summary>The row offers Undo (the current tip, eligible right now).</summary>
+    public bool CanUndo { get => _canUndo; set => Set(ref _canUndo, value); }
 
     public static string Relative(TimeSpan age) => Formatting.RelativeTimeFormatter.Relative(age);
 }

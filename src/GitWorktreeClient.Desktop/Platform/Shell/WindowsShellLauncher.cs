@@ -60,6 +60,12 @@ internal sealed class WindowsShellLauncher : IShellLauncher
     public Task OpenUriAsync(Uri uri) => ProcessLauncher.RunAsync(() =>
         ProcessLauncher.ShellOpen(ProcessLauncher.RequireWebUri(uri).AbsoluteUri));
 
+    // History feature: "Show commit in terminal".
+    public bool CanRunInTerminal => true;
+
+    public Task RunInTerminalAsync(string directory, string program, IReadOnlyList<string> arguments) =>
+        TerminalCommand.RunWindowsAsync(directory, program, arguments);
+
     /// <summary>"C:" means "the current directory on C:"; keep the separator for drive roots.</summary>
     private static string WithRootSeparator(string folder) =>
         folder.Length == 2 && folder[1] == ':' ? folder + Path.DirectorySeparatorChar : folder;

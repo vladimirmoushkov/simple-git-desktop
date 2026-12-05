@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.Windows.Input;
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Comparison;
 using GitWorktreeClient.Workspace.Shell;
+using GitWorktreeClient.Workspace.Syntax;
 using GitWorktreeClient.Workspace.Threading;
 
 namespace GitWorktreeClient.Workspace.Workflow;
@@ -53,11 +55,20 @@ public sealed class ComparisonWorkflow : ObservableObject
     public string Placeholder { get => _placeholder; private set => Set(ref _placeholder, value); }
     public bool IsLoading { get => _isLoading; private set => Set(ref _isLoading, value); }
 
+    /// <summary>The checkout of the shown request (for file actions).</summary>
+    public RepositoryLocation? Checkout => _last?.Checkout;
+
     /// <summary>Stopwatch timestamp of the current read, for the 150 ms progress rule.</summary>
     public long LoadStarted => _loadStarted;
 
     public bool IgnoreWhitespace { get; set; }
     public bool FullContext { get; set; }
+
+    /// <summary>
+    /// The one suggested action for binary and too-large comparisons ("Open externally"), provided by the shell with
+    /// the platform launcher. Null hides the action.
+    /// </summary>
+    public Func<DiffRequest, (string Label, ICommand Command)?>? ExternalAction { get; set; }
 
     /// <summary>Raised on the UI thread when rows or tokens of the current document arrive (coalesced).</summary>
     public event Action<ComparisonDocument>? DocumentUpdated;
@@ -105,7 +116,7 @@ public sealed class ComparisonWorkflow : ObservableObject
         }
         if (_document is { IsComplete: true } current && current.Request == request && current.Key.IsImmutable)
         {
-            // Returning to an unchanged commit comparison reuses it without reading.
+            // Returning to an unchanged commit comparison reuses it without reading or redrawing.
             _latest.Cancel();
             Request = request;
             IsLoading = false;
@@ -116,9 +127,15 @@ public sealed class ComparisonWorkflow : ObservableObject
         Diagnostics.PerfTrace.Phase("comparison-show");
         Request = request;
         _loadStarted = Stopwatch.GetTimestamp();
-        IsLoading = true;
-        State.ShowLoading("Reading changes…");
         var displayed = _document;
+        // The same file is shown and complete (a refresh): keep it on screen while its inputs are checked, and replace it
+        // only if they changed. Anything else shows "Reading changes…" after 150 ms.
+        var refreshing = displayed is { IsComplete: true } && displayed.Request == request;
+        if (!refreshing)
+        {
+            IsLoading = true;
+            State.ShowLoading("Reading changes…");
+        }
         if (request.Kind == DiffKind.Commit)
         {
             // A commit comparison's key is object IDs only (no disk access) and Start only queues the read, so there is
@@ -190,6 +207,12 @@ public sealed class ComparisonWorkflow : ObservableObject
 
     private void Present(ComparisonDocument? document)
     {
+        if (document != null && ReferenceEquals(_document, document) && document.Status != ComparisonStatus.Loading && !_isLoading)
+        {
+            // Already shown and finished: nothing to redraw.
+            UpdateState();
+            return;
+        }
         if (!ReferenceEquals(_document, document))
         {
             if (_document != null)
@@ -203,14 +226,57 @@ public sealed class ComparisonWorkflow : ObservableObject
                 document.Tokens.Updated += OnTokensUpdated;
             }
             Document = document;
+            if (document != null)
+                LoadSyntaxContext(document);
         }
         IsLoading = document is { Status: ComparisonStatus.Loading };
+        if (document is { Status: ComparisonStatus.TooLarge, Before.Count: > 0 })
+            document.ReleaseRows();
         UpdateState();
         if (document != null && document.Status != ComparisonStatus.Loading)
         {
             DocumentUpdated?.Invoke(document);
             DocumentCompleted?.Invoke(document);
         }
+    }
+
+    /// <summary>
+    /// Reads both sides' full files (within Core's 2 MB limit) on a worker, once per document, so the tokenizer can
+    /// color the visible rows with full-file context; the patch-text colors show until then.
+    /// </summary>
+    private void LoadSyntaxContext(ComparisonDocument document)
+    {
+        if (_last is not { } last || document.Status is ComparisonStatus.Failed or ComparisonStatus.TooLarge ||
+            !document.Tokens.BeginContextLoad())
+            return;
+        var request = document.Request;
+        var git = last.Git;
+        _ = Task.Run(async () =>
+        {
+            string? oldText = null, newText = null;
+            try
+            {
+                // The grammar registry loads on first use: never on the UI thread.
+                if (!SyntaxService.Shared.HasGrammar(request.Path) &&
+                    (request.OldPath == null || !SyntaxService.Shared.HasGrammar(request.OldPath)))
+                {
+                    document.Tokens.SetContext(null, null);
+                    return;
+                }
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                var oldRead = request.Kind == DiffKind.Untracked ? Task.FromResult<string?>(null)
+                    : git.ReadDiffSideAsync(request, old: true, timeout.Token);
+                var newRead = git.ReadDiffSideAsync(request, old: false, timeout.Token);
+                oldText = await oldRead.ConfigureAwait(false);
+                newText = await newRead.ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is GitException or IOException or UnauthorizedAccessException or ArgumentException
+                                           or InvalidOperationException or OperationCanceledException)
+            {
+                // No context: the patch-text colors are final.
+            }
+            document.Tokens.SetContext(oldText, newText);
+        });
     }
 
     private void OnDocumentChanged(ComparisonDocument document)
@@ -223,6 +289,8 @@ public sealed class ComparisonWorkflow : ObservableObject
             if (!ReferenceEquals(document, _document))
                 return;
             var finished = document.Status != ComparisonStatus.Loading;
+            if (finished && document.Status == ComparisonStatus.TooLarge && document.Before.Count > 0)
+                document.ReleaseRows();
             if (finished || document.Before.Count > 0)
                 UpdateState();
             if (finished && IsLoading)
@@ -261,9 +329,10 @@ public sealed class ComparisonWorkflow : ObservableObject
                 State.ShowEmpty(_placeholder);
             return;
         }
+        var external = ExternalAction?.Invoke(document.Request);
         switch (document)
         {
-            case { Status: ComparisonStatus.Loading, Before.Count: 0 }:
+            case { Status: ComparisonStatus.Loading, Before.Count: 0 } when document.Notice == null:
                 State.ShowLoading("Reading changes…");
                 break;
             case { Status: ComparisonStatus.Failed }:
@@ -271,8 +340,17 @@ public sealed class ComparisonWorkflow : ObservableObject
                     ? $"Unable to load this comparison. {Operations.OperationError.FromText(error).Summary}"
                     : "Unable to load this comparison", "Try again", Retry);
                 break;
-            case { Message: { } note }:
-                State.ShowEmpty(note);
+            case { Status: ComparisonStatus.TooLarge }:
+                State.ShowEmpty(
+                    $"This comparison is too large to show here (more than {ComparisonDocument.SourceRowLimit:N0} lines).",
+                    external?.Label, external?.Command);
+                break;
+            case { Status: ComparisonStatus.Canceled, Before.Count: 0 }:
+                State.ShowEmpty("Reading this comparison was cancelled", "Try again", Retry);
+                break;
+            case { Notice: { } notice }:
+                var binary = document.Header.IsBinary || document.Message == "Binary file changed";
+                State.ShowEmpty(notice, binary ? external?.Label : null, binary ? external?.Command : null);
                 break;
             case { Status: not ComparisonStatus.Loading, Before.Count: 0 }:
                 State.ShowEmpty(document.Request.IgnoreWhitespace ? "No changes with whitespace ignored" : "No textual changes");

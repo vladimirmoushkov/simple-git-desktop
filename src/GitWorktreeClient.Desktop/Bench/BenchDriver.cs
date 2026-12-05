@@ -15,7 +15,7 @@ namespace GitWorktreeClient.Desktop.Bench;
 /// (<see cref="InputInjector"/>), records trace contract v1 milestones and exits.
 /// Milestone times are presented frames (<see cref="FrameProbe"/>).
 /// </summary>
-internal sealed class BenchDriver
+internal sealed partial class BenchDriver
 {
     private static readonly TimeSpan StepTimeout = TimeSpan.FromSeconds(60);
     private readonly MainWindow _window;
@@ -36,7 +36,9 @@ internal sealed class BenchDriver
         "history" => "history-enter-return",
         "tabs" => "tab-switch",
         "select-file" => "file-select",
-        "large-diff" => "large-diff-scroll",
+        // History feature: R32's History-based large-diff and search scenarios (BenchDriver.History.cs).
+        "large-diff" => "history-large-diff",
+        "search" => "history-search",
         _ => scenario
     };
 
@@ -95,6 +97,12 @@ internal sealed class BenchDriver
                     break;
                 case "large-diff-scroll":
                     await LargeDiffScrollAsync();
+                    break;
+                case "history-large-diff":
+                    await HistoryLargeDiffAsync();
+                    break;
+                case "history-search":
+                    await HistorySearchAsync();
                     break;
                 default:
                     throw new InvalidOperationException($"Unknown bench scenario '{_scenario}'.");

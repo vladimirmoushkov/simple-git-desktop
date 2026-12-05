@@ -52,6 +52,13 @@ public sealed class ChunkedList<T> : IReadOnlyList<T>
         _chunks[index >> Shift][index & Mask] = item;
     }
 
+    /// <summary>Writer only, after writing ended: drops every item (readers then see an empty list).</summary>
+    public void Clear()
+    {
+        _count = 0;
+        Volatile.Write(ref _chunks, new T[4][]);
+    }
+
     public IEnumerator<T> GetEnumerator()
     {
         var count = _count;

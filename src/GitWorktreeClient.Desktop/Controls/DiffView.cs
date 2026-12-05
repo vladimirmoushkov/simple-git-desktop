@@ -1,11 +1,12 @@
 using System.Globalization;
+using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
 using Avalonia.Media.TextFormatting;
-using Avalonia.Styling;
 using Avalonia.Utilities;
 using GitWorktreeClient.Core;
 using GitWorktreeClient.Workspace.Comparison;
@@ -14,9 +15,12 @@ using GitWorktreeClient.Workspace.Syntax;
 namespace GitWorktreeClient.Desktop.Controls;
 
 /// <summary>
-/// Custom-drawn, virtualized comparison. Only rows inside the viewport are drawn; shaped text is cached per
-/// row. Split and stacked panes share one vertical and one horizontal offset, so they always scroll together.
-/// Plain text is drawn at once; syntax colors are requested for the visible range and redrawn when they land.
+/// Custom-drawn, virtualized comparison over one <see cref="ComparisonDocument"/> (no pages). Only rows inside the
+/// viewport are drawn. Text is shaped in 256-character chunks that are cached per row, so sideways scrolling across
+/// very long lines shapes only the chunk that comes into view. Split and stacked panes share one vertical and one
+/// horizontal offset, so they always scroll together. Plain text is drawn at once; syntax colors are requested for the
+/// visible range plus lookahead and redrawn when they land. Text can be selected (drag, Shift+click, Shift+arrows,
+/// Ctrl+A) within one pane and copied (Ctrl+C).
 /// </summary>
 public sealed class DiffView : Control
 {
@@ -34,21 +38,23 @@ public sealed class DiffView : Control
     private const double HBarHeight = 10;
     private const double RulerWidth = 4;
     private const double RulerOpacity = 0.5;
-    private const int WindowAlign = 256;
-    private const int LongLine = 2048;
-    private const int FallbackLimit = 2000;
+    /// <summary>Characters per shaped chunk.</summary>
+    internal const int Chunk = 256;
 
     private readonly CodeFont _font = CodeFont.Shared;
-    private readonly RowCache _cache = new(900);
+    private readonly ChunkCache _chunks = new(2400);
+    private readonly Dictionary<DiffRow, double[]> _complexWidths = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<int, GlyphRun> _numbers = new();
+    private readonly Dictionary<DiffRow, bool> _simple = new(ReferenceEqualityComparer.Instance);
     private Palette _palette;
     private double _offsetY;
     private double _offsetX;
     private int _rowCount;
+    private double _extentColumns;
     private (ComparisonDocument? Document, int First, int Last, int Version) _lastSyntaxRequest;
     private (double Track, int Rows, ComparisonDocument? Document, ComparisonLayout Layout)? _rulerKey;
     private (double Y, double Height, IBrush Brush)[] _ruler = [];
-    private enum Drag { None, Vertical, Horizontal }
+    private enum Drag { None, Vertical, Horizontal, Select }
     private Drag _drag;
     private double _dragOrigin;
     private double _dragOffset;
@@ -60,6 +66,11 @@ public sealed class DiffView : Control
     private GlyphRun? _minusRun;
     private readonly Dictionary<int, FormattedText> _bandsByCount = new();
     private readonly Dictionary<string, FormattedText> _bandsByText = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FormattedText> _tags = new(StringComparer.Ordinal);
+    private (int Block, double Offset)? _jump;
+    private Restore? _restore;
+    private Selection? _selection;
+    private bool _keyboardFocus;
 
     /// <summary>The removed-line marker: a true minus sign, not a hyphen.</summary>
     internal const string MinusSign = "−";
@@ -78,6 +89,8 @@ public sealed class DiffView : Control
     public double VerticalOffset => _offsetY;
     public double HorizontalOffset => _offsetX;
     public double ExtentHeight => _rowCount * LineHeight;
+    public double MaxVerticalOffset => MaxOffsetY;
+    public double MaxHorizontalOffset => MaxOffsetX;
 
     /// <summary>Raised after a render pass that drew rows of a document for the first time.</summary>
     public event Action<ComparisonDocument>? FirstRowsRendered;
@@ -85,11 +98,14 @@ public sealed class DiffView : Control
     public event Action<ComparisonDocument>? CompleteRendered;
     /// <summary>Raised when the scroll offset changes (for the change position readout).</summary>
     public event Action? ViewportChanged;
+    /// <summary>Raised when the text selection changes (copy commands re-evaluate).</summary>
+    public event Action? SelectionChanged;
 
     /// <summary>Called when rows or tokens of the current document arrive.</summary>
     public void Refresh()
     {
         UpdateRowCount();
+        TryRestore();
         InvalidateVisual();
     }
 
@@ -98,17 +114,43 @@ public sealed class DiffView : Control
         base.OnPropertyChanged(change);
         if (change.Property == DocumentProperty)
         {
-            _offsetY = _offsetX = 0;
+            var previous = change.OldValue as ComparisonDocument;
+            var next = change.NewValue as ComparisonDocument;
+            _restore = previous != null && next != null && SameFile(previous.Request, next.Request) ? Capture(previous) : null;
+            if (_restore == null)
+            {
+                _offsetY = _offsetX = 0;
+                ClearSelection();
+            }
+            _jump = null;
             _signaledFirst = _signaledComplete = false;
-            _cache.Clear();
+            _chunks.Clear();
+            _complexWidths.Clear();
+            _simple.Clear();
             _rulerKey = null;
             UpdateRowCount();
+            TryRestore();
             InvalidateVisual();
             ViewportChanged?.Invoke();
         }
         else if (change.Property == LayoutModeProperty)
         {
+            // Keep the same source line at the top when switching between unified and split.
+            var anchor = TopSource((ComparisonLayout)change.OldValue!);
+            ClearSelection();
+            _jump = null;
             UpdateRowCount();
+            if (anchor >= 0 && Document is { } document)
+            {
+                var rows = RowsFor(document, LayoutMode);
+                for (var index = 0; index < rows.Count; index++)
+                    if (rows[index].SourceIndex >= anchor)
+                    {
+                        _offsetY = Math.Max(0, (index - 1) * LineHeight);
+                        break;
+                    }
+            }
+            ClampOffsets();
             _rulerKey = null;
             InvalidateVisual();
             ViewportChanged?.Invoke();
@@ -117,13 +159,23 @@ public sealed class DiffView : Control
             InvalidateVisual();
     }
 
+    private int TopSource(ComparisonLayout layout)
+    {
+        if (Document is not { } document)
+            return -1;
+        var rows = RowsFor(document, layout);
+        for (var index = (int)(_offsetY / LineHeight) + 1; index < rows.Count; index++)
+            if (rows[index].SourceIndex >= 0)
+                return rows[index].SourceIndex;
+        return -1;
+    }
+
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
         ActualThemeVariantChanged += OnThemeChanged;
         _palette = Palette.Resolve(this);
-        _bandsByCount.Clear();
-        _bandsByText.Clear();
+        ClearTextCaches();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -136,22 +188,121 @@ public sealed class DiffView : Control
     {
         _palette = Palette.Resolve(this);
         _rulerKey = null;
-        _cache.Clear();
-        _bandsByCount.Clear();
-        _bandsByText.Clear();
+        _chunks.Clear();
+        ClearTextCaches();
         InvalidateVisual();
     }
+
+    private void ClearTextCaches()
+    {
+        _bandsByCount.Clear();
+        _bandsByText.Clear();
+        _tags.Clear();
+    }
+
+    private static IReadOnlyList<DiffRow> RowsFor(ComparisonDocument document, ComparisonLayout layout) =>
+        layout == ComparisonLayout.Unified ? document.Unified : document.Before;
 
     private void UpdateRowCount()
     {
         var document = Document;
         _rowCount = document == null ? 0 : LayoutMode == ComparisonLayout.Unified ? document.Unified.Count : document.Before.Count;
+        _extentColumns = document?.MaxColumns ?? 0;
         ClampOffsets();
+    }
+
+    // ----- viewport preservation (refresh of the same file) -----
+
+    private sealed record Restore(int OldLine, int NewLine, int RowsBelowTop, double Fraction, double OffsetX,
+        (int Pane, int OldLine, int NewLine, int Column)? SelectionAnchor, (int OldLine, int NewLine, int Column)? SelectionCaret)
+    {
+        public int Scanned;
+    }
+
+    private static bool SameFile(DiffRequest a, DiffRequest b) =>
+        a.Kind == b.Kind && a.Path == b.Path && a.Directory == b.Directory && a.Commit == b.Commit && a.Parent == b.Parent;
+
+    private Restore? Capture(ComparisonDocument previous)
+    {
+        var rows = RowsFor(previous, LayoutMode);
+        var top = (int)(_offsetY / LineHeight);
+        for (var index = top; index < Math.Min(rows.Count, top + 200); index++)
+        {
+            var row = rows[index];
+            if (row.OldLine <= 0 && row.NewLine <= 0)
+                continue;
+            (int, int, int, int)? anchor = null;
+            (int, int, int)? caret = null;
+            if (_selection is { } selection)
+            {
+                var paneRows = PaneRows(previous, selection.Pane);
+                if (selection.AnchorRow < paneRows.Count && selection.CaretRow < paneRows.Count)
+                {
+                    var a = paneRows[selection.AnchorRow];
+                    var c = paneRows[selection.CaretRow];
+                    anchor = (selection.Pane, a.OldLine, a.NewLine, selection.AnchorColumn);
+                    caret = (c.OldLine, c.NewLine, selection.CaretColumn);
+                }
+            }
+            return new Restore(row.OldLine, row.NewLine, index - top, _offsetY - top * LineHeight, _offsetX, anchor, caret);
+        }
+        return null;
+    }
+
+    /// <summary>Scrolls a refreshed comparison of the same file back to the line that was at the top (by line numbers).</summary>
+    private void TryRestore()
+    {
+        if (_restore is not { } restore || Document is not { } document)
+            return;
+        var rows = RowsFor(document, LayoutMode);
+        for (var index = restore.Scanned; index < rows.Count; index++)
+        {
+            var row = rows[index];
+            var reached = restore.NewLine > 0 ? row.NewLine >= restore.NewLine : row.OldLine >= restore.OldLine;
+            if (row.NewLine <= 0 && row.OldLine <= 0 || !reached)
+                continue;
+            _restore = null;
+            _offsetY = Math.Max(0, (index - restore.RowsBelowTop) * LineHeight + restore.Fraction);
+            _offsetX = restore.OffsetX;
+            ClampOffsets();
+            RestoreSelection(document, restore);
+            ViewportChanged?.Invoke();
+            return;
+        }
+        restore.Scanned = rows.Count;
+        if (document.Status != ComparisonStatus.Loading)
+        {
+            // The line is gone: keep the offset (clamped) rather than jumping to the top.
+            _restore = null;
+            ClampOffsets();
+            ClearSelection();
+        }
+    }
+
+    private void RestoreSelection(ComparisonDocument document, Restore restore)
+    {
+        if (restore is not { SelectionAnchor: { } anchor, SelectionCaret: { } caret })
+        {
+            ClearSelection();
+            return;
+        }
+        var rows = PaneRows(document, anchor.Pane);
+        int Find(int oldLine, int newLine)
+        {
+            for (var index = 0; index < rows.Count; index++)
+                if (rows[index].OldLine == oldLine && rows[index].NewLine == newLine)
+                    return index;
+            return -1;
+        }
+        var a = Find(anchor.OldLine, anchor.NewLine);
+        var c = Find(caret.OldLine, caret.NewLine);
+        _selection = a >= 0 && c >= 0 ? new Selection(anchor.Pane, a, anchor.Column, c, caret.Column) : null;
+        SelectionChanged?.Invoke();
     }
 
     // ----- geometry -----
 
-    private readonly record struct Pane(Rect Bounds, IReadOnlyList<DiffRow> Rows, bool Unified, bool Before, double NumberWidth);
+    private readonly record struct Pane(Rect Bounds, IReadOnlyList<DiffRow> Rows, bool Unified, bool Before, double NumberWidth, int Index);
 
     private Rect ContentBounds
     {
@@ -178,14 +329,14 @@ public sealed class DiffView : Control
         switch (LayoutMode)
         {
             case ComparisonLayout.Unified:
-                return [new Pane(content, document.Unified, true, false, numbers)];
+                return [new Pane(content, document.Unified, true, false, numbers, 0)];
             case ComparisonLayout.Stacked:
             {
                 var half = Math.Floor(content.Height / 2);
                 return
                 [
-                    new Pane(new Rect(content.X, content.Y, content.Width, half), document.Before, false, true, numbers),
-                    new Pane(new Rect(content.X, content.Y + half + 1, content.Width, content.Height - half - 1), document.After, false, false, numbers)
+                    new Pane(new Rect(content.X, content.Y, content.Width, half), document.Before, false, true, numbers, 0),
+                    new Pane(new Rect(content.X, content.Y + half + 1, content.Width, content.Height - half - 1), document.After, false, false, numbers, 1)
                 ];
             }
             default:
@@ -193,12 +344,17 @@ public sealed class DiffView : Control
                 var half = Math.Floor(content.Width / 2);
                 return
                 [
-                    new Pane(new Rect(content.X, content.Y, half, content.Height), document.Before, false, true, numbers),
-                    new Pane(new Rect(content.X + half + 1, content.Y, content.Width - half - 1, content.Height), document.After, false, false, numbers)
+                    new Pane(new Rect(content.X, content.Y, half, content.Height), document.Before, false, true, numbers, 0),
+                    new Pane(new Rect(content.X + half + 1, content.Y, content.Width - half - 1, content.Height), document.After, false, false, numbers, 1)
                 ];
             }
         }
     }
+
+    private static IReadOnlyList<DiffRow> PaneRows(ComparisonDocument document, int pane, ComparisonLayout layout) =>
+        layout == ComparisonLayout.Unified ? document.Unified : pane == 0 ? document.Before : document.After;
+
+    private IReadOnlyList<DiffRow> PaneRows(ComparisonDocument document, int pane) => PaneRows(document, pane, LayoutMode);
 
     private double PaneHeight(Rect content) => LayoutMode == ComparisonLayout.Stacked ? Math.Floor(content.Height / 2) : content.Height;
 
@@ -210,7 +366,7 @@ public sealed class DiffView : Control
         return Math.Max(0, paneWidth - GutterWidth(document, LayoutMode == ComparisonLayout.Unified) - CodePadding);
     }
 
-    private double ExtentWidth => Document is { } document ? document.MaxColumns * _font.CharWidth + 2 * CodePadding : 0;
+    private double ExtentWidth => Document != null ? _extentColumns * _font.CharWidth + 2 * CodePadding : 0;
 
     private bool NeedsHorizontalBar(double width)
     {
@@ -239,6 +395,7 @@ public sealed class DiffView : Control
         ClampOffsets();
         if (oldY != _offsetY || oldX != _offsetX)
         {
+            _restore = null;
             InvalidateVisual();
             ViewportChanged?.Invoke();
         }
@@ -254,7 +411,13 @@ public sealed class DiffView : Control
         {
             var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if (ms > 16 && GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Enabled)
-                GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Write("slow-render", w => { w.WriteNumber("ms", Math.Round(ms, 1)); w.WriteNumber("offsetY", _offsetY); w.WriteNumber("cache", _cache.Count); });
+                GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Write("slow-render", w =>
+                {
+                    w.WriteNumber("ms", Math.Round(ms, 1));
+                    w.WriteNumber("offsetY", _offsetY);
+                    w.WriteNumber("offsetX", _offsetX);
+                    w.WriteNumber("cache", _chunks.Count);
+                });
         }
     }
 
@@ -267,7 +430,7 @@ public sealed class DiffView : Control
         var document = Document;
         if (document == null || document.Before.Count == 0 && document.Unified.Count == 0)
         {
-            DrawMessage(context, bounds, Message ?? document?.Message ?? "");
+            DrawMessage(context, bounds, Message ?? "");
             return;
         }
 
@@ -295,6 +458,8 @@ public sealed class DiffView : Control
         DrawVerticalBar(context, document, bounds, content);
         if (NeedsHorizontalBar(bounds.Width))
             DrawHorizontalBar(context, bounds, content);
+        if (_keyboardFocus && IsFocused)
+            context.DrawRectangle(null, _palette.FocusPen, new Rect(bounds.Size).Deflate(1));
 
         if (maxSource >= 0)
             RequestSyntax(document, minSource, maxSource);
@@ -325,6 +490,7 @@ public sealed class DiffView : Control
         var gutter = pane.NumberWidth * (pane.Unified ? 2 : 1) + MarkerWidth;
         var codeLeft = pane.Bounds.X + gutter;
         var codeRect = new Rect(codeLeft, pane.Bounds.Y, Math.Max(0, pane.Bounds.Width - gutter), pane.Bounds.Height);
+        var selection = _selection is { } selected && selected.Pane == pane.Index ? selected.Normalized : default(Selection?);
 
         // Gutter background.
         context.FillRectangle(_palette.Gutter!, new Rect(pane.Bounds.X, pane.Bounds.Y, gutter, pane.Bounds.Height));
@@ -391,10 +557,26 @@ public sealed class DiffView : Control
             }
 
             using (context.PushClip(codeRect))
-                DrawCode(context, document, row, codeLeft + CodePadding - _offsetX, top, codeRect, inline);
+            {
+                var x = codeLeft + CodePadding - _offsetX;
+                if (selection is { } range && index >= range.AnchorRow && index <= range.CaretRow)
+                    DrawSelection(context, row, range, index, x, top, codeRect);
+                DrawCode(context, document, row, x, top, codeRect, inline);
+            }
         }
         if (fillerStart >= 0)
             DrawFiller(context, pane.Bounds, fillerStart, last);
+
+        // The change reached with Previous/Next: an accent bar along its rows at the gutter edge.
+        if (_jump is { } jump && Math.Abs(jump.Offset - _offsetY) < 0.5 && Blocks is { } blocks && jump.Block <= blocks.Count)
+        {
+            var start = blocks[jump.Block - 1];
+            var end = start;
+            while (end + 1 < count && (rows[end + 1].IsChange || rows[end + 1].IsFiller))
+                end++;
+            var barTop = pane.Bounds.Y + start * LineHeight - _offsetY;
+            context.FillRectangle(_palette.Accent!, new Rect(pane.Bounds.X, barTop, 3, (end - start + 1) * LineHeight));
+        }
 
         // Look ahead one screen below and half a screen above for syntax.
         var ahead = Math.Min(count - 1, last + visible);
@@ -434,24 +616,35 @@ public sealed class DiffView : Control
         IBrush? inlineBrush)
     {
         var text = row.Text;
-        if (text.Length == 0)
-            return;
-        var charWidth = _font.CharWidth;
-        var tokens = document.Tokens.Get(row.SourceIndex);
-        // Only simple text is windowed; the shaped fallback is capped and never depends on the offset.
-        var window = IsSimple(row) ? WindowFor(row, codeRect.Width) : (0, row.Text.Length);
-        var visual = _cache.Get(row, tokens, window, this);
-
-        if (visual.Fallback is { } layout)
+        if (text.Length > 0)
         {
-            if (inlineBrush != null && row.Inline is { Length: > 0 } fallbackSpans)
-                foreach (var span in fallbackSpans)
-                    foreach (var rect in layout.HitTestTextRange(span.Start, Math.Min(span.Length, Math.Max(0, visual.Length - span.Start))))
-                        context.FillRectangle(inlineBrush, new Rect(x + rect.X, top + 2, rect.Width, LineHeight - 4));
-            layout.Draw(context, new Point(x, top + (LineHeight - layout.Height) / 2));
-            return;
+            var tokens = document.Tokens.Get(row.SourceIndex);
+            if (IsSimple(row))
+                DrawSimple(context, row, tokens, x, top, codeRect, inlineBrush);
+            else
+                DrawComplex(context, row, tokens, x, top, codeRect, inlineBrush);
         }
+        if (row.InvisibleChange is { } note)
+        {
+            // The shown text is identical on both sides: say what changed instead (line ending, tabs versus spaces).
+            if (!_tags.TryGetValue(note, out var tag))
+                _tags[note] = tag = TagText(note);
+            var end = x + ColumnX(row, text.Length) + 6;
+            var rect = new Rect(end - 3, top + 3, tag.Width + 6, LineHeight - 6);
+            if (inlineBrush != null)
+                context.FillRectangle(inlineBrush, rect);
+            context.DrawText(tag, new Point(end, Math.Round(top + (LineHeight - tag.Height) / 2)));
+        }
+    }
 
+    private FormattedText TagText(string text) =>
+        new(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, _palette.UiTypeface, 10, _palette.HunkText);
+
+    /// <summary>Monospace rows: glyph runs per 256-character chunk; only chunks that intersect the viewport are built.</summary>
+    private void DrawSimple(DrawingContext context, DiffRow row, SyntaxSpan[]? tokens, double x, double top, Rect codeRect,
+        IBrush? inlineBrush)
+    {
+        var charWidth = _font.CharWidth;
         if (inlineBrush != null && row.Inline is { Length: > 0 } spans)
             foreach (var span in spans)
             {
@@ -460,18 +653,127 @@ public sealed class DiffView : Control
                 if (left + width >= codeRect.X && left <= codeRect.Right)
                     context.FillRectangle(inlineBrush, new Rect(left, top + 2, Math.Max(width, 2), LineHeight - 4));
             }
-
-        foreach (var segment in visual.Runs)
+        var firstChar = Math.Max(0, (int)Math.Floor((codeRect.X - x) / charWidth));
+        var lastChar = Math.Min(row.Text.Length - 1, (int)Math.Ceiling((codeRect.Right - x) / charWidth));
+        if (lastChar < firstChar)
+            return;
+        for (var chunk = firstChar / Chunk; chunk <= lastChar / Chunk; chunk++)
         {
-            var left = x + segment.Start * charWidth;
-            if (left > codeRect.Right || left + segment.Length * charWidth < codeRect.X)
-                continue;
-            using (context.PushTransform(Matrix.CreateTranslation(left, top)))
-                context.DrawGlyphRun(_palette.Code(segment.Class), segment.Run);
+            var visual = _chunks.GetSimple(row, chunk, tokens, this);
+            foreach (var segment in visual.Segments)
+            {
+                var left = x + segment.Start * charWidth;
+                if (left > codeRect.Right || left + segment.Length * charWidth < codeRect.X)
+                    continue;
+                using (context.PushTransform(Matrix.CreateTranslation(left, top)))
+                    context.DrawGlyphRun(_palette.Code(segment.Class), segment.Run);
+            }
         }
     }
 
-    private readonly Dictionary<DiffRow, bool> _simple = new(ReferenceEqualityComparer.Instance);
+    /// <summary>
+    /// Rows the direct glyph path can't draw (wide or combining characters, surrogates, characters the code font lacks):
+    /// shaped with the text layout in 256-character chunks laid end to end, with each chunk's measured width cached, so a
+    /// 10,000-character line is drawn completely and only the visible chunks are kept shaped.
+    /// </summary>
+    private void DrawComplex(DrawingContext context, DiffRow row, SyntaxSpan[]? tokens, double x, double top, Rect codeRect,
+        IBrush? inlineBrush)
+    {
+        var widths = ComplexWidths(row, upToX: codeRect.Right - x, tokens);
+        var left = x;
+        for (var chunk = 0; chunk < widths.Length; chunk++)
+        {
+            var width = widths[chunk];
+            if (double.IsNaN(width))
+                break;
+            if (left > codeRect.Right)
+                break;
+            if (left + width >= codeRect.X)
+            {
+                var layout = _chunks.GetComplex(row, chunk, tokens, this);
+                var start = chunk * Chunk;
+                if (inlineBrush != null && row.Inline is { Length: > 0 } spans)
+                    foreach (var span in spans)
+                    {
+                        var from = Math.Max(span.Start, start);
+                        var to = Math.Min(span.Start + span.Length, start + layout.Length);
+                        if (to <= from)
+                            continue;
+                        foreach (var rect in layout.Layout.HitTestTextRange(from - start, to - from))
+                            context.FillRectangle(inlineBrush, new Rect(left + rect.X, top + 2, Math.Max(rect.Width, 2), LineHeight - 4));
+                    }
+                layout.Layout.Draw(context, new Point(left, top + (LineHeight - layout.Layout.Height) / 2));
+            }
+            left += width;
+        }
+    }
+
+    /// <summary>Measured chunk widths of a complex row (NaN for chunks not measured yet), measuring up to <paramref name="upToX"/>.</summary>
+    private double[] ComplexWidths(DiffRow row, double upToX, SyntaxSpan[]? tokens)
+    {
+        var chunks = (row.Text.Length + Chunk - 1) / Chunk;
+        if (!_complexWidths.TryGetValue(row, out var widths))
+        {
+            if (_complexWidths.Count > 4096)
+                _complexWidths.Clear();
+            widths = new double[chunks];
+            Array.Fill(widths, double.NaN);
+            _complexWidths[row] = widths;
+        }
+        var position = 0.0;
+        for (var chunk = 0; chunk < chunks && position <= upToX; chunk++)
+        {
+            if (double.IsNaN(widths[chunk]))
+                widths[chunk] = _chunks.GetComplex(row, chunk, tokens, this).Layout.WidthIncludingTrailingWhitespace;
+            position += widths[chunk];
+        }
+        return widths;
+    }
+
+    /// <summary>X of a character position within the row's code (0 = start of the text).</summary>
+    private double ColumnX(DiffRow row, int column)
+    {
+        if (IsSimple(row))
+            return column * _font.CharWidth;
+        if (!_complexWidths.TryGetValue(row, out var widths))
+            return row.Columns * _font.CharWidth * column / Math.Max(1, row.Text.Length);
+        var x = 0.0;
+        var chunk = column / Chunk;
+        for (var index = 0; index < Math.Min(chunk, widths.Length); index++)
+        {
+            if (double.IsNaN(widths[index]))
+                return x + (column - index * Chunk) * _font.CharWidth;
+            x += widths[index];
+        }
+        if (chunk >= widths.Length || double.IsNaN(widths[chunk]))
+            return x;
+        var layout = _chunks.GetComplex(row, chunk, Document?.Tokens.Get(row.SourceIndex), this);
+        return x + layout.Layout.HitTestTextPosition(column - chunk * Chunk).X;
+    }
+
+    /// <summary>Character position under an x within the row's code.</summary>
+    private int ColumnAt(DiffRow row, double x)
+    {
+        if (x <= 0)
+            return 0;
+        if (IsSimple(row))
+            return Math.Clamp((int)Math.Round(x / _font.CharWidth), 0, row.Text.Length);
+        var widths = ComplexWidths(row, x, Document?.Tokens.Get(row.SourceIndex));
+        var left = 0.0;
+        for (var chunk = 0; chunk < widths.Length; chunk++)
+        {
+            if (double.IsNaN(widths[chunk]))
+                break;
+            if (x < left + widths[chunk])
+            {
+                var layout = _chunks.GetComplex(row, chunk, Document?.Tokens.Get(row.SourceIndex), this);
+                var hit = layout.Layout.HitTestPoint(new Point(x - left, LineHeight / 2));
+                return Math.Clamp(chunk * Chunk + hit.TextPosition + (hit.IsTrailing ? 1 : 0), 0, row.Text.Length);
+            }
+            left += widths[chunk];
+        }
+        return row.Text.Length;
+    }
 
     private bool IsSimple(DiffRow row)
     {
@@ -484,18 +786,6 @@ public sealed class DiffView : Control
             _simple[row] = simple = _font.IsSimple(row.Text);
         }
         return simple;
-    }
-
-    /// <summary>The character window to shape: whole line when short, else the part near the viewport.</summary>
-    private (int Start, int End) WindowFor(DiffRow row, double codeWidth)
-    {
-        if (row.Text.Length <= LongLine)
-            return (0, row.Text.Length);
-        var firstChar = (int)(_offsetX / _font.CharWidth);
-        var visibleChars = (int)(codeWidth / _font.CharWidth) + 2;
-        var start = Math.Max(0, (firstChar - WindowAlign) / WindowAlign * WindowAlign);
-        var end = Math.Min(row.Text.Length, (firstChar + visibleChars + 2 * WindowAlign) / WindowAlign * WindowAlign);
-        return (start, Math.Max(start, end));
     }
 
     private void DrawNumber(DrawingContext context, int number, double right, double top)
@@ -568,26 +858,127 @@ public sealed class DiffView : Control
             return;
         var version = document.Tokens.Version;
         if (_lastSyntaxRequest.Document == document && _lastSyntaxRequest.First == first && _lastSyntaxRequest.Last == last &&
-            (_lastSyntaxRequest.Version == version || AllTokenized(document, first, last)))
+            _lastSyntaxRequest.Version == version)
             return;
-        if (AllTokenized(document, first, last))
-        {
-            _lastSyntaxRequest = (document, first, last, version);
-            return;
-        }
         _lastSyntaxRequest = (document, first, last, version);
+        if (AllFinal(document, first, last))
+            return;
         SyntaxService.Shared.Request(document, first, last);
     }
 
-    private static bool AllTokenized(ComparisonDocument document, int first, int last)
+    private static bool AllFinal(ComparisonDocument document, int first, int last)
     {
         for (var source = first; source <= last; source++)
         {
             var row = document.Sources[source];
-            if (row.Text.Length > 0 && document.Tokens.Get(source) == null)
+            if (row.Text.Length > 0 && !document.Tokens.IsFinal(source))
                 return false;
         }
         return true;
+    }
+
+    // ----- selection -----
+
+    /// <summary>A selection in one pane, from an anchor to a caret (row and character position).</summary>
+    private readonly record struct Selection(int Pane, int AnchorRow, int AnchorColumn, int CaretRow, int CaretColumn)
+    {
+        /// <summary>Ordered so Anchor is before Caret.</summary>
+        public Selection Normalized => AnchorRow < CaretRow || AnchorRow == CaretRow && AnchorColumn <= CaretColumn
+            ? this : new Selection(Pane, CaretRow, CaretColumn, AnchorRow, AnchorColumn);
+
+        public bool IsEmpty => AnchorRow == CaretRow && AnchorColumn == CaretColumn;
+    }
+
+    public bool HasSelection => _selection is { IsEmpty: false };
+
+    private void ClearSelection()
+    {
+        if (_selection == null)
+            return;
+        _selection = null;
+        SelectionChanged?.Invoke();
+    }
+
+    private void DrawSelection(DrawingContext context, DiffRow row, Selection range, int index, double x, double top, Rect codeRect)
+    {
+        if (row.IsFiller || row.IsNote)
+            return;
+        var from = index == range.AnchorRow ? range.AnchorColumn : 0;
+        var to = index == range.CaretRow ? range.CaretColumn : row.Text.Length;
+        var left = x + ColumnX(row, Math.Min(from, row.Text.Length));
+        var right = x + ColumnX(row, Math.Min(to, row.Text.Length));
+        // A selected line break shows as a little extra width.
+        if (index != range.CaretRow)
+            right += _font.CharWidth / 2;
+        if (right <= left)
+            return;
+        context.FillRectangle(_palette.Selection!, new Rect(left, top, right - left, LineHeight));
+    }
+
+    /// <summary>The selected text (one side): partial first and last lines, filler and collapsed bands skipped.</summary>
+    public string SelectedText()
+    {
+        if (_selection is not { } selection || Document is not { } document || selection.IsEmpty)
+            return "";
+        var range = selection.Normalized;
+        var rows = PaneRows(document, range.Pane);
+        var builder = new StringBuilder();
+        var firstLine = true;
+        for (var index = range.AnchorRow; index <= Math.Min(range.CaretRow, rows.Count - 1); index++)
+        {
+            var row = rows[index];
+            if (row.IsFiller || row.IsNote)
+                continue;
+            var from = index == range.AnchorRow ? Math.Min(range.AnchorColumn, row.Text.Length) : 0;
+            var to = index == range.CaretRow ? Math.Min(range.CaretColumn, row.Text.Length) : row.Text.Length;
+            if (!firstLine)
+                builder.Append(Environment.NewLine);
+            firstLine = false;
+            builder.Append(row.Text, from, Math.Max(0, to - from));
+        }
+        return builder.ToString();
+    }
+
+    /// <summary>Selects every line of the pane that has focus (or the first pane).</summary>
+    public void SelectAll()
+    {
+        if (Document is not { } document)
+            return;
+        var pane = _selection?.Pane ?? 0;
+        var rows = PaneRows(document, pane);
+        if (rows.Count == 0)
+            return;
+        _selection = new Selection(pane, 0, 0, rows.Count - 1, rows[^1].Text.Length);
+        SelectionChanged?.Invoke();
+        InvalidateVisual();
+    }
+
+    public async Task CopySelectionAsync()
+    {
+        var text = SelectedText();
+        if (text.Length == 0 || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard)
+            return;
+        await clipboard.SetTextAsync(text);
+    }
+
+    private (int Pane, int Row, int Column)? HitText(Point point)
+    {
+        if (Document is not { } document)
+            return null;
+        var content = ContentBounds;
+        foreach (var pane in Panes(document, content))
+        {
+            if (!pane.Bounds.Contains(point))
+                continue;
+            var rows = pane.Rows;
+            if (rows.Count == 0)
+                return null;
+            var row = Math.Clamp((int)Math.Floor((point.Y - pane.Bounds.Y + _offsetY) / LineHeight), 0, rows.Count - 1);
+            var gutter = pane.NumberWidth * (pane.Unified ? 2 : 1) + MarkerWidth;
+            var x = point.X - (pane.Bounds.X + gutter + CodePadding) + _offsetX;
+            return (pane.Index, row, ColumnAt(rows[row], x));
+        }
+        return null;
     }
 
     // ----- scrollbars and overview ruler -----
@@ -629,7 +1020,7 @@ public sealed class DiffView : Control
         if (_rulerKey == key)
             return _ruler;
         _rulerKey = key;
-        var rows = LayoutMode == ComparisonLayout.Unified ? (IReadOnlyList<DiffRow>)document.Unified : document.Before;
+        var rows = RowsFor(document, LayoutMode);
         var after = document.After;
         var count = Math.Min(_rowCount, rows.Count);
         if (count == 0 || track.Height <= 0)
@@ -708,10 +1099,29 @@ public sealed class DiffView : Control
         e.Handled = true;
     }
 
+    protected override void OnGotFocus(FocusChangedEventArgs e)
+    {
+        base.OnGotFocus(e);
+        _keyboardFocus = e.NavigationMethod is NavigationMethod.Tab or NavigationMethod.Directional;
+        InvalidateVisual();
+    }
+
+    protected override void OnLostFocus(FocusChangedEventArgs e)
+    {
+        base.OnLostFocus(e);
+        _keyboardFocus = false;
+        InvalidateVisual();
+    }
+
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
         Focus();
+        if (_keyboardFocus)
+        {
+            _keyboardFocus = false;
+            InvalidateVisual();
+        }
         var point = e.GetPosition(this);
         var bounds = new Rect(Bounds.Size);
         var content = ContentBounds;
@@ -750,7 +1160,21 @@ public sealed class DiffView : Control
             _dragOffset = _offsetX;
             e.Pointer.Capture(this);
             e.Handled = true;
+            return;
         }
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || HitText(point) is not { } hit)
+            return;
+        if ((e.KeyModifiers & KeyModifiers.Shift) != 0 && _selection is { } existing && existing.Pane == hit.Pane)
+            _selection = existing with { CaretRow = hit.Row, CaretColumn = hit.Column };
+        else if (e.ClickCount >= 2 && Document is { } document && hit.Row < PaneRows(document, hit.Pane).Count)
+            _selection = new Selection(hit.Pane, hit.Row, 0, hit.Row, PaneRows(document, hit.Pane)[hit.Row].Text.Length);
+        else
+            _selection = new Selection(hit.Pane, hit.Row, hit.Column, hit.Row, hit.Column);
+        _drag = Drag.Select;
+        e.Pointer.Capture(this);
+        SelectionChanged?.Invoke();
+        InvalidateVisual();
+        e.Handled = true;
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)
@@ -774,8 +1198,28 @@ public sealed class DiffView : Control
             ScrollTo(_offsetY, _dragOffset + (point.X - _dragOrigin) * perPixel);
             return;
         }
+        if (_drag == Drag.Select && _selection is { } selection && Document is { } document)
+        {
+            // Dragging past an edge scrolls.
+            var content = ContentBounds;
+            if (point.Y < content.Y)
+                ScrollTo(_offsetY - LineHeight);
+            else if (point.Y > content.Bottom)
+                ScrollTo(_offsetY + LineHeight);
+            var pane = Panes(document, content)[Math.Min(selection.Pane, LayoutMode == ComparisonLayout.Unified ? 0 : 1)];
+            var clamped = new Point(Math.Clamp(point.X, pane.Bounds.X, pane.Bounds.Right - 1), Math.Clamp(point.Y, pane.Bounds.Y, pane.Bounds.Bottom - 1));
+            if (HitText(clamped) is { } hit && hit.Pane == selection.Pane &&
+                (hit.Row != selection.CaretRow || hit.Column != selection.CaretColumn))
+            {
+                _selection = selection with { CaretRow = hit.Row, CaretColumn = hit.Column };
+                SelectionChanged?.Invoke();
+                InvalidateVisual();
+            }
+            return;
+        }
         var hoverV = VerticalTrack(bounds, ContentBounds).Contains(point);
         var hoverH = NeedsHorizontalBar(bounds.Width) && HorizontalTrack(bounds).Contains(point);
+        Cursor = !hoverV && !hoverH && HitText(point) != null ? TextCursor : null;
         if (hoverV != _hoverV || hoverH != _hoverH)
         {
             _hoverV = hoverV;
@@ -783,6 +1227,8 @@ public sealed class DiffView : Control
             InvalidateVisual();
         }
     }
+
+    private static readonly Cursor TextCursor = new(StandardCursorType.Ibeam);
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
@@ -808,8 +1254,36 @@ public sealed class DiffView : Control
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (e.Handled)
+            return;
         var page = Math.Max(LineHeight, PaneHeight(ContentBounds) - LineHeight);
-        var ctrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
+        var ctrl = (e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Meta)) != 0;
+        var shift = (e.KeyModifiers & KeyModifiers.Shift) != 0;
+        if (ctrl && e.Key == Key.C)
+        {
+            _ = CopySelectionAsync();
+            e.Handled = true;
+            return;
+        }
+        if (ctrl && e.Key == Key.A)
+        {
+            SelectAll();
+            e.Handled = true;
+            return;
+        }
+        if (shift && !ctrl && e.Key is Key.Up or Key.Down or Key.Left or Key.Right or Key.PageUp or Key.PageDown or Key.Home or Key.End)
+        {
+            ExtendSelection(e.Key, (int)(page / LineHeight));
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Escape && _selection != null)
+        {
+            ClearSelection();
+            InvalidateVisual();
+            e.Handled = true;
+            return;
+        }
         switch (e.Key)
         {
             case Key.Down: ScrollTo(_offsetY + LineHeight); break;
@@ -820,11 +1294,45 @@ public sealed class DiffView : Control
             case Key.End: ScrollTo(ctrl ? MaxOffsetY : _offsetY, ctrl ? _offsetX : MaxOffsetX); break;
             case Key.Right: ScrollTo(_offsetY, _offsetX + 4 * _font.CharWidth); break;
             case Key.Left: ScrollTo(_offsetY, _offsetX - 4 * _font.CharWidth); break;
-            case Key.F7 when (e.KeyModifiers & KeyModifiers.Shift) != 0: PreviousChange(); break;
-            case Key.F7: NextChange(); break;
             default: return;
         }
         e.Handled = true;
+    }
+
+    /// <summary>Shift+arrows: moves the caret end of the selection (starting at the top visible line) and keeps it in view.</summary>
+    private void ExtendSelection(Key key, int pageRows)
+    {
+        if (Document is not { } document)
+            return;
+        var selection = _selection ?? new Selection(0, (int)(_offsetY / LineHeight), 0, (int)(_offsetY / LineHeight), 0);
+        var rows = PaneRows(document, selection.Pane);
+        if (rows.Count == 0)
+            return;
+        var row = Math.Clamp(selection.CaretRow, 0, rows.Count - 1);
+        var column = selection.CaretColumn;
+        switch (key)
+        {
+            case Key.Up: row = Math.Max(0, row - 1); break;
+            case Key.Down: row = Math.Min(rows.Count - 1, row + 1); break;
+            case Key.PageUp: row = Math.Max(0, row - pageRows); break;
+            case Key.PageDown: row = Math.Min(rows.Count - 1, row + pageRows); break;
+            case Key.Home: column = 0; break;
+            case Key.End: column = rows[row].Text.Length; break;
+            case Key.Left when column > 0: column--; break;
+            case Key.Left when row > 0: row--; column = rows[row].Text.Length; break;
+            case Key.Right when column < rows[row].Text.Length: column++; break;
+            case Key.Right when row < rows.Count - 1: row++; column = 0; break;
+        }
+        column = Math.Min(column, rows[row].Text.Length);
+        _selection = selection with { CaretRow = row, CaretColumn = column };
+        var top = row * LineHeight;
+        var height = PaneHeight(ContentBounds);
+        if (top < _offsetY)
+            ScrollTo(top);
+        else if (top + LineHeight > _offsetY + height)
+            ScrollTo(top + LineHeight - height);
+        SelectionChanged?.Invoke();
+        InvalidateVisual();
     }
 
     protected override Size MeasureOverride(Size availableSize) => availableSize;
@@ -842,52 +1350,63 @@ public sealed class DiffView : Control
     private IReadOnlyList<int> Blocks => Document is not { } document ? []
         : LayoutMode == ComparisonLayout.Unified ? document.UnifiedBlocks : document.SplitBlocks;
 
-    /// <summary>1-based index of the change block at the top of the viewport, and the block count.</summary>
+    /// <summary>
+    /// The change block the reader is at (1-based; 0 above the first) and the block count. After Previous/Next the block
+    /// jumped to stays current even when the end of the file stops the scroll; at the bottom the last visible block is
+    /// current, so both ends have correct enabled states (inconsistency 4).
+    /// </summary>
     public (int Current, int Total) ChangePosition()
     {
         var blocks = Blocks;
         if (blocks.Count == 0)
             return (0, 0);
-        var row = (int)(_offsetY / LineHeight) + 2;
+        if (_jump is { } jump && Math.Abs(jump.Offset - _offsetY) < 0.5 && jump.Block <= blocks.Count)
+            return (jump.Block, blocks.Count);
+        // A change jumped to sits two rows below the top; a hunk's first change is three rows below its start.
+        var anchor = (int)(_offsetY / LineHeight) + 3;
+        var atBottom = MaxOffsetY > 0 && _offsetY >= MaxOffsetY - 0.5 && Document?.Status != ComparisonStatus.Loading;
+        if (atBottom)
+            anchor = (int)((_offsetY + PaneHeight(ContentBounds)) / LineHeight) - 1;
         var current = 0;
-        for (var index = 0; index < blocks.Count && blocks[index] <= row; index++)
+        for (var index = 0; index < blocks.Count && blocks[index] <= anchor; index++)
             current = index + 1;
-        return (Math.Max(1, current), blocks.Count);
+        return (current, blocks.Count);
     }
+
+    public bool CanGoToNextChange => ChangePosition() is var (current, total) && current < total;
+    public bool CanGoToPreviousChange => ChangePosition() is var (current, _) && current > 1;
 
     public void NextChange()
     {
-        var blocks = Blocks;
-        var row = (int)(_offsetY / LineHeight) + 3;
-        for (var index = 0; index < blocks.Count; index++)
-            if (blocks[index] > row)
-            {
-                ScrollTo((blocks[index] - 2) * LineHeight);
-                return;
-            }
+        var (current, total) = ChangePosition();
+        if (current < total)
+            GoToBlock(current + 1);
     }
 
     public void PreviousChange()
     {
+        var (current, _) = ChangePosition();
+        if (current > 1)
+            GoToBlock(current - 1);
+    }
+
+    private void GoToBlock(int block)
+    {
         var blocks = Blocks;
-        var row = (int)(_offsetY / LineHeight) + 2;
-        for (var index = blocks.Count - 1; index >= 0; index--)
-            if (blocks[index] < row)
-            {
-                ScrollTo((blocks[index] - 2) * LineHeight);
-                return;
-            }
+        ScrollTo((blocks[block - 1] - 2) * LineHeight);
+        _jump = (block, _offsetY);
+        ViewportChanged?.Invoke();
     }
 
     // ----- palette -----
 
     private struct Palette
     {
-        public IBrush? Surface, Gutter, Line, LineStrong, Muted, Text;
+        public IBrush? Surface, Gutter, Line, LineStrong, Muted, Text, Selection, Accent;
         public IBrush? AddedBg, AddedGutter, AddedMark, AddedInline, AddedMarkSoft;
         public IBrush? RemovedBg, RemovedGutter, RemovedMark, RemovedInline, RemovedMarkSoft;
         public IBrush? FillerBg, HunkBg, HunkText, LineNumber, Thumb, ThumbHover;
-        public IPen? HatchPen;
+        public IPen? HatchPen, FocusPen;
         public IBrush[] CodeBrushes;
         public Typeface UiTypeface;
 
@@ -913,7 +1432,7 @@ public sealed class DiffView : Control
             {
                 UiTypeface = new Typeface(ui),
                 Surface = Get("SurfaceBg"), Gutter = Get("DiffGutterBg"), Line = Get("Line"), LineStrong = Get("LineStrong"),
-                Muted = Get("TextMuted"), Text = Get("CodeText"),
+                Muted = Get("TextMuted"), Text = Get("CodeText"), Selection = Get("SelectionBg"), Accent = Get("Accent"),
                 AddedBg = Get("DiffAddedBg"), AddedGutter = Get("DiffAddedGutter"), AddedMark = Get("DiffAddedMark"),
                 AddedInline = Get("DiffAddedInline"), AddedMarkSoft = Soft("DiffAddedMark"),
                 RemovedBg = Get("DiffRemovedBg"), RemovedGutter = Get("DiffRemovedGutter"), RemovedMark = Get("DiffRemovedMark"),
@@ -921,6 +1440,7 @@ public sealed class DiffView : Control
                 FillerBg = Get("DiffFillerBg"), HunkBg = Get("DiffHunkBg"), HunkText = Get("DiffHunkText"),
                 LineNumber = Get("DiffLineNumber"), Thumb = Get("ScrollThumb"), ThumbHover = Get("ScrollThumbHover"),
                 HatchPen = new ImmutablePen(hatch.ToImmutable(), 1),
+                FocusPen = new ImmutablePen(Get("FocusRing").ToImmutable(), 1.5),
                 CodeBrushes =
                 [
                     Get("CodeText"), Get("CodeComment"), Get("CodeString"), Get("CodeKeyword"), Get("CodeNumber"),
@@ -932,109 +1452,138 @@ public sealed class DiffView : Control
 
     // ----- shaped text cache -----
 
-    internal sealed class RowVisual
+    internal sealed class SimpleChunk(IReadOnlyList<(int Start, int Length, SyntaxClass Class, GlyphRun Run)> segments)
     {
-        public required (int Start, int Length, SyntaxClass Class, GlyphRun Run)[] Segments;
-        public TextLayout? Fallback;
-        public int Length;
-        public IEnumerable<(int Start, int Length, SyntaxClass Class, GlyphRun Run)> Runs => Segments;
+        public IReadOnlyList<(int Start, int Length, SyntaxClass Class, GlyphRun Run)> Segments { get; } = segments;
 
         public void Dispose()
         {
             foreach (var segment in Segments)
                 segment.Run.Dispose();
-            Fallback?.Dispose();
         }
     }
 
-    private sealed class RowCache(int capacity)
+    internal sealed class ComplexChunk(TextLayout layout, int length)
     {
-        private readonly Dictionary<(DiffRow Row, int Window, bool Colored), LinkedListNode<((DiffRow, int, bool) Key, RowVisual Value)>> _map = new();
-        private readonly LinkedList<((DiffRow, int, bool) Key, RowVisual Value)> _order = new();
+        public TextLayout Layout { get; } = layout;
+        public int Length { get; } = length;
+    }
+
+    /// <summary>
+    /// Least-recently-used cache of shaped chunks, keyed by row, chunk index and whether colors were applied. Bounded by
+    /// entry count; evicted glyph runs and layouts are disposed.
+    /// </summary>
+    private sealed class ChunkCache(int capacity)
+    {
+        private readonly Dictionary<(DiffRow Row, int Chunk, bool Colored), LinkedListNode<((DiffRow, int, bool) Key, object Value)>> _map = new();
+        private readonly LinkedList<((DiffRow, int, bool) Key, object Value)> _order = new();
 
         public int Count => _map.Count;
 
         public void Clear()
         {
             foreach (var entry in _order)
-                entry.Value.Dispose();
+                Dispose(entry.Value);
             _map.Clear();
             _order.Clear();
         }
 
-        public RowVisual Get(DiffRow row, SyntaxSpan[]? tokens, (int Start, int End) window, DiffView owner)
+        private static void Dispose(object value)
         {
-            var key = (row, window.Start, tokens != null);
+            if (value is SimpleChunk simple)
+                simple.Dispose();
+            else if (value is ComplexChunk complex)
+                complex.Layout.Dispose();
+        }
+
+        private object Get((DiffRow, int, bool) key, Func<object> build)
+        {
             if (_map.TryGetValue(key, out var node))
             {
                 _order.Remove(node);
                 _order.AddFirst(node);
                 return node.Value.Value;
             }
-            var visual = Build(row, tokens, window, owner);
-            _map[key] = _order.AddFirst((key, visual));
+            var value = build();
+            _map[key] = _order.AddFirst((key, value));
             while (_map.Count > capacity)
             {
                 var last = _order.Last!;
                 _order.RemoveLast();
                 _map.Remove(last.Value.Key);
-                last.Value.Value.Dispose();
+                Dispose(last.Value.Value);
             }
-            return visual;
+            return value;
         }
 
-        private static RowVisual Build(DiffRow row, SyntaxSpan[]? tokens, (int Start, int End) window, DiffView owner)
+        public SimpleChunk GetSimple(DiffRow row, int chunk, SyntaxSpan[]? tokens, DiffView owner) =>
+            (SimpleChunk)Get((row, chunk, tokens != null), () => BuildSimple(row, chunk, tokens, owner));
+
+        public ComplexChunk GetComplex(DiffRow row, int chunk, SyntaxSpan[]? tokens, DiffView owner) =>
+            (ComplexChunk)Get((row, chunk, tokens != null), () => BuildComplex(row, chunk, tokens, owner));
+
+        private static SimpleChunk BuildSimple(DiffRow row, int chunk, SyntaxSpan[]? tokens, DiffView owner)
         {
             var font = owner._font;
             var text = row.Text;
-            if (row.IsAscii || font.IsSimple(text))
+            var windowStart = chunk * Chunk;
+            var windowEnd = Math.Min(text.Length, windowStart + Chunk);
+            var segments = new List<(int, int, SyntaxClass, GlyphRun)>();
+            var position = windowStart;
+            void Emit(int start, int end, SyntaxClass kind)
             {
-                var segments = new List<(int, int, SyntaxClass, GlyphRun)>();
-                var position = window.Start;
-                void Emit(int start, int end, SyntaxClass kind)
-                {
-                    start = Math.Max(start, window.Start);
-                    end = Math.Min(end, window.End);
-                    if (end <= start)
-                        return;
-                    // Skip leading and trailing spaces; they draw nothing.
-                    while (start < end && text[start] == ' ') start++;
-                    while (end > start && text[end - 1] == ' ') end--;
-                    if (end > start && font.CreateRun(text, start, end - start) is { } run)
-                        segments.Add((start, end - start, kind, run));
-                }
-                if (tokens != null)
-                    foreach (var span in tokens)
-                    {
-                        if (span.Start + span.Length <= window.Start)
-                            continue;
-                        if (span.Start >= window.End)
-                            break;
-                        Emit(position, span.Start, SyntaxClass.None);
-                        Emit(span.Start, span.Start + span.Length, span.Class);
-                        position = Math.Max(position, span.Start + span.Length);
-                    }
-                Emit(position, window.End, SyntaxClass.None);
-                return new RowVisual { Segments = segments.ToArray(), Length = text.Length };
+                start = Math.Max(start, windowStart);
+                end = Math.Min(end, windowEnd);
+                if (end <= start)
+                    return;
+                // Skip leading and trailing spaces; they draw nothing.
+                while (start < end && text[start] == ' ') start++;
+                while (end > start && text[end - 1] == ' ') end--;
+                if (end > start && font.CreateRun(text, start, end - start) is { } run)
+                    segments.Add((start, end - start, kind, run));
             }
+            if (tokens != null)
+                foreach (var span in tokens)
+                {
+                    if (span.Start + span.Length <= windowStart)
+                        continue;
+                    if (span.Start >= windowEnd)
+                        break;
+                    Emit(position, span.Start, SyntaxClass.None);
+                    Emit(span.Start, span.Start + span.Length, span.Class);
+                    position = Math.Max(position, span.Start + span.Length);
+                }
+            Emit(position, windowEnd, SyntaxClass.None);
+            return new SimpleChunk(segments);
+        }
 
-            // Complex text (wide or combining characters, surrogates): shape with the text layout, capped.
-            var shown = text.Length > FallbackLimit ? text[..FallbackLimit] + " …" : text;
+        private static ComplexChunk BuildComplex(DiffRow row, int chunk, SyntaxSpan[]? tokens, DiffView owner)
+        {
+            var text = row.Text;
+            var start = chunk * Chunk;
+            var end = Math.Min(text.Length, start + Chunk);
+            // Never split a surrogate pair across chunks (the pair goes to the chunk where it starts).
+            if (start > 0 && char.IsLowSurrogate(text[start]))
+                start++;
+            if (end < text.Length && char.IsHighSurrogate(text[end - 1]))
+                end++;
+            var shown = text[start..end];
             List<ValueSpan<TextRunProperties>>? overrides = null;
             if (tokens != null)
             {
                 overrides = [];
                 foreach (var span in tokens)
                 {
-                    if (span.Start >= shown.Length)
-                        break;
-                    var length = Math.Min(span.Length, shown.Length - span.Start);
-                    overrides.Add(new ValueSpan<TextRunProperties>(span.Start, length,
-                        new GenericTextRunProperties(font.Typeface, CodeFont.Size, foregroundBrush: owner._palette.Code(span.Class))));
+                    var from = Math.Max(span.Start, start);
+                    var to = Math.Min(span.Start + span.Length, end);
+                    if (to <= from)
+                        continue;
+                    overrides.Add(new ValueSpan<TextRunProperties>(from - start, to - from,
+                        new GenericTextRunProperties(owner._font.Typeface, CodeFont.Size, foregroundBrush: owner._palette.Code(span.Class))));
                 }
             }
-            var layout = new TextLayout(shown, font.Typeface, CodeFont.Size, owner._palette.Text, textStyleOverrides: overrides);
-            return new RowVisual { Segments = [], Fallback = layout, Length = shown.Length };
+            var layout = new TextLayout(shown, owner._font.Typeface, CodeFont.Size, owner._palette.Text, textStyleOverrides: overrides);
+            return new ComplexChunk(layout, shown.Length);
         }
     }
 }

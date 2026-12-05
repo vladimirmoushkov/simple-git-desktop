@@ -421,7 +421,9 @@ public sealed class DiffView : Control
             return;
         var charWidth = _font.CharWidth;
         var tokens = document.Tokens.Get(row.SourceIndex);
-        var visual = _cache.Get(row, tokens, WindowFor(row, codeRect.Width), this);
+        // Only simple text is windowed; the shaped fallback is capped and never depends on the offset.
+        var window = IsSimple(row) ? WindowFor(row, codeRect.Width) : (0, row.Text.Length);
+        var visual = _cache.Get(row, tokens, window, this);
 
         if (visual.Fallback is { } layout)
         {
@@ -450,6 +452,21 @@ public sealed class DiffView : Control
             using (context.PushTransform(Matrix.CreateTranslation(left, top)))
                 context.DrawGlyphRun(_palette.Code(segment.Class), segment.Run);
         }
+    }
+
+    private readonly Dictionary<DiffRow, bool> _simple = new(ReferenceEqualityComparer.Instance);
+
+    private bool IsSimple(DiffRow row)
+    {
+        if (row.IsAscii)
+            return true;
+        if (!_simple.TryGetValue(row, out var simple))
+        {
+            if (_simple.Count > 4096)
+                _simple.Clear();
+            _simple[row] = simple = _font.IsSimple(row.Text);
+        }
+        return simple;
     }
 
     /// <summary>The character window to shape: whole line when short, else the part near the viewport.</summary>

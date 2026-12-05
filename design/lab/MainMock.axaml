@@ -12,7 +12,7 @@
     <Button Classes="chip" Margin="8,0,7,0" VerticalAlignment="Center" HorizontalAlignment="Stretch" ToolTip.Tip="Repositories">
       <Grid ColumnDefinitions="Auto,*,Auto">
         <gwc:Icon Data="{StaticResource IconRepository}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
-        <TextBlock Grid.Column="1" Text="reference-repo" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        <TextBlock Grid.Column="1" Text="orchard" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
       </Grid>
     </Button>
@@ -21,14 +21,14 @@
       <Button Name="WorktreeChip" Classes="chip" Margin="8,0,0,0" MaxWidth="240" VerticalAlignment="Center" ToolTip.Tip="Worktree">
         <Grid ColumnDefinitions="Auto,*,Auto">
           <gwc:Icon Data="{StaticResource IconWorktree}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
-          <TextBlock Grid.Column="1" Text="reference-repo" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+          <TextBlock Grid.Column="1" Text="orchard" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
           <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
         </Grid>
       </Button>
       <Button Grid.Column="1" Classes="chip" Margin="8,0,0,0" MaxWidth="300" VerticalAlignment="Center" ToolTip.Tip="Branch">
         <Grid ColumnDefinitions="Auto,*,Auto">
           <gwc:Icon Data="{StaticResource IconBranch}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
-          <TextBlock Grid.Column="1" Text="import-legacy-next-docs" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+          <TextBlock Grid.Column="1" Text="feature/redirect-table" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
           <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
         </Grid>
       </Button>
@@ -71,7 +71,7 @@
           <gwc:Icon Data="{StaticResource IconTerminal}" Size="14" />
         </Button>
       </StackPanel>
-      <TextBlock Name="StatusIdle" Text="C:\dev\reference-repo" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+      <TextBlock Name="StatusIdle" Text="C:\dev\orchard" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
       <!-- Busy: spinner, operation, determinate bar where Git reports progress, Cancel -->
       <StackPanel Name="StatusBusy" IsVisible="False" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <Arc Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource GwcChromeAccent}" StrokeThickness="1.5" VerticalAlignment="Center" />
@@ -126,9 +126,9 @@
             <Button Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" ToolTip.Tip="Commit identity">
               <StackPanel Orientation="Horizontal" Spacing="7">
                 <Border Width="20" Height="20" CornerRadius="10" Background="{DynamicResource GwcAccentSoft}">
-                  <TextBlock Text="VM" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource GwcAccent}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  <TextBlock Text="AM" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource GwcAccent}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
-                <TextBlock Text="Vladimir Moushkov" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <TextBlock Text="Alex Morgan" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                 <gwc:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource GwcTextSubtle}" />
               </StackPanel>
             </Button>
@@ -326,7 +326,7 @@
           <StackPanel Margin="20,18,20,4" Spacing="14">
             <StackPanel Spacing="3">
               <TextBlock Classes="title" Text="New worktree" />
-              <TextBlock Classes="secondary" Text="A second checkout of reference-repo on its own branch." />
+              <TextBlock Classes="secondary" Text="A second checkout of orchard on its own branch." />
             </StackPanel>
             <StackPanel>
               <TextBlock Classes="label" Text="Branch" />
@@ -335,14 +335,14 @@
             <StackPanel>
               <TextBlock Classes="label" Text="Start from" />
               <ComboBox HorizontalAlignment="Stretch" SelectedIndex="0">
-                <ComboBoxItem Content="import-legacy-next-docs" />
+                <ComboBoxItem Content="feature/redirect-table" />
                 <ComboBoxItem Content="main" />
               </ComboBox>
             </StackPanel>
             <StackPanel>
               <TextBlock Classes="label" Text="Folder" />
               <Grid ColumnDefinitions="*,Auto">
-                <TextBox Text="C:\dev\worktrees\reference-repo-redirect-cleanup" />
+                <TextBox Text="C:\dev\worktrees\orchard-redirect-cleanup" />
                 <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" ToolTip.Tip="Choose a folder">
                   <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
                 </Button>
@@ -391,7 +391,7 @@
           </Border>
           <TextBox Margin="20,0,20,16" AcceptsReturn="True" TextWrapping="Wrap" VerticalContentAlignment="Top" Padding="10,8"
                    FontFamily="{DynamicResource GwcMonoFont}" FontSize="12.5"
-                   Text="Add redirect table for the old documentation URLs&#10;&#10;The generated level was named `docs\` on the previous host, so old&#10;links still arrive there. Add a redirect table and note where the&#10;publish root is configured.&#10;&#10;- `/docs/*` now redirects to `/guide/`&#10;- README explains the host configuration" />
+                   Text="Add redirect table for the old documentation URLs&#10;&#10;The site used to be served from `docs\`, so old links still&#10;arrive there. Add a redirect table and note where the&#10;publish root is configured.&#10;&#10;- `/docs/*` now redirects to `/guide/`&#10;- README explains the host configuration" />
         </DockPanel>
       </Border>
     </Panel>

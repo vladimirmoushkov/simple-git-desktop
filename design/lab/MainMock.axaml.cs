@@ -25,16 +25,16 @@ public partial class MainMock : Window
         Unstaged.SelectedIndex = 0;
         Staged.Items.Add(FileRow("WorkspaceSession.cs", "src/GitWorktreeClient.Workspace", "M", "modified", stage: false));
 
-        Commits.Items.Add(CommitRow("Add redirect table for the old documentation URLs", "4c1e9a7d", "Vladimir Moushkov", "19 hours ago", unpushed: true));
-        Commits.Items.Add(CommitRow("Add the contributor guide and its checks", "9a41c7e2", "Vladimir Moushkov", "3 months ago"));
-        Commits.Items.Add(CommitRow("Import the documentation site from the prototype", "7d2e4b91", "Vladimir Moushkov", "3 months ago"));
-        Commits.Items.Add(CommitRow("Add a secret scan to the build", "c4d2a917", "Vladimir Moushkov", "3 months ago"));
-        Commits.Items.Add(CommitRow("Add static analysis to the build", "e8b3f065", "Vladimir Moushkov", "3 months ago"));
-        Commits.Items.Add(CommitRow("Initial commit", "6f90b2c3", "Vladimir Moushkov", "3 months ago"));
+        Commits.Items.Add(CommitRow("Add redirect table for the old documentation URLs", "4c1e9a7d", "Alex Morgan", "19 hours ago", unpushed: true));
+        Commits.Items.Add(CommitRow("Cache completed comparisons by object ID and options", "b72f0c15", "Alex Morgan", "3 months ago"));
+        Commits.Items.Add(CommitRow("Move worktree workflows out of the window code", "9d3a6e42", "Alex Morgan", "3 months ago"));
+        Commits.Items.Add(CommitRow("Read the first history page without starting a Git process", "e05b1f88", "Alex Morgan", "3 months ago"));
+        Commits.Items.Add(CommitRow("Keep the selected file and viewport across refresh", "1a7c44d0", "Alex Morgan", "3 months ago"));
+        Commits.Items.Add(CommitRow("Initial commit", "6f90b2c3", "Alex Morgan", "3 months ago"));
         Commits.SelectedIndex = 0;
 
-        CommitFiles.Items.Add(FileRow("small.md", "notes", "M", "modified", stage: null));
-        CommitFiles.Items.Add(FileRow("NOTES.md", "docs/standards", "M", "modified", stage: null));
+        CommitFiles.Items.Add(FileRow("overview.md", "docs/index", "M", "modified", stage: null));
+        CommitFiles.Items.Add(FileRow("naming.md", "docs/standards", "M", "modified", stage: null));
         CommitFiles.Items.Add(FileRow("CONTRIBUTING.md", "", "M", "modified", stage: null));
         CommitFiles.Items.Add(FileRow("site-map.js", "docs/assets", "A", "added", stage: null));
         CommitFiles.Items.Add(FileRow("old-index.html", "docs", "D", "deleted", stage: null));
@@ -42,9 +42,9 @@ public partial class MainMock : Window
         CommitFiles.Items.Add(FileRow("merge-notes.md", "docs", "!", "conflict", stage: null));
         CommitFiles.SelectedIndex = 0;
 
-        FlyoutRows.Items.Add(WorktreeRow("reference-repo", "import-legacy-next-docs", @"C:\dev\reference-repo", "Main"));
-        FlyoutRows.Items.Add(WorktreeRow("reference-repo-hotfix", "hotfix/redirects", @"C:\dev\worktrees\reference-repo-hotfix", "Locked"));
-        FlyoutRows.Items.Add(WorktreeRow("reference-repo-review", "9a41c7e2 (detached)", @"C:\dev\worktrees\reference-repo-review", null));
+        FlyoutRows.Items.Add(WorktreeRow("orchard", "feature/redirect-table", @"C:\dev\orchard", "Main"));
+        FlyoutRows.Items.Add(WorktreeRow("orchard-hotfix", "hotfix/redirects", @"C:\dev\worktrees\orchard-hotfix", "Locked"));
+        FlyoutRows.Items.Add(WorktreeRow("orchard-review", "b72f0c15 (detached)", @"C:\dev\worktrees\orchard-review", null));
         FlyoutRows.SelectedIndex = 0;
 
         if (view == "history")

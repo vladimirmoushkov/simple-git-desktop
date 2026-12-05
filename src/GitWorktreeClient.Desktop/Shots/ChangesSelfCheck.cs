@@ -209,12 +209,12 @@ internal static class ChangesSelfCheck
             composer.Choose(robin.Choice!);
             Check("an explicit identity is used and saved for the repository", composer.IdentityName == "Robin Check" &&
                 settings.Current.AuthorByRepository.ContainsKey(PathKeys.Normalize(session.Location.CommonDirectory)));
-            composer.Choose(IdentityChoice.AppDefault);
+            composer.Choose(RepositoryIdentityChoice.AppDefault);
             settings.Update(s => s.DefaultAuthorName = "Default Renamed");
             Pump(() => false, 50);
             Check("App default follows a later default change (inconsistency 16)", composer.IdentityName == "Default Renamed" &&
                 !settings.Current.AuthorByRepository.ContainsKey(PathKeys.Normalize(session.Location.CommonDirectory)));
-            composer.Choose(IdentityChoice.Automatic);
+            composer.Choose(RepositoryIdentityChoice.Automatic);
             Pump(() => composer.HasIdentity, 5_000);
             Check("Automatic uses Git's identity", composer.IdentityName == "Alex Morgan");
             window.Sidebar.Composer.ShowIdentityPicker();
@@ -233,8 +233,8 @@ internal static class ChangesSelfCheck
             Press(window, Key.Enter);
             Pump(() => false, 100);
             Check("the identity picker works from the keyboard", window.Sidebar.Composer.IdentityPicker == null &&
-                composer.Choice.Mode != IdentityMode.Automatic);
-            composer.Choose(IdentityChoice.Automatic);
+                composer.Choice.Mode != RepositoryIdentityMode.Automatic);
+            composer.Choose(RepositoryIdentityChoice.Automatic);
             Pump(() => composer.HasIdentity, 5_000);
 
             // ---- the expanded editor edits the same draft; Preview never rewrites the text

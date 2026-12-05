@@ -147,6 +147,8 @@ public sealed class SettingsDialogTests
         File.WriteAllText(editor, "");
         _ = test.Feature.OpenSettingsAsync();
         var dialog = (SettingsDialog)test.Dialogs.Current!;
+        // Discovery rebuilds the identity list when the Git global identity read completes (on a worker here).
+        await WaitFor(() => !dialog.IsDiscovering);
         dialog.IsDarkTheme = true;
         dialog.EditorPath = editor;
         dialog.DefaultIdentity = dialog.IdentityChoices.Single(choice => choice.Identity == Home);
@@ -197,6 +199,7 @@ public sealed class SettingsDialogTests
         test.Feature.SetTools(Task.FromResult(ToolCatalog.Empty));
         _ = test.Feature.OpenSettingsAsync();
         var settings = (SettingsDialog)test.Dialogs.Current!;
+        await WaitFor(() => !settings.IsDiscovering);                      // discovery rebuilds the identity list
 
         var editing = settings.EditIdentitiesAsync();
         var identities = Assert.IsType<IdentitiesDialog>(test.Dialogs.Current);
@@ -218,6 +221,7 @@ public sealed class SettingsDialogTests
         // Same edit, then Save.
         _ = test.Feature.OpenSettingsAsync();
         settings = (SettingsDialog)test.Dialogs.Current!;
+        await WaitFor(() => !settings.IsDiscovering);
         editing = settings.EditIdentitiesAsync();
         identities = (IdentitiesDialog)test.Dialogs.Current!;
         identities.Editor.Replace(identities.Editor.Entries[0], Home);

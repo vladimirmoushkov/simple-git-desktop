@@ -8,7 +8,7 @@ using GitWorktreeClient.Workspace.Workflow;
 namespace GitWorktreeClient.Workspace.Shell;
 
 /// <summary>One entry of the identity picker.</summary>
-public sealed record IdentityOption(string Label, string? Detail, IdentityChoice? Choice, bool IsChecked, bool IsSeparator = false,
+public sealed record IdentityOption(string Label, string? Detail, RepositoryIdentityChoice? Choice, bool IsChecked, bool IsSeparator = false,
     string? CommandId = null)
 {
     public bool IsCommand => CommandId != null;
@@ -34,8 +34,8 @@ public sealed class ComposerViewModel : ObservableObject
     private string? _gitAuthorError;
     private string? _authorFor;
     private long _authorReadAt;
-    private ResolvedIdentity _identity = new(new GitIdentity("", ""), "Reading the commit identity…", null);
-    private IdentityChoice _choice = IdentityChoice.Automatic;
+    private ResolvedIdentity _identity = new(null, "Reading the commit identity…");
+    private RepositoryIdentityChoice _choice = RepositoryIdentityChoice.Automatic;
     private CommitItem? _pending;
     private (string Checkout, string Head, bool LocalOnly)? _pendingKey;
 
@@ -228,11 +228,11 @@ public sealed class ComposerViewModel : ObservableObject
     // ------------------------------------------------------------------ identity
 
     public ResolvedIdentity Identity => _identity;
-    public IdentityChoice Choice => _choice;
+    public RepositoryIdentityChoice Choice => _choice;
     public bool HasIdentity => _identity.IsUsable;
     public string IdentityName => _identity.IsUsable ? _identity.Effective.Name : "No commit identity";
     public string IdentityEmail => _identity.Effective.Email;
-    public string IdentityInitials => CommitIdentity.Initials(_identity.IsUsable ? _identity.Effective.Name : null);
+    public string IdentityInitials => CommitIdentities.Initials(_identity.IsUsable ? _identity.Effective.Name : null);
 
     /// <summary>Kept for the shell's original binding: the identity shown on the chip.</summary>
     public string IdentityText => IdentityName;
@@ -251,24 +251,24 @@ public sealed class ComposerViewModel : ObservableObject
         get
         {
             var settings = _shell.Settings.Current;
-            var appDefault = CommitIdentity.AppDefaultOf(settings);
-            var automatic = CommitIdentity.Resolve(IdentityChoice.Automatic, _gitAuthor, appDefault);
+            var appDefault = CommitIdentities.Default(settings);
+            var automatic = CommitIdentities.Resolve(RepositoryIdentityChoice.Automatic, _gitAuthor, appDefault);
             var options = new List<IdentityOption>
             {
                 new("Automatic", automatic.IsUsable ? $"{automatic.Display} · {automatic.Source}" : automatic.Source,
-                    IdentityChoice.Automatic, _choice.Mode == IdentityMode.Automatic)
+                    RepositoryIdentityChoice.Automatic, _choice.Mode == RepositoryIdentityMode.Automatic)
             };
             if (appDefault != null)
-                options.Add(new IdentityOption("App default", $"{appDefault.Name} <{appDefault.Email}>", IdentityChoice.AppDefault,
-                    _choice.Mode == IdentityMode.AppDefault));
-            var profiles = CommitIdentity.Profiles(settings).ToList();
-            if (_choice is { Mode: IdentityMode.Explicit, Identity: { } chosen } && !profiles.Contains(chosen))
+                options.Add(new IdentityOption("App default", CommitIdentities.Caption(appDefault), RepositoryIdentityChoice.AppDefault,
+                    _choice.Mode == RepositoryIdentityMode.AppDefault));
+            var profiles = CommitIdentities.Profiles(settings).ToList();
+            if (_choice is { Mode: RepositoryIdentityMode.Profile, Profile: { } chosen } && !profiles.Contains(chosen))
                 profiles.Insert(0, chosen);
             if (profiles.Count > 0)
                 options.Add(new IdentityOption("", null, null, false, IsSeparator: true));
             foreach (var profile in profiles)
-                options.Add(new IdentityOption(profile.Name, profile.Email, new IdentityChoice(IdentityMode.Explicit, profile),
-                    _choice.Mode == IdentityMode.Explicit && _choice.Identity == profile));
+                options.Add(new IdentityOption(profile.Name, profile.Email, RepositoryIdentityChoice.For(profile),
+                    _choice.Mode == RepositoryIdentityMode.Profile && _choice.Profile == profile));
             options.Add(new IdentityOption("", null, null, false, IsSeparator: true));
             options.Add(new IdentityOption("Edit identities…", null, null, false, CommandId: SettingsCommands.EditIdentities));
             return options;
@@ -285,11 +285,12 @@ public sealed class ComposerViewModel : ObservableObject
     }
 
     /// <summary>Stores the choice for this repository (persists across restarts) and re-resolves.</summary>
-    public void Choose(IdentityChoice choice)
+    public void Choose(RepositoryIdentityChoice choice)
     {
         if (_shell.Workspace.Session is not { } session)
             return;
-        CommitIdentity.Store(_shell.Settings, session.Location.CommonDirectory, choice);
+        var common = session.Location.CommonDirectory;
+        _shell.Settings.Update(settings => CommitIdentities.SetChoice(settings, common, choice));
         UpdateIdentity();
         Raise(nameof(IdentityOptions));
     }
@@ -346,11 +347,11 @@ public sealed class ComposerViewModel : ObservableObject
     {
         var settings = _shell.Settings.Current;
         _choice = _shell.Workspace.Session is { } session
-            ? CommitIdentity.ChoiceFor(settings, session.Location.CommonDirectory)
-            : IdentityChoice.Automatic;
-        _identity = _gitAuthor == null && _gitAuthorError == null && _choice.Mode == IdentityMode.Automatic
-            ? new ResolvedIdentity(new GitIdentity("", ""), "Reading the commit identity…", null)
-            : CommitIdentity.Resolve(_choice, _gitAuthor, CommitIdentity.AppDefaultOf(settings));
+            ? CommitIdentities.ChoiceFor(settings, session.Location.CommonDirectory)
+            : RepositoryIdentityChoice.Automatic;
+        _identity = _gitAuthor == null && _gitAuthorError == null && _choice.Mode == RepositoryIdentityMode.Automatic
+            ? new ResolvedIdentity(null, "Reading the commit identity…")
+            : CommitIdentities.Resolve(_choice, _gitAuthor, CommitIdentities.Default(settings));
         Raise(nameof(Identity));
         Raise(nameof(Choice));
         Raise(nameof(HasIdentity));

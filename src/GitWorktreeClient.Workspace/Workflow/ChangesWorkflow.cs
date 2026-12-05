@@ -77,9 +77,11 @@ public sealed class ChangesWorkflow : ObservableObject
     /// <summary>Called when the Changes view becomes visible again: revalidates the shown comparison.</summary>
     public void Reveal() => ShowSelection();
 
-    public DiffRequest? RequestFor(FileItem? item)
+    public DiffRequest? RequestFor(FileItem? item) => _owner.Session is { } session ? RequestFor(item, session.Location) : null;
+
+    internal static DiffRequest? RequestFor(FileItem? item, RepositoryLocation location)
     {
-        if (item?.Change is not { } change || _owner.Session?.Location.WorktreePath is not { } directory)
+        if (item?.Change is not { } change || location.WorktreePath is not { } directory)
             return null;
         var kind = item.Staged ? DiffKind.Index : change.IsUntracked ? DiffKind.Untracked : DiffKind.Worktree;
         return new DiffRequest(directory, change.Path, change.OldPath, kind);

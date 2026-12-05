@@ -123,6 +123,10 @@ public sealed class WorkspaceController : ObservableObject
                 var status = await git.ReadWorkspaceStatusAsync(location, ticket.Token).ConfigureAwait(false);
                 Diagnostics.PerfTrace.Phase("status-read");
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
+                // Start the auto-selected file's comparison now, so it reads while the UI thread lays out the lists.
+                if (_view == WorkspaceView.Changes &&
+                    ChangesWorkflow.RequestFor(unstaged.FirstOrDefault() ?? staged.FirstOrDefault(), location) is { } first)
+                    Changes.Comparison.Prefetch(git, location, first, status.Head, ticket.Token);
                 var main = remembered?.MainPath ?? location.CommandDirectory;
                 var session = CreateSession(git, location, status, main, remembered?.Alias);
                 _ui.Post(() =>

@@ -72,10 +72,37 @@ public sealed class ComparisonWorkflow : ObservableObject
     public bool IsShowingCompleted(DiffRequest request) =>
         _document is { IsComplete: true } document && document.Request == WithOptions(request);
 
+    private volatile ComparisonDocument? _prefetched;
+
+    /// <summary>
+    /// Starts reading a comparison the UI is about to show (the auto-selected file at startup) on the calling worker, so
+    /// it overlaps the UI thread's work; <see cref="Show"/> for the same request then presents it at once. Worker thread.
+    /// </summary>
+    public void Prefetch(GitRepository git, RepositoryLocation checkout, DiffRequest request, string? head, CancellationToken token)
+    {
+        request = WithOptions(request);
+        var key = ComparisonService.CreateKey(checkout, request, head);
+        _prefetched = _service.TryGetCached(key, out var cached) ? cached : _service.Start(git, checkout, key, request, token, out _);
+        Diagnostics.PerfTrace.Phase("comparison-prefetched");
+    }
+
     public void Show(GitRepository git, RepositoryLocation checkout, DiffRequest request, string? head)
     {
         request = WithOptions(request);
         _last = (git, checkout, request, head);
+        if (_prefetched is { } prefetched)
+        {
+            _prefetched = null;
+            if (prefetched.Request == request && prefetched.Status != ComparisonStatus.Failed)
+            {
+                _latest.Begin();
+                Diagnostics.PerfTrace.Phase("comparison-show-prefetched");
+                Request = request;
+                _loadStarted = Stopwatch.GetTimestamp();
+                Present(prefetched);
+                return;
+            }
+        }
         if (_document is { IsComplete: true } current && current.Request == request && current.Key.IsImmutable)
         {
             // Returning to an unchanged commit comparison reuses it without reading.
@@ -92,6 +119,21 @@ public sealed class ComparisonWorkflow : ObservableObject
         IsLoading = true;
         State.ShowLoading("Reading changes…");
         var displayed = _document;
+        if (request.Kind == DiffKind.Commit)
+        {
+            // A commit comparison's key is object IDs only (no disk access) and Start only queues the read, so there is
+            // nothing to move off the UI thread: present the cached or streaming document in this frame, without a
+            // worker hop and a second dispatcher turn.
+            var key = ComparisonService.CreateKey(checkout, request, head);
+            Diagnostics.PerfTrace.Phase("comparison-key");
+            if (displayed is { IsComplete: true } same && same.Key == key)
+                Present(same);
+            else if (_service.TryGetCached(key, out var cached))
+                Present(cached);
+            else
+                Present(_service.Start(git, checkout, key, request, ticket.Token, out _));
+            return;
+        }
         _ = Task.Run(() =>
         {
             try

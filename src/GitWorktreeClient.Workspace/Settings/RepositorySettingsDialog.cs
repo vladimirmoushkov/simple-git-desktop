@@ -552,7 +552,7 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
             fallback = _identityEdits.Updated(fallback);
         var choices = new List<IdentityChoice>
         {
-            new(CommitIdentities.AutomaticCaption, RepositoryIdentityChoice.Automatic, "Git's configuration, then the app default"),
+            new(CommitIdentities.AutomaticCaption, RepositoryIdentityChoice.Automatic, "Git's worktree and repository configuration, then the app default"),
             new(fallback == null ? "App default (none set)" : $"App default · {CommitIdentities.Caption(fallback)}",
                 RepositoryIdentityChoice.AppDefault, "Follows the default identity in Settings")
         };

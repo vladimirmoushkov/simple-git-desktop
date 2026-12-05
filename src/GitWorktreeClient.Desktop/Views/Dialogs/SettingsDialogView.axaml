@@ -54,7 +54,7 @@
                 ToolTip.Tip="Add, edit or remove commit identity profiles" />
       </Grid>
       <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding !HasIdentityEdits}"
-                 Text="Fills in what Git's configuration leaves unset, and is used by repositories set to App default." />
+                 Text="Commits use this identity unless Git's worktree or repository configuration, or the repository's own setting, supplies one." />
       <TextBlock Classes="hint" TextWrapping="Wrap" IsVisible="{Binding HasIdentityEdits}"
                  Text="Identity changes are saved when you save Settings." />
     </StackPanel>

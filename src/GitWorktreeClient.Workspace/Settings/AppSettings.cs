@@ -34,7 +34,6 @@ public sealed class AppSettings
     public string? DefaultAuthorEmail { get; set; }
     public List<GitIdentity> AuthorProfiles { get; set; } = [];
     public Dictionary<string, GitIdentity> AuthorByRepository { get; set; } = new(PathKeys.Comparer);
-
     public List<SavedRemoteAuthentication> RemoteAuthentications { get; set; } = [];
     public List<RecentRepository> Recent { get; set; } = [];
 

@@ -30,15 +30,12 @@ public sealed class CommitIdentityTests
     }
 
     [Fact]
-    public void Automatic_follows_Git_precedence_and_the_app_default_fills_what_Git_leaves_unset()
+    public void Automatic_prefers_repository_git_config_then_the_app_default_then_global_git_config()
     {
-        // Integration decision: the composer's rule (Git's worktree → repository → global precedence, the app default
-        // as fallback) replaced R32's (the app default beat global and system values).
         var settings = WithDefault(Work);
-        // Field by field, whatever scope Git took the value from.
+        // Worktree/repository values win, field by field.
         var mixed = new ConfiguredGitAuthor(new GitIdentity("Repo Person", "global@example"), "global", "local");
-        Assert.Equal(new GitIdentity("Repo Person", "global@example"), CommitIdentities.Resolve(settings, Repo, mixed).Identity);
-        Assert.Equal("Git repository configuration and global configuration", CommitIdentities.Resolve(settings, Repo, mixed).Source);
+        Assert.Equal(new GitIdentity("Repo Person", Work.Email), CommitIdentities.Resolve(settings, Repo, mixed).Identity);
 
         var local = new ConfiguredGitAuthor(Local, "worktree", "worktree");
         Assert.Equal(Local, CommitIdentities.Resolve(settings, Repo, local).Identity);
@@ -46,20 +43,9 @@ public sealed class CommitIdentityTests
         Assert.Null(CommitIdentities.CommitOverride(settings, Repo, local));              // Git already gives it
 
         var global = new ConfiguredGitAuthor(Home, "global", "global");
-        Assert.Equal(Home, CommitIdentities.Resolve(settings, Repo, global).Identity);
-        Assert.Equal("Git global configuration", CommitIdentities.Resolve(settings, Repo, global).Source);
-        Assert.Null(CommitIdentities.CommitOverride(settings, Repo, global));
-
-        // Git sets only the email: the app default supplies the name, and the commit passes the combined identity.
-        var emailOnly = new ConfiguredGitAuthor(new GitIdentity("", "repo@example"), "local");
-        Assert.Equal(new GitIdentity(Work.Name, "repo@example"), CommitIdentities.Resolve(settings, Repo, emailOnly).Identity);
-        Assert.Equal(new GitIdentity(Work.Name, "repo@example"), CommitIdentities.CommitOverride(settings, Repo, emailOnly));
-
-        // Git has nothing: the app default.
-        var nothing = new ConfiguredGitAuthor(new GitIdentity("", ""), null);
-        Assert.Equal(Work, CommitIdentities.Resolve(settings, Repo, nothing).Identity);
-        Assert.Equal("Inherited app default", CommitIdentities.Resolve(settings, Repo, nothing).Source);
-        Assert.Equal(Work, CommitIdentities.CommitOverride(settings, Repo, nothing));
+        Assert.Equal(Work, CommitIdentities.Resolve(settings, Repo, global).Identity);
+        Assert.Equal("Inherited app default", CommitIdentities.Resolve(settings, Repo, global).Source);
+        Assert.Equal(Work, CommitIdentities.CommitOverride(settings, Repo, global));
 
         var none = WithDefault(null);
         Assert.Equal(Home, CommitIdentities.Resolve(none, Repo, global).Identity);

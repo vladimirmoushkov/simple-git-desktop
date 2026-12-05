@@ -216,7 +216,9 @@ internal static class ChangesSelfCheck
                 !settings.Current.AuthorByRepository.ContainsKey(PathKeys.Normalize(session.Location.CommonDirectory)));
             composer.Choose(RepositoryIdentityChoice.Automatic);
             Pump(() => composer.HasIdentity, 5_000);
-            Check("Automatic uses Git's identity", composer.IdentityName == "Alex Morgan");
+            // R32's rule (the settings feature's CommitIdentities): repository-level Git values win, then the app default, then the global identity.
+            Check("Automatic inherits the app default over the global Git identity", composer.IdentityName == "Default Renamed" &&
+                composer.Identity.Source == "Inherited app default");
             window.Sidebar.Composer.ShowIdentityPicker();
             Pump(() => false, 150);
             Check("the identity picker opens with Automatic checked", window.Sidebar.Composer.IdentityPicker is { IsOpen: true } picker &&

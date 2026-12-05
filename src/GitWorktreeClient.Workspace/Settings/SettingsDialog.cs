@@ -43,7 +43,7 @@ public sealed class SettingsDialog : DialogViewModel
     {
         _feature = feature;
         var settings = feature.Settings.Current;
-        Subtitle = "Git, the editor, the default commit identity and the theme for every repository.";
+        Subtitle = "Repositories inherit the default identity. Git worktree and repository settings can supply their own values.";
         PrimaryText = "Save";
         Width = 560;
         _savedGit = settings.GitPath;

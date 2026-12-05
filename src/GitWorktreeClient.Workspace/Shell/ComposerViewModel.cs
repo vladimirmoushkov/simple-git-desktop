@@ -34,7 +34,7 @@ public sealed class ComposerViewModel : ObservableObject
     private string? _gitAuthorError;
     private string? _authorFor;
     private long _authorReadAt;
-    private ResolvedIdentity _identity = new(null, "Reading the commit identity…");
+    private ComposerIdentity _identity = ComposerIdentity.Reading;
     private RepositoryIdentityChoice _choice = RepositoryIdentityChoice.Automatic;
     private CommitItem? _pending;
     private (string Checkout, string Head, bool LocalOnly)? _pendingKey;
@@ -238,12 +238,12 @@ public sealed class ComposerViewModel : ObservableObject
 
     // ------------------------------------------------------------------ identity
 
-    public ResolvedIdentity Identity => _identity;
+    public ComposerIdentity Identity => _identity;
     public RepositoryIdentityChoice Choice => _choice;
     public bool HasIdentity => _identity.IsUsable;
-    public string IdentityName => _identity.IsUsable ? _identity.Effective.Name : "No commit identity";
-    public string IdentityEmail => _identity.Effective.Email;
-    public string IdentityInitials => CommitIdentities.Initials(_identity.IsUsable ? _identity.Effective.Name : null);
+    public string IdentityName => _identity.IsUsable ? _identity.Identity!.Name : "No commit identity";
+    public string IdentityEmail => _identity.Identity?.Email ?? "";
+    public string IdentityInitials => CommitIdentity.Initials(_identity.IsUsable ? _identity.Identity!.Name : null);
 
     /// <summary>Kept for the shell's original binding: the identity shown on the chip.</summary>
     public string IdentityText => IdentityName;
@@ -256,14 +256,20 @@ public sealed class ComposerViewModel : ObservableObject
     /// <summary>Accessible name of the chip.</summary>
     public string IdentityAccessibleName => $"Commit identity: {_identity.Display}";
 
-    /// <summary>The picker: Automatic, App default (when set), saved profiles, the explicit choice, Edit identities….</summary>
+    /// <summary>
+    /// The picker: Automatic (with what it resolves to), App default (when set; it follows later changes), the saved
+    /// profiles, then Edit identities… (the settings feature's command). Rules and storage: <see cref="CommitIdentities"/>.
+    /// </summary>
     public IReadOnlyList<IdentityOption> IdentityOptions
     {
         get
         {
             var settings = _shell.Settings.Current;
             var appDefault = CommitIdentities.Default(settings);
-            var automatic = CommitIdentities.Resolve(RepositoryIdentityChoice.Automatic, _gitAuthor, appDefault);
+            var common = _shell.Workspace.Session?.Location.CommonDirectory;
+            var automatic = common != null
+                ? ComposerIdentity.Preview(settings, common, _gitAuthor ?? Empty, RepositoryIdentityChoice.Automatic)
+                : ComposerIdentity.Reading;
             var options = new List<IdentityOption>
             {
                 new("Automatic", automatic.IsUsable ? $"{automatic.Display} · {automatic.Source}" : automatic.Source,
@@ -272,7 +278,7 @@ public sealed class ComposerViewModel : ObservableObject
             if (appDefault != null)
                 options.Add(new IdentityOption("App default", CommitIdentities.Caption(appDefault), RepositoryIdentityChoice.AppDefault,
                     _choice.Mode == RepositoryIdentityMode.AppDefault));
-            var profiles = CommitIdentities.Profiles(settings).ToList();
+            var profiles = CommitIdentity.Profiles(settings).ToList();
             if (_choice is { Mode: RepositoryIdentityMode.Profile, Profile: { } chosen } && !profiles.Contains(chosen))
                 profiles.Insert(0, chosen);
             if (profiles.Count > 0)
@@ -285,6 +291,8 @@ public sealed class ComposerViewModel : ObservableObject
             return options;
         }
     }
+
+    private static readonly ConfiguredGitAuthor Empty = new(new GitIdentity("", ""), null);
 
     /// <summary>Raised when the chip asks for the picker (the view opens it at the chip).</summary>
     public event Action? IdentityPickerRequested;
@@ -357,12 +365,14 @@ public sealed class ComposerViewModel : ObservableObject
     private void UpdateIdentity()
     {
         var settings = _shell.Settings.Current;
-        _choice = _shell.Workspace.Session is { } session
-            ? CommitIdentities.ChoiceFor(settings, session.Location.CommonDirectory)
-            : RepositoryIdentityChoice.Automatic;
-        _identity = _gitAuthor == null && _gitAuthorError == null && _choice.Mode == RepositoryIdentityMode.Automatic
-            ? new ResolvedIdentity(null, "Reading the commit identity…")
-            : CommitIdentities.Resolve(_choice, _gitAuthor, CommitIdentities.Default(settings));
+        var session = _shell.Workspace.Session;
+        _choice = session != null ? CommitIdentities.ChoiceFor(settings, session.Location.CommonDirectory) : RepositoryIdentityChoice.Automatic;
+        // While Git's author is unknown only a saved profile or a set app default is certain.
+        _identity = session == null ? ComposerIdentity.Reading
+            : _gitAuthor == null && _gitAuthorError == null && !(_choice.Mode == RepositoryIdentityMode.Profile ||
+                _choice.Mode == RepositoryIdentityMode.AppDefault && CommitIdentities.Default(settings) != null)
+                ? ComposerIdentity.Reading
+                : ComposerIdentity.Resolve(settings, session.Location.CommonDirectory, _gitAuthor ?? Empty);
         Raise(nameof(Identity));
         Raise(nameof(Choice));
         Raise(nameof(HasIdentity));

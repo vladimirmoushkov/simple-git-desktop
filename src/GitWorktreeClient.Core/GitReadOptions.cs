@@ -32,6 +32,7 @@ internal sealed class GitReadOptions
     public ReadRoute CommitFiles { get; set; } = ReadRoute.Auto;
     public ReadRoute ObjectContent { get; set; } = ReadRoute.Auto;
     public ReadRoute Inventory { get; set; } = ReadRoute.Auto;
+    public bool CacheUnpushed { get; set; } = true;
 
     /// <summary>
     /// Largest blob or working file (each side) whose patch is computed in-process. libgit2's hunks were

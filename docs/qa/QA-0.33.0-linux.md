@@ -14,7 +14,7 @@
 - **First-round defects:** 10 of 11 fixed (D1–D10). **D11 changed** (mostly fixed; a 20 px remainder, now N2).
 - **New defects:** **N1** (test-only, but it makes `packaging/test-linux.ps1` and every `--selfcheck --area all` fail on
   Linux), **N2** (cosmetic: the window extends 20 px below the screen at scale ≥ 1.5 under a window manager with a
-  title bar).
+  title bar), **N3** (self-check changes area intermittent under load: 5 of 30 runs).
 - **Regression pass:** all 8 scenario scripts passed in two clean runs each (85 checks per run, 170 in all, 0 failed);
   the large-history, Settings, launcher, clipboard, keyboard, AT-SPI and real-window checks were repeated once and
   passed, except the scale rows below.
@@ -81,8 +81,13 @@ the first round's package gave 1905×1049, fully visible. Expected: the initial 
 window frame (`_NET_FRAME_EXTENTS` top 20). Same cause as the remaining part of D11. Evidence:
 `misc/sc-15-bottom.png`, `misc/results-misc.txt`, `defects/d11-01-root.png`.
 
-Also seen, pre-existing and intermittent: "the context menu opens with the exact count" (self-check changes area)
-failed in 2 of 10 Ubuntu loop runs and 0 of 10 Debian runs (it was in the first PACKAGING record too).
+**N3. The self-check's changes area fails intermittently under load.** Severity: test flakiness (no crash; the same
+actions with real input pass: rows 19–21, 44). 5 of 30 loop runs on this package: Ubuntu 2/10 and Ubuntu-CSD 2/5
+("the context menu opens with the exact count" 3 times, "Ctrl+click adds to the selection" + "Invert selection" once),
+Debian-CSD 1/5 (context menu), Debian 0/10. The context-menu line also failed intermittently in the first PACKAGING
+record; the Ctrl+click/Invert pair is new. In the first QA round the same loops passed 20/20 (host load differs).
+Steps: `tools/qa/linux/selfcheck-loop.sh <package> <fixture> 10 <out> all` in the `gwc-qa-linux:ubuntu` image.
+Evidence: `selfcheck/*/run-NN.log` (e.g. `ubuntu-24.04-csd/run-01.log`, `run-05.log`).
 
 ### Packaged checks on the new package
 
@@ -91,7 +96,7 @@ failed in 2 of 10 Ubuntu loop runs and 0 of 10 Debian runs (it was in the first 
 | `pwsh packaging/test-linux.ps1` (Ubuntu 24.04, Debian 12, Fedora 42) | **failed 3/3, only because of N1**: hashes, 244 files and modes, `ldd` on 19 ELF files, `--shots --area shell` (108 PNG), cold launch on Xvfb, Xvfb software and (Ubuntu) weston/Xwayland, install/upgrade/uninstall and `desktop-file-validate` all passed | `test-linux/linux-*.log` |
 | `--selfcheck --area all` ×10 on Ubuntu 24.04 | **failed 0/10 passed**: header failed 10/10 (N1); changes failed 2/10 ("context menu … exact count"); shell, settings, history passed 10/10; no crash, no "Visual was invalidated" abort | `selfcheck/ubuntu-24.04/` |
 | `--selfcheck --area all` ×10 on Debian 12 | **failed 0/10 passed**: header 10/10 (N1); all other areas passed 10/10 | `selfcheck/debian-12/` |
-| `--selfcheck --area all` ×5 with `GWC_LINUX_CSD=1` (to isolate N1), Ubuntu / Debian | see the loop summaries (filled in below) | `selfcheck/*-csd/` |
+| `--selfcheck --area all` ×5 with `GWC_LINUX_CSD=1` (to isolate N1), Ubuntu / Debian, run in parallel | Ubuntu **3/5**, Debian **4/5** passed; header passed 10/10 with CSD; the failures are all in the changes area (see N3) | `selfcheck/ubuntu-24.04-csd/`, `selfcheck/debian-12-csd/` |
 | `--shots` shell 108, header 180, changes 72, settings 176, history 192 PNG | passed (all exit 0) | `defects/shots-*.log` |
 
 ### Regression pass (method A + D on the new package)

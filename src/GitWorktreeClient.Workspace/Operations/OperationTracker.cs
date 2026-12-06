@@ -45,11 +45,14 @@ public sealed record OperationError(string Summary, string Details, string? Oper
     /// <summary>
     /// The line that says what went wrong. Git prints informational lines first ("Preparing worktree (new branch …)",
     /// "Cloning into …") and the error after them, so the headline is the first <c>fatal:</c> line, else the first
-    /// <c>error:</c> line, else the first line. The full text stays in the details.
+    /// <c>error:</c> line, else the first line. Only the first paragraph counts: where the app explains a failure itself
+    /// it writes the explanation first and Git's output after a blank line. The full text stays in the details.
     /// </summary>
     public static string Headline(string text)
     {
-        var lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        text = text.Trim().ReplaceLineEndings("\n");
+        var paragraph = text.IndexOf("\n\n", StringComparison.Ordinal) is var end and >= 0 ? text[..end] : text;
+        var lines = paragraph.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         return lines.FirstOrDefault(line => line.StartsWith("fatal:", StringComparison.Ordinal))
                ?? lines.FirstOrDefault(line => line.StartsWith("error:", StringComparison.Ordinal))
                ?? (lines.Length > 0 ? lines[0] : "");

@@ -20,6 +20,9 @@ public sealed class OperationErrorTests
             OperationError.FromText("Cloning into 'x'...\r\nerror: first\r\nfatal: second\r\n").Summary);
         Assert.Equal("Choose a remote to publish this branch.", OperationError.FromText("Choose a remote to publish this branch.").Summary);
         Assert.Equal("The operation failed.", OperationError.FromText("  \n ").Summary);
+        // The app's own explanation comes first, Git's output after a blank line: the explanation is the headline.
+        Assert.Equal("origin/main moved after your last fetch. Fetch and try again.",
+            OperationError.FromText("origin/main moved after your last fetch. Fetch and try again.\n\nTo origin\nerror: failed to push some refs").Summary);
     }
 
     [Fact]

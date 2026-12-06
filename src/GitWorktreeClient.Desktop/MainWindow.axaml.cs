@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window, ICommandHost
 {
     private PixelPoint _normalPosition;
     private Size _normalSize;
+    private bool _closeApproved;
 
     /// <summary>For the XAML previewer only: a shell with throwaway settings.</summary>
     public MainWindow() : this(PreviewSettings(), Task.CompletedTask, null, null) { }
@@ -217,8 +218,9 @@ public sealed partial class MainWindow : Window, ICommandHost
     private void OnClosing(object? sender, WindowClosingEventArgs e)
     {
         // One rule (inconsistency 20, Header.CloseGuard): cancellable work is cancelled; a write that must finish
-        // finishes first and the window then closes by itself.
-        if (!e.IsProgrammatic && Shell.Title.Actions?.CloseGuard is { } guard && !guard.RequestClose(Close))
+        // finishes first and the window then closes by itself. Every close goes through the guard (the caption button,
+        // Alt+F4, the taskbar, Quit, a programmatic Close) except the guard's own final close.
+        if (!_closeApproved && Shell.Title.Actions?.CloseGuard is { } guard && !guard.RequestClose(CloseApproved))
         {
             e.Cancel = true;
             return;
@@ -228,6 +230,13 @@ public sealed partial class MainWindow : Window, ICommandHost
                 WindowState == WindowState.Maximized), Root.ColumnDefinitions[0].Width.Value);
         // The write runs on a worker; wait briefly so the last change is on disk before the process ends.
         Shell.Settings.FlushAsync().Wait(TimeSpan.FromSeconds(2));
+    }
+
+    /// <summary>The guard's final close, once no write that must finish is running.</summary>
+    private void CloseApproved()
+    {
+        _closeApproved = true;
+        Close();
     }
 
     // ------------------------------------------------------------------ History pre-layout at idle

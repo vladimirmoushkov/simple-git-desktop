@@ -173,7 +173,21 @@ internal static class HeaderSelfCheck
         Pump(() => closed, 2_000);
         Check("the window closes once it finished", closed);
 
-        window.Close();
+        // The same through the title-bar Close button, clicked with the pointer (QA D1: the caption button closed at once
+        // and the write went on detached).
+        var windowClosed = false;
+        window.Closed += (_, _) => windowClosed = true;
+        var commit = shell.Operations.Start("Committing…", OperationOptions.UncancellableWrite);
+        Click(window, window.TitleBar.CloseButton);
+        Pump(() => windowClosed || guard.IsClosePending, 2_000);
+        Check("the caption Close button waits for a write that must finish", !windowClosed && window.IsVisible &&
+            guard.IsClosePending && commit.Text == "Committing…" + CloseGuard.ClosingSuffix);
+        commit.Complete();
+        Pump(() => windowClosed, 5_000);
+        Check("the window closes by itself once the write finished", windowClosed);
+
+        if (!windowClosed)
+            window.Close();
         Pump(() => false, 50);
         Console.WriteLine(_failures == 0 ? "All header checks passed." : $"{_failures} header check(s) failed.");
         return _failures == 0 ? 0 : 1;
@@ -279,6 +293,18 @@ internal static class HeaderSelfCheck
         window.TitleBar.FindControl<ShrinkPanel>("Chips") is { } chips &&
         chips.GetVisualDescendants().OfType<MiddleTrimmedText>().ToList() is { Count: 2 } names &&
         names.All(name => !name.IsTrimmed && name.Bounds.Width > 0);
+
+    /// <summary>A left click at the control's centre through the window's pointer input.</summary>
+    private static void Click(Window window, Control control)
+    {
+        var centre = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window);
+        if (centre is not { } point)
+            return;
+        window.MouseMove(point);
+        window.MouseDown(point, MouseButton.Left);
+        window.MouseUp(point, MouseButton.Left);
+        Pump(() => false, 40);
+    }
 
     private static void Press(Window window, Key key, RawInputModifiers modifiers = RawInputModifiers.None)
     {

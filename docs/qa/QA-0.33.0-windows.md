@@ -35,6 +35,16 @@
 Not run on the final package: everything else in the re-check and first-round sections below (including simulated
 authentication, bench scenarios, the other shapes and content cases).
 
+**Extra, before the next Core fix: deleting the open worktree (attempted reproduction on `245c4112…`).** Reported
+intermittent failure: "error: failed to delete '.git/worktrees/<name>': Permission denied", leaving a half-removed
+worktree. Steps (A+D): a disposable repository with 30 tracked files and linked worktrees `wt-1`…`wt-14`, each with its
+own branch and commit; in the app, switch to the worktree (flyout), go to History and back to Changes (reads), open the
+worktree flyout, choose "Delete wt-N" on the open worktree, confirm; then `git worktree list --porcelain`,
+`.git/worktrees/wt-N` and the folder are checked. Result: **not reproduced with real input**. 10 recorded runs
+(wt-5…wt-14): 0 errors, status "Deleted worktree wt-N" each time, never listed afterwards, admin folder and worktree
+folder gone. Runs wt-1…wt-4 also completed (their status rows were not recorded because my script stopped; `git
+worktree list` showed them gone with no leftovers). Final `git worktree list`: only `main`. Evidence `r3/wtdel/results.json`.
+
 ---
 
 ## Re-check (second round, rebuilt package)

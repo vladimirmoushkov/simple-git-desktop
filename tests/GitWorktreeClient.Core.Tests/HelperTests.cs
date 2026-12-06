@@ -2,6 +2,14 @@ using System.Diagnostics;
 
 namespace GitWorktreeClient.Core.Tests;
 
+/// <summary>
+/// The helper count is one number for the whole process, so these tests do not run beside other test classes, whose
+/// repositories start helpers of their own.
+/// </summary>
+[CollectionDefinition("Helper processes", DisableParallelization = true)]
+public sealed class HelperProcessesCollection;
+
+[Collection("Helper processes")]
 public sealed class HelperTests
 {
     [Fact]
@@ -61,7 +69,9 @@ public sealed class HelperTests
         Assert.Equal("a\n", await core.ReadDiffSideAsync(new DiffRequest(repo, "a.txt", null, DiffKind.Commit, tip), old: false));
         Assert.Equal(3, core.HelpersStarted); // restarted on demand after close
         core.Dispose();
-        await Task.Delay(500);
+        // The helpers exit after Dispose returns; on a busy machine that takes longer than a fixed half second.
+        for (var waited = 0; CountHelpers() > 0 && waited < 15_000; waited += 100)
+            await Task.Delay(100);
         Assert.Equal(0, CountHelpers());
         _ = running;
     }

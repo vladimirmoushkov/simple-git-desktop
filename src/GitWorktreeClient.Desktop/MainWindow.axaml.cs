@@ -98,8 +98,8 @@ public sealed partial class MainWindow : Window, ICommandHost
     /// Start-up focus (QA Linux D3: it sat on the repository chip, so Space opened the repository flyout): the active
     /// view's list (Unstaged, or Staged when only it has rows; the commit list in History), the view tabs when the
     /// checkout has no changes, or the Welcome view's first action; focused without the keyboard ring, which shows once
-    /// the keyboard is used. Tried on each layout pass until the target exists (the rows arrive after the open), at
-    /// most 5 s, and only until the user types or clicks.
+    /// the keyboard is used. Tried on each layout pass until the target exists (the rows arrive after the open, however
+    /// long the read takes on a busy machine), and only until the user types or clicks.
     /// </summary>
     private void PlaceInitialFocus()
     {
@@ -114,15 +114,20 @@ public sealed partial class MainWindow : Window, ICommandHost
 
     private void TryInitialFocus(object? sender, EventArgs e)
     {
-        if (!_initialFocusPending || System.Diagnostics.Stopwatch.GetElapsedTime(_initialFocusStarted) > TimeSpan.FromSeconds(5))
+        // Bounded by what the user does, not by a clock: a slow first read must not leave focus nowhere. The limit only
+        // stops a window nobody touches from checking for ever.
+        if (!_initialFocusPending || System.Diagnostics.Stopwatch.GetElapsedTime(_initialFocusStarted) > TimeSpan.FromMinutes(2))
         {
             _initialFocusPending = false;
             LayoutUpdated -= TryInitialFocus;
             return;
         }
         // Placed once; placed again only if it was lost (the first rows are replaced when the page completes), never
-        // taken from something else the app focused meanwhile (a dialog at start-up).
-        if (FocusManager?.GetFocusedElement() is not (null or Window))
+        // taken from something else this window focused meanwhile (a dialog at start-up). Focus in another main window
+        // does not count as placed here: the focus manager is shared by every window of the process.
+        var focused = FocusManager?.GetFocusedElement();
+        var elsewhere = focused is Visual visual && TopLevel.GetTopLevel(visual) is Window other && !ReferenceEquals(other, this);
+        if (focused is not (null or Window) && !elsewhere)
             return;
         if (InitialFocusTarget() is { IsEffectivelyVisible: true, IsEffectivelyEnabled: true } target)
             target.Focus(NavigationMethod.Unspecified);
@@ -138,10 +143,10 @@ public sealed partial class MainWindow : Window, ICommandHost
         if (Shell.Workspace.View == WorkspaceView.History)
         {
             var commits = Sidebar.History.CommitList;
-            // The rows arrive after the open; a history with none gets the tabs once it is clearly empty.
+            // The rows arrive after the open; a history with none gets the tabs once its first page has been read and
+            // is empty (the read's own state, not a delay: on a busy machine the read can start seconds after the open).
             return commits.ItemCount > 0 ? Row(commits)
-                : !Shell.History.IsLoadingCommits && System.Diagnostics.Stopwatch.GetElapsedTime(_initialFocusStarted) > TimeSpan.FromSeconds(2)
-                    ? Sidebar.Tabs.ContainerFromIndex(1) : null;
+                : Shell.History is { Page: not null, IsLoadingCommits: false, Commits.Count: 0 } ? Sidebar.Tabs.ContainerFromIndex(1) : null;
         }
         var changes = Sidebar.Changes;
         if (changes.UnstagedList is { ItemCount: > 0, IsEffectivelyVisible: true } unstaged)

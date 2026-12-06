@@ -391,6 +391,10 @@ internal static class HeaderSelfCheck
         bare.Shell.Start(fixture.Origin);
         Pump(() => bare.Controller.Session is { Location.IsBare: true } && !bare.Shell.History.IsLoadingCommits &&
                    Focused(bare) is ListBoxItem, 30_000);
+        if (!(Focused(bare) is ListBoxItem probe && ReferenceEquals(probe.FindAncestorOfType<ListBox>(), bare.Sidebar.History.CommitList) && NoRing(probe)))
+            Console.WriteLine($"      focus: {Focused(bare)?.GetType().Name ?? "none"} in {(Focused(bare) as Control)?.FindAncestorOfType<ListBox>()?.Name}; classes {string.Join(' ', (Focused(bare) as Control)?.Classes ?? [])}; view {bare.Controller.View}; rows {bare.Sidebar.History.CommitList.ItemCount}; " +
+                              $"commits {bare.Shell.History.Commits.Count}; loading {bare.Shell.History.IsLoadingCommits}; page {bare.Shell.History.Page != null}; " +
+                              $"session {bare.Controller.Session != null}; opening {bare.Controller.IsOpening}");
         Check("a bare repository starts with focus in the commit list", Focused(bare) is ListBoxItem inHistory &&
             ReferenceEquals(inHistory.FindAncestorOfType<ListBox>(), bare.Sidebar.History.CommitList) && NoRing(inHistory));
         bare.Close();

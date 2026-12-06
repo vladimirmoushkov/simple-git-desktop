@@ -230,8 +230,23 @@ public sealed class OperationTracker : ObservableObject
     internal IUiDispatcher Ui { get; }
     internal TimeProvider Time { get; }
 
-    /// <summary>The operation the status row describes: the newest running one.</summary>
+    /// <summary>
+    /// The operation the status row describes and Cancel acts on: a running write; else the newest operation the user
+    /// started; else the newest automatic one. A refresh or a read that starts during a fetch does not take the row
+    /// from the fetch, so Cancel always cancels what the row names.
+    /// </summary>
     public Operation? Current { get => _current; private set => Set(ref _current, value); }
+
+    private Operation? Foremost()
+    {
+        Operation? best = null;
+        foreach (var operation in _running)
+            if (best == null || Rank(operation) >= Rank(best))
+                best = operation;
+        return best;
+
+        static int Rank(Operation operation) => operation.Options.Exclusive ? 2 : operation.Options.Background ? 0 : 1;
+    }
 
     public IReadOnlyList<Operation> Running => _running;
 
@@ -269,9 +284,12 @@ public sealed class OperationTracker : ObservableObject
             Notice = null;
         }
         _running.Add(operation);
-        Current = operation;
-        IsProgressVisible = false;
-        ScheduleReveal(operation);
+        if (ReferenceEquals(Foremost(), operation))
+        {
+            Current = operation;
+            IsProgressVisible = false;
+            ScheduleReveal(operation);
+        }
         RaiseState();
         return operation;
     }
@@ -337,7 +355,7 @@ public sealed class OperationTracker : ObservableObject
             Notice = notice;
         if (ReferenceEquals(_current, operation))
         {
-            var next = _running.Count > 0 ? _running[^1] : null;
+            var next = Foremost();
             Current = next;
             if (next == null)
             {

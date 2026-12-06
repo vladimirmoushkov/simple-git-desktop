@@ -151,7 +151,11 @@ internal static class SelfCheck
             Check("progress shows after 150 ms", shell.Operations.IsProgressVisible && shell.Status.IsBusy);
             Check("writes disable conflicting commands", !shell.Commands[RepositoryCommands.NewWorktree].IsEnabled &&
                 !shell.Title.CanSwitch);
+            var shown = shell.Operations.Current;
             shell.Commands[WorkspaceCommands.CancelOperation].Execute(null);
+            if (!operation.Token.IsCancellationRequested)
+                Console.WriteLine($"      the status row showed “{shown?.Text}” (background {shown?.Options.Background}, write {shown?.Options.Exclusive}); " +
+                                  $"running: {string.Join(" | ", shell.Operations.Running.Select(item => item.Text))}");
             Check("Cancel is acknowledged synchronously", operation.Token.IsCancellationRequested && operation.Text == "Cancelling…" &&
                 !shell.Status.CanCancel);
             operation.Cancelled();

@@ -178,11 +178,44 @@ public sealed class OperationTrackerTests
         var outer = tracker.Start("Opening…");
         _time.Advance(TimeSpan.FromMilliseconds(200));
         Assert.True(tracker.IsProgressVisible);
-        var inner = tracker.Start("Reading commits…", OperationOptions.BackgroundRead);
+        var inner = tracker.Start("Reading commits…");
         Assert.False(tracker.IsProgressVisible);
         inner.Complete();
         Assert.Same(outer, tracker.Current);
         Assert.True(tracker.IsProgressVisible);
+    }
+
+    [Fact]
+    public void A_write_keeps_the_status_row_and_Cancel_while_reads_start()
+    {
+        var tracker = NewTracker();
+        var fetch = tracker.Start("Fetching origin…", OperationOptions.Write);
+        _time.Advance(TimeSpan.FromMilliseconds(200));
+        var refresh = tracker.Start("Refreshing…", OperationOptions.BackgroundRead);
+        var read = tracker.Start("Reading the comparison…");
+        // The row still names the fetch and its progress stays visible: Cancel cancels the fetch, not a read.
+        Assert.Same(fetch, tracker.Current);
+        Assert.True(tracker.IsProgressVisible);
+        Assert.True(tracker.Cancel());
+        Assert.True(fetch.Token.IsCancellationRequested);
+        Assert.False(read.Token.IsCancellationRequested);
+        Assert.False(refresh.Token.IsCancellationRequested);
+        fetch.Cancelled();
+        // Then the newest operation the user started, before an automatic one.
+        Assert.Same(read, tracker.Current);
+        read.Complete();
+        Assert.Same(refresh, tracker.Current);
+    }
+
+    [Fact]
+    public void An_automatic_read_does_not_take_the_status_row_from_the_users_operation()
+    {
+        var tracker = NewTracker();
+        var search = tracker.Start("Searching commit messages…");
+        var refresh = tracker.Start("Refreshing…", OperationOptions.BackgroundRead);
+        Assert.Same(search, tracker.Current);
+        refresh.Complete();
+        Assert.Same(search, tracker.Current);
     }
 
     [Fact]

@@ -40,7 +40,8 @@ public sealed partial class Sidebar : UserControl
             ToolTip.SetShowOnDisabled(tab, true);
             tab.Bind(ToolTip.TipProperty, new Binding(nameof(AppCommand.Tooltip)) { Source = command });
             tab.Bind(IsEnabledProperty, new Binding(nameof(AppCommand.IsEnabled)) { Source = command });
-            AutomationProperties.SetHelpText(tab, command.Description);
+            // The help text follows the tooltip, so a screen reader also hears why a tab is disabled.
+            tab.Bind(AutomationProperties.HelpTextProperty, new Binding(nameof(AppCommand.Tooltip)) { Source = command });
             if (command.GestureText is { } gesture)
                 AutomationProperties.SetAcceleratorKey(tab, gesture);
         }

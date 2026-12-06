@@ -68,7 +68,7 @@ Left to right: repository chip (spans the sidebar width), worktree chip, branch 
 
 ### Status, 24 px, level 1
 
-Left: the checkout path while idle. During work it shows a spinner, the operation text and a determinate bar where Git reports progress, then Cancel. Errors show in `ChromeDanger` with Details. Right: open the checkout in the file manager and in a terminal. Progress appears only after 150 ms so short reads do not flash.
+Left: the checkout path while idle. During work it shows a spinner, the operation text and a determinate bar where Git reports progress, then Cancel. Errors show in `ChromeDanger` with Details. Right: open the checkout in the file manager and in a terminal. Progress appears only after 150 ms so short reads do not flash. When several things run, the row names a running write first, then the newest operation the user started, then an automatic read; Cancel always acts on the operation the row names, so a refresh that starts during a fetch never takes Cancel away from the fetch.
 
 ### Sidebar, level 3
 

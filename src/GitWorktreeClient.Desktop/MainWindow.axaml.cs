@@ -86,7 +86,11 @@ public sealed partial class MainWindow : Window, ICommandHost
         AddHandler(KeyDownEvent, (_, _) => _initialFocusPending = false, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerPressedEvent, (_, _) => _initialFocusPending = false, RoutingStrategies.Tunnel, handledEventsToo: true);
         Shell.Workspace.Opened += PlaceInitialFocus;
-        Opened += (_, _) => FitToScreen();
+        Opened += (_, _) =>
+        {
+            FitToScreen();
+            FitAgainWhenFramed();
+        };
         Shell.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(ShellViewModel.ShowWelcome) && Shell.ShowWelcome)
@@ -304,17 +308,40 @@ public sealed partial class MainWindow : Window, ICommandHost
 
     private Size _fittedFrame;
 
-    /// <summary>The size the system frame adds around the window; zero where the app draws its own title.</summary>
-    private Size FrameExtents() => Platform.WindowChrome.Current.Kind == ChromeKind.SystemFrame && FrameSize is { } frame
-        ? new Size(Math.Max(0, frame.Width - ClientSize.Width), Math.Max(0, frame.Height - ClientSize.Height))
-        : default;
-
-    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    /// <summary>
+    /// The size the system frame adds around the window, in device-independent pixels; zero where the app draws its
+    /// own title, and until the window manager has published the frame (it does so after the window is shown).
+    /// </summary>
+    private Size FrameExtents()
     {
-        base.OnPropertyChanged(change);
-        // The window manager reports the frame's size after the window is shown: fit again once it is known.
-        if (change.Property == FrameSizeProperty && IsVisible && FrameExtents() != _fittedFrame)
-            FitToScreen();
+        if (Platform.WindowChrome.Current.Kind != ChromeKind.SystemFrame ||
+            TryGetPlatformHandle() is not { HandleDescriptor: "XID" } handle ||
+            Platform.X11Frame.Extents(handle.Handle) is not { } frame)
+            return default;
+        var scale = RenderScaling > 0 ? RenderScaling : 1;
+        return new Size((frame.Left + frame.Right) / scale, (frame.Top + frame.Bottom) / scale);
+    }
+
+    /// <summary>
+    /// Under a system frame the frame's size is known only once the window manager has decorated the window: look for
+    /// it for a few seconds after the window opens and fit once more when it arrives.
+    /// </summary>
+    private void FitAgainWhenFramed()
+    {
+        if (Platform.WindowChrome.Current.Kind != ChromeKind.SystemFrame)
+            return;
+        var tries = 0;
+        DispatcherTimer.Run(() =>
+        {
+            if (!IsVisible || ++tries > 40)
+                return false;
+            var frame = FrameExtents();
+            if (frame == default)
+                return true;
+            if (frame != _fittedFrame)
+                FitToScreen();
+            return false;
+        }, TimeSpan.FromMilliseconds(100));
     }
 
     /// <summary>Applies <see cref="WindowSizing.Fit"/> for a working area in device-independent pixels.</summary>

@@ -55,6 +55,12 @@ internal sealed partial class Operations
 
     private IEnumerable<Operation> ExtraOperations()
     {
+        var uncached = new A.GitRepository(_git);
+        uncached.ReadOptions.CacheUnpushed = false;
+        _forced[(A.ReadRoute)100] = uncached;
+        yield return new Operation(_name, "unpushed", "ListUnpushedCommitsAsync (@{upstream}..HEAD, limit 2000)",
+            [new Strategy("current: git rev-list", async token => Text((await uncached.ListUnpushedCommitsAsync(_location, token: token)).Ids)),
+             new Strategy("current: unchanged since last read", async token => Text((await _after.ListUnpushedCommitsAsync(_location, token: token)).Ids))]);
         yield return new Operation(_name, "stamp", "ReadRepositoryStamp",
             [new Strategy("current", _ => Task.FromResult(_after.ReadRepositoryStamp(_location).ToString()))]);
     }

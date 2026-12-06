@@ -108,6 +108,7 @@ internal static class HeaderSelfCheck
         window.Controller.Open(fixture.Redirects);
         Wait(window, fixture.Redirects);
         Check("the diverged worktree shows Resolve ↑1 ↓2", title.Sync.Verb == SyncVerb.Resolve && title.Sync.Counts == "↑1 ↓2");
+        FlyoutsOpenOnTheCurrentItem(window);
         Pump(() => false, 100);
         Check("longer names after a worktree switch show in full when the title has room", ChipsShowFullNames(window));
         ChipPanelFollowsNames();
@@ -328,6 +329,35 @@ internal static class HeaderSelfCheck
         window.TitleBar.FindControl<ShrinkPanel>("Chips") is { } chips &&
         chips.GetVisualDescendants().OfType<MiddleTrimmedText>().ToList() is { Count: 2 } names &&
         names.All(name => !name.IsTrimmed && name.Bounds.Width > 0);
+
+    /// <summary>
+    /// The repository, worktree and branch flyouts open with the highlight on the current item (here a linked worktree
+    /// that is not the first row), selected in the list and realized (scrolled into view); typing still moves it to the
+    /// first match.
+    /// </summary>
+    private static void FlyoutsOpenOnTheCurrentItem(MainWindow window)
+    {
+        var title = window.Shell.Title;
+        foreach (var (name, key, flyout, selector) in new (string, Key, SelectorFlyout, ISelector)[]
+                 {
+                     ("repository", Key.R, window.TitleBar.RepositoryFlyout!, title.Repositories),
+                     ("worktree", Key.T, window.TitleBar.WorktreeFlyout!, title.Worktrees),
+                     ("branch", Key.B, window.TitleBar.BranchFlyout!, title.Branches)
+                 })
+        {
+            Press(window, key, RawInputModifiers.Control | RawInputModifiers.Shift);
+            Pump(() => selector.IsOpen && selector.VisibleItems.Count > 1 && !selector.IsLoading, 10_000);
+            Pump(() => false, 100);
+            var rows = flyout.Panel.FindControl<ListBox>("Rows");
+            var highlighted = selector.Highlighted;
+            var firstIsCurrent = selector.VisibleItems.Count > 0 && selector.VisibleItems[0].IsCurrent;
+            Check($"the {name} flyout opens on the current item{(firstIsCurrent ? " (the first row)" : "")}",
+                highlighted is { IsCurrent: true } && rows != null && ReferenceEquals(rows.SelectedItem, highlighted) &&
+                rows.ContainerFromItem(highlighted) is Control { IsEffectivelyVisible: true });
+            Press(window, Key.Escape);
+            Pump(() => !selector.IsOpen, 2_000);
+        }
+    }
 
     /// <summary>A left click at the control's centre through the window's pointer input.</summary>
     private static void Click(Window window, Control control)

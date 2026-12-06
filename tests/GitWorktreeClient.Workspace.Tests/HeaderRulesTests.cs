@@ -388,6 +388,39 @@ public sealed class HeaderSelectorTests
     }
 
     [Fact]
+    public void A_flyout_opens_on_the_current_item_even_when_its_cached_rows_marked_another()
+    {
+        static BranchItem[] Rows(string current) =>
+            new[] { "alpha", "beta", "gamma", "delta" }.Select(name => new BranchItem(new BranchReference(name, null), name == current, null)).ToArray();
+        var selector = new SelectorViewModel<BranchItem>(InlineDispatcher.Instance, "Branches", "Filter", "None", null, null,
+            _ => Task.CompletedTask);
+
+        selector.SetItems(Rows("gamma"));
+        selector.Opened();
+        Assert.Equal("gamma", selector.Highlighted?.Key);
+
+        // The cached rows marked "beta" current; the re-read rows mark "delta": the highlight follows to "delta".
+        selector.Closed();
+        selector.SetItems(Rows("beta"));
+        selector.Opened();
+        Assert.Equal("beta", selector.Highlighted?.Key);
+        selector.SetItems(Rows("delta"));
+        Assert.Equal("delta", selector.Highlighted?.Key);
+
+        // A highlight the user moved stays on its row when the rows are re-read.
+        selector.Move(-1);
+        Assert.Equal("gamma", selector.Highlighted?.Key);
+        selector.SetItems(Rows("delta"));
+        Assert.Equal("gamma", selector.Highlighted?.Key);
+
+        // Typing moves it to the first match; clearing the filter goes back to the current item.
+        selector.Filter = "a";
+        Assert.Equal("alpha", selector.Highlighted?.Key);
+        selector.Filter = "";
+        Assert.Equal("delta", selector.Highlighted?.Key);
+    }
+
+    [Fact]
     public void A_current_row_says_current_once()
     {
         var current = new BranchItem(new BranchReference("main", @"C:\main"), true, @"C:\main");

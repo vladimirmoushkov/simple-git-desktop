@@ -53,6 +53,9 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
     private string? _stamp;
     private string _filter = "";
     private T? _highlighted;
+    // The user moved the highlight (arrows, a click) since the flyout opened or the filter changed; otherwise it is the
+    // default (the current item, or the first match) and follows the rows when they are re-read.
+    private bool _highlightChosen;
     private bool _isLoading;
     private bool _isLoadingVisible;
     private string? _error;
@@ -92,8 +95,10 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
         get => _filter;
         set
         {
-            if (Set(ref _filter, value ?? ""))
-                ApplyFilter(keepHighlight: false);
+            if (!Set(ref _filter, value ?? ""))
+                return;
+            _highlightChosen = false;
+            ApplyFilter();
         }
     }
 
@@ -106,7 +111,11 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
     SelectorItem? ISelector.Highlighted
     {
         get => _highlighted;
-        set => Highlighted = value as T;
+        set
+        {
+            _highlightChosen = true;
+            Highlighted = value as T;
+        }
     }
 
     public int HighlightedIndex => _highlighted == null ? -1 : IndexOf(_visible, _highlighted);
@@ -134,12 +143,14 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
     /// <summary>Replaces the rows (a synchronous source such as the recent repositories, or a reload).</summary>
     public void SetItems(IReadOnlyList<T> items, string? stamp = null)
     {
-        var key = _highlighted?.Key;
+        // A highlight the user chose stays on its row; the default one is recomputed, so re-read rows whose current item
+        // changed (another worktree was opened since the cached rows were read) open on the new current item.
+        var key = _highlightChosen ? _highlighted?.Key : null;
         _items = items;
         _stamp = stamp;
         _error = null;
         Raise(nameof(Items));
-        ApplyFilter(keepHighlight: true, key);
+        ApplyFilter(key);
     }
 
     /// <summary>Forgets the cached rows (the repository changed).</summary>
@@ -167,9 +178,10 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
     {
         BeforeOpen?.Invoke();
         IsOpen = true;
+        _highlightChosen = false;
         _filter = "";
         Raise(nameof(Filter));
-        ApplyFilter(keepHighlight: false);
+        ApplyFilter();
         if (_read != null)
             Reload();
     }
@@ -260,13 +272,16 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
             return;
         var index = HighlightedIndex;
         index = index < 0 ? (delta > 0 ? 0 : _visible.Count - 1) : Math.Clamp(index + delta, 0, _visible.Count - 1);
+        _highlightChosen = true;
         Highlighted = _visible[index];
     }
 
     public void MoveToEdge(bool last)
     {
-        if (_visible.Count > 0)
-            Highlighted = _visible[last ? _visible.Count - 1 : 0];
+        if (_visible.Count == 0)
+            return;
+        _highlightChosen = true;
+        Highlighted = _visible[last ? _visible.Count - 1 : 0];
     }
 
     public async Task AcceptAsync(SelectorItem? item)
@@ -280,9 +295,8 @@ public sealed class SelectorViewModel<T> : ObservableObject, ISelector where T :
 
     Task ISelector.AcceptAsync(SelectorItem? item) => AcceptAsync(item);
 
-    private void ApplyFilter(bool keepHighlight, string? key = null)
+    private void ApplyFilter(string? key = null)
     {
-        key ??= keepHighlight ? _highlighted?.Key : null;
         var visible = SelectorFilter.Apply(_items, _filter);
         Visible = visible;
         T? highlight = null;

@@ -18,6 +18,7 @@ public sealed class ShrinkPanel : Panel
         AvaloniaProperty.Register<ShrinkPanel, double>(nameof(MinItemWidth), 72);
 
     private double[] _widths = [];
+    private double[] _natural = [];
 
     static ShrinkPanel() => AffectsMeasure<ShrinkPanel>(SpacingProperty, MinItemWidthProperty);
 
@@ -28,7 +29,10 @@ public sealed class ShrinkPanel : Panel
     {
         var children = Children;
         if (_widths.Length != children.Count)
+        {
             _widths = new double[children.Count];
+            _natural = new double[children.Count];
+        }
         var visible = 0;
         var natural = 0.0;
         for (var index = 0; index < children.Count; index++)
@@ -36,11 +40,11 @@ public sealed class ShrinkPanel : Panel
             var child = children[index];
             if (!child.IsVisible)
             {
-                _widths[index] = 0;
+                _widths[index] = _natural[index] = 0;
                 continue;
             }
             child.Measure(new Size(double.PositiveInfinity, availableSize.Height));
-            _widths[index] = child.DesiredSize.Width;
+            _widths[index] = _natural[index] = child.DesiredSize.Width;
             natural += _widths[index];
             visible++;
         }
@@ -57,7 +61,11 @@ public sealed class ShrinkPanel : Panel
             var child = children[index];
             if (!child.IsVisible)
                 continue;
-            child.Measure(new Size(_widths[index], availableSize.Height));
+            // Only a narrowed child is measured again at its narrower width. A child at its natural width keeps the
+            // unconstrained measure: its next name is then measured without a limit too, so a longer name makes it
+            // report a wider size and the row is laid out again. Measured at its old width it could never grow.
+            if (_widths[index] < _natural[index])
+                child.Measure(new Size(_widths[index], availableSize.Height));
             height = Math.Max(height, child.DesiredSize.Height);
             width += _widths[index];
         }

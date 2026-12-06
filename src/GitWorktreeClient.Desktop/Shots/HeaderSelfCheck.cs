@@ -97,6 +97,9 @@ internal static class HeaderSelfCheck
         window.Controller.Open(fixture.Redirects);
         Wait(window, fixture.Redirects);
         Check("the diverged worktree shows Resolve ↑1 ↓2", title.Sync.Verb == SyncVerb.Resolve && title.Sync.Counts == "↑1 ↓2");
+        Pump(() => false, 100);
+        Check("longer names after a worktree switch show in full when the title has room", ChipsShowFullNames(window));
+        ChipPanelFollowsNames();
         Check("no Pending or Add remote… while switching worktrees", !verbs.Contains(SyncVerb.Pending) && !verbs.Contains(SyncVerb.Configure));
         Check("Rewrite is offered for a diverged branch within 5 commits (inconsistency 1)",
             shell.Commands[RepositoryCommands.RewriteRemote].IsEnabled);
@@ -130,6 +133,8 @@ internal static class HeaderSelfCheck
         Wait(window, fixture.Hotfix);
         Check("choosing it opens that worktree with a notice", PathKeys.Same(window.Controller.Session?.CheckoutPath, fixture.Hotfix) &&
             shell.Operations.Notice?.Contains("already checked out", StringComparison.Ordinal) == true);
+        Pump(() => false, 100);
+        Check("the chips show the routed worktree's names in full", ChipsShowFullNames(window));
 
         // Writes disable the chips and the worktree actions (inconsistency 9).
         var write = shell.Operations.Start("Fetching…", OperationOptions.Write);
@@ -238,6 +243,42 @@ internal static class HeaderSelfCheck
     }
 
     private static object? Focused(TopLevel top) => top.FocusManager?.GetFocusedElement();
+
+    /// <summary>
+    /// The chip panel alone, where nothing else in the title changes size: a name that gets longer widens its chip (a
+    /// chip kept at the width of its previous name read "w…e" beside empty title), and names too long for the row
+    /// narrow the longer one first.
+    /// </summary>
+    private static void ChipPanelFollowsNames()
+    {
+        var first = new MiddleTrimmedText { Text = "main" };
+        var second = new MiddleTrimmedText { Text = "dev" };
+        var panel = new ShrinkPanel { Spacing = 8, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left };
+        panel.Children.Add(first);
+        panel.Children.Add(second);
+        var host = new Window { Width = 400, Height = 80, Content = panel };
+        host.Show();
+        Pump(() => false, 50);
+        var before = first.Bounds.Width;
+        first.Text = "feature/redirect-cleanup";
+        second.Text = "worktree-two";
+        Pump(() => false, 50);
+        Check("a chip widens when its name gets longer", first.Bounds.Width > before * 2 && !first.IsTrimmed && !second.IsTrimmed);
+        first.Text = string.Concat(Enumerable.Repeat("feature/a-very-long-branch-name-", 4));
+        Pump(() => false, 50);
+        Check("the longer name narrows first when the row is too narrow", first.IsTrimmed && !second.IsTrimmed &&
+            first.Bounds.Width + second.Bounds.Width + 8 <= 400);
+        first.Text = "main";
+        Pump(() => false, 50);
+        Check("a chip returns to its short name's width", Math.Abs(first.Bounds.Width - before) < 1 && !second.IsTrimmed);
+        host.Close();
+    }
+
+    /// <summary>Neither the worktree chip nor the branch chip trims its name (the window is wide enough for both).</summary>
+    private static bool ChipsShowFullNames(MainWindow window) =>
+        window.TitleBar.FindControl<ShrinkPanel>("Chips") is { } chips &&
+        chips.GetVisualDescendants().OfType<MiddleTrimmedText>().ToList() is { Count: 2 } names &&
+        names.All(name => !name.IsTrimmed && name.Bounds.Width > 0);
 
     private static void Press(Window window, Key key, RawInputModifiers modifiers = RawInputModifiers.None)
     {

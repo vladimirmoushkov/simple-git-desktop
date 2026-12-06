@@ -20,7 +20,7 @@ The previous Windows-only release, R32, is kept for comparison in `artifacts/qa-
 
 1. The title holds the repository, worktree and branch selectors. Each opens a searchable list with its **New**, **Add**, **Clone** and **Delete** actions. Drag the empty part of the title to move the window.
 2. The sync button shows the next useful action (Fetch, Pull or Push) with the commit counts. Its chevron opens the other actions, including **Rewrite remote branch**. Progress and **Cancel** appear in the status row.
-3. **Changes** lists unstaged and staged files. Select a file to see its diff; stage, unstage and discard from the row buttons, the context menu or the keyboard. **F5** refreshes.
+3. **Changes** lists unstaged and staged files. Select a file to see its diff; stage and unstage from the row buttons, the context menu or the keyboard. **F5** refreshes.
 4. The diff has unified, side-by-side and stacked layouts, syntax colors, word-level marks inside changed lines, a whitespace toggle, and linked scrolling on both axes. Shift plus the mouse wheel scrolls sideways.
 5. **History** shows commits with the ones not yet pushed marked. Search by commit ID or message, filter the changed files, and compare a merge with any of its parents. Undo the newest commit or squash consecutive commits from the list.
 6. **Settings** holds the theme, commit identities, Git and editor choices, and per-repository remotes and sign-in (Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink with Pageant).

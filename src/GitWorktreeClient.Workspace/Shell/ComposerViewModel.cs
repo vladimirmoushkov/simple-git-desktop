@@ -126,6 +126,11 @@ public sealed class ComposerViewModel : ObservableObject
     };
 
     /// <summary>Stores <paramref name="text"/> as the draft of another checkout (the checkout changed meanwhile).</summary>
+    /// <summary>A draft is waiting for the checkout <paramref name="key"/> (the box, or the stored draft of another checkout).</summary>
+    internal bool HasDraft(string key) => _draftKey != null && PathKeys.Same(key, _draftKey)
+        ? !string.IsNullOrWhiteSpace(_message)
+        : !string.IsNullOrWhiteSpace(Drafts.Get(key));
+
     internal void StoreDraft(string key, string text, bool onlyIfEmpty)
     {
         if (_draftKey != null && PathKeys.Same(key, _draftKey))

@@ -179,7 +179,8 @@ public static class HistoryActions
             return;
         var branch = session.Status.Branch!;
         var commit = item.Commit;
-        if (!await shell.Dialogs.ShowAsync(new UndoCommitDialog(commit, branch)).ConfigureAwait(true))
+        if (!await shell.Dialogs.ShowAsync(new UndoCommitDialog(commit, branch,
+                keepsDraft: shell.Composer.HasDraft(session.Location.GitDirectory))).ConfigureAwait(true))
             return;
         // Re-check after the dialog: the checkout may have moved meanwhile (Core checks again under its write lock).
         if (shell.Workspace.Session is not { } current || current.Location != session.Location || current.Status.Head != commit.Id ||

@@ -61,11 +61,16 @@ public sealed record SquashedCommit(string ShortId, string Subject);
 public sealed class UndoCommitDialog : DialogViewModel
 {
     /// <param name="explanation">Where the changes go when the caller knows it (the composer knows the index); else the general rule.</param>
-    public UndoCommitDialog(Commit commit, string branch, string? explanation = null) : base("Undo the latest commit?")
+    /// <param name="keepsDraft">
+    /// A draft is in the commit message box: it stays and the undone commit's message is not restored (PARITY §6), so the
+    /// dialog says that instead of promising the message back.
+    /// </param>
+    public UndoCommitDialog(Commit commit, string branch, string? explanation = null, bool keepsDraft = false) : base("Undo the latest commit?")
     {
         Commit = commit;
         Branch = branch;
         _explanation = explanation;
+        KeepsDraft = keepsDraft;
         Subtitle = $"{branch} moves back to the commit before it.";
         PrimaryText = "Undo commit";
         IsDestructive = true;
@@ -77,7 +82,14 @@ public sealed class UndoCommitDialog : DialogViewModel
 
     private readonly string? _explanation;
 
-    public string Explanation => _explanation ??
+    public bool KeepsDraft { get; }
+
+    /// <summary>What happens to the undone commit's message, by whether a draft is in the box when the dialog opens.</summary>
+    public static string MessageLine(bool keepsDraft) => keepsDraft
+        ? "The draft in the commit message box stays; the undone commit's message is not restored."
+        : "The message goes back to the commit message box.";
+
+    public string Explanation => (_explanation ??
         "The changes stay in this checkout. Git keeps them staged when the index already contains staged changes; " +
-        "otherwise they become unstaged changes. The message goes back to the commit message box.";
+        "otherwise they become unstaged changes.") + " " + MessageLine(KeepsDraft);
 }

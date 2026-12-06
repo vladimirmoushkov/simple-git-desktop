@@ -360,12 +360,41 @@ public sealed class ChangesGitTests : IAsyncLifetime
         Assert.Equal("b.txt", await app.Get(() => app.Changes.Selected?.Path));
     }
 
-    private static async Task<bool> UndoAsync(ChangesHarness app)
+    [Fact]
+    public async Task The_undo_dialog_says_whether_the_message_comes_back_or_the_draft_stays()
+    {
+        var repo = TestGit.NewRepository(_root, "undo-draft", ("a.txt", "a\n"));
+        TestGit.Write(repo, "a.txt", "a changed\n");
+        TestGit.Run(repo, "commit", "-q", "-am", "Change a");
+        await using var app = await ChangesHarness.OpenAsync(repo, Settings);
+        await app.WaitAsync(() => app.Composer.PendingCommit?.Subject == "Change a");
+
+        // An empty box: the message goes back to it.
+        string? explanation = null;
+        Assert.True(await UndoAsync(app, dialog => explanation = dialog.Explanation));
+        Assert.EndsWith("The message goes back to the commit message box.", explanation, StringComparison.Ordinal);
+        Assert.Equal("Change a", await app.Get(() => app.Composer.Message));
+
+        // A draft in the box: it stays, and the dialog says the undone message is not restored (PARITY §6).
+        await app.Do(() => app.Composer.Message = "");
+        TestGit.Run(repo, "commit", "-q", "-am", "Change a again");
+        await app.Do(() => app.Shell.Workspace.Refresh());
+        await app.WaitAsync(() => app.Composer.PendingCommit?.Subject == "Change a again");
+        await app.Do(() => app.Composer.Message = "Work in progress");
+        Assert.True(await UndoAsync(app, dialog => explanation = dialog.Explanation));
+        Assert.EndsWith("The draft in the commit message box stays; the undone commit's message is not restored.", explanation,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("goes back", explanation, StringComparison.Ordinal);
+        Assert.Equal("Work in progress", await app.Get(() => app.Composer.Message));
+    }
+
+    private static async Task<bool> UndoAsync(ChangesHarness app, Action<UndoCommitDialog>? inspect = null)
     {
         var undo = await app.Get(() => app.Composer.Actions.UndoAsync());
         // The integration shares History's undo confirmation (same rules: destructive, Cancel default, the commit named).
         await app.WaitAsync(() => app.Shell.Dialogs.Current is UndoCommitDialog);
         var dialog = await app.Get(() => (UndoCommitDialog)app.Shell.Dialogs.Current!);
+        inspect?.Invoke(dialog);
         Assert.True(dialog.IsDestructive);
         Assert.Equal(DialogDefault.Cancel, dialog.Default);
         await app.Do(dialog.Accept);

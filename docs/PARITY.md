@@ -264,6 +264,7 @@ Paths are relative to `src/GitWorktreeClient.App/`. The `file:line` references p
 - It runs `UndoCommitWithPlacementAsync`, which returns the message and whether the changes are staged, and clears `_recentCommit`. If the checkout changed meanwhile, the undone message is stored as that checkout's draft, but only if no draft exists. `MainWindow.Revisions.cs:177-184`
 - After the undo:
   - The message box is filled with the undone message if it is empty.
+  - Portable frontend: the confirmation says which applies when it opens: with an empty box "The message goes back to the commit message box"; with a draft in the box "The draft in the commit message box stays; the undone commit's message is not restored." The rule itself is unchanged.
   - The app switches to Changes, refreshes without the worktree list, and selects the first row of the right list.
   - The footer reads "Commit undone · changes staged" or "… unstaged".
   - `MainWindow.Revisions.cs:185-196`

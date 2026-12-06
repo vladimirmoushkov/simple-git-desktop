@@ -24,7 +24,7 @@ case "$key" in
     [ -n "$wayland" ] && tools="$tools weston xwayland"
     # shellcheck disable=SC2086
     apt-get install -y -qq --no-install-recommends $tools >/dev/null
-    installed() { dpkg-query -W -f '${Package} ${Version}\n' "$@" 2>/dev/null; }
+    installed() { dpkg-query -W -f '${db:Status-Abbrev}${Package} ${Version}\n' "$@" 2>/dev/null | sed -n 's/^ii *//p'; }
     servers="xvfb weston xwayland" ;;
   fedora*)
     # shellcheck disable=SC2086

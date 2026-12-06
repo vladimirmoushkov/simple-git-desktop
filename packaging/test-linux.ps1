@@ -17,6 +17,9 @@ param(
     [string] $PowerShellSha256 = 'c89d9c682d2c403dfe726f3df948e359675235a5bd6fab535776de69729ca0cb'
 )
 $ErrorActionPreference = 'Stop'
+# Accept 'a,b' as well as @('a','b') (pwsh -File passes a comma list as one string).
+$Distros = @($Distros | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Wayland = @($Wayland | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $images = @{ 'ubuntu-24.04' = 'ubuntu:24.04'; 'debian-12' = 'debian:12'; 'fedora-42' = 'fedora:42' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Package = (Resolve-Path -LiteralPath $Package).Path

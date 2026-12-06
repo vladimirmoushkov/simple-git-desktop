@@ -1,0 +1,254 @@
+# Packaging
+
+Release packages of Git Worktree Client for Windows x64, Linux x64 and macOS on Apple silicon, built from one
+command. Everything here was produced and tested on 2026-12-06 from commit `13ea7da` (branch `packaging`) on a
+Windows 11 host (build 26300) with the .NET SDK 10.0.404 and Docker Desktop (Linux containers). No Mac was available.
+
+## Build
+
+```powershell
+pwsh packaging/build.ps1                          # all three into artifacts/packages/<version>/
+pwsh packaging/build.ps1 -Runtime linux-x64       # win-x64 | linux-x64 | osx-arm64 | all
+pwsh packaging/build.ps1 -Version 0.33.1          # default: <Version> in GitWorktreeClient.Desktop.csproj (0.33.0)
+```
+
+Needs PowerShell 7.4+, the .NET SDK from `global.json`, Git, and Docker (Linux containers) for the macOS signing
+step and the Linux archive check. The script builds the `gwc-packager:1` image on first use
+(`packaging/docker/packager.Dockerfile`: Debian 12, Info-ZIP, LLVM 14 `llvm-lipo`/`llvm-otool`, `file`, Python 3,
+and `rcodesign` 0.29.0 from apple-platform-rs, downloaded with a pinned SHA-256). On Linux or macOS,
+`-NoDocker` runs the same scripts natively when those tools are on PATH. Build the Windows package on Windows:
+the SDK writes the icon and the version resources into the apphost only there (the script warns otherwise).
+
+Per runtime the script:
+
+1. runs `dotnet publish -c Release -r <rid> --self-contained` with the chosen configuration (below), into
+   `artifacts/build/packaging/` (its own `--artifacts-path`, so it never mixes with a developer build);
+2. deletes debug symbols (`*.pdb`, `*.dbg`, `*.dSYM`; `libSkiaSharp.pdb` alone is 80 MB) and, on Linux, the LTTng
+   trace provider `libcoreclrtraceptprovider.so` (it links `liblttng-ust`, which desktops rarely have, so `ldd`
+   reports it missing; the runtime only tries to load it);
+3. renames the apphost to `GitWorktreeClient` / `GitWorktreeClient.exe`;
+4. lays out the package, writes the archive and `<package>.manifest.json`, and adds the package to `SHA256SUMS`.
+
+Archives are written in ordinal path order with every timestamp set to the commit time, so the file order is
+deterministic. A second win-x64 build of the same commit, an hour later, gave byte-identical files for all 233 published
+files (executable, composite image and assemblies included); only README.txt differed, because the tree then had
+uncommitted changes and the README says so. A byte-identical archive from a clean tree is expected but was not shown.
+
+**Name of the executable.** The assembly stays `GitWorktreeClient.Desktop`: XAML and C# address resources as
+`avares://GitWorktreeClient.Desktop/...`, so renaming the assembly would change application code. Only the apphost is
+renamed, after publishing; it finds `GitWorktreeClient.Desktop.dll` by the name embedded in it. The bench scripts in
+`src/GitWorktreeClient.Desktop/Bench/` take the executable path as a parameter and the `.dll` keeps its name, so they
+needed no change. On Linux the window's `WM_CLASS` is `"GitWorktreeClient", "GitWorktreeClient.Desktop"` (checked with
+`xprop`); the `.desktop` file's `StartupWMClass` is `GitWorktreeClient.Desktop`.
+
+**Project file edits** (`src/GitWorktreeClient.Desktop/GitWorktreeClient.Desktop.csproj`, all additive):
+`<Version>0.33.0</Version>`; `<AssemblyTitle>Git Worktree Client</AssemblyTitle>` (the Windows file description);
+`<PublishReadyToRunComposite>` defaulting to `true` next to the existing self-contained `PublishReadyToRun` default.
+The icon (`ApplicationIcon`), the symbol removal target and `TieredPGO` were already there.
+
+## Manifest
+
+`GitWorktreeClient-<version>-<rid>.manifest.json`, next to each package (schema `gwc-package-manifest/1`):
+product, version, runtime, commit (and whether the tree had uncommitted changes), commit and build time, build host,
+SDK, .NET runtime and Avalonia versions, publish properties, executable path, package file/size/SHA-256, file count,
+unpacked size, and one line per archived file `{"path","size","sha256","mode"}` (mode for the tar.gz and the macOS
+zip). Windows packages also record the version resources read back from the executable; Linux the glibc floor;
+macOS the bundle identifier and the signature type. One file per line lets the shell smoke test read it without a
+JSON parser.
+
+## Packages (0.33.0)
+
+| Package | Size | Files | Unpacked | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| `GitWorktreeClient-0.33.0-win-x64.zip` | 66.8 MB | 234 | 166.9 MB | `cc12042c59f089c78caa71590c249e53a8b00f1028f283171b031288cd51d9cb` |
+| `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | 65.1 MB | 244 | 163.7 MB | `3e709080a94d496c4c93bc01b30b211b977e247b0dff6bdb7a62b4a8e1ef574a` |
+| `GitWorktreeClient-0.33.0-osx-arm64.zip` | 59.0 MB | 449 entries | 175.8 MB | `a5ed90f10b6d16a004e17189e88cf1ddba13f484e94157251778f872fdfff860` |
+
+All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
+
+**Windows** (`GitWorktreeClient-0.33.0-win-x64/`): the publish folder with `GitWorktreeClient.exe` (app icon; product
+"Git Worktree Client", file description "Git Worktree Client", file version 0.33.0.0, product version
+`0.33.0+<commit>`), `licenses/` and `README.txt` (requirements: Windows 10/11 x64 and Git for Windows; how to run; the
+SmartScreen prompt for the unsigned executable; settings in `%LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json`
+with a one-time read-only import of R32's `settings.json`; R32 can stay installed and run at the same time).
+
+**Linux** (`GitWorktreeClient-0.33.0-linux-x64/`): `app/` (publish folder, `app/GitWorktreeClient`),
+`git-worktree-client` (launcher, works through symlinks), `share/applications/git-worktree-client.desktop`,
+`share/icons/hicolor/{16,24,32,48,64,96,128,256}x…/apps/git-worktree-client.png` (the PNG images inside the existing
+`GitWorktreeClient.ico`, not rescaled), `install.sh`/`uninstall.sh` and `README.txt`. Modes are set in the archive:
+owner 0:0, directories, the launcher, the scripts and every ELF file 0755, everything else 0644 (checked with GNU tar
+by `packaging/linux/check-archive.sh` on every build). glibc floor 2.27 (highest `GLIBC_` symbol version of any ELF
+file). Runtime packages (`packaging/linux/runtime-packages.txt`, also printed into the README):
+
+| Distribution | Packages |
+| --- | --- |
+| Ubuntu 24.04 | `git libicu74 libssl3t64 libfontconfig1 libx11-6 libice6 libsm6 libxext6 libxi6 libxrandr2 libxcursor1` |
+| Debian 12 | `git libicu72 libssl3 libfontconfig1 libx11-6 libice6 libsm6 libxext6 libxi6 libxrandr2 libxcursor1` |
+| Fedora 42 | `git-core libicu openssl-libs fontconfig libX11 libICE libSM libXext libXi libXrandr libXcursor` |
+
+`install.sh` installs for the current user only: the app into `~/.local/share/git-worktree-client` (or
+`$XDG_DATA_HOME`), the menu entry with an absolute `Exec`, the icons, and a `~/.local/bin/git-worktree-client` symlink;
+it records what it wrote in `.install-manifest`, refuses to overwrite anything it did not create, and upgrades in
+place. `uninstall.sh` removes exactly the recorded paths and keeps the settings (`~/.config/GitWorktreeClient`).
+
+**macOS** (`GitWorktreeClient-0.33.0-osx-arm64/`): `Git Worktree Client.app` and `README.txt` (requirements, the
+exact first-run steps for an un-notarized download, settings location, and that this build was never started on a
+Mac). The bundle:
+
+- `Contents/Info.plist`: `CFBundleIdentifier` `org.gitworktreeclient.GitWorktreeClient` (a placeholder until there is
+  a publisher domain; `-BundleId` changes it), `CFBundleShortVersionString`/`CFBundleVersion` 0.33.0,
+  `CFBundleExecutable` `GitWorktreeClient`, `CFBundleIconFile`, `NSHighResolutionCapable` true,
+  `LSMinimumSystemVersion` 14.0, `LSArchitecturePriority` arm64, no document or URL types; plus `Contents/PkgInfo`.
+- `Contents/Resources/GitWorktreeClient.icns`, written by the build from the `.ico`'s PNG images (icp4, ic11, icp5,
+  ic12, icp6, ic07, ic13, ic08: 16–256 px and their @2x forms; there is no 512/1024 px source image).
+- `Contents/MacOS/`: the 20 Mach-O files (apphost, `createdump`, runtime and native libraries). Three NuGet dylibs were
+  universal (x86_64 + arm64): `libAvaloniaNative`, `libHarfBuzzSharp`, `libSkiaSharp`; they are thinned to arm64. Every
+  Mach-O is checked arm64-only with `llvm-lipo -archs` and `file`.
+- `Contents/Resources/app/`: the 212 non-code files (.NET assemblies, the composite image, `.json`, licenses), each
+  reached through a relative symlink in `Contents/MacOS/`. `MacOS/` is a nested-code location in Apple's sealing rules;
+  rcodesign refuses to seal data files there ("we do not know how to handle this scenario"), and Apple's codesign
+  would sign them through extended attributes that a zip drops. With the symlinks the runtime still finds everything
+  next to the executable.
+- `LSMinimumSystemVersion` is the highest `minos` of all Mach-O files (`libgit2` 14.0; the .NET runtime 12.0, Skia 11.0).
+
+Signing: `rcodesign sign` ad-hoc (no certificate, no hardened runtime on the main executable, no entitlements), which
+signs every Mach-O and then the bundle (`_CodeSignature/CodeResources`, the main executable's code directory). Not
+notarized. `rcodesign verify` cannot check ad-hoc signatures (it fails on the empty CMS blob and warns that it is
+unreliable), so `packaging/macos/check-seal.py` verifies what macOS checks statically: every code-page hash of every
+Mach-O's SHA-256 code directory, the ad-hoc flag, the main executable's digests of `Info.plist` and `CodeResources`,
+every resource hash, every symlink, and the cdhash of every nested Mach-O recorded in `CodeResources`; `rcodesign
+print-signature-info` must also parse the main executable. The zip is made with Info-ZIP (`zip -X -y`, Unix modes and
+symlinks kept), then unzipped into a fresh folder and verified again. The report is written next to the package
+(`*.verify.txt`).
+
+## Publish configuration
+
+**Chosen: self-contained ReadyToRun composite** (framework and app compiled into one composite image), tiered
+compilation and TieredPGO left on. It starts about 340–390 ms faster than plain ReadyToRun on Windows and costs
+30 MB unpacked (166.9 MB vs 136.6 MB for win-x64).
+
+Method: published win-x64 candidates; each had to pass `--selfcheck --area all` from its published folder before it
+was measured. Paired, interleaved A-B-B-A runs with `gwc-bench run --abba` on the private-desktop runner
+(`GWC_COMPOSITION=redirection`, `--hook none`), 16 rounds (32 processes) per pair, on a medium fixture generated for
+this work (`gwc-bench fixture --tier medium`, 20,000 commits, 5,000 paths) outside the shared fixtures.
+"B−A" is the median over rounds of the per-round difference; "best" is best of 16. Other-process CPU load was 35–87 %
+of all logical CPUs during every run, so medians and best-of-n are what to read, not p95.
+
+| Candidate B vs A | selfcheck | unpacked | `startup.usable` median A / B (ms) | **B−A** | rounds B faster | best A / B (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ReadyToRun **composite** vs ReadyToRun | pass | 166.9 MB | 1,303 / 941 | **−393** | 12/16 | 1,100 / 734 |
+| the same, `history` scenario run | | | 1,293 / 954 | **−343** | 15/16 | 1,087 / 730 |
+| ReadyToRun + `TieredPGO=false` vs ReadyToRun | pass | 136.6 MB | 1,196 / 1,154 | −91 | 10/16 | 991 / 882 |
+| ReadyToRun + `TieredCompilation=false` vs ReadyToRun | pass | 136.6 MB | 1,105 / 1,396 | **+227** | 3/16 | 967 / 1,144 |
+| composite + `TieredPGO=false` vs composite | pass | 166.9 MB | 828 / 818 | −22 | 8/16 | 654 / 632 |
+| the same, `history` scenario run | | | 1,045 / 1,082 | +31 | 5/16 | 782 / 711 |
+| trimmed (`PublishTrimmed`, ReadyToRun) | **fail** | 78.7 MB | not measured | | | |
+
+- `startup.window` and `startup.firstDiff` move with `startup.usable` (composite: window −308 ms, first diff −344 ms).
+- Interactions do not get slower with composite (`history` scenario, B−A medians): History enter ack −4.1 ms
+  (12/16 faster), first row −7.1, diff −4.4, back to Changes −1.0, re-enter −0.9.
+- TieredPGO off gains ~90 ms over plain ReadyToRun but nothing consistent on top of composite (8/16 and 5/16 rounds),
+  and it gives up profile-guided steady-state code, so it stays on.
+- Trimming is not eligible: the trimmer reports 10 IL2026 sites (reflection-based `System.Text.Json` in
+  `AppSettings`, `DraftStore` and `GitLocations`; reflection bindings in `Input/CommandBinder`; `AvaloniaXamlLoader`
+  in `Shots/ShotRunner`), and every self-check area crashes at start with "Reflection-based serialization has been
+  disabled for this application" (trimmed apps turn it off). It would need source-generated JSON contexts and
+  compiled bindings in application code. The prototype's zero-warning 56 MB trimmed build predates that code.
+- Native AOT was not tried (the prototype could not link it here: no C++ linker).
+
+Raw results: `artifacts/bench/{startup,cold-launch,history}/<A>-vs-<B>/` with `compare-paired.md` (made by
+`src/GitWorktreeClient.Desktop/Bench/Compare-Paired.ps1`).
+
+The same configuration is used for Linux and macOS. On Linux it was exercised in the tests below; on macOS the
+composite image was never loaded (no Mac). If it misbehaves there, `-p:PublishReadyToRunComposite=false` in
+`$PublishProperties` of `build.ps1` falls back to plain ReadyToRun.
+
+## Tests
+
+### Smoke tests (reusable on the exact packages)
+
+```powershell
+pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-win-x64.zip
+sh   packaging/smoke-linux.sh    GitWorktreeClient-0.33.0-linux-x64.tar.gz [--display xvfb|weston|existing] [--render software] [--quick]
+pwsh packaging/test-linux.ps1    artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-linux-x64.tar.gz [-Distros ...] [-Wayland ...]
+```
+
+Both smoke tests: package SHA-256 and size against the manifest; unpack into a fresh folder; every file's size and
+SHA-256 (and mode on Linux) against the manifest, no extra files; `--selfcheck --area all` from the unpacked files; a
+`--shots --area shell` render on a disposable fixture repository; one bench scenario (`cold-launch`) whose trace must
+reach `usable` and `end` with exit code 0. Windows also checks the version resources and the icon, and runs the
+bench on a private desktop (`Bench/Run-PrivateDesktop.ps1`, `GWC_COMPOSITION=redirection`). Linux also runs `ldd` on
+every ELF file (fails on "not found"), starts the display server itself and starts the app through the launcher, and
+records which OpenGL libraries the app maps. Exit code non-zero on any failure; the working folder is kept on failure.
+The self-checks make their fixture with `Shots/New-ChangesFixture.ps1`, which is not part of the package (the
+project does not publish it): the smoke tests copy it next to the executable after the manifest check and remove it
+afterwards, and they need `pwsh` and `git` on PATH. `test-linux.ps1` runs the Linux smoke test in clean containers
+with only the README's runtime packages plus test tools, then `install.sh`/`uninstall.sh` as an unprivileged user.
+
+### Record
+
+Packages from commit `13ea7da` unless noted (the test scripts got better failure output afterwards; the packages did not change). "Pre-commit build" is the same application code and configuration built
+an hour earlier from the uncommitted packaging tree (different archive hashes, `.desktop` `Version=1.5`).
+
+**Windows 11 Pro build 26300 (x64), Git 2.46.2.windows.1**, `smoke-windows.ps1` on the final zip:
+
+| Step | Run 1 | Run 2 |
+| --- | --- | --- |
+| package and 234 file hashes against the manifest, no extra files | pass | pass |
+| version resources (`Git Worktree Client`, 0.33.0.0, `0.33.0+13ea7da…`) and icon | pass | pass |
+| `--selfcheck --area all` | **fail**: shell "shortcuts are suspended behind a dialog" (header, changes, settings pass) | pass (72 s) |
+| `--shots --area shell` | pass, 108 PNG | pass, 108 PNG |
+| `cold-launch` on a private desktop, `GWC_COMPOSITION=redirection` | pass | pass |
+
+The run 1 failure did not repeat: the shell area passed 4 of 4 reruns from the same unpacked folder, and the pre-commit
+build passed every step. Before packaging, every eligible publish candidate also passed `--selfcheck --area all` once.
+
+**Linux** in Docker Desktop (WSL 2 kernel 6.18, x86_64, no GPU), `test-linux.ps1`: only the runtime packages above plus
+test tools (Xvfb, weston/Xwayland, procps, file, libXtst for the bench input injector, desktop-file-utils, glxinfo,
+PowerShell 7.7.0 for the fixture script). libGL came in with Xvfb on every distribution.
+
+| | Ubuntu 24.04.5 LTS | Debian 12 (bookworm) | Fedora 42 |
+| --- | --- | --- | --- |
+| glibc / Git | 2.39 / 2.43.0 | 2.36 / 2.39.5 | 2.41 / 2.54.0 |
+| X servers exercised | Xvfb 21.1.12; weston 13.0.0 headless + Xwayland 23.2.6 | Xvfb 21.1.7 | Xvfb 21.1.22; weston 14.0.1 headless + Xwayland 24.1.11 |
+| Rendering, default | GLX on Mesa llvmpipe (LLVM 20.1.2): CPU | GLX on Mesa llvmpipe (LLVM 15.0.6, `swrast_dri`): CPU | GLX on Mesa llvmpipe (LLVM 20.1.8): CPU |
+| Rendering, `GWC_RENDER=software` | Skia software, no GL library mapped | same | same |
+| hashes, modes, no extra files; `ldd` on 19 ELF files | pass in every run | pass in every run | pass in every run |
+| `--selfcheck --area all` (3 rounds) | pass; fail (changes, crash); fail (changes, context menu) | pass; fail (area not recorded: the round 2 script did not print it); fail (changes, crash) | pass ×3 |
+| `--shots --area shell` | pass, 108 PNG | pass | pass |
+| `cold-launch` through the launcher | pass on Xvfb, Xvfb software, weston/Xwayland | pass on Xvfb, Xvfb software | pass on Xvfb, Xvfb software, weston/Xwayland |
+| `install.sh`, `desktop-file-validate`, installed command, upgrade, `uninstall.sh` | pass | pass (after `Version=1.4`; Debian 12 rejects 1.5) | pass |
+
+Round 1 was the pre-commit build (Ubuntu also ran weston/Xwayland then); rounds 2 and 3 the final package.
+
+**The self-check failures are in the application, not in the packaging.** The changes area fails intermittently in two
+ways: "the context menu opens with the exact count", and a crash (exit 134): `DiffView.RenderCore` calls
+`ComparisonPane.UpdatePosition()`, which sets a `TextBlock` property during the render pass, and Avalonia throws
+`InvalidOperationException: Visual was invalidated during the render pass`. That code runs in normal use too, so users
+can hit the crash. To rule out the composite image, the changes self-check ran alternately from the package and from a
+plain ReadyToRun publish in Ubuntu containers: composite 1 of 12 failed vs plain 0 of 12 one at a time, then
+10 of 30 vs 9 of 30 in two containers at once (crashes 4 vs 2). Both configurations fail at the same rate under load. The
+smoke tests stay strict: a crash is a real failure, so the QA runs should expect these intermittent failures until the
+application is fixed.
+
+**macOS:** static verification only, on Linux in the packager image, during every build (`*.verify.txt`): 20 Mach-O
+files, arm64-only (3 thinned from universal), minos 11.0–14.0; Info.plist values above; every code-page hash recomputed;
+the seal covers 213 resource files, 19 nested Mach-O files (cdhash) and 212 symlinks with 0 problems; the zip keeps
+`-rwxr-xr-x` on the executable and all 212 symlinks; the unzipped copy verifies the same.
+
+## Untested
+
+- **macOS: nothing was run.** The bundle was built and statically verified on Linux only. Untested: that it starts;
+  Gatekeeper's reaction to the ad-hoc signature and to the symlinked layout (both first-run paths in the README);
+  Apple's `codesign --verify --deep --strict` and `spctl`; the composite ReadyToRun image on macOS; the 14.0 minimum
+  (derived from `minos`, never tried on 14); rendering, input, the window chrome (traffic lights) and Git discovery.
+- **Windows:** only Windows 11 (build 26300) on this machine; Windows 10 untested. The app's default presentation
+  (DirectComposition) on a real, composed desktop was not exercised: every run here used a private desktop with
+  `GWC_COMPOSITION=redirection`, as the brief requires. SmartScreen behaviour for the unsigned download and the
+  R32-to-0.33 settings import on a real profile were not exercised by these tests.
+- **Linux:** GPU rendering (containers have no GPU: only Mesa llvmpipe or Skia's software renderer ran); real desktop
+  sessions (GNOME, KDE: menu entry and icon display, `StartupWMClass` matching); a native Wayland client (the app has
+  only an X11 backend; Wayland was exercised through Xwayland under weston's headless backend); distributions other than
+  the three tested; the glibc 2.27 floor on an actually old distribution.
+- Byte-for-byte reproducibility of the Linux and macOS packages (only win-x64 was rebuilt and compared).
+- The one bench run inside the smoke tests is a functional check, not a measurement.

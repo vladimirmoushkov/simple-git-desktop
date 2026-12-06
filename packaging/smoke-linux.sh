@@ -128,7 +128,12 @@ start=$(date +%s)
 if (cd "$work" && TMPDIR="$work" timeout 1800 "$app/GitWorktreeClient" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
   pass "--selfcheck --area all ($(( $(date +%s) - start )) s): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s; ", $2, $1}')"
 else
-  fail "--selfcheck --area all (exit $?):"; grep -E '^(FAIL|=== )' "$work/selfcheck.log" | head -n 20 | sed 's/^/  /'; tail -n 15 "$work/selfcheck.log" | sed 's/^/  | /'
+  fail "--selfcheck --area all (exit $?): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s %s %s; ", $2, $1, $3, $4}')"
+  # Each failing area's own output: its FAIL lines and any unhandled exception.
+  for area in $(grep -E '^FAIL  [a-z]+ +exit' "$work/selfcheck.log" | awk '{print $2}'); do
+    awk -v a="=== $area ===" '$0 == a {on = 1; next} /^=== / {on = 0} on' "$work/selfcheck.log" |
+      grep -vE '^PASS' | head -n 40 | sed "s/^/  $area | /"
+  done
 fi
 rm -rf "$app/Shots"
 fi

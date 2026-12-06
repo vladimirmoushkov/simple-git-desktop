@@ -61,8 +61,16 @@ public sealed class StatusViewModel : ObservableObject
     public bool IsBusy => _mode == StatusMode.Busy;
     public bool IsError => _mode == StatusMode.Error;
 
-    /// <summary>Idle text: a notice ("Cancelled"), the checkout path, or a prompt when nothing is open.</summary>
-    public string IdleText => _tracker.Notice ?? _workspace.Session?.CheckoutPath ?? "No repository is open";
+    /// <summary>
+    /// Idle text: a notice ("Cancelled"); during a merge, rebase, cherry-pick or revert "{Operation}. Continue in
+    /// Terminal." (R32, PARITY §5); else the checkout path, or a prompt when nothing is open.
+    /// </summary>
+    public string IdleText => _tracker.Notice ?? _workspace.Session switch
+    {
+        { Status.Operation: { } operation } => $"{operation}. Continue in Terminal.",
+        { } session => session.CheckoutPath,
+        null => "No repository is open"
+    };
 
     public string BusyText => _observed?.Text ?? "";
     public bool HasProgress => _observed?.Progress != null;

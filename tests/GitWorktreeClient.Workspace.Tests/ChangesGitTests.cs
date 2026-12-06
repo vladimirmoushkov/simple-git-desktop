@@ -133,6 +133,8 @@ public sealed class ChangesGitTests : IAsyncLifetime
         Assert.Empty(await app.Get(() => app.Changes.Staged.ToArray()));
         await app.Do(() => app.Composer.Message = "Merge other");
         Assert.Equal("Resolve the conflicts before committing", await app.Get(() => app.Composer.CommitBlockedReason));
+        // The status row says what is in progress, as R32 did (PARITY §5).
+        await app.WaitAsync(() => app.Shell.Status.IdleText == "Merge in progress. Continue in Terminal.");
 
         TestGit.Write(repo, "shared.txt", "resolved\n");
         Assert.True(await app.DoAsync(() => app.Composer.Actions.StageAsync([conflict])));

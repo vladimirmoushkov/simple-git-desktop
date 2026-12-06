@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.4
+Name=Git Worktree Client
+GenericName=Git Client
+Comment=Review changes, history and worktrees of Git repositories
+Exec=git-worktree-client %f
+TryExec=git-worktree-client
+Icon=git-worktree-client
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;worktree;diff;commit;branch;
+StartupNotify=true
+StartupWMClass={{WMCLASS}}

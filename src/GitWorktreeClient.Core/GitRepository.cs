@@ -336,9 +336,10 @@ public sealed partial class GitRepository
         MutateAsync(repository, ["worktree", "unlock", "--", LinkedPath(worktree)]);
 
     public Task RemoveWorktreeAsync(RepositoryLocation repository, Worktree worktree) =>
-        RelocateWorktreeAsync(repository, worktree, ["worktree", "remove", "--", LinkedPath(worktree)]);
+        RelocateWorktreeAsync(repository, worktree, ["worktree", "remove", "--", LinkedPath(worktree)], removes: true);
 
-    private Task RelocateWorktreeAsync(RepositoryLocation repository, Worktree worktree, IReadOnlyList<string> args) =>
+    private Task RelocateWorktreeAsync(RepositoryLocation repository, Worktree worktree, IReadOnlyList<string> args,
+        bool removes = false) =>
         InWriteLockAsync(repository, async () =>
         {
             var directory = repository.CommandDirectory;
@@ -350,8 +351,42 @@ public sealed partial class GitRepository
                                 !candidate.IsPrunable && Directory.Exists(candidate.Path))?.Path
                             ?? throw new GitException("Open another checkout before moving or removing this worktree.", -1);
             }
-            await RunMutationAsync(directory, args, false, false).ConfigureAwait(false);
+            try
+            {
+                await RunMutationAsync(directory, args, false, false).ConfigureAwait(false);
+            }
+            catch (GitException) when (removes && !Directory.Exists(worktree.Path))
+            {
+                // Git deletes the working folder first and the worktree's entry under .git/worktrees second. On
+                // Windows the second step fails ("failed to delete …: Permission denied") while a read that was
+                // running when the write began still has a file of that entry open. The folder is gone, so the
+                // removal cannot be undone: it is finished here instead of leaving a half-removed worktree.
+                if (!await FinishWorktreeRemovalAsync(repository, directory, worktree).ConfigureAwait(false))
+                    throw;
+            }
         });
+
+    /// <summary>
+    /// Finishes a removal whose working folder is already deleted: prunes the worktree's entry, again after a short
+    /// wait while a reader still holds it (at most about two seconds). True once Git no longer lists the worktree.
+    /// </summary>
+    private async Task<bool> FinishWorktreeRemovalAsync(RepositoryLocation repository, string directory, Worktree worktree)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            if (attempt > 0)
+                await Task.Delay(200).ConfigureAwait(false);
+            ReleaseReaders(repository);
+            // Prune reports a folder it cannot delete on standard error and still exits 0: the list decides.
+            await _git.RunAsync(directory, ["worktree", "prune"], CancellationToken.None, readOnly: false).ConfigureAwait(false);
+            var listed = await _git.RunAsync(directory, ["worktree", "list", "--porcelain", "-z"], CancellationToken.None).ConfigureAwait(false);
+            if (listed.ExitCode == 0 && !listed.Output.Split('\0').Any(entry => entry.StartsWith("worktree ", StringComparison.Ordinal) &&
+                    string.Equals(Path.GetFullPath(entry[9..]), Path.GetFullPath(worktree.Path), comparison)))
+                return true;
+        }
+        return false;
+    }
 
     public PagedStream<Commit> OpenHistory(RepositoryLocation repository, string tip, int pageSize = HistoryPageSize,
         string? search = null) => new(token => StreamHistoryAsync(repository, tip, search, token), pageSize);

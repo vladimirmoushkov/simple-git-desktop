@@ -96,6 +96,27 @@ public sealed class HelperTests
         Assert.False(Directory.Exists(linked));
     }
 
+    [Fact]
+    public async Task Removing_a_worktree_finishes_while_a_reader_still_holds_its_entry()
+    {
+        using var sandbox = new Sandbox();
+        var repo = sandbox.Init();
+        sandbox.Write(repo, "a.txt", "a\n");
+        sandbox.Commit(repo);
+        using var core = await TestEnvironment.CoreAsync();
+        var location = await core.OpenAsync(repo);
+        var linked = sandbox.Path("held");
+        await core.AddWorktreeAsync(location, linked, "held", "main");
+        var worktree = (await core.ListWorktreesAsync(location)).Single(item => item.Branch == "held");
+        // A reader with a file of the worktree's entry open. Windows refuses to delete the entry until it closes, so
+        // Git removes the working folder and then fails; the removal is finished once the reader is done.
+        var reader = new FileStream(Path.Combine(repo, ".git", "worktrees", "held", "HEAD"), FileMode.Open, FileAccess.Read, FileShare.Read);
+        _ = Task.Delay(600).ContinueWith(_ => reader.Dispose(), TaskScheduler.Default);
+        await core.RemoveWorktreeAsync(location, worktree);
+        Assert.False(Directory.Exists(linked));
+        Assert.DoesNotContain(await core.ListWorktreesAsync(location), item => item.Branch == "held");
+    }
+
     private static int CountHelpers() => HelperRegistryCount();
 
     private static int HelperRegistryCount() => HelperRegistry.Count;

@@ -239,7 +239,10 @@ internal sealed class HeaderHarness : IDisposable
     public void WaitForCheckout(string path)
     {
         Assert.True(Ui.RunUntil(() => Shell.Workspace.Session is { } session && PathKeys.Same(session.CheckoutPath, Path.GetFullPath(path)) &&
-            Title.Remotes != null && !Shell.Operations.IsBusy), $"{path} did not open: {Shell.Operations.Error?.Details}");
+            Title.Remotes != null && !Shell.Operations.IsBusy),
+            $"{path} did not open: {Shell.Operations.Error?.Details}; session {Shell.Workspace.Session?.CheckoutPath ?? "none"}; " +
+            $"opening {Shell.Workspace.IsOpening}; remotes read {Title.Remotes != null}; " +
+            $"running: {string.Join(" | ", Shell.Operations.Running.Select(operation => operation.Text))}");
     }
 
     /// <summary>Waits for the background work started by a write (refresh, list reads) to finish.</summary>

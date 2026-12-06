@@ -58,6 +58,10 @@ internal static class ChangesSelfCheck
             window.Shell.Start(repository);
             Pump(() => window.Controller.Session != null, 30_000);
             Check("workspace opens", window.Controller.Session != null);
+            var splitters = window.GetVisualDescendants().OfType<GridSplitter>().ToList();
+            Check("every splitter is named for what it resizes, not “GridSplitter” (QA Linux obs)", splitters.Count >= 2 &&
+                splitters.All(splitter => AccessibilityProbe.NameOf(splitter) is { Length: > 0 } name && name != "GridSplitter" &&
+                                          name.StartsWith("Resize the ", StringComparison.Ordinal)));
             if (window.Controller.Session == null)
                 return 1;
             var shell = window.Shell;

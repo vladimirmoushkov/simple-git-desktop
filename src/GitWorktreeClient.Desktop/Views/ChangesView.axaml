@@ -101,7 +101,8 @@
       </DockPanel>
 
       <GridSplitter Name="Splitter" Grid.Row="1" Classes="sections" ResizeDirection="Rows" Focusable="False"
-                    ToolTip.Tip="Drag to resize the Unstaged and Staged sections" />
+                    ToolTip.Tip="Drag to resize the Unstaged and Staged sections"
+                    AutomationProperties.Name="Resize the Unstaged and Staged sections" />
 
       <!-- Staged -->
       <DockPanel Name="StagedSection" Grid.Row="2" IsVisible="{Binding HasStaged}">

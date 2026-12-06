@@ -84,10 +84,13 @@ public sealed class LaunchPlanner(ISystemProbe probe)
                 return LaunchPlan.Single(new LaunchStep("/usr/bin/open", ["-R", item]), "Finder could not be started.");
             default:
                 var steps = new List<LaunchStep>();
+                // --print-reply waits for the answer, so the exit code says whether a file manager showed the item; without
+                // it dbus-send exits 0 as soon as the call is sent, even when no file manager is running (QA Linux D9),
+                // and the fallbacks and the failure message were never reached.
                 if (OsPaths.FindOnPath(probe, "dbus-send") is { } dbus)
                     steps.Add(new LaunchStep(dbus,
                     [
-                        "--session", "--dest=org.freedesktop.FileManager1", "--type=method_call",
+                        "--session", "--print-reply", "--reply-timeout=2000", "--dest=org.freedesktop.FileManager1", "--type=method_call",
                         "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
                         $"array:string:{FileUri(item)}", "string:"
                     ], Mode: LaunchMode.StartAndCheck));

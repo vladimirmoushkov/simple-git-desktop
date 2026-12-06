@@ -355,6 +355,13 @@ public sealed class LaunchPlannerTests
         Assert.Contains("array:string:file:///home/alex/my%20dev/a%23b.cs", reveal[0].Arguments);
         Assert.Contains("org.freedesktop.FileManager1.ShowItems", reveal[0].Arguments);
         Assert.Equal("/usr/bin/xdg-open /home/alex/my dev", reveal[1].ToString());
+        // The DBus call waits for the reply, so a missing file manager fails the step instead of passing silently.
+        Assert.Contains("--print-reply", reveal[0].Arguments);
+
+        // No file manager service and no xdg-open: reveal says what "Open the checkout folder" says (QA Linux D9).
+        var noXdg = Planner(new FakeProbe(OsFamily.Linux, ["/usr/bin/dbus-send"], environment: new() { ["PATH"] = "/usr/bin" }));
+        Assert.Equal(noXdg.OpenFolder("/home/alex/dev").FailureMessage, noXdg.RevealFile("/home/alex/dev/a.cs").FailureMessage);
+        Assert.Equal(["/usr/bin/dbus-send"], noXdg.RevealFile("/home/alex/dev/a.cs").Steps.Select(step => step.FileName));
 
         // $TERMINAL first (working directory only), then the known terminals in order, no duplicates.
         var terminal = planner.OpenTerminal("/home/alex/dev").Steps;

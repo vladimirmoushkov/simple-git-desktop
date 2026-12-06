@@ -1421,10 +1421,18 @@ public sealed class DiffView : Control
         var atBottom = MaxOffsetY > 0 && _offsetY >= MaxOffsetY - 0.5 && Document?.Status != ComparisonStatus.Loading;
         if (atBottom)
             anchor = (int)((_offsetY + PaneHeight(ContentBounds)) / LineHeight) - 1;
-        var current = 0;
-        for (var index = 0; index < blocks.Count && blocks[index] <= anchor; index++)
-            current = index + 1;
-        return (current, blocks.Count);
+        // Blocks are in row order: the number of blocks starting at or above the anchor (binary search; a rewritten
+        // 60,000-line file has thousands of blocks and this runs on every viewport change).
+        int low = 0, high = blocks.Count;
+        while (low < high)
+        {
+            var middle = (low + high) >>> 1;
+            if (blocks[middle] <= anchor)
+                low = middle + 1;
+            else
+                high = middle;
+        }
+        return (low, blocks.Count);
     }
 
     public bool CanGoToNextChange => ChangePosition() is var (current, total) && current < total;

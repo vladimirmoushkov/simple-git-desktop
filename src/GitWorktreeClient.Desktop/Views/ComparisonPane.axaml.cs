@@ -34,7 +34,7 @@ public sealed partial class ComparisonPane : UserControl
         Get<RadioButton>("StackedLayout").IsCheckedChanged += (_, _) => OnLayoutPicked();
         Get<ToggleButton>("IgnoreWhitespace").IsCheckedChanged += OnOptionChanged;
         Get<ToggleButton>("FullContext").IsCheckedChanged += OnOptionChanged;
-        Diff.ViewportChanged += UpdatePosition;
+        Diff.ViewportChanged += SchedulePosition;
         Get<MenuItem>("CopyItem").Click += (_, _) => _ = Diff.CopySelectionAsync();
         Get<MenuItem>("SelectAllItem").Click += (_, _) => Diff.SelectAll();
         Diff.SelectionChanged += () => Get<MenuItem>("CopyItem").IsEnabled = Diff.HasSelection;
@@ -175,6 +175,30 @@ public sealed partial class ComparisonPane : UserControl
     {
         var slash = path.LastIndexOf('/');
         return slash < 0 ? (path, "") : (path[(slash + 1)..], path[..slash]);
+    }
+
+    private bool _positionScheduled;
+
+    /// <summary>
+    /// Scrolling moves the viewport once per input event, several times per frame with a fast wheel or a drag: the
+    /// readout (and the previous/next commands it refreshes) follows at most once per frame, at the start of the frame
+    /// that draws the new viewport.
+    /// </summary>
+    private void SchedulePosition()
+    {
+        if (_positionScheduled)
+            return;
+        if (TopLevel.GetTopLevel(this) is not { } top)
+        {
+            UpdatePosition();
+            return;
+        }
+        _positionScheduled = true;
+        top.RequestAnimationFrame(_ =>
+        {
+            _positionScheduled = false;
+            UpdatePosition();
+        });
     }
 
     private void UpdatePosition()

@@ -1,0 +1,323 @@
+# QA 0.33.0: Linux package
+
+Independent QA of the packaged Linux build, run on 2026-12-06 in Docker containers on a Windows 11 host
+(Docker Desktop 29.8.0, Linux containers, WSL 2 kernel 6.18, VM with 8 CPUs, no GPU). The host was also running
+other work. Every write happened in repositories generated inside the containers; no network remotes; nothing was
+mounted from the user's home, `.ssh` or private repositories; no window appeared on the host desktop.
+
+## What was tested
+
+| | |
+| --- | --- |
+| Package | `GitWorktreeClient-0.33.0-linux-x64.tar.gz`, 68,573,403 bytes, 244 files |
+| SHA-256 | `e16acf2f57a861f75108411a30d16c788fffa8d3f212a6427c310f4bcd05db13`: matches `SHA256SUMS` and the manifest; manifest commit `853de78694abc84c835bbc6d2547235aef5a471c`, `commitDirty: false`. Every container re-checked the hash before unpacking |
+| macOS package (static only) | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `3c3a0551…da46`: matches `SHA256SUMS` and the manifest |
+| Evidence | `artifacts/qa/linux/` (git-ignored); paths below are relative to it |
+| Scripts | `tools/qa/linux/` (images, session set-up, scenarios, servers) |
+
+**Methods.** **A** real input on a real window: the unpacked package started through its launcher on Xvfb with the
+openbox window manager, driven with `xdotool` (XTEST pointer and keys), captured with ImageMagick `import`.
+**C** headless from the package (`--selfcheck`, `--shots`). **D** Git command-line comparison: after each app action
+the repository was compared with a twin repository on which the same Git commands were run (`git ls-files -s`,
+`rev-parse HEAD^{tree}`, the commit object, `for-each-ref`, `worktree list --porcelain`), or with what Git reports.
+
+**Distributions.**
+
+| | Ubuntu 24.04.5 LTS | Debian 12 (bookworm) | Fedora 42 |
+| --- | --- | --- | --- |
+| glibc / Git | 2.39 / 2.43.0 | 2.36 / 2.39.5 | 2.41 / 2.54.0 |
+| Used for | everything (method A, C, D) | `test-linux.ps1`, 10 self-checks | `test-linux.ps1` |
+
+**Display servers actually used.** X11 on Xvfb 21.1.12 with openbox 3.6.1 (Ubuntu; all method-A runs); Xvfb 21.1.7
+(Debian) and 21.1.22 (Fedora) inside `test-linux.ps1`; weston 13.0.0 headless backend + Xwayland 23.2.6 (Ubuntu:
+`test-linux.ps1` cold launch, and start-up/render checks of my own). Rendering was Mesa llvmpipe (GLX) or Skia
+software. Not available: a native Wayland session, a GPU, a physical display.
+
+**Test tools inside the containers** (`tools/qa/linux/ubuntu.Dockerfile`): the README's runtime packages plus xvfb,
+openbox, xdotool 3.20160805, ImageMagick 6.9.12, xclip, x11-utils, weston/xwayland, at-spi2-core 2.52 + pyatspi,
+openssh-server 9.6p1, Python 3.12, PowerShell 7.7.0 (for the self-check fixture). A second image adds
+`fonts-noto-cjk` 20230817, `fonts-noto-color-emoji` 2.047, `fonts-dejavu-core` 2.37, `xterm`, `xdg-utils`, `pcmanfm`.
+
+## Summary
+
+| | Passed | Failed | Untested |
+| --- | ---: | ---: | ---: |
+| Matrix rows 1–93 below | 78 | 11 | 4 |
+| Real authentication (separate table) | – | – | 4 |
+
+Eleven defects (D1–D11), none crashes the app in normal use or damages a repository; one breaks a packaged test
+mode (D7). Every Git write the app made was identical to the Git command line.
+
+## Matrix
+
+### Install and packaged checks
+
+| # | Check | Result | Method | Evidence |
+| --- | --- | --- | --- | --- |
+| 1 | `pwsh packaging/test-linux.ps1` as-is: Ubuntu 24.04 / Debian 12 / Fedora 42 | passed 3/3 (283 s, 180 s, 167 s) | C + A (launcher) | `test-linux/linux-*.log`, `run.log` |
+| 2 | README runtime packages are sufficient (`ldd` on 19 ELF files, start) on each distribution | passed | C | same |
+| 3 | `./git-worktree-client` starts (Xvfb, Xvfb software, weston/Xwayland) | passed | A | same; every scenario below |
+| 4 | `install.sh` / upgrade / `uninstall.sh` as an unprivileged user | passed ×3 distributions | C | same |
+| 5 | `desktop-file-validate` on the installed entry; icons present | passed ×3 | C | same |
+| 6 | `--selfcheck --area all`, 10 runs on Ubuntu 24.04 | **passed 10/10** (52–66 s each, no crash) | C | `selfcheck/ubuntu-24.04/summary.txt`, `run-NN.log` |
+| 7 | `--selfcheck --area all`, 10 runs on Debian 12 | **passed 10/10** (55–59 s each, no crash) | C | `selfcheck/debian-12/` |
+| 8 | `--shots` shell / header / changes / settings (108/168/56/176 PNG, light and dark, 1040×608 and 1270×810, 1.0/1.5/2.0×) | passed | C | `scale/shots/`, `scale/m-shots.png` |
+| 9 | `--shots --area history` | **failed** (D7, exit 134 every run) | C | `scale/shots-history*.log` |
+
+The earlier intermittent "Visual was invalidated during the render pass" abort (exit 134) did not occur in any of the
+20 repeated self-checks, the 3 `test-linux.ps1` self-checks, or any interactive run.
+
+### Workflows (method A + D unless noted; two clean runs each)
+
+| # | Check | Result | Evidence |
+| --- | --- | --- | --- |
+| 10 | Open a repository from the command line | passed | `explore/first.png` |
+| 11 | Add existing (Ctrl+O; Avalonia's managed folder picker, path typed) | passed | `explore/w1-add-existing-root.png`, `w2-after-add.png` |
+| 12 | Clone from a local bare repository (flyout → Clone…) | passed; origin and HEAD = remote | `explore/w6-cloned.png` |
+| 13 | Switch repository (flyout, type, Enter) | passed | `explore/w3-…`, `w4-…` |
+| 14 | Switch worktree (flyout) | passed | `workflows-run*/wf-17`, `wf-18` |
+| 15 | Switch branch (flyout, type, Enter); local edits carried | passed (`git branch --show-current`) | `workflows-run*/wf-14` |
+| 16 | Create and delete a branch (New branch…, row delete + confirm) | passed (D) | `wf-13`, `wf-15` |
+| 17 | Create and delete a worktree (New worktree…, row delete + confirm; deleting the active one falls back to main) | passed (D: `worktree list --porcelain`, folder gone) | `wf-16`…`wf-20`, `explore/e8`…`e13` |
+| 18 | Lock / unlock a worktree (row actions); a locked worktree offers no Delete | passed (D) | `explore/e10`, `e11` |
+| 19 | Stage one file with Space, unstage with Enter (keyboard) | passed (index = `git add` / `git restore --staged`) | `workflows-run*/results-workflows.txt` |
+| 20 | Several files: Shift+Down, context menu "Stage 3 files" | passed (index = `git add a n1 n2`) | `wf-02-context-menu.png` |
+| 21 | Stage all / Unstage all (section header) | passed | `wf-06` |
+| 22 | Discard (one, several, keyboard, context menu) | **untested: no Discard command exists** (not in R32 either, PARITY §5) | `explore/e1-context-menu.png` |
+| 23 | Commit (Ctrl+Enter) with the configured identity | passed: identical commit object to `git commit` with the same dates | `results-workflows.txt` (W-commit-id) |
+| 24 | Commit with an identity chosen from the identity menu | passed (author and committer = chosen profile) | `scale/st-08-identity-menu.png` |
+| 25 | Fetch, pull (fast-forward with staged work), push to a local bare remote (Ctrl+Shift+F/L/P) | passed (D) | `results-workflows.txt` |
+| 26 | Unpushed-commit strip after a successful push | **failed** (D1) | `workflows-run1/wf-10b-pushed-after-f5.png` |
+| 27 | Refresh (F5) with a diff open after an outside edit | passed: new line shown | `wf-12-diff-after-f5.png` |
+| 28 | History paging on 1,000,000 commits ("1–200 of 1,000,000", page 2 starts at Git's commit 201) | passed (D) | `large/m-lg1.png` |
+| 29 | Search by ID (commit #500,000: 1 match) and by message ("checkpoint": 199 = `git log --grep`) | passed (D) | `large/m-lg1.png` |
+| 30 | File filter in a 5,000-file commit ("6 of 5,000", "No changed file matches") | passed (D: `diff-tree \| grep -ic`) | `large/m-lg2.png`, `m-lg3.png` |
+| 31 | Compare a merge with each parent: two-parent and octopus, generated and fixture | passed (file lists = `git diff --name-only M^n M` for every parent) | `shapes-run1/m5.png`, `large/m-lg3.png` |
+| 32 | Settings: theme Light/Dark/System applies and saves | passed (`Theme: "Dark"` saved) | `scale/m-st2.png` |
+| 33 | Settings: identities (add profile, Done, Save) | passed (`AuthorProfiles` saved) | `scale/st-04`…`st-07` |
+| 34 | Settings: Git executable choice list | **failed** (D8) | `scale/m-st2.png` |
+| 35 | Settings: editor choice | untested (no editor installed; only "System default (xdg-open)" offered) | `explore/e3-settings.png` |
+| 36 | Repository settings: add remote + alias | remote passed (`git remote -v`); alias **failed** (D10) | `misc/rs-*`, `misc/m-alias.png` |
+| 37 | Title bar under openbox (system frame): maximize/restore (title double-click), minimize/restore, drag by frame, close (Alt+F4 = WM_DELETE_WINDOW) | passed ×2 runs | `window-run2/`, `window-run3/` |
+| 38 | Client-side decorations (`GWC_LINUX_CSD=1`): app's minimize, maximize, restore, close buttons; drag by the empty title area | passed ×2 runs | `window-run2/wn-07`…`wn-10` |
+| 39 | Close exits the process (13 more closes: 8 WM, 5 CSD, after minimize/restore and an edit) | passed 13/13 (one unconfirmed earlier case, see Observations) | `window-run1/results-close-loop.txt` |
+| 40 | Open terminal / file manager with tools installed | passed: `x-terminal-emulator` → xterm, cwd = checkout; `xdg-open` → pcmanfm on the checkout | `scale/lt-01`, `lt-02` |
+| 41 | Same with no terminal and no xdg-utils | passed: clear messages, no crash | `misc/m-lt.png` |
+| 42 | Reveal in the file manager with no file manager | **failed** (D9) | `misc/m-lt3.png` |
+| 43 | Clipboard: copy commit ID (button), copy path (context menu), read back with `xclip` | passed (= `git rev-parse HEAD`, `/home/qa/m/a.txt`) | `results-workflows.txt`, misc log |
+| 44 | Keyboard-only pass, Changes (F6 to list, Down/Shift+Down, Space, Tab to Staged, Enter, Ctrl+Enter) | passed (focus visibility: D3) | `misc/m-kb1.png`…`m-kb4.png` |
+| 45 | Keyboard-only pass, History (Ctrl+2, F6, arrows, F7, Ctrl+F, Enter, Escape) | passed | `misc/m-kb5.png`, `kbh-c.png` |
+
+### Repository shapes
+
+| # | Shape | Result | Method | Evidence |
+| --- | --- | --- | --- | --- |
+| 46 | Empty repository (unborn branch): first commit from the app | passed (root commit) | A+D | `shapes-run1/m1.png` |
+| 47 | Bare repository | **failed** (D4) | A | `shapes-run1/m1.png`, `m5.png` |
+| 48 | Detached HEAD ("Detached at 48485194", branch flyout) | passed | A | `shapes-run1/m1.png` |
+| 49 | Linked worktrees with Main, Locked and Missing (prunable) badges | passed (= `git worktree list`) | A+D | `shapes-run1/m2.png` |
+| 50 | Staged and unstaged changes in one file (MM): staged diff = index vs HEAD, unstaged = worktree vs index | passed | A+D | `shapes-run1/m2.png` |
+| 51 | Merge conflicts UU / AA / UD: listed with Conflict badges, sync shows Resolve, Commit disabled, index untouched | passed | A+D | `shapes-run1/m2.png` |
+| 52 | Diff of a conflicted file | **failed** (D5) | A+D | `shapes-run1/m4.png`, `sh2-conflict-git-diff.txt` |
+| 53 | Renames: pure ("File renamed without changes"), with edit ("Renamed · 97% similar"), fixture rename 98% | passed | A+D | `shapes-run1/m3.png`, `m4.png`, `large/m-lg4.png` |
+| 54 | Two-parent and octopus merges | passed (row 31) | A+D | |
+| 55 | Large history (1,000,000 commits, 100,000 paths; shared `large` fixture's `.git` copied into the container) | passed: window ~1 s, History first page immediately, no stall | A+D | `large/` |
+| 56 | Very large diff: 60,005-line patch in History (+30,000 −30,000, Ctrl+End reaches line 30,000) and the same size in Changes | passed | A+D | `large/m-lg2.png`, `m-lg5.png` |
+
+### Rules that must hold (method A + D; two clean runs, 23/23 checks each)
+
+| # | Rule | Result | Evidence |
+| --- | --- | --- | --- |
+| 57 | Draft kept across view switches (Ctrl+2/Ctrl+1) | passed | `rules-run*/ru-02` |
+| 58 | Draft kept per worktree (linked worktree has its own; main's returns) | passed (also in `settings.drafts.json`) | `ru-03`, `ru-04` |
+| 59 | Draft kept after a failed commit (pre-commit hook exit 1): HEAD and index unchanged, error with Details | passed | `ru-05` |
+| 60 | Undo of the newest commit with other changes staged keeps that staging | passed: index = `git reset --soft HEAD~1`, unstaged diff unchanged, "Commit undone · changes staged", draft not overwritten | `ru-06`, `ru-07` |
+| 61 | Squash of three consecutive commits in the middle | passed: one commit with commit 5's tree, parent = commit 2, commit 6 kept on top with the same tree, messages oldest first, staged and unstaged work kept | `ru-08`…`ru-10` |
+| 62 | Rewrite remote branch rejected when the remote moved after the last fetch; local branch unchanged | passed: "origin/main moved after your last fetch, so Git refused to replace it…"; after a fetch the rewrite succeeds | `ru-12`…`ru-15` |
+| 63 | Write in progress when the window is asked to close | passed: "Committing… · closing when done", the commit completes, no `index.lock`, nothing left staged, `git fsck` clean, then the app exits | `ru-16`, `ru-17` |
+
+### Content (method A + D; without and with CJK/emoji fonts)
+
+| # | Content | Result | Evidence |
+| --- | --- | --- | --- |
+| 64 | Unicode paths and text: Cyrillic, CJK, Hangul, emoji, combining marks (`café`) | passed with `fonts-noto-cjk` + `fonts-noto-color-emoji`; without them CJK shows boxes (see Observations) | `content-fonts/m-fonts*.png`, `content-base/ct-base-00-list.png` |
+| 65 | Paths with spaces (incl. double space), case-only names (`case.txt` + `Case.txt`), 324-character path | passed (middle trimming) | `content-*/ct-*-00-list.png` |
+| 66 | CRLF, LF→CRLF ("LF → CRLF" marks), mixed endings; whitespace toggle ("No changes with whitespace ignored") | passed | `content-base/m-rows-a.png`, `content-fonts/m-fonts2.png` |
+| 67 | Binary file ("Binary file changed", Open externally); 64 KiB binary in the fixture | passed | `content-base/ct-base-00-list.png` |
+| 68 | Line of 12,000 characters (and 10k–20k fixture lines) | passed | `content-fonts/m-fonts.png`, `large/m-lg2.png` |
+| 69 | No trailing newline | **failed** (cosmetic, D6) | `content-base/m-rows-a.png` |
+| 70 | Empty file added | passed (Added, empty comparison) | `m-rows-b.png` |
+| 71 | Executable-bit change ("Mode 100644 → 100755") and symlinks (target change shown as text) | passed; committed modes = `git commit` | `m-rows-a.png`, `results-content-*.txt` |
+| 72 | Stage all + commit of all 17 kinds | passed: index and tree = `git add -A` + `git commit` (both runs) | `results-content-base.txt`, `results-content-fonts.txt` |
+
+### Appearance and responsiveness
+
+| # | Check | Result | Method | Evidence |
+| --- | --- | --- | --- | --- |
+| 73 | Light and dark (real window and `--shots`) | passed | A, C | `scale/m-st2.png`, `scale/m-shots.png` |
+| 74 | Minimum size: WM_NORMAL_HINTS min 1040×608; a 700×400 request held at 1040×608 | passed | A | `window-run2/` |
+| 75 | 1040×608 with long repository, worktree and branch names (middle trimming, ≥32 px drag gap) | passed | A | `window-run2/wn-03`, `wn-04` |
+| 76 | Maximized; resized through 1040×608 → 1900×1040 with a 60,000-line diff open | passed (no crash, no stall) | A | `large/m-lg5.png` |
+| 77 | Scale 1.5 on a real window: `Xft.dpi: 144` (X resources) and `AVALONIA_GLOBAL_SCALE_FACTOR=1.5` both honoured (1905×1049) | passed | A | `scale/m-scale.png` |
+| 78 | Scale 2.0 on a real window (`AVALONIA_GLOBAL_SCALE_FACTOR=2`) on 1920×1080 | **failed** (D11) | A | `scale/sc-03-avalonia20-root.png`, `misc/sc2-root-repro.png` |
+| 79 | Clipped or overlapping controls | **failed** (D2: Clone dialog messages) | A | `misc/m-d2.png` |
+| 80 | Switching views while a read is pending; Cancel of a 1,000,000-commit search; no stale result later | passed | A | `large/m-pr2.png` |
+| 81 | Keyboard focus visibility | **failed** (D3) | A | `workflows-run2/zoom-confirm-focus.png`, `misc/m-kb3.png` |
+
+### Accessibility and other display servers
+
+| # | Check | Result | Method | Evidence |
+| --- | --- | --- | --- | --- |
+| 82 | AT-SPI tree (at-spi2-core 2.52 + pyatspi): app is on the bus; push/toggle buttons and menu items without a name | passed: 0 of 28 (Changes), 0 of 22 (History) | AT-SPI | `misc/atspi-tree-*.txt` |
+| 83 | weston 13 headless + Xwayland 23.2.6: start, window, render | passed | A (render only) | `weston-kbd/wk-00-render.png`, `test-linux/linux-ubuntu-24.04.log` |
+| 84 | weston + Xwayland with real input | untested: any XTEST pointer motion crashed this Xwayland (also with `xmessage`, no app involved), and headless weston gives no window keyboard focus | — | `weston-isolate/`, `weston-kbd/results-weston-kbd.txt` |
+
+### Simulated authentication (labelled "simulated": servers on the container's loopback; two clean runs, 16/16 each)
+
+| # | Set-up | Check | Result | Evidence |
+| --- | --- | --- | --- | --- |
+| 85 | HTTP: `git http-backend` behind basic auth (`tools/qa/linux/http-git-server.py`, 127.0.0.1:8080), `credential.helper=store` | anonymous refused (401); clone, fetch, pull, push through the app | passed | `auth-run2/`, `auth-run3/results-auth.txt` |
+| 86 | HTTP, wrong password | fetch: "fatal: Authentication failed for 'http://127.0.0.1:8080/repo.git/'", refs unchanged; push refused, server unchanged | passed | `auth-run3/m-auth-errors.png` |
+| 87 | HTTP, no credential (no terminal) | "fatal: could not read Username … terminal prompts disabled" within 10 s, app responsive | passed | same |
+| 88 | HTTP, `core.askPass` script | fetch succeeds | passed | `results-auth.txt` |
+| 89 | SSH: local `sshd` (127.0.0.1:2222, keys only) with a generated ed25519 key file (`~/.ssh/config`) | clone and push through the app | passed | `au-08` |
+| 90 | SSH, key file missing | "no such identity: …/qa_key: No such file or directory", refs unchanged | passed | `m-auth-errors.png` |
+| 91 | SSH through `ssh-agent` (key only in the agent) | clone through the app | passed | `au-11` |
+| 92 | SSH, empty agent | "qa@127.0.0.1: Permission denied (publickey).", refs unchanged | passed | `m-auth-errors.png` |
+| 93 | The app's own authentication modes in Repository settings ("OpenSSH · private key file", "OpenSSH · agent or security key", Git Credential Manager) | untested (all SSH/HTTP tests used "Git defaults" with ssh config, agent and helpers) | — | |
+
+### Real authentication: untested (not attempted, by instruction)
+
+| Item | Status |
+| --- | --- |
+| Real HTTPS hosts (GitHub, GitLab, Azure DevOps), Git Credential Manager, GitHub accounts window | untested |
+| Real SSH hosts and `known_hosts` prompts | untested |
+| Hardware keys (YubiKey, FIDO2 `sk-` keys), Plink/Pageant | untested |
+| Desktop keyrings (libsecret, GNOME Keyring, KWallet) | untested |
+
+### macOS package: static only; never started on a Mac
+
+Re-run with `tools/qa/linux/macos-static.sh` in the `gwc-packager:1` image (`macos/macos-static.txt`): passed.
+Zip hash matches `SHA256SUMS` and the manifest; fresh unzip, all 449 manifest entries' regular files match size and
+SHA-256; `packaging/macos/check-seal.py`: "main executable binds Info.plist and CodeResources; 213 resource files
+hashed, 19 nested Mach-O files bound by cdhash, 212 symlinks sealed, 0 problems"; 20 Mach-O files, all arm64-only
+(`llvm-lipo -archs` and `file`); Info.plist `CFBundleIdentifier` `org.gitworktreeclient.GitWorktreeClient`,
+`CFBundleShortVersionString`/`CFBundleVersion` 0.33.0, `CFBundleExecutable` `GitWorktreeClient`,
+`NSHighResolutionCapable` true, `LSMinimumSystemVersion` 14.0, `LSArchitecturePriority` arm64, no document or URL
+types; main executable `-rwxr-xr-x`; `rcodesign print-signature-info` parses it (flags ADHOC). Nothing was run.
+
+## Defects
+
+Common set-up for the steps below: `pwsh tools/qa/linux/run-container.ps1 -Evidence <dir>` (image
+`gwc-qa-linux:ubuntu` from `tools/qa/linux/ubuntu.Dockerfile`: Ubuntu 24.04 + the README runtime packages + test
+tools; Xvfb 1920×1080, openbox), then `docker exec -u qa <container> bash -c '. /qa/lib.sh; …'`. Git identity
+`git config --global user.name "QA Tester"; … user.email qa@example.invalid`. Coordinates are in the 1270×810 window.
+
+**D1. The unpushed-commit strip says "Not pushed" after the commit was pushed.** Severity: wrong result (misleading
+status). Reproduced 3/3. Steps: `git init --bare r.git; git clone r.git w; cd w; commit; git push`; edit a file; launch
+the app on `w`; stage, type a message, Ctrl+Enter; Ctrl+Shift+P; F5. Result: the remote has the commit, `git status`
+says `ahead 0`, the sync button turns to Pull, but the strip under the composer still reads "<subject> · Not pushed ·
+just now". Expected: the strip leaves, or does not say "Not pushed" for a commit on the upstream. The caption is chosen
+only by whether an upstream exists (`ComposerViewModel.PendingCaption`). Evidence: `workflows-run1/wf-10b-pushed-after-f5.png`,
+`workflows-run2/`, `explore/k4-after-push-f5.png`.
+
+**D2. Clone dialog validation messages are cut off under the footer buttons.** Severity: cosmetic. Reproduced 3/3.
+Steps: Ctrl+Shift+R → Clone…; URL `/home/qa/m`; destination `/nonexistent/parent/x` (or an existing non-empty folder);
+Enter. Result: "Choose a destination inside an existing f" / "The folder already exists and is not empt", clipped by
+Cancel, no ellipsis or wrap. Expected: the whole message readable. Evidence: `misc/m-d2.png`, `explore/w6-cloned.png`.
+
+**D3. Keyboard focus ring is drawn incompletely, so some focus stops look unfocused.** Severity: cosmetic
+(accessibility). Reproduced in every confirmation dialog (5/5) and on the title chips. Steps: open any confirmation
+(delete branch, delete worktree, undo commit); or press F6 until focus reaches the title row. Result: the ring around
+the focused default Cancel button and the repository chip shows only its left edge and top corners; at start-up focus
+is on the repository chip with no visible ring, so Space opens the repository flyout unexpectedly. The diff pane's
+focus indicator is a plain black rectangle rather than the design's `FocusRing`. Expected (DESIGN "States"): a 1.5 px
+`FocusRing` around the control. Evidence: `workflows-run2/zoom-confirm-focus.png`, `explore/e15c-cancel-focus-zoom.png`,
+`misc/m-kb3.png`, `misc/m-kb1.png`.
+
+**D4. A bare repository reaches the Changes view with a commit composer.** Severity: cosmetic. Reproduced 3/3.
+Steps: `git init --bare b.git` with one pushed commit; launch on `b.git` (opens History, correct); click Changes or
+press Ctrl+1. Result: Changes view with "No changes in this checkout", a commit message box and a (disabled) Commit
+button. Expected (PARITY §1): the Changes tab is disabled for a bare repository and History is forced. Evidence:
+`shapes-run1/m1.png` (sh-04), `shapes-run1/m5.png` (sh2-10, sh2-11).
+
+**D5. Conflicted files show "No textual changes".** Severity: wrong result. Reproduced 2/2. Steps: `git init conf`;
+base commit with `both.txt`, `del.txt`; branch `theirs` edits `both.txt`, deletes `del.txt`, adds `added.txt`; `main`
+edits both, changes `del.txt`, adds a different `added.txt`; `git merge theirs` (conflicts UU, UD, AA); launch; click
+each file. Result: every conflicted file's comparison is empty with "No textual changes", although the files contain
+conflict markers. Expected: what Git shows (`git diff`: `diff --cc` with `<<<<<<< HEAD … >>>>>>> theirs` for
+`both.txt` and `added.txt`; "Unmerged path del.txt"), or at least a conflict-specific message. Evidence:
+`shapes-run1/m4.png`, `shapes-run1/sh2-conflict-git-diff.txt`.
+
+**D6. "No newline at end of file" is drawn as an empty "…" band.** Severity: cosmetic. Reproduced 2/2 (both content
+runs). Steps: commit `printf 'no newline at end' > nonl.txt`; change it to `printf 'no newline at end, edited'`; also a
+symlink retarget; select the file. Result: below the changed line a slim band with "…" (the collapsed-context look),
+no text. Expected: the note "No newline at end of file" (PARITY §8) or nothing; "…" suggests hidden unchanged lines
+that do not exist. Evidence: `content-base/m-rows-a.png` (nonl.txt, link.txt), `m-rows-b.png` (new-link.txt).
+
+**D7. `--shots --area history` aborts on Linux (exit 134).** Severity: blocks use of the packaged render mode for
+History on Linux (test tooling; users unaffected). Reproduced 3/3, deterministic. Steps: unpack the package, run
+`app/GitWorktreeClient --shots /tmp/out --area history` (with or without `--repo`). Result: 26 PNG, then
+`InvalidOperationException: Sequence contains no matching element at HistoryShots.SelectFile`. Cause (confirmed with
+Git): `HistoryFixture` runs `git update-index --chmod=+x tools/build.sh` and then `Commit()`, which runs `git add -A`;
+with `core.filemode=true` (Linux) `add -A` restages the file's 0644 worktree mode, so the "mode" commit is empty
+(`--allow-empty`) and `tools/build.sh` is not in its file list. On Windows (`core.filemode=false`) the chmod survives.
+Evidence: `scale/shots-history-norepo1.log`, `scale/shots-history-norepo2.log`.
+
+**D8. Settings lists the same Git twice ("2 Git installations found").** Severity: cosmetic. Reproduced 2/2 (two
+containers). Steps: Ubuntu 24.04 (merged `/usr`: `/bin` → `/usr/bin`); Ctrl+, ; open the Git executable list.
+Result: `/usr/bin/git` and `/bin/git`, the same file (`readlink -f /bin/git` = `/usr/bin/git`). Expected: one entry
+(deduplicate by resolved path). Evidence: `scale/m-st2.png`, `explore/e3-settings.png`.
+
+**D9. "Reveal in the file manager" does nothing and says nothing when no file manager is available.** Severity:
+wrong result (silent failure). Reproduced 2/2. Steps: base image (no `xdg-utils`, no FileManager1 D-Bus service, a
+session bus running); right-click a changed file → Reveal in the file manager; wait 30 s. Result: no window, no
+message; the status row keeps the checkout path. In the same state "Open the checkout folder" and "Open with the
+default app" correctly report "xdg-open was not found. Install xdg-utils to open files and folders." Expected: the
+same clear message. Evidence: `misc/m-lt2.png`, `misc/m-lt3.png`.
+
+**D10. A new repository alias is not applied to the repository chip and window title until restart.** Severity:
+cosmetic. Reproduced 2/2. Steps: Ctrl+Shift+R; hover the row; Repository settings (gear); Alias "QA Alias"; Save; F5.
+Result: `settings.json` holds the alias and the flyout row shows it, but the chip and title keep the old name ("m",
+then "QA Alias" after changing it to "Second Alias"); after a restart they show the saved alias. Expected (dialog
+text: "The name shown in the repository list and the title"): applied at once. Evidence: `misc/m-alias.png`,
+`misc/al-04-top.png`.
+
+**D11. At scale 2.0 on a 1920×1080 screen the window is larger than the screen.** Severity: wrong result in an edge
+configuration (sync button, settings and Commit off-screen; Ctrl+Enter still commits). Reproduced 2/2. Steps:
+`AVALONIA_GLOBAL_SCALE_FACTOR=2` launch on a 1920×1080 Xvfb with openbox. Result: WM_NORMAL_HINTS minimum 2080×1216,
+window 2080×1216 at (1,20). Expected: the window fits the work area (the 1040×608 minimum at 2× needs 2080×1216
+pixels, so the minimum should be clamped to the screen). Scale 1.5 fits (1905×1049). Evidence:
+`scale/sc-03-avalonia20-root.png`, `misc/sc2-root-repro.png`.
+
+## Observations (not counted as defects)
+
+- **One unexplained lingering process after a close.** In the first window run, Alt+F4 unmapped the window but the
+  process stayed alive (state `Sl`, 33 threads) for more than 9 minutes and had to be stopped. Not reproduced in 21
+  further closes (2 scenario runs, 13-round loop, 6 isolated). Treat as unconfirmed. (`window-run1/results-window.txt`)
+- **Fonts.** The README's runtime packages bring no font with CJK or emoji coverage (the app bundles Inter only); on
+  such an install CJK file names and text render as boxes. With `fonts-noto-cjk` and `fonts-noto-color-emoji` they
+  render correctly. A README hint would help.
+- **Merge in progress.** During a conflicted merge the status row shows the checkout path; R32 showed
+  "{Operation}. Continue in Terminal." (PARITY §5). The Resolve button and Conflict badges are present.
+- **Search results vs details.** While a search with no matches is shown, the files pane and diff keep showing the
+  previously selected commit, which is not in the list.
+- **Popups on an X server without a compositor** have white square corners in the dark theme (rounded popups need an
+  ARGB visual with a compositing manager). Expected on bare X11.
+- **Accessibility name** "GridSplitter" on the Unstaged/Staged splitter (description is fine).
+- **Xwayland 23.2.6 crash** under weston 13 headless on XTEST pointer motion and on a root-window capture: an X
+  server issue reproduced without the app; the app exits when its X server dies.
+
+## What could not be tested, and why
+
+- Native Wayland session (the app is X11-only), GPU rendering, a physical display, real desktop sessions (GNOME, KDE:
+  menu entry display, `StartupWMClass` matching): not available in containers.
+- Real input under weston/Xwayland: see row 84.
+- Real authentication (table above) and the app's explicit authentication modes (row 93).
+- Discard: the app has no such command (row 22). Editor choice: no editor installed (row 35).
+- Distributions other than the three; the glibc 2.27 floor on an old distribution.
+- Interactive (method A) tests ran on Ubuntu 24.04 only; Debian 12 and Fedora 42 ran the packaged smoke test,
+  install/uninstall and (Debian) 10 self-checks.
+- Shared fixtures: only `large/repo/.git` was mounted read-only and copied inside the container (its worktree metadata
+  holds Windows paths and was removed in the copy; `core.filemode`/`core.ignorecase` set for Linux in the copy).
+  `medium` was not used.

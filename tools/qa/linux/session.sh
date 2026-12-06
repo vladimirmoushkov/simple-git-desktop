@@ -14,6 +14,7 @@ mkdir -p /opt/gwc && tar -xzf "$pkg" -C /opt/gwc
 root=$(ls /opt/gwc); app=/opt/gwc/$root
 chown -R qa:qa /opt/gwc
 mkdir -p /tmp/runtime-qa && chown qa /tmp/runtime-qa && chmod 700 /tmp/runtime-qa
+mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 
 if [ "$mode" = xvfb ]; then
   su qa -c "Xvfb :1 -screen 0 ${geometry}x24 -dpi $dpi -nolisten tcp >/tmp/xserver.log 2>&1 &"

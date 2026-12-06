@@ -350,12 +350,17 @@ public sealed class ToolDiscovery(ISystemProbe probe)
 
     private string Join(params string[] parts) => OsPaths.Join(Os, parts);
 
+    /// <summary>
+    /// The candidates that exist, each file once: a path that resolves to a file already listed (merged /usr: /bin/git and
+    /// /usr/bin/git) is dropped, so the first path found (PATH order first) is the one shown.
+    /// </summary>
     private IReadOnlyList<string> Existing(IEnumerable<string> candidates)
     {
         var seen = new HashSet<string>(OsPaths.Comparer(Os));
+        var files = new HashSet<string>(OsPaths.Comparer(Os));
         var result = new List<string>();
         foreach (var candidate in candidates)
-            if (seen.Add(candidate) && probe.FileExists(candidate))
+            if (seen.Add(candidate) && probe.FileExists(candidate) && files.Add(probe.RealPath(candidate)))
                 result.Add(candidate);
         return result;
     }

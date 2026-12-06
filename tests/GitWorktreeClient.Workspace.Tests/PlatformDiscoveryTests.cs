@@ -59,6 +59,17 @@ internal sealed class FakeProbe : ISystemProbe
     public string? Environment(string name) => Variables.GetValueOrDefault(name);
     public string Folder(KnownFolder folder) => Folders.GetValueOrDefault(folder, "");
     public IReadOnlyList<string> NamedPipes() => Pipes;
+
+    /// <summary>Folder links ("/bin" → "/usr/bin"): a path under a link resolves to the same path under its target.</summary>
+    public Dictionary<string, string> Links { get; } = [];
+
+    public string RealPath(string path)
+    {
+        foreach (var (link, target) in Links)
+            if (path.StartsWith(link + "/", StringComparison.Ordinal))
+                return target + path[link.Length..];
+        return path;
+    }
 }
 
 public sealed class ToolDiscoveryTests
@@ -93,6 +104,41 @@ public sealed class ToolDiscoveryTests
 
         var xcode = new FakeProbe(OsFamily.MacOS, ["/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git"]);
         Assert.Equal("/usr/bin/git", new ToolDiscovery(xcode).GitCandidates()[0]);
+    }
+
+    [Fact]
+    public void A_git_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found()
+    {
+        // Merged /usr (Ubuntu 24.04): /bin is a link to /usr/bin, so /bin/git and /usr/bin/git are one file (QA Linux D8).
+        var probe = new FakeProbe(OsFamily.Linux, ["/usr/bin/git", "/bin/git"], environment: new() { ["PATH"] = "/usr/local/bin:/usr/bin:/bin" });
+        probe.Links["/bin"] = "/usr/bin";
+        Assert.Equal(["/usr/bin/git"], new ToolDiscovery(probe).GitCandidates());
+        probe.Variables["PATH"] = "/bin:/usr/bin";
+        Assert.Equal(["/bin/git"], new ToolDiscovery(probe).GitCandidates());
+    }
+
+    [Fact]
+    public void The_real_path_resolves_a_linked_folder()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "gwc-realpath-" + Guid.NewGuid().ToString("N")[..8]);
+        var target = Directory.CreateDirectory(Path.Combine(root, "usr", "bin")).FullName;
+        File.WriteAllText(Path.Combine(target, "git"), "");
+        var link = Path.Combine(root, "bin");
+        try
+        {
+            try { Directory.CreateSymbolicLink(link, Path.Combine("usr", "bin")); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return; // Windows without the symbolic-link privilege: covered by the simulated probe above.
+            }
+            Assert.Equal(Path.Combine(target, "git"), SystemProbe.Instance.RealPath(Path.Combine(link, "git")));
+            Assert.Equal(Path.Combine(target, "git"), SystemProbe.Instance.RealPath(Path.Combine(target, "git")));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); }
+            catch (IOException) { }
+        }
     }
 
     [Fact]

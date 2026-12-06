@@ -21,6 +21,12 @@ public interface ISystemProbe
 
     /// <summary>Windows named pipes (names only, without <c>\\.\pipe\</c>); empty elsewhere.</summary>
     IReadOnlyList<string> NamedPipes();
+
+    /// <summary>
+    /// The path with every symbolic link resolved (merged-/usr systems: <c>/bin/git</c> is <c>/usr/bin/git</c>), for
+    /// recognizing one file under two names. The path itself when it cannot be resolved.
+    /// </summary>
+    string RealPath(string path) => path;
 }
 
 public enum KnownFolder { Home, LocalAppData, ProgramFiles, ProgramFilesX86, System, Windows }
@@ -137,6 +143,34 @@ public sealed class SystemProbe : ISystemProbe
     }
 
     public string? Environment(string name) => System.Environment.GetEnvironmentVariable(name);
+
+    public string RealPath(string path)
+    {
+        try { return Resolve(Path.GetFullPath(path), 0); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return path;
+        }
+
+        // Component by component, so a linked folder (/bin -> usr/bin) resolves as well as a linked file.
+        static string Resolve(string full, int depth)
+        {
+            if (depth > 32)
+                return full;
+            var root = Path.GetPathRoot(full) ?? "";
+            var current = root;
+            foreach (var part in full[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                var next = Path.Combine(current, part);
+                FileSystemInfo info = Directory.Exists(next) ? new DirectoryInfo(next) : new FileInfo(next);
+                if (info.LinkTarget is { } target)
+                    next = Resolve(Path.GetFullPath(Path.Combine(current, target)), depth + 1);
+                current = next;
+            }
+            return current;
+        }
+    }
 
     public string Folder(KnownFolder folder) => folder switch
     {

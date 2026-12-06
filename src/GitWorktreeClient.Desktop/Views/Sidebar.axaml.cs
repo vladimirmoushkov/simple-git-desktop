@@ -1,4 +1,6 @@
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Data;
 using Avalonia.Markup.Xaml;
 using GitWorktreeClient.Workspace.Commands;
 using GitWorktreeClient.Workspace.Shell;
@@ -30,8 +32,18 @@ public sealed partial class Sidebar : UserControl
         DataContext = shell;
         Changes.Attach(shell.Changes);
         History.Attach(shell.History);
-        ToolTip.SetTip(ChangesTab, shell.Commands[WorkspaceCommands.ShowChanges].Tooltip);
-        ToolTip.SetTip(HistoryTab, shell.Commands[WorkspaceCommands.ShowHistory].Tooltip);
+        // The tabs follow their commands: enabled state and tooltip ("Show changes (Ctrl+1)", or why it is disabled:
+        // "Open a repository first", "A bare repository has no working files").
+        foreach (var (tab, id) in new[] { (ChangesTab, WorkspaceCommands.ShowChanges), (HistoryTab, WorkspaceCommands.ShowHistory) })
+        {
+            var command = shell.Commands[id];
+            ToolTip.SetShowOnDisabled(tab, true);
+            tab.Bind(ToolTip.TipProperty, new Binding(nameof(AppCommand.Tooltip)) { Source = command });
+            tab.Bind(IsEnabledProperty, new Binding(nameof(AppCommand.IsEnabled)) { Source = command });
+            AutomationProperties.SetHelpText(tab, command.Description);
+            if (command.GestureText is { } gesture)
+                AutomationProperties.SetAcceleratorKey(tab, gesture);
+        }
     }
 
     /// <summary>Shows the pane of <paramref name="view"/> and selects its tab without raising <see cref="ViewSelected"/>.</summary>

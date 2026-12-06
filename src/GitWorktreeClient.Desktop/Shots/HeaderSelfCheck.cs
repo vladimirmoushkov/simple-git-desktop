@@ -49,6 +49,10 @@ internal static class HeaderSelfCheck
         if (window.Controller.Session == null)
             return 1;
 
+        // The tabs name themselves and their shortcut once a repository is open (QA D8).
+        Check("the tabs' tooltips name the tab and its shortcut", ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)" &&
+            ToolTip.GetTip(window.HistoryTab) as string == "Show history (Ctrl+2)" && window.ChangesTab.IsEnabled && window.HistoryTab.IsEnabled);
+
         // Sync verb for main (1 ahead): Push ↑1.
         Check("main shows Push ↑1", title.Sync.Verb == SyncVerb.Push && title.Sync.Counts == "↑1");
         Check("Rewrite is disabled with a reason on main", !shell.Commands[RepositoryCommands.RewriteRemote].IsEnabled &&

@@ -124,8 +124,12 @@ internal static class SelfCheck
             Press(window, Key.Tab);
             Press(window, Key.Tab);
             Check("Tab stays inside the dialog", window.DialogLayer.IsKeyboardFocusWithin);
+            // Deterministic: F5 behind the dialog must not start a refresh (the generation counts refreshes); a background
+            // refresh that some other trigger started does not count.
+            var generationBehind = window.Controller.Generation;
             Press(window, Key.F5);
-            Check("shortcuts are suspended behind a dialog", !shell.Operations.IsBusy);
+            Pump(() => false, 50);
+            Check("shortcuts are suspended behind a dialog", window.Controller.Generation == generationBehind);
             Press(window, Key.Escape);
             Pump(() => false, 100);
             Check("Esc cancels", confirm.IsCompleted && !confirm.Result);

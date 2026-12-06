@@ -20,7 +20,7 @@
       </ItemsControl.ItemTemplate>
     </ItemsControl>
     <StackPanel>
-      <TextBlock Classes="label" Text="Commit message" />
+      <Label Classes="field" Content="Commit _message" Target="{Binding #MessageBox}" />
       <TextBox Name="MessageBox" Text="{Binding Message}" AcceptsReturn="True" TextWrapping="Wrap" Classes="mono"
                VerticalContentAlignment="Top"
                MinHeight="140" MaxHeight="260" AutomationProperties.Name="Commit message"

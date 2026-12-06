@@ -25,8 +25,14 @@ internal static class FrameProbe
             completion.SetResult(new Presented(PerfTrace.UtcNow(), true, 0));
             return completion.Task;
         }
+        return FromBatch(compositor.RequestCompositionBatchCommitAsync(), timeoutMs, label);
+    }
+
+    /// <summary>Completes when <paramref name="batch"/> (requested earlier, for example inside a render pass) was presented.</summary>
+    public static Task<Presented> FromBatch(Avalonia.Rendering.Composition.Transport.CompositionBatch batch, int timeoutMs = 5000, string? label = null)
+    {
+        var completion = new TaskCompletionSource<Presented>(TaskCreationOptions.RunContinuationsAsynchronously);
         var requested = PerfTrace.UtcNow();
-        var batch = compositor.RequestCompositionBatchCommitAsync();
         if (label != null)
         {
             batch.Processed.ContinueWith(_ => PerfTrace.Write("frame-trace", w => { w.WriteString("label", label); w.WriteString("stage", "processed"); w.WriteNumber("requested", Math.Round(requested, 3)); }), TaskContinuationOptions.ExecuteSynchronously);

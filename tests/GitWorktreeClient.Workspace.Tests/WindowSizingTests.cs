@@ -28,7 +28,9 @@ public sealed class WindowSizingTests
     public void A_window_partly_off_its_screen_moves_inside_it_and_a_small_one_keeps_its_place()
     {
         var moved = WindowSizing.Fit(1100, 700, 1800, 900, 1920, 0, 1600, 860);
-        Assert.Equal((1920d + 1600 - 1100, 860d - 700), (moved.X, moved.Y));
+        Assert.Equal((1920d, 860d - 700), (moved.X, moved.Y));
+        var right = WindowSizing.Fit(1100, 700, 3000, 50, 1920, 0, 1600, 860);
+        Assert.Equal(1920d + 1600 - 1100, right.X);
         var kept = WindowSizing.Fit(1100, 700, 2000, 50, 1920, 0, 1600, 860);
         Assert.Equal((2000d, 50d), (kept.X, kept.Y));
         // A size below the design minimum grows to it where the screen has room.

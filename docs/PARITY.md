@@ -448,6 +448,7 @@ Paths are relative to `src/GitWorktreeClient.App/`. The `file:line` references p
 ### Footer and errors
 - **Footer:** `SetFooter` clears the error, uses muted color, and hides Details. `MainWindow.xaml.cs:901-908`
 - **Error reporting:** `ReportError` puts the first line in the footer (full text in the tooltip) in `TitleError` color and shows "Details…". `MainWindow.xaml.cs:892-899`
+  - Portable frontend: the headline is the first `fatal:` line of Git's output, else the first `error:` line, else the first line (Git often prints an informational line such as "Preparing worktree (new branch …)" first). The same headline is used wherever an error is summarised (status row, Details headline, dialog errors, the comparison's error state); the full text stays under Details.
 - **Details:** a MessageBox titled "Git operation details" with the full error text. `MainWindow.xaml.cs:886-890`
 - **Workflow errors:** `GitException`, `IOException`, `UnauthorizedAccess`, `Argument` and `InvalidOperation`; external launches add `Win32Exception`. `MainWindow.xaml.cs:918-919, 857-865`
 - **Closing during a write:** the close is refused with the footer "A Git operation is running. Close this window once it finishes." `MainWindow.xaml.cs:139-144`

@@ -28,7 +28,7 @@ public sealed record OperationOptions
 }
 
 /// <summary>An error shown in the status row until dismissed or until the user starts another operation.</summary>
-/// <param name="Summary">First line, shown in the status row.</param>
+/// <param name="Summary">The headline, shown in the status row and as the Details dialog's headline.</param>
 /// <param name="Details">Full text for the Details dialog.</param>
 /// <param name="Operation">The operation text it came from, if any (the Details dialog title).</param>
 public sealed record OperationError(string Summary, string Details, string? Operation)
@@ -38,9 +38,21 @@ public sealed record OperationError(string Summary, string Details, string? Oper
     public static OperationError FromText(string text, string? operation = null)
     {
         text = text.Trim();
-        var newline = text.IndexOfAny(['\r', '\n']);
-        var summary = newline < 0 ? text : text[..newline].TrimEnd();
+        var summary = Headline(text);
         return new OperationError(summary.Length > 0 ? summary : "The operation failed.", text, operation);
+    }
+
+    /// <summary>
+    /// The line that says what went wrong. Git prints informational lines first ("Preparing worktree (new branch …)",
+    /// "Cloning into …") and the error after them, so the headline is the first <c>fatal:</c> line, else the first
+    /// <c>error:</c> line, else the first line. The full text stays in the details.
+    /// </summary>
+    public static string Headline(string text)
+    {
+        var lines = text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return lines.FirstOrDefault(line => line.StartsWith("fatal:", StringComparison.Ordinal))
+               ?? lines.FirstOrDefault(line => line.StartsWith("error:", StringComparison.Ordinal))
+               ?? (lines.Length > 0 ? lines[0] : "");
     }
 }
 

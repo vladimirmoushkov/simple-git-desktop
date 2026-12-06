@@ -95,7 +95,7 @@ has no working files" only in its visual tooltip (checked by the package's heade
 | Large fixture (read-only): page 1 and 2 vs `git log --skip`, ID search, "checkpoint" 199 = Git, switch away during a search (96 ms) and Cancel, 60k-line diff +30,000 −30,000, 5,000-file commit filter 53 of 5,000 | 1 each | passed; `.git` unchanged after the session and after the bench |
 | Private repository (read-only): status count, 6 History rows = `git log`, first commit 746 files | 1 | passed; `.git` unchanged (1,457 files) |
 | Simulated authentication (127.0.0.1, `git http-backend`, basic auth, private helper): clone, push, fetch, no credentials (error in 6 s, refs unchanged), hanging helper + Cancel (8 s, helper gone, no later request) | 1 each | passed, 5 of 5 |
-| Bench scenarios (B) | 1 each | BENCH_R2 |
+| Bench scenarios (B) | 1 each (2 reruns) | passed, 6 of 6: `cold-launch`; `refresh` (lists, selection, document and viewport kept in all 5 refreshes); `search` 6 of 6 actions; `large-diff` 74 of 74 actions; `tabs` and `select-file` first timed out because my regression commits had left the repository clean (the app then opens on History and the driver's "enter History" step sees no switch: a bench precondition), and passed (12 of 12, 4 of 4) after adding a working change. Traces `r2/bench/` |
 | Headless renders | — | only the smoke test's `--shots --area shell` (108 PNG); the other areas were not re-rendered |
 
 Not rerun on this package: repository registry Initialize, local-path clone, Remove from list, keyboard-only Tab order

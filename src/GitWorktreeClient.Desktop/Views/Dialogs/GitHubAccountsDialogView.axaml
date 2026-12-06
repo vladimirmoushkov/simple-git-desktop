@@ -34,9 +34,8 @@
               ToolTip.Tip="Forget the selected account's saved sign-in" />
     </StackPanel>
     <Grid ColumnDefinitions="Auto,*,Auto" MinHeight="22" AutomationProperties.LiveSetting="Polite" AutomationProperties.Name="{Binding Status}">
-      <Arc Classes="spinner dialog-spinner" Classes.spinning="{Binding IsWorking}" Width="12" Height="12" StartAngle="0" SweepAngle="270"
+      <Arc Classes="spinner dialog-spinner" gwc:Spinner.IsSpinning="{Binding IsWorking}" Width="12" Height="12" StartAngle="0" SweepAngle="270"
            StrokeThickness="1.5" VerticalAlignment="Center" Margin="0,0,8,0" IsVisible="{Binding IsWorking}">
-        <Arc.RenderTransform><RotateTransform /></Arc.RenderTransform>
       </Arc>
       <TextBlock Grid.Column="1" Text="{Binding Status}" Classes="secondary" Classes.error="{Binding StatusIsError}" TextWrapping="Wrap"
                  VerticalAlignment="Center" />

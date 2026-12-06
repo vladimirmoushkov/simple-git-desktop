@@ -646,15 +646,8 @@
     <Setter Property="Height" Value="30" />
   </Style>
 
-  <!-- Status row: spinner turns only while busy; determinate bar in the chrome accent -->
-  <Style Selector="Arc.spinner.spinning">
-    <Style.Animations>
-      <Animation Duration="0:0:0.9" IterationCount="INFINITE">
-        <KeyFrame Cue="0%"><Setter Property="RotateTransform.Angle" Value="0" /></KeyFrame>
-        <KeyFrame Cue="100%"><Setter Property="RotateTransform.Angle" Value="360" /></KeyFrame>
-      </Animation>
-    </Style.Animations>
-  </Style>
+  <!-- Status row: the spinner turns only while busy (gwc:Spinner.IsSpinning, a render-thread animation: one turn per
+       0.9 s, linear); determinate bar in the chrome accent -->
   <Style Selector="ProgressBar.status">
     <Setter Property="Foreground" Value="{DynamicResource GwcChromeAccent}" />
     <Setter Property="Background" Value="{DynamicResource GwcSelectorBg}" />

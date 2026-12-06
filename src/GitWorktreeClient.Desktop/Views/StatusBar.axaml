@@ -25,9 +25,8 @@
 
       <!-- Busy: spinner, operation, determinate bar where Git reports progress, Cancel -->
       <StackPanel Name="Busy" IsVisible="{Binding IsBusy}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-        <Arc Classes="spinner" Classes.spinning="{Binding IsBusy}" Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource GwcChromeAccent}"
+        <Arc Classes="spinner" gwc:Spinner.IsSpinning="{Binding IsBusy}" Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource GwcChromeAccent}"
              StrokeThickness="1.5" VerticalAlignment="Center" IsVisible="{Binding IsBusy}">
-          <Arc.RenderTransform><RotateTransform /></Arc.RenderTransform>
         </Arc>
         <TextBlock Name="BusyText" Text="{Binding BusyText}" FontSize="12" Foreground="{DynamicResource GwcChromeText}"
                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="520" />

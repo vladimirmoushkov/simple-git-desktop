@@ -29,13 +29,16 @@ public sealed partial class MainWindow : Window, ICommandHost
     /// <summary>For the XAML previewer only: a shell with throwaway settings.</summary>
     public MainWindow() : this(PreviewSettings(), Task.CompletedTask, null, null) { }
 
-    internal MainWindow(SettingsStore settings, Task settingsLoaded, ComparisonService? comparisons, ThemePreference? theme)
+    internal MainWindow(SettingsStore settings, Task settingsLoaded, ComparisonService? comparisons, ThemePreference? theme,
+        StartupRead? startup = null)
     {
         var platform = PlatformServicesFactory.Create(() => this, theme ?? (settingsLoaded.IsCompleted ? settings.Current.Theme : ThemePreference.System));
         Shell = new ShellViewModel(new AvaloniaUiDispatcher(), platform, settings, settingsLoaded, comparisons);
         CommandBinder.Fallback = Shell.Commands;
         InitializeComponent();
         Workspace.Diagnostics.PerfTrace.Phase("window-xaml-loaded");
+        if (startup != null)
+            Shell.Workspace.UseStartupRead(startup);
         Shell.Workspace.Prepare();
         DataContext = Shell;
 

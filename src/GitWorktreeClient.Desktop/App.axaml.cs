@@ -22,7 +22,7 @@ public sealed class App : Application
         {
             var options = Program.Options;
             PerfTrace.Phase("window-create");
-            var window = new MainWindow(Program.Settings, Program.SettingsLoaded, null, null);
+            var window = new MainWindow(Program.Settings, Program.SettingsLoaded, null, null, Program.Startup);
             PerfTrace.Phase("window-created");
             desktop.MainWindow = window;
             if (PerfTrace.Enabled)

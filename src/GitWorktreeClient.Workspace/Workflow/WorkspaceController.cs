@@ -37,6 +37,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     private bool _isOpening;
     private int _generation;
     private Operation? _opening;
+    private StartupRead? _startup;
 
     public WorkspaceController(IUiDispatcher ui, IGitDiscovery discovery, OperationTracker operations, SettingsStore settings,
         Task? settingsLoaded = null, ComparisonService? comparisons = null, TimeProvider? time = null)
@@ -79,10 +80,34 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     /// <summary>Raised on the UI thread after a refresh applied a new status.</summary>
     public event Action? Refreshed;
 
+    /// <summary>
+    /// The first open adopts <paramref name="startup"/> (started from <c>Main</c>) when it opens the same checkout, and
+    /// its Git client is the one this workspace uses. Call before <see cref="Prepare"/>.
+    /// </summary>
+    public void UseStartupRead(StartupRead startup)
+    {
+        if (_git == null)
+            _startup = startup;
+    }
+
     /// <summary>Starts Git discovery early so it overlaps window creation.</summary>
     public void Prepare()
     {
-        _git ??= Task.Run(() => _discovery.FindGit() is { } path ? new GitRepository(path) : null);
+        if (_git != null)
+            return;
+        if (_startup is { } startup)
+        {
+            _git = startup.Git;
+            // The startup read ran discovery: record its answer where Settings shows the Git in use.
+            if (_discovery is SavedGitDiscovery saved)
+                _ = startup.Git.ContinueWith(task =>
+                {
+                    if (task.IsCompletedSuccessfully && task.Result is { } git && saved.Current == null)
+                        saved.Use(git.ExecutablePath);
+                }, TaskScheduler.Default);
+            return;
+        }
+        _git = Task.Run(() => _discovery.FindGit() is { } path ? new GitRepository(path) : null);
     }
 
     /// <summary>
@@ -135,13 +160,25 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                 Diagnostics.PerfTrace.Phase("git-ready");
                 var full = Path.GetFullPath(path);
                 await _settingsLoaded.ConfigureAwait(false);
-                var remembered = FindRecent(full);
-                var location = remembered == null
-                    ? await git.OpenAsync(full, ticket.Token).ConfigureAwait(false)
-                    : await git.ReopenWorkspaceAsync(full, remembered.CommonDirectory, ticket.Token).ConfigureAwait(false);
-                Diagnostics.PerfTrace.Phase(remembered == null ? "repository-opened" : "repository-reopened");
-                var status = await git.ReadWorkspaceStatusAsync(location, ticket.Token).ConfigureAwait(false);
-                Diagnostics.PerfTrace.Phase("status-read");
+                RecentRepository? remembered;
+                RepositoryLocation location;
+                RepositoryStatus status;
+                // The first open reuses the read Main started for the same checkout (StartupRead).
+                if (_startup is { } startup && await startup.TakeAsync(full, git, ticket.Token).ConfigureAwait(false) is { } early)
+                {
+                    (remembered, location, status) = (early.Remembered, early.Location, early.Status);
+                    Diagnostics.PerfTrace.Phase("status-read");
+                }
+                else
+                {
+                    remembered = FindRecent(full);
+                    location = remembered == null
+                        ? await git.OpenAsync(full, ticket.Token).ConfigureAwait(false)
+                        : await git.ReopenWorkspaceAsync(full, remembered.CommonDirectory, ticket.Token).ConfigureAwait(false);
+                    Diagnostics.PerfTrace.Phase(remembered == null ? "repository-opened" : "repository-reopened");
+                    status = await git.ReadWorkspaceStatusAsync(location, ticket.Token).ConfigureAwait(false);
+                    Diagnostics.PerfTrace.Phase("status-read");
+                }
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
                 // Start the auto-selected file's comparison now, so it reads while the UI thread lays out the lists.
                 if (_view == WorkspaceView.Changes &&
@@ -364,11 +401,13 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         }
     }
 
-    private RecentRepository? FindRecent(string full)
+    private RecentRepository? FindRecent(string full) => FindRecent(Settings, full);
+
+    internal static RecentRepository? FindRecent(SettingsStore settings, string full)
     {
         try
         {
-            return Settings.Current.Recent.ToArray().FirstOrDefault(entry =>
+            return settings.Current.Recent.ToArray().FirstOrDefault(entry =>
                 PathKeys.Same(entry.CheckoutPath, full) || PathKeys.Same(entry.MainPath, full));
         }
         catch (InvalidOperationException)

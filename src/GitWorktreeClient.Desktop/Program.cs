@@ -4,6 +4,7 @@ using GitWorktreeClient.Desktop.Platform;
 using GitWorktreeClient.Desktop.Shots;
 using GitWorktreeClient.Workspace.Settings;
 using GitWorktreeClient.Workspace.Diagnostics;
+using GitWorktreeClient.Workspace.Workflow;
 
 namespace GitWorktreeClient.Desktop;
 
@@ -16,6 +17,9 @@ internal static class Program
     /// <summary>The settings store; read on a worker from the start of Main so it overlaps Avalonia setup.</summary>
     public static SettingsStore Settings { get; private set; } = null!;
     public static Task SettingsLoaded { get; private set; } = Task.CompletedTask;
+
+    /// <summary>The first checkout's open and status read, started before Avalonia initializes (StartupRead).</summary>
+    public static StartupRead? Startup { get; private set; }
 
     [STAThread]
     public static int Main(string[] args)
@@ -74,6 +78,8 @@ internal static class Program
 
         Settings = new SettingsStore(SettingsLocation.Resolve());
         SettingsLoaded = Task.Run(Settings.Load);
+        // Git discovery, the repository open and the status read overlap Avalonia's setup and the window's construction.
+        Startup = StartupRead.Start(new SystemGitDiscovery(), Settings, SettingsLoaded, repository);
         try
         {
             PerfTrace.Phase("main");

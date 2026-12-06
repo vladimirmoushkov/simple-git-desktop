@@ -17,4 +17,15 @@ Methods: **A** real input (xdotool) on a real window under a window manager, scr
 
 ## Results
 
-(in progress)
+(in progress; interim)
+
+- `packaging/test-linux.ps1` as-is: Ubuntu 24.04, Debian 12, Fedora 42 all passed (`artifacts/qa/linux/test-linux/`).
+- Repeated packaged self-check (`--selfcheck --area all`): Ubuntu 24.04 10/10 passed, Debian 12 in progress
+  (`artifacts/qa/linux/selfcheck/`).
+- Workflows (method A+D, two runs): 19/19 checks passed (`workflows-run1/`, `workflows-run2/`).
+- Rules (method A+D, two runs): 23/23 passed (`rules-run1/`, `rules-run2/`).
+- Shapes, content, large fixture: see `shapes-run1/`, `content-base/`, `content-fonts/`, `large/`.
+
+Defects found so far (details to follow): unpushed strip says "Not pushed" after a push; conflicted files show
+"No textual changes"; bare repository reaches a Changes view with a composer; default Cancel focus ring drawn
+partially; Clone dialog validation text clipped; "No newline at end of file" drawn as an empty "…" band.

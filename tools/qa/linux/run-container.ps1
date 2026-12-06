@@ -14,13 +14,15 @@ param(
     [ValidateSet('xvfb', 'weston', 'none')] [string] $Display = 'xvfb',
     [string] $Geometry = '1920x1080',
     [int] $Dpi = 96,
-    [string[]] $ExtraArgs = @()
+    [string[]] $ExtraArgs = @(),
+    [string] $Mount = ''      # one extra -v mount, e.g. 'C:\dev\gwc-fixtures\large\repo\.git:/fixtures/large.git:ro'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 New-Item -ItemType Directory -Force $Evidence | Out-Null
 $Evidence = (Resolve-Path $Evidence).Path
 $Package = (Resolve-Path -LiteralPath $Package).Path
+if ($Mount) { $ExtraArgs += @('-v', $Mount) }
 $name = "gwc-qa-linux-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
 $shots = Join-Path $root 'src/GitWorktreeClient.Desktop/Shots'
 docker run -d --name $name --shm-size 512m @ExtraArgs `

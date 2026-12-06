@@ -58,8 +58,17 @@ internal sealed class HistoryFixture : IDisposable
         Git("mv", "docs/old name.md", "docs/new name.md");
         Commit("Rename the old notes page", "rename");
 
+        // The mode-only commit on every OS: where Git reads modes from the file system (core.filemode=true, Linux and
+        // macOS) the file itself becomes executable, or a later "add -A" would stage 0644 again; the commit takes the
+        // index as it is (QA Linux D7: "add -A" emptied this commit there).
+        if (!OperatingSystem.IsWindows())
+        {
+            var script = Path.Combine(Root, "tools", "build.sh");
+            File.SetUnixFileMode(script, File.GetUnixFileMode(script) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute |
+                                         UnixFileMode.OtherExecute);
+        }
         Git("update-index", "--chmod=+x", "tools/build.sh");
-        Commit("Make the build script executable", "mode");
+        Commit("Make the build script executable", "mode", all: false);
 
         // An empty folder is an uninitialized submodule: later "add -A" leaves the link alone.
         Directory.CreateDirectory(Path.Combine(Root, "vendor", "lib"));

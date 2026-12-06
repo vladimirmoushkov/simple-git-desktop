@@ -55,6 +55,12 @@ internal static class HistoryCheck
         var history = window.Controller.History;
         var comparison = history.Comparison;
 
+        // The fixture's mode-only commit exists on every OS, and the mode stays in the later commits (QA Linux D7).
+        Check("the fixture's mode commit makes tools/build.sh executable and later commits keep it",
+            fixture.Git("diff-tree", "--no-commit-id", "-r", "--raw", fixture.Commits["mode"]).Contains(":100644 100755 ", StringComparison.Ordinal) &&
+            fixture.Git("diff-tree", "--no-commit-id", "-r", "--name-only", fixture.Commits["mode"]).Trim() == "tools/build.sh" &&
+            fixture.Git("ls-tree", "HEAD", "--", "tools/build.sh").StartsWith("100755", StringComparison.Ordinal));
+
         // Entering History selects the newest commit and its first file.
         Press(window, Key.D2, RawInputModifiers.Control);
         WaitHistory(window);

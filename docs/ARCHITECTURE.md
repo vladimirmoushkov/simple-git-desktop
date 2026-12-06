@@ -28,6 +28,24 @@ The prototype opened a worktree, showed History, and rendered and scrolled a 58,
 
 The prototype uses more memory than R32 (235 MB against 127 MB working set once usable). One project builds for Windows x64, macOS Apple Silicon and Linux x64.
 
+## Result
+
+The finished client was measured the same way as the packaged build that ships (self-contained, ReadyToRun composite), in interleaved pairs against R32, with other jobs keeping 12–94 % of the processors busy. Times are taken at the UI-thread commit of the frame, the point R32's probe can observe. [Final measurements](perf/FINAL.md)
+
+| Median / p95 on `reference-repo` unless noted (ms) | Target (p95) | R32 | New client | Rounds faster |
+| --- | ---: | ---: | ---: | ---: |
+| Tab switch into History, first entry | 50 | 30.4 / 40.1 | 11.1 / 17.0 | 20 of 20 |
+| Cancel acknowledged during a search of 1,000,000 commits | 50 | 3.9 / 20.6 | 8.8 / 15.5 | 5 of 20 |
+| Return to an unchanged History view | 100 | 19.6 / 24.4 | 6.0 / 8.5 | 20 of 20 |
+| First History row | 300 | 163 / 286 | 33.0 / 102 | 20 of 20 |
+| Small History diff | 500 | 375 / 591 | 131 / 301 | 20 of 20 |
+| Refresh of an unchanged checkout with a diff open | 350 | 510 / 908 | 36.6 / 125 | 20 of 20 |
+| Usable window from launch | 2,000 | 800 / 1,305 | 651 / 1,025 | 16 of 20 |
+| First small diff from launch | 3,000 | 886 / 1,303 | 533 / 900 | 19 of 20 |
+| Scroll step in a 60,005-line diff (scale fixture) | 50 | 16.7 / 31.9 | 1.3 / 2.1 | 10 of 10 |
+
+The cost is memory: 276 MB working set once usable against R32's 126 MB, and up to 433 MB with the largest diff open. About 40 MB of that is the managed heap; the rest is the graphics device, Skia and native libraries. Every cache is bounded.
+
 ## Rules the code follows
 
 - **Nothing blocks the UI thread.** Git, disk, diffing and tokenizing run on worker threads. Results come back through one dispatcher interface.

@@ -1,41 +1,47 @@
 # Git Worktree Client
 
-Git Worktree Client is a native Windows desktop app for everyday Git work across multiple checkouts of the same repository.
+Git Worktree Client is a desktop app for everyday Git work across multiple checkouts of the same repository. It runs on Windows x64, Linux x64 and macOS on Apple silicon, and uses your installed Git.
 
-## Run the review build
+## Run it
 
-Extract `artifacts/GitWorktreeClient-win-x64-qa-fix-review-r32.zip` and open `GitWorktreeClient.exe` from the extracted folder. The package includes the .NET desktop runtime and uses your installed [Git for Windows](https://gitforwindows.org/).
+Build the packages with `pwsh packaging/build.ps1`. They are written to `artifacts/packages/0.33.0/`, and each one includes the .NET runtime.
 
-1. Drag the blank space beside the selectors to move the window. Click the repository name for the registered list and its **Add** and **Clone** actions. Open a row’s pencil to edit its alias, commit identity, remotes or authentication.
-2. Switch checkouts and branches from the adjacent pickers. Open either list for **New** or **Delete**. Git protects locked or dirty worktrees and checked-out or unmerged branches. Hold the sync button or use its chevron for related actions. Progress and **Cancel** appear in the header.
-3. Use Refresh on the right of **Changes** or press **F5**. The Unstaged header has select all, clear selection, and invert selection controls. The right-click Stage and Unstage actions show how many selected files they apply to. The Staged pane appears when the worktree has staged files.
-4. Opening a checkout shows its first uncommitted file, or the first changed file from its tip commit when clean. Explorer and CMD are beside the diff modes for working files. Both split layouts link scrolling on both axes. Shift plus the mouse wheel scrolls horizontally.
-5. **History** selects the newest commit and its first changed file. Search by commit ID or message, and filter the changed files separately. The icons beside the commit range enable Undo for the current tip and Squash for consecutive eligible commits.
-6. Pick a commit identity beside **Commit**. **Edit identities** in **Settings** or **Repository settings** opens the shared profile manager. Automatic mode keeps repository and worktree Git values and inherits the app’s default for the other fields. The latest commit waiting to push appears below the composer. Undo keeps the working files and puts the changes into Unstaged when the index is clean, or preserves the existing staging otherwise.
-7. Choose Git defaults, HTTPS through Git Credential Manager, an OpenSSH key file, an OpenSSH agent or Plink/Pageant in repository settings or during clone. A configured YubiKey can authenticate through a compatible agent. **Rewrite remote branch** is offered only for up to five commits of divergence on either side with remote-only commits present. It requires branch-name confirmation and a lease pinned to the last fetched remote tip.
+| System | Package | Start |
+| --- | --- | --- |
+| Windows 10 or 11, x64 | `GitWorktreeClient-0.33.0-win-x64.zip` | Extract, then open `GitWorktreeClient.exe` |
+| Linux x64 (X11 or XWayland) | `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | Extract, then run `./git-worktree-client`, or `./install.sh` for a menu entry |
+| macOS 14 or later, Apple silicon | `GitWorktreeClient-0.33.0-osx-arm64.zip` | Extract, then open `Git Worktree Client.app` |
+
+Each package has a `README.txt` with its requirements and first-run steps. [Packaging](docs/PACKAGING.md) lists what was tested on each system; the macOS package has not been started on a Mac.
+
+The previous Windows-only release, R32, is kept for comparison in `artifacts/qa-fix-review/win-x64-r32/`. Both can be installed and run at the same time. The new app keeps its own settings file and imports R32's settings once, read-only.
+
+## Use it
+
+1. The title holds the repository, worktree and branch selectors. Each opens a searchable list with its **New**, **Add**, **Clone** and **Delete** actions. Drag the empty part of the title to move the window.
+2. The sync button shows the next useful action (Fetch, Pull or Push) with the commit counts. Its chevron opens the other actions, including **Rewrite remote branch**. Progress and **Cancel** appear in the status row.
+3. **Changes** lists unstaged and staged files. Select a file to see its diff; stage, unstage and discard from the row buttons, the context menu or the keyboard. **F5** refreshes.
+4. The diff has unified, side-by-side and stacked layouts, syntax colors, word-level marks inside changed lines, a whitespace toggle, and linked scrolling on both axes. Shift plus the mouse wheel scrolls sideways.
+5. **History** shows commits with the ones not yet pushed marked. Search by commit ID or message, filter the changed files, and compare a merge with any of its parents. Undo the newest commit or squash consecutive commits from the list.
+6. **Settings** holds the theme, commit identities, Git and editor choices, and per-repository remotes and sign-in (Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink with Pageant).
 
 ## Build from source
 
-Use the .NET 10 SDK on Windows.
+Use the .NET 10 SDK.
 
 ```powershell
 dotnet build GitWorktreeClient.sln -c Release
-dotnet run --project src/GitWorktreeClient.App -c Release
-dotnet run --project tests/GitWorktreeClient.IntegrationTests -c Release
+dotnet run --project src/GitWorktreeClient.Desktop -c Release
+dotnet test tests/GitWorktreeClient.Core.Tests -c Release
+dotnet test tests/GitWorktreeClient.Workspace.Tests -c Release
 ```
 
-## Review checks
+`src/GitWorktreeClient.App` is the WPF client that R32 was built from. It builds on Windows only and is kept as the reference.
 
-The real-Git integration harness passed worktree isolation and management, local remote synchronization, divergent pull handling, and root, merge, rename, and binary diffs. The WPF smoke test exercised staging in a linked worktree, switching checkouts, opening a large commit, paging through its patch, and showing the exact commit count. A separate check confirmed foreground C# syntax colors in the final package.
+## Documents
 
-The scale fixture contained 1,000,002 commits, 100,000 tracked paths, five linked worktrees, a 5,000-file commit, and a 60,009-line unified patch. In one local run the Git core returned the first 200 commits in about 460 ms and the first 400 patch lines in about 310 ms. Full status on the 100,000-path checkout took about 13 seconds. The original review build showed the first native window in 4.4 seconds and an idle working set of about 252 MiB with a linked checkout open.
-
-The UX review build was checked through the native window for dragging and caption controls, the registered repository list, hold-to-open sync options, multi-file stage and unstage menus, and commit search. A read-only opening of `C:\dev\reference-repo` returned History rows in about 2.7 seconds after selecting the tab during one run. On the million-commit fixture, a search displayed progress, responded to Cancel, and allowed switching back to Changes in about 140 ms during a separate search.
-
-The workspace and composer build passed WPF checks for the aligned divider, folded staged pane, three diff layouts, and Markdown editing in the expanded panel. The real-Git checks covered whitespace filtering, merge, squash, undo, and remote rewrite against a disposable bare remote. A stale remote tip and a changed push URL both rejected the prepared rewrite.
-
-The visual diff build passed WPF checks for proportional scrolling in both directions and on both axes with long source lines, compact menu layout, selection controls, and light and dark contrast. Git checks covered restoring the first commit's message and staged files, and squashing three older consecutive commits while preserving the later commit and staged work.
-
-Git Credential Manager was detected. A live private GitHub sign-in and fetch after restarting the app still need to be exercised with a review account.
-
-The [implementation plan](IMPLEMENTATION_PLAN.md) describes the worktree model, scaling approach, and review criteria.
+- [Architecture decision](docs/ARCHITECTURE.md): the projects, why Avalonia, and the rules the code follows.
+- [Design](docs/DESIGN.md): the three surface levels, colors, spacing, and each view's rules.
+- [Performance](docs/perf/FINAL.md): final timings against R32, with the [R32 baseline](docs/perf/BASELINE-R32.md).
+- [Packaging](docs/PACKAGING.md): the build, publish configuration, package contents and smoke tests.
+- [Parity](docs/PARITY.md): every R32 behavior and where it lives in the new client.

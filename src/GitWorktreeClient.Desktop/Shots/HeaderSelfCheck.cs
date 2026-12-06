@@ -218,9 +218,15 @@ internal static class HeaderSelfCheck
         var windowClosed = false;
         window.Closed += (_, _) => windowClosed = true;
         var commit = shell.Operations.Start("Committing…", OperationOptions.UncancellableWrite);
-        Click(window, window.TitleBar.CloseButton);
+        // Where the system draws the frame (Linux by default) the app's own button is hidden, so the close request
+        // comes from the window itself, as the frame's button sends it.
+        var ownButton = window.TitleBar.CloseButton.IsEffectivelyVisible;
+        if (ownButton)
+            Click(window, window.TitleBar.CloseButton);
+        else
+            window.Close();
         Pump(() => windowClosed || guard.IsClosePending, 2_000);
-        Check("the caption Close button waits for a write that must finish", !windowClosed && window.IsVisible &&
+        Check($"{(ownButton ? "the caption Close button" : "a close request from the system frame")} waits for a write that must finish", !windowClosed && window.IsVisible &&
             guard.IsClosePending && commit.Text == "Committing…" + CloseGuard.ClosingSuffix);
         commit.Complete();
         Pump(() => windowClosed, 5_000);

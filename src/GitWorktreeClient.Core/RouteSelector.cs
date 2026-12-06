@@ -7,6 +7,10 @@ namespace GitWorktreeClient.Core;
 /// The cheaper route (exponentially weighted mean of observed wall times) is used; the other route is
 /// re-measured every <see cref="ProbeInterval"/> reads so the choice follows load and repository growth.
 /// A native read that declines (a guard failed) counts as infinitely slow until the next probe.
+/// The first native read of a repository is a warm-up: it pays one-time costs (loading libgit2 and opening the handle,
+/// filling the index cache, JIT, a cold file cache, and at startup the UI framework's own initialization on the same
+/// CPUs), so the next read is native again and replaces it before the routes are compared. Without that, one slow first
+/// read sent every later refresh of a small checkout through a process start.
 /// </summary>
 internal sealed class RouteSelector(double nativeFastEnoughMs)
 {
@@ -19,6 +23,7 @@ internal sealed class RouteSelector(double nativeFastEnoughMs)
         public double? Native;
         public double? Command;
         public int Reads;
+        public int NativeSamples;
     }
 
     /// <summary>True when the next read of <paramref name="key"/> should try the native route.</summary>
@@ -29,6 +34,9 @@ internal sealed class RouteSelector(double nativeFastEnoughMs)
         {
             var read = ++timings.Reads;
             if (timings.Native is not { } native)
+                return true;
+            // Measure native once more after the warm-up read (a declined read is a guard, not a timing).
+            if (timings.NativeSamples == 1 && !double.IsPositiveInfinity(native))
                 return true;
             // A process-based read cannot be faster than starting a process; do not probe it then.
             if (native <= nativeFastEnoughMs)
@@ -46,7 +54,13 @@ internal sealed class RouteSelector(double nativeFastEnoughMs)
         lock (timings)
         {
             if (native)
-                timings.Native = Blend(timings.Native, milliseconds);
+            {
+                timings.NativeSamples++;
+                // The second native sample replaces the warm-up sample instead of blending with it.
+                timings.Native = timings.NativeSamples == 2 && timings.Native is { } warmUp && !double.IsPositiveInfinity(warmUp)
+                    ? milliseconds
+                    : Blend(timings.Native, milliseconds);
+            }
             else
                 timings.Command = Blend(timings.Command, milliseconds);
         }

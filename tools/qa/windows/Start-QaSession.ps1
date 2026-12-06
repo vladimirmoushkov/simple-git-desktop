@@ -147,6 +147,8 @@ try {
     }
 }
 finally {
+    # The Store-packaged pwsh can leave the job object; end the driver this session started by its PID.
+    if ($driverPid) { Stop-Process -Id $driverPid -Force -ErrorAction SilentlyContinue }
     [GwcQaHost]::Close()
     Log 'session closed (job terminated, desktop closed)'
     Set-Content (Join-Path $Session 'closed.txt') (Get-Date).ToString('o')

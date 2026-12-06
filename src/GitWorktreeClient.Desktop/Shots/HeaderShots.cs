@@ -57,6 +57,22 @@ internal static class HeaderShots
                 Close(welcome);
             }
         }
+        // A bare repository: History only, the Changes tab disabled (PARITY §1).
+        foreach (var (variant, theme, preference) in new[]
+                 {
+                     (ThemeVariant.Light, "light", ThemePreference.Light), (ThemeVariant.Dark, "dark", ThemePreference.Dark)
+                 })
+        {
+            Application.Current!.RequestedThemeVariant = variant;
+            var bare = new MainWindow(fixture.Settings(preference), Task.CompletedTask, null, preference) { Width = 1270, Height = 810 };
+            bare.Show();
+            bare.Shell.Start(fixture.Origin);
+            Pump(() => bare.Controller.Session is { Location.IsBare: true } && !bare.Shell.Operations.IsBusy &&
+                       bare.Controller.History.Commits.Count > 0, 30_000);
+            Pump(() => false, 300);
+            written += Capture(bare, directory, $"header-bare-{theme}-1270x810");
+            Close(bare);
+        }
         Console.WriteLine($"{written} screenshots in {clock.Elapsed.TotalSeconds:0.0} s");
         return 0;
     }

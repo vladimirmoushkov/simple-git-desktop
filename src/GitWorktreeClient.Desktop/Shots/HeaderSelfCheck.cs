@@ -172,6 +172,26 @@ internal static class HeaderSelfCheck
         list = fixture.Git(fixture.Main, "worktree", "list", "--porcelain");
         Check("Unlock removes the lock", !list.Contains("locked On a removable drive", StringComparison.Ordinal));
 
+        // A bare repository opens on History; Changes is disabled and says why, Ctrl+1 does nothing (QA D9).
+        window.Controller.Open(fixture.Origin);
+        Pump(() => window.Controller.Session is { Location.IsBare: true } && !shell.Operations.IsBusy, 30_000);
+        Pump(() => false, 100);
+        Check("a bare repository opens on History", window.Controller.Session is { Location.IsBare: true } &&
+            window.Controller.View == Workspace.Workflow.WorkspaceView.History && window.Sidebar.History.IsVisible);
+        Check("its Changes tab is disabled and says a bare repository has no working files", !window.ChangesTab.IsEnabled &&
+            ToolTip.GetTip(window.ChangesTab) as string == Workspace.Shell.ShellViewModel.BareHasNoChanges &&
+            window.HistoryTab.IsEnabled);
+        Press(window, Key.D1, RawInputModifiers.Control);
+        Check("Ctrl+1 does nothing there", window.Controller.View == Workspace.Workflow.WorkspaceView.History &&
+            window.Sidebar.History.IsVisible && !window.Sidebar.ChangesPane.IsVisible);
+        Click(window, window.ChangesTab);
+        Check("a click on the Changes tab does nothing there", window.Controller.View == Workspace.Workflow.WorkspaceView.History &&
+            window.Sidebar.Tabs.SelectedIndex == 1);
+        window.Controller.Open(fixture.Main);
+        Wait(window, fixture.Main);
+        Check("back in a checkout the Changes tab is enabled again", window.ChangesTab.IsEnabled &&
+            ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)");
+
         Measure(window, fixture);
 
         // Close while a write that must finish runs: refused now, closes itself afterwards (inconsistency 20).

@@ -151,7 +151,10 @@ public sealed class ShellViewModel : ObservableObject
     private void AttachHandlers()
     {
         Commands[WorkspaceCommands.Refresh].SetHandler(_ => Workspace.Refresh(), _ => !Workspace.IsOpening);
-        Commands[WorkspaceCommands.ShowChanges].SetHandler(_ => Workspace.SetView(WorkspaceView.Changes));
+        // A bare repository has no working files: Changes is disabled there (PARITY §1) and says why.
+        Commands[WorkspaceCommands.ShowChanges].SetHandler(_ => Workspace.SetView(WorkspaceView.Changes),
+            _ => Workspace.Session is not { Location.IsBare: true },
+            _ => Workspace.Session is { Location.IsBare: true } ? BareHasNoChanges : null);
         Commands[WorkspaceCommands.ShowHistory].SetHandler(_ => Workspace.SetView(WorkspaceView.History));
         Commands[WorkspaceCommands.OpenFolder].SetHandler(
             _ => Platform.Shell.OpenFolderAsync(Workspace.Session!.CheckoutPath));
@@ -215,6 +218,9 @@ public sealed class ShellViewModel : ObservableObject
     /// The window is closing for good: drafts are written, and every Git instance stops its helper processes and closes
     /// its repository handles (Core's <see cref="Core.GitRepository.Dispose"/>).
     /// </summary>
+    /// <summary>The Changes tab's tooltip in a bare repository.</summary>
+    public const string BareHasNoChanges = "A bare repository has no working files";
+
     public void Shutdown()
     {
         Composer.Drafts.Flush();

@@ -386,7 +386,8 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
 
     public void SetView(WorkspaceView view)
     {
-        if (view == _view)
+        // A bare repository has no working files, so no Changes view (PARITY §1).
+        if (view == _view || view == WorkspaceView.Changes && Session is { Location.IsBare: true })
             return;
         View = view;
         if (view == WorkspaceView.History)

@@ -123,7 +123,7 @@ Frontends must emit the events marked *required*; the rest are optional. Unknown
 | `done` *required* | `id`, optional outcome fields, `noFrame` | app | Completion: the action's work has finished (no read, write, diff load or highlighting in flight) and its content is rendered. If the end state changes nothing visible, the state time is used and `noFrame: true` is set. |
 | `stall` | `ms`, `at`, `phase` | app | UI thread could not run an input-priority callback for `ms` > 50 starting at `at`. |
 | `git` | `args`, `ms`, `exit`, `pid`, `ppid`, `top`, `endUtc` | runner or app | One Git child process (`utc` = process creation). `top` = direct child of the app. |
-| `mem` | `phase`, `workingSetMb`, `privateMb`, `managedMb` | app | At least at `usable` and at scenario end (`phase: "end"`). |
+| `mem` | `phase`, `workingSetMb`, `privateMb`, `managedMb`, optional `gcCommittedMb` | app | At least at `usable` and at scenario end (`phase: "end"`). `gcCommittedMb` (Avalonia frontend): memory the GC has committed; private minus it is native and runtime memory. |
 | `end` *required* | `stallCount`, `worstStallMs` | app | Scenario finished; the runner stops the process after this. |
 | `op` | `ms`, `cat`, `prio`, `name`, `phase` | app | UI-thread work item ≥ 8 ms (WPF: dispatcher operation; category render/continuation/input/timer/other). |
 | `input` | `id`, `route` | app | How the input was injected. |

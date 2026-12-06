@@ -125,12 +125,16 @@ public static class PerfTrace
         var working = process.WorkingSet64 / 1048576.0;
         var priv = process.PrivateMemorySize64 / 1048576.0;
         var managed = GC.GetTotalMemory(false) / 1048576.0;
+        // GC-committed memory separates the managed heap's share of private bytes from native allocations
+        // (graphics, Skia, HarfBuzz, libgit2) and the runtime.
+        var gc = GC.GetGCMemoryInfo();
         Write("mem", w =>
         {
             w.WriteString("phase", at);
             w.WriteNumber("workingSetMb", Math.Round(working, 1));
             w.WriteNumber("privateMb", Math.Round(priv, 1));
             w.WriteNumber("managedMb", Math.Round(managed, 1));
+            w.WriteNumber("gcCommittedMb", Math.Round(gc.TotalCommittedBytes / 1048576.0, 1));
         });
     }
 

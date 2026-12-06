@@ -23,10 +23,13 @@ internal sealed class GitReadOptions
     public const int DefaultNativeStatusEntryLimit = 12_000;
 
     /// <summary>
-    /// A native status at or below this many milliseconds is kept without measuring Git's status:
-    /// no process-based read was observed below it on the reference machine.
+    /// A native status at or below this many milliseconds is kept without measuring Git's status. At 50 ms a small
+    /// checkout's native read (about 60 ms under load on `reference-repo`) kept probing `git status`, which took 230–520 ms
+    /// there under the same load, so one F5 in two paid a process start (docs/perf/FINAL.md, gap 6). Where Git can win
+    /// (5,000 entries in 513 directories: native about 150–180 ms) the native read is above this and both routes are
+    /// still measured.
     /// </summary>
-    public const double DefaultNativeFastEnoughMs = 50;
+    public const double DefaultNativeFastEnoughMs = 100;
 
     public ReadRoute Status { get; set; } = ReadRoute.Auto;
     public ReadRoute CommitFiles { get; set; } = ReadRoute.Auto;

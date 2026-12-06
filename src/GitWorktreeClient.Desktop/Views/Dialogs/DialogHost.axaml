@@ -100,12 +100,22 @@
       <DockPanel DataContext="{Binding Current}" x:DataType="dlg:DialogViewModel">
         <Border DockPanel.Dock="Bottom" Classes="dialog-footer">
           <Grid ColumnDefinitions="*,Auto">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="0,0,12,0">
-              <TextBlock Text="{Binding BusyText}" IsVisible="{Binding IsBusy}" Classes="secondary" VerticalAlignment="Center" />
-              <TextBlock Text="{Binding Error}" IsVisible="{Binding HasError}" Classes="secondary error" TextWrapping="Wrap"
-                         VerticalAlignment="Center" AutomationProperties.LiveSetting="Assertive" />
-            </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+            <!-- Busy text or the error, never both. A plain panel gives the text the column's width, so a long
+                 message wraps beside the buttons instead of running under them. -->
+            <Panel VerticalAlignment="Center" Margin="0,0,12,0">
+              <TextBlock Text="{Binding BusyText}" IsVisible="{Binding IsBusy}" Classes="secondary" VerticalAlignment="Center"
+                         TextWrapping="Wrap" />
+              <TextBlock Text="{Binding Error}" Classes="secondary error" TextWrapping="Wrap"
+                         VerticalAlignment="Center" AutomationProperties.LiveSetting="Assertive">
+                <TextBlock.IsVisible>
+                  <MultiBinding Converter="{x:Static BoolConverters.And}">
+                    <Binding Path="HasError" />
+                    <Binding Path="!IsBusy" />
+                  </MultiBinding>
+                </TextBlock.IsVisible>
+              </TextBlock>
+            </Panel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Bottom">
               <Button Name="CancelButton" Content="{Binding CancelText}" IsVisible="{Binding HasCancel}" MinWidth="80"
                       Command="{Binding Cancel}" />
               <Button Name="PrimaryButton" Content="{Binding PrimaryText}" MinWidth="80" Command="{Binding Accept}"

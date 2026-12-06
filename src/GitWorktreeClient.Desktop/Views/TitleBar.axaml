@@ -22,8 +22,11 @@
       </Grid>
     </Button>
 
-    <Grid Name="TitleRight" Grid.Column="2" ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto">
-      <Button Name="WorktreeChip" Classes="chip" Margin="8,0,0,0" MaxWidth="240" VerticalAlignment="Center"
+    <Grid Name="TitleRight" Grid.Column="2" ColumnDefinitions="*,Auto,Auto,Auto">
+      <!-- The chips share what the sync button and window controls leave: the longer name trims first, and at least
+           32 px of drag region stays between the branch chip and the sync button. -->
+      <gwc:ShrinkPanel Name="Chips" Spacing="8" Margin="8,0,32,0" HorizontalAlignment="Left" VerticalAlignment="Center">
+      <Button Name="WorktreeChip" Classes="chip" MaxWidth="240" VerticalAlignment="Center"
               ToolTip.Tip="{Binding WorktreeTooltip}" AutomationProperties.Name="Worktree"
               AutomationProperties.HelpText="{Binding WorktreeText}" IsVisible="{Binding HasSession}" IsEnabled="{Binding CanSwitch}">
         <Grid ColumnDefinitions="Auto,*,Auto">
@@ -32,7 +35,7 @@
           <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
         </Grid>
       </Button>
-      <Button Name="BranchChip" Grid.Column="1" Classes="chip" Margin="8,0,0,0" MaxWidth="300" VerticalAlignment="Center"
+      <Button Name="BranchChip" Classes="chip" MaxWidth="300" VerticalAlignment="Center"
               ToolTip.Tip="{Binding BranchTooltip}" AutomationProperties.Name="Branch"
               AutomationProperties.HelpText="{Binding BranchText}" IsVisible="{Binding ShowBranch}" IsEnabled="{Binding CanSwitchBranch}">
         <Grid ColumnDefinitions="Auto,*,Auto">
@@ -41,11 +44,9 @@
           <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
         </Grid>
       </Button>
+      </gwc:ShrinkPanel>
 
-      <!-- Column 2 is the drag region between the branch chip and the sync button (never narrower than 32 px). -->
-      <Border Grid.Column="2" MinWidth="32" Background="Transparent" />
-
-      <StackPanel Name="SyncGroup" Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
+      <StackPanel Name="SyncGroup" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
                   IsVisible="{Binding Sync.IsVisible}">
         <!-- Primary segment: the verb chosen from the status and remotes (SyncRules); Down or Alt+Down opens the menu. -->
         <Button Name="SyncButton" Classes="sync left" input:CommandBinder.Command="sync.primary"
@@ -62,11 +63,11 @@
           <gwc:Icon Data="{StaticResource IconChevronDown}" Size="14" />
         </Button>
       </StackPanel>
-      <Button Name="SettingsButton" Grid.Column="4" Classes="chrome icon" Margin="0,0,4,0" VerticalAlignment="Center"
+      <Button Name="SettingsButton" Grid.Column="2" Classes="chrome icon" Margin="0,0,4,0" VerticalAlignment="Center"
               input:CommandBinder.Command="settings.open" AutomationProperties.Name="Settings">
         <gwc:Icon Data="{StaticResource IconSettings}" />
       </Button>
-      <StackPanel Name="CaptionButtons" Grid.Column="5" Orientation="Horizontal">
+      <StackPanel Name="CaptionButtons" Grid.Column="3" Orientation="Horizontal">
         <Button Name="MinimizeButton" Classes="caption" ToolTip.Tip="Minimize" AutomationProperties.Name="Minimize">
           <Path Data="M0,5.5 H10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" Width="10" Height="10" />
         </Button>

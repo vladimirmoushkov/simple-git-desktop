@@ -113,12 +113,14 @@
             </StackPanel>
           </Grid>
         </Border>
-        <StackPanel DockPanel.Dock="Top" Margin="20,18,20,0" Spacing="3">
+        <StackPanel DockPanel.Dock="Top" Margin="20,18,20,12" Spacing="3">
           <TextBlock Classes="title" Text="{Binding Title}" TextWrapping="Wrap" />
           <TextBlock Classes="secondary" Text="{Binding Subtitle}" IsVisible="{Binding HasSubtitle}" TextWrapping="Wrap" />
         </StackPanel>
+        <!-- The gap under the header stays put; a hairline appears once the body has scrolled under it. -->
+        <Border Name="HeaderLine" DockPanel.Dock="Top" Height="1" Background="{DynamicResource GwcLine}" Opacity="0" />
         <ScrollViewer Name="Body" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" MaxHeight="520">
-          <ContentControl Content="{Binding}" Margin="20,14,20,0" IsEnabled="{Binding !IsBusy}" />
+          <ContentControl Content="{Binding}" Margin="20,2,20,14" IsEnabled="{Binding !IsBusy}" />
         </ScrollViewer>
       </DockPanel>
     </Border>

@@ -60,7 +60,7 @@ Minimum window 1040 × 608. The sidebar is 382 px by default and resizes between
 
 ### Title, 44 px, level 1
 
-Left to right: repository chip (spans the sidebar width), worktree chip, branch chip, drag region, sync button, settings, window controls. Chips are 30 px high with 8 px between them and 8 px from the window edges and the sidebar seam. The sync button is the only light element in the title: icon, verb (Fetch, Pull, Push, Publish) and counts such as `↑1 ↓2`, with a separate chevron segment for the menu. The drag region between the branch chip and the sync button is never narrower than 32 px.
+Left to right: repository chip (spans the sidebar width), worktree chip, branch chip, drag region, sync button, settings, window controls. Chips are 30 px high with 8 px between them and 8 px from the window edges and the sidebar seam. The sync button is the only light element in the title: icon, verb (Fetch, Pull, Push, Publish) and counts such as `↑1 ↓2`, with a separate chevron segment for the menu. The drag region between the branch chip and the sync button is never narrower than 32 px. When the title is too narrow for both names, the longer of the worktree and branch chips narrows first and its name trims in the middle. The sync button, settings and window controls keep their full width at every window size.
 
 - Windows: custom minimize, maximize and close at the right, 46 × 44 px, close turns red on hover. Snap layouts work on the maximize button.
 - macOS: native traffic lights at the left. The repository chip starts after them. No custom window buttons.
@@ -80,8 +80,13 @@ Left: the checkout path while idle. During work it shows a spinner, the operatio
 ### Comparison, level 3
 
 - Header, 40 px: file name, then directory in muted text, then `+10 −2` in green and red. For renames `old → new`. Right side: layout segments (Unified, Split, Stacked), whitespace toggle, full-context toggle, previous and next change with `2 / 5`, overflow menu.
-- Body: line numbers, then a 16 px marker column with `+` or `−` beside the text, then code. Added and removed lines are tinted across the full width with a stronger tint on the changed characters. Collapsed context is a slim band with the count of hidden lines. Both split orientations scroll together on both axes. Shift plus wheel scrolls sideways.
+- Body: line numbers, then a 16 px marker column with `+` or `−` beside the text, then code. Added and removed lines are tinted across the full width with a stronger tint on the changed words. Marks cover whole words (`attempt` to `attempts` marks both words), and changes separated only by blanks join into one mark. A long name that mostly stays marks only the part that differs. A line that shares less than 30% of its words and symbols with the line it replaces gets no marks: the row tint already shows that it was rewritten. Collapsed context is a slim band with the count of hidden lines. Both split orientations scroll together on both axes. Shift plus wheel scrolls sideways.
+- Overview ruler: a 4 px lane at the right edge with one mark per changed stretch. In a file shorter than the view a mark sits beside its rows and is as tall as they are. In a longer file marks are proportional and at least 2 px tall.
 - No selection, loading over 150 ms, binary files, too-large files and errors each have a centered message with one suggested action, in the same place as the code.
+
+### Dialogs
+
+In-window, centered over a scrim. The title and subtitle stay fixed while the body scrolls, and a hairline appears under them once the body has scrolled. The footer holds Cancel and one primary action at the right. A destructive action is red and never the default.
 
 ## Flyout for repository, worktree and branch
 

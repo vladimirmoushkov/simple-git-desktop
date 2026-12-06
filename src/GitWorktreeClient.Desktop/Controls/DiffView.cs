@@ -1026,6 +1026,9 @@ public sealed class DiffView : Control
         if (count == 0 || track.Height <= 0)
             return _ruler = [];
         var pixels = (int)track.Height;
+        // A row never claims more of the lane than its own height, so in a file shorter than the view each mark
+        // sits beside its rows instead of stretching down the lane.
+        var perRow = Math.Min((double)pixels / count, LineHeight);
         var marks = new byte[pixels];
         for (var index = 0; index < count; index++)
         {
@@ -1035,8 +1038,8 @@ public sealed class DiffView : Control
                 kind = after[index].Kind;
             if (kind is not (PatchLineKind.Added or PatchLineKind.Removed))
                 continue;
-            var from = (int)((long)index * pixels / count);
-            var to = Math.Max(from + 1, (int)((long)(index + 1) * pixels / count));
+            var from = (int)(index * perRow);
+            var to = Math.Max(from + 1, (int)((index + 1) * perRow));
             var bit = kind == PatchLineKind.Added ? (byte)1 : (byte)2;
             for (var pixel = from; pixel < to && pixel < pixels; pixel++)
                 marks[pixel] |= bit;

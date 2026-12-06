@@ -62,6 +62,7 @@ public sealed partial class DialogHost : UserControl
     public DialogHost()
     {
         InitializeComponent();
+        Body.ScrollChanged += (_, _) => HeaderLine.Opacity = Body.Offset.Y > 0.5 ? 1 : 0;
         DataTemplates.Insert(0, new DialogViews.Locator());
         Surface.AddHandler(KeyDownEvent, OnKeyDown);
         // Clicks on the scrim do nothing (no light dismiss: a half-filled form must not vanish).

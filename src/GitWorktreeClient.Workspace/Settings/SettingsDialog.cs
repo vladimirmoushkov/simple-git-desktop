@@ -299,7 +299,7 @@ public sealed class SettingsDialog : DialogViewModel
         else if (catalog != null)
             EditorHint = catalog.Editors.Count == 0
                 ? "No editor was found; files open in the system default editor."
-                : $"{catalog.Editors.Count} editor(s) found. Empty uses the system default editor.";
+                : $"{catalog.Editors.Count} {(catalog.Editors.Count == 1 ? "editor" : "editors")} found. Empty uses the system default editor.";
     }
 
     private IReadOnlyList<GitIdentity> Profiles => _identityEdits?.Profiles ?? _feature.Settings.Current.AuthorProfiles;

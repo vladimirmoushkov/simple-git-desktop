@@ -153,7 +153,7 @@ public sealed class ComparisonAlignmentTests
     }
 
     [Fact]
-    public void Inline_difference_matches_the_R32_algorithm()
+    public void Inline_difference_marks_an_inserted_argument()
     {
         var (before, after) = ComparisonBuilder.InlineDifference("var total = sum(a, b);", "var total = sum(a, c, b);");
         Assert.Empty(before);

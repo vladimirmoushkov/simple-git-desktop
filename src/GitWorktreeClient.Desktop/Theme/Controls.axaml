@@ -514,7 +514,6 @@
     <Setter Property="BorderBrush" Value="{DynamicResource GwcLine}" />
     <Setter Property="BorderThickness" Value="0,1,0,0" />
     <Setter Property="Padding" Value="20,12" />
-    <Setter Property="Margin" Value="0,14,0,0" />
   </Style>
 
   <Style Selector="ComboBox">

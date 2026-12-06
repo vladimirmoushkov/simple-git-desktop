@@ -351,7 +351,7 @@
             </StackPanel>
             <CheckBox Content="Lock the worktree after creating it" />
           </StackPanel>
-          <Border Classes="dialog-footer">
+          <Border Classes="dialog-footer" Margin="0,14,0,0">
             <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
               <Button Content="Cancel" MinWidth="80" />
               <Button Classes="primary" Content="Create worktree" MinWidth="80" />
@@ -380,7 +380,7 @@
               </Button>
             </StackPanel>
           </Grid>
-          <Border DockPanel.Dock="Bottom" Classes="dialog-footer">
+          <Border DockPanel.Dock="Bottom" Classes="dialog-footer" Margin="0,14,0,0">
             <Grid ColumnDefinitions="*,Auto">
               <TextBlock Classes="secondary" Text="Summary 46 / 72 · 1 file staged" VerticalAlignment="Center" />
               <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">

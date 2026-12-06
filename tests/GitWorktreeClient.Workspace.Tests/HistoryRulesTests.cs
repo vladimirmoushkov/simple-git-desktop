@@ -241,59 +241,66 @@ public sealed class ComparisonStateTests
     }
 
     [Fact]
-    public void Pooled_intra_line_difference_matches_the_original_algorithm()
+    public void Intra_line_marks_are_ordered_and_leave_the_same_text_on_both_sides()
     {
         var random = new Random(7);
-        const string alphabet = "ab cd(){};=x";
-        for (var round = 0; round < 3_000; round++)
+        string[] words = ["alpha", "beta", "attempt", "attempts", "x", "0", "30", "(", ")", ";", " ", "  ", "=", ".", "TryWater", "東京", "é"];
+        string Line() => string.Concat(Enumerable.Range(0, random.Next(0, 30)).Select(_ => words[random.Next(words.Length)]));
+        for (var round = 0; round < 5_000; round++)
         {
-            var before = new string(Enumerable.Range(0, random.Next(0, 90)).Select(_ => alphabet[random.Next(alphabet.Length)]).ToArray());
-            var after = random.Next(4) == 0 ? before
-                : new string(Enumerable.Range(0, random.Next(0, 90)).Select(_ => alphabet[random.Next(alphabet.Length)]).ToArray());
-            var (expectedBefore, expectedAfter) = Reference(before, after);
-            var (actualBefore, actualAfter) = ComparisonBuilder.InlineDifference(before, after);
-            Assert.Equal(expectedBefore, actualBefore);
-            Assert.Equal(expectedAfter, actualAfter);
+            var before = Line();
+            var after = random.Next(4) == 0 ? before : Line();
+            // No similarity cutoff: every pair is marked, so what is left unmarked must be the same text.
+            var (beforeSpans, afterSpans) = ComparisonBuilder.InlineDifference(before, after, minimumSimilarity: 0);
+            Assert.Equal(Unmarked(before, beforeSpans), Unmarked(after, afterSpans));
+            if (before == after)
+            {
+                Assert.Empty(beforeSpans);
+                Assert.Empty(afterSpans);
+            }
         }
 
-        // R32's algorithm with a fresh table, as it was before the pooled rewrite.
-        static (ChangedSpan[], ChangedSpan[]) Reference(string before, string after)
+        // The text outside the marks, without blanks (a mark may take in the blanks between two changes).
+        static string Unmarked(string text, ChangedSpan[] spans)
         {
-            var prefix = 0;
-            while (prefix < before.Length && prefix < after.Length && before[prefix] == after[prefix]) prefix++;
-            int beforeEnd = before.Length, afterEnd = after.Length;
-            while (beforeEnd > prefix && afterEnd > prefix && before[beforeEnd - 1] == after[afterEnd - 1]) { beforeEnd--; afterEnd--; }
-            int n = beforeEnd - prefix, m = afterEnd - prefix;
-            if (n == 0 || m == 0 || (long)n * m > 16_384)
-                return (n == 0 ? [] : [new ChangedSpan(prefix, n)], m == 0 ? [] : [new ChangedSpan(prefix, m)]);
-            var lcs = new int[n + 1, m + 1];
-            for (var i = n - 1; i >= 0; i--)
-                for (var j = m - 1; j >= 0; j--)
-                    lcs[i, j] = before[prefix + i] == after[prefix + j] ? lcs[i + 1, j + 1] + 1 : Math.Max(lcs[i + 1, j], lcs[i, j + 1]);
-            var ub = new bool[n];
-            var ua = new bool[m];
-            int a = 0, b = 0;
-            while (a < n && b < m)
+            var builder = new System.Text.StringBuilder();
+            var position = 0;
+            foreach (var span in spans)
             {
-                if (before[prefix + a] == after[prefix + b]) { ub[a++] = true; ua[b++] = true; }
-                else if (lcs[a + 1, b] >= lcs[a, b + 1]) a++;
-                else b++;
+                Assert.True(span.Length > 0 && span.Start >= position && span.Start + span.Length <= text.Length);
+                // A mark never splits a surrogate pair or separates a combining mark from its letter.
+                Assert.False(span.Start < text.Length && (char.IsLowSurrogate(text[span.Start]) || text[span.Start] == '́'));
+                var end = span.Start + span.Length;
+                Assert.False(end < text.Length && (char.IsLowSurrogate(text[end]) || text[end] == '́'));
+                builder.Append(text, position, span.Start - position);
+                position = end;
             }
-            return (Spans(ub, prefix), Spans(ua, prefix));
+            builder.Append(text, position, text.Length - position);
+            return string.Concat(builder.ToString().Where(c => !char.IsWhiteSpace(c)));
         }
+    }
 
-        static ChangedSpan[] Spans(bool[] unchanged, int prefix)
-        {
-            var spans = new List<ChangedSpan>();
-            for (var index = 0; index < unchanged.Length;)
-            {
-                if (unchanged[index]) { index++; continue; }
-                var start = index;
-                while (index < unchanged.Length && !unchanged[index]) index++;
-                spans.Add(new ChangedSpan(prefix + start, index - start));
-            }
-            return spans.ToArray();
-        }
+    [Theory]
+    // A changed word is marked whole on both sides.
+    [InlineData("for (var attempt = 0;", "for (var attempts = 0;", "attempt", "attempts")]
+    [InlineData("return FromSeconds(5);", "return FromSeconds(30);", "5", "30")]
+    // An insertion inside a line marks only what was inserted.
+    [InlineData("// Water every tree.", "// Water every tree, then wait.", "", ", then wait")]
+    [InlineData("    indent", "        indent", "", "    ")]
+    // Changes separated only by blanks read as one mark.
+    [InlineData("call(one two, x);", "call(three four, x);", "one two", "three four")]
+    // A long word that mostly stays keeps the common part unmarked.
+    [InlineData("ReadSettingsAsync(path)", "ReadSettings2Async(path, token)", "", "2|, token")]
+    [InlineData("var x = LoadRepositoryState();", "var x = LoadWorktreeState();", "LoadRepositoryState", "LoadWorktreeState")]
+    [InlineData("var x = LoadRepositoryStateAsync();", "var x = LoadWorktreeStateAsync();", "Repository", "Worktree")]
+    // Lines with almost nothing in common are not marked at all.
+    [InlineData("    TryWater();", "    for (var attempt = 0; attempt < 3; attempt++)", "", "")]
+    [InlineData("alpha beta", "gamma delta", "", "")]
+    public void Intra_line_marks_follow_words(string before, string after, string beforeMarks, string afterMarks)
+    {
+        var (beforeSpans, afterSpans) = ComparisonBuilder.InlineDifference(before, after);
+        Assert.Equal(beforeMarks, string.Join('|', beforeSpans.Select(span => before.Substring(span.Start, span.Length))));
+        Assert.Equal(afterMarks, string.Join('|', afterSpans.Select(span => after.Substring(span.Start, span.Length))));
     }
 
     [Fact]

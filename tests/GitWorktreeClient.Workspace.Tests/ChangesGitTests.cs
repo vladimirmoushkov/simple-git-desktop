@@ -363,8 +363,9 @@ public sealed class ChangesGitTests : IAsyncLifetime
     private static async Task<bool> UndoAsync(ChangesHarness app)
     {
         var undo = await app.Get(() => app.Composer.Actions.UndoAsync());
-        await app.WaitAsync(() => app.Shell.Dialogs.Current is ConfirmationDialog);
-        var dialog = await app.Get(() => (ConfirmationDialog)app.Shell.Dialogs.Current!);
+        // The integration shares History's undo confirmation (same rules: destructive, Cancel default, the commit named).
+        await app.WaitAsync(() => app.Shell.Dialogs.Current is UndoCommitDialog);
+        var dialog = await app.Get(() => (UndoCommitDialog)app.Shell.Dialogs.Current!);
         Assert.True(dialog.IsDestructive);
         Assert.Equal(DialogDefault.Cancel, dialog.Default);
         await app.Do(dialog.Accept);

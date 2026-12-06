@@ -165,7 +165,7 @@ internal static class ChangesShots
 
         // Undo confirmation naming the commit.
         _ = shell.Commands[ChangesCommands.UndoLastCommit].ExecuteAsync();
-        Pump(() => shell.Dialogs.Current is ConfirmationDialog, 2_000);
+        Pump(() => shell.Dialogs.Current is UndoCommitDialog, 2_000);
         Pump(() => false, 150);
         count += Capture(window, directory, $"undo-confirm-{suffix}");
         shell.Dialogs.Current?.Cancel();

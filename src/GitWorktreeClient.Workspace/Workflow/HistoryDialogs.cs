@@ -60,10 +60,12 @@ public sealed record SquashedCommit(string ShortId, string Subject);
 /// </summary>
 public sealed class UndoCommitDialog : DialogViewModel
 {
-    public UndoCommitDialog(Commit commit, string branch) : base("Undo the latest commit?")
+    /// <param name="explanation">Where the changes go when the caller knows it (the composer knows the index); else the general rule.</param>
+    public UndoCommitDialog(Commit commit, string branch, string? explanation = null) : base("Undo the latest commit?")
     {
         Commit = commit;
         Branch = branch;
+        _explanation = explanation;
         Subtitle = $"{branch} moves back to the commit before it.";
         PrimaryText = "Undo commit";
         IsDestructive = true;
@@ -73,7 +75,9 @@ public sealed class UndoCommitDialog : DialogViewModel
     public string Branch { get; }
     public string Target => $"{Commit.ShortId}  {Commit.Subject}";
 
-    public string Explanation =>
+    private readonly string? _explanation;
+
+    public string Explanation => _explanation ??
         "The changes stay in this checkout. Git keeps them staged when the index already contains staged changes; " +
         "otherwise they become unstaged changes. The message goes back to the commit message box.";
 }

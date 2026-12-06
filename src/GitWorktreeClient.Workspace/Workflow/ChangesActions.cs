@@ -110,10 +110,11 @@ public sealed class ChangesActions
             session.Status.Branch is not { } branch)
             return false;
         var staysStaged = _changes.Staged.Count > 0;
-        var confirmed = await _shell.Dialogs.ConfirmAsync("Undo the latest commit?",
-            $"The commit is removed from {branch}. The files in this checkout are not changed: " +
-            (staysStaged ? "its changes are staged together with the files already staged." : "its changes return to Unstaged."),
-            $"{commit.ShortId}  {commit.Subject}", "Undo commit", destructive: true).ConfigureAwait(true);
+        // The same confirmation as History's "Undo commit", with the exact placement (the composer knows the index).
+        var confirmed = await _shell.Dialogs.ShowAsync(new UndoCommitDialog(commit.Commit, branch,
+            "The files in this checkout are not changed: " +
+            (staysStaged ? "its changes are staged together with the files already staged." : "its changes return to Unstaged.") +
+            " The message goes back to the commit message box.")).ConfigureAwait(true);
         if (!confirmed || !ReferenceEquals(_composer.PendingCommit, commit) || Workspace.Session?.Location.GitDirectory != session.Location.GitDirectory)
             return false;
         return await UndoCommitAsync(session, branch, commit.Commit.Id).ConfigureAwait(true);

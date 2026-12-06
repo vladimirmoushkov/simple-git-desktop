@@ -60,6 +60,15 @@ public sealed class DiffView : Control
     private double _dragOffset;
     private bool _hoverV;
     private bool _hoverH;
+    /// <summary>
+    /// True inside <see cref="Render"/>. Rule: nothing reachable from the render pass raises an event synchronously or
+    /// changes a property of any visual (Avalonia throws "Visual was invalidated during the render pass"); signals that
+    /// originate there are posted. The raisers assert it in Debug builds.
+    /// </summary>
+    private bool _rendering;
+
+    /// <summary>Inside the render pass (the self-check asserts that no event arrives while this is true).</summary>
+    internal bool IsInRenderPass => _rendering;
     private bool _signaledFirst;
     private bool _signaledComplete;
     private GlyphRun? _plusRun;
@@ -92,10 +101,17 @@ public sealed class DiffView : Control
     public double MaxVerticalOffset => MaxOffsetY;
     public double MaxHorizontalOffset => MaxOffsetX;
 
-    /// <summary>Raised after a render pass that drew rows of a document for the first time.</summary>
-    public event Action<ComparisonDocument>? FirstRowsRendered;
-    /// <summary>Raised after the first render pass of a completed document.</summary>
-    public event Action<ComparisonDocument>? CompleteRendered;
+    /// <summary>
+    /// What a render pass drew: the document and the composition batch requested during that pass (the batch that
+    /// carries the drawn rows), so a frame probe can wait for exactly that frame although the event itself is raised
+    /// after the pass (<see cref="Render"/> never raises events: see <see cref="_rendering"/>).
+    /// </summary>
+    public sealed record RenderedRows(ComparisonDocument Document, Avalonia.Rendering.Composition.Transport.CompositionBatch? Batch);
+
+    /// <summary>Raised (posted, after the pass) when a render pass drew rows of a document for the first time.</summary>
+    public event Action<RenderedRows>? FirstRowsRendered;
+    /// <summary>Raised (posted, after the pass) after the first render pass of a completed document.</summary>
+    public event Action<RenderedRows>? CompleteRendered;
     /// <summary>Raised when the scroll offset changes (for the change position readout).</summary>
     public event Action? ViewportChanged;
     /// <summary>Raised when the text selection changes (copy commands re-evaluate).</summary>
@@ -131,7 +147,7 @@ public sealed class DiffView : Control
             UpdateRowCount();
             TryRestore();
             InvalidateVisual();
-            ViewportChanged?.Invoke();
+            RaiseViewportChanged();
         }
         else if (change.Property == LayoutModeProperty)
         {
@@ -153,7 +169,7 @@ public sealed class DiffView : Control
             ClampOffsets();
             _rulerKey = null;
             InvalidateVisual();
-            ViewportChanged?.Invoke();
+            RaiseViewportChanged();
         }
         else if (change.Property == MessageProperty)
             InvalidateVisual();
@@ -266,7 +282,7 @@ public sealed class DiffView : Control
             _offsetX = restore.OffsetX;
             ClampOffsets();
             RestoreSelection(document, restore);
-            ViewportChanged?.Invoke();
+            RaiseViewportChanged();
             return;
         }
         restore.Scanned = rows.Count;
@@ -297,7 +313,7 @@ public sealed class DiffView : Control
         var a = Find(anchor.OldLine, anchor.NewLine);
         var c = Find(caret.OldLine, caret.NewLine);
         _selection = a >= 0 && c >= 0 ? new Selection(anchor.Pane, a, anchor.Column, c, caret.Column) : null;
-        SelectionChanged?.Invoke();
+        RaiseSelectionChanged();
     }
 
     // ----- geometry -----
@@ -397,18 +413,51 @@ public sealed class DiffView : Control
         {
             _restore = null;
             InvalidateVisual();
-            ViewportChanged?.Invoke();
+            RaiseViewportChanged();
         }
     }
 
     // ----- rendering -----
 
+    private void RaiseViewportChanged()
+    {
+        System.Diagnostics.Debug.Assert(!_rendering, "ViewportChanged raised during the render pass");
+        ViewportChanged?.Invoke();
+    }
+
+    private void RaiseSelectionChanged()
+    {
+        System.Diagnostics.Debug.Assert(!_rendering, "SelectionChanged raised during the render pass");
+        SelectionChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// A signal from the render pass: the composition batch is requested now (inside the pass, so it is the batch that
+    /// carries what was just drawn, as the bench's probe did when the event was synchronous); the event runs after the pass.
+    /// </summary>
+    private void PostRendered(ComparisonDocument document, bool complete)
+    {
+        var batch = Avalonia.Rendering.Composition.ElementComposition.GetElementVisual(this)?.Compositor.RequestCompositionBatchCommitAsync();
+        var signal = new RenderedRows(document, batch);
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            System.Diagnostics.Debug.Assert(!_rendering);
+            (complete ? CompleteRendered : FirstRowsRendered)?.Invoke(signal);
+        });
+    }
+
     public override void Render(DrawingContext context)
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var offsets = (_offsetY, _offsetX);
+        _rendering = true;
         try { RenderCore(context); }
         finally
         {
+            _rendering = false;
+            // Offsets clamped during the pass (rows or size changed): the readout follows after the pass.
+            if (offsets != (_offsetY, _offsetX))
+                Avalonia.Threading.Dispatcher.UIThread.Post(RaiseViewportChanged);
             var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if (ms > 16 && GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Enabled)
                 GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Write("slow-render", w =>
@@ -468,12 +517,12 @@ public sealed class DiffView : Control
         {
             GitWorktreeClient.Workspace.Diagnostics.PerfTrace.Phase("diff-render-end");
             _signaledFirst = true;
-            FirstRowsRendered?.Invoke(document);
+            PostRendered(document, complete: false);
         }
         if (drew && document.IsComplete && !_signaledComplete)
         {
             _signaledComplete = true;
-            CompleteRendered?.Invoke(document);
+            PostRendered(document, complete: true);
         }
     }
 
@@ -896,7 +945,7 @@ public sealed class DiffView : Control
         if (_selection == null)
             return;
         _selection = null;
-        SelectionChanged?.Invoke();
+        RaiseSelectionChanged();
     }
 
     private void DrawSelection(DrawingContext context, DiffRow row, Selection range, int index, double x, double top, Rect codeRect)
@@ -949,7 +998,7 @@ public sealed class DiffView : Control
         if (rows.Count == 0)
             return;
         _selection = new Selection(pane, 0, 0, rows.Count - 1, rows[^1].Text.Length);
-        SelectionChanged?.Invoke();
+        RaiseSelectionChanged();
         InvalidateVisual();
     }
 
@@ -1175,7 +1224,7 @@ public sealed class DiffView : Control
             _selection = new Selection(hit.Pane, hit.Row, hit.Column, hit.Row, hit.Column);
         _drag = Drag.Select;
         e.Pointer.Capture(this);
-        SelectionChanged?.Invoke();
+        RaiseSelectionChanged();
         InvalidateVisual();
         e.Handled = true;
     }
@@ -1215,7 +1264,7 @@ public sealed class DiffView : Control
                 (hit.Row != selection.CaretRow || hit.Column != selection.CaretColumn))
             {
                 _selection = selection with { CaretRow = hit.Row, CaretColumn = hit.Column };
-                SelectionChanged?.Invoke();
+                RaiseSelectionChanged();
                 InvalidateVisual();
             }
             return;
@@ -1336,7 +1385,7 @@ public sealed class DiffView : Control
             ScrollTo(top);
         else if (top + LineHeight > _offsetY + height)
             ScrollTo(top + LineHeight - height);
-        SelectionChanged?.Invoke();
+        RaiseSelectionChanged();
         InvalidateVisual();
     }
 
@@ -1400,7 +1449,7 @@ public sealed class DiffView : Control
         var blocks = Blocks;
         ScrollTo((blocks[block - 1] - 2) * LineHeight);
         _jump = (block, _offsetY);
-        ViewportChanged?.Invoke();
+        RaiseViewportChanged();
     }
 
     // ----- palette -----

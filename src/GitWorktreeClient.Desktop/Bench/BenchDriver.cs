@@ -53,8 +53,8 @@ internal sealed partial class BenchDriver
         var driver = new BenchDriver(window, scenario, lifetime);
         // Subscribe before the checkout opens so no launch milestone can be missed.
         var pane = window.ChangesComparison;
-        driver._launchFirst = driver.Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
-        driver._launchDone = driver.Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
+        driver._launchFirst = driver.RowsPresented(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
+        driver._launchDone = driver.RowsPresented(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         driver._usable = Signal(h => window.Controller.Opened += h, h => window.Controller.Opened -= h);
         var started = false;
         window.Opened += (_, _) =>
@@ -172,8 +172,8 @@ internal sealed partial class BenchDriver
         var ack = TabPresented();
         var firstRow = Presented(h => history.CommitsApplied += h, h => history.CommitsApplied -= h);
         var firstFile = Presented(h => history.FilesApplied += h, h => history.FilesApplied -= h);
-        var firstDiff = Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
-        var done = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
+        var firstDiff = RowsPresented(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
+        var done = RowsPresented(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         Inject(id, "history.enter", () => _input!.Click(_window.HistoryTab));
         Emit("ack", id, await ack.WaitAsync(StepTimeout));
         Emit("first", id, await firstRow.WaitAsync(StepTimeout), "commit-row");
@@ -195,8 +195,8 @@ internal sealed partial class BenchDriver
     {
         var id = PerfTrace.NextActionId();
         var ack = TabPresented();
-        var firstRows = Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
-        var complete = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
+        var firstRows = RowsPresented(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
+        var complete = RowsPresented(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         Inject(id, name, () => _input!.Click(tab));
         var acked = await ack.WaitAsync(StepTimeout);
         Emit("ack", id, acked);
@@ -251,8 +251,8 @@ internal sealed partial class BenchDriver
             throw new InvalidOperationException($"Row for {item.Path} is not realized.");
         var id = PerfTrace.NextActionId();
         var ack = Presented<object?>(h => list.SelectionChanged += (s, e) => h(null), _ => { });
-        var firstRows = Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
-        var complete = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
+        var firstRows = RowsPresented(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
+        var complete = RowsPresented(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         var start = Inject(id, name, () => _input!.Click(row, new Point(row.Bounds.Width / 3, row.Bounds.Height / 2)));
         Emit("ack", id, await ack.WaitAsync(StepTimeout));
         var first = await Task.WhenAny(firstRows, complete);
@@ -423,6 +423,27 @@ internal sealed partial class BenchDriver
             remove(handler!);
             // Requested inside the handler, so the batch is the one carrying this change.
             FrameProbe.NextPresentedAsync(_window, label: Label).ContinueWith(task => completion.TrySetResult(task.Result));
+        };
+        add(handler);
+        return completion.Task;
+    }
+
+    /// <summary>
+    /// Completes with the presented time of the frame that drew the rows: the diff view requested that composition
+    /// batch inside its render pass and raises the event after the pass (it never raises events during rendering).
+    /// </summary>
+    private Task<Presented> RowsPresented(Action<Action<Controls.DiffView.RenderedRows>> add, Action<Action<Controls.DiffView.RenderedRows>> remove)
+    {
+        var completion = new TaskCompletionSource<Presented>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fired = 0;
+        Action<Controls.DiffView.RenderedRows>? handler = null;
+        handler = signal =>
+        {
+            if (Interlocked.Exchange(ref fired, 1) != 0)
+                return;
+            remove(handler!);
+            var probe = signal.Batch is { } batch ? FrameProbe.FromBatch(batch, label: Label) : FrameProbe.NextPresentedAsync(_window, label: Label);
+            probe.ContinueWith(task => completion.TrySetResult(task.Result));
         };
         add(handler);
         return completion.Task;

@@ -126,8 +126,8 @@ internal sealed partial class BenchDriver
         var id = PerfTrace.NextActionId();
         var ack = Presented<object?>(h => list.SelectionChanged += (_, _) => h(null), _ => { });
         var file = Presented(h => history.FilesApplied += h, h => history.FilesApplied -= h);
-        var firstRows = Presented<ComparisonDocument>(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
-        var complete = Presented<ComparisonDocument>(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
+        var firstRows = RowsPresented(h => pane.Diff.FirstRowsRendered += h, h => pane.Diff.FirstRowsRendered -= h);
+        var complete = RowsPresented(h => pane.Diff.CompleteRendered += h, h => pane.Diff.CompleteRendered -= h);
         Inject(id, name + ".select", () => _input!.Click(row, new Point(row.Bounds.Width / 3, row.Bounds.Height / 2)));
         Emit("ack", id, await ack.WaitAsync(StepTimeout));
         Emit("mark", id, await file.WaitAsync(StepTimeout), "file");

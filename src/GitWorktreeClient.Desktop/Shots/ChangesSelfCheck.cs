@@ -7,6 +7,7 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitWorktreeClient.Core;
+using GitWorktreeClient.Desktop.Controls;
 using GitWorktreeClient.Workspace.Commands;
 using GitWorktreeClient.Workspace.Comparison;
 using GitWorktreeClient.Workspace.Dialogs;
@@ -90,9 +91,10 @@ internal static class ChangesSelfCheck
             RightClick(window, Row(view.UnstagedList, 1)!);
             Check("right-clicking a selected row keeps the multi-selection", changes.Selection.Count == 3);
             var fileMenu = (MenuFlyout)view.UnstagedList.ContextFlyout!;
-            Pump(() => fileMenu.IsOpen, 3_000);       // a loaded machine can take over 1 s to open it
-            Check("the context menu opens with the exact count", fileMenu.IsOpen &&
-                fileMenu.Items.OfType<MenuItem>().First().Header as string == "_Stage 3 files");
+            // Wait for the condition itself (open and labelled), not for a time.
+            bool MenuReady() => fileMenu.IsOpen && fileMenu.Items.OfType<MenuItem>().First().Header as string == "_Stage 3 files";
+            Pump(MenuReady, 10_000);
+            Check("the context menu opens with the exact count", MenuReady());
             fileMenu.Hide();
             Pump(() => false, 50);
             RightClick(window, Row(view.UnstagedList, 5)!);
@@ -174,6 +176,59 @@ internal static class ChangesSelfCheck
             }
             else
                 Check("the fixture has src/app/Large.cs", false);
+
+            // ---- render-pass safety: refresh a scrolled document 200 times while its viewport restore is pending
+            // (packaging saw "Visual was invalidated during the render pass" when the render pass raised ViewportChanged).
+            if (changes.Selected?.Path == "src/app/Large.cs")
+            {
+                var diff = window.ChangesComparison.Diff;
+                var file = Path.Combine(window.Controller.Session!.CheckoutPath, "src", "app", "Large.cs");
+                var original = File.ReadAllText(file);
+                Exception? failure = null;
+                var rounds = 0;
+                // Any event from the diff view while it renders breaks the rule, whether or not Avalonia notices.
+                var duringRender = 0;
+                void Observe() { if (diff.IsInRenderPass) duringRender++; }
+                Action viewportObserver = Observe, selectionObserver = Observe;
+                Action<DiffView.RenderedRows> rowsObserver = _ => Observe();
+                diff.ViewportChanged += viewportObserver;
+                diff.SelectionChanged += selectionObserver;
+                diff.FirstRowsRendered += rowsObserver;
+                diff.CompleteRendered += rowsObserver;
+                try
+                {
+                    for (; rounds < 200; rounds++)
+                    {
+                        diff.ScrollTo(200 + rounds % 7 * 40);
+                        var before = changes.Comparison.Document;
+                        WriteRetrying(file, original + Environment.NewLine + $"    var round{rounds} = {rounds};" + Environment.NewLine);
+                        window.Controller.Refresh(background: true);
+                        // Render frames while the re-read streams in: the restore is pending until its line arrives.
+                        Pump(() => !ReferenceEquals(before, changes.Comparison.Document), 10_000);
+                        Pump(() => false, 10);
+                    }
+                    WaitIdle(shell);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                finally
+                {
+                    WriteRetrying(file, original);
+                    diff.ViewportChanged -= viewportObserver;
+                    diff.SelectionChanged -= selectionObserver;
+                    diff.FirstRowsRendered -= rowsObserver;
+                    diff.CompleteRendered -= rowsObserver;
+                }
+                Check($"200 refreshes with a pending viewport restore render without an exception ({rounds} done)",
+                    failure == null && rounds == 200);
+                Check($"the diff view raises no event inside its render pass ({duringRender} raised)", duringRender == 0);
+                if (failure != null)
+                    Console.WriteLine($"      {failure.GetType().Name}: {failure.Message}");
+                window.Controller.Refresh();
+                WaitIdle(shell);
+            }
 
             // ---- drafts survive view switches and checkout switches
             composer.Message = "Draft kept across views";
@@ -284,8 +339,8 @@ internal static class ChangesSelfCheck
 
             // ---- undo: confirmation names the commit, Cancel is the default, changes return to Unstaged
             var undo = shell.Commands[ChangesCommands.UndoLastCommit].ExecuteAsync();
-            Pump(() => shell.Dialogs.Current is ConfirmationDialog, 2_000);
-            var confirm = shell.Dialogs.Current as ConfirmationDialog;
+            Pump(() => shell.Dialogs.Current is UndoCommitDialog, 2_000);
+            var confirm = shell.Dialogs.Current as UndoCommitDialog;
             Check("undo asks first, naming the commit, with Cancel as the default", confirm is { IsDestructive: true, Default: DialogDefault.Cancel } &&
                 confirm.Target?.Contains("Commit from the self-check") == true);
             confirm?.Accept();
@@ -326,6 +381,23 @@ internal static class ChangesSelfCheck
 
     private static Button RowAction(ListBoxItem row) =>
         row.GetVisualDescendants().OfType<Button>().First(button => button.Classes.Contains("row-actions"));
+
+    /// <summary>Writes a fixture file; a reader of the app may hold it mapped for a moment (Windows refuses the write then).</summary>
+    private static void WriteRetrying(string file, string text)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.WriteAllText(file, text);
+                return;
+            }
+            catch (IOException) when (attempt < 50)
+            {
+                Pump(() => false, 20);
+            }
+        }
+    }
 
     private static void WaitIdle(Workspace.Shell.ShellViewModel shell)
     {

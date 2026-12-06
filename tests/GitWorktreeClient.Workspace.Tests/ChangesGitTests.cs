@@ -361,6 +361,34 @@ public sealed class ChangesGitTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_unpushed_strip_leaves_once_the_commit_is_on_the_upstream()
+    {
+        // A clone of a bare origin with one pushed commit (QA Linux D1).
+        var seed = TestGit.NewRepository(_root, "seed", ("a.txt", "a\n"));
+        var origin = Path.Combine(_root, "origin.git");
+        TestGit.Run(_root, "clone", "-q", "--bare", seed, origin);
+        var work = Path.Combine(_root, "work");
+        TestGit.Run(_root, "clone", "-q", origin, work);
+        TestGit.Write(work, "a.txt", "a changed\n");
+        await using var app = await ChangesHarness.OpenAsync(work, Settings);
+        Assert.True(await app.DoAsync(() => app.Composer.Actions.StageAsync(app.Changes.Unstaged)));
+        await app.WhenIdleAsync();
+        await app.Do(() => app.Composer.Message = "Change a");
+        Assert.True(await app.DoAsync(() => app.Composer.Actions.CommitAsync()));
+        await app.WhenIdleAsync();
+        await app.WaitAsync(() => app.Composer.PendingCommit?.Subject == "Change a");
+        Assert.StartsWith("Not pushed", await app.Get(() => app.Composer.PendingCaption), StringComparison.Ordinal);
+
+        // Pushed elsewhere (the CLI), then F5: the commit is on the upstream, so the strip leaves.
+        TestGit.Run(work, "push", "-q", "origin", "HEAD");
+        Assert.Equal("", TestGit.Run(work, "rev-list", "@{upstream}..HEAD").Trim());
+        await app.RefreshAsync();
+        await app.WaitAsync(() => app.Composer.PendingCommit == null);
+        Assert.False(await app.Get(() => app.Composer.HasPendingCommit));
+        Assert.Equal("", await app.Get(() => app.Composer.PendingCaption));
+    }
+
+    [Fact]
     public async Task The_undo_dialog_says_whether_the_message_comes_back_or_the_draft_stays()
     {
         var repo = TestGit.NewRepository(_root, "undo-draft", ("a.txt", "a\n"));

@@ -37,7 +37,7 @@ public sealed class ComposerViewModel : ObservableObject
     private ComposerIdentity _identity = ComposerIdentity.Reading;
     private RepositoryIdentityChoice _choice = RepositoryIdentityChoice.Automatic;
     private CommitItem? _pending;
-    private (string Checkout, string Head, bool LocalOnly)? _pendingKey;
+    private (string Checkout, string Head, bool LocalOnly, string? Upstream, int Ahead)? _pendingKey;
 
     public ComposerViewModel(ShellViewModel shell)
     {
@@ -431,7 +431,9 @@ public sealed class ComposerViewModel : ObservableObject
 
     /// <summary>
     /// R32's eligibility: a branch with a HEAD and either no upstream, commits ahead of it, or this session's own commit
-    /// at HEAD. Identical requests are not read again.
+    /// at HEAD. With an upstream the strip shows only while HEAD is in Core's exact unpushed set (the set History marks
+    /// with), so it leaves once the commit is on the upstream, after a push and a refresh (QA Linux D1). Identical
+    /// requests are not read again.
     /// </summary>
     internal void UpdatePending()
     {
@@ -444,7 +446,8 @@ public sealed class ComposerViewModel : ObservableObject
             return;
         }
         var localOnly = status.Upstream == null && head != RecentCommit;
-        var key = (session.Location.GitDirectory, head, localOnly);
+        var tracked = status.Upstream != null;
+        var key = (session.Location.GitDirectory, head, localOnly, status.Upstream, status.Ahead);
         if (_pendingKey == key)
             return;
         _pendingKey = key;
@@ -458,6 +461,19 @@ public sealed class ComposerViewModel : ObservableObject
         {
             try
             {
+                if (tracked)
+                {
+                    var unpushed = await git.ListUnpushedCommitsAsync(checkout, token: ticket.Token).ConfigureAwait(false);
+                    if (!unpushed.Ids.Contains(head, StringComparer.OrdinalIgnoreCase))
+                    {
+                        _shell.Ui.Post(() =>
+                        {
+                            if (ticket.IsCurrent && _shell.Workspace.Session?.Location.GitDirectory == checkout.GitDirectory)
+                                PendingCommit = null;
+                        });
+                        return;
+                    }
+                }
                 var commit = await git.ReadPendingTipAsync(checkout, head, localOnly, ticket.Token).ConfigureAwait(false);
                 var item = commit != null && commit.Id == head ? new CommitItem(commit, now) : null;
                 _shell.Ui.Post(() =>

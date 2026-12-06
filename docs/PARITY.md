@@ -255,6 +255,7 @@ Paths are relative to `src/GitWorktreeClient.App/`. The `file:line` references p
 
 ### Pending (unpushed) commit strip
 - **Eligibility:** a worktree on a branch with a HEAD, and one of: no upstream, ahead > 0, or this session's own commit is HEAD. `LocalOnly` means no upstream and not this session's commit. `MainWindow.Revisions.cs:67-79`
+  - Portable frontend: with an upstream the strip shows only while HEAD is in Core's exact unpushed set (`ListUnpushedCommitsAsync`, the set History marks with), so after a push and a refresh it leaves even for this session's own commit; R32 kept showing it as "Not pushed".
 - **Loading:** waits for the diff preview, then for an idle dispatcher, then calls `ReadPendingTipAsync(tip, localOnly)` under `_pendingRead`. Identical requests are deduplicated through the `PendingTip` record. `MainWindow.Revisions.cs:80-110`
 - **Display:** shown when the loaded commit is HEAD and belongs to the current checkout. It shows the subject, "Author · local date (g format)", and the tooltip "shortId · subject\n…". The undo button is enabled when `CanEditHistory`. `MainWindow.Revisions.cs:44-58`
 

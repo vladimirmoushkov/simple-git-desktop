@@ -1,90 +1,314 @@
 # QA report: Git Worktree Client 0.33.0, Windows package
 
-Status: in progress (updated as checks complete).
+Independent QA of the exact Windows package. Status: complete for the items listed; open items are in "Not tested".
 
 ## Package and environment
 
 | Item | Value |
 | --- | --- |
 | Package | `GitWorktreeClient-0.33.0-win-x64.zip`, 70,409,731 bytes |
-| SHA-256 tested | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` (matches `SHA256SUMS` and the manifest; 234 extracted files match the manifest's sizes and hashes, no extra files) |
-| Built from | commit `853de78` (manifest `commit`, `commitDirty: false`) |
-| Windows | Windows 11 Pro 10.0.26300 (x64) |
-| Session | the app and the QA driver run on a private desktop (`CreateDesktop`, never the input desktop) inside a job object; started from a non-interactive tool shell |
-| Git | 2.46.2.windows.1, private `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1` |
-| Display scale | 144 DPI (150 %) on the private desktop: every real-window check below ran at 150 % |
-| Composition | `GWC_COMPOSITION=redirection` always; `GWC_RENDER=software` for sessions that take screenshots (see Methods) |
-| Settings | a session-local file via `GIT_WORKTREE_CLIENT_SETTINGS_PATH` |
+| SHA-256 tested | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` (matches `SHA256SUMS` and the manifest; the 234 extracted files match the manifest's sizes and hashes, no extra files) |
+| Built from | commit `853de78` (manifest `commit`, `commitDirty: false`); report written on branch `qa/0.33.0` at the same commit |
+| Windows | Windows 11 Pro 10.0.26300 (x64); Windows 10 not available |
+| Session | the app and the QA driver ran on private desktops (`CreateDesktop`, never the input desktop) inside job objects, started from a non-interactive tool shell; nothing was shown on or captured from the interactive desktop |
+| Git | 2.46.2.windows.1; every Git process (app and CLI) used a private `GIT_CONFIG_GLOBAL` in the QA work folder and `GIT_CONFIG_NOSYSTEM=1` |
+| Display scale | 144 DPI (150 %) on the private desktop: every real-window check ran at 150 % |
+| Composition / renderer | `GWC_COMPOSITION=redirection` in every real-window run; `GWC_RENDER=software` in sessions that took screenshots (see Methods) |
+| Settings | a session-local file via `GIT_WORKTREE_CLIENT_SETTINGS_PATH` (the user's settings were never read or written) |
+| Load | the machine was shared with other jobs; no timing below is a measurement |
+
+Work folder: `%LOCALAPPDATA%\Temp\gwc-qa-win-1e516d16` (disposable repositories, sessions, simulated servers).
+Evidence: `artifacts/qa/windows/` (git-ignored); paths in this report are relative to it.
 
 ## Methods
 
-- **A. Real input on a real window.** `tools/qa/windows/Start-QaSession.ps1` creates a private desktop and starts the
-  extracted `GitWorktreeClient.exe` and `QaDriver.ps1` on it, both in one job object. The driver walks the UI Automation
-  tree of the app's windows, sends real window messages (mouse move/down/up posted to the window at the element's
-  position; keys sent as `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP` with Ctrl/Shift/Alt placed in the app thread's keyboard state
-  through `AttachThreadInput` + `SetKeyboardState`), and captures windows with `PrintWindow`.
-  `SendInput` is not possible here: from the private desktop it returns 0 with error 5 (the desktop is not the input
-  desktop, `OpenInputDesktop` is denied), so no hardware-level input was used. With the default renderer
-  (ANGLE/DirectX swap chain) `PrintWindow` and a window-DC `BitBlt` return a white image on the uncomposed private
-  desktop; with `GWC_RENDER=software` both return the real frame. Screenshots therefore come from software-rendered
-  sessions; behaviour was also exercised with the default renderer where noted.
-- **B. In-app driver** (bench scenarios on a private desktop).
-- **C. Headless from the package** (`--selfcheck`, `--shots`).
-- **D. Git command line comparison** after each write.
+- **A. Real input on a real window.** `tools/qa/windows/Start-QaSession.ps1` creates a private desktop and a job
+  object, starts the extracted `GitWorktreeClient.exe` and `QaDriver.ps1` on that desktop, and serves commands through a
+  session folder (`QaClient.psm1`, `QaSteps.psm1`). The driver reads the UI Automation tree of the app's windows and
+  sends real window messages to the app's own window procedure: mouse move/down/up/double-click/wheel posted at the
+  element's position (the popup window for menus and flyouts), keys as `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP` per character
+  (`VK_PACKET` for non-ASCII), with Ctrl/Shift/Alt placed in the app thread's keyboard state (`AttachThreadInput` +
+  `SetKeyboardState`); captures use `PrintWindow`. The system folder picker was driven with `WM_SETTEXT` and
+  `WM_COMMAND IDOK` (`pick-folder.ps1`).
+  - `SendInput` is impossible there: from the private desktop it returns 0 with error 5 (`OpenInputDesktop` denied).
+  - With the default renderer `PrintWindow` and a window-DC `BitBlt` return a white image on the uncomposed private
+    desktop; with `GWC_RENDER=software` they return the real frame, so screenshots come from software-rendered sessions.
+    The default renderer was used for the first sessions (open, UIA tree, input) and for the bench runs.
+  - Tooltip popups do not open from posted pointer moves on the inactive desktop. Tooltip text was checked through UIA
+    `HelpText`, which Avalonia fills from `ToolTip.Tip`.
+  - Hover-only row actions were reached through selection/keyboard focus (they show on hover, selection or focus).
+- **B. In-app driver**: bench scenarios through `src/GitWorktreeClient.Desktop/Bench/Run-PrivateDesktop.ps1`.
+- **C. Headless from the package**: `--selfcheck` and `--shots` from the extracted folder (the test-only
+  `Shots/New-ChangesFixture.ps1` copied next to the exe, as the smoke test does).
+- **D. Git command line comparison** after each write, in the same repository or a twin built identically
+  (`New-QaRepos.ps1 -Shape twin` gives byte-identical commits).
 
-Evidence lives under `artifacts/qa/windows/` (git-ignored); paths below are relative to it.
+Read-only repositories: before and after opening `C:\dev\gwc-fixtures\large\repo` and the private repository, every
+file under their `.git` was listed with size, time and hash (`Snapshot-GitDir.ps1`): **no difference** in either
+(65 and 1,456 files). Both were opened with `GIT_OPTIONAL_LOCKS=0`.
 
 ## Smoke test
 
-`pwsh packaging/smoke-windows.ps1 <zip> -WorkDir <qa work>\smoke -Keep`, run as-is with the private Git environment:
-**passed**, all 6 steps (package hash; 234 files; version resources and icon; `--selfcheck --area all` in 159 s with
-shell, header, changes, settings and history passing; `--shots --area shell` 108 PNG; `cold-launch` bench on a
-private desktop, usable 1,342 ms after process start). Log: `smoke-run1.log`.
+`pwsh packaging/smoke-windows.ps1 <zip> -WorkDir <work>\smoke -Keep`, run as-is with the private Git environment:
+**passed**, all 6 steps: package hash; 234 files; version resources and icon; `--selfcheck --area all` in 159 s
+(shell, header, changes, settings, history all pass); `--shots --area shell` 108 PNG; `cold-launch` on a private
+desktop, usable 1,342 ms after process start. Log: `smoke-run1.log`.
 
 ## Matrix
 
-Method letters as above. "Evidence" paths are under `artifacts/qa/windows/`. Every write was compared with Git (D)
-in the same step unless the row says otherwise.
-
-### Write workflows (real window, 150 %)
+### Write workflows (A + D, 150 %)
 
 | Check | Result | Method | Evidence / comparison |
 | --- | --- | --- | --- |
-| Stage several files with the keyboard (click, Shift+Down, Space) | passed | A+D | `git status`: both became `A`; `s06/` |
-| Stage one file with the row button | passed | A+D | `s06/03-after-stage.png` |
-| Unstage one file from the context menu ("Unstage 1 file", exact count) | passed | A+D | `s06/04-context-menu-0.png` |
-| Unstage several files with Enter (click + Ctrl+click in Staged) | passed | A+D | `git status` |
-| Discard (one, several, keyboard, context menu) | **failed** (D3) | A | no discard command exists anywhere (context menu: Unstage/Stage, Reveal, Open, Copy path) |
-| Commit with the configured identity (Ctrl+Enter in the message box) | passed | A+D | new commit tree = `git write-tree` of the index before, parent = old HEAD, author/committer `QA Tester <qa@example.invalid>`; box cleared |
-| Amend | untested: not offered by the app (no amend command; R32 had none) | — | |
-| Push (sync button "Push ↑1") | passed | A+D | remote `main`, local and `origin/main` all = new commit |
-| Fetch (Ctrl+Shift+F) with a new remote commit | passed | A+D | `origin/main` = remote tip, HEAD unchanged, button "Pull", tooltip "0 ahead · 1 behind" |
-| Pull (sync button) with unrelated local changes | passed | A+D | fast-forward to remote tip; local changes kept |
-| Create branch (flyout footer, Enter) | passed | A+D | `symbolic-ref` = new branch at HEAD |
-| Switch branch (flyout, type to filter, Enter) | passed | A+D | |
-| Branch checked out elsewhere routes to that worktree | passed | A+D | footer "feature is already checked out in …"; main checkout unchanged |
-| Delete branch (row action, confirm names the branch, red primary) | passed | A+D | ref gone |
-| Merge into current (row action) | passed | A+D | fast-forward, same result as `git merge` |
-| Switch worktree (Ctrl+Shift+T, filter typed in the flyout, Enter; arrows) | passed | A | title, status path and chips follow |
-| Unlock / lock with a Unicode reason | passed | A+D | `git worktree list --porcelain` `locked "Relocked by QA \320\272…"` |
-| New worktree with a new branch | passed with invalid folder → error; see D6 | A+D | error summary misleading; Git leaves the new branch behind exactly as `git worktree add -b` does on the CLI (not an app defect) |
-| Delete worktree (row action, confirmation names path) | passed | A+D | folder removed, `git worktree list` |
-| Move worktree (current one) | passed | A+D | `git worktree list` shows new path, app follows |
+| Open a repository from the command line | passed | A | every session |
+| Add existing (Ctrl+O, system folder picker) | passed | A | 6 repositories added; `s16/` |
+| Clone from a local bare repository | passed | A+D | HEAD = bare HEAD, upstream `origin/main` |
+| Clone over HTTP with authentication (simulated) | passed | A+D | see Authentication |
+| Initialize (repository flyout) | passed | A+D | `.git` created, branch `main` |
+| Remove from list (current repository) | passed | A | confirmation says files stay; folder still on disk; Welcome title |
+| Switch repository (Ctrl+Shift+R, type, Enter) | passed | A | |
+| Switch worktree (Ctrl+Shift+T, filter, arrows, Enter) | passed (chip sizing: D5) | A | title, path and chips follow |
+| Branch checked out elsewhere routes to that worktree | passed | A+D | footer "feature is already checked out in …" |
+| Create, switch, delete branch; merge into current | passed | A+D | `symbolic-ref`, `for-each-ref`; merge = `git merge` fast-forward |
+| New worktree with a new branch | passed | A+D | invalid folder → error, see D6; Git itself leaves the new branch behind (`git worktree add -b` does the same) |
+| Delete, move, lock (Unicode reason), unlock worktree | passed | A+D | `git worktree list --porcelain` |
+| Stage: keyboard (Shift+Down, Space), row button, Ctrl+click + Space, Ctrl+A | passed | A+D | `git status` after each |
+| Unstage: context menu ("Unstage 1 file"), Enter on a Ctrl+A selection | passed | A+D | |
+| Discard (one, several, keyboard, menu) | **failed** (D3) | A | no discard command exists |
+| Commit with the configured identity (Ctrl+Enter) | passed | A+D | tree = index `write-tree`, parent = old HEAD, author/committer as configured, box cleared |
+| Commit with a profile chosen for the repository (Unicode name) | passed | A+D | `git log` author and committer `Ана Тест <ana@example.invalid>` |
+| First commit in an empty repository | passed | A+D | |
+| Amend | untested | — | not offered by the app (R32 had none either) |
+| Fetch (Ctrl+Shift+F) | passed, but only the branch's remote (D13) | A+D | `origin/main` = remote tip, HEAD unchanged, "0 ahead · 1 behind" |
+| Pull with unrelated local changes | passed | A+D | fast-forward, local changes kept |
+| Push / publish | passed | A+D | remote, local and `origin/main` equal |
+| Refresh (F5) on Changes and History | passed | A | |
+| Refresh with a diff open keeps the viewport | see bench table | B | |
 
 ### Rules
 
 | Rule | Result | Method | Evidence |
 | --- | --- | --- | --- |
-| Draft kept when switching Changes → History → Changes | passed | A | `s07` |
-| Draft kept after a failed commit (`index.lock` present) | passed | A+D | error "fatal: Unable to create …index.lock", HEAD unchanged, draft intact; `s07/01-failed-commit.png` |
-| Draft kept per worktree (main ↔ wt-feature, both ways) | passed | A | each worktree shows its own draft |
-| Undo newest commit with other changes staged keeps that staging | passed | A+D | twin repo: `git add a.txt; git reset --soft HEAD~1` gives the identical index tree `931d546…` and status; footer "Commit undone · changes staged"; `s07/02-undo-dialog-0.png` |
-| Squash 3 consecutive commits, a later commit and staged work present | passed | A+D | squashed commit tree = old 3rd commit tree; later commit kept with the identical tree; parent = old base; index tree unchanged; message = the three messages oldest first |
-| Force-with-lease rewrite rejected when the remote moved after the last fetch | passed | A+D | app: "origin/main moved after your last fetch, so Git refused to replace it…"; local and remote unchanged; CLI twin `git push --force-with-lease=main:<old>` → "! [rejected] (stale info)" |
-| Rewrite after a fresh fetch succeeds; name must match exactly (case) | passed | A+D | remote = local tip; "Main" does not enable the button |
-| Write in progress when the window is asked to close | **failed** for the title-bar Close button (D1); passed for WM_CLOSE | A+D | see D1 |
-| Cancelling a network operation leaves the repository consistent | passed | A+D | slow fetch (`remote.origin.uploadpack = sleep 15 && git-upload-pack`) cancelled: refs unchanged, no `*.lock`, `git fsck` clean, no Git process left; slow push cancelled: remote unchanged, button back to "Push" |
+| Draft kept across Changes → History → Changes | passed | A | `s07` |
+| Draft kept after a failed commit (`index.lock` present) | passed | A+D | Git's error shown, HEAD unchanged, draft intact; `s07/01-failed-commit.png` |
+| Draft kept per worktree (both directions) | passed | A | |
+| Undo newest commit with other changes staged keeps that staging | passed | A+D | CLI twin `git add a.txt; git reset --soft HEAD~1`: identical index tree and status; footer "Commit undone · changes staged" |
+| Squash 3 consecutive commits with a later commit and staged work | passed | A+D | squashed tree = old 3rd commit's tree, later commit kept with identical tree, parent = old base, index unchanged, messages oldest first |
+| Force-with-lease rewrite rejected after the remote moved (stale lease) | passed | A+D | "origin/main moved after your last fetch, so Git refused…", local and remote unchanged; CLI twin "! [rejected] (stale info)" |
+| Rewrite after a fresh fetch; typed name must match exactly | passed | A+D | "Main" keeps the button disabled; remote = local tip |
+| Write in progress when the window is asked to close | **failed** for the title-bar Close button (D1); passed for WM_CLOSE | A+D | WM_CLOSE: "Committing… · closing when done", window closes after the commit (`s11/`) |
+| Cancelling a network operation leaves the repository consistent | passed | A+D | slow `uploadpack` fetch, slow `receivepack` push and a hanging credential helper: refs unchanged, no `*.lock`, `git fsck` clean, no Git or helper process left, no late request at the server |
+
+### Repository shapes
+
+| Shape | Result | Method | Notes |
+| --- | --- | --- | --- |
+| Empty repository (unborn `main`) | passed | A+D | branch chip `main`, "Add remote…", first commit correct |
+| Bare repository | passed with D9 | A | opens on History, no branch chip, "Fetch" with "Bare repository"; Changes tab still reachable (D9) |
+| Detached HEAD (repository and linked worktree) | passed | A | chip tooltip "Detached at 8d400915", sync tooltip "Detached HEAD", no undo strip |
+| Linked worktrees, locked worktree | passed | A+D | badges Main/Locked, lock reason in tooltip, Unlock only action on the locked row, main row has no actions |
+| Staged and unstaged changes together | passed | A+D | |
+| Merge conflicts: UU, UD, AA | **failed** (D7) | A+D | listed as three "Conflict" rows (= `git status`), sync "Resolve", commit and branch chip disabled; the comparison shows "No textual changes" |
+| Renames, plain and with edits; staged rename | passed | A+D | `plain-renamed.txt → plain-again.txt`, "Renamed · 92% similar", same as `git show -M` |
+| Two-parent merge, octopus (4 parents), each parent | passed | A+D | files per parent = `git diff --name-status <parent> <merge>` for every parent |
+| Large fixture: 1,000,000 commits on `main` | passed | A+D | "1–200 of 1,000,000" (= `rev-list --count`), pages 2 and 3 start at `git log --skip=200/400` |
+| Large fixture: search by ID (deep commit #345678), by message | passed | A+D | 1 match; "checkpoint" 199 matches = `git log --grep` count, first row equal |
+| Large fixture: 60,005-line diff | passed | A+D | +30,000 −30,000 = `--numstat`; scroll, F7, resize to 1040×608, maximize, restore with it open |
+| Large fixture: 5,000-file commit, file filter | passed | A+D | "53 of 5,000 changed files" = paths containing `m00` |
+| Private repository (read-only) | passed | A+D | status entries, History rows and order, a commit's file count all equal Git; `.git` unchanged |
+
+### Content
+
+| Content | Result | Method | Notes |
+| --- | --- | --- | --- |
+| Cyrillic, CJK, emoji, precomposed and decomposed combining marks, spaces | passed | A+D | list = `git status` (16 of 16) |
+| 230-character path (`core.longpaths`) | passed | A+D | directory trims, name stays |
+| CRLF, LF, mixed line endings | passed | A | per-line "CRLF → LF" badges on the changed lines only |
+| CRLF → no newline at end of file; no newline on both sides | **failed** (D4) | A+D | |
+| Whitespace toggle | passed | A+D | "No changes with whitespace ignored" = empty `git diff -w` (whitespace and mixed-EOL files) |
+| Binary file | passed | A | "Binary file changed" |
+| Line of 12,000 characters | passed | A | horizontal wheel scrolls both sides together |
+| Empty file, new empty file | passed | A | "Empty file added" |
+| Mode-only change | passed | A+D | "Mode 100644 → 100755", "File mode changed from 100644 to 100755" |
+| Submodule entry | passed | A+D | "Submodule added · b51698d" |
+
+### Title bar, window, keyboard
+
+| Check | Result | Method | Notes |
+| --- | --- | --- | --- |
+| Drag region | passed (hit test) | A | `WM_NCHITTEST`: drag gap, chip gaps and the status row = HTCAPTION; chips, sync, settings = HTCLIENT; the drag itself needs a real mouse (untested) |
+| Minimize, maximize, restore buttons | passed | A | `IsIconic`/`IsZoomed`; Maximize becomes "Restore" (name, tooltip, glyph) |
+| Caption double-click maximizes and restores | passed | A | `WM_NCLBUTTONDBLCLK` HTCAPTION |
+| Snap layouts on maximize | partly | A | maximize area hit-tests as HTMAXBUTTON (Windows shows snap layouts for it); the flyout itself needs a real pointer |
+| Close | **failed** during a write (D1); passed when idle | A | |
+| Resize borders | passed (hit test) | A | edges and corner return HTTOP/HTLEFT/HTBOTTOMRIGHT |
+| Minimum size 1040×608 enforced | passed | A | a 600×400 request gives 1040×615 DIP |
+| Shortcuts: F5, F6/Shift+F6, F7, Ctrl+1/2, Ctrl+F, Ctrl+Enter, Ctrl+O, Ctrl+, , Ctrl+Shift+R/T/B/F/P, Esc | passed | A | Ctrl+Shift+Y and Ctrl+Shift+L not exercised |
+| Keyboard-only Changes | passed | A | Tab cycles every enabled control (list → splitter → comparison → title → status → tabs → composer → section header → list); Space/Enter stage/unstage |
+| Keyboard-only History | passed | A | Ctrl+F, Enter, Esc clears, Down into the list, Tab to copy ID, filter, files |
+| Destructive dialogs: red primary, never the default | passed | A | Enter on "Rewrite remote branch" cancels instead of rewriting |
+
+### Settings
+
+| Check | Result | Method | Notes |
+| --- | --- | --- | --- |
+| Theme System/Light/Dark, live, saved, restored at restart | passed | A | `s20/dark-main.png`, `s21/` |
+| Identities: add (Unicode), choose per repository, commit uses it | passed | A+D | |
+| Default commit identity field | passed with D10 | A | blank on the first opening |
+| Git and editor choice | passed (display) | A | Git found `C:\Program Files\Git\cmd\git.exe`, 4 editors; choosing another Git not tried |
+| Repository settings: alias, check connection, add a remote | passed with D12 | A+D | "Connection succeeded"; `git remote -v` shows the new remote |
+| Settings saved and restored at restart (theme, identity, alias, window) | passed | A | |
+
+### Appearance and responsiveness
+
+| Check | Result | Method | Notes |
+| --- | --- | --- | --- |
+| Light and dark | passed | A, C | |
+| 1040×608, 1270×810, maximized, min size with long names | passed | A, C | long branch name trims in the middle; drag gap 50 px ≥ 32 DIP at 150 % |
+| Resize while a diff is open | passed | A | 60k-line diff |
+| 150 % | passed | A, C | every real-window run |
+| 200 % | partly | C | `--shots` renders 2.0× only for the shell's main Changes/History views (10 PNG); other surfaces at 1.0× and 1.5× only; no real 200 % display |
+| Headless renders, all areas | passed | C | shell 108, header 168, changes 56, settings 184, history 192 PNG, exit 0 each; reviewed samples show no clipping or overlap |
+| Chips after a worktree switch | **failed** (D5) | A | |
+| Every icon button has an accessible name and a tooltip | passed for icon buttons | A | 232 controls in 8 states (Changes, History, comparison menu, sync menu, repository and branch flyouts, commit editor, Settings): none without a name; all icon buttons have HelpText. Offenders elsewhere: D2, D11, D8 |
+| Switching views while a large search runs, then Cancel | passed | A | Ctrl+1 / Ctrl+2 answered in < 100 ms, leaving History stops the search, returning restarts it, Cancel: "Search cancelled · edit the query or press Enter to retry", no stale rows |
+| Progress for operations over ~150 ms | passed | A | spinner, operation text and Cancel in the status row (`s07/09-fetch-busy.png`, `s18/search-message.png`) |
+
+### In-app bench scenarios (B, private desktop, default renderer)
+
+See the table in the section "Bench runs" below.
+
+## Authentication
+
+### Simulated (all labelled simulated; 127.0.0.1 only)
+
+`tools/qa/windows/auth_http_server.py` served bare repositories through `git http-backend` with HTTP basic
+authentication; the credential helper was a script in the QA work folder, configured only in the private
+`GIT_CONFIG_GLOBAL`; system config (and so Git Credential Manager) was off.
+
+| Case (simulated) | Result | Evidence |
+| --- | --- | --- |
+| Clone over HTTP with basic auth through a credential helper | passed | server log: 401 then 200 authenticated; clone HEAD = server HEAD; remote URL kept |
+| Push and fetch over the same server | passed | server receives `git-receive-pack` / `git-upload-pack` authenticated; refs equal |
+| No credentials available | passed | error "fatal: could not read Username for 'http://127.0.0.1:…': terminal prompts disabled" after 6 s, no hang, refs unchanged |
+| Credential helper that hangs (stands in for a pending sign-in) | passed | status "Waiting for sign-in…" after 2 s, Cancel ends it in 6 s, helper killed, no authenticated request afterwards, refs unchanged |
+| Repository settings "Check connection" (local remote) | passed | "Connection succeeded" |
+| SSH with a local sshd | untested | no sshd could be run without touching the user's keys, agent or `known_hosts` |
+
+### Real authentication: untested (not attempted, by instruction)
+
+| Mode | Status |
+| --- | --- |
+| Real HTTPS remotes | untested |
+| Real SSH (OpenSSH key file, agent, security key) | untested |
+| Git Credential Manager sign-in and GitHub accounts | untested |
+| Plink with Pageant | untested |
+| YubiKey | untested |
 
 ## Defects
 
-(being filled in; D-numbers are stable)
+Severity: blocks use / wrong result / cosmetic. Repository commands below use `tools/qa/windows/New-QaRepos.ps1
+-Root <work>\repos -GitConfig <work>\gitconfig -Shape <shape>`; Git commands run with that private configuration.
+
+**D1. The title-bar Close button closes the window at once during a Git write; the write keeps running detached.**
+Wrong result. Reproduced 3 of 3 (push twice, commit once); WM_CLOSE (Alt+F4/taskbar path) behaves correctly 1 of 1.
+- Steps: `-Shape twin`; in `twinA\work`: `git config remote.origin.receivepack "sleep 15 && git-receive-pack"`, make a
+  commit; open the app on it; Ctrl+Shift+P; while the status row shows the push, click the title-bar Close (×).
+- Commit variant: `.git/hooks/pre-commit` = `sleep 12`, stage a file, type a message, Ctrl+Enter, click ×.
+- What happens: the process exits within 1–2 s; the `git push` / `git commit` child keeps running and lands about 12 s
+  later (remote `main` moved, `git log` shows the commit). Any failure of that write would never be shown.
+- Expected: `Workspace/Header/CloseGuard.cs` ("Work that must finish (commit, … push …) finishes first, with the status
+  row saying the window closes afterwards") — which is what WM_CLOSE gives: "Committing… · closing when done", then close.
+- Likely cause: the caption button calls `window.Close()` (`Platform/WindowChromeAdapter.cs`), a programmatic close, and
+  `MainWindow.OnClosing` skips the guard when `e.IsProgrammatic`.
+- Evidence: `s08` host log and the per-second remote polling in the run log, `s09`, `s10`, `s11/wmclose-closing-when-done.png`.
+
+**D2. History commit rows and changed-file rows have type names as accessible names.** Wrong result (screen readers).
+Every session, every repository. UIA names "GitWorktreeClient.Workspace.Workflow.CommitItem" (72 instances in one
+walk) and "GitWorktreeClient.Workspace.Workflow.FileItem"; the Changes rows by contrast read e.g. "app.txt in src,
+Modified". Steps: open any repository, Ctrl+2, inspect the commit list with any UIA client. Evidence: `s21/a11y-history.jsonl`.
+
+**D3. README promises discard, the app has no discard.** Wrong result (documentation). README "Use it" step 3: "stage,
+unstage and discard from the row buttons, the context menu or the keyboard". No discard command is registered
+(`Workspace/Commands`), the row has only Stage/Unstage, the context menu offers Stage/Unstage, Reveal, Open with the
+default app, Copy path. R32 had no discard either, so the README is the part that is wrong. Evidence: `s06/04-context-menu-0.png`.
+
+**D4. "No newline at end of file" is never shown; a CRLF line that loses its line ending is labelled "CRLF → LF".**
+Wrong result (minor). Reproduced 2 of 2.
+- Steps: in a repository with `core.autocrlf=false` commit `eol/crlf-to-nonl.txt` = `keep\r\nlast\r\n`, then write
+  `keep\r\nlast` (no final line ending); select the file.
+- What happens: line 2 marked changed on both sides with "CRLF → LF"; no note anywhere. For a file without a final newline
+  on both sides nothing marks it either.
+- Git: `-last` / `+last` / `\ No newline at end of file`. PARITY §8 lists the "No newline at end of file" note.
+- Evidence: `s17/diff-03.png`, `s17/diff-08.png`, `s05`/`s06` (`app.txt` line 60).
+
+**D5. After a worktree switch the worktree and branch chips shrink to 93 DIP and stay narrow.** Cosmetic. 2 of 2
+sessions. Steps: `-Shape worktrees`; open `wt-feature` (chips "wt-feature" and "feature" in full); Ctrl+Shift+T, choose
+`main`, then `wt-feature` again. Both chips stay 140 px wide at 150 % and read "w…e" / "fe…e" while about 500 px of the
+title is empty. DESIGN: "When the title is too narrow for both names, the longer … narrows first". Evidence:
+`s13/chips-feature-after-switch.png`, `s12/lock-dialog-0.png`.
+
+**D6. A failed command's error summary is Git's first informational line, not the error.** Cosmetic. 2 of 2. Steps:
+worktree flyout → New worktree…, Branch `qa-wt2`, Folder `<work>\repos\worktrees\bad:name`, Create worktree. Status
+row and dialog headline: "Preparing worktree (new branch 'qa-wt2')"; the `fatal: could not create leading directories …
+Invalid argument` line appears only under Details → Show details. Expected: the `fatal:` line as the summary.
+Evidence: `s13/bad-folder-error.png`, `s13/error-details.png`.
+
+**D7. Conflicted files show "No textual changes".** Wrong result. Reproduced 2 of 2 sessions, all three kinds.
+- Steps: `-Shape conflicts` (a merge stopped with UU `both.txt`, UD `deleted.txt`, AA `added.txt`); open it; select each row.
+- What happens: the comparison says "No textual changes" for all three; rows say only "Conflict".
+- Git: `git diff -- both.txt` shows the combined diff with `<<<<<<< HEAD`, `=======`, `>>>>>>> theirs`; `git diff HEAD`
+  shows the markers as added lines; the working files contain the markers.
+- Evidence: `s16/conflict-*.png`, `s26/conflict-*.png`.
+
+**D8. The Changes and History tabs' tooltips say "Open a repository first" while a repository is open.** Cosmetic. Every
+session (UIA HelpText of `ChangesTab` and `HistoryTab`; the popup could not be displayed, see Methods).
+
+**D9. A bare repository's Changes tab is reachable and shows a commit composer.** Cosmetic. 2 of 2 (Ctrl+1 and a click
+on the tab). Steps: `-Shape bare`, add `repo.git`; it opens on History (correct); press Ctrl+1. Changes shows "No changes
+in this checkout", the message box and a disabled Commit. PARITY §1: the Changes tab is disabled for bare repositories.
+Evidence: `s16/bare-changes-tab.png`.
+
+**D10. Settings' "Default commit identity" is blank on the first opening.** Cosmetic. 2 of 2 sessions; the second
+opening shows "Automatic (Git) · Git's own configuration decides". Steps: fresh settings file, open a repository, Ctrl+,.
+Evidence: `s20/settings.png`, `s21/settings-identity-blank.png` (second opening).
+
+**D11. Access-key underscores in accessible names; duplicated "current".** Cosmetic (screen readers). UIA names
+"E_dit identities…", "_Add…", "_Edit…", "_Remove…", "Chec_k connection"; `AccessKey` is empty. Branch flyout row
+"main, Current, current". Evidence: `s20/identities.jsonl`, `s20/repo-settings.jsonl`, `s13` run log.
+
+**D12. A new repository alias shows in the repository list but not in the chip and window title until restart.**
+Cosmetic. 2 of 2. Steps: Ctrl+Shift+R → "Repository settings work" → Alias "QA Basic алиас" → Save → F5: the flyout row
+shows the alias, the chip and title still say "work"; after a restart both show the alias. The dialog says "The name
+shown in the repository list and the title". Evidence: `s21/alias-not-live.png`.
+
+**D13. "Fetch from every remote" fetches only the branch's remote.** Wrong result (minor). 2 of 2. Steps: a clone with
+`origin` and a second remote `slow` (both on the simulated server, the second one's log is separate); Ctrl+Shift+F.
+`origin` is fetched; the second server receives no request; "Fetch completed". The app runs `git fetch --progress
+--atomic` (Core `GitRepository.Operations.cs`), which fetches the default remote only; `git fetch --all` would contact
+both. The command's description and tooltip say "Fetch from every remote". Evidence: `auth/server-slow.log` in the work folder.
+
+### Oddities (not counted as defects)
+
+- The undo dialog says "The message goes back to the commit message box", but an existing draft wins and the undone
+  message is dropped (this rule is documented in PARITY §6; only the wording is misleading).
+- "Waiting for sign-in…" also appears for a slow fetch from a local-folder remote, which cannot prompt (by design: it
+  "says what is likely").
+- Flyouts highlight the first row, not the current one, when they open.
+- Enter on a destructive dialog closes it without a footer note (consistent with "never the default").
+
+## Bench runs
+
+(filled in below when the runs finish)
+
+## Not tested, and why
+
+- Real high-DPI display at 200 %; 2.0× exists in the headless renders only for the shell's main views.
+- The default renderer's frames on a composed desktop (DirectComposition): every run used a private, uncomposed desktop
+  with `GWC_COMPOSITION=redirection`; screenshots needed `GWC_RENDER=software`.
+- Real pointer: title-bar drag move, snap-layout flyout, tooltip popups, hover-only states, Shift+wheel (Shift could not
+  be held for a posted wheel message; the horizontal wheel was tested instead).
+- Windows 10, SmartScreen, the R32 settings import on a real profile.
+- Amend (not offered). Choosing a different Git executable or editor in Settings, Export patch, Show in terminal,
+  Open folder/terminal launchers (would open windows outside the private desktop's control).
+- Every real authentication mode (table above); SSH even simulated.

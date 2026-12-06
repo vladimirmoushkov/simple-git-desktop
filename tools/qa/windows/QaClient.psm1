@@ -13,7 +13,7 @@ function Send-Qa {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
         if (Test-Path -LiteralPath $resFile) {
-            try { $res = Get-Content -LiteralPath $resFile -Raw | ConvertFrom-Json } catch { Start-Sleep -Milliseconds 30; continue }
+            try { $res = Get-Content -LiteralPath $resFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { Start-Sleep -Milliseconds 30; continue }
             if ($res.qid -eq $Command.qid) { return $res }
         }
         if (Test-Path (Join-Path $Session 'closed.txt')) { throw "session closed" }

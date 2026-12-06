@@ -302,7 +302,8 @@ function Walk($el, [int] $depth, [int] $max, [System.Collections.Generic.List[ob
 
 function Get-Roots {
     $roots = @()
-    foreach ($h in (Get-AppWindows)) { try { $roots += $A::FromHandle($h) } catch {} }
+    $hs = @(Get-AppWindows) + @([QaNative]::AppWindows($AppPid, $true) | Where-Object { [QaNative]::Class($_) -eq '#32770' })
+    foreach ($h in $hs) { try { $roots += $A::FromHandle($h) } catch {} }
     return $roots
 }
 
@@ -468,6 +469,8 @@ function Run-Command($cmd) {
         }
         'activate' { $h = Get-MainWindow; $r.fg = [QaNative]::SetForegroundWindow($h); $r.foreground = [int64][QaNative]::GetForegroundWindow() }
         'probe' { $r.sendInput = [QaNative]::ProbeSendInput() }
+        'post' { [void][QaNative]::PostMessageW([IntPtr][int64]$cmd.hwnd, [uint32]$cmd.msg, [IntPtr][int64]$cmd.w, [IntPtr][int64]$cmd.l) }
+        'eval' { $r.out = (& ([scriptblock]::Create([string]$cmd.script)) | Out-String) }
         'quit' { $r.bye = $true }
         default { throw "unknown op $($cmd.op)" }
     }

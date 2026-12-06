@@ -187,6 +187,8 @@ internal sealed class StallMonitor
         {
             executed.Reset();
             var at = PerfTrace.UtcNow();
+            // The phase when the wait began (a startup stall ends after usable has already moved the phase on).
+            var phase = Phase;
             var posted = Stopwatch.GetTimestamp();
             Dispatcher.UIThread.Post(() => executed.Set(), DispatcherPriority.Input);
             executed.Wait();
@@ -196,7 +198,6 @@ internal sealed class StallMonitor
                 Interlocked.Increment(ref StallCount);
                 if (waited > WorstStallMs)
                     WorstStallMs = waited;
-                var phase = Phase;
                 PerfTrace.Write("stall", w =>
                 {
                     w.WriteNumber("ms", Math.Round(waited, 1));

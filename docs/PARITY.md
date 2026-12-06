@@ -120,6 +120,7 @@ Paths are relative to `src/GitWorktreeClient.App/`. The `file:line` references p
 
 ### The verbs
 - **Fetch** can be cancelled and passes per-remote transport profiles (saved authentication). `MainWindow.xaml.cs:694-702`
+  - It runs one plain `git fetch` (Core: `fetch --atomic`, the remote named only when a saved profile applies), which contacts the remote Git uses for the current branch: the branch's remote, else the only remote, else `origin`. It does not fetch every remote. Portable frontend: the command's description and the sync tooltip name that remote ("Fetch from origin"); before the remotes are read, "Fetch from the branch's remote".
 - **Pull** cannot be cancelled and passes the profiles. `MainWindow.xaml.cs:704-708`
 - **Push and Publish:** with no upstream, the app lists remotes. With none, the footer reads "Add a Git remote in Terminal before publishing this branch.". Otherwise a "Publish branch" prompt offers "_Remote" (default `origin` or the first remote; the value must be in the list). It then runs `PushAsync(target, branch, remote, profiles)`. It cannot be cancelled. `MainWindow.xaml.cs:710-738`
 - The transport profiles are the latest saved authentication per remote for the common dir. `MainWindow.Settings.cs:164-166`

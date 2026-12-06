@@ -73,6 +73,7 @@ public sealed class SyncViewModel : ObservableObject
         var push = _commands[RepositoryCommands.Push];
         push.Label = state.PushPublishes ? "Publish…" : "Push";
         push.Description = state.PushPublishes ? "Publish this branch to a remote and track it" : "Push this branch to its upstream";
+        _commands[RepositoryCommands.Fetch].Description = state.FetchDescription;
         foreach (var name in new[] { nameof(State), nameof(Verb), nameof(Label), nameof(Icon), nameof(Counts), nameof(HasCounts),
                      nameof(Tooltip), nameof(IsVisible), nameof(CanRewriteRemote), nameof(VerbCommand) })
             Raise(name);

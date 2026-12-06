@@ -53,6 +53,10 @@ internal static class HeaderSelfCheck
         Check("the tabs' tooltips name the tab and its shortcut", ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)" &&
             ToolTip.GetTip(window.HistoryTab) as string == "Show history (Ctrl+2)" && window.ChangesTab.IsEnabled && window.HistoryTab.IsEnabled);
 
+        // Fetch runs one fetch from the branch's remote and says which (QA D13).
+        Check("Fetch names the remote it contacts", shell.Commands[RepositoryCommands.Fetch].Description == "Fetch from origin" &&
+            shell.Commands[RepositoryCommands.Fetch].Tooltip.StartsWith("Fetch from origin (", StringComparison.Ordinal));
+
         // Sync verb for main (1 ahead): Push ↑1.
         Check("main shows Push ↑1", title.Sync.Verb == SyncVerb.Push && title.Sync.Counts == "↑1");
         Check("Rewrite is disabled with a reason on main", !shell.Commands[RepositoryCommands.RewriteRemote].IsEnabled &&

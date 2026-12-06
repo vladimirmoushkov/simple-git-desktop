@@ -30,7 +30,8 @@ public sealed record SyncState(
     string? PullBlocked,
     string? PushBlocked,
     string? RewriteBlocked,
-    bool PushPublishes)
+    bool PushPublishes,
+    string FetchDescription = SyncRules.FetchDefault)
 {
     public bool CanFetch => FetchBlocked == null;
     public bool CanPull => PullBlocked == null;
@@ -57,6 +58,22 @@ public sealed record SyncState(
 public static class SyncRules
 {
     public const string ReadingRemotes = "Reading remotes…";
+
+    /// <summary>The Fetch description before the remotes are known.</summary>
+    public const string FetchDefault = "Fetch from the branch's remote";
+
+    /// <summary>
+    /// The remote a plain <c>git fetch</c> contacts for this checkout, by Git's own rule (Core's fetch uses the same):
+    /// the current branch's remote (read from its upstream, the longest remote name it starts with), else the only
+    /// remote, else <c>origin</c> when there is one. Null when none of these applies.
+    /// </summary>
+    public static string? FetchRemote(RepositoryStatus status, IReadOnlyList<string> remotes)
+    {
+        if (status is { Branch: not null, Upstream: { } upstream } &&
+            remotes.Where(remote => upstream.StartsWith(remote + "/", StringComparison.Ordinal)).MaxBy(remote => remote.Length) is { } tracked)
+            return tracked;
+        return remotes.Count == 1 ? remotes[0] : remotes.Contains("origin", StringComparer.Ordinal) ? "origin" : null;
+    }
 
     /// <param name="status">The open checkout's status, or null when nothing is open.</param>
     /// <param name="isWorktree">The checkout has a working tree (not a bare repository).</param>
@@ -90,10 +107,13 @@ public static class SyncRules
             _ => ""
         };
 
+        // One fetch from the remote Git contacts for this branch (R32 ran the same "git fetch"): the text names it.
+        var fetchDescription = remotes is { Count: > 0 } && FetchRemote(status, remotes) is { } fetchRemote
+            ? $"Fetch from {fetchRemote}" : FetchDefault;
         var (label, icon, action) = verb switch
         {
             SyncVerb.Pending => ("Sync", "IconFetch", ReadingRemotes),
-            SyncVerb.Fetch => ("Fetch", "IconFetch", "Fetch from every remote"),
+            SyncVerb.Fetch => ("Fetch", "IconFetch", fetchDescription),
             SyncVerb.Pull => ("Pull", "IconPull", "Fetch and fast-forward this branch"),
             SyncVerb.Push => ("Push", "IconPush", $"Push {Plural(status.Ahead, "commit")} to {status.Upstream}"),
             SyncVerb.Publish => ("Publish", "IconPublish", $"Publish {status.Branch} to a remote and track it"),
@@ -130,7 +150,7 @@ public static class SyncRules
             : null;
 
         return new SyncState(verb, label, icon, counts, tooltip, fetchBlocked, pullBlocked, pushBlocked,
-            RewriteBlockedReason(status, isWorktree, hasRemote, known), publishes);
+            RewriteBlockedReason(status, isWorktree, hasRemote, known), publishes, fetchDescription);
     }
 
     /// <summary>

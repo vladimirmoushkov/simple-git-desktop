@@ -78,7 +78,7 @@ public static class RepositoryCommands
         registry.Register(SyncPrimary, "Fetch", "Fetch", null, "IconFetch", CommandFlags.Write);
         registry.Register(ShowSyncMenu, "Sync options", "Fetch, pull, push or rewrite the remote branch", "Primary+Shift+Y",
             "IconChevronDown", CommandFlags.NeedsWorkspace);
-        registry.Register(Fetch, "Fetch", "Fetch from every remote", "Primary+Shift+F", "IconFetch", CommandFlags.Write,
+        registry.Register(Fetch, "Fetch", Header.SyncRules.FetchDefault, "Primary+Shift+F", "IconFetch", CommandFlags.Write,
             accessKey: 'F', accessScope: "sync");
         registry.Register(Pull, "Pull", "Fetch and fast-forward this branch", "Primary+Shift+L", "IconPull", CommandFlags.Write,
             accessKey: 'P', accessScope: "sync");

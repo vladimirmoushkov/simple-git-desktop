@@ -86,6 +86,7 @@ public sealed partial class MainWindow : Window, ICommandHost
         AddHandler(KeyDownEvent, (_, _) => _initialFocusPending = false, RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(PointerPressedEvent, (_, _) => _initialFocusPending = false, RoutingStrategies.Tunnel, handledEventsToo: true);
         Shell.Workspace.Opened += PlaceInitialFocus;
+        Opened += (_, _) => FitToScreen();
         Shell.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(ShellViewModel.ShowWelcome) && Shell.ShowWelcome)
@@ -277,6 +278,32 @@ public sealed partial class MainWindow : Window, ICommandHost
         Height = placement.Height;
         if (placement.Maximized)
             WindowState = WindowState.Maximized;
+    }
+
+    /// <summary>
+    /// Fits the window to the working area of the screen it opened on (QA Linux D11): the 1040×608 minimum and the size
+    /// shrink to a smaller working area (a high scale on a small screen) and the window moves inside it.
+    /// </summary>
+    private void FitToScreen()
+    {
+        if (WindowState != WindowState.Normal || (Screens.ScreenFromWindow(this) ?? Screens.Primary) is not { } screen)
+            return;
+        var scale = screen.Scaling > 0 ? screen.Scaling : 1;
+        var area = screen.WorkingArea;
+        FitToWorkArea(new Rect(area.X / scale, area.Y / scale, area.Width / scale, area.Height / scale), scale);
+    }
+
+    /// <summary>Applies <see cref="WindowSizing.Fit"/> for a working area in device-independent pixels.</summary>
+    internal void FitToWorkArea(Rect area, double scale = 1)
+    {
+        var fit = WindowSizing.Fit(Width, Height, Position.X / scale, Position.Y / scale, area.X, area.Y, area.Width, area.Height);
+        MinWidth = fit.MinWidth;
+        MinHeight = fit.MinHeight;
+        Width = fit.Width;
+        Height = fit.Height;
+        var position = new PixelPoint((int)Math.Round(fit.X * scale), (int)Math.Round(fit.Y * scale));
+        if (position != Position)
+            Position = position;
     }
 
     private void RememberNormalBounds()

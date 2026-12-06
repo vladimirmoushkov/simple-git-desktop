@@ -199,6 +199,8 @@ internal static class HeaderSelfCheck
         Check("back in a checkout the Changes tab is enabled again", window.ChangesTab.IsEnabled &&
             ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)");
 
+        SmallScreen(window);
+
         Measure(window, fixture);
 
         // Close while a write that must finish runs: refused now, closes itself afterwards (inconsistency 20).
@@ -402,6 +404,35 @@ internal static class HeaderSelfCheck
             NoRing(button));
         welcome.Close();
         Pump(() => false, 50);
+    }
+
+    /// <summary>
+    /// A working area smaller than the 1040×608 minimum (scale 2.0 on a 1920×1080 screen with a panel: 960×520 DIP;
+    /// QA Linux D11): the window shrinks to it and the sync button, Settings, the window controls and Commit stay inside.
+    /// </summary>
+    private static void SmallScreen(MainWindow window)
+    {
+        window.FitToWorkArea(new Rect(0, 0, 960, 520));
+        Pump(() => window.Bounds.Width == 960 && window.Bounds.Height == 520, 2_000);
+        bool Inside(Control? control) => control is { IsEffectivelyVisible: true } &&
+            control.TranslatePoint(new Point(control.Bounds.Width, control.Bounds.Height), window) is { } corner &&
+            control.TranslatePoint(default, window) is { } origin && origin.X >= 0 && origin.Y >= 0 &&
+            corner.X <= window.Bounds.Width + 0.5 && corner.Y <= window.Bounds.Height + 0.5 && control.Bounds.Width > 0;
+        var title = window.TitleBar;
+        Check("on a 960×520 working area the window fits it", window.MinWidth == 960 && window.MinHeight == 520 &&
+            window.Bounds.Width == 960 && window.Bounds.Height == 520);
+        var captionShown = title.CaptionButtons.IsVisible;
+        Check("the sync button, Settings and the window controls stay inside the window",
+            Inside(title.FindControl<Button>("SyncButton")) && Inside(title.FindControl<Button>("SettingsButton")) &&
+            (!captionShown || Inside(title.CloseButton) && Inside(title.MinimizeButton)));
+        Press(window, Key.D1, RawInputModifiers.Control);
+        Pump(() => window.Sidebar.Changes.IsEffectivelyVisible, 2_000);
+        Pump(() => Inside(window.Sidebar.Composer.FindControl<Button>("CommitButton")), 2_000);
+        Check("Commit stays inside the window", Inside(window.Sidebar.Composer.FindControl<Button>("CommitButton")));
+        window.FitToWorkArea(new Rect(0, 0, 1920, 1200));
+        window.Width = 1270;
+        window.Height = 810;
+        Pump(() => window.Bounds.Width == 1270, 2_000);
     }
 
     /// <summary>A left click at the control's centre through the window's pointer input.</summary>

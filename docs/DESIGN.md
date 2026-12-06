@@ -56,7 +56,7 @@ Hover never looks like selection and selection never looks like focus. Disabled 
 
 ## Layout
 
-Minimum window 1040 × 608. The sidebar is 382 px by default and resizes between 258 and 540 px.
+Minimum window 1040 × 608, or the working area of the screen the window opens on when that is smaller (a high scale on a small screen): the window then fits the working area, the chips narrow, and the sync button, Settings, the window controls and Commit stay reachable. The sidebar is 382 px by default and resizes between 258 and 540 px.
 
 ### Title, 44 px, level 1
 

@@ -13,8 +13,8 @@ param(
     [string] $Settings,
     [int] $TimeoutMinutes = 90,
     [int] $HoldAfterExit = 5,
-    # Folder (under the work folder) holding the extracted package: pkg (first round) or pkg2 (re-check build).
-    [string] $Package = 'pkg2'
+    # Folder (under the work folder) holding the extracted package: pkg (first round), pkg2 (re-check build) or pkg3 (final build).
+    [string] $Package = 'pkg3'
 )
 $session = Join-Path $WorkDir "sessions\$Name"
 if (Test-Path $session) { Remove-Item -Recurse -Force $session }

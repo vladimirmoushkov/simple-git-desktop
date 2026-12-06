@@ -1,5 +1,52 @@
 # QA report: Git Worktree Client 0.33.0, Windows package
 
+## Confirmation run (final package)
+
+| Item | Value |
+| --- | --- |
+| Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,484,936 bytes |
+| SHA-256 tested | `245c41124ca042ec90e7d28c00149503c36800eb0c46f1404a0fa8db69eb382e` (= `SHA256SUMS` and manifest; 234 files match, unpacked into the QA work folder `pkg3`, not next to the zip) |
+| Built from | commit `389c8d9` (`389c8d916ef9fa1544207c8470a80a3415623f77`, main) |
+| Scope | **Only the list below ran on this final package.** The full re-check (D1–D13, oddities, regression pass) ran on the previous build `15cb2db5…` and is reported in the next section; the first round below that. |
+| Environment | as before (Windows 11 Pro 26300, Git 2.46.2, private desktop at 150 %, `GWC_COMPOSITION=redirection`, `GWC_RENDER=software` for screenshot sessions, private Git configuration and settings, fresh repositories `<work>\repos3`); heavy background load |
+| Evidence | `artifacts/qa/windows/r3/` |
+
+| Check | Result | Method | Details |
+| --- | --- | --- | --- |
+| `smoke-windows.ps1` on the final zip | passed | C | 6 of 6: hash, 234 files, resources `0.33.0+389c8d9…` and icon, `--selfcheck --area all` (164 s), `--shots --area shell` 108 PNG, `cold-launch` usable 1,796 ms (`r3/smoke.log`) |
+| `--selfcheck --area all` × 3 | passed 3 of 3 | C | 288 s, 230 s, 267 s; every area exit 0 (`r3/selfcheck-1..3.log`) |
+| Shell self-check × 6 more (N1 count) | passed 6 of 6 | C | N1 "Cancel is acknowledged synchronously": **0 failures in 10 shell runs** on this package (smoke 1 + full rounds 3 + repeats 6), so no diagnostic line was printed; previous build 3 of 9 |
+| Cancel a slow fetch while selecting another file and switching to History | passed, 2 of 2 | A+D | `remote.origin.uploadpack = sleep 20 && git-upload-pack`, a new commit on the remote. The row shows "Fetching…", then the fetch's own "Waiting for sign-in…" hint, and keeps it after a file selection, History and back; Cancel → "Cancelled"; refs and remote unchanged also 22 s later; no fetch process left |
+| Cancel a long search with no write running | passed, 2 of 2 | A | large fixture (read-only), no-match message search: row "Searching commit messages…", Cancel → "Cancelled" |
+| Cancelled-search state | passed, 2 of 2 | A | "Search cancelled · edit the query or press Enter to retry", 0 commits, files pane empty, comparison "Select a commit" |
+| Status row during a commit plus an automatic refresh | passed (with a limit) | A+D | 12 s pre-commit hook; during it a working file was changed and window activation posted: the row stayed "Committing…" (no Cancel, as for a must-finish write), then "Committed e7321242 · Commit during refresh"; commit tree = index, parent and message correct. Whether the automatic refresh actually ran during the write cannot be seen from outside |
+| O-R1: disabled Changes tab says why (UIA) | passed | A | bare repository: Changes `IsEnabled=false`, HelpText "A bare repository has no working files"; History "Show history (Ctrl+2)"; Ctrl+1 keeps History |
+| Start-up focus: normal open | passed | A | first Changes row ("README.md, Modified"); also on the large fixture |
+| Start-up focus: bare repository | passed | A | first History row ("Second bare commit, 40e813cb, …") |
+| Start-up focus: Welcome view | passed | A | "Add existing…"; no focus ring in the start-up frame (`r3/welcome/welcome.png`) |
+| Stage and unstage (Shift+Down + Space, Enter) | passed | A+D | `git status` after each |
+| Undo newest commit with other changes staged | passed | A+D | index tree and `status --porcelain=v2` identical to the `git reset --soft` twin; "Commit undone · changes staged" |
+| Commit | passed | A+D | message, author, files |
+| Squash of three consecutive commits (later commit and staged work present) | passed | A+D | same HEAD tree, squashed tree = old 3rd commit's, parent = old base, index unchanged |
+| Stale force-with-lease rejected | passed | A+D | "origin/main moved after your last fetch…", local and remote unchanged |
+| D1: caption Close during a slow commit | passed | A+D | "Committing… · closing when done", the commit lands, then the window closes; no Git process left |
+| Large fixture unchanged | passed | D | `.git` snapshot identical before and after (65 files) |
+
+Not run on the final package: everything else in the re-check and first-round sections below (including simulated
+authentication, bench scenarios, the other shapes and content cases).
+
+**Extra, before the next Core fix: deleting the open worktree (attempted reproduction on `245c4112…`).** Reported
+intermittent failure: "error: failed to delete '.git/worktrees/<name>': Permission denied", leaving a half-removed
+worktree. Steps (A+D): a disposable repository with 30 tracked files and linked worktrees `wt-1`…`wt-14`, each with its
+own branch and commit; in the app, switch to the worktree (flyout), go to History and back to Changes (reads), open the
+worktree flyout, choose "Delete wt-N" on the open worktree, confirm; then `git worktree list --porcelain`,
+`.git/worktrees/wt-N` and the folder are checked. Result: **not reproduced with real input**. 10 recorded runs
+(wt-5…wt-14): 0 errors, status "Deleted worktree wt-N" each time, never listed afterwards, admin folder and worktree
+folder gone. Runs wt-1…wt-4 also completed (their status rows were not recorded because my script stopped; `git
+worktree list` showed them gone with no leftovers). Final `git worktree list`: only `main`. Evidence `r3/wtdel/results.json`.
+
+---
+
 ## Re-check (second round, rebuilt package)
 
 | Item | Value |

@@ -1,5 +1,55 @@
 # QA 0.33.0: Linux package
 
+## Confirmation run (final package), 2026-12-07
+
+Only the list below ran on the final package. The full re-check (defect re-checks with their original steps, every
+scenario twice, large fixture, Settings, launchers, AT-SPI, authentication modes) ran on the previous build
+`22746e68…` and is reported in the next section; it was not repeated here.
+
+| | |
+| --- | --- |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `b1f878aebc6e5dba1edaf5de84749d1981ead8cc65bbfbd9e4a3a2356febb9a0` (matches `SHA256SUMS` and the manifest; manifest commit `389c8d916ef9fa1544207c8470a80a3415623f77`, `commitDirty: false`; re-checked in every container) |
+| macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `43cd75af7e8d120ee85defc07adf53056ac2eb1913c2b59f684443dfcd24b16e` |
+| Set-up | as before: Ubuntu 24.04.5 / Debian 12 / Fedora 42; real input on Xvfb 1920×1080 + openbox (system frame, `GWC_LINUX_CSD` unset); host under heavy load |
+| Evidence | `artifacts/qa/linux/final/` |
+
+| # | Check | Result | Evidence (`final/`) |
+| --- | --- | --- | --- |
+| 1 | `pwsh packaging/test-linux.ps1` on Ubuntu 24.04, Debian 12, Fedora 42 | **passed 3/3**: every step, including `--selfcheck --area all` (94 s, 86 s, 107 s, all five areas), `--shots`, cold launch on Xvfb, Xvfb software and (Ubuntu) weston/Xwayland, install/upgrade/uninstall, `desktop-file-validate` | `test-linux/linux-*.log` |
+| 2a | `--selfcheck --area all` ×10 on Ubuntu 24.04, system frame | **9/10 passed**; run 07 failed one line (N3) | `selfcheck/ubuntu-24.04/` |
+| 2b | `--selfcheck --area all` ×10 on Debian 12, system frame | **9/10 passed**; run 06 failed one line (N3) | `selfcheck/debian-12/` |
+| | header area (N1) in all 23 self-checks above | passed 23/23 | |
+| 3 | `tools/qa/linux/scale-fit.sh` (client x y w h after map / 1 s / 4 s; frame extents l,r,t,b) | **passed**: scale 2.0 `1 20 1918 1055` (all three readings), extents 1, 1, 20, 5, minimum 1918×1055, whole frame on screen; scale 1.5 `7 20 1905 1055`, minimum 1560×912, on screen; `Xft.dpi: 144` `7 20 1905 1055`, on screen; scale 1.0 `326 155 1270 810` (unchanged), minimum 1040×608 | `interactive/fit-*.png` |
+| 4a | Rules scenario (drafts, refused commit, undo keeps staging, squash, force-with-lease, close during a commit), one clean run | **passed 22/22** | `rules-run1/` |
+| 4b | Workflows scenario, one clean run | **passed 19/19** (Git results identical to the CLI) | `workflows-run1/` |
+| 4c | Simulated authentication scenario (HTTP basic auth, SSH key file and agent, refusals), one clean run | **passed 15/15** | `auth-run1/` |
+| 4d | Cancelled search on the 1,000,000-commit fixture copy (`scenario-large.sh`, the whole script ran once) | **passed**: after Cancel the list reads "Search cancelled · Search again" and the files pane and comparison are cleared ("Select a commit"); no late results after 20 s; view switches during a search show each view's own content; paging, search, filter, merge parents and the 60k-line diff as before | `large/m-cancel.png`, `large/` |
+| 5a | Real input: Cancel during a slow fetch (remote `uploadpack` wrapped with a 60 s sleep) while selecting another file, 2 rounds | **passed 2/2**: after clicking another file the row still shows the fetch (with Cancel); Cancel shows "Cancelling…", then "Cancelled"; `for-each-ref` unchanged; the fetch's whole process tree (git, the upload-pack wrapper, its `sleep`) ended within 3 s. But see N4 for the row's text | `interactive/m-fc3.png`, `interactive/results-interactive.txt` |
+| 5b | Real input: close request (Alt+F4, system frame) during a commit with a 12 s pre-commit hook | **passed** (rules scenario): "Committing… · closing when done", the commit completes, no `index.lock`, nothing staged, `git fsck` clean, then the app exits | `rules-run1/ru-16`, `ru-17`, `results-rules.txt` |
+| 6 | macOS static verification on the final zip (never started on a Mac) | **passed**: hash in `SHA256SUMS` and the manifest; 449 manifest entries match; seal 213 resources, 19 nested Mach-O cdhashes, 212 symlinks, 0 problems; 20 Mach-O files arm64-only; Info.plist values as before; `rcodesign` parses the main executable | `macos/macos-static.txt` |
+
+**Defect status on the final package.**
+
+| # | Final result |
+| --- | --- |
+| D11 (scale 2.0) | **fixed**: whole frame on screen, Sync, Settings and Commit reachable, strip under the composer fully visible |
+| N1 (header self-check under the system frame) | **fixed**: header passed 23/23 (3 `test-linux.ps1` + 20 loop runs) |
+| N2 (window 20 px below the screen at scale ≥ 1.5) | **fixed**: 1905×1055 / 1918×1055, frame inside 1920×1080 at 1.5, `Xft.dpi` 144 and 2.0 |
+| N3 (self-check changes area intermittent) | **still intermittent**: 2 of 23 self-checks on this package (Ubuntu loop run 07, Debian loop run 06; 0 of 3 in `test-linux.ps1`), both "the context menu opens with the exact count". Diagnostic line printed just above both failures, identical: `menu open False; first item _Stage selected files; selection 3 in Unstaged; label Stage 3 files; window active True; rows 9` (the menu never opened within 10 s, and its first item still had the generic header although the command label was already "Stage 3 files"). The diagnostic line appears in no passing run. The "Ctrl+click"/"Invert selection" pair seen once on `22746e68…` did not recur |
+| D1–D10 | not re-run on this package (fixed on `22746e68…`, see below); D9-style messages and D3 focus were not part of this list |
+
+**New finding on the final package.**
+
+**N4. A slow fetch from a remote that needs no sign-in is shown as "Waiting for sign-in…".** Severity: cosmetic
+(misleading status text; Cancel works). Reproduced 3/3. Steps: Ubuntu container, Xvfb + openbox; `git init --bare
+remote.git`; clone it to `w`; commit and push; in another clone push one more commit; make the fetch slow:
+`git -C w config remote.origin.uploadpack <script>` where the script is `sleep 60; exec git-upload-pack "$@"`
+(a local-path remote, no credentials anywhere); launch the app on `w`; Ctrl+Shift+F. Result: within 2 s the status
+row reads "Waiting for sign-in…" and stays so until Cancel. Expected: "Fetching…" (or a neutral "Waiting for the
+remote…"); nothing asks for a sign-in. Evidence: `final/interactive/m-fc1.png`, `m-fc3.png`.
+
+---
+
 ## Re-check (second round, 2026-12-06/07): rebuilt packages from `cc72c4e`
 
 | | |
@@ -42,7 +92,7 @@ first-round report said 23, 18 and 16 for the same check lists (miscount, not mi
 | D8 | Settings lists `/usr/bin/git` and `/bin/git` | failed 2/2 | **fixed**: one entry, `/usr/bin/git` | `defects/m-d8d9.png` |
 | D9 | Reveal in the file manager silent with no file manager | failed 2/2 | **fixed**: "xdg-open was not found. Install xdg-utils to open files and folders." within 3 s, still shown at 30 s | `defects/m-d8d9.png` |
 | D10 | Alias not applied to chip and title until restart | failed 2/2 | **fixed**: chip and window title follow each saved alias at once (two changes, Git-free check of `_NET_WM_NAME`) | `defects/m-d10.png`, `results-defects.txt` |
-| D11 | Scale 2.0 on 1920×1080: window larger than the screen | failed 2/2 | **changed, still failing in part** (2/2): minimum size now clamped to the screen (1920×1080 instead of 2080×1216); Sync, Settings and Commit are reachable. But the client area is the full 1920×1080 while openbox's frame adds a 20 px title bar (`_NET_FRAME_EXTENTS` 1, 1, 20, 5; `_NET_WORKAREA` 0, 0, 1920, 1080), so the window sits at y = 20 and its bottom 20 px are below the screen (the composer's lower edge is cut) | `defects/d11-01-root.png`, `results-defects.txt` |
+| D11 | Scale 2.0 on 1920×1080: window larger than the screen | failed 2/2 | **changed, still failing in part** (2/2): minimum size now clamped to the screen (1920×1080 instead of 2080×1216); Sync, Settings and Commit are reachable. But the client area is the full 1920×1080 while openbox's frame adds a 20 px title bar (`_NET_FRAME_EXTENTS` 1, 1, 20, 5; `_NET_WORKAREA` 0, 0, 1920, 1080), so the window sits at y = 20 and its bottom 20 px are below the screen (the composer's lower edge is cut). **Final package: fixed** (see the confirmation run) | `defects/d11-01-root.png`, `results-defects.txt` |
 
 ### First-round observations
 
@@ -70,7 +120,7 @@ the README runtime packages; copy `src/GitWorktreeClient.Desktop/Shots/New-Chang
 `window.TitleBar.CloseButton`, but on Linux `WindowChrome` uses the system frame unless `GWC_LINUX_CSD=1`, so that
 button is hidden and the click does nothing. With `GWC_LINUX_CSD=1` the header area passes (2/2). The real behaviour
 is correct (`results-defects.txt` CW-csd, CW-wm). Evidence: `test-linux/linux-*.log`, `selfcheck/*/run-NN.log`,
-`defects/sc-header-*.log`.
+`defects/sc-header-*.log`. **Final package (`b1f878ae…`): fixed**, header passed 23/23.
 
 **N2. At scale 1.5 and 2.0 the window extends 20 px below the screen under a window manager with a title bar.**
 Severity: cosmetic (the lowest 20 px, part of the unpushed strip or the composer, are off-screen; the window can be
@@ -78,7 +128,7 @@ moved or resized). Reproduced 2/2 at 1.5 (`AVALONIA_GLOBAL_SCALE_FACTOR=1.5` and
 Steps: Ubuntu 24.04 container, Xvfb 1920×1080 with openbox; fresh settings file; launch with
 `AVALONIA_GLOBAL_SCALE_FACTOR=1.5`. Result: client area 1905×1080 at y = 20 (bottom at 1100), minimum 1560×912;
 the first round's package gave 1905×1049, fully visible. Expected: the initial size fits the work area minus the
-window frame (`_NET_FRAME_EXTENTS` top 20). Same cause as the remaining part of D11. Evidence:
+window frame (`_NET_FRAME_EXTENTS` top 20). Same cause as the remaining part of D11. **Final package: fixed** (1905×1055 / 1918×1055, frame on screen). Evidence:
 `misc/sc-15-bottom.png`, `misc/results-misc.txt`, `defects/d11-01-root.png`.
 
 **N3. The self-check's changes area fails intermittently under load.** Severity: test flakiness (no crash; the same
@@ -87,7 +137,7 @@ actions with real input pass: rows 19–21, 44). 5 of 30 loop runs on this packa
 Debian-CSD 1/5 (context menu), Debian 0/10. The context-menu line also failed intermittently in the first PACKAGING
 record; the Ctrl+click/Invert pair is new. In the first QA round the same loops passed 20/20 (host load differs).
 Steps: `tools/qa/linux/selfcheck-loop.sh <package> <fixture> 10 <out> all` in the `gwc-qa-linux:ubuntu` image.
-Evidence: `selfcheck/*/run-NN.log` (e.g. `ubuntu-24.04-csd/run-01.log`, `run-05.log`).
+Evidence: `selfcheck/*/run-NN.log` (e.g. `ubuntu-24.04-csd/run-01.log`, `run-05.log`). **Final package: 2 of 23** (see the confirmation run, with the new diagnostic line).
 
 ### Packaged checks on the new package
 

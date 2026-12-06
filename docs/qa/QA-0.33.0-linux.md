@@ -1,5 +1,144 @@
 # QA 0.33.0: Linux package
 
+## Re-check (second round, 2026-12-06/07): rebuilt packages from `cc72c4e`
+
+| | |
+| --- | --- |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, 68,641,457 bytes, SHA-256 `22746e68caf3b02d803184b643d20d8bef9d6cd5ea03316f08b53e4ba5936e9d` (matches `SHA256SUMS` and the manifest; manifest commit `cc72c4efa930269d1b932eced4a400afdbcb9863`, `commitDirty: false`; re-checked in every container) |
+| macOS package (static only) | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `e236690f53d7b19a3dc42aeb5346b7765998f86b81bf3bfc18df8f0e079733cc` |
+| Same set-up as the first round | Ubuntu 24.04.5 / Debian 12 / Fedora 42 images; Xvfb 21.1.12 + openbox 3.6.1 for real input; weston 13 headless + Xwayland 23.2.6 for start-up only. The host was under heavy load |
+| Evidence | `artifacts/qa/linux/r2/` (git-ignored); scripts `tools/qa/linux/` (new: `run-round.ps1`, `scenario-large.sh`) |
+
+### Summary
+
+- **First-round defects:** 10 of 11 fixed (D1–D10). **D11 changed** (mostly fixed; a 20 px remainder, now N2).
+- **New defects:** **N1** (test-only, but it makes `packaging/test-linux.ps1` and every `--selfcheck --area all` fail on
+  Linux), **N2** (cosmetic: the window extends 20 px below the screen at scale ≥ 1.5 under a window manager with a
+  title bar), **N3** (self-check changes area intermittent under load: 5 of 30 runs).
+- **Regression pass:** all 8 scenario scripts passed in two clean runs each (85 checks per run, 170 in all, 0 failed);
+  the large-history, Settings, launcher, clipboard, keyboard, AT-SPI and real-window checks were repeated once and
+  passed, except the scale rows below.
+- **Row 93 (the app's own authentication modes):** "OpenSSH · private key file" and "OpenSSH · agent or security
+  key" passed against the container's `sshd`; "HTTPS · Git Credential Manager" untested (GCM not installed).
+- **macOS static verification:** passed (never started on a Mac).
+
+Note on numbering: this report's D1–D11 are the first round's numbers below. The lead's message lists the fixes as
+L-D1–L-D11 with a slightly different order (its L-D6 "symbolic link retarget", L-D7 "/bin/git", L-D9 "Show in file
+manager" correspond to D6, D8 and D9 here); every item is checked against its own first-round steps.
+First-round counting correction: the rules, window and authentication scripts contain 22, 13 and 15 checks; the
+first-round report said 23, 18 and 16 for the same check lists (miscount, not missing checks).
+
+### First-round defects
+
+| # | Defect | First round | Re-check | Evidence (`r2/`) |
+| --- | --- | --- | --- | --- |
+| D1 | Unpushed strip says "Not pushed" after a push | failed 3/3 | **fixed**: after push + F5 the strip is gone (2 runs + workflows ×2) | `defects/m-d1d3.png`, `workflows-run*/wf-10b-*.png` |
+| D2 | Clone validation messages clipped | failed 3/3 | **fixed**: "Choose a destination inside an existing folder." and "The folder already exists and is not empty." wrap beside the buttons | `defects/m-d2.png` |
+| D3 | Focus ring drawn partially; invisible start-up focus | failed | **fixed**: start-up focus is in the Unstaged list (Space staged `a.txt`, Git-checked), no ring until the keyboard is used; full ring on the default Cancel, on the Tab-focused destructive button, on the repository chip and around the diff (F6 cycle) | `defects/m-d3.png`, `defects/m-lt-kb.png`, `results-defects.txt` |
+| D4 | Bare repository reaches Changes with a composer | failed 3/3 | **fixed**: Changes tab disabled; click and Ctrl+1 stay on History (also shapes ×2) | `defects/m-d4d5.png`, `shapes-run*/sh-04-*.png` |
+| D5 | Conflicted files show "No textual changes" | failed 2/2 | **fixed**: UU/AA compare HEAD with the working file (conflict markers shown, tags "Conflict · both modified", "Conflict · added by both"); UD shows "Conflict · deleted on the other side" and "Deleted on the other side. This checkout still has the file. Resolve the conflict, then stage the result." | `defects/m-d4d5.png` |
+| D6 | "No newline at end of file" as an empty "…" band | failed 2/2 | **fixed**: "No newline at end of file" tag on the changed last line (old and new side); a symlink retarget shows no note and no band | `defects/m-d6.png`, `content-run*/` |
+| D7 | `--shots --area history` aborts on Linux | failed 3/3 | **fixed**: exit 0, 192 PNG, twice | `defects/shots-history-*.log` |
+| D8 | Settings lists `/usr/bin/git` and `/bin/git` | failed 2/2 | **fixed**: one entry, `/usr/bin/git` | `defects/m-d8d9.png` |
+| D9 | Reveal in the file manager silent with no file manager | failed 2/2 | **fixed**: "xdg-open was not found. Install xdg-utils to open files and folders." within 3 s, still shown at 30 s | `defects/m-d8d9.png` |
+| D10 | Alias not applied to chip and title until restart | failed 2/2 | **fixed**: chip and window title follow each saved alias at once (two changes, Git-free check of `_NET_WM_NAME`) | `defects/m-d10.png`, `results-defects.txt` |
+| D11 | Scale 2.0 on 1920×1080: window larger than the screen | failed 2/2 | **changed, still failing in part** (2/2): minimum size now clamped to the screen (1920×1080 instead of 2080×1216); Sync, Settings and Commit are reachable. But the client area is the full 1920×1080 while openbox's frame adds a 20 px title bar (`_NET_FRAME_EXTENTS` 1, 1, 20, 5; `_NET_WORKAREA` 0, 0, 1920, 1080), so the window sits at y = 20 and its bottom 20 px are below the screen (the composer's lower edge is cut) | `defects/d11-01-root.png`, `results-defects.txt` |
+
+### First-round observations
+
+| Observation | Re-check |
+| --- | --- |
+| One unexplained lingering process after a close | not reproduced: 12/12 closes exited (8 Alt+F4, 4 app Close button) after minimize/restore and an edit; close during a 12 s commit through Alt+F4 and through the app's Close button waits, the commit completes, no `index.lock`, then the app exits (`defects/results-close-loop.txt`, `results-defects.txt` CW-*) |
+| README names no CJK/emoji fonts | **fixed**: README lists `fonts-noto-cjk fonts-noto-color-emoji` (Ubuntu, Debian) and `google-noto-sans-cjk-fonts google-noto-color-emoji-fonts` (Fedora) |
+| No merge-in-progress text | **fixed**: status row "Merge in progress. Continue in Terminal." |
+| Search with no matches keeps the old commit's details | **mostly fixed**: with results or no matches the pane reads "Select a commit"; after **Cancel** of a search the previous commit's details and diff are still shown (`large/m-lg-b.png`) |
+| White popup corners without a compositor | not re-checked |
+| AT-SPI name "GridSplitter" | **fixed**: not present; commit rows ("D1 commit, b526c99b, QA Tester, 15 minutes ago"), file rows ("a.txt, Modified"), selector rows ("Second Alias, Open, current") are named, no access-key underscores; 0 unnamed buttons in Changes (24), History (22), repository flyout (27) (`defects/atspi-*.txt`) |
+| Xwayland crash on XTEST pointer motion | not re-checked (X server issue, not the app) |
+| (new) Escape on the Clone dialog after a validation error | unconfirmed: once the dialog stayed open after Escape, a second Escape closed it; with no error Escape closes it at once. Timing-dependent under load; not counted |
+
+### New defects
+
+**N1. The packaged self-check's header area fails on Linux: it clicks a Close button that the Linux default chrome
+does not show.** Severity: blocks the packaging smoke test (`packaging/test-linux.ps1` fails on Ubuntu, Debian and
+Fedora; every `--selfcheck --area all` exits 1); users are not affected. Reproduced in every run: 20/20 loop runs
+(10 Ubuntu, 10 Debian), 3/3 `test-linux.ps1`, 2/2 header-only runs. Steps: unpack the package in any container with
+the README runtime packages; copy `src/GitWorktreeClient.Desktop/Shots/New-ChangesFixture.ps1` to `app/Shots/` (as
+`smoke-linux.sh` does); run `app/GitWorktreeClient --selfcheck --area header`. Result: exit 1 with
+`FAIL  the caption Close button waits for a write that must finish` and
+`FAIL  the window closes by itself once the write finished`. Cause: `HeaderSelfCheck.cs:220-227` clicks
+`window.TitleBar.CloseButton`, but on Linux `WindowChrome` uses the system frame unless `GWC_LINUX_CSD=1`, so that
+button is hidden and the click does nothing. With `GWC_LINUX_CSD=1` the header area passes (2/2). The real behaviour
+is correct (`results-defects.txt` CW-csd, CW-wm). Evidence: `test-linux/linux-*.log`, `selfcheck/*/run-NN.log`,
+`defects/sc-header-*.log`.
+
+**N2. At scale 1.5 and 2.0 the window extends 20 px below the screen under a window manager with a title bar.**
+Severity: cosmetic (the lowest 20 px, part of the unpushed strip or the composer, are off-screen; the window can be
+moved or resized). Reproduced 2/2 at 1.5 (`AVALONIA_GLOBAL_SCALE_FACTOR=1.5` and `Xft.dpi: 144`) and 2/2 at 2.0.
+Steps: Ubuntu 24.04 container, Xvfb 1920×1080 with openbox; fresh settings file; launch with
+`AVALONIA_GLOBAL_SCALE_FACTOR=1.5`. Result: client area 1905×1080 at y = 20 (bottom at 1100), minimum 1560×912;
+the first round's package gave 1905×1049, fully visible. Expected: the initial size fits the work area minus the
+window frame (`_NET_FRAME_EXTENTS` top 20). Same cause as the remaining part of D11. Evidence:
+`misc/sc-15-bottom.png`, `misc/results-misc.txt`, `defects/d11-01-root.png`.
+
+**N3. The self-check's changes area fails intermittently under load.** Severity: test flakiness (no crash; the same
+actions with real input pass: rows 19–21, 44). 5 of 30 loop runs on this package: Ubuntu 2/10 and Ubuntu-CSD 2/5
+("the context menu opens with the exact count" 3 times, "Ctrl+click adds to the selection" + "Invert selection" once),
+Debian-CSD 1/5 (context menu), Debian 0/10. The context-menu line also failed intermittently in the first PACKAGING
+record; the Ctrl+click/Invert pair is new. In the first QA round the same loops passed 20/20 (host load differs).
+Steps: `tools/qa/linux/selfcheck-loop.sh <package> <fixture> 10 <out> all` in the `gwc-qa-linux:ubuntu` image.
+Evidence: `selfcheck/*/run-NN.log` (e.g. `ubuntu-24.04-csd/run-01.log`, `run-05.log`).
+
+### Packaged checks on the new package
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| `pwsh packaging/test-linux.ps1` (Ubuntu 24.04, Debian 12, Fedora 42) | **failed 3/3, only because of N1**: hashes, 244 files and modes, `ldd` on 19 ELF files, `--shots --area shell` (108 PNG), cold launch on Xvfb, Xvfb software and (Ubuntu) weston/Xwayland, install/upgrade/uninstall and `desktop-file-validate` all passed | `test-linux/linux-*.log` |
+| `--selfcheck --area all` ×10 on Ubuntu 24.04 | **failed 0/10 passed**: header failed 10/10 (N1); changes failed 2/10 ("context menu … exact count"); shell, settings, history passed 10/10; no crash, no "Visual was invalidated" abort | `selfcheck/ubuntu-24.04/` |
+| `--selfcheck --area all` ×10 on Debian 12 | **failed 0/10 passed**: header 10/10 (N1); all other areas passed 10/10 | `selfcheck/debian-12/` |
+| `--selfcheck --area all` ×5 with `GWC_LINUX_CSD=1` (to isolate N1), Ubuntu / Debian, run in parallel | Ubuntu **3/5**, Debian **4/5** passed; header passed 10/10 with CSD; the failures are all in the changes area (see N3) | `selfcheck/ubuntu-24.04-csd/`, `selfcheck/debian-12-csd/` |
+| `--shots` shell 108, header 180, changes 72, settings 176, history 192 PNG | passed (all exit 0) | `defects/shots-*.log` |
+
+### Regression pass (method A + D on the new package)
+
+| First-round rows | Re-check | Runs | Evidence |
+| --- | --- | --- | --- |
+| 10, 14–17, 19–21, 23, 25, 27 workflows (open, switch worktree/branch, branch and worktree create/delete, stage/unstage by keyboard and menu, stage all, commit = identical commit object, fetch/pull/push, F5 with diff open, clipboard ID) | passed, 19/19 checks | 2 clean runs | `workflows-run1/`, `workflows-run2/` |
+| 11 Add existing (Ctrl+O, managed picker), 12 clone from a local bare repository, 13 switch repository | passed | 1 | `defects/results-extra.txt`, `clone/results-clone.txt` |
+| 18 lock/unlock a worktree | passed (Git `worktree list --porcelain`) | 1 | `defects/results-extra.txt` |
+| 24, 33 identity profile added in Settings and used for a commit | passed (author and committer = profile) | 1 | same |
+| 26 unpushed strip after a push | passed (D1 fixed) | 3 | above |
+| 28–31, 55, 56 1,000,000-commit fixture: paging (page 2 = Git's commit 201), search by ID (1) and message (199 = `git log --grep`), filter (6 of 5,000), merge and octopus parents (= `git diff --name-only`), 60,005-line patch, the same in Changes, resize through 1040×608 … 1900×1040 with it open, Cancel and view switches during a 1M-commit search | passed | 1 (the copy takes long) | `large/` |
+| 32 theme Dark saved and applied; 34 Git list (D8); 36 Repository settings alias (D10) and authentication mode save | passed | 1 | `misc/`, `defects/` |
+| 37–39 openbox frame and CSD controls, drag, min/max/restore, close; close loop | passed, 13/13 checks ×2; close loop 12/12 | 2 + loop | `window-run1/`, `window-run2/`, `defects/results-close-loop.txt` |
+| 40–43 terminal (`xterm` in the checkout) and folder (`xdg-open` → pcmanfm) with tools; clear messages without them (terminal, xdg-open, Reveal: D9 fixed); Copy path and commit ID via `xclip` | passed | 1 | `misc/results-misc.txt`, `defects/m-lt-kb.png` |
+| 44–45 keyboard-only Changes and History | passed (start-up Space stages; F6 cycle with visible rings; arrows, F7, Ctrl+F, Escape) | 1 | `defects/` |
+| 46–54 shapes (empty, bare, detached, worktrees with badges, MM, conflicts, renames, merges, octopus) | passed, 8/8 checks; visuals reviewed | 2 | `shapes-run*/`, `shapes2-run*/`, `m-shapes.png` |
+| 57–63 rules (drafts, refused commit, undo keeps staging, squash, force-with-lease, close during a write) | passed, 22/22 checks | 2 | `rules-run*/`, `m-rules.png` |
+| 64–72 content (Unicode with and without CJK/emoji fonts, spaces, case, 324-char path, CRLF/LF/mixed and whitespace toggle, binary, 12,000-char line, newline note, empty file, mode, symlinks; stage all + commit = Git) | passed, 4/4 checks per variant | 2 per variant | `content-run*/`, `content-fonts-run*/` |
+| 73–76, 80 light/dark, minimum size, 1040×608 with long names, maximized, resize with a large diff, pending reads | passed | 1–2 | `window-run*/`, `large/` |
+| 77 scale 1.5 (env and `Xft.dpi`) | **failed** (N2): scale honoured both ways, but the window extends 20 px below the screen | 2 | `misc/` |
+| 78 scale 2.0 | **failed in part** (D11 changed) | 2 | `defects/` |
+| 79 clipped controls (D2), 81 focus visibility (D3) | passed | 2 | above |
+| 82 AT-SPI | passed (0 unnamed; rows named) | 1 | `defects/atspi-*.txt` |
+| 83 weston + Xwayland start-up | passed (`test-linux.ps1` Ubuntu weston launch) | 1 | `test-linux/linux-ubuntu-24.04.log` |
+| 84 weston real input | untested (same reason as the first round) | – | |
+| 85–92 simulated authentication (HTTP basic auth: store, wrong password, no credential, askpass; SSH key file, missing key, agent, empty agent) | passed, 15/15 checks | 2 | `auth-run1/`, `auth-run2/` |
+| 93 the app's own modes, **simulated**: "OpenSSH · private key file" (fetch, pull, push; key moved away → "Choose an existing private key file.", refs unchanged) and "OpenSSH · agent or security key" (fetch with the key only in `ssh-agent`, key file moved away; empty agent → "fatal: Could not read from remote repository.", refs unchanged); saved as `Kind 2/3` in `RemoteAuthentications` | **passed** | 1 | `auth-modes/` |
+| 93 "HTTPS · Git Credential Manager" | untested: GCM is not installed in the containers | – | |
+| 22 Discard, 35 editor choice | untested (no Discard command; no editor installed) | – | |
+| Real HTTPS/SSH hosts, hardware keys, libsecret | untested, not attempted (as before) | – | |
+
+**macOS (static only; never started on a Mac):** `tools/qa/linux/macos-static.sh` in `gwc-packager:1` on the new zip
+passed: hash in `SHA256SUMS` and the manifest; all 449 manifest entries match; check-seal "main executable binds
+Info.plist and CodeResources; 213 resource files hashed, 19 nested Mach-O files bound by cdhash, 212 symlinks sealed,
+0 problems"; 20 Mach-O files arm64-only; Info.plist values as before (0.33.0, `LSMinimumSystemVersion` 14.0, arm64);
+`rcodesign print-signature-info` parses the main executable (ADHOC). Evidence: `r2/macos/macos-static.txt`.
+
+---
+
+# First round (package `e16acf2f…`, commit `853de78`)
+
 Independent QA of the packaged Linux build, run on 2026-12-06 in Docker containers on a Windows 11 host
 (Docker Desktop 29.8.0, Linux containers, WSL 2 kernel 6.18, VM with 8 CPUs, no GPU). The host was also running
 other work. Every write happened in repositories generated inside the containers; no network remotes; nothing was

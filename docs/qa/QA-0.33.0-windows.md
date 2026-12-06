@@ -1,6 +1,109 @@
 # QA report: Git Worktree Client 0.33.0, Windows package
 
-Independent QA of the exact Windows package. Status: complete for the items listed; open items are in "Not tested".
+## Re-check (second round, rebuilt package)
+
+| Item | Value |
+| --- | --- |
+| Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,483,608 bytes |
+| SHA-256 tested | `15cb2db5c08be48669663e3509a22cbbf7340dbeae48cbef6fd25b347b6ace9b` (= `SHA256SUMS` and manifest; 234 extracted files match, no extra files) |
+| Built from | commit `cc72c4e` (`cc72c4efa930269d1b932eced4a400afdbcb9863`, main) |
+| Environment | as in the first round: Windows 11 Pro 26300, Git 2.46.2, private desktop at 150 %, `GWC_COMPOSITION=redirection`, `GWC_RENDER=software` for screenshot sessions, private Git configuration and settings; the machine was under heavy load |
+| Methods | A (real input on a real window), B (bench), C (headless), D (Git CLI comparison), as described below; fresh disposable repositories (`<work>\repos2`) |
+| Evidence | `artifacts/qa/windows/r2/` |
+
+**Summary.** D1–D13: 13 of 13 fixed. Oddities: 2 of 4 fixed (undo wording, flyout highlight), 2 unchanged by design
+(sign-in hint for a slow local-folder remote, Enter on a destructive dialog). New: N1, an intermittent failure of the
+shell self-check "Cancel is acknowledged synchronously" (3 of 9 runs; real-window Cancel worked 4 of 4); one
+accessibility observation (O-R1). Smoke test passed. Regression pass over every first-round area: no regression found.
+
+### Smoke test and self-check (C)
+
+| Run | Result |
+| --- | --- |
+| `packaging/smoke-windows.ps1` on the new zip | **passed**, 6 of 6: hash; 234 files; resources `0.33.0+cc72c4e…`, icon; `--selfcheck --area all` (219 s, all 5 areas); `--shots --area shell` 108 PNG; `cold-launch` usable 2,543 ms (`r2/smoke.log`) |
+| `--selfcheck --area all`, round 1 | passed (243 s) |
+| `--selfcheck --area all`, round 2 | **failed**: shell exit 1, `FAIL  Cancel is acknowledged synchronously`; header, changes, settings, history passed (286 s) |
+| `--selfcheck --area all`, round 3 | passed (205 s) |
+| `--selfcheck --area shell`, 6 repeats after round 3 | 4 passed, 2 failed with the same check (repeats 4 and 5) |
+
+Logs: `r2/selfcheck-1..3.log`, `r2/selfcheck-shell-1..6.log`. In every failing run the next checks ("the status row
+reads Cancelled", "an error survives an automatic refresh", "Dismiss clears the error") passed.
+
+### D1–D13
+
+| Defect | First round | Re-check | Evidence (re-check) |
+| --- | --- | --- | --- |
+| D1 Close during a write | failed (caption Close abandoned the write) | **fixed**. Commit with a 12 s pre-commit hook: caption Close 2 of 2, Alt+F4 1 of 1, WM_CLOSE 1 of 1 — status "Committing… · closing when done", the commit lands, then the window closes; no Git process left. Push still in its connection phase + caption Close: "Cancelling…", push cancelled, remote unchanged, window closes, no Git process left (cancellable work is cancelled, as designed) | `r2/d1/`, session logs `r2-d1a..e` |
+| D2 History rows' accessible names | failed (type names) | **fixed**: commit row "Base, 04a987d5, QA Tester, 21 minutes ago", file row "a.txt, Added" | UIA |
+| D3 README promises discard | failed | **fixed**: README step 3 now says "stage and unstage …" | `README.md` |
+| D4 No-newline tag | failed | **fixed**: CRLF → no newline shows "No newline at end of file" on the changed line; a file without final newline on both sides shows the tag on both; mixed CRLF/LF lines keep "CRLF → LF" | `r2/shapes/d4-*.png` |
+| D5 Chips after a worktree switch | failed | **fixed**: widths follow the names (wt-feature 194 px, main 140 px, back to 194 px, wt-locked 190 px / branch 232 px) | `r2/wt/chips-*.png` |
+| D6 Error headline | failed | **fixed**: "fatal: could not create leading directories of '…/bad:name/.git': Invalid argument" in the status row and dialog | `r2/wt/d6-*.png` |
+| D7 Conflicted files | failed ("No textual changes") | **fixed**: rows "Conflict, both modified / deleted on the other side / added by both"; both-modified and added-by-both compare HEAD with the working file (markers shown, same as `git diff HEAD`); deleted-on-the-other-side shows "Deleted on the other side. This checkout still has the file. Resolve the conflict, then stage the result." | `r2/shapes/d7-*.png` |
+| D8 Tab tooltips | failed | **fixed**: "Show changes", "Show history" | UIA |
+| D9 Bare repository Changes tab | failed | **fixed**: tab disabled, Ctrl+1 and a click keep History. See O-R1 for the reason text | `r2/shapes/d9-bare.png` |
+| D10 Default identity on first opening | failed | **fixed**: "Automatic (Git)" on the first opening (fresh settings file) | `r2/wt/settings-first-open.png` |
+| D11 Access-key underscores; "current" twice | failed | **fixed**: "Edit identities…", "Add…" (Alt+A), "Edit…" (Alt+E), "Remove…" (Alt+R); branch row "locked-branch, Current"; no name with an underscore access key in the tree | UIA |
+| D12 Alias not applied live | failed | **fixed**, 2 of 2: chip and title change at once on Save | `r2/wt/d12-alias.png` |
+| D13 Fetch text | failed ("every remote") | **fixed**: "Fetch from the branch's remote"; with a second remote only `origin` is fetched, which now matches the text | UIA, `git for-each-ref` |
+
+### Oddities and other announced changes
+
+| Item | Re-check |
+| --- | --- |
+| Undo dialog wording | **fixed**: with a draft "The draft in the commit message box stays; the undone commit's message is not restored." (draft kept); with an empty box "The message goes back to the commit message box." (message restored) |
+| Flyout highlight | **fixed**: worktree and branch flyouts open on the current item |
+| "Waiting for sign-in…" for a slow local-folder remote | unchanged (still shown after 2 s; by design it "says what is likely") |
+| Enter on a destructive dialog | unchanged: closes "Rewrite remote branch" without acting and without a footer note (consistent with "never the default") |
+| "Merge in progress. Continue in Terminal." during a merge | passed |
+| Search with no match clears the files pane and the comparison | passed ("No commit matches …", 0 files, "Select a commit") |
+| Start-up focus in the active view's list, no ring until the keyboard is used | passed (focus on the first Changes row, no ring in the start-up frame) |
+| Focus ring drawn whole | passed (Tab to the worktree chip: complete ring) |
+| Window fits a working area smaller than 1040×608 | untested: the private desktop's working area cannot be made smaller |
+
+### New findings
+
+**N1. Intermittent self-check failure "Cancel is acknowledged synchronously" (shell area).** Severity unclear
+(possibly a timing issue of the check under load). 3 of 9 shell runs (1 of 3 full rounds, 2 of 6 repeats); 0 of 3 in
+the first round. Steps: copy `Shots/New-ChangesFixture.ps1` next to the exe, run `GitWorktreeClient.exe --selfcheck
+--area shell` several times under CPU load. The check (`Shots/SelfCheck.cs`) starts an operation, runs the Cancel
+command and expects at once `Token.IsCancellationRequested`, text "Cancelling…" and `!Status.CanCancel`; one of the
+three does not hold. On the real window Cancel was acknowledged correctly 4 of 4 (slow fetch, hanging credential helper,
+large search, and a push cancelled by the caption Close). Logs `r2/selfcheck-2.log`, `r2/selfcheck-shell-4.log`, `-5.log`.
+
+**O-R1 (observation, accessibility).** The bare repository's disabled Changes tab carries the reason "A bare repository
+has no working files" only in its visual tooltip (checked by the package's header self-check); its UIA HelpText stays
+"Show changes", so a screen reader does not hear why the tab is disabled.
+
+### Regression pass (rebuilt package)
+
+| Area | Reruns | Result |
+| --- | --- | --- |
+| Write workflows vs Git (basic repo): keyboard stage of 2, row-button stage, context-menu unstage "1 file", Ctrl+click + Enter unstage, Ctrl+A + Space, commit (tree = index, parent, identity), push, fetch, pull | 1 each | passed, 9 of 9 |
+| Draft kept across views and after a failed commit (`index.lock`) | 1 | passed |
+| Draft kept per worktree | 1 | passed |
+| Undo newest commit with other changes staged vs `git reset --soft` twin | 1 | passed (identical index tree `931d546…`, status) |
+| Squash 3 middle commits with a later commit and staged work | 1 | passed (trees, parent, index, later commit) |
+| Stale force-with-lease rejected; fresh lease succeeds | 1 | passed |
+| Cancel a slow fetch | 1 (+3 other cancels above) | passed (refs unchanged, no lock, `fsck` clean, no late change) |
+| Branches: create, switch, route to other worktree, merge into current, delete | 1 each | passed |
+| Worktrees: new, lock with Unicode reason, unlock, move, delete | 1 each | passed (one UIA COM error in my driver, retried) |
+| Shapes: empty (first commit), staged rename and renames in history, octopus merge vs each of 4 parents, detached HEAD, bare, conflicts | 1 each | passed (octopus 4 of 4 parents = `git diff --name-only`) |
+| Content: list vs `git status` (16 = 16), whitespace toggle (= empty `git diff -w`), binary, mode change, submodule, line endings, no newline | 1 each | passed |
+| Light and dark (switch, save) | 1 each | passed |
+| Window: maximize, restore, minimize, restore, minimum size (1040×615 DIP), resize back, drag-region hit test (HTCAPTION) | 1 each | passed |
+| Large fixture (read-only): page 1 and 2 vs `git log --skip`, ID search, "checkpoint" 199 = Git, switch away during a search (96 ms) and Cancel, 60k-line diff +30,000 −30,000, 5,000-file commit filter 53 of 5,000 | 1 each | passed; `.git` unchanged after the session and after the bench |
+| Private repository (read-only): status count, 6 History rows = `git log`, first commit 746 files | 1 | passed; `.git` unchanged (1,457 files) |
+| Simulated authentication (127.0.0.1, `git http-backend`, basic auth, private helper): clone, push, fetch, no credentials (error in 6 s, refs unchanged), hanging helper + Cancel (8 s, helper gone, no later request) | 1 each | passed, 5 of 5 |
+| Bench scenarios (B) | 1 each (2 reruns) | passed, 6 of 6: `cold-launch`; `refresh` (lists, selection, document and viewport kept in all 5 refreshes); `search` 6 of 6 actions; `large-diff` 74 of 74 actions; `tabs` and `select-file` first timed out because my regression commits had left the repository clean (the app then opens on History and the driver's "enter History" step sees no switch: a bench precondition), and passed (12 of 12, 4 of 4) after adding a working change. Traces `r2/bench/` |
+| Headless renders | — | only the smoke test's `--shots --area shell` (108 PNG); the other areas were not re-rendered |
+
+Not rerun on this package: repository registry Initialize, local-path clone, Remove from list, keyboard-only Tab order
+walks, the 232-control accessibility walk (only the targeted names above), 2.0× renders.
+
+---
+
+# First round (package `f9c529a8…`, commit `853de78`)
 
 **Summary.** Matrix: 76 passed, 6 failed, 2 partly checked, 1 untested. Simulated authentication: 5 passed, SSH
 untested. Real authentication: 5 modes untested by instruction. Bench scenarios: 6 passed (2 runs not counted, see

@@ -420,6 +420,35 @@ public sealed class HeaderGitTests
         Assert.Equal(head, Cli(clone, "rev-parse", "HEAD"));
     }
 
+    [Fact]
+    public void Rewrite_can_be_cancelled_while_it_sends()
+    {
+        var (origin, clone) = GitSandbox.Published("rewritecancel");
+        var other = GitSandbox.CloneOf(origin, "rewritecancel-other");
+        GitSandbox.Commit(other, "r.txt", "r", "Remote work");
+        Cli(other, "push", "--quiet", "origin", "main");
+        Cli(clone, "fetch", "--quiet");
+        GitSandbox.Commit(clone, "l.txt", "l", "Local replacement");
+        // The push goes to a transport that never answers; the lease and the checks are unchanged.
+        Cli(clone, "remote", "set-url", "--push", "origin", "ext::sh -c sleep% 120");
+        var remoteTip = Cli(origin, "rev-parse", "main");
+
+        using var harness = new HeaderHarness();
+        harness.Open(clone);
+        Assert.True(harness.Title.Sync.CanRewriteRemote);
+        var run = harness.Execute(RepositoryCommands.RewriteRemote);
+        var dialog = harness.Dialog<RewriteRemoteDialog>();
+        dialog.Confirmation.Text = "main";
+        harness.Accept(dialog);
+        Assert.True(harness.Ui.RunUntil(() => harness.Shell.Operations.Current?.CanCancel == true &&
+                                              harness.Shell.Operations.IsWriting, 10_000));
+        harness.Ui.RunUntil(() => false, 700);
+        Assert.True(harness.Shell.Operations.Cancel());
+        harness.Finish(run, 30_000);
+        Assert.Equal("Cancelled", harness.Shell.Operations.Notice);
+        Assert.Equal(remoteTip, Cli(origin, "rev-parse", "main"));
+    }
+
     // ------------------------------------------------------------------ registry
 
     [Fact]

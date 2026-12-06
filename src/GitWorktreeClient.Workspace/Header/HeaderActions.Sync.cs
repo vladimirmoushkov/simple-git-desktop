@@ -160,15 +160,12 @@ public sealed partial class HeaderActions
 /// <summary>The Git instance and saved authentication for one transport, and the Core calls without an overload yet.</summary>
 public static class SyncTransport
 {
-    /// <summary>
-    /// Rewrite is not cancellable until Core's <c>RewriteRemoteAsync</c> takes progress and a token; then
-    /// <see cref="RewriteRemoteAsync"/> calls it and this becomes <see cref="OperationOptions.Write"/>.
-    /// </summary>
-    public static OperationOptions RewriteOptions { get; } = OperationOptions.UncancellableWrite;
+    /// <summary>Rewrite is cancellable until every object is written (Core main f5245d8); then "Finishing…".</summary>
+    public static OperationOptions RewriteOptions { get; } = OperationOptions.Write;
 
     public static Task RewriteRemoteAsync(GitRepository git, RepositoryLocation location, RemoteRewrite rewrite,
         GitAuthentication? authentication, IProgress<GitProgress> progress, CancellationToken token) =>
-        git.RewriteRemoteAsync(location, rewrite, authentication);
+        git.RewriteRemoteAsync(location, rewrite, progress, token, authentication);
 
     /// <summary>Git's answer when a force-with-lease push finds the remote branch moved: "! [rejected] … (stale info)".</summary>
     public static bool IsStaleLease(GitException exception) =>

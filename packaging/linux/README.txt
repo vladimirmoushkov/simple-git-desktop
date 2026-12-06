@@ -14,6 +14,9 @@ REQUIREMENTS
 - These packages (names as on the tested distributions):
 {{RUNTIME_PACKAGES}}
   OpenGL (libgl1 / mesa) is optional: without it the app renders in software.
+  Fonts for CJK and emoji text (otherwise shown as boxes): fonts-noto-cjk
+  fonts-noto-color-emoji (Ubuntu, Debian), google-noto-sans-cjk-fonts
+  google-noto-color-emoji-fonts (Fedora).
 
 RUN WITHOUT INSTALLING
   tar -xzf GitWorktreeClient-{{VERSION}}-linux-x64.tar.gz

@@ -296,8 +296,9 @@ public sealed class ComparisonWorkflow : ObservableObject
     {
         if (document != null && ReferenceEquals(_document, document) && document.Status != ComparisonStatus.Loading && !_isLoading)
         {
-            // Already shown and finished: nothing to redraw.
+            // Already shown and finished: nothing to redraw, but the request was answered (revalidated unchanged).
             UpdateState();
+            Presented?.Invoke(document);
             return;
         }
         if (!ReferenceEquals(_document, document))

@@ -64,6 +64,17 @@ internal static class HistoryCheck
         Check("its first changed file is shown", history.SelectedFile != null && comparison.Document is { IsComplete: true });
         Check("the tip row offers Undo", history.Commits[0].CanUndo && !history.Commits[1].CanUndo);
 
+        // Rows read as the Changes rows do, never as their item type (QA D2).
+        var commitRows = AccessibilityProbe.RowNames(window.Sidebar.History.CommitList, Pump);
+        var newest = history.Commits[0];
+        Check("commit rows are named by subject, short ID, author and date", commitRows.Count > 0 &&
+            commitRows.All(row => !AccessibilityProbe.IsTypeNameOrEmpty(row.Name)) &&
+            commitRows[0].Name == $"{newest.Subject}, {newest.ShortId}, {newest.Author}, {newest.RelativeDate}");
+        newest.IsUnpushed = true;
+        Check("a commit marked not pushed says so", AccessibilityProbe.NameOf(
+            (Control)window.Sidebar.History.CommitList.ContainerFromIndex(0)!)?.EndsWith(", not pushed", StringComparison.Ordinal) == true);
+        newest.IsUnpushed = false;
+
         // Leaving and returning reuses everything.
         var rows = history.Commits;
         var document = comparison.Document;
@@ -114,6 +125,14 @@ internal static class HistoryCheck
         Pump(() => !history.IsLoadingFiles, 10_000);
         Check("choosing another parent compares with it", !history.Files.Select(file => file.Path).SequenceEqual(firstParentFiles) &&
             comparison.Request?.Parent == history.ParentChoices[2].Id);
+        var parentRows = AccessibilityProbe.RowNames(window.Sidebar.History.ParentPicker, Pump);
+        Check("parent picker items are named by their label", parentRows.Count == 3 &&
+            parentRows.Select(row => row.Name).SequenceEqual(history.ParentChoices.Select(choice => choice.Label)));
+        SelectCommit(window, fixture.Commits["rename"]);
+        Pump(() => !history.IsLoadingFiles && history.Files.Count > 0, 10_000);
+        var fileRows = AccessibilityProbe.RowNames(window.Sidebar.History.CommitFiles, Pump);
+        Check("a renamed file's row names both paths", fileRows.Any(row => row.Name == "new name.md in docs, Renamed from docs/old name.md") &&
+            fileRows.All(row => !AccessibilityProbe.IsTypeNameOrEmpty(row.Name)));
         SelectCommit(window, fixture.Commits["root"]);
         Check("the root commit has no parent picker", !history.IsMerge && history.FilesSummary.Contains("root commit", StringComparison.Ordinal));
 

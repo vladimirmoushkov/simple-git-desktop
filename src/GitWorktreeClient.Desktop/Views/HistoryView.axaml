@@ -7,6 +7,18 @@
              x:DataType="wf:HistoryWorkflow">
   <!-- History (docs/DESIGN.md "Sidebar"): search, commit list with the squash selection bar, range and pages, then the
        changed-files pane (commit, copy ID, parent picker for merges, filter, files). Owner: history feature. -->
+  <UserControl.Styles>
+    <!-- Rows read as the Changes rows do: the item's accessible name on the row itself, never the item's type name. -->
+    <Style Selector="ListBox#CommitList ListBoxItem" x:DataType="wf:CommitItem">
+      <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+    </Style>
+    <Style Selector="ListBox#CommitFiles ListBoxItem" x:DataType="wf:FileItem">
+      <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+    </Style>
+    <Style Selector="ComboBox#ParentPicker ComboBoxItem" x:DataType="wf:ParentChoice">
+      <Setter Property="AutomationProperties.Name" Value="{Binding Label}" />
+    </Style>
+  </UserControl.Styles>
   <UserControl.DataTemplates>
     <!-- Commit row, 44 px: subject (with the unpushed mark), then short ID, author and relative date (absolute date in
          its tooltip). Undo is a row action on the current tip when it is eligible. -->

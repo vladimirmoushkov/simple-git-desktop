@@ -28,6 +28,9 @@ public sealed class IdentityEntry(GitIdentity? original, GitIdentity identity) :
     public string Name => _identity.Name;
     public string Email => _identity.Email;
     public string Caption => CommitIdentities.Caption(_identity);
+
+    /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
+    public override string ToString() => Caption;
 }
 
 /// <summary>

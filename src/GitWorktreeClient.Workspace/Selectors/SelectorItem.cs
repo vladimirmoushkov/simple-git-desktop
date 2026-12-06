@@ -48,6 +48,9 @@ public abstract class SelectorItem
     public string AccessibleName => string.Join(", ", new[] { Title, Detail }.Concat(Tags).Concat(IsCurrent ? ["current"] : [])
         .Where(part => !string.IsNullOrEmpty(part)));
 
+    /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
+    public override string ToString() => AccessibleName;
+
     /// <summary>Attaches the row actions (commands receive this item as their parameter).</summary>
     public void SetActions(IEnumerable<AppCommand> commands) =>
         Actions = commands.Select(command => new SelectorRowAction(command, this)).ToArray();

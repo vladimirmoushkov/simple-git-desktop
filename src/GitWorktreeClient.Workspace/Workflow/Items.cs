@@ -38,9 +38,16 @@ public sealed class FileItem
     public string Tooltip { get; }
     public bool HasDirectory => Directory.Length > 0;
 
-    /// <summary>What a screen reader says for the row: "README.md in docs, Modified, staged".</summary>
+    /// <summary>
+    /// What a screen reader says for the row: "README.md in docs, Modified, staged"; a rename names both paths
+    /// ("new.md in docs, Renamed from old/old.md").
+    /// </summary>
     public string AccessibleName => (HasDirectory ? $"{Name} in {Directory}, {StatusWord}" : $"{Name}, {StatusWord}") +
+                                    (HasOldPath ? $" from {OldPath}" : "") +
                                     (Change == null ? "" : Staged ? ", staged" : "");
+
+    /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
+    public override string ToString() => AccessibleName;
 
     /// <summary>Accessible name of the row's stage or unstage button ("Stage README.md").</summary>
     public string StageActionName => Staged ? $"Unstage {Name}" : $"Stage {Name}";
@@ -125,7 +132,21 @@ public sealed class CommitItem : Threading.ObservableObject
     public bool IsRoot => Commit.Parents.Count == 0;
 
     /// <summary>The commit is on this branch but not on its upstream (History shows a mark).</summary>
-    public bool IsUnpushed { get => _isUnpushed; set => Set(ref _isUnpushed, value); }
+    public bool IsUnpushed
+    {
+        get => _isUnpushed;
+        set
+        {
+            if (Set(ref _isUnpushed, value))
+                Raise(nameof(AccessibleName));
+        }
+    }
+
+    /// <summary>What a screen reader says for the row: "Subject, 1f970a32, Author, 5 days ago[, not pushed]".</summary>
+    public string AccessibleName => $"{Subject}, {Commit.ShortId}, {Commit.Author}, {RelativeDate}" + (IsUnpushed ? ", not pushed" : "");
+
+    /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
+    public override string ToString() => AccessibleName;
 
     /// <summary>The row offers Undo (the current tip, eligible right now).</summary>
     public bool CanUndo { get => _canUndo; set => Set(ref _canUndo, value); }

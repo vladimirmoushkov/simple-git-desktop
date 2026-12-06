@@ -98,6 +98,10 @@ internal static class SettingsSelfCheck
         Press(window, Key.Enter);
         Pump(100);
         Check("Enter adds the identity", identities != null && identities.Editor.Entries.Any(entry => entry.Email == "robin@example.com"));
+        var profileRows = AccessibilityProbe.RowNames(window.DialogLayer, SettingsFixture.Pump);
+        Check("identity profile rows are named by the identity, not their type (QA D2)", profileRows.Count > 0 &&
+            profileRows.All(row => !AccessibilityProbe.IsTypeNameOrEmpty(row.Name)) &&
+            profileRows.Any(row => row.Name?.Contains("robin@example.com", StringComparison.Ordinal) == true));
         Press(window, Key.Escape);
         Pump(100);
         Check("Esc closes only the identities dialog", ReferenceEquals(dialogs.Current, settings));

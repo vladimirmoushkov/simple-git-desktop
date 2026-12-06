@@ -133,6 +133,26 @@ public sealed class ChangeSelectionTests
         Assert.Equal("U", Untracked("x.txt").Letter);
         Assert.Equal("Untracked", Untracked("x.txt").StatusWord);
     }
+
+    [Fact]
+    public void History_rows_have_names_not_type_names()
+    {
+        var renamed = FileItem.FromCommitFile(new CommitFile("src/new.txt", "lib/old.txt", 'R'));
+        Assert.Equal("new.txt in src, Renamed from lib/old.txt", renamed.AccessibleName);
+        Assert.Equal(renamed.AccessibleName, renamed.ToString());
+        Assert.Equal("app.txt in src, Modified", FileItem.FromCommitFile(new CommitFile("src/app.txt", null, 'M')).AccessibleName);
+
+        var now = DateTimeOffset.Parse("2026-12-06T12:00:00+00:00", System.Globalization.CultureInfo.InvariantCulture);
+        var commit = new CommitItem(new Commit("1f970a32c0ffee00000000000000000000000000", [], "Ada", "2026-12-01T12:00:00+00:00",
+            "Fix the parser"), now);
+        Assert.Equal($"Fix the parser, {commit.ShortId}, Ada, {commit.RelativeDate}", commit.AccessibleName);
+        var raised = new List<string?>();
+        commit.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        commit.IsUnpushed = true;
+        Assert.EndsWith(", not pushed", commit.AccessibleName, StringComparison.Ordinal);
+        Assert.Contains(nameof(CommitItem.AccessibleName), raised);
+        Assert.Equal(commit.AccessibleName, commit.ToString());
+    }
 }
 
 public sealed class ComposerIdentityTests

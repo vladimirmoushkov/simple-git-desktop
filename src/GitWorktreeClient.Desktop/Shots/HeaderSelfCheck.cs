@@ -85,6 +85,9 @@ internal static class HeaderSelfCheck
         var popupButtons = PopupButtons(window);
         Check("row action buttons have accessible names and tooltips", popupButtons.Count > 0 && popupButtons.All(button =>
             !string.IsNullOrEmpty(Avalonia.Automation.AutomationProperties.GetName(button)) && ToolTip.GetTip(button) != null));
+        var flyoutRows = AccessibilityProbe.RowNames(window.TitleBar.WorktreeFlyout!.Panel, Pump);
+        Check("worktree rows are named by their text, not their type (QA D2)", flyoutRows.Count == 5 &&
+            flyoutRows.Select(row => row.Name).SequenceEqual(title.Worktrees.VisibleItems.Select(item => item.AccessibleName)));
         Press(window, Key.Escape);
 
         // Switching worktrees within the repository never shows a provisional verb (inconsistency 11).

@@ -1,0 +1,5 @@
+# Runtime packages the Linux package needs, per distribution (single source: README.txt in the package and the
+# Docker tests in packaging/test-linux.ps1 both use these lines). Format: <key>: <package> ...
+ubuntu-24.04: git libicu74 libssl3t64 libfontconfig1 libx11-6 libice6 libsm6 libxext6 libxi6 libxrandr2 libxcursor1
+debian-12: git libicu72 libssl3 libfontconfig1 libx11-6 libice6 libsm6 libxext6 libxi6 libxrandr2 libxcursor1
+fedora-42: git-core libicu openssl-libs fontconfig libX11 libICE libSM libXext libXi libXrandr libXcursor

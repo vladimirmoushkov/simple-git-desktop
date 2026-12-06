@@ -1,0 +1,278 @@
+#requires -Version 7.4
+<#
+.SYNOPSIS
+  Builds the release packages of Git Worktree Client from this checkout.
+
+.DESCRIPTION
+  For each runtime: dotnet publish (self-contained, the publish configuration below), remove debug symbols, rename the
+  apphost to GitWorktreeClient(.exe), lay out the package, write the archive with a fixed entry order, fixed
+  timestamps (the commit time) and explicit Unix modes, and write <package>.manifest.json next to it.
+
+    win-x64    GitWorktreeClient-<version>-win-x64.zip      folder + README.txt
+    linux-x64  GitWorktreeClient-<version>-linux-x64.tar.gz app/, launcher, .desktop, hicolor icons, install.sh/uninstall.sh
+    osx-arm64  GitWorktreeClient-<version>-osx-arm64.zip    "Git Worktree Client.app" (arm64-only, ad-hoc signed) + README.txt
+
+  The macOS bundle is thinned, signed (rcodesign) and zipped by packaging/macos/sign-and-zip.sh in the gwc-packager
+  Docker image (packaging/docker/packager.Dockerfile, built on first use), or natively with -NoDocker when rcodesign,
+  llvm-lipo, llvm-otool, file, zip, unzip and python3 are on PATH. The Linux archive is written by this script
+  (System.Formats.Tar) and its listing is checked with GNU tar in the same image (or natively).
+
+  Build the Windows package on Windows: icon and version resources are written into the apphost only there.
+
+.EXAMPLE
+  pwsh packaging/build.ps1                      # all three, version from the project file
+  pwsh packaging/build.ps1 -Runtime linux-x64 -Version 0.33.1
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('win-x64', 'linux-x64', 'osx-arm64', 'all')] [string] $Runtime = 'all',
+    [string] $Version,
+    [string] $OutputRoot,
+    [string] $BundleId = 'org.gitworktreeclient.GitWorktreeClient',
+    [string] $PackagerImage = 'gwc-packager:1',
+    [switch] $NoDocker,
+    [switch] $KeepStage
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot 'lib/Packaging.psm1') -Force
+
+# ---------------------------------------------------------------- publish configuration
+# Chosen by measured startup (docs/PACKAGING.md, "Publish configuration"). Every package uses the same settings.
+# ReadyToRun composite (framework + app in one image), TieredCompilation and TieredPGO left on (the project's
+# TieredPGO=true). Rejected: plain ReadyToRun (~340 ms slower start), TieredPGO off (no consistent gain on top of
+# composite), TieredCompilation off (~230 ms slower), trimming (trim warnings; crashes on settings JSON).
+$PublishProperties = [ordered]@{
+    PublishReadyToRun = 'true'
+    PublishReadyToRunComposite = 'true'
+    PublishTrimmed = 'false'
+}
+
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$project = Join-Path $root 'src/GitWorktreeClient.Desktop/GitWorktreeClient.Desktop.csproj'
+$assemblyName = 'GitWorktreeClient.Desktop'
+$exeName = 'GitWorktreeClient'
+$wmClass = 'GitWorktreeClient.Desktop'   # X11 WM_CLASS Avalonia sets (entry assembly name), for StartupWMClass
+$runtimes = if ($Runtime -eq 'all') { @('win-x64', 'linux-x64', 'osx-arm64') } else { @($Runtime) }
+
+if (-not $Version) {
+    $match = Select-String -LiteralPath $project -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1
+    if (-not $match) { throw "No -Version given and no <Version> in $project" }
+    $Version = $match.Matches[0].Groups[1].Value
+}
+if ($Version -notmatch '^(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$') { throw "Version '$Version' is not major.minor.patch[-suffix]" }
+$numericVersion = $Matches[1]
+if (-not $OutputRoot) { $OutputRoot = Join-Path $root 'artifacts/packages' }
+$out = Join-Path $OutputRoot $Version
+New-Item -ItemType Directory -Force $out | Out-Null
+$out = (Resolve-Path $out).Path
+
+function Invoke-Native([string] $File, [string[]] $Arguments, [string] $Log) {
+    if ($Log) { & $File @Arguments 2>&1 | Tee-Object -FilePath $Log -Append | Out-Null }
+    else { & $File @Arguments }
+    if ($LASTEXITCODE -ne 0) { throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE$(if ($Log) { " (see $Log)" })" }
+}
+
+# ---------------------------------------------------------------- source facts
+$commit = (& git -C $root rev-parse HEAD).Trim()
+$commitShort = $commit.Substring(0, 10)
+$dirty = [bool](& git -C $root status --porcelain --untracked-files=no)
+$epoch = [long](& git -C $root log -1 --format=%ct).Trim()
+$sdkVersion = (& dotnet --version).Trim()
+$buildTime = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+Write-Host "Git Worktree Client $Version from $commitShort$(if ($dirty) { ' (uncommitted changes)' }), SDK $sdkVersion -> $out"
+
+$docker = $null
+function Initialize-Packager {
+    if ($NoDocker) { return }
+    if ($script:docker) { return }
+    $script:docker = (Get-Command docker -ErrorAction SilentlyContinue)?.Source
+    if (-not $script:docker) { throw 'Docker is needed for the macOS signing and the archive checks (or use -NoDocker on Linux/macOS with the tools on PATH).' }
+    & $script:docker image inspect $PackagerImage *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Building the $PackagerImage image"
+        Invoke-Native $script:docker @('build', '-q', '-t', $PackagerImage, '-f', (Join-Path $PSScriptRoot 'docker/packager.Dockerfile'), (Join-Path $PSScriptRoot 'docker'))
+    }
+}
+
+<#
+The command line that runs $Command in the packager image, with the packaging folder at /scripts and $Mounts
+(host path -> container path, optionally suffixed ":ro"); with -NoDocker the container paths are mapped back.
+#>
+function Get-PackagerCommand([hashtable] $Mounts, [string[]] $Command) {
+    if ($NoDocker) {
+        $mapped = foreach ($part in $Command) {
+            $value = $part
+            foreach ($key in $Mounts.Keys) { $value = $value.Replace(($Mounts[$key] -replace ':ro$', ''), $key) }
+            $value.Replace('/scripts', $PSScriptRoot)
+        }
+        return , @($mapped)
+    }
+    $arguments = @($script:docker, 'run', '--rm', '-v', "${PSScriptRoot}:/scripts:ro")
+    foreach ($key in $Mounts.Keys) { $arguments += @('-v', "${key}:$($Mounts[$key])") }
+    return , @($arguments + @($PackagerImage) + $Command)
+}
+function Invoke-Packager([hashtable] $Mounts, [string[]] $Command, [string] $Log) {
+    $line = Get-PackagerCommand $Mounts $Command
+    Invoke-Native $line[0] @($line | Select-Object -Skip 1) $Log
+}
+function Invoke-PackagerOutput([hashtable] $Mounts, [string[]] $Command) {
+    $line = Get-PackagerCommand $Mounts $Command
+    $output = & $line[0] @($line | Select-Object -Skip 1)
+    if ($LASTEXITCODE -ne 0) { throw "$($Command -join ' ') failed with exit code $LASTEXITCODE" }
+    return ($output -join "`n")
+}
+
+# ---------------------------------------------------------------- per runtime
+$built = @()
+foreach ($rid in $runtimes) {
+    $name = "GitWorktreeClient-$Version-$rid"
+    $log = Join-Path $out "build-$rid.log"
+    Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
+    foreach ($old in Get-ChildItem -LiteralPath $out -Filter "$name.*") { Remove-Item -LiteralPath $old.FullName -Force }
+    $stage = Join-Path $out ".stage/$rid"
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    $publish = Join-Path $root "artifacts/build/packaging/publish/$rid"
+    if (Test-Path $publish) { Remove-Item -Recurse -Force $publish }
+
+    Write-Host "[$rid] publish"
+    $arguments = @('publish', $project, '-c', 'Release', '-r', $rid, '--self-contained', '-o', $publish,
+        '--artifacts-path', (Join-Path $root 'artifacts/build/packaging/msbuild'), '-nologo',
+        "-p:Version=$Version", '-p:ContinuousIntegrationBuild=true')
+    foreach ($key in $PublishProperties.Keys) { $arguments += "-p:$key=$($PublishProperties[$key])" }
+    Invoke-Native 'dotnet' $arguments $log
+
+    # Debug symbols are not needed at runtime (libSkiaSharp.pdb alone is 80 MB). The project's
+    # RemoveNativeSymbolsFromPublish target removes top-level *.pdb; this catches every other place and kind.
+    $symbols = Get-ChildItem -LiteralPath $publish -Recurse -File | Where-Object { $_.Extension -in '.pdb', '.dbg', '.debug' }
+    foreach ($file in $symbols) { Add-Content $log "removed symbol file $($file.FullName) ($($file.Length) bytes)"; Remove-Item -LiteralPath $file.FullName }
+    Get-ChildItem -LiteralPath $publish -Recurse -Directory -Filter '*.dSYM' | Remove-Item -Recurse -Force
+    # LTTng tracing provider: needs liblttng-ust, which desktop systems rarely have; the runtime only tries to load it
+    # and carries on without it, so shipping it adds an unresolvable dependency and nothing else.
+    $lttng = Join-Path $publish 'libcoreclrtraceptprovider.so'
+    if (Test-Path $lttng) { Add-Content $log "removed $lttng (LTTng provider)"; Remove-Item -LiteralPath $lttng }
+
+    $hostSuffix = if ($rid -like 'win-*') { '.exe' } else { '' }
+    $apphost = Join-Path $publish "$assemblyName$hostSuffix"
+    if (-not (Test-Path $apphost)) { throw "[$rid] apphost $apphost is missing" }
+    Move-Item -LiteralPath $apphost -Destination (Join-Path $publish "$exeName$hostSuffix")
+
+    $runtimeConfig = Get-Content (Join-Path $publish "$assemblyName.runtimeconfig.json") -Raw | ConvertFrom-Json
+    $deps = Get-Content (Join-Path $publish "$assemblyName.deps.json") -Raw | ConvertFrom-Json -AsHashtable
+    $avalonia = ($deps['libraries'].Keys | Where-Object { $_ -like 'Avalonia/*' } | Select-Object -First 1) -replace '^Avalonia/', ''
+    $dotnetRuntime = @($runtimeConfig.runtimeOptions.includedFrameworks | Where-Object name -eq 'Microsoft.NETCore.App')[0].version
+    $facts = [ordered]@{
+        product = 'Git Worktree Client'
+        version = $Version
+        runtime = $rid
+        commit = $commit
+        commitDirty = $dirty
+        commitTimeUtc = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        buildTimeUtc = $buildTime
+        buildHost = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
+        dotnetSdkVersion = $sdkVersion
+        dotnetRuntimeVersion = $dotnetRuntime
+        avaloniaVersion = $avalonia
+        publishProperties = $PublishProperties
+        selfContained = $true
+        executable = $null
+    }
+
+    $packageRoot = Join-Path $stage $name
+    New-Item -ItemType Directory -Force $packageRoot | Out-Null
+    $tokens = @{ VERSION = $Version; VERSION_NUMERIC = $numericVersion; COMMIT = "$commit$(if ($dirty) { ' (with uncommitted changes)' })";
+                 COMMIT_SHORT = $commitShort; BUNDLE_ID = $BundleId; WMCLASS = $wmClass; MIN_MACOS = '@MIN_MACOS@'; MIN_MACOS_TEXT = '@MIN_MACOS@' }
+
+    switch ($rid) {
+        'win-x64' {
+            Copy-Item -Recurse (Join-Path $publish '*') $packageRoot
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'windows/README.txt') (Join-Path $packageRoot 'README.txt') $tokens "`r`n"
+            $exe = Join-Path $packageRoot "$exeName.exe"
+            if ($IsWindows) {
+                $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+                Add-Type -AssemblyName System.Drawing
+                $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+                $facts['windowsResources'] = [ordered]@{
+                    productName = $info.ProductName; fileDescription = $info.FileDescription
+                    fileVersion = $info.FileVersion; productVersion = $info.ProductVersion
+                    iconPresent = ($null -ne $icon)
+                }
+                if ($info.ProductName -ne 'Git Worktree Client' -or -not $info.ProductVersion.StartsWith($Version)) {
+                    throw "[$rid] version resources are wrong: $($info.ProductName) $($info.ProductVersion)"
+                }
+            } else {
+                Write-Warning '[win-x64] built outside Windows: the apphost has no icon and no version resources.'
+                $facts['windowsResources'] = 'not written (built outside Windows)'
+            }
+            $facts['executable'] = "$name/$exeName.exe"
+            $package = Join-Path $out "$name.zip"
+            Write-Host "[$rid] zip"
+            Write-DeterministicZip -SourceDir $packageRoot -RootName $name -ZipPath $package -Epoch $epoch
+        }
+        'linux-x64' {
+            Copy-Item -Recurse $publish (Join-Path $packageRoot 'app')
+            Initialize-Packager
+            $glibc = (Invoke-PackagerOutput @{ $publish = '/in:ro' } @('sh', '/scripts/linux/glibc-floor.sh', '/in')).Trim()
+            if ($glibc -notmatch '^\d+\.\d+') { throw "[$rid] could not determine the glibc floor ($glibc)" }
+            $facts['glibcFloor'] = $glibc
+            $tokens['GLIBC'] = $glibc
+            $tokens['RUNTIME_PACKAGES'] = (Get-Content (Join-Path $PSScriptRoot 'linux/runtime-packages.txt') |
+                Where-Object { $_ -match '^[a-z]' } | ForEach-Object { "    $_" }) -join "`n"
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/git-worktree-client') (Join-Path $packageRoot 'git-worktree-client') $tokens
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/install.sh') (Join-Path $packageRoot 'install.sh') $tokens
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/uninstall.sh') (Join-Path $packageRoot 'uninstall.sh') $tokens
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/README.txt') (Join-Path $packageRoot 'README.txt') $tokens
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/git-worktree-client.desktop') (Join-Path $packageRoot 'share/applications/git-worktree-client.desktop') $tokens
+            $images = Get-IcoPngImages (Join-Path $root 'src/GitWorktreeClient.Desktop/Assets/GitWorktreeClient.ico')
+            foreach ($size in 16, 24, 32, 48, 64, 96, 128, 256) {
+                if (-not $images.Contains($size)) { continue }
+                $dir = Join-Path $packageRoot "share/icons/hicolor/${size}x$size/apps"
+                New-Item -ItemType Directory -Force $dir | Out-Null
+                [System.IO.File]::WriteAllBytes((Join-Path $dir 'git-worktree-client.png'), [byte[]]$images[$size])
+            }
+            $facts['executable'] = "$name/app/$exeName"
+            $package = Join-Path $out "$name.tar.gz"
+            Write-Host "[$rid] tar.gz"
+            Write-DeterministicTarGz -SourceDir $packageRoot -RootName $name -TarPath $package -Epoch $epoch
+            # Check the archive with GNU tar: modes, owners and the executables.
+            Initialize-Packager
+            $listing = Join-Path $out "$name.listing.txt"
+            Invoke-Packager @{ $out = '/out' } @('sh', '/scripts/linux/check-archive.sh', "/out/$name.tar.gz", $name) $listing
+        }
+        'osx-arm64' {
+            $app = Join-Path $packageRoot 'Git Worktree Client.app'
+            $contents = Join-Path $app 'Contents'
+            New-Item -ItemType Directory -Force (Join-Path $contents 'Resources') | Out-Null
+            Copy-Item -Recurse $publish (Join-Path $contents 'MacOS')
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/Info.plist') (Join-Path $contents 'Info.plist') $tokens
+            [System.IO.File]::WriteAllText((Join-Path $contents 'PkgInfo'), 'APPL????')
+            $images = Get-IcoPngImages (Join-Path $root 'src/GitWorktreeClient.Desktop/Assets/GitWorktreeClient.ico')
+            $icnsTypes = New-Icns $images (Join-Path $contents 'Resources/GitWorktreeClient.icns')
+            Add-Content $log "icns: $($icnsTypes -join ', ')"
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/README.txt') (Join-Path $packageRoot 'README.txt') $tokens
+            $facts['executable'] = "$name/Git Worktree Client.app/Contents/MacOS/$exeName"
+            $facts['bundleIdentifier'] = $BundleId
+            $facts['signature'] = 'ad-hoc (rcodesign), not notarized'
+            $package = Join-Path $out "$name.zip"
+            Write-Host "[$rid] thin, sign, zip"
+            Initialize-Packager
+            $report = "$name.verify.txt"
+            Invoke-Packager @{ $stage = '/stage'; $out = '/out' } @('sh', '/scripts/macos/sign-and-zip.sh', '/stage', "/out/$name.zip", "$epoch", "/out/$report") $log
+            $facts['staticVerification'] = $report
+        }
+    }
+
+    $manifest = Join-Path $out "$name.manifest.json"
+    $header = Write-PackageManifest -Package $package -ManifestPath $manifest -Facts $facts
+    if (-not $KeepStage) { Remove-Item -Recurse -Force $stage }
+    $built += [pscustomobject]@{ Runtime = $rid; Package = $package; Size = $header.package.size; Sha256 = $header.package.sha256; Files = $header.fileCount; Unpacked = $header.unpackedSize }
+    Write-Host ("[{0}] {1}  {2:N1} MB  {3} files ({4:N1} MB unpacked)  sha256 {5}" -f $rid, (Split-Path $package -Leaf), ($header.package.size / 1MB), $header.fileCount, ($header.unpackedSize / 1MB), $header.package.sha256)
+}
+if (-not $KeepStage -and (Test-Path (Join-Path $out '.stage'))) { Remove-Item -Recurse -Force (Join-Path $out '.stage') }
+
+# SHA256SUMS over every package in the version folder (sha256sum -c compatible).
+$sums = Get-ChildItem -LiteralPath $out -File | Where-Object { $_.Name -match '^GitWorktreeClient-.*\.(zip|tar\.gz)$' } | Sort-Object Name -CaseSensitive |
+    ForEach-Object { "$(Get-Sha256 $_.FullName)  $($_.Name)" }
+[System.IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($sums -join "`n") + "`n"))
+$built | Format-Table Runtime, @{ n = 'Package'; e = { Split-Path $_.Package -Leaf } }, @{ n = 'MB'; e = { '{0:N1}' -f ($_.Size / 1MB) } }, Files, Sha256 -AutoSize | Out-String -Width 200 | Write-Host

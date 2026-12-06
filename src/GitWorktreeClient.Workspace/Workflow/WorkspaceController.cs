@@ -51,6 +51,21 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         Comparisons = comparisons ?? new ComparisonService();
         Changes = new ChangesWorkflow(this, ui, Comparisons);
         History = new HistoryWorkflow(this, ui, Comparisons);
+        Settings.Changed += OnSettingsChanged;
+    }
+
+    /// <summary>
+    /// A changed alias (Repository settings) reaches the repository chip, its tooltip and the window title at once, not
+    /// at the next open (QA D12). The other repository settings are live already: the identity through the composer,
+    /// remotes through the title bar's re-read, authentication when Git next runs. UI thread (as <see cref="SettingsStore.Update"/>).
+    /// </summary>
+    private void OnSettingsChanged()
+    {
+        if (_session is not { } session)
+            return;
+        var name = CaptionOf(FindRecentByCommonDirectory(session.Location.CommonDirectory)?.Alias, session.MainPath);
+        if (name != session.RepositoryName)
+            Session = session with { RepositoryName = name };
     }
 
     public OperationTracker Operations { get; }
@@ -441,10 +456,13 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     private static WorkspaceSession CreateSession(GitRepository git, RepositoryLocation location, RepositoryStatus status,
         string main, string? alias) =>
         new(git, location, status,
-            alias is { Length: > 0 } ? alias : Name(main),
+            CaptionOf(alias, main),
             Name(location.CommandDirectory),
             status.Branch ?? (status.Head is { Length: >= 8 } head ? $"Detached at {head[..8]}" : "No branch"),
             main);
+
+    /// <summary>A repository's caption: its alias if set, else the main checkout's folder name (PARITY §1).</summary>
+    private static string CaptionOf(string? alias, string main) => alias is { Length: > 0 } ? alias : Name(main);
 
     internal static string Name(string path) =>
         Path.GetFileName(Path.TrimEndingDirectorySeparator(path)) is { Length: > 0 } name ? name : path;

@@ -182,6 +182,9 @@ internal static class SettingsSelfCheck
         Check("Save closes Repository settings", repository.IsClosed);
         Check("the new remote is in git config", fixture.Run(fixture.Repository, "remote", "get-url", "upstream").Trim() == fixture.Bare);
         Check("the alias is saved", shell.Settings.Current.Recent.Any(entry => entry.Alias == "orchard-renamed"));
+        Check("the new alias is in the repository chip and the window title at once (QA D12)",
+            shell.Title.RepositoryText == "orchard-renamed" && shell.Title.RepositoryTooltip.StartsWith("orchard-renamed\n", StringComparison.Ordinal) &&
+            window.Title == "orchard-renamed · Git Worktree Client");
 
         _ = feature.OpenRepositorySettingsAsync();
         Pump(() => feature.OpenRepositoryDialog != null, 5_000);

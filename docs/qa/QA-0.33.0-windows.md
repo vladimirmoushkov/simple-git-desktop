@@ -2,6 +2,12 @@
 
 Independent QA of the exact Windows package. Status: complete for the items listed; open items are in "Not tested".
 
+**Summary.** Matrix: 76 passed, 6 failed, 2 partly checked, 1 untested. Simulated authentication: 5 passed, SSH
+untested. Real authentication: 5 modes untested by instruction. Bench scenarios: 6 passed (2 runs not counted, see
+"Bench runs"). Smoke test and 3 self-check rounds passed. 13 defects: D1, D2, D3, D4, D7, D13 wrong result
+(D1 the most serious: the title-bar Close abandons a running commit or push); D5, D6, D8–D12 cosmetic. None blocks use.
+The shared fixtures and the private repository were byte-identical in `.git` after being opened.
+
 ## Package and environment
 
 | Item | Value |
@@ -83,7 +89,7 @@ desktop, usable 1,342 ms after process start. Log: `smoke-run1.log`.
 | Pull with unrelated local changes | passed | A+D | fast-forward, local changes kept |
 | Push / publish | passed | A+D | remote, local and `origin/main` equal |
 | Refresh (F5) on Changes and History | passed | A | |
-| Refresh with a diff open keeps the viewport | see bench table | B | |
+| Refresh with a diff open keeps the viewport | passed | B | `refresh-unchanged`: lists, selection, document and viewport kept |
 
 ### Rules
 
@@ -140,7 +146,7 @@ desktop, usable 1,342 ms after process start. Log: `smoke-run1.log`.
 | Minimize, maximize, restore buttons | passed | A | `IsIconic`/`IsZoomed`; Maximize becomes "Restore" (name, tooltip, glyph) |
 | Caption double-click maximizes and restores | passed | A | `WM_NCLBUTTONDBLCLK` HTCAPTION |
 | Snap layouts on maximize | partly | A | maximize area hit-tests as HTMAXBUTTON (Windows shows snap layouts for it); the flyout itself needs a real pointer |
-| Close | **failed** during a write (D1); passed when idle | A | |
+| Close | **failed** during a write (D1); passed when idle | A | idle: the process exits with code 0 |
 | Resize borders | passed (hit test) | A | edges and corner return HTTOP/HTLEFT/HTBOTTOMRIGHT |
 | Minimum size 1040×608 enforced | passed | A | a 600×400 request gives 1040×615 DIP |
 | Shortcuts: F5, F6/Shift+F6, F7, Ctrl+1/2, Ctrl+F, Ctrl+Enter, Ctrl+O, Ctrl+, , Ctrl+Shift+R/T/B/F/P, Esc | passed | A | Ctrl+Shift+Y and Ctrl+Shift+L not exercised |
@@ -176,7 +182,14 @@ desktop, usable 1,342 ms after process start. Log: `smoke-run1.log`.
 
 ### In-app bench scenarios (B, private desktop, default renderer)
 
-See the table in the section "Bench runs" below.
+See the section "Bench runs" below.
+
+### Headless self-check (C)
+
+| Round | Result |
+| --- | --- |
+| 1 (inside the smoke test) | passed: shell, header, changes, settings, history |
+| 2, 3 (`--selfcheck --area all` from the extracted package) | passed both (127 s and 108 s), every area exit 0; logs `selfcheck-round2.log`, `selfcheck-round3.log`. The intermittent changes-area failures recorded in `docs/PACKAGING.md` did not occur in 3 of 3 rounds here |
 
 ## Authentication
 
@@ -297,9 +310,23 @@ both. The command's description and tooltip say "Fetch from every remote". Evide
 - Flyouts highlight the first row, not the current one, when they open.
 - Enter on a destructive dialog closes it without a footer note (consistent with "never the default").
 
-## Bench runs
+## Bench runs (B)
 
-(filled in below when the runs finish)
+One run each, `Run-PrivateDesktop.ps1`, default renderer, `GWC_COMPOSITION=redirection`, private Git configuration;
+traces in `bench/`. Functional checks only, not measurements.
+
+| Scenario (in-app name) | Repository | Result | Outcome |
+| --- | --- | --- | --- |
+| `cold-launch` (smoke test) | smoke fixture | passed | usable, end exit 0 |
+| `tabs` (`tab-switch`) | basic | passed | 12 actions, all `done` |
+| `refresh` (`refresh-unchanged`) | basic | passed | F5 with the diff scrolled: `listsKept`, `selectionKept`, `documentKept`, `viewportKept` all true |
+| `select-file` (`file-select`) | basic | passed | 4 actions done |
+| `search` (`history-search`) | large fixture | passed | search by ID and by message done |
+| `large-diff` (`history-large-diff`) | large fixture | passed | 60k-line select, scroll, thumb jump, long-line horizontal scroll, 5,000-file commit: 74 actions done |
+| `refresh`, `select-file` | content repository | not counted | the driver's first step (`ColdFirstDiffAsync`) times out when the first file is binary: a bench-driver limitation, not an app defect |
+| `worktree-switch` | worktrees | not run | the in-app driver does not know this scenario (the names in `tools/README.md` belong to the external `gwc-bench` runner) |
+
+The large fixture's `.git` was again identical after the bench runs.
 
 ## Not tested, and why
 

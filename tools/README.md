@@ -132,6 +132,27 @@ Frontends must emit the events marked *required*; the rest are optional. Unknown
 
 `action`, `ack`, `first`, `mark` and `done` may also carry `busy`: cumulative exclusive UI-thread milliseconds by category (`render`, `cont`, `input`, `timer`, `other`, `probe`) and `frames`; differences between two events attribute UI-thread time inside an interval.
 
+### Commit and presented times (`committedUtc`, `@commit` milestones)
+
+Additive to contract v1. A frame passes two points that matter here: the UI thread **commits** it (layout and the
+controls' render pass are done and the result is handed to the render thread) and the render thread **presents** it.
+The WPF probe can only observe the first (WPF's `MediaContext` render operation, see below); the Avalonia frontend
+times `utc` at the second (`CompositionBatch.Rendered`). On the private desktop the render thread ticks about every
+30 ms, so the two differ by up to a tick plus drawing, and comparing R32's `utc` with the new app's `utc` is not like
+for like.
+
+- The Avalonia frontend writes `committedUtc` (Unix ms) next to `utc` on `window`, `usable`, `ack`, `first`, `mark`
+  and `done` when it knows it: the time Avalonia's internal `Compositor.AfterCommit` fired for the composition batch
+  that carries the change (UI thread, end of the commit). For `usable` it is, like `utc`, an input-priority callback
+  queued after that commit has run. `processedUtc` (the render thread picked the batch up) stays as before.
+- `gwc-bench analyze` adds a milestone `<name>@commit` (`startup.usable@commit`, `search.cancel.ack@commit`, ...) for
+  every event that has `committedUtc`, and for traces of the WPF probe (they have a `hook` event) with the event's own
+  `utc`, which already is WPF's UI-thread commit. `noFrame` events have no `@commit` value. So `@commit` rows compare
+  R32 and the new app at the same point; the plain rows stay what they were (presented for Avalonia).
+- Avalonia commits at most one batch ahead of the render thread: while a batch is in flight, the next commit waits
+  until the render thread has picked it up. `@commit` therefore still contains that wait when something else (an
+  animation, a previous frame) keeps the pipeline full.
+
 ### How the WPF probe measures
 
 - **Rendered frame.** `Dispatcher.Hooks` reports every dispatcher operation. A frame is the completion of a `MediaContext.RenderMessageHandler` / `AnimatedRenderMessageHandler` operation, which runs layout and commits the frame to WPF's render thread. A milestone resolves at the end of the first such operation that *started after the action* and whose end state satisfies the condition: AvalonEdit `TextView.VisualLinesValid` with visual lines in every visible diff pane and a presented page (or the diff view's message for binary/empty diffs); list rows: the item container exists, is visible and has been laid out. The probe cannot observe DWM presentation (the private desktop is never composed), so "rendered" means committed by WPF's UI thread.

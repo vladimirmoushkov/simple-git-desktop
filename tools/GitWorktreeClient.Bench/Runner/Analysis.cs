@@ -96,6 +96,10 @@ internal static class Analysis
             var handlerEnd = events.Where(e => e.Ev == "input").GroupBy(e => Id(e.E)).ToDictionary(g => g.Key, g => g.First().Utc);
             var stalls = events.Where(e => e.Ev == "stall")
                 .Select(e => (Ms: e.E.GetProperty("ms").GetDouble(), At: e.E.GetProperty("at").GetDouble(), Phase: Str(e.E, "phase") ?? "")).ToList();
+            // Traces without a stall phase (Avalonia frontend before trace phases): a stall that began before the
+            // usable milestone belongs to startup, not to the first interaction.
+            if (events.FirstOrDefault(e => e.Ev == "usable") is { } usableEvent)
+                stalls = stalls.Select(s => s.Phase.Length == 0 && s.At < usableEvent.Utc ? s with { Phase = "startup" } : s).ToList();
             var ops = events.Where(e => e.Ev == "op")
                 .Select(e => (Start: e.Utc, Ms: e.E.GetProperty("ms").GetDouble(), Name: Str(e.E, "name") ?? "?", Cat: Str(e.E, "cat") ?? "")).ToList();
             var gits = events.Where(e => e.Ev == "git" && e.E.TryGetProperty("ms", out _))
@@ -106,13 +110,29 @@ internal static class Analysis
             JsonObject? load = null;
             var ended = false;
 
+            // "@commit" milestones: the UI-thread commit of the frame. The WPF probe's frame time already is WPF's
+            // UI-thread commit (trace has a "hook" event), so its @commit value is utc; Avalonia frontends write
+            // committedUtc next to the presented-frame utc. See tools/README.md, "Commit and presented times".
+            var commitIsUtc = events.Any(e => e.Ev == "hook");
+            double? CommitOf(Event e) =>
+                e.E.TryGetProperty("committedUtc", out var c) && c.ValueKind == JsonValueKind.Number && c.GetDouble() > 0 ? c.GetDouble()
+                : commitIsUtc && !e.E.TryGetProperty("noFrame", out _) ? e.Utc : null;
+
             foreach (var e in events)
             {
                 switch (e.Ev)
                 {
                     case "hook": Add("startup.hook", run, e.Utc - launch); break;
-                    case "window": Add("startup.window", run, e.Utc - launch); break;
-                    case "usable": Add("startup.usable", run, e.Utc - launch); break;
+                    case "window":
+                        Add("startup.window", run, e.Utc - launch);
+                        if (CommitOf(e) is { } windowCommit)
+                            Add("startup.window@commit", run, windowCommit - launch);
+                        break;
+                    case "usable":
+                        Add("startup.usable", run, e.Utc - launch);
+                        if (CommitOf(e) is { } usableCommit)
+                            Add("startup.usable@commit", run, usableCommit - launch);
+                        break;
                     case "proc" when Str(e.E, "role") == "app": Add("startup.processCreated", run, e.Utc - launch); break;
                     case "action":
                         actions[Id(e.E)] = (Str(e.E, "name")!, e.Utc, BusyOf(e.E));
@@ -123,7 +143,12 @@ internal static class Analysis
                         if (id == "startup")
                         {
                             if (e.Ev is "first" or "done")
-                                Add(e.Ev == "first" ? "startup.firstDiff" : "startup.diffDone", run, e.Utc - launch);
+                            {
+                                var startupName = e.Ev == "first" ? "startup.firstDiff" : "startup.diffDone";
+                                Add(startupName, run, e.Utc - launch);
+                                if (CommitOf(e) is { } startupCommit)
+                                    Add(startupName + "@commit", run, startupCommit - launch);
+                            }
                             break;
                         }
                         if (!actions.TryGetValue(id, out var action))
@@ -131,6 +156,8 @@ internal static class Analysis
                         var milestone = $"{action.Name}.{(e.Ev == "mark" ? Str(e.E, "mark") : e.Ev)}";
                         var elapsed = e.Utc - action.Utc;
                         Add(milestone, run, elapsed);
+                        if (CommitOf(e) is { } committed)
+                            Add(milestone + "@commit", run, committed - action.Utc);
                         if (e.Ev == "done")
                             foreach (var property in e.E.EnumerateObject())
                                 if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)

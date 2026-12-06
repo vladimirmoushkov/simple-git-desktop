@@ -342,6 +342,7 @@ internal sealed partial class BenchDriver
         sampler.Start();
         var id = PerfTrace.NextActionId();
         PerfTrace.Action(id, $"scroll.{phase}");
+        StallMonitor.Phase = $"scroll.{phase}";
         for (var count = 0; count < steps; count++)
         {
             step();
@@ -384,6 +385,8 @@ internal sealed partial class BenchDriver
                 w.WriteString(ev == "mark" ? "mark" : "name", detail);
             if (frame.ProcessedUtc > 0)
                 w.WriteNumber("processedUtc", Math.Round(frame.ProcessedUtc, 3));
+            if (frame.CommittedUtc > 0)
+                w.WriteNumber("committedUtc", Math.Round(frame.CommittedUtc, 3));
             if (frame.TimedOut)
                 w.WriteBoolean("presentTimedOut", true);
         }, frame.Utc);
@@ -395,12 +398,15 @@ internal sealed partial class BenchDriver
             w.WriteString("name", "startup");
             if (frame.ProcessedUtc > 0)
                 w.WriteNumber("processedUtc", Math.Round(frame.ProcessedUtc, 3));
+            if (frame.CommittedUtc > 0)
+                w.WriteNumber("committedUtc", Math.Round(frame.CommittedUtc, 3));
         }, frame.Utc);
 
     private double Inject(int id, string name, Action inject)
     {
         var utc = PerfTrace.UtcNow();
         PerfTrace.Action(id, name, utc);
+        StallMonitor.Phase = name;
         inject();
         return utc;
     }

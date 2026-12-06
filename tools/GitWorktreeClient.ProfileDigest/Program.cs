@@ -116,7 +116,8 @@ static List<(string Label, double Start, double End)> Windows(string traceFile, 
     var events = File.ReadLines(traceFile).Where(l => l.Length > 0).Select(l => JsonDocument.Parse(l).RootElement).ToList();
     double? Utc(string ev) => events.FirstOrDefault(e => e.GetProperty("ev").GetString() == ev) is { ValueKind: JsonValueKind.Object } e ? e.GetProperty("utc").GetDouble() : null;
     var result = new List<(string, double, double)>();
-    var hook = events.FirstOrDefault(e => e.GetProperty("ev").GetString() == "hook");
+    // WPF probe: "hook" carries the process start; the Avalonia frontend writes it on "start".
+    var hook = events.FirstOrDefault(e => e.GetProperty("ev").GetString() is "hook" or "start" && e.TryGetProperty("processStartUtc", out _));
     var processStart = hook.ValueKind == JsonValueKind.Object ? hook.GetProperty("processStartUtc").GetDouble() : (double?)null;
     if (processStart is { } ps && Utc("window") is { } window)
     {
@@ -159,7 +160,9 @@ static (List<(double Utc, List<string> Frames)> Ui, List<(double Utc, List<strin
     }
     // The UI thread is the one running the dispatcher loop.
     var ui = byThread.OrderByDescending(t => t.Value.Count(s => s.Item2.Any(f => f.Contains("Dispatcher.PushFrameImpl", StringComparison.Ordinal) ||
-                                                                                 f.Contains("Application.Run", StringComparison.Ordinal))))
+                                                                                 f.Contains("Application.Run", StringComparison.Ordinal) ||
+                                                                                 f.Contains("Avalonia.Threading.Dispatcher.MainLoop", StringComparison.Ordinal) ||
+                                                                                 f.Contains("StartWithClassicDesktopLifetime", StringComparison.Ordinal))))
         .FirstOrDefault();
     var others = byThread.Where(t => t.Key != ui.Key).SelectMany(t => t.Value).ToList();
     return (ui.Value ?? [], others);
@@ -168,6 +171,40 @@ static (List<(double Utc, List<string> Frames)> Ui, List<(double Utc, List<strin
 static string Classify(List<string> frames)
 {
     bool Has(string text) => frames.Any(f => f.Contains(text, StringComparison.Ordinal));
+    // Avalonia (frames are leaf-first; the checks go from the most specific to the least).
+    if (Has("Avalonia."))
+    {
+        if (Has("GC.") && Has("Collect") || Has("WaitForGCCompletion"))
+            return "Avalonia: garbage collection wait";
+        if (Has("Avalonia.Media.MediaContext.Render") || Has("MediaContext.RenderCore") || Has("MediaContext.ImmediateRenderRequested"))
+        {
+            if (Has("Layout.LayoutManager.ExecuteLayoutPass") || Has("LayoutManager.ExecuteInitialLayoutPass"))
+                return Has("ApplyTemplate") ? "Avalonia render pass: layout (template application)" : "Avalonia render pass: layout (measure/arrange)";
+            if (Has("CompositingRenderer.UpdateCore") || Has("CompositingRenderer.Update"))
+                return Has("GitWorktreeClient.Desktop.Controls.DiffView.Render") ? "Avalonia render pass: DiffView.Render" : "Avalonia render pass: control rendering";
+            if (Has("Compositor.Commit"))
+                return "Avalonia render pass: commit";
+            return "Avalonia render pass: other";
+        }
+        if (Has("LayoutManager.ExecuteInitialLayoutPass") || Has("LayoutManager.ExecuteLayoutPass"))
+            return "Avalonia layout outside a render pass";
+        if (Has("AppBuilder.SetupWithLifetime") || Has("AppBuilder.Setup") || Has("Win32Platform.Initialize") || Has("AppBuilder.StartWithClassicDesktopLifetime") && !Has("OnFrameworkInitializationCompleted") && !Has("ClassicDesktopStyleApplicationLifetime.Start"))
+        {
+            if (Has("App.Initialize") || Has("AvaloniaXamlLoader"))
+                return "Avalonia setup: App.axaml (styles and resources)";
+            if (Has("FontManager") || Has("Typeface") || Has("Fonts"))
+                return "Avalonia setup: fonts";
+            if (Has("Angle") || Has("Egl") || Has("D3D") || Has("Direct3D"))
+                return "Avalonia setup: graphics (ANGLE/D3D)";
+            return "Avalonia setup: platform";
+        }
+        if (Has("MainWindow..ctor"))
+            return Has("InitializeComponent") || Has("!XamlIl") || Has("XamlIlPopulate") ? "main window construction: XAML" : "main window construction: code";
+        if (Has("Window.Show") || Has("WindowImpl..ctor") || Has("WindowBase.Show"))
+            return "window creation and show";
+        if (Has("Avalonia.Threading.Dispatcher.MainLoop") && frames.Count > 0 && (frames[0].StartsWith('?') || frames[0].Contains("GetMessage") || frames[0].Contains("MsgWait")))
+            return "idle: waiting for messages";
+    }
     if (Has("RenderMessageHandler"))
     {
         if (Has("ContextLayoutManager.UpdateLayout"))

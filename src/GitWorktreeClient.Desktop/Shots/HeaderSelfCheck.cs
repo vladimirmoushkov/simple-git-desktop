@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Styling;
@@ -48,6 +49,7 @@ internal static class HeaderSelfCheck
         Check("workspace opens on the fixture", window.Controller.Session != null);
         if (window.Controller.Session == null)
             return 1;
+        StartupFocus(fixture, window);
 
         // The tabs name themselves and their shortcut once a repository is open (QA D8).
         Check("the tabs' tooltips name the tab and its shortcut", ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)" &&
@@ -357,6 +359,49 @@ internal static class HeaderSelfCheck
             Press(window, Key.Escape);
             Pump(() => !selector.IsOpen, 2_000);
         }
+    }
+
+    /// <summary>
+    /// Start-up focus (QA Linux D3): in the active view's list (Unstaged in Changes, the commits in History) or on the
+    /// Welcome view's first action, never on the repository chip, and without the keyboard ring.
+    /// </summary>
+    private static void StartupFocus(HeaderFixture fixture, MainWindow window)
+    {
+        static bool NoRing(object? focused) => focused is Control control && !control.Classes.Contains(":focus-visible");
+        // The active view's list: the commits in History; in Changes Unstaged rows, else Staged, else the view tabs.
+        var changes = window.Shell.Changes;
+        var history = window.Controller.View == Workspace.Workflow.WorkspaceView.History;
+        var list = history ? window.Sidebar.History.CommitList
+            : changes.Unstaged.Count > 0 ? window.Sidebar.Changes.UnstagedList
+            : changes.Staged.Count > 0 ? window.Sidebar.Changes.StagedList : null;
+        Pump(() => Focused(window) is ListBoxItem or TabStripItem && (list == null || list.ItemCount > 0) &&
+                   !window.Shell.History.IsLoadingCommits, 5_000);
+        var focused = Focused(window) as Control;
+        var inPlace = list != null
+            ? focused is ListBoxItem row && ReferenceEquals(row.FindAncestorOfType<ListBox>(), list)
+            : ReferenceEquals(focused, window.ChangesTab);
+        Check($"at start-up focus is in {(history ? "the commit list" : list?.Name ?? "the Changes tab")}, not on the repository chip, " +
+              "without the keyboard ring", inPlace && NoRing(focused));
+
+        var bare = new MainWindow(fixture.Settings(ThemePreference.Light), Task.CompletedTask, null, ThemePreference.Light)
+            { Width = 1270, Height = 810 };
+        bare.Show();
+        bare.Shell.Start(fixture.Origin);
+        Pump(() => bare.Controller.Session is { Location.IsBare: true } && !bare.Shell.History.IsLoadingCommits &&
+                   Focused(bare) is ListBoxItem, 30_000);
+        Check("a bare repository starts with focus in the commit list", Focused(bare) is ListBoxItem inHistory &&
+            ReferenceEquals(inHistory.FindAncestorOfType<ListBox>(), bare.Sidebar.History.CommitList) && NoRing(inHistory));
+        bare.Close();
+
+        var welcome = new MainWindow(fixture.Settings(ThemePreference.Light, withRegistry: false), Task.CompletedTask, null,
+            ThemePreference.Light) { Width = 1270, Height = 810 };
+        welcome.Show();
+        welcome.Shell.Start(null);
+        Pump(() => welcome.Shell.ShowWelcome && Focused(welcome) is Button, 10_000);
+        Check("with nothing open focus starts on the Welcome view's first action", Focused(welcome) is Button { Name: "AddExistingButton" } button &&
+            NoRing(button));
+        welcome.Close();
+        Pump(() => false, 50);
     }
 
     /// <summary>A left click at the control's centre through the window's pointer input.</summary>

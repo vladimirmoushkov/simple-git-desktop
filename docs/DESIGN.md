@@ -52,7 +52,7 @@ Indigo (`Accent`) is used only for the primary action, selection, focus and link
 | Disabled | Text in `TextDisabled`, no hover | Text in `TextDisabled`, flat fill, no hover, arrow cursor |
 | Pressed | — | One step past hover |
 
-Hover never looks like selection and selection never looks like focus. Disabled never relies on opacity alone. The focus ring is drawn whole on every control: it sits outside the control's bounds, so its adorner is not clipped to them. The comparison shows the same ring just inside its edge.
+Hover never looks like selection and selection never looks like focus. Disabled never relies on opacity alone. At start-up focus is in the active view's list (Unstaged, or Staged when only it has rows; the commit list in History; the view tabs when there is nothing to list) or on the Welcome view's first action, without the focus ring until the keyboard is used. The focus ring is drawn whole on every control: it sits outside the control's bounds, so its adorner is not clipped to them. The comparison shows the same ring just inside its edge.
 
 ## Layout
 

@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
 using GitWorktreeClient.Desktop.Input;
@@ -26,6 +27,8 @@ public sealed partial class MainWindow : Window, ICommandHost
     private PixelPoint _normalPosition;
     private Size _normalSize;
     private bool _closeApproved;
+    // Until the user types or clicks, the first open (or the Welcome view) places focus in the active view.
+    private bool _initialFocusPending = true;
 
     /// <summary>For the XAML previewer only: a shell with throwaway settings.</summary>
     public MainWindow() : this(PreviewSettings(), Task.CompletedTask, null, null) { }
@@ -80,6 +83,75 @@ public sealed partial class MainWindow : Window, ICommandHost
         Activated += (_, _) => Shell.WindowActivated();
         Deactivated += (_, _) => Shell.WindowDeactivated();
         Shell.Workspace.Opened += SchedulePrewarm;
+        AddHandler(KeyDownEvent, (_, _) => _initialFocusPending = false, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(PointerPressedEvent, (_, _) => _initialFocusPending = false, RoutingStrategies.Tunnel, handledEventsToo: true);
+        Shell.Workspace.Opened += PlaceInitialFocus;
+        Shell.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(ShellViewModel.ShowWelcome) && Shell.ShowWelcome)
+                PlaceInitialFocus();
+        };
+    }
+
+    /// <summary>
+    /// Start-up focus (QA Linux D3: it sat on the repository chip, so Space opened the repository flyout): the active
+    /// view's list (Unstaged, or Staged when only it has rows; the commit list in History), the view tabs when the
+    /// checkout has no changes, or the Welcome view's first action; focused without the keyboard ring, which shows once
+    /// the keyboard is used. Tried on each layout pass until the target exists (the rows arrive after the open), at
+    /// most 5 s, and only until the user types or clicks.
+    /// </summary>
+    private void PlaceInitialFocus()
+    {
+        if (!_initialFocusPending || _initialFocusStarted != 0)
+            return;
+        _initialFocusStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        LayoutUpdated += TryInitialFocus;
+        TryInitialFocus(null, EventArgs.Empty);
+    }
+
+    private long _initialFocusStarted;
+
+    private void TryInitialFocus(object? sender, EventArgs e)
+    {
+        if (!_initialFocusPending || System.Diagnostics.Stopwatch.GetElapsedTime(_initialFocusStarted) > TimeSpan.FromSeconds(5))
+        {
+            _initialFocusPending = false;
+            LayoutUpdated -= TryInitialFocus;
+            return;
+        }
+        // Placed once; placed again only if it was lost (the first rows are replaced when the page completes), never
+        // taken from something else the app focused meanwhile (a dialog at start-up).
+        if (FocusManager?.GetFocusedElement() is not (null or Window))
+            return;
+        if (InitialFocusTarget() is { IsEffectivelyVisible: true, IsEffectivelyEnabled: true } target)
+            target.Focus(NavigationMethod.Unspecified);
+    }
+
+    /// <summary>The control that takes start-up focus, or null while it does not exist yet.</summary>
+    private Control? InitialFocusTarget()
+    {
+        if (Shell.ShowWelcome)
+            return Welcome.FocusTarget;
+        if (Shell.Workspace.Session == null || Shell.Workspace.IsOpening)
+            return null;
+        if (Shell.Workspace.View == WorkspaceView.History)
+        {
+            var commits = Sidebar.History.CommitList;
+            // The rows arrive after the open; a history with none gets the tabs once it is clearly empty.
+            return commits.ItemCount > 0 ? Row(commits)
+                : !Shell.History.IsLoadingCommits && System.Diagnostics.Stopwatch.GetElapsedTime(_initialFocusStarted) > TimeSpan.FromSeconds(2)
+                    ? Sidebar.Tabs.ContainerFromIndex(1) : null;
+        }
+        var changes = Sidebar.Changes;
+        if (changes.UnstagedList is { ItemCount: > 0, IsEffectivelyVisible: true } unstaged)
+            return Row(unstaged);
+        if (changes.StagedList is { ItemCount: > 0, IsEffectivelyVisible: true } staged)
+            return Row(staged);
+        // No changes: the view tabs (nothing in the list to act on).
+        return Sidebar.Tabs.ContainerFromIndex(0);
+
+        static Control? Row(ListBox list) =>
+            (list.SelectedItem != null ? list.ContainerFromItem(list.SelectedItem) : null) ?? list.ContainerFromIndex(0);
     }
 
     public ShellViewModel Shell { get; }

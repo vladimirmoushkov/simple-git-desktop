@@ -58,6 +58,12 @@ internal static class ChangesSelfCheck
             window.Shell.Start(repository);
             Pump(() => window.Controller.Session != null, 30_000);
             Check("workspace opens", window.Controller.Session != null);
+            // Start-up focus (QA Linux D3): a row of the Unstaged list, not the repository chip, and no keyboard ring yet.
+            Pump(() => window.FocusManager?.GetFocusedElement() is ListBoxItem, 5_000);
+            var startFocus = window.FocusManager?.GetFocusedElement() as ListBoxItem;
+            Check("at start-up focus is in the Unstaged list without the keyboard ring", startFocus != null &&
+                ReferenceEquals(startFocus.FindAncestorOfType<ListBox>(), window.Sidebar.Changes.UnstagedList) &&
+                !startFocus.Classes.Contains(":focus-visible"));
             var splitters = window.GetVisualDescendants().OfType<GridSplitter>().ToList();
             Check("every splitter is named for what it resizes, not “GridSplitter” (QA Linux obs)", splitters.Count >= 2 &&
                 splitters.All(splitter => AccessibilityProbe.NameOf(splitter) is { Length: > 0 } name && name != "GridSplitter" &&

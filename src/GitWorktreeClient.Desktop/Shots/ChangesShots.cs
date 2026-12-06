@@ -121,6 +121,16 @@ internal static class ChangesShots
         Pump(() => false, 120);
         count += Capture(window, directory, $"changes-lists-{suffix}");
 
+        // A CRLF last line that lost its line ending: the new side's line says "No newline at end of file".
+        if (changes.Unstaged.FirstOrDefault(item => item.Path == "eol/crlf-to-nonl.txt") is { } noNewline)
+        {
+            changes.SetSelection(new ChangeSelection(ChangeSection.Unstaged, [noNewline], noNewline));
+            Pump(() => changes.Comparison.Document is { Status: ComparisonStatus.Complete } document &&
+                       document.Request.Path == noNewline.Path, 10_000);
+            Pump(() => false, 120);
+            count += Capture(window, directory, $"changes-no-newline-{suffix}");
+        }
+
         // Multi-selection in Unstaged (the comparison shows the most recently added file).
         var unstaged = changes.Unstaged;
         if (unstaged.Count >= 3)

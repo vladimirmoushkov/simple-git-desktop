@@ -34,6 +34,7 @@ W 'space dir/file with spaces.txt' "spaces`n"
 W 'unicode/zażółć gęślą.txt' "unicode`n"
 W 'eol/crlf.txt' "line one`r`nline two`r`n"
 W 'eol/lf.txt' "line one`nline two`n"
+W 'eol/crlf-to-nonl.txt' "keep`r`nlast`r`n"
 W 'src/app/Large.cs' ((1..400 | ForEach-Object { "    var line$_ = $_;" }) -join "`n")
 New-Item -ItemType Directory -Force (Join-Path $repo 'assets') | Out-Null
 [IO.File]::WriteAllBytes((Join-Path $repo 'assets/logo.bin'), [byte[]](0..255))
@@ -57,5 +58,7 @@ Remove-Item (Join-Path $repo 'src/app/Routes.cs')
 W 'space dir/new notes.txt' "untracked with spaces`n"
 W 'unicode/новый файл.md' "untracked unicode`n"
 W 'eol/crlf.txt' "line one`r`nline two changed`r`n"
+# The last line loses its line ending: "No newline at end of file" on the new side.
+W 'eol/crlf-to-nonl.txt' "keep`r`nlast"
 W 'src/app/Large.cs' ((1..400 | ForEach-Object { if ($_ % 4 -eq 0) { "    var line$_ = $_ * 2;" } else { "    var line$_ = $_;" } }) -join "`n")
 $repo

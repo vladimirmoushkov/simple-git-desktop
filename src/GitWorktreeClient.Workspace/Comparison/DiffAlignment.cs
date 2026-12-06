@@ -6,9 +6,12 @@ namespace GitWorktreeClient.Workspace.Comparison;
 
 /// <summary>One aligned row: a removed and/or added line, a context line (Before == After), or a note.</summary>
 /// <remarks>Ported from the R32 WPF client (DiffAlignment.cs). <see cref="HiddenLines"/> is new: the number of
-/// unchanged new-side lines a hunk gap skips, so the collapsed band can show a count.</remarks>
+/// unchanged new-side lines a hunk gap skips, so the collapsed band can show a count. <see cref="BeforeNoNewline"/> and
+/// <see cref="AfterNoNewline"/> are new too: Git's "\ No newline at end of file" marker after a changed line becomes a
+/// flag on that side's line instead of a separate note row (an unchanged last line without one is not marked).</remarks>
 public sealed record AlignedDiffRow(PatchLine? Before = null, PatchLine? After = null,
-    bool BlockStart = false, string? Note = null, string? Message = null, int HiddenLines = 0, string? HeaderLine = null);
+    bool BlockStart = false, string? Note = null, string? Message = null, int HiddenLines = 0, string? HeaderLine = null,
+    bool BeforeNoNewline = false, bool AfterNoNewline = false);
 
 public static class DiffAlignment
 {
@@ -20,10 +23,11 @@ public static class DiffAlignment
         var adding = false;
         var blockStart = false;
         var hasCode = false;
-        var missingNewline = false;
         var lastNewLine = 0;
+        // The old side's last line when it has no line terminator (only one line per file can lack one).
+        int? oldWithoutNewline = null;
 
-        await foreach (var line in patch.WithCancellation(token).ConfigureAwait(false))
+        await foreach (var (line, noNewline) in WithEndMarks(patch, token).ConfigureAwait(false))
         {
             if (line.Kind is PatchLineKind.Added or PatchLineKind.Removed)
             {
@@ -34,6 +38,8 @@ public static class DiffAlignment
                     inRun = blockStart = true;
                 if (line.Kind == PatchLineKind.Removed)
                 {
+                    if (noNewline)
+                        oldWithoutNewline = line.OldLine;
                     removed.Add(line);
                 }
                 else
@@ -41,17 +47,11 @@ public static class DiffAlignment
                     adding = true;
                     hasCode = true;
                     lastNewLine = line.NewLine ?? lastNewLine;
-                    yield return new AlignedDiffRow(removed.Take(), line, blockStart);
+                    var before = removed.Take();
+                    yield return new AlignedDiffRow(before, line, blockStart, BeforeNoNewline: LacksNewline(before),
+                        AfterNoNewline: noNewline);
                     blockStart = false;
                 }
-                continue;
-            }
-
-            // Git can put this marker between the removed and added sides of one edit.
-            if (line.Text.StartsWith("\\ No newline", StringComparison.Ordinal))
-            {
-                if (inRun) missingNewline = true;
-                else yield return new AlignedDiffRow(Note: "No newline at end of file");
                 continue;
             }
 
@@ -92,14 +92,44 @@ public static class DiffAlignment
             {
                 token.ThrowIfCancellationRequested();
                 hasCode = true;
-                yield return new AlignedDiffRow(line, BlockStart: blockStart);
+                yield return new AlignedDiffRow(line, BlockStart: blockStart, BeforeNoNewline: LacksNewline(line));
                 blockStart = false;
             }
-            if (missingNewline)
-                yield return new AlignedDiffRow(Note: "No newline at end of file");
-            inRun = adding = missingNewline = false;
+            inRun = adding = false;
         }
+
+        bool LacksNewline(PatchLine? before) => before != null && oldWithoutNewline is { } number && before.OldLine == number;
     }
+
+    /// <summary>
+    /// The patch lines without Git's "\ No newline at end of file" markers, each paired with whether such a marker
+    /// followed it (the line it follows has no line terminator). Git can put the marker between the removed and added
+    /// sides of one edit, so the flag travels with the line rather than as a row of its own.
+    /// </summary>
+    private static async IAsyncEnumerable<(PatchLine Line, bool NoNewline)> WithEndMarks(IAsyncEnumerable<PatchLine> patch,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        PatchLine? pending = null;
+        await foreach (var line in patch.WithCancellation(token).ConfigureAwait(false))
+        {
+            if (IsNoNewlineMarker(line))
+            {
+                if (pending != null)
+                    yield return (pending, true);
+                pending = null;
+                continue;
+            }
+            if (pending != null)
+                yield return (pending, false);
+            pending = line;
+        }
+        if (pending != null)
+            yield return (pending, false);
+    }
+
+    /// <summary>"\ No newline at end of file" (the text after the backslash is Git's, unlocalized).</summary>
+    internal static bool IsNoNewlineMarker(PatchLine line) =>
+        line.Kind is PatchLineKind.Plain && line.Text.StartsWith("\\ ", StringComparison.Ordinal);
 
     internal static int? HunkNewStart(string header)
     {

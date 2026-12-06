@@ -52,8 +52,9 @@ public sealed class DiffRow
     /// <summary>The line ended with CR LF (the CR is not part of <see cref="Text"/>).</summary>
     public bool CarriageReturn { get; }
     /// <summary>
-    /// Paired with a line of the other side whose shown text is identical: what differs instead ("CRLF → LF",
-    /// "line ending", "tabs ⇄ spaces"), drawn as a tag at the end of the line. Null otherwise.
+    /// A change the text does not show, drawn as a tag at the end of the line: paired with a line of the other side whose
+    /// shown text is identical, what differs instead ("CRLF → LF", "line ending", "tabs ⇄ spaces"); or, on a changed
+    /// last line without a line terminator on this side, "No newline at end of file". Null otherwise.
     /// </summary>
     public string? InvisibleChange { get; private set; }
 
@@ -69,6 +70,9 @@ public sealed class DiffRow
         InvisibleChange = note;
         Inline = [];
     }
+
+    /// <summary>Tags a changed line that has no line terminator; its marked words stay.</summary>
+    internal void MarkMissingNewline(string note) => InvisibleChange = note;
 
     internal static readonly DiffRow Filler = new("", PatchLineKind.Plain, 0, 0, -1, isFiller: true);
 

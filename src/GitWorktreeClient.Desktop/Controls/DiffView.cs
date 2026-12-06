@@ -675,7 +675,8 @@ public sealed class DiffView : Control
         }
         if (row.InvisibleChange is { } note)
         {
-            // The shown text is identical on both sides: say what changed instead (line ending, tabs versus spaces).
+            // What the text does not show: the line ending or tabs versus spaces when the shown text is identical on both
+            // sides, or "No newline at end of file" on a changed last line without a terminator.
             if (!_tags.TryGetValue(note, out var tag))
                 _tags[note] = tag = TagText(note);
             var end = x + ColumnX(row, text.Length) + 6;

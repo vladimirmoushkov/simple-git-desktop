@@ -13,6 +13,9 @@ public static class ComparisonBuilder
 {
     public const int TabSize = 4;
 
+    /// <summary>The tag on a changed last line that has no line terminator on its side (Git's own wording).</summary>
+    public const string NoNewlineNote = "No newline at end of file";
+
     public static async Task BuildAsync(IAsyncEnumerable<PatchLine> patch, ComparisonDocument document,
         CancellationToken token)
     {
@@ -107,14 +110,25 @@ public static class ComparisonBuilder
             var newRow = row.After is { } after ? Record(after, newText, newCr, newSpans) : DiffRow.Filler;
             if (paired && string.Equals(oldText, newText, StringComparison.Ordinal))
             {
-                // The shown text is identical: only the line ending (or tabs versus spaces) differs. Say which.
-                var note = !string.Equals(row.Before!.Text.AsSpan(1).TrimEnd('\r').ToString(), row.After!.Text.AsSpan(1).TrimEnd('\r').ToString(),
-                        StringComparison.Ordinal) ? "tabs ⇄ spaces"
-                    : oldCr != newCr ? (newCr ? "LF → CRLF" : "CRLF → LF")
-                    : "line ending";
-                oldRow.MarkInvisibleChange(note);
-                newRow.MarkInvisibleChange(note);
+                // The shown text is identical: only the line ending (or tabs versus spaces) differs. Say which. A line
+                // that lost or gained its terminator says so on the side without one (PARITY §8), not "CRLF → LF".
+                if (row.BeforeNoNewline != row.AfterNoNewline)
+                    (row.BeforeNoNewline ? oldRow : newRow).MarkInvisibleChange(NoNewlineNote);
+                else
+                {
+                    var note = !string.Equals(row.Before!.Text.AsSpan(1).TrimEnd('\r').ToString(), row.After!.Text.AsSpan(1).TrimEnd('\r').ToString(),
+                            StringComparison.Ordinal) ? "tabs ⇄ spaces"
+                        : oldCr != newCr ? (newCr ? "LF → CRLF" : "CRLF → LF")
+                        : "line ending";
+                    oldRow.MarkInvisibleChange(note);
+                    newRow.MarkInvisibleChange(note);
+                }
             }
+            // A changed last line without a terminator carries the note on its side, beside any marked words.
+            if (row.BeforeNoNewline && row.Before != null && oldRow.InvisibleChange == null)
+                oldRow.MarkMissingNewline(NoNewlineNote);
+            if (row.AfterNoNewline && row.After != null && newRow.InvisibleChange == null)
+                newRow.MarkMissingNewline(NoNewlineNote);
 
             document.Before.Add(oldRow);
             document.After.Add(newRow);

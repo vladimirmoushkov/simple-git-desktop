@@ -10,6 +10,7 @@ public sealed class ComparisonAlignmentTests
     private static PatchLine Context(string text, int old, int @new) => new(" " + text, PatchLineKind.Context, old, @new);
     private static PatchLine Removed(string text, int old) => new("-" + text, PatchLineKind.Removed, old);
     private static PatchLine Added(string text, int @new) => new("+" + text, PatchLineKind.Added, NewLine: @new);
+    private static readonly PatchLine NoNewline = new("\\ No newline at end of file", PatchLineKind.Plain);
 
     [Fact]
     public void Replacement_pairs_removed_and_added_lines_on_the_same_split_row()
@@ -88,17 +89,36 @@ public sealed class ComparisonAlignmentTests
     }
 
     [Fact]
-    public void Missing_newline_marker_inside_a_change_is_reported_after_the_run()
+    public void Missing_newline_marker_tags_the_line_it_follows_instead_of_adding_a_row()
     {
+        // Git puts the marker between the removed and added sides of one edit: the old side's last line has none.
         var document = ComparisonBuilder.Build(
         [
-            Hunk("@@ -1 +1 @@"), Removed("a", 1), new PatchLine("\\ No newline at end of file", PatchLineKind.Plain),
-            Added("b", 1)
+            Hunk("@@ -1 +1 @@"), Removed("a", 1), NoNewline, Added("b", 1)
         ]);
 
-        Assert.Equal(2, document.Before.Count);
-        Assert.Equal("No newline at end of file", document.Before[1].Text);
-        Assert.True(document.Before[1].IsNote);
+        Assert.Single(document.Before);
+        Assert.Equal(ComparisonBuilder.NoNewlineNote, document.Before[0].InvisibleChange);
+        Assert.Null(document.After[0].InvisibleChange);
+        Assert.DoesNotContain(document.Before, row => row.IsNote);
+
+        // CRLF → no terminator: the new side says so, not "CRLF → LF".
+        var crlf = ComparisonBuilder.Build(
+        [
+            Hunk("@@ -1,2 +1,2 @@"), Context("keep\r", 1, 1), Removed("last\r", 2), Added("last", 2), NoNewline
+        ]);
+        Assert.Null(crlf.Before[1].InvisibleChange);
+        Assert.Equal(ComparisonBuilder.NoNewlineNote, crlf.After[1].InvisibleChange);
+
+        // An unchanged last line without a terminator on both sides shows nothing.
+        var unchanged = ComparisonBuilder.Build(
+        [
+            Hunk("@@ -1,2 +1,2 @@"), Removed("first", 1), Added("changed", 1), Context("last", 2, 2),
+            NoNewline
+        ]);
+        Assert.Equal(2, unchanged.Before.Count);
+        Assert.All(unchanged.Before.Concat(unchanged.After), row => Assert.Null(row.InvisibleChange));
+        Assert.DoesNotContain(unchanged.Unified, row => row.IsNote);
     }
 
     [Fact]

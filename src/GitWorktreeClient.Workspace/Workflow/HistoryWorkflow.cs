@@ -862,6 +862,10 @@ public sealed class HistoryWorkflow : ObservableObject
                 SetSelection([reselect], reselect);
             else if (selectFirst && page.Commits.Count > 0)
                 SelectCommit(page.Commits[0]);
+            else if (_selectedCommit != null)
+                // The shown commit is not in the list (a search without it, or no match at all): the files pane and the
+                // comparison show the empty selection until a row is selected, not a commit the list no longer has.
+                SelectCommit(null);
         }
         UpdateSummary(session, page);
         UpdateMarks(session);

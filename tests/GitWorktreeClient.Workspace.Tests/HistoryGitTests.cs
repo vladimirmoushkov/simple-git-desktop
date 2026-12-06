@@ -71,6 +71,42 @@ public sealed class HistoryGitTests
     }
 
     [Fact]
+    public void A_search_without_the_selected_commit_shows_no_commit_until_one_is_selected()
+    {
+        using var git = new HistorySandbox();
+        git.Write("a.txt", "1\n");
+        git.Commit("Add the parser");
+        git.Write("a.txt", "2\n");
+        git.Commit("Update docs");
+        using var harness = new WorkspaceHarness(git.Root);
+        harness.EnterHistory();
+        var history = harness.History;
+        Assert.True(harness.Ui.Pump(() => history.SelectedCommit != null && history.Files.Count > 0));
+
+        // No match: the files pane and the comparison no longer show the commit that left the list (QA Linux obs).
+        history.SearchText = "no-such-words-anywhere-in-history";
+        history.Search();
+        harness.WaitCommits();
+        Assert.Empty(history.Commits);
+        Assert.Null(history.SelectedCommit);
+        Assert.Empty(history.Files);
+        Assert.Null(history.Comparison.Document);
+        Assert.Null(history.Comparison.Request);
+
+        // Matches without the previously selected commit: nothing is selected either (a search selects no first row).
+        history.SearchText = "parser";
+        history.Search();
+        harness.WaitCommits();
+        Assert.Single(history.Commits);
+        Assert.Null(history.SelectedCommit);
+        Assert.Empty(history.Files);
+
+        // Selecting a row shows it again.
+        history.SelectCommit(history.Commits[0]);
+        Assert.True(harness.Ui.Pump(() => history.Files.Count > 0));
+    }
+
+    [Fact]
     public void Search_finds_messages_and_ids_and_clearing_returns_to_the_cached_history()
     {
         using var git = new HistorySandbox();

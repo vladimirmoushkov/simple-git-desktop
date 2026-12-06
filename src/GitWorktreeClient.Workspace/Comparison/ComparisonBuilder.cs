@@ -108,6 +108,9 @@ public static class ComparisonBuilder
                 (oldSpans, newSpans) = InlineDifference(oldText, newText);
             var oldRow = row.Before is { } before ? Record(before, oldText, oldCr, oldSpans) : DiffRow.Filler;
             var newRow = row.After is { } after ? Record(after, newText, newCr, newSpans) : DiffRow.Filler;
+            // A symbolic link's target never ends in a line terminator: saying so on every retarget is noise (QA Linux D6).
+            if (document.Header.IsSymlink)
+                row = row with { BeforeNoNewline = false, AfterNoNewline = false };
             if (paired && string.Equals(oldText, newText, StringComparison.Ordinal))
             {
                 // The shown text is identical: only the line ending (or tabs versus spaces) differs. Say which. A line

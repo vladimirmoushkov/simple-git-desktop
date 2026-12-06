@@ -15,6 +15,51 @@ public sealed class ComparisonNewlineGitTests : IDisposable
 
     public void Dispose() => TestGit.Delete(_root);
 
+    [Fact]
+    public async Task A_retargeted_symbolic_link_shows_its_targets_without_a_newline_note_or_band()
+    {
+        // Written through the index, so no file system support for links is needed (QA Linux D6: link.txt, new-link.txt).
+        var repo = TestGit.NewRepository(_root, "links", ("readme.txt", "links\n"));
+        string Link(string target, string name)
+        {
+            var file = Path.Combine(repo, $"{name}.blob");
+            File.WriteAllText(file, target);
+            var blob = TestGit.Run(repo, "hash-object", "-w", "--", file).Trim();
+            File.Delete(file);
+            TestGit.Run(repo, "update-index", "--add", "--cacheinfo", $"120000,{blob},{name}");
+            return blob;
+        }
+        Link("targets/one.txt", "link.txt");
+        TestGit.Run(repo, "commit", "-q", "-m", "link");
+        var first = TestGit.Run(repo, "rev-parse", "HEAD").Trim();
+        Link("targets/two.txt", "link.txt");
+        Link("targets/new.txt", "new-link.txt");
+        TestGit.Run(repo, "commit", "-q", "-m", "retarget");
+        var second = TestGit.Run(repo, "rev-parse", "HEAD").Trim();
+        Assert.Contains("\\ No newline at end of file", TestGit.Run(repo, "diff", first, second, "--", "link.txt"), StringComparison.Ordinal);
+
+        var git = new GitRepository(TestGit.Executable);
+        var location = await git.OpenAsync(repo);
+        foreach (var (path, removed, added) in new[] { ("link.txt", "targets/one.txt", "targets/two.txt"), ("new-link.txt", null, "targets/new.txt") })
+        {
+            var request = new DiffRequest(repo, path, null, DiffKind.Commit, second, first);
+            foreach (var lines in new[]
+                     {
+                         git.ReadPreviewDiffLinesAsync(location, request, PatchReadOptions.Complete, TestContext.Current.CancellationToken),
+                         git.ReadDiffLinesAsync(request, PatchReadOptions.Complete, TestContext.Current.CancellationToken)
+                     })
+            {
+                var document = new ComparisonDocument(ComparisonKey.ForTest(), request);
+                await ComparisonBuilder.BuildAsync(lines, document, TestContext.Current.CancellationToken);
+                Assert.True(document.Header.IsSymlink);
+                Assert.Equal([added], document.After.Where(row => row.Kind == PatchLineKind.Added).Select(row => row.Text));
+                Assert.Equal(removed == null ? [] : [removed], document.Before.Where(row => row.Kind == PatchLineKind.Removed).Select(row => row.Text));
+                Assert.DoesNotContain(document.Unified, row => row.IsNote);
+                Assert.All(document.Before.Concat(document.After), row => Assert.Null(row.InvisibleChange));
+            }
+        }
+    }
+
     [Theory]
     [InlineData("crlf-to-none.txt", "keep\r\nlast\r\n", "keep\r\nlast", false, true)]
     [InlineData("lf-to-none.txt", "keep\nlast\n", "keep\nlast", false, true)]

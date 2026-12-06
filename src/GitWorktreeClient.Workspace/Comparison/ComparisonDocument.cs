@@ -125,11 +125,17 @@ public sealed class FileHeader
     public string? NewObject { get; internal set; }
     public bool IsSubmodule { get; internal set; }
 
+    /// <summary>A symbolic link (mode 120000): its "text" is the link target, which never ends in a line terminator.</summary>
+    public bool IsSymlink { get; internal set; }
+
     public bool IsRename => RenamedFrom != null;
     public bool ModeChanged => OldMode != null && NewMode != null && OldMode != NewMode;
 
     internal void Apply(string line)
     {
+        if (line.EndsWith(" 120000", StringComparison.Ordinal) &&
+            (line.StartsWith("index ", StringComparison.Ordinal) || line.Contains(" mode ", StringComparison.Ordinal)))
+            IsSymlink = true;
         if (line.StartsWith("old mode ", StringComparison.Ordinal))
             OldMode = line[9..].Trim();
         else if (line.StartsWith("new mode ", StringComparison.Ordinal))

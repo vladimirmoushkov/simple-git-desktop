@@ -36,6 +36,7 @@ internal static class Program
         string? shots = null;
         var selfCheck = false;
         string? area = null;
+        string? large = null;
         for (var index = 0; index < args.Length; index++)
         {
             switch (args[index])
@@ -52,6 +53,9 @@ internal static class Program
                 case "--repo" when index + 1 < args.Length:
                     repository = args[++index];
                     break;
+                case "--large" when index + 1 < args.Length:
+                    large = args[++index];
+                    break;
                 default:
                     if (!args[index].StartsWith("--", StringComparison.Ordinal))
                         repository ??= args[index];
@@ -62,11 +66,11 @@ internal static class Program
         Options = new LaunchOptions(repository, bench, shots);
 
         // Headless renders and checks, one scheme for every area (Shots/AreaRunner.cs):
-        // --shots <dir> --area <shell|header|changes|settings>, --selfcheck --area <name|all>.
+        // --shots <dir> --area <shell|header|changes|settings|history>, --selfcheck --area <name|all>, --large <checkout>.
         if (shots != null)
-            return AreaRunner.RunShots(area, shots, repository);
+            return AreaRunner.RunShots(area, shots, repository, large);
         if (selfCheck)
-            return AreaRunner.RunSelfCheck(area, repository);
+            return AreaRunner.RunSelfCheck(area, repository, large);
 
         Settings = new SettingsStore(SettingsLocation.Resolve());
         SettingsLoaded = Task.Run(Settings.Load);

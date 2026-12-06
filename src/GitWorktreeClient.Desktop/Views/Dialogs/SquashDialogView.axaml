@@ -1,0 +1,31 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:wf="using:GitWorktreeClient.Workspace.Workflow"
+             x:Class="GitWorktreeClient.Desktop.Views.Dialogs.SquashDialogView"
+             x:DataType="wf:SquashDialog">
+  <!-- Squash: the exact range, the commits it replaces, and the combined message to edit. Owner: history feature. -->
+  <StackPanel Spacing="10">
+    <Border Background="{DynamicResource GwcPanelAltBg}" CornerRadius="6" Padding="10,7">
+      <SelectableTextBlock Text="{Binding RangeText}" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12.5" TextWrapping="Wrap"
+                           AutomationProperties.Name="{Binding RangeText}" />
+    </Border>
+    <ItemsControl ItemsSource="{Binding Commits}" MaxHeight="96">
+      <ItemsControl.ItemTemplate>
+        <DataTemplate DataType="wf:SquashedCommit">
+          <Grid ColumnDefinitions="Auto,*" Margin="0,1">
+            <TextBlock Classes="caption" Text="{Binding ShortId}" FontFamily="{DynamicResource GwcMonoFont}" Margin="0,0,8,0" />
+            <TextBlock Grid.Column="1" Classes="caption" Text="{Binding Subject}" TextTrimming="CharacterEllipsis" />
+          </Grid>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+    <StackPanel>
+      <TextBlock Classes="label" Text="Commit message" />
+      <TextBox Name="MessageBox" Text="{Binding Message}" AcceptsReturn="True" TextWrapping="Wrap" Classes="mono"
+               VerticalContentAlignment="Top"
+               MinHeight="140" MaxHeight="260" AutomationProperties.Name="Commit message"
+               ScrollViewer.VerticalScrollBarVisibility="Auto" />
+      <TextBlock Classes="hint" Classes.error="{Binding MessageMissing}" Text="{Binding MessageHint}" TextWrapping="Wrap" />
+    </StackPanel>
+  </StackPanel>
+</UserControl>

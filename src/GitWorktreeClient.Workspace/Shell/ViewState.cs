@@ -31,7 +31,7 @@ public sealed class ViewState : ObservableObject
     public ViewStateKind Kind { get => _kind; private set => Set(ref _kind, value); }
     public string Message { get => _message; private set => Set(ref _message, value); }
     public string? ActionLabel { get => _actionLabel; private set { if (Set(ref _actionLabel, value)) Raise(nameof(HasAction)); } }
-    public ICommand? Action { get => _action; private set => Set(ref _action, value); }
+    public ICommand? Action { get => _action; private set { if (Set(ref _action, value)) Raise(nameof(HasAction)); } }
     public bool HasAction => _actionLabel != null && _action != null;
     public bool IsError => _kind == ViewStateKind.Error;
 

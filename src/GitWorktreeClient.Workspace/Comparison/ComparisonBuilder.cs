@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Text;
 using GitWorktreeClient.Core;
@@ -28,6 +29,12 @@ public static class ComparisonBuilder
             document.BuildMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             document.Finish(ComparisonStatus.Complete);
         }
+        catch (ComparisonTooLargeException)
+        {
+            // Leaving the loop disposes the patch stream, which stops Git.
+            document.BuildMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            document.Finish(ComparisonStatus.TooLarge);
+        }
         catch (OperationCanceledException)
         {
             document.Finish(ComparisonStatus.Canceled);
@@ -40,9 +47,13 @@ public static class ComparisonBuilder
     }
 
     /// <summary>Synchronous build for tests and small in-memory patches.</summary>
-    public static ComparisonDocument Build(IEnumerable<PatchLine> patch, ComparisonKey? key = null, DiffRequest? request = null)
+    public static ComparisonDocument Build(IEnumerable<PatchLine> patch, ComparisonKey? key = null, DiffRequest? request = null,
+        int? rowLimit = null)
     {
-        var document = new ComparisonDocument(key ?? ComparisonKey.ForTest(), request ?? new DiffRequest(".", "file", null, DiffKind.Worktree));
+        var document = new ComparisonDocument(key ?? ComparisonKey.ForTest(), request ?? new DiffRequest(".", "file", null, DiffKind.Worktree))
+        {
+            RowLimit = rowLimit ?? ComparisonDocument.SourceRowLimit
+        };
         BuildAsync(patch.AsAsync(), document, CancellationToken.None).GetAwaiter().GetResult();
         return document;
     }
@@ -55,11 +66,12 @@ public static class ComparisonBuilder
 
         public void Add(AlignedDiffRow row)
         {
+            if (row.HeaderLine != null)
+                document.Header.Apply(row.HeaderLine);
             if (row.Message != null)
-            {
                 document.Message ??= row.Message;
+            if (row.HeaderLine != null || row.Message != null)
                 return;
-            }
 
             if (row.Note != null)
             {
@@ -74,7 +86,8 @@ public static class ComparisonBuilder
             if (row.Before is { Kind: PatchLineKind.Context } context)
             {
                 FlushUnifiedRun();
-                AddBoth(Record(context, Expand(context.Text), null));
+                var (contextText, contextCr) = Expand(context.Text);
+                AddBoth(Record(context, contextText, contextCr, null));
                 return;
             }
 
@@ -84,13 +97,24 @@ public static class ComparisonBuilder
             _inRun = true;
             // One row object per line, shared by the split and unified lists (block starts are kept
             // in SplitBlocks/UnifiedBlocks), so a large patch allocates as little as possible.
-            var oldText = row.Before is { } old ? Expand(old.Text) : null;
-            var newText = row.After is { } added ? Expand(added.Text) : null;
+            var (oldText, oldCr) = row.Before is { } old ? Expand(old.Text) : ("", false);
+            var (newText, newCr) = row.After is { } added ? Expand(added.Text) : ("", false);
             ChangedSpan[]? oldSpans = null, newSpans = null;
-            if (row.Before is { Kind: PatchLineKind.Removed } && row.After is { Kind: PatchLineKind.Added })
-                (oldSpans, newSpans) = InlineDifference(oldText!, newText!);
-            var oldRow = row.Before is { } before ? Record(before, oldText!, oldSpans) : DiffRow.Filler;
-            var newRow = row.After is { } after ? Record(after, newText!, newSpans) : DiffRow.Filler;
+            var paired = row.Before is { Kind: PatchLineKind.Removed } && row.After is { Kind: PatchLineKind.Added };
+            if (paired)
+                (oldSpans, newSpans) = InlineDifference(oldText, newText);
+            var oldRow = row.Before is { } before ? Record(before, oldText, oldCr, oldSpans) : DiffRow.Filler;
+            var newRow = row.After is { } after ? Record(after, newText, newCr, newSpans) : DiffRow.Filler;
+            if (paired && string.Equals(oldText, newText, StringComparison.Ordinal))
+            {
+                // The shown text is identical: only the line ending (or tabs versus spaces) differs. Say which.
+                var note = !string.Equals(row.Before!.Text.AsSpan(1).TrimEnd('\r').ToString(), row.After!.Text.AsSpan(1).TrimEnd('\r').ToString(),
+                        StringComparison.Ordinal) ? "tabs ⇄ spaces"
+                    : oldCr != newCr ? (newCr ? "LF → CRLF" : "CRLF → LF")
+                    : "line ending";
+                oldRow.MarkInvisibleChange(note);
+                newRow.MarkInvisibleChange(note);
+            }
 
             document.Before.Add(oldRow);
             document.After.Add(newRow);
@@ -108,10 +132,12 @@ public static class ComparisonBuilder
             }
         }
 
-        private DiffRow Record(PatchLine line, string text, ChangedSpan[]? inline)
+        private DiffRow Record(PatchLine line, string text, bool carriageReturn, ChangedSpan[]? inline)
         {
             var index = document.Sources.Count;
-            var row = new DiffRow(text, line.Kind, line.OldLine ?? 0, line.NewLine ?? 0, index, inline);
+            if (index >= document.RowLimit || document.EstimatedBytes > ComparisonDocument.MaxEstimatedBytes)
+                throw new ComparisonTooLargeException();
+            var row = new DiffRow(text, line.Kind, line.OldLine ?? 0, line.NewLine ?? 0, index, inline, carriageReturn: carriageReturn);
             document.Sources.Add(row);
             document.OldPosition.Add(row.OldLine > 0 ? document.OldSide.Count : -1);
             if (row.OldLine > 0)
@@ -119,8 +145,8 @@ public static class ComparisonBuilder
             document.NewPosition.Add(row.NewLine > 0 ? document.NewSide.Count : -1);
             if (row.NewLine > 0)
                 document.NewSide.Add(index);
-            if (text.Length > document.MaxColumns)
-                document.MaxColumns = text.Length;
+            if (row.Columns > document.MaxColumns)
+                document.MaxColumns = row.Columns;
             var number = Math.Max(row.OldLine, row.NewLine);
             if (number > document.MaxLineNumber)
                 document.MaxLineNumber = number;
@@ -154,12 +180,23 @@ public static class ComparisonBuilder
         }
     }
 
-    /// <summary>Drops the patch marker and expands tabs to fixed stops so columns are uniform.</summary>
-    internal static string Expand(string patchText)
+    /// <summary>
+    /// Drops the patch marker and a trailing CR (CRLF files), and expands tabs to fixed stops so columns are uniform.
+    /// </summary>
+    internal static (string Text, bool CarriageReturn) Expand(string patchText)
     {
         if (patchText.Length <= 1)
-            return "";
+            return ("", false);
         var body = patchText.AsSpan(1);
+        var carriageReturn = body.Length > 0 && body[^1] == '\r';
+        if (carriageReturn)
+            body = body[..^1];
+        return (ExpandTabs(body), carriageReturn);
+    }
+
+    /// <summary>Tabs to 4-column stops (the same expansion the rows use, for syntax sources).</summary>
+    public static string ExpandTabs(ReadOnlySpan<char> body)
+    {
         if (body.IndexOf('\t') < 0)
             return body.ToString();
         var builder = new StringBuilder(body.Length + 16);
@@ -192,32 +229,65 @@ public static class ComparisonBuilder
         if (n == 0 || m == 0 || (long)n * m > 16_384)
             return (n == 0 ? [] : [new ChangedSpan(prefix, n)], m == 0 ? [] : [new ChangedSpan(prefix, m)]);
 
-        var lcs = new int[n + 1, m + 1];
-        for (var i = n - 1; i >= 0; i--)
-            for (var j = m - 1; j >= 0; j--)
-                lcs[i, j] = before[prefix + i] == after[prefix + j]
-                    ? lcs[i + 1, j + 1] + 1 : Math.Max(lcs[i + 1, j], lcs[i, j + 1]);
-
-        var unchangedBefore = new bool[n];
-        var unchangedAfter = new bool[m];
-        var a = 0;
-        var b = 0;
-        while (a < n && b < m)
+        // The table and flags come from the shared pool: a 60,000-line rewrite pairs 30,000 lines, and a fresh table per
+        // pair (up to 64 KB) was most of the build's allocation and the GC pauses it caused on the UI thread.
+        var width = m + 1;
+        var cells = (n + 1) * width;
+        var lcs = ArrayPool<int>.Shared.Rent(cells);
+        var flags = ArrayPool<bool>.Shared.Rent(n + m);
+        try
         {
-            if (before[prefix + a] == after[prefix + b])
+            Array.Clear(lcs, n * width, width);
+            for (var i = n - 1; i >= 0; i--)
             {
-                unchangedBefore[a++] = true;
-                unchangedAfter[b++] = true;
+                var row = i * width;
+                var below = row + width;
+                lcs[row + m] = 0;
+                var c = before[prefix + i];
+                for (var j = m - 1; j >= 0; j--)
+                    lcs[row + j] = c == after[prefix + j]
+                        ? lcs[below + j + 1] + 1 : Math.Max(lcs[below + j], lcs[row + j + 1]);
             }
-            else if (lcs[a + 1, b] >= lcs[a, b + 1]) a++;
-            else b++;
+
+            var unchangedBefore = flags.AsSpan(0, n);
+            var unchangedAfter = flags.AsSpan(n, m);
+            unchangedBefore.Clear();
+            unchangedAfter.Clear();
+            var a = 0;
+            var b = 0;
+            while (a < n && b < m)
+            {
+                if (before[prefix + a] == after[prefix + b])
+                {
+                    unchangedBefore[a++] = true;
+                    unchangedAfter[b++] = true;
+                }
+                else if (lcs[(a + 1) * width + b] >= lcs[a * width + b + 1]) a++;
+                else b++;
+            }
+            return (ToSpans(unchangedBefore, prefix), ToSpans(unchangedAfter, prefix));
         }
-        return (ToSpans(unchangedBefore, prefix), ToSpans(unchangedAfter, prefix));
+        finally
+        {
+            ArrayPool<int>.Shared.Return(lcs);
+            ArrayPool<bool>.Shared.Return(flags);
+        }
     }
 
-    private static ChangedSpan[] ToSpans(bool[] unchanged, int prefix)
+    private static ChangedSpan[] ToSpans(ReadOnlySpan<bool> unchanged, int prefix)
     {
-        var spans = new List<ChangedSpan>();
+        var count = 0;
+        for (var index = 0; index < unchanged.Length;)
+        {
+            if (unchanged[index++])
+                continue;
+            count++;
+            while (index < unchanged.Length && !unchanged[index]) index++;
+        }
+        if (count == 0)
+            return [];
+        var spans = new ChangedSpan[count];
+        count = 0;
         for (var index = 0; index < unchanged.Length;)
         {
             if (unchanged[index])
@@ -227,9 +297,9 @@ public static class ComparisonBuilder
             }
             var start = index;
             while (index < unchanged.Length && !unchanged[index]) index++;
-            spans.Add(new ChangedSpan(prefix + start, index - start));
+            spans[count++] = new ChangedSpan(prefix + start, index - start);
         }
-        return spans.ToArray();
+        return spans;
     }
 }
 

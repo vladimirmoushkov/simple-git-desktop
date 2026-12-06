@@ -50,6 +50,9 @@ public sealed class AppSettings
     public WindowPlacement? Window { get; set; }
     public double? SidebarWidth { get; set; }
 
+    /// <summary>The comparison layout last chosen: "Unified", "Split" or "Stacked" (history feature; null = Split).</summary>
+    public string? ComparisonLayout { get; set; }
+
     /// <summary>Properties written by a later version; preserved on save.</summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? Extra { get; set; }

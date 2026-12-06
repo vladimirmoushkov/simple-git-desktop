@@ -67,6 +67,16 @@ public interface IShellLauncher
 
     /// <summary>Opens an http(s) link in the default browser.</summary>
     Task OpenUriAsync(Uri uri);
+
+    /// <summary>The launcher can run a command in a new terminal window (<see cref="RunInTerminalAsync"/>).</summary>
+    bool CanRunInTerminal => false;
+
+    /// <summary>
+    /// Runs <paramref name="program"/> with <paramref name="arguments"/> in a new terminal window that stays open, with
+    /// <paramref name="directory"/> as its working directory (R32's "Show commit in Terminal").
+    /// </summary>
+    Task RunInTerminalAsync(string directory, string program, IReadOnlyList<string> arguments) =>
+        Task.FromException(new ShellLaunchException("Running a command in a terminal is not supported on this system."));
 }
 
 /// <summary>A file type filter for the pickers: a name and glob patterns such as <c>*.exe</c>.</summary>

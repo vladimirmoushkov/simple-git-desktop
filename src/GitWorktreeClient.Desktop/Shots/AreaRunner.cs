@@ -10,31 +10,34 @@ namespace GitWorktreeClient.Desktop.Shots;
 /// <item><c>--selfcheck --area all</c>: every area's checks, each in its own process (Avalonia's headless platform is set
 /// up once per process); non-zero when any area fails.</item>
 /// </list>
-/// Areas: <c>shell</c> (the default), <c>header</c>, <c>changes</c>, <c>settings</c>. Header and settings build their own
+/// Areas: <c>shell</c> (the default), <c>header</c>, <c>changes</c>, <c>settings</c>, <c>history</c> (<c>--large
+/// &lt;checkout&gt;</c> adds its large read-only cases). Header, settings and history build their own
 /// fixtures; shell and changes use <c>--repo</c> or, without it, a disposable fixture made by
 /// <c>Shots/New-ChangesFixture.ps1</c> under %TEMP% with a private global Git configuration (removed afterwards).
 /// Nothing is shown on the desktop.
 /// </summary>
 internal static class AreaRunner
 {
-    public static readonly string[] Areas = ["shell", "header", "changes", "settings"];
+    public static readonly string[] Areas = ["shell", "header", "changes", "settings", "history"];
 
-    public static int RunShots(string? area, string directory, string? repository) => (area ?? "shell") switch
+    public static int RunShots(string? area, string directory, string? repository, string? large = null) => (area ?? "shell") switch
     {
         "shell" => WithFixture(repository, "shell", repo => ShotRunner.Run(directory, repo)),
         "header" => HeaderShots.Run(directory),
         "changes" => WithFixture(repository, "changes", repo => ChangesShots.Run(directory, repo)),
         "settings" => SettingsShots.Run(directory),
+        "history" => HistoryShots.Run(directory, large),
         var unknown => Unknown(unknown)
     };
 
-    public static int RunSelfCheck(string? area, string? repository) => (area ?? "shell") switch
+    public static int RunSelfCheck(string? area, string? repository, string? large = null) => (area ?? "shell") switch
     {
         "all" => SelfCheckAll(),
         "shell" => WithFixture(repository, "shell", GitWorktreeClient.Desktop.Shots.SelfCheck.Run),
         "header" => HeaderSelfCheck.Run(),
         "changes" => WithFixture(repository, "changes", ChangesSelfCheck.Run),
         "settings" => SettingsSelfCheck.Run(),
+        "history" => HistoryShots.Run(null, large),
         var unknown => Unknown(unknown)
     };
 

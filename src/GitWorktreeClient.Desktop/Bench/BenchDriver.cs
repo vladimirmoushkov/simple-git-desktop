@@ -38,6 +38,9 @@ internal sealed partial class BenchDriver
         "select-file" => "file-select",
         "large-diff" => "large-diff-scroll",
         "refresh" => "refresh-unchanged",
+        // History feature: R32's History-based large-diff and search scenarios (BenchDriver.History.cs).
+        "history-large-diff" => "history-large-diff",
+        "search" => "history-search",
         _ => scenario
     };
 
@@ -99,6 +102,12 @@ internal sealed partial class BenchDriver
                     break;
                 case "refresh-unchanged":
                     await RefreshUnchangedAsync();
+                    break;
+                case "history-large-diff":
+                    await HistoryLargeDiffAsync();
+                    break;
+                case "history-search":
+                    await HistorySearchAsync();
                     break;
                 default:
                     throw new InvalidOperationException($"Unknown bench scenario '{_scenario}'.");

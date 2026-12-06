@@ -60,14 +60,11 @@ public sealed class ShellViewModel : ObservableObject
             }
         };
         Workspace.PropertyChanged += OnWorkspaceChanged;
-        Workspace.History.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName == nameof(HistoryWorkflow.SelectedCommit))
-                Commands[HistoryCommands.CopyCommitId].Refresh();
-        };
         settings.WriteFailed += problem => Operations.ReportError(new OperationError(problem.Message, problem.Message, "Settings"));
         SettingsFeature = new SettingsFeature(this, git);
         AttachHandlers();
+        // History and comparison commands, including the comparison's file commands (history feature).
+        HistoryActions.Attach(this);
         ConnectAreas();
     }
 
@@ -138,8 +135,6 @@ public sealed class ShellViewModel : ObservableObject
 
     private void OnWorkspaceChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(WorkspaceController.View))
-            RefreshFileCommands();
         if (e.PropertyName is nameof(WorkspaceController.Session) or nameof(WorkspaceController.IsOpening))
         {
             RaiseShellState();
@@ -169,31 +164,7 @@ public sealed class ShellViewModel : ObservableObject
 
         // Title bar: repository registry, worktrees, branches and sync (header feature).
         Title.AttachActions(Dialogs, Platform, SettingsFeature);
-
-        // The file of the visible comparison (overflow menu and file context menus).
-        Commands[HistoryCommands.RevealFile].SetHandler(_ => Platform.Shell.RevealFileAsync(ActiveFilePath()!),
-            _ => ActiveFilePath() != null, _ => "Select a file");
-        Commands[HistoryCommands.OpenFileExternally].SetHandler(_ => Platform.Shell.OpenFileAsync(ActiveFilePath()!),
-            _ => ActiveFilePath() != null, _ => "Select a file");
-        Commands[HistoryCommands.CopyPath].SetHandler(async _ =>
-        {
-            var path = ActiveFilePath()!;
-            await Platform.Clipboard.SetTextAsync(path).ConfigureAwait(true);
-            Operations.ShowNotice($"Copied {path}");
-        }, _ => ActiveFilePath() != null, _ => "Select a file");
-        foreach (var comparison in new[] { Workspace.Changes.Comparison, Workspace.History.Comparison })
-            comparison.PropertyChanged += (_, e) =>
-            {
-                if (e.PropertyName == nameof(ComparisonWorkflow.Request))
-                    RefreshFileCommands();
-            };
-
-        Commands[HistoryCommands.CopyCommitId].SetHandler(async _ =>
-        {
-            var commit = Workspace.History.SelectedCommit!.Commit;
-            await Platform.Clipboard.SetTextAsync(commit.Id).ConfigureAwait(true);
-            Operations.ShowNotice($"Copied {commit.ShortId}");
-        }, _ => Workspace.History.SelectedCommit != null, _ => "Select a commit");
+        // The comparison's file commands and the commit commands belong to the history area (HistoryActions).
     }
 
     /// <summary>
@@ -213,13 +184,6 @@ public sealed class ShellViewModel : ObservableObject
         return comparison.Request is { } request && Workspace.HasSession
             ? Path.GetFullPath(Path.Combine(request.Directory, request.Path))
             : null;
-    }
-
-    private void RefreshFileCommands()
-    {
-        Commands[HistoryCommands.RevealFile].Refresh();
-        Commands[HistoryCommands.OpenFileExternally].Refresh();
-        Commands[HistoryCommands.CopyPath].Refresh();
     }
 
     // ------------------------------------------------------------------ refresh when the window comes back

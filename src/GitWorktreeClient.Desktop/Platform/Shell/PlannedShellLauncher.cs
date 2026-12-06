@@ -30,6 +30,14 @@ internal sealed class PlannedShellLauncher(LaunchPlanner planner) : IShellLaunch
     public Task OpenInEditorAsync(string? editorPath, string file) => ProcessLauncher.RunAsync(() =>
         Execute(planner.OpenInEditor(editorPath, ProcessLauncher.RequireFile(file))));
 
+    // History feature: "Show commit in terminal" (TerminalCommand; Windows verified, Linux and macOS not run).
+    public bool CanRunInTerminal => true;
+
+    public Task RunInTerminalAsync(string directory, string program, IReadOnlyList<string> arguments) =>
+        OperatingSystem.IsWindows() ? TerminalCommand.RunWindowsAsync(directory, program, arguments)
+        : OperatingSystem.IsMacOS() ? TerminalCommand.RunMacAsync(directory, program, arguments)
+        : TerminalCommand.RunLinuxAsync(directory, program, arguments);
+
     private static void Execute(LaunchPlan plan)
     {
         Exception? last = null;

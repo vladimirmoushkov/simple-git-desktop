@@ -116,9 +116,19 @@ public sealed class ChangesActions
             $"{commit.ShortId}  {commit.Subject}", "Undo commit", destructive: true).ConfigureAwait(true);
         if (!confirmed || !ReferenceEquals(_composer.PendingCommit, commit) || Workspace.Session?.Location.GitDirectory != session.Location.GitDirectory)
             return false;
+        return await UndoCommitAsync(session, branch, commit.Commit.Id).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// The undo write itself, shared by the composer's strip and History's "Undo commit" (each confirms first): an
+    /// uncancellable write through the tracker, then the lists re-read with the undone changes selected, the message
+    /// back in the composer when it is empty, the Changes view, and the notice. UI thread.
+    /// </summary>
+    public async Task<bool> UndoCommitAsync(WorkspaceSession session, string branch, string commitId)
+    {
         UndoCommitResult? result = null;
         var ok = await WriteAsync(session, "Undoing the latest commit…",
-            async () => result = await session.Git.UndoCommitWithPlacementAsync(session.Location, branch, commit.Commit.Id).ConfigureAwait(false),
+            async () => result = await session.Git.UndoCommitWithPlacementAsync(session.Location, branch, commitId).ConfigureAwait(false),
             (unstaged, staged) =>
             {
                 var landed = result?.Staged == true ? staged : unstaged;

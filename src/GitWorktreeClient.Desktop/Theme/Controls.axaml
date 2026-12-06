@@ -26,15 +26,22 @@
       <x:Double x:Key="FlyoutThemeMinWidth">0</x:Double>
       <x:Double x:Key="FlyoutThemeMinHeight">0</x:Double>
 
-      <!-- Shared focus ring -->
+      <!-- Shared focus ring. The ring sits 2 px outside the control, so the adorner must not be clipped to the
+           control's bounds (the default cut it down to its left edge and top corners). -->
       <FocusAdornerTemplate x:Key="GwcFocusRing6">
-        <Border BorderBrush="{DynamicResource GwcFocusRing}" BorderThickness="1.5" CornerRadius="8" Margin="-2" />
+        <Border BorderBrush="{DynamicResource GwcFocusRing}" BorderThickness="1.5" CornerRadius="8" Margin="-2"
+                AdornerLayer.IsClipEnabled="False" />
       </FocusAdornerTemplate>
       <FocusAdornerTemplate x:Key="GwcFocusRingInset">
         <Border BorderBrush="{DynamicResource GwcFocusRing}" BorderThickness="1.5" CornerRadius="4" Margin="4,1" />
       </FocusAdornerTemplate>
+      <!-- A whole pane (the comparison): a square ring just inside its edge -->
+      <FocusAdornerTemplate x:Key="GwcFocusRingPane">
+        <Border BorderBrush="{DynamicResource GwcFocusRing}" BorderThickness="1.5" Margin="1" />
+      </FocusAdornerTemplate>
       <FocusAdornerTemplate x:Key="GwcFocusRingChrome">
-        <Border BorderBrush="{DynamicResource GwcChromeAccent}" BorderThickness="1.5" CornerRadius="8" Margin="-2" />
+        <Border BorderBrush="{DynamicResource GwcChromeAccent}" BorderThickness="1.5" CornerRadius="8" Margin="-2"
+                AdornerLayer.IsClipEnabled="False" />
       </FocusAdornerTemplate>
 
       <!-- ============================== Button ============================== -->
@@ -390,6 +397,11 @@
       </ControlTheme>
     </ResourceDictionary>
   </Styles.Resources>
+
+  <!-- The comparison takes keyboard focus (F6): it shows the shared ring, not the framework's default rectangle -->
+  <Style Selector="gwc|DiffView">
+    <Setter Property="FocusAdorner" Value="{StaticResource GwcFocusRingPane}" />
+  </Style>
 
   <!-- ============================== Shared styles ============================== -->
 

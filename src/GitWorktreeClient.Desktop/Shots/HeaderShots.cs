@@ -142,6 +142,16 @@ internal static class HeaderShots
             () => shell.Dialogs.ShowAsync(new PublishDialog("docs/cleanup", ["origin", "upstream"])));
         count += Dialog(window, directory, $"header-dialog-clone-{suffix}", () => commands[RepositoryCommands.Clone].ExecuteAsync(),
             dialog => ((CloneDialog)dialog).Url.Text = "https://github.com/example/orchard.git");
+        // A refused destination: the message wraps beside the buttons and stays whole.
+        count += Dialog(window, directory, $"header-dialog-clone-error-{suffix}", () => commands[RepositoryCommands.Clone].ExecuteAsync(),
+            dialog =>
+            {
+                var clone = (CloneDialog)dialog;
+                clone.Url.Text = "https://github.com/example/orchard.git";
+                clone.Destination.Text = Path.Combine(fixture.Root, "no-such-parent", "deeper", "orchard");
+                clone.Accept();
+                Pump(() => clone.HasError, 5_000);
+            });
 
         // Clone in progress: a real clone through a transport that waits, then cancelled from the dialog.
         count += CloneInProgress(window, fixture, directory, suffix);

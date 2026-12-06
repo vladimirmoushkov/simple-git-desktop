@@ -109,6 +109,17 @@ public sealed class SettingsDialog : DialogViewModel
         set { if (value != null) Set(ref _defaultIdentity, value); }
     }
 
+    /// <summary>
+    /// Selects a choice from the rebuilt list and always tells the view: rebuilding clears the list, which clears the
+    /// combo box's selection, and the new choice is an equal record, so a plain setter would see no change and the box
+    /// would stay blank (QA D10).
+    /// </summary>
+    private void SelectDefault(IdentityChoice choice)
+    {
+        _defaultIdentity = choice;
+        Raise(nameof(DefaultIdentity));
+    }
+
     /// <summary>System, Light or Dark; applied to the window at once.</summary>
     public ThemePreference Theme
     {
@@ -172,7 +183,7 @@ public sealed class SettingsDialog : DialogViewModel
         var selected = _defaultIdentity.Identity;
         _identityEdits = editor;
         Raise(nameof(HasIdentityEdits));
-        DefaultIdentity = RebuildIdentityChoices(selected == null ? null : editor.Updated(selected) ?? (IsProfile(selected) ? null : selected));
+        SelectDefault(RebuildIdentityChoices(selected == null ? null : editor.Updated(selected) ?? (IsProfile(selected) ? null : selected)));
     }
 
     protected override async Task<bool> OnAcceptingAsync(CancellationToken token)
@@ -284,7 +295,7 @@ public sealed class SettingsDialog : DialogViewModel
         _gitGlobal = await identity.ConfigureAwait(true);
         if (IsClosed)
             return;
-        DefaultIdentity = RebuildIdentityChoices(_defaultIdentity.Identity);
+        SelectDefault(RebuildIdentityChoices(_defaultIdentity.Identity));
         IsDiscovering = false;
     }
 

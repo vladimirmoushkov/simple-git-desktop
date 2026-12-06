@@ -90,6 +90,13 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
 
     public IdentityChoice Identity { get => _identity; set { if (value != null) Set(ref _identity, value); } }
 
+    /// <summary>As Settings' default identity: after a rebuild the view is always told, even for an equal choice.</summary>
+    private void SelectIdentity(IdentityChoice choice)
+    {
+        _identity = choice;
+        Raise(nameof(Identity));
+    }
+
     public RemoteChoice? SelectedRemote
     {
         get => _selectedRemote;
@@ -184,9 +191,9 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
             return;
         var choice = _identity.Choice;
         _identityEdits = editor;
-        Identity = RebuildIdentityChoices(choice.Mode == RepositoryIdentityMode.Profile
+        SelectIdentity(RebuildIdentityChoices(choice.Mode == RepositoryIdentityMode.Profile
             ? editor.Updated(choice.Profile) is { } updated ? RepositoryIdentityChoice.For(updated) : RepositoryIdentityChoice.Automatic
-            : choice);
+            : choice));
     }
 
     /// <summary>Runs <c>git ls-remote</c> with the saved URL and authentication (R32's "Test saved remote").</summary>

@@ -74,6 +74,23 @@ internal static class SettingsSelfCheck
                                            shell.Settings.Current.Theme == ThemePreference.Light);
         Check("focus returns to the invoking control", window.TitleBar.IsKeyboardFocusWithin);
 
+        // Discovery that finishes after the dialog is shown rebuilds the identity list: the default stays shown (QA D10).
+        var later = new TaskCompletionSource<ToolCatalog>();
+        feature.SetTools(later.Task);
+        Press(window, Key.OemComma, RawInputModifiers.Control);
+        Pump(() => dialogs.Current is SettingsDialog, 2_000);
+        var discovering = dialogs.Current as SettingsDialog;
+        Pump(100);
+        later.SetResult(ToolCatalog.Empty);
+        Pump(() => discovering is { IsDiscovering: false }, 10_000);
+        Pump(100);
+        var identityBox = window.DialogLayer.GetVisualDescendants().OfType<ComboBox>().FirstOrDefault(box => box.Name == "IdentityBox");
+        Check("the default commit identity shows after discovery finishes (QA D10)", discovering is { IsDiscovering: false } &&
+            identityBox?.SelectedItem is IdentityChoice shown && ReferenceEquals(shown, discovering.DefaultIdentity) &&
+            discovering.IdentityChoices.Contains(shown) && shown.Caption.Length > 0);
+        Press(window, Key.Escape);
+        Pump(100);
+
         // Nested identities: Esc closes only the inner dialog; nothing is saved until Settings is.
         feature.SetTools(Task.FromResult(ToolCatalog.Empty));
         clock.Restart();

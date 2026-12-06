@@ -9,8 +9,9 @@ public enum FileStatusKind { Added, Modified, Deleted, Renamed, Untracked, Confl
 public sealed class FileItem
 {
     private FileItem(string path, string? oldPath, char letter, string word, FileStatusKind kind, bool staged,
-        Change? change, CommitFile? commitFile)
+        Change? change, CommitFile? commitFile, ConflictKind? conflict = null)
     {
+        Conflict = conflict;
         Path = path;
         OldPath = oldPath;
         Letter = letter.ToString();
@@ -36,18 +37,23 @@ public sealed class FileItem
     public Change? Change { get; }
     public CommitFile? CommitFile { get; }
     public string Tooltip { get; }
+    /// <summary>For a conflicted file: Git's unmerged state ("both modified", "deleted on the other side"); else null.</summary>
+    public ConflictKind? Conflict { get; }
     public bool HasDirectory => Directory.Length > 0;
 
     /// <summary>
     /// What a screen reader says for the row: "README.md in docs, Modified, staged"; a rename names both paths
     /// ("new.md in docs, Renamed from old/old.md").
     /// </summary>
-    public string AccessibleName => (HasDirectory ? $"{Name} in {Directory}, {StatusWord}" : $"{Name}, {StatusWord}") +
+    public string AccessibleName => (HasDirectory ? $"{Name} in {Directory}, {SpokenStatus}" : $"{Name}, {SpokenStatus}") +
                                     (HasOldPath ? $" from {OldPath}" : "") +
                                     (Change == null ? "" : Staged ? ", staged" : "");
 
     /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
     public override string ToString() => AccessibleName;
+
+    /// <summary>The status word as read aloud: "Conflict, both modified" rather than the tag's middle dot.</summary>
+    private string SpokenStatus => StatusWord.Replace(" · ", ", ", StringComparison.Ordinal);
 
     /// <summary>Accessible name of the row's stage or unstage button ("Stage README.md").</summary>
     public string StageActionName => Staged ? $"Unstage {Name}" : $"Stage {Name}";
@@ -72,10 +78,11 @@ public sealed class FileItem
     public static FileItem FromChange(Change change, bool staged)
     {
         var code = staged ? change.IndexCode : change.WorktreeCode;
-        var (letter, word, kind) = change.IsUnmerged ? ('!', "Conflict", FileStatusKind.Conflict)
+        var conflict = change.IsUnmerged ? ConflictKind.For(change.IndexCode, change.WorktreeCode) : null;
+        var (letter, word, kind) = conflict != null ? ('!', conflict.Label, FileStatusKind.Conflict)
             : change.IsUntracked ? ('U', "Untracked", FileStatusKind.Untracked)
             : Describe(code);
-        return new FileItem(change.Path, change.OldPath, letter, word, kind, staged, change, null);
+        return new FileItem(change.Path, change.OldPath, letter, word, kind, staged, change, null, conflict);
     }
 
     public static FileItem FromCommitFile(CommitFile file)

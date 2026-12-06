@@ -69,6 +69,7 @@ internal static class ChangesShots
                     window.Close();
                     Pump(() => false, 30);
                 }
+                written += ConflictStates(settingsDirectory, preference, comparisons, directory, theme);
             }
         }
         finally
@@ -81,7 +82,7 @@ internal static class ChangesShots
     }
 
     private static MainWindow? Open(string settingsDirectory, ThemePreference theme, ComparisonService comparisons, int width, int height,
-        string repository)
+        string repository, bool expectPending = true)
     {
         var settings = new SettingsStore(new SettingsLocation(Path.Combine(settingsDirectory, $"{Guid.NewGuid():N}.json")));
         settings.Load();
@@ -102,8 +103,8 @@ internal static class ChangesShots
             return null;
         }
         var changes = window.Controller.Changes;
-        Pump(() => changes.Comparison.Document is { Status: not ComparisonStatus.Loading } && window.Shell.Composer.HasPendingCommit
-                   && window.Shell.Composer.HasIdentity, 20_000);
+        Pump(() => changes.Comparison.Document is { Status: not ComparisonStatus.Loading } &&
+                   (!expectPending || window.Shell.Composer.HasPendingCommit) && window.Shell.Composer.HasIdentity, 20_000);
         Pump(() => false, 200);
         return window;
     }
@@ -181,6 +182,30 @@ internal static class ChangesShots
         shell.Dialogs.Current?.Cancel();
         Pump(() => false, 80);
         composer.Message = "";
+        return count;
+    }
+
+    /// <summary>A merge stopped with conflicts (<see cref="ConflictFixture"/>): both modified, and deleted on the other side.</summary>
+    private static int ConflictStates(string settingsDirectory, ThemePreference preference, ComparisonService comparisons, string directory,
+        string theme)
+    {
+        using var fixture = ConflictFixture.Create();
+        var window = Open(settingsDirectory, preference, comparisons, 1270, 810, fixture.Root, expectPending: false);
+        if (window == null)
+            return 0;
+        var changes = window.Controller.Changes;
+        var count = 0;
+        foreach (var (path, name) in new[] { ("src/both.txt", "both-modified"), ("deleted-there.txt", "deleted-there") })
+        {
+            if (changes.Unstaged.FirstOrDefault(item => item.Path == path) is not { } item)
+                continue;
+            changes.SetSelection(new ChangeSelection(ChangeSection.Unstaged, [item], item));
+            Pump(() => changes.Comparison.Document is { IsComplete: true } document && document.Request.Path == path, 10_000);
+            Pump(() => false, 150);
+            count += Capture(window, directory, $"changes-conflict-{name}-{theme}-1270x810");
+        }
+        window.Close();
+        Pump(() => false, 30);
         return count;
     }
 

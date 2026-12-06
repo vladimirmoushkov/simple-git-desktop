@@ -67,7 +67,9 @@ public sealed record CommitFile(string Path, string? OldPath, char Code)
 
 public enum DiffKind
 {
-    Worktree, Index, Untracked, Commit
+    Worktree, Index, Untracked, Commit,
+    /// <summary>An unmerged path: this side (HEAD, "ours") against the working file, as <c>git diff HEAD -- path</c>.</summary>
+    Conflict
 }
 
 public sealed record DiffRequest(

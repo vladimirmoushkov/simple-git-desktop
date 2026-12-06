@@ -139,7 +139,7 @@ public sealed partial class GitRepository
     public async Task<string?> ReadDiffSideAsync(DiffRequest request, bool old, CancellationToken token = default)
     {
         var path = old ? request.OldPath ?? request.Path : request.Path;
-        if (!old && request.Kind is DiffKind.Worktree or DiffKind.Untracked)
+        if (!old && request.Kind is DiffKind.Worktree or DiffKind.Untracked or DiffKind.Conflict)
         {
             var filePath = Path.GetFullPath(Path.Combine(request.Directory, path));
             var relative = Path.GetRelativePath(request.Directory, filePath);
@@ -173,6 +173,7 @@ public sealed partial class GitRepository
             DiffKind.Untracked => null,
             DiffKind.Worktree => "",
             DiffKind.Index => old ? "HEAD" : "",
+            DiffKind.Conflict => "HEAD",
             DiffKind.Commit => old ? request.Parent : request.Commit,
             _ => throw new ArgumentOutOfRangeException(nameof(request))
         };
@@ -332,9 +333,13 @@ public sealed partial class GitRepository
             return ["diff", .. flags, request.Parent, request.Commit!, "--", .. paths];
         }
 
-        return request.Kind == DiffKind.Index
-            ? ["diff", "--cached", .. flags, "--", .. paths]
-            : ["diff", .. flags, "--", .. paths];
+        return request.Kind switch
+        {
+            DiffKind.Index => ["diff", "--cached", .. flags, "--", .. paths],
+            // Unmerged: plain "git diff" prints a combined diff; against HEAD the conflict markers are added lines.
+            DiffKind.Conflict => ["diff", .. flags, "HEAD", "--", .. paths],
+            _ => ["diff", .. flags, "--", .. paths]
+        };
     }
 
     private static void ValidateCommitParent(Commit commit, string? parent)

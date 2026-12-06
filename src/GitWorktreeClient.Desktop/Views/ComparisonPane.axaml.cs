@@ -147,7 +147,8 @@ public sealed partial class ComparisonPane : UserControl
         // "+10 −2" with a true minus sign; a side with nothing is omitted.
         Get<TextBlock>("Additions").Text = counted && document!.Additions > 0 ? $"+{document.Additions:N0}" : "";
         Get<TextBlock>("Removals").Text = counted && document!.Removals > 0 ? $"−{document.Removals:N0}" : "";
-        var state = counted ? StateOf(document!) : null;
+        // A conflicted file names its unmerged state ("Conflict · both modified") whatever the comparison shows.
+        var state = _workflow?.Conflict?.Label ?? (counted ? StateOf(document!) : null);
         Get<Border>("StateTag").IsVisible = state != null;
         Get<TextBlock>("StateText").Text = state ?? "";
         UpdatePosition();

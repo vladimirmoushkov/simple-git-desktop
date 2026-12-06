@@ -166,7 +166,8 @@ public sealed class ChangesWorkflow : ObservableObject
     {
         if (item?.Change is not { } change || location.WorktreePath is not { } directory)
             return null;
-        var kind = item.Staged ? DiffKind.Index : change.IsUntracked ? DiffKind.Untracked : DiffKind.Worktree;
+        // A conflicted file compares this side (HEAD) with the working file: the conflict markers are added lines.
+        var kind = change.IsUnmerged ? DiffKind.Conflict : item.Staged ? DiffKind.Index : change.IsUntracked ? DiffKind.Untracked : DiffKind.Worktree;
         return new DiffRequest(directory, change.Path, change.OldPath, kind);
     }
 
@@ -178,7 +179,7 @@ public sealed class ChangesWorkflow : ObservableObject
         if (_owner.View != WorkspaceView.Changes)
             return;
         if (_owner.Session is { } session && RequestFor(Selected) is { } request)
-            Comparison.Show(session.Git, session.Location, request, session.Status.Head);
+            Comparison.Show(session.Git, session.Location, request, session.Status.Head, Selected?.Conflict);
         else
             // The lists say "No changes in this checkout"; the comparison stays quiet (one muted line, not a repeat).
             Comparison.Clear(ComparisonPlaceholder);

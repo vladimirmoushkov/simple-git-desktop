@@ -350,6 +350,8 @@ internal static class ChangesSelfCheck
             Check("with a clean index the changes return to Unstaged", changes.Staged.Count == 0 && changes.Unstaged.Count > 0 &&
                 shell.Operations.Notice == "Commit undone · changes unstaged");
 
+            Conflicts(window);
+
             window.Close();
             Pump(() => false, 50);
         }
@@ -360,6 +362,59 @@ internal static class ChangesSelfCheck
         }
         Console.WriteLine(_failures == 0 ? "All Changes checks passed." : $"{_failures} Changes check(s) failed.");
         return _failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Conflicted files (QA D7) in a merge stopped with UU, AA, UD and DU files: the comparison shows this side against
+    /// the working file (the markers are added lines), the header and the row name the conflict, and a conflict without a
+    /// textual difference says what it is and what to do instead of "No textual changes".
+    /// </summary>
+    private static void Conflicts(MainWindow window)
+    {
+        using var fixture = ConflictFixture.Create();
+        var changes = window.Shell.Changes;
+        window.Controller.Open(fixture.Root);
+        Pump(() => window.Controller.Session is { } session && PathKeys.Same(session.CheckoutPath, fixture.Root) &&
+                   changes.Unstaged.Count(item => item.IsConflict) == 4 && !window.Shell.Operations.IsBusy, 30_000);
+        Check("the merge's four conflicts are listed", changes.Unstaged.Count(item => item.IsConflict) == 4);
+        var stateText = window.ChangesComparison.FindControl<TextBlock>("StateText");
+
+        ComparisonDocument? Select(string path)
+        {
+            if (changes.Unstaged.FirstOrDefault(item => item.Path == path) is not { } item)
+                return null;
+            changes.SetSelection(new ChangeSelection(ChangeSection.Unstaged, [item], item));
+            Pump(() => changes.Comparison.Document is { IsComplete: true } document && document.Request.Path == path &&
+                       changes.Comparison.State.Kind != Workspace.Shell.ViewStateKind.Loading, 10_000);
+            Pump(() => false, 60);
+            return changes.Comparison.Document;
+        }
+
+        var both = Select("src/both.txt");
+        Check("a both-modified file shows the conflict markers as added lines", both != null &&
+            both.After.Any(row => row.Kind == PatchLineKind.Added && row.Text.StartsWith("<<<<<<< HEAD", StringComparison.Ordinal)) &&
+            both.After.Any(row => row.Kind == PatchLineKind.Added && row.Text.StartsWith(">>>>>>> theirs", StringComparison.Ordinal)));
+        Check("the comparison header says “Conflict · both modified”", stateText?.Text == "Conflict · both modified" &&
+            stateText.IsEffectivelyVisible);
+        var row = window.Sidebar.Changes.UnstagedList.ContainerFromItem(changes.Selected!) as Control;
+        Check("the row's accessible name and tooltip carry the kind", row != null &&
+            AccessibilityProbe.NameOf(row) == "both.txt in src, Conflict, both modified" &&
+            changes.Selected!.Tooltip == "Conflict · both modified: src/both.txt");
+
+        var added = Select("added.txt");
+        Check("an added-by-both file shows its markers and says so", added != null &&
+            added.After.Any(line => line.Text.StartsWith("<<<<<<< HEAD", StringComparison.Ordinal)) && stateText?.Text == "Conflict · added by both");
+
+        var there = Select("deleted-there.txt");
+        Check("deleted on the other side, unchanged here: the empty state names the conflict and what to do", there is { Before.Count: 0 } &&
+            changes.Comparison.State.Message == ConflictKind.For('U', 'D').EmptyText &&
+            changes.Comparison.State.Message != "No textual changes" && stateText?.Text == "Conflict · deleted on the other side");
+
+        var here = Select("deleted-here.txt");
+        Check("deleted here: the other side's file shows as added lines", here != null && here.Additions > 0 &&
+            stateText?.Text == "Conflict · deleted here");
+        window.Controller.Close();
+        Pump(() => window.Controller.Session == null, 5_000);
     }
 
     private static string? FindMarker(string path)

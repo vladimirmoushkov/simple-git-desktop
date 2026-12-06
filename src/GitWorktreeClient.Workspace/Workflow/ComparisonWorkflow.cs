@@ -22,6 +22,7 @@ public sealed class ComparisonWorkflow : ObservableObject
     private readonly LatestRequest _latest = new();
     private ComparisonDocument? _document;
     private DiffRequest? _request;
+    private ConflictKind? _conflict;
     private string _placeholder;
     private bool _isLoading;
     private long _loadStarted;
@@ -43,7 +44,7 @@ public sealed class ComparisonWorkflow : ObservableObject
             if (_last is { } last)
             {
                 Present(null);
-                Show(last.Git, last.Checkout, last.Request, last.Head);
+                Show(last.Git, last.Checkout, last.Request, last.Head, Conflict);
             }
         });
     }
@@ -55,6 +56,9 @@ public sealed class ComparisonWorkflow : ObservableObject
 
     public ComparisonDocument? Document { get => _document; private set => Set(ref _document, value); }
     public DiffRequest? Request { get => _request; private set => Set(ref _request, value); }
+
+    /// <summary>The shown file's unmerged state (header tag, empty-state text); null for any other comparison.</summary>
+    public ConflictKind? Conflict { get => _conflict; private set => Set(ref _conflict, value); }
     public string Placeholder { get => _placeholder; private set => Set(ref _placeholder, value); }
     public bool IsLoading { get => _isLoading; private set => Set(ref _isLoading, value); }
 
@@ -174,10 +178,11 @@ public sealed class ComparisonWorkflow : ObservableObject
         Diagnostics.PerfTrace.Phase("comparison-prefetched");
     }
 
-    public void Show(GitRepository git, RepositoryLocation checkout, DiffRequest request, string? head)
+    public void Show(GitRepository git, RepositoryLocation checkout, DiffRequest request, string? head, ConflictKind? conflict = null)
     {
         request = WithOptions(request);
         _last = (git, checkout, request, head);
+        Conflict = request.Kind == DiffKind.Conflict ? conflict : null;
         if (_prefetched is { } prefetched)
         {
             _prefetched = null;
@@ -279,6 +284,7 @@ public sealed class ComparisonWorkflow : ObservableObject
         _latest.Cancel();
         _last = null;
         Request = null;
+        Conflict = null;
         Present(null);
         Placeholder = placeholder;
         State.ShowEmpty(placeholder);
@@ -454,6 +460,11 @@ public sealed class ComparisonWorkflow : ObservableObject
                 break;
             case { Status: ComparisonStatus.Canceled, Before.Count: 0 }:
                 State.ShowEmpty("Reading this comparison was cancelled", "Try again", Retry);
+                break;
+            case { Status: not ComparisonStatus.Loading, Before.Count: 0 } when Conflict is { } conflict &&
+                                                                             !document.Header.IsBinary && document.Message != "Binary file changed":
+                // A conflicted file with no textual difference from this side: name the conflict and what to do.
+                State.ShowEmpty(conflict.EmptyText);
                 break;
             case { Notice: { } notice }:
                 var binary = document.Header.IsBinary || document.Message == "Binary file changed";

@@ -295,7 +295,26 @@ public sealed partial class MainWindow : Window, ICommandHost
             return;
         var scale = screen.Scaling > 0 ? screen.Scaling : 1;
         var area = screen.WorkingArea;
-        FitToWorkArea(new Rect(area.X / scale, area.Y / scale, area.Width / scale, area.Height / scale), scale);
+        // A frame the system draws (Linux by default) takes its title bar and borders from the working area: the
+        // window's own size is what is left, so its bottom edge is not pushed below the screen.
+        _fittedFrame = FrameExtents();
+        FitToWorkArea(new Rect(area.X / scale, area.Y / scale, Math.Max(0, area.Width / scale - _fittedFrame.Width),
+            Math.Max(0, area.Height / scale - _fittedFrame.Height)), scale);
+    }
+
+    private Size _fittedFrame;
+
+    /// <summary>The size the system frame adds around the window; zero where the app draws its own title.</summary>
+    private Size FrameExtents() => Platform.WindowChrome.Current.Kind == ChromeKind.SystemFrame && FrameSize is { } frame
+        ? new Size(Math.Max(0, frame.Width - ClientSize.Width), Math.Max(0, frame.Height - ClientSize.Height))
+        : default;
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        // The window manager reports the frame's size after the window is shown: fit again once it is known.
+        if (change.Property == FrameSizeProperty && IsVisible && FrameExtents() != _fittedFrame)
+            FitToScreen();
     }
 
     /// <summary>Applies <see cref="WindowSizing.Fit"/> for a working area in device-independent pixels.</summary>

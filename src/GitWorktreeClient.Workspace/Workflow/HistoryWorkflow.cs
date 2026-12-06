@@ -724,6 +724,9 @@ public sealed class HistoryWorkflow : ObservableObject
                 CommitsState.ShowEmpty("Reading commits was cancelled", "Try again", new RelayCommand(RetryCommits));
             }
             EndCommitsOperation(cancelled: true);
+            // The list is empty now: the files pane and the comparison do not keep a commit the list no longer shows.
+            if (_selectedCommit != null)
+                SelectCommit(null);
         }));
 
         var partialPosted = 0;

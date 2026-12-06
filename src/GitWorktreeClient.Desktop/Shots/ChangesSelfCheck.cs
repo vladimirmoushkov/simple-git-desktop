@@ -104,6 +104,10 @@ internal static class ChangesSelfCheck
             // Wait for the condition itself (open and labelled), not for a time.
             bool MenuReady() => fileMenu.IsOpen && fileMenu.Items.OfType<MenuItem>().First().Header as string == "_Stage 3 files";
             Pump(MenuReady, 10_000);
+            if (!MenuReady())
+                Console.WriteLine($"      menu open {fileMenu.IsOpen}; first item {fileMenu.Items.OfType<MenuItem>().FirstOrDefault()?.Header}; " +
+                                  $"selection {changes.Selection.Count} in {changes.Selection.Section}; label {shell.Commands[ChangesCommands.StageSelected].Label}; " +
+                                  $"window active {window.IsActive}; rows {view.UnstagedList.ItemCount}");
             Check("the context menu opens with the exact count", MenuReady());
             fileMenu.Hide();
             Pump(() => false, 50);

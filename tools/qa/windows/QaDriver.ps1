@@ -181,7 +181,26 @@ public static class QaNative
         finally { SetKeyboardState(saved); if (attached) AttachThreadInput(me, appThread, false); }
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScanW(char ch);
+
+    /// Types like a keyboard: for every UTF-16 unit WM_KEYDOWN (its virtual key, or VK_PACKET for characters without
+    /// one), WM_CHAR, WM_KEYUP, all sent so they are handled in order.
     public static void Text(IntPtr hwnd, string text)
+    {
+        foreach (var ch in text)
+        {
+            var scan = VkKeyScanW(ch);
+            int vk = (scan == -1 || char.IsSurrogate(ch) || ch > 0x7E) ? 0xE7 : (scan & 0xFF);
+            var sc = MapVirtualKeyW((uint)vk, 0);
+            long lp = 1L | ((long)sc << 16);
+            SendMessageTimeoutW(hwnd, 0x0100, (IntPtr)vk, (IntPtr)lp, 0x2, 5000, out _);
+            SendMessageTimeoutW(hwnd, 0x0102, (IntPtr)ch, (IntPtr)lp, 0x2, 5000, out _);
+            SendMessageTimeoutW(hwnd, 0x0101, (IntPtr)vk, (IntPtr)(lp | 0xC0000000L), 0x2, 5000, out _);
+        }
+    }
+
+    /// The old way (WM_CHAR only), kept for comparison.
+    public static void CharsOnly(IntPtr hwnd, string text)
     {
         foreach (var ch in text)
             SendMessageTimeoutW(hwnd, 0x0102, (IntPtr)ch, (IntPtr)1, 0x2, 5000, out _);

@@ -11,7 +11,8 @@ param(
     [string[]] $AppArgs = @(),
     [string[]] $Vars = @(),
     [string] $Settings,
-    [int] $TimeoutMinutes = 90
+    [int] $TimeoutMinutes = 90,
+    [int] $HoldAfterExit = 5
 )
 $session = Join-Path $WorkDir "sessions\$Name"
 if (Test-Path $session) { Remove-Item -Recurse -Force $session }
@@ -23,4 +24,4 @@ $environment = @{
     GWC_COMPOSITION = 'redirection'
 }
 foreach ($pair in $Vars) { $k, $v = $pair -split '=', 2; $environment[$k] = $v }
-& (Join-Path $PSScriptRoot 'Start-QaSession.ps1') -Exe $exe -AppArgs $AppArgs -Session $session -Environment $environment -TimeoutMinutes $TimeoutMinutes
+& (Join-Path $PSScriptRoot 'Start-QaSession.ps1') -Exe $exe -AppArgs $AppArgs -Session $session -Environment $environment -TimeoutMinutes $TimeoutMinutes -HoldAfterExit $HoldAfterExit

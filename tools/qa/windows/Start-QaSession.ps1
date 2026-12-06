@@ -17,7 +17,9 @@ param(
     [string[]] $AppArgs = @(),
     [Parameter(Mandatory)] [string] $Session,
     [hashtable] $Environment = @{},
-    [int] $TimeoutMinutes = 120
+    [int] $TimeoutMinutes = 120,
+    # Seconds the job (and any Git the app left running) stays alive after the app exits; a "stop" file ends it early.
+    [int] $HoldAfterExit = 5
 )
 $ErrorActionPreference = 'Stop'
 if (-not ('GwcQaHost' -as [type])) {
@@ -137,7 +139,8 @@ try {
             $code = 0u; [void][GwcQaHost]::GetExitCodeProcess($appHandle, [ref] $code)
             Log "app exited with code $code"
             Set-Content (Join-Path $Session 'app-exit.txt') "$code"
-            Start-Sleep -Seconds 5
+            $hold = (Get-Date).AddSeconds($HoldAfterExit)
+            while ((Get-Date) -lt $hold -and -not (Test-Path (Join-Path $Session 'stop'))) { Start-Sleep -Milliseconds 200 }
             break
         }
         Start-Sleep -Milliseconds 200

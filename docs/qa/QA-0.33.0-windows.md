@@ -43,8 +43,48 @@ private desktop, usable 1,342 ms after process start). Log: `smoke-run1.log`.
 
 ## Matrix
 
-(being filled in)
+Method letters as above. "Evidence" paths are under `artifacts/qa/windows/`. Every write was compared with Git (D)
+in the same step unless the row says otherwise.
+
+### Write workflows (real window, 150 %)
+
+| Check | Result | Method | Evidence / comparison |
+| --- | --- | --- | --- |
+| Stage several files with the keyboard (click, Shift+Down, Space) | passed | A+D | `git status`: both became `A`; `s06/` |
+| Stage one file with the row button | passed | A+D | `s06/03-after-stage.png` |
+| Unstage one file from the context menu ("Unstage 1 file", exact count) | passed | A+D | `s06/04-context-menu-0.png` |
+| Unstage several files with Enter (click + Ctrl+click in Staged) | passed | A+D | `git status` |
+| Discard (one, several, keyboard, context menu) | **failed** (D3) | A | no discard command exists anywhere (context menu: Unstage/Stage, Reveal, Open, Copy path) |
+| Commit with the configured identity (Ctrl+Enter in the message box) | passed | A+D | new commit tree = `git write-tree` of the index before, parent = old HEAD, author/committer `QA Tester <qa@example.invalid>`; box cleared |
+| Amend | untested: not offered by the app (no amend command; R32 had none) | — | |
+| Push (sync button "Push ↑1") | passed | A+D | remote `main`, local and `origin/main` all = new commit |
+| Fetch (Ctrl+Shift+F) with a new remote commit | passed | A+D | `origin/main` = remote tip, HEAD unchanged, button "Pull", tooltip "0 ahead · 1 behind" |
+| Pull (sync button) with unrelated local changes | passed | A+D | fast-forward to remote tip; local changes kept |
+| Create branch (flyout footer, Enter) | passed | A+D | `symbolic-ref` = new branch at HEAD |
+| Switch branch (flyout, type to filter, Enter) | passed | A+D | |
+| Branch checked out elsewhere routes to that worktree | passed | A+D | footer "feature is already checked out in …"; main checkout unchanged |
+| Delete branch (row action, confirm names the branch, red primary) | passed | A+D | ref gone |
+| Merge into current (row action) | passed | A+D | fast-forward, same result as `git merge` |
+| Switch worktree (Ctrl+Shift+T, filter typed in the flyout, Enter; arrows) | passed | A | title, status path and chips follow |
+| Unlock / lock with a Unicode reason | passed | A+D | `git worktree list --porcelain` `locked "Relocked by QA \320\272…"` |
+| New worktree with a new branch | passed with invalid folder → error; see D6 | A+D | error summary misleading; Git leaves the new branch behind exactly as `git worktree add -b` does on the CLI (not an app defect) |
+| Delete worktree (row action, confirmation names path) | passed | A+D | folder removed, `git worktree list` |
+| Move worktree (current one) | passed | A+D | `git worktree list` shows new path, app follows |
+
+### Rules
+
+| Rule | Result | Method | Evidence |
+| --- | --- | --- | --- |
+| Draft kept when switching Changes → History → Changes | passed | A | `s07` |
+| Draft kept after a failed commit (`index.lock` present) | passed | A+D | error "fatal: Unable to create …index.lock", HEAD unchanged, draft intact; `s07/01-failed-commit.png` |
+| Draft kept per worktree (main ↔ wt-feature, both ways) | passed | A | each worktree shows its own draft |
+| Undo newest commit with other changes staged keeps that staging | passed | A+D | twin repo: `git add a.txt; git reset --soft HEAD~1` gives the identical index tree `931d546…` and status; footer "Commit undone · changes staged"; `s07/02-undo-dialog-0.png` |
+| Squash 3 consecutive commits, a later commit and staged work present | passed | A+D | squashed commit tree = old 3rd commit tree; later commit kept with the identical tree; parent = old base; index tree unchanged; message = the three messages oldest first |
+| Force-with-lease rewrite rejected when the remote moved after the last fetch | passed | A+D | app: "origin/main moved after your last fetch, so Git refused to replace it…"; local and remote unchanged; CLI twin `git push --force-with-lease=main:<old>` → "! [rejected] (stale info)" |
+| Rewrite after a fresh fetch succeeds; name must match exactly (case) | passed | A+D | remote = local tip; "Main" does not enable the button |
+| Write in progress when the window is asked to close | **failed** for the title-bar Close button (D1); passed for WM_CLOSE | A+D | see D1 |
+| Cancelling a network operation leaves the repository consistent | passed | A+D | slow fetch (`remote.origin.uploadpack = sleep 15 && git-upload-pack`) cancelled: refs unchanged, no `*.lock`, `git fsck` clean, no Git process left; slow push cancelled: remote unchanged, button back to "Push" |
 
 ## Defects
 
-(being filled in)
+(being filled in; D-numbers are stable)

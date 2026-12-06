@@ -29,6 +29,7 @@ if (dirs.Count == 0)
 }
 
 var intervals = new Dictionary<string, List<Dictionary<string, double>>>();
+var gcByLabel = new Dictionary<string, List<string>>();
 var frames = new Dictionary<string, Dictionary<string, int>>();
 var backgroundFrames = new Dictionary<string, Dictionary<string, int>>();
 foreach (var dir in dirs)
@@ -42,9 +43,15 @@ foreach (var dir in dirs)
     }
     var windows = Windows(traceFile, actionName, milestone);
     var (samples, background) = ThreadSamples(nettrace);
+    var gcs = GcPauses(nettrace);
     Console.Error.WriteLine($"{dir}: {samples.Count} UI-thread samples, {windows.Count} intervals");
     foreach (var (label, start, end) in windows)
     {
+        var pauses = gcs.Where(g => g.Start < end && g.End > start).ToList();
+        if (!gcByLabel.TryGetValue(label, out var gcList))
+            gcByLabel[label] = gcList = [];
+        gcList.Add($"{Path.GetFileName(dir)}: {pauses.Count} GC pause(s), {pauses.Sum(g => g.End - g.Start):0.0} ms" +
+                   (pauses.Count == 0 ? "" : " — " + string.Join(", ", pauses.Select(g => $"gen{g.Gen} {g.Reason} {g.End - g.Start:0.0} ms"))));
         var inside = samples.Where(s => s.Utc >= start && s.Utc < end).ToList();
         var categories = new Dictionary<string, double> { ["(interval ms)"] = end - start, ["(samples)"] = inside.Count };
         foreach (var sample in inside)
@@ -99,6 +106,14 @@ foreach (var (label, list) in intervals)
     foreach (var (name, count) in frames[label].Where(f => f.Value < total * 0.97).OrderByDescending(f => f.Value).Take(top))
         output.AppendLine($"- {count} ({count / Math.Max(1, total):P0}) {name}");
     output.AppendLine();
+    if (gcByLabel.TryGetValue(label, out var gcLines))
+    {
+        output.AppendLine("Garbage collections overlapping the interval (suspension to restart):");
+        output.AppendLine();
+        foreach (var line in gcLines)
+            output.AppendLine($"- {line}");
+        output.AppendLine();
+    }
     if (backgroundFrames.TryGetValue(label, out var bgCounts) && bgCounts.Count > 0)
     {
         output.AppendLine($"Background threads running app or LibGit2Sharp code (samples summed over {list.Count} intervals; innermost app frame → innermost LibGit2Sharp frame):");
@@ -135,6 +150,42 @@ static List<(string Label, double Start, double End)> Windows(string traceFile, 
                  e.GetProperty("ev").GetString() == "mark" && e.TryGetProperty("mark", out var m) && m.GetString() == milestone));
             if (end.ValueKind == JsonValueKind.Object)
                 result.Add(($"{action} → {milestone}", a.GetProperty("utc").GetDouble(), end.GetProperty("utc").GetDouble()));
+        }
+    }
+    return result;
+}
+
+/// <summary>GC pauses from the runtime provider: SuspendEEStart → RestartEEStop, with the GC's generation and reason.</summary>
+static List<(double Start, double End, int Gen, string Reason)> GcPauses(string nettrace)
+{
+    var result = new List<(double, double, int, string)>();
+    var etlx = TraceLog.CreateFromEventPipeDataFile(nettrace);
+    using var log = new TraceLog(etlx);
+    double? suspended = null;
+    var gen = -1;
+    var reason = "";
+    foreach (var e in log.Events)
+    {
+        if (!e.ProviderName.Contains("DotNETRuntime", StringComparison.Ordinal))
+            continue;
+        var utc = (e.TimeStamp.ToUniversalTime() - DateTime.UnixEpoch).TotalMilliseconds;
+        switch (e.EventName)
+        {
+            case "GC/SuspendEEStart":
+                suspended ??= utc;
+                break;
+            case "GC/Start":
+                gen = e.PayloadByName("Depth") is { } depth ? Convert.ToInt32(depth, CultureInfo.InvariantCulture) : -1;
+                reason = e.PayloadByName("Reason")?.ToString() ?? "";
+                break;
+            case "GC/RestartEEStop":
+                // Suspensions without a GC (the sample profiler's own, about every millisecond) are not GC pauses.
+                if (suspended is { } start && gen >= 0)
+                    result.Add((start, utc, gen, reason));
+                suspended = null;
+                gen = -1;
+                reason = "";
+                break;
         }
     }
     return result;

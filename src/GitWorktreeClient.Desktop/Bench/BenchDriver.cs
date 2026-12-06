@@ -36,7 +36,8 @@ internal sealed partial class BenchDriver
         "history" => "history-enter-return",
         "tabs" => "tab-switch",
         "select-file" => "file-select",
-        "large-diff" => "large-diff-scroll",
+        // R32's large-diff is History-based (BenchDriver.History.cs); the prototype's Changes-based variant needs a file.
+        "large-diff" => PerfTrace.Option("file") != null ? "large-diff-scroll" : "history-large-diff",
         "refresh" => "refresh-unchanged",
         // History feature: R32's History-based large-diff and search scenarios (BenchDriver.History.cs).
         "history-large-diff" => "history-large-diff",

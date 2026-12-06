@@ -149,6 +149,19 @@ public sealed partial class HistoryView : UserControl
             case nameof(HistoryWorkflow.SelectedCommits):
                 SyncCommitSelection();
                 break;
+            case nameof(HistoryWorkflow.Files):
+                // Another commit's or parent's files replace the list: start them at the top. Otherwise the panel
+                // anchors the new rows at the previous list's measured viewport: after a selection had scrolled the
+                // previous list (1040×608), the new first row sat one row down below an empty band, and stayed there.
+                // The offset goes to the top and is laid out (old rows, one pass) before the rows are replaced, so the
+                // panel's anchor is row 0 at 0. Only when the list was scrolled; the filter keeps the same files.
+                if (CommitFiles.Scroll is ScrollViewer files && files.Offset != default)
+                {
+                    files.Offset = default;
+                    if (CommitFiles.IsEffectivelyVisible)
+                        CommitFiles.UpdateLayout();
+                }
+                break;
             case nameof(HistoryWorkflow.SelectedFile):
             case nameof(HistoryWorkflow.VisibleFiles):
                 _syncing = true;

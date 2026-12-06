@@ -130,6 +130,10 @@ internal static class HeaderSelfCheck
             action.Command.Id != RepositoryCommands.DeleteBranch));
         var redirects = title.Branches.Items.FirstOrDefault(item => item.IsCurrent);
         Check("the current branch shows its upstream and counts", redirects?.Detail == "origin ↑1 ↓2");
+        var branchRows = AccessibilityProbe.RowNames(window.TitleBar.BranchFlyout!.Panel, Pump);
+        Check("the current branch row says current once (QA D11)", branchRows.Count > 0 &&
+            branchRows.Count(row => row.Name?.Contains("current", StringComparison.OrdinalIgnoreCase) == true) == 1 &&
+            branchRows.All(row => System.Text.RegularExpressions.Regex.Matches(row.Name ?? "", "current", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Count <= 1));
         window.KeyTextInput("hotfix/redirects");
         Pump(() => title.Branches.Highlighted?.Key == "hotfix/redirects", 2_000);
         Press(window, Key.Enter);

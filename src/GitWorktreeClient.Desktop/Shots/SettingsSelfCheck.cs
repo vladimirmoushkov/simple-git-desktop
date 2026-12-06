@@ -49,6 +49,7 @@ internal static class SettingsSelfCheck
         Check($"Ctrl+, opens Settings at once while discovery runs ({opened} ms)", settings is { IsDiscovering: true });
         Pump(100);
         Check("focus starts in the Git executable field", FocusedIn(window, "GitBox"));
+        AccessKeysAreNamesWithoutMarkers(window, "Settings");
         Press(window, Key.E, RawInputModifiers.Alt);
         Check("Alt+E moves to the Editor field", FocusedIn(window, "EditorBox"));
         Press(window, Key.Tab);
@@ -88,6 +89,10 @@ internal static class SettingsSelfCheck
         Pump(100);
         var identities = dialogs.Current as IdentitiesDialog;
         Check("Alt+D opens identities over Settings", identities != null && dialogs.Covered.Contains(settings));
+        AccessKeysAreNamesWithoutMarkers(window, "Commit identities");
+        var addButton = window.DialogLayer.GetVisualDescendants().OfType<Button>().FirstOrDefault(button => button.Name == "AddButton");
+        Check("“_Add…” is named “Add…” with the access key Alt+A (QA D11)", addButton != null &&
+            AccessibilityProbe.NameOf(addButton) == "Add…" && AccessibilityProbe.AccessKeyOf(addButton) == "Alt+A");
         Press(window, Key.A, RawInputModifiers.Alt);
         Pump(100);
         Check("Alt+A opens the Add identity form", dialogs.Current is IdentityFormDialog);
@@ -114,6 +119,7 @@ internal static class SettingsSelfCheck
         Pump(() => feature.OpenRepositoryDialog is { IsReady: true, IsWorking: false }, 15_000);
         var repository = feature.OpenRepositoryDialog;
         Check("Repository settings loads the remotes", repository is { IsReady: true });
+        AccessKeysAreNamesWithoutMarkers(window, "Repository settings");
         var cliRemotes = fixture.Run(fixture.Repository, "remote").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Order();
         Check("remotes match git remote", repository!.Remotes.Where(item => !item.IsNew).Select(item => item.Name).Order().SequenceEqual(cliRemotes));
         Check("origin is selected with its URL", repository.SelectedRemote?.Name == "origin" && repository.Url == "https://github.com/example/orchard.git");
@@ -239,6 +245,14 @@ internal static class SettingsSelfCheck
         window.KeyPress(key, modifiers, PhysicalKey.None, symbol);
         window.KeyRelease(key, modifiers, PhysicalKey.None, symbol);
         Pump(30);
+    }
+
+    /// <summary>No automation name in the open dialog carries an access-key underscore; each access key is reported (QA D11).</summary>
+    private static void AccessKeysAreNamesWithoutMarkers(MainWindow window, string dialog)
+    {
+        var problems = AccessibilityProbe.AccessKeyProblems(window.DialogLayer);
+        Check($"{dialog}: names without access-key underscores, access keys reported (QA D11)" +
+              (problems.Count == 0 ? "" : ": " + string.Join("; ", problems)), problems.Count == 0);
     }
 
     private static void Pump(int milliseconds) => SettingsFixture.Pump(() => false, milliseconds);

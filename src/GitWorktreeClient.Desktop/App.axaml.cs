@@ -12,6 +12,7 @@ public sealed class App : Application
     public override void Initialize()
     {
         PerfTrace.Phase("app-initialize");
+        Input.AccessKeys.Install();
         AvaloniaXamlLoader.Load(this);
         PerfTrace.Phase("app-resources-loaded");
     }

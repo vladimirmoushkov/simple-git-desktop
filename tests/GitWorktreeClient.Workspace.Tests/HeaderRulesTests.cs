@@ -388,6 +388,14 @@ public sealed class HeaderSelectorTests
     }
 
     [Fact]
+    public void A_current_row_says_current_once()
+    {
+        var current = new BranchItem(new BranchReference("main", @"C:\main"), true, @"C:\main");
+        Assert.Equal("main, Current", current.AccessibleName);
+        Assert.Equal("main", new BranchItem(new BranchReference("main", null), false, @"C:\main").AccessibleName);
+    }
+
+    [Fact]
     public void A_registered_repository_whose_folders_are_gone_is_missing()
     {
         var root = GitSandbox.NewDirectory("registry");

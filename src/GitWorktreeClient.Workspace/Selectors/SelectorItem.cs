@@ -44,9 +44,10 @@ public abstract class SelectorItem
     public IReadOnlyList<SelectorRowAction> Actions { get; private set; } = [];
     public bool HasActions => Actions.Count > 0;
 
-    /// <summary>Accessible name: title, detail and tags.</summary>
-    public string AccessibleName => string.Join(", ", new[] { Title, Detail }.Concat(Tags).Concat(IsCurrent ? ["current"] : [])
-        .Where(part => !string.IsNullOrEmpty(part)));
+    /// <summary>Accessible name: title, detail and tags, then "current" unless a tag already says so; each fact once.</summary>
+    public string AccessibleName => string.Join(", ", new[] { Title, Detail }.Concat(Tags)
+        .Concat(IsCurrent && !Tags.Contains("Current", StringComparer.OrdinalIgnoreCase) ? ["current"] : [])
+        .Where(part => !string.IsNullOrEmpty(part)).Distinct(StringComparer.OrdinalIgnoreCase));
 
     /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
     public override string ToString() => AccessibleName;

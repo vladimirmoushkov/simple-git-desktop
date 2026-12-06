@@ -109,8 +109,7 @@ public sealed partial class GitRepository
             return [tip];
 
         search = search.Trim();
-        if (search.Length is >= 4 and <= 64 && search.All(Uri.IsHexDigit) &&
-            (search.Length >= 7 || search.Any(char.IsAsciiLetter)))
+        if (LooksLikeCommitId(search))
         {
             var match = await _git.RunAsync(directory,
                 ["rev-parse", "--verify", "--quiet", $"{search}^{{commit}}"], token).ConfigureAwait(false);

@@ -396,6 +396,14 @@ public sealed partial class GitRepository
                 yield break;
         }
 
+        // A commit ID (exact or a unique prefix) is answered in-process before any process start or walk.
+        if (search is { } text && LooksLikeCommitId(text.Trim()) &&
+            await Task.Run(() => TryReadCommitById(repository, text.Trim(), token), token).ConfigureAwait(false) is { } byId)
+        {
+            yield return byId;
+            yield break;
+        }
+
         var directory = repository.CommandDirectory;
         var fields = new string[5];
         var index = 0;

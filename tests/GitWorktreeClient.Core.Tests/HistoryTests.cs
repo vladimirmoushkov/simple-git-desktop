@@ -95,6 +95,44 @@ public sealed class HistoryTests
     }
 
     [Fact]
+    public async Task Search_by_commit_id_matches_rev_parse_and_git_log_without_a_process()
+    {
+        using var sandbox = new Sandbox();
+        var repo = sandbox.Init();
+        var ids = new List<string>();
+        for (var index = 0; index < 12; index++)
+        {
+            sandbox.Write(repo, "f.txt", $"{index}\n");
+            Sandbox.Run(repo, "add", "f.txt");
+            Sandbox.Run(repo, "commit", "--quiet", "-m", $"commit {index}\n\nbody {index}");
+            ids.Add(Sandbox.Run(repo, "rev-parse", "HEAD").Trim());
+        }
+        // A branch named like another commit's abbreviated ID: Git resolves the ref first, and so must the search.
+        var shadowed = ids[2][..8];
+        Sandbox.Run(repo, "branch", shadowed, ids[9]);
+        // An annotated tag's own ID peels to its commit (^{commit}).
+        Sandbox.Run(repo, "tag", "-a", "-m", "annotated", "v1", ids[5]);
+        var tagObject = Sandbox.Run(repo, "rev-parse", "v1").Trim();
+
+        using var core = await TestEnvironment.CoreAsync();
+        var location = await core.OpenAsync(repo);
+        var tip = ids[^1];
+        foreach (var query in new[] { ids[3], ids[4][..10], ids[7][..7].ToUpperInvariant(), shadowed, tagObject[..12] })
+        {
+            var resolved = Sandbox.Run(repo, "rev-parse", "--verify", "--quiet", $"{query}^{{commit}}").Trim();
+            var expected = Sandbox.Run(repo, "log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8",
+                "--max-count=1", resolved, "--");
+            await using var history = core.OpenHistory(location, tip, 200, search: query);
+            var page = await history.ReadPageAsync(0);
+            Assert.Equal(expected.TrimEnd('\0'), Describe(page.Items).TrimEnd('\0'));
+            Assert.NotNull(core.TryReadCommitByIdForTests(location, query)); // answered in-process
+        }
+        Assert.Equal(ids[9], core.TryReadCommitByIdForTests(location, shadowed)!.Id);
+        // Not an object: no in-process answer, Git searches the messages as before.
+        Assert.Null(core.TryReadCommitByIdForTests(location, "deadbeef00"));
+    }
+
+    [Fact]
     public void Dates_follow_strict_iso_8601()
     {
         Assert.Equal("2020-09-13T12:26:40Z", GitRepository.GitStrictIsoDate(new DateTimeOffset(2020, 9, 13, 12, 26, 40, TimeSpan.Zero), zulu: true));

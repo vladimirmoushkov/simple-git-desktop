@@ -11,6 +11,46 @@ public sealed partial class GitRepository
 
     internal object? TryReadRecentHistoryForTests(RepositoryLocation checkout, string tip) => TryReadRecentHistory(checkout, tip, CancellationToken.None);
 
+    internal Commit? TryReadCommitByIdForTests(RepositoryLocation checkout, string search) => TryReadCommitById(checkout, search, CancellationToken.None);
+
+    /// <summary>
+    /// The History search for a commit ID, in-process: what `git rev-parse --verify --quiet &lt;search&gt;^{commit}` followed by
+    /// `git log --max-count=1 &lt;id&gt;` returns, without starting either process. libgit2's revparse resolves refs before
+    /// abbreviated object names, as Git does. Null (the caller uses Git) when the native read is not provably the same
+    /// (same guards as <see cref="TryReadRecentHistory"/>), when the name is ambiguous (Git may disambiguate by type for
+    /// <c>^{commit}</c>) or when nothing matches (Git then searches the messages).
+    /// </summary>
+    private Commit? TryReadCommitById(RepositoryLocation checkout, string search, CancellationToken token)
+    {
+        try
+        {
+            if (_git.StandardAttributeFiles() == null || _git.Locations.Current?.GitVersion is not { } gitVersion)
+                return null;
+            bool? zulu = gitVersion >= new System.Version(2, 46) ? true : gitVersion < new System.Version(2, 44) ? false : null;
+            using var lease = _handles.Open(ObjectDirectory(checkout), checkout);
+            var repo = lease.Repository;
+            if (!CanReadCommitObjects(repo, checkout) || repo.Config.GetValueOrDefault("log.showSignature", false))
+                return null;
+            token.ThrowIfCancellationRequested();
+            var commit = repo.Lookup<LibGit2Sharp.Commit>(search + "^{commit}");
+            if (commit == null ||
+                !string.IsNullOrEmpty(commit.Encoding) && !string.Equals(commit.Encoding, "UTF-8", StringComparison.OrdinalIgnoreCase) ||
+                zulu == null && commit.Author.When.Offset == TimeSpan.Zero)
+                return null;
+            var author = commit.Author;
+            return new Commit(commit.Sha, commit.Parents.Select(parent => parent.Sha).ToArray(), author.Name,
+                GitStrictIsoDate(author.When, zulu == true), GitSubject(commit.Message));
+        }
+        catch (Exception ex) when (IsNativeWorkspaceReadError(ex))
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The History search treats this text as a commit ID first (<see cref="HistoryArgumentsAsync"/>).</summary>
+    private static bool LooksLikeCommitId(string search) =>
+        search.Length is >= 4 and <= 64 && search.All(Uri.IsHexDigit) && (search.Length >= 7 || search.Any(char.IsAsciiLetter));
+
     private RecentHistory? TryReadRecentHistory(RepositoryLocation checkout, string tip, CancellationToken token)
     {
         try

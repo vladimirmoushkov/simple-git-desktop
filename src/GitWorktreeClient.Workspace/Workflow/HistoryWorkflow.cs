@@ -71,6 +71,11 @@ public sealed class HistoryWorkflow : ObservableObject
     private Eligibility _undo = Eligibility.No("Select the latest commit to undo it");
     private Eligibility _squash = Eligibility.No("Select two or more consecutive commits to squash them");
     private SquashPlan? _squashPlan;
+    private readonly LatestRequest _unpushedRead = new();
+    // Exact unpushed IDs (Core: rev-list @{upstream}..HEAD, merges' side commits included) for one session object;
+    // every refresh makes a new session, so a refresh asks again (Core answers from its stamp cache when unchanged).
+    private (WorkspaceSession Session, IReadOnlySet<string> Ids)? _unpushed;
+    private WorkspaceSession? _unpushedRequested;
 
     internal HistoryWorkflow(WorkspaceController owner, IUiDispatcher ui, ComparisonService service)
     {
@@ -342,12 +347,65 @@ public sealed class HistoryWorkflow : ObservableObject
         return HistoryRules.FirstParentChain(tip, loaded);
     }
 
+    /// <summary>
+    /// Unpushed marks. The rows are marked at once from the loaded first-parent chain (a subset of the truth), and the
+    /// exact set arrives after the rows from Core (<see cref="GitRepository.ListUnpushedCommitsAsync"/>), off the
+    /// first-row path; the latest request wins and a result for an older session is dropped.
+    /// </summary>
     private void UpdateMarks(WorkspaceSession session)
     {
-        var unpushed = HistoryRules.Unpushed(LoadedChain(session), session.Status);
-        foreach (var item in _commits)
-            item.IsUnpushed = unpushed.Contains(item.Commit.Id);
+        ApplyMarks(session);
+        RequestUnpushed(session);
     }
+
+    private void ApplyMarks(WorkspaceSession session)
+    {
+        var unpushed = HistoryRules.Unpushed(LoadedChain(session), session.Status);
+        var exact = _unpushed is { } known && ReferenceEquals(known.Session, session) ? known.Ids : null;
+        foreach (var item in _commits)
+            item.IsUnpushed = unpushed.Contains(item.Commit.Id) || exact?.Contains(item.Commit.Id) == true;
+    }
+
+    private void RequestUnpushed(WorkspaceSession session)
+    {
+        // Nothing ahead of an upstream (or none): there is nothing to mark and nothing to read.
+        if (session.Status.Upstream == null || session.Status.Ahead <= 0 || session.Status.Head == null)
+        {
+            _unpushedRead.Cancel();
+            _unpushedRequested = session;
+            _unpushed = (session, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            return;
+        }
+        if (ReferenceEquals(_unpushedRequested, session))
+            return;
+        _unpushedRequested = session;
+        var ticket = _unpushedRead.Begin();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var result = await session.Git.ListUnpushedCommitsAsync(session.Location, token: OffUiCancellation.From(ticket.Token))
+                    .ConfigureAwait(false);
+                var ids = result.Ids.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                _ui.Post(() =>
+                {
+                    if (!ticket.IsCurrent || !ReferenceEquals(_owner.Session, session))
+                        return;
+                    _unpushed = (session, ids);
+                    ApplyMarks(session);
+                    UnpushedApplied?.Invoke();
+                });
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or GitException or IOException or InvalidOperationException
+                                           or ObjectDisposedException)
+            {
+                // The first-parent marks stay; the next refresh (a new session) asks again.
+            }
+        }, ticket.Token);
+    }
+
+    /// <summary>Raised on the UI thread when the exact unpushed marks were applied to the rows.</summary>
+    public event Action? UnpushedApplied;
 
     // ------------------------------------------------------------------ changed files
 
@@ -462,6 +520,9 @@ public sealed class HistoryWorkflow : ObservableObject
 
     internal void Reset()
     {
+        _unpushedRead.Cancel();
+        _unpushed = null;
+        _unpushedRequested = null;
         _commitsRead.Cancel();
         _filesRead.Cancel();
         _countRead.Cancel();

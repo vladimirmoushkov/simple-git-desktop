@@ -6,11 +6,11 @@ using GitWorktreeClient.Workspace.Workflow;
 namespace GitWorktreeClient.Workspace.Shell;
 
 /// <summary>
-/// The sync button: the verb (Fetch, Pull, Push, Publish, Resolve, Add remote…), its counts and tooltip, and the
-/// state of the menu items, computed by <see cref="SyncRules"/> from the checkout's status and the repository's
-/// remotes. The primary segment runs the command of the current verb; the chevron segment, Down / Alt+Down on the
-/// primary segment and <see cref="RepositoryCommands.ShowSyncMenu"/> open the menu (no hold-to-open timing).
-/// Owner: header feature. UI thread.
+/// The sync button: the verb (Fetch, Pull, Push, Publish, Resolve, Add remote…), its counts and accessible summary, and
+/// the state of the menu items, computed by <see cref="SyncRules"/> from the checkout's status and the repository's
+/// remotes. The primary segment runs the command of the current verb and shows the commits card on hover and keyboard
+/// focus (<see cref="SyncCardViewModel"/>); the chevron segment, Down / Alt+Down on the primary segment and
+/// <see cref="RepositoryCommands.ShowSyncMenu"/> open the menu (no hold-to-open timing). Owner: header feature. UI thread.
 /// </summary>
 public sealed class SyncViewModel : ObservableObject
 {
@@ -33,6 +33,12 @@ public sealed class SyncViewModel : ObservableObject
     public string Counts => _state.Counts;
     public bool HasCounts => _state.Counts.Length > 0;
     public string Tooltip => _state.Tooltip;
+
+    /// <summary>
+    /// The primary segment's accessible help text: the commits card in one sentence ("2 commits to push, 3 to pull from
+    /// origin/feature/x"). The card replaces the segment's tooltip.
+    /// </summary>
+    public string Summary => _state.Summary;
     public bool IsVisible => _state.IsVisible;
 
     /// <summary>"Rewrite remote branch…" applies (inconsistency 1 corrected).</summary>
@@ -75,7 +81,7 @@ public sealed class SyncViewModel : ObservableObject
         push.Description = state.PushPublishes ? "Publish this branch to a remote and track it" : "Push this branch to its upstream";
         _commands[RepositoryCommands.Fetch].Description = state.FetchDescription;
         foreach (var name in new[] { nameof(State), nameof(Verb), nameof(Label), nameof(Icon), nameof(Counts), nameof(HasCounts),
-                     nameof(Tooltip), nameof(IsVisible), nameof(CanRewriteRemote), nameof(VerbCommand) })
+                     nameof(Tooltip), nameof(Summary), nameof(IsVisible), nameof(CanRewriteRemote), nameof(VerbCommand) })
             Raise(name);
         Primary.Refresh();
         foreach (var id in new[] { RepositoryCommands.Fetch, RepositoryCommands.Pull, RepositoryCommands.Push,

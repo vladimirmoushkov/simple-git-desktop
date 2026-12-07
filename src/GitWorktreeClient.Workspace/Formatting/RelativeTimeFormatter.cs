@@ -24,6 +24,22 @@ public static class RelativeTimeFormatter
         static string Plural(int value, string unit) => $"{value} {unit}{(value == 1 ? "" : "s")} ago";
     }
 
+    /// <summary>
+    /// The compact form for captions where space is short (the sync button's commits card): "just now", "12 min",
+    /// "3 h", "5 d", "4 mo", "2 y", with the same buckets as <see cref="Relative(TimeSpan)"/>.
+    /// </summary>
+    public static string Short(TimeSpan age)
+    {
+        if (age < TimeSpan.Zero)
+            age = TimeSpan.Zero;
+        if (age.TotalMinutes < 1) return "just now";
+        if (age.TotalHours < 1) return $"{(int)age.TotalMinutes} min";
+        if (age.TotalDays < 1) return $"{(int)age.TotalHours} h";
+        if (age.TotalDays < 30) return $"{(int)age.TotalDays} d";
+        if (age.TotalDays < 365) return $"{(int)(age.TotalDays / 30)} mo";
+        return $"{(int)(age.TotalDays / 365)} y";
+    }
+
     /// <summary>Long local date and short time in <paramref name="culture"/>, e.g. "Saturday, 5 December 2026 13:15".</summary>
     public static string Absolute(DateTimeOffset value, CultureInfo culture) =>
         value.ToLocalTime().ToString("f", culture);

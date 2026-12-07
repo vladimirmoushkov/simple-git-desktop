@@ -19,7 +19,10 @@ public enum SyncVerb
     Configure
 }
 
-/// <summary>The sync button and menu for one status: verb, counts, tooltips and which menu items apply (and why not).</summary>
+/// <summary>
+/// The sync button and menu for one status: verb, counts, tooltips and which menu items apply (and why not), what its
+/// commits card shows (<see cref="Card"/>) and the button's accessible summary of it (<see cref="Summary"/>).
+/// </summary>
 public sealed record SyncState(
     SyncVerb Verb,
     string Label,
@@ -31,7 +34,10 @@ public sealed record SyncState(
     string? PushBlocked,
     string? RewriteBlocked,
     bool PushPublishes,
-    string FetchDescription = SyncRules.FetchDefault)
+    string FetchDescription = SyncRules.FetchDefault,
+    SyncCardKind Card = SyncCardKind.Hidden,
+    string Summary = "",
+    bool IsWorktree = true)
 {
     public bool CanFetch => FetchBlocked == null;
     public bool CanPull => PullBlocked == null;
@@ -149,8 +155,10 @@ public static class SyncRules
             : status.Ahead == 0 ? $"Nothing to push: this branch matches {status.Upstream} at last fetch"
             : null;
 
+        var card = SyncCardRules.KindOf(verb, status);
         return new SyncState(verb, label, icon, counts, tooltip, fetchBlocked, pullBlocked, pushBlocked,
-            RewriteBlockedReason(status, isWorktree, hasRemote, known), publishes, fetchDescription);
+            RewriteBlockedReason(status, isWorktree, hasRemote, known), publishes, fetchDescription, card,
+            SyncCardRules.Summary(card, verb, status, tooltip, isWorktree), isWorktree);
     }
 
     /// <summary>

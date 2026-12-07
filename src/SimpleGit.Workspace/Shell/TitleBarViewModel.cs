@@ -231,6 +231,39 @@ public sealed class TitleBarViewModel : ObservableObject
     /// <summary>The cached inventory and the repository it belongs to (replaced as a whole; read from workers).</summary>
     private sealed record InventoryEntry(string CommonDirectory, GitRepositoryInventory Inventory);
 
+    /// <summary>Upstreams and remote-tracking branches as last read, and the repository they belong to.</summary>
+    private sealed record DetailsEntry(string CommonDirectory, BranchDetails Details);
+
+    private DetailsEntry? _details;
+
+    /// <summary>
+    /// The open repository's branches, worktrees and remotes as last read (on every open and refresh, and for the
+    /// flyouts), or null before the first read. A dialog opens at once with these and reads them again behind it.
+    /// </summary>
+    public GitRepositoryInventory? CachedInventory =>
+        Volatile.Read(ref _inventory) is { } cached && _workspace.Session is { } session &&
+        PathKeys.Same(cached.CommonDirectory, session.Location.CommonDirectory) ? cached.Inventory : null;
+
+    /// <summary>The open repository's upstreams and remote-tracking branches as last read, or null.</summary>
+    public BranchDetails? CachedBranchDetails =>
+        Volatile.Read(ref _details) is { } cached && _workspace.Session is { } session &&
+        PathKeys.Same(cached.CommonDirectory, session.Location.CommonDirectory) ? cached.Details : null;
+
+    /// <summary>
+    /// Reads the inventory of <paramref name="session"/>'s repository again (worker threads): Core returns the cached one
+    /// at the cost of a file-system stamp when nothing that affects it changed. The cache is updated for the flyouts.
+    /// </summary>
+    public Task<GitRepositoryInventory> ReadInventoryAsync(WorkspaceSession session, CancellationToken token) =>
+        InventoryAsync(session, token);
+
+    /// <summary>Reads upstreams and remote-tracking branches again (worker threads) and caches them.</summary>
+    public async Task<BranchDetails> ReadBranchDetailsAsync(WorkspaceSession session, CancellationToken token)
+    {
+        var details = await BranchInventory.ReadAsync(session.Location, token).ConfigureAwait(false);
+        Volatile.Write(ref _details, new DetailsEntry(session.Location.CommonDirectory, details));
+        return details;
+    }
+
     /// <summary>
     /// Branches, worktrees and remotes of the open repository. Core compares its file-system stamp with the cached
     /// inventory's and returns the cached one when nothing that affects them changed (no Git process, no repository
@@ -328,7 +361,7 @@ public sealed class TitleBarViewModel : ObservableObject
     private async Task<IReadOnlyList<BranchItem>> ReadBranchesAsync(CancellationToken token)
     {
         var session = _workspace.Session ?? throw new InvalidOperationException("No repository is open.");
-        var detailsRead = BranchInventory.ReadAsync(session.Location, token);
+        var detailsRead = ReadBranchDetailsAsync(session, token);
         var branches = (await InventoryAsync(session, token).ConfigureAwait(false)).Branches;
         var details = await detailsRead.ConfigureAwait(false);
         var current = session.Status.Branch;

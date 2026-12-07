@@ -101,6 +101,19 @@ for spec in "$@"; do
       echo "  owned directories:"; rpm -qp --dump "$tmp" 2>/dev/null | awk '$5 ~ /^040/ {print "    " $1}'
       ;;
     archlinux)
+      # nFPM writes .PKGINFO and .MTREE last, files without owner names (namcap: "owned by 0:0") and symlinks with
+      # mode 0. Repack the same entries the way makepkg does: metadata first, root:root, symlinks 0777, every
+      # mtime the build date, zstd. The .MTREE (paths, modes, sizes, digests) is unchanged.
+      r="$work/repack"; rm -rf "$r"; mkdir -p "$r"
+      tar --zstd -xpf "$tmp" -C "$r"
+      built=$(sed -n 's/^builddate = //p' "$r/.PKGINFO")
+      (cd "$r" && { printf '%s\n' .PKGINFO .MTREE; find . -mindepth 1 ! -name .PKGINFO ! -name .MTREE | sed 's|^\./||' | LC_ALL=C sort; }) >"$work/repack.list"
+      (cd "$r" && tar --create --format=gnu --no-recursion --owner=root:0 --group=root:0 --mtime="@$built" -T "$work/repack.list") |
+        zstd -q -19 -T1 -c >"$tmp.repacked" || fail "archlinux: repacking"
+      mv -f "$tmp.repacked" "$tmp"; rm -rf "$r"
+      odd=$(tar --zstd -tvf "$tmp" | awk '$2 != "root/root"' | head -n 3)
+      [ -z "$odd" ] || fail "archlinux: entries not owned by root/root: $odd"
+      [ "$(tar --zstd -tf "$tmp" | head -n 2 | tr '\n' ' ')" = ".PKGINFO .MTREE " ] || fail "archlinux: .PKGINFO and .MTREE are not first"
       tar --zstd -xf "$tmp" -C "$x/root"
       identity="$(sed -n 's/^pkgname = //p' "$x/root/.PKGINFO") $(sed -n 's/^pkgver = //p' "$x/root/.PKGINFO") $(sed -n 's/^arch = //p' "$x/root/.PKGINFO")"
       [ "$identity" = "git-worktree-client $version x86_64" ] || fail "archlinux: .PKGINFO says '$identity', expected 'git-worktree-client $version x86_64'"

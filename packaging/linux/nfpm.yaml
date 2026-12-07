@@ -75,8 +75,9 @@ overrides:
       - "libXi.so.6()(64bit)"
       - "libXrandr.so.2()(64bit)"
       - "libXcursor.so.1()(64bit)"
-      # Owns the hicolor icon directories the icons go into.
-      - hicolor-icon-theme
+      # Owns the hicolor icon directories the icons go into (Fedora guideline); versioned because openSUSE treats it
+      # as a branding package (rpmlint: branding-requires-unversioned).
+      - "hicolor-icon-theme >= 0.17"
       # The launcher is a shell script.
       - /bin/sh
     recommends:
@@ -87,8 +88,10 @@ overrides:
   archlinux:
     depends:
       - "glibc>={{GLIBC}}"
-      - gcc-libs
-      # The launcher is a shell script (namcap asks for the package that provides sh).
+      # libgcc_s and libstdc++ (Arch split them out of gcc-libs).
+      - libgcc
+      - libstdc++
+      # The launcher is a shell script.
       - bash
       - "git>={{GIT_MIN}}"
       - icu
@@ -101,6 +104,8 @@ overrides:
       - libxi
       - libxrandr
       - libxcursor
+      # Owns the hicolor icon directories (namcap).
+      - hicolor-icon-theme
     suggests:
       - "libglvnd: OpenGL rendering (without it the app renders in software)"
       - "noto-fonts-cjk: Chinese, Japanese and Korean text"

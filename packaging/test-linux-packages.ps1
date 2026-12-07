@@ -97,10 +97,9 @@ $results = $jobs | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
     $steps = [ordered]@{}; $step = ''
     $lintCounts = [ordered]@{}
     foreach ($line in Get-Content -LiteralPath $job.Log) {
-        if ($line -match '^=== (\S+)') { $step = $Matches[1]; continue }
-        if ($line -match '^(PASS|FAIL)  ') {
-            if ($Matches[1] -eq 'FAIL' -or -not $steps.Contains($step)) { $steps[$step] = $Matches[1] }
-        }
+        # A step that ran is PASS unless one of its lines failed.
+        if ($line -match '^=== (\S+)') { $step = $Matches[1]; if (-not $steps.Contains($step)) { $steps[$step] = 'PASS' }; continue }
+        if ($line -match '^FAIL  ') { $steps[$step] = 'FAIL' }
         if ($line -match '^LINT  (?:([EWIPX]): |.*?\b(E|W|I): )') {
             $severity = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
             $lintCounts[$severity] = 1 + ($lintCounts[$severity] ?? 0)
@@ -118,15 +117,12 @@ foreach ($result in $results) {
     Write-Host "[$($result.Distro)] $($result.Image) exit $($result.Exit) in $($result.Seconds) s -> $($result.Log)"
     Get-Content -LiteralPath $result.Log | Select-String '^(PASS|FAIL|===)' | ForEach-Object { "  $($_.Line)" } | Write-Host
 }
-$columns = 'refresh', 'install', 'files', 'libraries', 'test-only', 'self-checks', 'start', 'menu', 'reinstall', 'remove'
-$table = foreach ($result in $results) {
-    $row = [ordered]@{ Distro = $result.Distro }
-    foreach ($column in $columns) { $row[$column] = $result.Steps[$column] ?? '-' }
-    $row['lint'] = if ($result.Lint) { $result.Lint } else { 'clean' }
-    $row['exit'] = $result.Exit
-    [pscustomobject]$row
-}
-$table | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
+$columns = 'refresh', 'install', 'files', 'libraries', 'test-only', 'start', 'self-checks', 'menu', 'reinstall', 'remove'
+$rows = @(, (@('distro') + $columns + @('exit', 'lint'))) + @(foreach ($result in $results) {
+    , (@($result.Distro) + @($columns | ForEach-Object { $result.Steps[$_] ?? '-' }) + @("$($result.Exit)", $(if ($result.Lint) { $result.Lint } else { 'clean' })))
+})
+$widths = foreach ($index in 0..($rows[0].Count - 1)) { ($rows | ForEach-Object { "$($_[$index])".Length } | Measure-Object -Maximum).Maximum }
+foreach ($row in $rows) { Write-Host ((0..($row.Count - 1) | ForEach-Object { "$($row[$_])".PadRight($widths[$_]) }) -join '  ').TrimEnd() }
 $summary = [ordered]@{
     timeUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     packages = $packages

@@ -50,6 +50,8 @@ pacman_flags=""
 case "$format" in
   deb)
     export DEBIAN_FRONTEND=noninteractive
+    # Downloads from archive.ubuntu.com were cut off mid-file in this environment; let apt retry.
+    printf 'Acquire::Retries "5";\n' >/etc/apt/apt.conf.d/80-gwc-test-retries
     refresh() { apt-get update -qq; }
     installed_list() { dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' | sed -n 's/^ii *//p' | LC_ALL=C sort; }
     install_package() { apt-get install -y "$pkg"; }
@@ -351,6 +353,15 @@ else
 fi
 if out=$(verify_package 2>&1) && [ -z "$out" ]; then pass "file check after the reinstall: no changes"; else echo "$out" | head | sed 's/^/  | /'; fail "file check after the reinstall"; fi
 [ -f /usr/share/icons/hicolor/icon-theme.cache ] && info "icon cache: /usr/share/icons/hicolor/icon-theme.cache $(stat -c '%s bytes, %y' /usr/share/icons/hicolor/icon-theme.cache)"
+# RPM file triggers that refresh the menu and icon caches (dnf and zypper do not print them when they run).
+case "$format" in
+  dnf|zypper)
+    for p in desktop-file-utils hicolor-icon-theme gtk-update-icon-cache gtk3-tools; do
+      rpm -q "$p" >/dev/null 2>&1 || continue
+      conds=$(rpm -q --filetriggers "$p" 2>/dev/null | sed -n 's/^\([a-z]*filetrigger[a-z]*\) scriptlet.* -- \(.*\)$/\1 \2;/p' | sort -u | tr '\n' ' ')
+      [ -n "$conds" ] && info "file triggers of $p: $conds"
+    done ;;
+esac
 
 # ---------------------------------------------------------------- 6. linter
 if [ -n "$lint" ]; then

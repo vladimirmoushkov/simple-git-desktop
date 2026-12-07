@@ -28,7 +28,8 @@ namespace GitWorktreeClient.Desktop.Shots;
 /// <item>at 1270×810 and at the minimum size, scale 1.0 and 1.5: each selector flyout open, the sync menu, the status
 /// row busy and with an error, a confirmation dialog, the form dialog base, a message with details, and the welcome
 /// state;</item>
-/// <item>an icon contact sheet.</item>
+/// <item>an icon contact sheet;</item>
+/// <item>the sync button's commits card and the Commit button's label on their own fixture (<see cref="SyncShots"/>).</item>
 /// </list>
 /// Settings go to a throwaway file, so the user's settings are never read or written.
 /// </summary>
@@ -88,6 +89,9 @@ internal static class ShotRunner
                 }
                 written += WriteIconSheet(directory, theme);
             }
+            // The sync button's commits card and the Commit button's label need branches ahead of and behind a remote:
+            // they render on their own disposable fixture, never on --repo.
+            written += SyncShots.Render(directory);
         }
         finally
         {

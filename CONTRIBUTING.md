@@ -32,7 +32,7 @@ dotnet run --project src/GitWorktreeClient.Desktop -c Release -- --selfcheck --a
 dotnet run --project src/GitWorktreeClient.Desktop -c Release -- --shots artifacts/shots --area changes
 ```
 
-The areas are `shell`, `header`, `changes`, `history` and `settings`. Release packages and installers are built with `pwsh packaging/build.ps1`; see [docs/PACKAGING.md](docs/PACKAGING.md).
+The areas are `shell`, `header`, `changes`, `history` and `settings`; `--shots <dir> --area sync` renders only the sync button's commits card and the Commit button on their own fixture. Release packages and installers are built with `pwsh packaging/build.ps1`; see [docs/PACKAGING.md](docs/PACKAGING.md).
 
 `src/GitWorktreeClient.App` is the WPF client from R32. It builds on Windows only and is kept as a reference; new work goes into Core, Workspace and Desktop.
 

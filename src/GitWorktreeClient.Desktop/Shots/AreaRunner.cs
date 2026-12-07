@@ -14,6 +14,8 @@ namespace GitWorktreeClient.Desktop.Shots;
 /// &lt;checkout&gt;</c> adds its large read-only cases). Header, settings and history build their own
 /// fixtures; shell and changes use <c>--repo</c> or, without it, a disposable fixture made by
 /// <c>Shots/New-ChangesFixture.ps1</c> under %TEMP% with a private global Git configuration (removed afterwards).
+/// <c>--shots &lt;dir&gt; --area sync</c> renders only the sync button's commits card and the Commit button's label on
+/// their own fixture (<see cref="SyncFixture"/>); the shell renders include them.
 /// Nothing is shown on the desktop.
 /// </summary>
 internal static class AreaRunner
@@ -27,6 +29,7 @@ internal static class AreaRunner
         "changes" => WithFixture(repository, "changes", repo => ChangesShots.Run(directory, repo)),
         "settings" => SettingsShots.Run(directory),
         "history" => HistoryShots.Run(directory, large),
+        "sync" => SyncShots.Run(directory),
         var unknown => Unknown(unknown)
     };
 

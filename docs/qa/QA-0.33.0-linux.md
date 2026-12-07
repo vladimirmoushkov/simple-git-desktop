@@ -1,5 +1,54 @@
 # QA 0.33.0: Linux package
 
+## Delta check (release package), 2026-12-07
+
+**Which results come from which package.** First round: `e16acf2f…` (commit `853de78`), full matrix. Re-check:
+`22746e68…` (`cc72c4e`), every defect with its original steps and the full regression. Confirmation: `b1f878ae…`
+(`389c8d9`), the confirmation list below. Delta (this section): `a460d05e…` (`7f6acc9`), only the list in this
+section. Nothing else was re-run on the release package.
+
+| | |
+| --- | --- |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `a460d05e3d87bfe0c3c8355519a4f1c85105acf246537916403b0f499a36c970` (matches `SHA256SUMS` and the manifest; manifest commit `7f6acc9fd2aef9682e5711a95104baf82c61054a`, `commitDirty: false`; re-checked in every container) |
+| macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `9339ab712eddb9aac57df7cb64515478e1098cef20e6adca00714c69a42e523b` |
+| Change since `b1f878ae…` | Core's worktree removal: if `git worktree remove` fails after deleting the folder, prune with retries and report success once Git no longer lists the worktree |
+| Evidence | `artifacts/qa/linux/delta/` |
+
+| # | Check | Result | Evidence (`delta/`) |
+| --- | --- | --- | --- |
+| 1 | `pwsh packaging/test-linux.ps1` on Ubuntu 24.04, Debian 12, Fedora 42 | **passed 3/3**: every step on every distribution, including `--selfcheck --area all` with all five areas (95 s, 126 s, 137 s), `--shots`, cold launch on Xvfb, Xvfb software and (Ubuntu) weston/Xwayland, install/upgrade/uninstall, `desktop-file-validate` | `test-linux/linux-*.log` |
+| 2 | `--selfcheck --area all` ×5 on Ubuntu, system frame | **4/5 passed**; run 04 failed "the context menu opens with the exact count" (N3), diagnostic line above it: `menu open False; first item _Stage selected files; selection 3 in Unstaged; label Stage 3 files; window active True; rows 9` (identical to the confirmation run's two failures). Header passed 5/5 | `selfcheck/ubuntu-24.04/` |
+| 3a | Delete the open linked worktree from the worktree flyout (real input), 3 runs | **passed 3/3**: `git worktree list --porcelain` and `.git/worktrees` entries equal `git worktree remove` on a twin copy; folder removed; branch kept; the app falls back to the main checkout ("Deleted worktree w-a") | `worktree/results-worktree-remove.txt`, `wr-open-*` |
+| 3b | Delete another (not open) linked worktree, 2 runs | **passed 2/2** (same comparisons; the main checkout stays open) | `wr-other-*` |
+| 3c | Locked worktree | **passed**: its row offers only Unlock (no Delete); still listed and locked (CLI on the twin: "fatal: cannot remove a locked working tree") | `wr-locked-row.png` |
+| 3d | Dirty worktree | **passed (refused)**: dialog "w-dt has uncommitted changes … Git deletes only clean worktrees", Close only; worktree and its change intact (CLI: "contains modified or untracked files, use --force"). The dialog text is cut off at the right edge (N5) | `wr-dirty-dialog.png`, `m-wr.png` |
+| 3e | Core's new path on Linux: `.git/worktrees` made non-writable for the user (`chmod 555`) just before confirming, so `git worktree remove` deletes the folder and then fails on the entry ("error: failed to delete '.git/worktrees/w-d': Permission denied" on the CLI twin); released after ~1.5 s (1 run) and never released (1 run) | **ran; passes with a remainder (N6)**: both times the app reported "Deleted worktree …", Git no longer lists the worktree, the folder is gone and the branch kept; but an **empty** `.git/worktrees/<name>` directory stays behind in both runs (`git worktree prune -v --dry-run`: "Removing worktrees/w-d: gitdir file does not exist") | `worktree/m-wr.png`, `results-worktree-remove.txt` |
+| 4 | `tools/qa/linux/scale-fit.sh` at 2.0 (and 1.5, `Xft.dpi` 144, 1.0) | **passed**, unchanged: 2.0 `1 20 1918 1055`, extents 1, 1, 20, 5, frame on screen; 1.5 and `Xft.dpi` 144 `7 20 1905 1055`; 1.0 `326 155 1270 810`. 3 runs; in the first, the 1.0 measurement read `7 20 1270 703` right after mapping and lost the window id at 1 s before settling at `326 155 1270 810`; not reproduced in 2 repeats (most likely my script caught the previous instance's window being torn down) | `worktree/`, `scale/` |
+| 5 | macOS static verification on the release zip (never started on a Mac) | **passed**: hash in `SHA256SUMS` and the manifest; seal 213 resources, 19 nested Mach-O cdhashes, 212 symlinks, 0 problems; 20 Mach-O files arm64-only; Info.plist values as before | `macos/macos-static.txt` |
+
+**New findings on the release package.**
+
+**N5. The dirty-worktree refusal dialog cuts its text off at the right edge.** Severity: cosmetic. Reproduced 2/2.
+Steps: `git init w`, commit; `git worktree add ../w-dirty -b dirty`; `echo x >> ../w-dirty/a.txt`; launch on `w`;
+Ctrl+Shift+T; type `w-dirty`; hover the row; click its Delete action. Result: "Git deletes only clean worktrees.
+Commit, stash or discard the 1 c" — the rest of the line is clipped at the dialog's right padding, then
+"in /home/qa/wr/w-dirty first." on the next line. Expected: the sentence wraps. Evidence:
+`delta/worktree/wr-01-dirty-dialog.png`, `wr-dirty-dialog.png`.
+
+**N6. The new removal fallback leaves an empty `.git/worktrees/<name>` directory.** Severity: minor (Git does not
+list it and `git worktree prune` removes it).
+Reproduced 2/2 (released after 1.5 s and never released). Steps: `git init w`, commit, `git worktree add ../w-c -b c`;
+launch on `w`; Ctrl+Shift+T, type `w-c`, click Delete; just before clicking "Delete worktree" run
+`chmod 555 w/.git/worktrees` (optionally `chmod 755` 1.5 s later). Result: "Deleted worktree w-c"; `git worktree
+list` no longer shows it; `w/.git/worktrees/w-c` exists and is empty. Cause as far as visible: `git worktree remove`
+deleted the folder and the entry's files and failed only on the directory itself; with no `gitdir` file Git stops
+listing the entry at once, so the success condition ("Git no longer lists the worktree") holds before any prune runs.
+Expected: the entry is pruned (`git worktree prune` once the directory can be removed). On Linux this needs a
+permission problem on `.git/worktrees`; the Windows case (a reader holding a file) may leave a non-empty entry.
+Evidence: `delta/worktree/results-worktree-remove.txt` (NOTE lines), `m-wr.png`.
+
+---
+
 ## Confirmation run (final package), 2026-12-07
 
 Only the list below ran on the final package. The full re-check (defect re-checks with their original steps, every

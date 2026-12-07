@@ -1,5 +1,7 @@
 # Windows Git Worktree Client
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 ## First release
 
 Build a Windows 11 x64 desktop client in C# on .NET 10 LTS. Use WPF and its Fluent theme for the interface, AvalonEdit for read-only diffs, TextMateSharp for language grammars, and the installed Git for Windows for Git operations. Use a single window with a repository and worktree selector, a branch and sync command bar, Changes and History views, and a commit area. Keep file lists and history keyboard-accessible and virtualized.

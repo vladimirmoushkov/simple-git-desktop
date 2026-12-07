@@ -20,24 +20,24 @@ HOW TO RUN
    choose "More info" > "Run anyway".
 
 WHERE SETTINGS LIVE
-- %LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json
-- On the first start this version imports the settings of the previous
-  release (R32, %LOCALAPPDATA%\GitWorktreeClient\settings.json) once. It reads
-  that file and never writes it.
+- %LOCALAPPDATA%\SimpleGitDesktop\settings.json
+- On the first start without that file, this version imports older settings
+  once: those of the pre-release builds
+  (%LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json) or, if there are
+  none, those of the previous release, R32
+  (%LOCALAPPDATA%\GitWorktreeClient\settings.json). It only reads that file:
+  it never writes, moves or deletes it.
 - To use another settings file, set SIMPLE_GIT_DESKTOP_SETTINGS_PATH to its
   full path before starting the client.
 
 RUNNING NEXT TO R32
 R32 can stay where it is and can run at the same time as this version. Keep
-the two in different folders (both executables are called
-SimpleGitDesktop.exe). They use different settings files, so changes made in
-one do not affect the other after the one-time import.
+the two in different folders. They use different settings files, so changes
+made in one do not affect the other after the one-time import.
 
 UNINSTALL
 Installed with the .msi: Settings > Apps > Installed apps >
 Simple Git Desktop > Uninstall. From the .zip: delete the folder.
-To remove the settings too, delete
-%LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json (and settings.json only
-if you no longer use R32).
+To remove the settings too, delete the %LOCALAPPDATA%\SimpleGitDesktop folder.
 
 Licence (Apache-2.0) and third-party licences: licenses\ in this folder.

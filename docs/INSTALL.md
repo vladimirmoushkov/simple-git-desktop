@@ -111,10 +111,13 @@ shasum -a 256 --check --ignore-missing SHA256SUMS      # macOS
 
 | System | File |
 | --- | --- |
-| Windows | `%LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json` |
+| Windows | `%LOCALAPPDATA%\SimpleGitDesktop\settings.json` |
 | macOS | `~/Library/Application Support/SimpleGitDesktop/settings.json` |
 | Linux | `${XDG_CONFIG_HOME:-~/.config}/SimpleGitDesktop/settings.json` |
 
 To use a different file, set `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` to its full path before starting the app. Uninstalling never deletes settings; remove the file yourself if you want a clean slate.
 
-On Windows, the first start imports the settings of R32, the previous WPF release (`%LOCALAPPDATA%\GitWorktreeClient\settings.json`), once and read-only. Both versions can be installed side by side.
+When that file does not exist yet, the first start imports older settings once, read-only, and never changes the older file:
+
+- the settings of the pre-release builds, from the `GitWorktreeClient` folder next to `SimpleGitDesktop` (`desktop-settings.json` on Windows, `settings.json` on macOS and Linux);
+- otherwise, on Windows, the settings of R32, the previous WPF release (`%LOCALAPPDATA%\GitWorktreeClient\settings.json`). Both versions can be installed side by side.

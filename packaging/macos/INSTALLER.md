@@ -130,6 +130,8 @@ the first-start steps are in [docs/INSTALL.md](../../docs/INSTALL.md) and below)
 
 ## What was verified (0.33.0 zip `bb61f331…`, commit `7935f9f`)
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 - `GitWorktreeClient-0.33.0-osx-arm64.dmg`: 62,705,213 bytes (59.8 MiB, against 59.4 MiB for the zip, +0.6 %),
   SHA-256 `c17960cc35301ac4dbacd507c5b813cced0f61aa85fef919c028ab5aa0d83e0e`, volume UUID `8567495f5741e2ae`.
 - Reproducible: six builds through `macos.ps1` gave the same bytes (three with libdmg-hfsplus `38476dd`, three with

@@ -84,6 +84,8 @@ SHA256SUMS lists every package and installer in the version folder.
 
 ## Packages (0.33.0)
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 | Package | Size | Files | Unpacked | SHA-256 |
 | --- | ---: | ---: | ---: | --- |
 | `GitWorktreeClient-0.33.0-win-x64.zip` | 67.2 MB | 234 | 167.9 MB | `d8ba9c663562ef329f95523d464613a719ed61a2cb7f366e23e8577a2f7848fe` |
@@ -116,8 +118,8 @@ was built again from the published history (see the release notes).
 **Windows** (`SimpleGitDesktop-0.33.0-win-x64/`): the publish folder with `SimpleGitDesktop.exe` (app icon; product
 "Simple Git Desktop", file description "Simple Git Desktop", file version 0.33.0.0, product version
 `0.33.0+<commit>`), `licenses/` and `README.txt` (requirements: Windows 10/11 x64 and Git for Windows; how to run; the
-SmartScreen prompt for the unsigned executable; settings in `%LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json`
-with a one-time read-only import of R32's `settings.json`; R32 can stay installed and run at the same time).
+SmartScreen prompt for the unsigned executable; settings in `%LOCALAPPDATA%\SimpleGitDesktop\settings.json` with a
+one-time read-only import of the pre-release builds' or R32's settings; R32 can stay installed and run at the same time).
 
 **Linux** (`SimpleGitDesktop-0.33.0-linux-x64/`): `app/` (publish folder, `app/SimpleGitDesktop`),
 `simple-git-desktop` (launcher, works through symlinks), `share/applications/simple-git-desktop.desktop`,
@@ -142,8 +144,8 @@ place. `uninstall.sh` removes exactly the recorded paths and keeps the settings 
 exact first-run steps for an un-notarized download, settings location, and that this build was never started on a
 Mac). The bundle:
 
-- `Contents/Info.plist`: `CFBundleIdentifier` `io.github.vladimirmoushkov.simplegitdesktop` (a placeholder until there is
-  a publisher domain; `-BundleId` changes it), `CFBundleShortVersionString`/`CFBundleVersion` 0.33.0,
+- `Contents/Info.plist`: `CFBundleIdentifier` `io.github.vladimirmoushkov.simplegitdesktop` (reverse DNS of
+  the owner's GitHub Pages domain; `-BundleId` changes it), `CFBundleShortVersionString`/`CFBundleVersion` 0.33.0,
   `CFBundleExecutable` `SimpleGitDesktop`, `CFBundleIconFile`, `NSHighResolutionCapable` true,
   `LSMinimumSystemVersion` 14.0, `LSArchitecturePriority` arm64, no document or URL types; plus `Contents/PkgInfo`.
 - `Contents/Resources/SimpleGitDesktop.icns`, written by the build from the `.ico`'s PNG images (icp4, ic11, icp5,
@@ -233,6 +235,8 @@ afterwards, and they need `pwsh` and `git` on PATH. `test-linux.ps1` runs the Li
 with only the README's runtime packages plus test tools, then `install.sh`/`uninstall.sh` as an unprivileged user.
 
 ### Record
+
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
 
 The release packages (commit `7935f9f`) were tested by the QA runs, not by this record: the smoke tests, self-check
 loops and every workflow result for them are in the QA reports linked above. The record below is the packaging

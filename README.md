@@ -5,7 +5,7 @@
 <h1 align="center">Simple Git Desktop</h1>
 
 <p align="center">
-  A fast, focused desktop Git client for working in several checkouts of one repository at once.<br>
+  A desktop Git client inspired by the simplicity of GitHub Desktop, extended for engineers, and built native — no Electron, no bundled browser.<br>
   Windows · macOS · Linux
 </p>
 
@@ -22,6 +22,8 @@
 </picture>
 
 ## Why
+
+**Simple, for engineers, and native.** Simple Git Desktop takes its cue from [GitHub Desktop](https://github.com/desktop/desktop): one window, the change in front of you, and the next sync step on a single button. On top of that it gives engineers what they reach for every day: worktrees side by side, stashes, a diff that stays readable and fast on very large files, history search, squash, and per-repository sign-in. And it is a native app built with .NET and Avalonia rather than an Electron app: there is no bundled browser, each download is 55–70 MB with the runtime included, and the diff is drawn directly with Skia.
 
 [Git worktrees](https://git-scm.com/docs/git-worktree) let one repository keep several branches checked out side by side: a feature in one folder, a hotfix in another, a review in a third. Simple Git Desktop is built around that. The title bar holds three selectors — **repository → worktree → branch** — so moving between checkouts is one click, and everything below them is about the change in front of you: what is modified, what is staged, and what the diff says.
 
@@ -127,8 +129,12 @@ Read the [architecture decision](docs/ARCHITECTURE.md) for why Avalonia and the 
 
 ## Status
 
+Simple Git Desktop was called Git Worktree Client before 0.33.0.
+
 Version 0.33.0 is the first cross-platform release. Windows and Linux were tested on the packaged builds; **the macOS package was built and verified on Linux but has not been run on a Mac yet**. Real HTTPS, SSH and security-key sign-in were exercised only with simulated helpers. Known issues are listed in the [release notes](CHANGELOG.md). Reports from macOS users are especially welcome.
 
 ## License
 
 Simple Git Desktop is licensed under the [Apache License 2.0](LICENSE). It includes third-party components under their own licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+Simple Git Desktop is an independent project and is not affiliated with GitHub.

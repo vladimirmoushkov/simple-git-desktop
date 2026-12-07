@@ -1,5 +1,7 @@
 # R32 performance baseline
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 Measured 2026-12-05 against the unmodified R32 Windows package. All raw traces, per-set `results.json`/`results.md`, sampled profiles and logs are in `artifacts/perf/baseline-r32/` (git-ignored); `summary.md` there is the generated digest these tables come from.
 
 **Read this first: every run was disturbed.** Other jobs kept the machine at 95–100 % CPU for the whole session (run queue 25–106 at 20 logical processors). Processes outside the app's tree used a median 88–96 % of all logical processors during each set, and every one of the 149 baseline runs counts as disturbed (> 25 %). Starting any process took 0.8–1.7 s from a shell, against tens of milliseconds normally, which hits R32 directly because it starts Git child processes for many reads. Treat absolute numbers as an upper bound for this machine. Relative structure (where time goes, which paths are native vs Git CLI) is reliable. Re-run with `--max-load` on a quiet machine before comparing against a quiet-machine build.

@@ -1,5 +1,7 @@
 # Avalonia prototype: build and measurement report
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 The Avalonia 12.2.1 prototype is built, with a frontend-neutral Workspace layer and 18 tests. It was measured 10× per scenario on Windows (published win-x64 build) and on Linux (Docker/Xvfb), and head to head against R32 in interleaved pairs.
 
 **Verdict.** On Windows the prototype matches R32 at startup. It is faster than R32 at every interaction acknowledgement and first-content milestone except two: the first small diff at startup and the first diff lines after selecting a file inside a commit. Startup "usable" sits at the 2 s target and misses it at p95 under load (so does R32). Linux misses most targets, mainly because the Git fast paths in Core work only on Windows.

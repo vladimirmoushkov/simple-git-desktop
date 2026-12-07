@@ -2,7 +2,7 @@
 
 ## 0.33.0 — 2026-12-07
 
-The first cross-platform release. The Windows-only WPF client (R32) was ported to Avalonia 12, with its workflows moved into a UI-free library, and it now runs on Windows, macOS and Linux.
+The first cross-platform release, and the first under the name Simple Git Desktop: before this release the project was called Git Worktree Client. The Windows-only WPF client (R32) was ported to Avalonia 12, with its workflows moved into a UI-free library, and it now runs on Windows, macOS and Linux.
 
 ### Added
 
@@ -18,7 +18,7 @@ The first cross-platform release. The Windows-only WPF client (R32) was ported t
 ### Changed
 
 - Every Git read runs off the UI thread, the latest request wins, and caches are bounded. Measured against R32 on the packaged build, the first History row arrives in 33 ms instead of 163 ms (median), and a refresh with a diff open takes 37 ms instead of 510 ms. See [docs/perf/FINAL.md](docs/perf/FINAL.md).
-- Settings now live in a new file. On Windows the first start imports R32's settings once, read-only, so both versions can be installed side by side.
+- Settings now live in a `SimpleGitDesktop` folder. The first start imports older settings once, read-only: those of the pre-release builds, or on Windows R32's, so both versions can be installed side by side.
 
 ### Known issues
 
@@ -33,4 +33,4 @@ The first cross-platform release. The Windows-only WPF client (R32) was ported t
 
 ## R32
 
-The last Windows-only release, built with WPF. Its source is the first commit of this repository (tag `r32-baseline`), and `src/SimpleGit.R32` keeps it as the Windows reference.
+The last Windows-only release, built with WPF, when the project was called Git Worktree Client. Its source is the first commit of this repository (tag `r32-baseline`), and `src/SimpleGit.R32` keeps it as the Windows reference.

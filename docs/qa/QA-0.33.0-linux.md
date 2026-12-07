@@ -1,5 +1,7 @@
 # QA 0.33.0: Linux package
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 ## Release packages 7935f9f (the packages that ship), 2026-12-07
 
 **Which results come from which package.**

@@ -1,5 +1,7 @@
 # Core read and write layer: measurements and changes
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 Scope: `src/GitWorktreeClient.Core` (Git layer shared by the R32 WPF client and the new UI layer). Everything below was measured with `gwc-corebench` (in-process, `tools/GitWorktreeClient.CoreBench`) and verified against the Git command line by `tests/GitWorktreeClient.Core.Tests`.
 
 ## Conditions that apply to every number

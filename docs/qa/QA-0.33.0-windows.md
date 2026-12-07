@@ -1,5 +1,7 @@
 # QA report: Git Worktree Client 0.33.0, Windows package
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 Which package each section tested:
 
 | Section | Package SHA-256 | Commit |

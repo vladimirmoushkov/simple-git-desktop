@@ -1,5 +1,7 @@
 # GitWorktreeClient.App: parity inventory for the portable frontend
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 Paths are relative to `src/GitWorktreeClient.App/`. The `file:line` references point to the handler or method that implements each item. Some thresholds live in Core, and I checked those directly: remote rewrite allows at most 5 commits of divergence (`Core/GitRepository.Revisions.cs:7`), history pages hold 200 commits (`Core/GitRepository.cs:336`), and search semantics are at `Core/GitRepository.Settings.cs:105`.
 
 ---

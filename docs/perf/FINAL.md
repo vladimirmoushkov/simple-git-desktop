@@ -1,5 +1,7 @@
 # Final performance pass
 
+Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+
 Measured 2026-12-06 on branch `perf/final`, packaged configuration (self-contained, ReadyToRun composite), against
 the unmodified R32 package, in interleaved A-B-B-A pairs on the private-desktop runner.
 

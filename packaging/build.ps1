@@ -19,6 +19,15 @@
 
   Build the Windows package on Windows: icon and version resources are written into the apphost only there.
 
+  Then the installers, each from its portable package by packaging/installers/<os>.ps1 (skip them with -NoInstallers):
+
+    win-x64    GitWorktreeClient-<version>-win-x64.msi       per-user MSI (WiX 5; Windows only)
+    osx-arm64  GitWorktreeClient-<version>-osx-arm64.dmg     disk image (libdmg-hfsplus in Docker)
+    linux-x64  git-worktree-client_<version>_amd64.deb, git-worktree-client-<version>-1.x86_64.rpm,
+               git-worktree-client-<version>-1-x86_64.pkg.tar.zst   (nFPM in Docker)
+
+  SHA256SUMS lists every package and installer in the version folder.
+
 .EXAMPLE
   pwsh packaging/build.ps1                      # all three, version from the project file
   pwsh packaging/build.ps1 -Runtime linux-x64 -Version 0.33.1
@@ -31,6 +40,7 @@ param(
     [string] $BundleId = 'org.gitworktreeclient.GitWorktreeClient',
     [string] $PackagerImage = 'gwc-packager:1',
     [switch] $NoDocker,
+    [switch] $NoInstallers,
     [switch] $KeepStage
 )
 
@@ -271,8 +281,25 @@ foreach ($rid in $runtimes) {
 }
 if (-not $KeepStage -and (Test-Path (Join-Path $out '.stage'))) { Remove-Item -Recurse -Force (Join-Path $out '.stage') }
 
-# SHA256SUMS over every package in the version folder (sha256sum -c compatible).
-$sums = Get-ChildItem -LiteralPath $out -File | Where-Object { $_.Name -match '^GitWorktreeClient-.*\.(zip|tar\.gz)$' } | Sort-Object Name -CaseSensitive |
+# ---------------------------------------------------------------- installers
+# Each script checks its portable package against the manifest, builds, reads its output back and writes a sidecar
+# manifest. They run as separate processes so a failure stops the build with that script's own message.
+if (-not $NoInstallers) {
+    $pwsh = (Get-Process -Id $PID).Path
+    foreach ($item in $built) {
+        $installer = @{ 'win-x64' = 'windows.ps1'; 'osx-arm64' = 'macos.ps1'; 'linux-x64' = 'linux.ps1' }[$item.Runtime]
+        if ($item.Runtime -eq 'win-x64' -and -not $IsWindows) { Write-Warning '[win-x64] the MSI is built on Windows only: skipped'; continue }
+        Write-Host "[$($item.Runtime)] installer ($installer)"
+        & $pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot "installers/$installer") -Archive $item.Package -OutputDirectory $out
+        if ($LASTEXITCODE -ne 0) { throw "[$($item.Runtime)] installers/$installer failed with exit code $LASTEXITCODE" }
+    }
+}
+
+# SHA256SUMS over every package and installer in the version folder (sha256sum -c compatible). Test MSIs
+# (-TestVersion, "-test.msi") are never listed.
+$sums = Get-ChildItem -LiteralPath $out -File |
+    Where-Object { $_.Name -cmatch '^GitWorktreeClient-.*\.(zip|tar\.gz|msi|dmg)$' -or $_.Name -cmatch '^git-worktree-client[_-].*\.(deb|rpm|pkg\.tar\.zst)$' } |
+    Where-Object { $_.Name -notlike '*-test.msi' } | Sort-Object Name -CaseSensitive |
     ForEach-Object { "$(Get-Sha256 $_.FullName)  $($_.Name)" }
 [System.IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($sums -join "`n") + "`n"))
 $built | Format-Table Runtime, @{ n = 'Package'; e = { Split-Path $_.Package -Leaf } }, @{ n = 'MB'; e = { '{0:N1}' -f ($_.Size / 1MB) } }, Files, Sha256 -AutoSize | Out-String -Width 200 | Write-Host

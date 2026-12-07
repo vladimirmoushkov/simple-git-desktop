@@ -56,6 +56,32 @@ zip). Windows packages also record the version resources read back from the exec
 macOS the bundle identifier and the signature type. One file per line lets the shell smoke test read it without a
 JSON parser.
 
+## Installers
+
+After the portable packages, `build.ps1` builds an installer from each one (`-NoInstallers` skips them). Each
+script reads the portable package's manifest, checks the package against it, builds, reads its own output back, and
+writes a sidecar manifest. The installer holds exactly the portable package's application files, byte for byte.
+
+| Installer | Script | Tool | Notes |
+| --- | --- | --- | --- |
+| `GitWorktreeClient-<v>-win-x64.msi` | `packaging/installers/windows.ps1` | WiX Toolset 5.0.2 (repo-local .NET tool, `.config/dotnet-tools.json`) | [packaging/windows/INSTALLER.md](../packaging/windows/INSTALLER.md) |
+| `GitWorktreeClient-<v>-osx-arm64.dmg` | `packaging/installers/macos.ps1` | libdmg-hfsplus in the `gwc-dmg:1` image | [packaging/macos/INSTALLER.md](../packaging/macos/INSTALLER.md) |
+| `git-worktree-client_<v>_amd64.deb`, `git-worktree-client-<v>-1.x86_64.rpm`, `git-worktree-client-<v>-1-x86_64.pkg.tar.zst` | `packaging/installers/linux.ps1` | nFPM 2.49.0 in the `gwc-nfpm:1` image | [packaging/linux/INSTALLER.md](../packaging/linux/INSTALLER.md) |
+
+- **Windows:** per-user, into `%LOCALAPPDATA%\Programs\Git Worktree Client`, no elevation; Start menu entry;
+  upgrades in place (fixed UpgradeCode), refuses downgrades. ICE validation runs on every build, and an
+  administrative unpack (`msiexec /a`, which installs nothing) is compared file by file with the zip. Product code,
+  package code and timestamps are derived from the inputs, so the same zip gives the same MSI bytes. WiX 5 is used
+  because it is MS-RL with no other terms; WiX 6 and 7 add a maintenance fee for some users.
+- **macOS:** a compressed (UDZO) HFS+ image with the signed app exactly as in the zip, an Applications link and a
+  window layout, built without mounting anything; a second container reads it back with other tools (dmg2img,
+  fsck.hfsplus, 7-Zip) and checks every entry and the app's signature.
+- **Linux:** `/opt/git-worktree-client` with `/usr/bin/git-worktree-client`, the menu entry, icons, a man page and
+  the licences; dependencies are declared per format (Git 2.36 or later). `packaging/test-linux-packages.ps1`
+  installs, checks, starts, reinstalls and removes each package in clean containers of ten distributions.
+
+SHA256SUMS lists every package and installer in the version folder.
+
 ## Packages (0.33.0)
 
 | Package | Size | Files | Unpacked | SHA-256 |

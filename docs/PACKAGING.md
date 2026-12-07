@@ -108,6 +108,11 @@ first two, and each later round re-ran the smoke test, the self-check and the ch
 
 The QA reports say which result came from which build: [Windows](qa/QA-0.33.0-windows.md), [Linux and macOS](qa/QA-0.33.0-linux.md).
 
+**Commit IDs.** Before publication the history was rewritten to replace the author address and the names of other
+projects in test data and notes. The commit IDs quoted in these documents were mapped to the published history. The
+builds above were made before that, so their `README.txt` and manifests show the earlier IDs. The published release
+was built again from the published history (see the release notes).
+
 **Windows** (`GitWorktreeClient-0.33.0-win-x64/`): the publish folder with `GitWorktreeClient.exe` (app icon; product
 "Git Worktree Client", file description "Git Worktree Client", file version 0.33.0.0, product version
 `0.33.0+<commit>`), `licenses/` and `README.txt` (requirements: Windows 10/11 x64 and Git for Windows; how to run; the

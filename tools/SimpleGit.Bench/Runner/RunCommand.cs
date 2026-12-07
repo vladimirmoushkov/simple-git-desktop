@@ -14,6 +14,10 @@ namespace SimpleGit.Bench.Runner;
 /// </summary>
 internal static class RunCommand
 {
+    // R32, the real WPF build the baseline runs, still has the old names: its own settings variable and assemblies.
+    private const string R32SettingsVariable = "GIT_WORKTREE_CLIENT_SETTINGS_PATH";
+    private static readonly string[] R32Assemblies = ["GitWorktreeClient.dll", "GitWorktreeClient.Core.dll"];
+
     private sealed record Variant(string Key, string Label, string Target, string? Hook, string OutDir, JsonObject Meta);
 
     public static int Execute(Options o)
@@ -157,7 +161,9 @@ internal static class RunCommand
             environment.Remove(key);
         if (hook != null)
             environment["DOTNET_STARTUP_HOOKS"] = hook;
+        // Each target reads only its own variable: Simple Git Desktop's, or R32's.
         environment["SIMPLE_GIT_DESKTOP_SETTINGS_PATH"] = settings;
+        environment[R32SettingsVariable] = settings;
         environment["SIMPLE_GIT_DESKTOP_BENCH_TRACE"] = trace;
         environment["SIMPLE_GIT_DESKTOP_BENCH_SCENARIO"] = scenario;
         environment["SIMPLE_GIT_DESKTOP_BENCH_OPTIONS"] = JsonSerializer.Serialize(options);
@@ -367,7 +373,7 @@ internal static class RunCommand
     {
         var dir = Path.GetDirectoryName(target)!;
         var result = new JsonObject();
-        foreach (var name in new[] { "GitWorktreeClient.dll", "GitWorktreeClient.Core.dll", "LibGit2Sharp.dll" })
+        foreach (var name in new[] { "SimpleGit.Desktop.dll", "SimpleGit.Core.dll" }.Concat(R32Assemblies).Append("LibGit2Sharp.dll"))
         {
             var path = Path.Combine(dir, name);
             if (File.Exists(path))

@@ -204,8 +204,10 @@ internal sealed partial class Operations : IDisposable
     private static string Text(object value)
     {
         var text = Canon(value);
-        // Records from the two assemblies print the same; drop type-identity noise.
-        text = text.Replace("SimpleGit.Core.Baseline", "SimpleGit.Core");
+        // Records from the two assemblies print the same; drop type-identity noise (assembly and namespace: R32's Core
+        // keeps its old namespace).
+        const string R32Namespace = "GitWorktreeClient.Core";
+        text = text.Replace("SimpleGit.Core.Baseline", "SimpleGit.Core").Replace(R32Namespace, "SimpleGit.Core");
         return text.Length <= 200 ? text : $"{text.Length} chars {System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16]}";
     }
 

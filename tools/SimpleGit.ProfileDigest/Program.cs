@@ -72,7 +72,7 @@ foreach (var dir in dirs)
             backgroundFrames[label] = bg = new();
         foreach (var sample in background.Where(s => s.Utc >= start && s.Utc < end))
         {
-            var key = sample.Frames.FirstOrDefault(f => f.StartsWith("GitWorktreeClient.", StringComparison.Ordinal) && !f.Contains("WpfProbe"))
+            var key = sample.Frames.FirstOrDefault(f => IsAppFrame(f) && !f.Contains("WpfProbe"))
                       ?? sample.Frames.FirstOrDefault(f => f.StartsWith("LibGit2Sharp.", StringComparison.Ordinal));
             if (key == null)
                 continue;
@@ -269,7 +269,7 @@ static string Classify(List<string> frames)
     if (Has("Window.Show") || Has("Window.ShowHelper") || Has("Window.CreateSourceWindow"))
         return "window creation and show";
     // Outermost app frame below App.Main (frames are leaf-first).
-    var app = frames.LastOrDefault(f => f.StartsWith("GitWorktreeClient.", StringComparison.Ordinal) && !f.StartsWith("SimpleGit.WpfProbe", StringComparison.Ordinal) &&
+    var app = frames.LastOrDefault(f => IsAppFrame(f) && !f.StartsWith("SimpleGit.WpfProbe", StringComparison.Ordinal) &&
                                         !f.StartsWith("GitWorktreeClient.App.App.Main", StringComparison.Ordinal));
     if (frames.Any(f => f.StartsWith("SimpleGit.WpfProbe", StringComparison.Ordinal)) && app == null)
         return "benchmark probe";
@@ -282,6 +282,13 @@ static string Classify(List<string> frames)
     if (!Has("Application.Run") && !Has("Main"))
         return "runtime start before Main";
     return "other: " + Shorten(frames.LastOrDefault(f => !f.StartsWith('?') && !f.Contains("Main")) ?? frames[0]);
+}
+
+// App code: Simple Git Desktop's namespaces (SimpleGit.*), or R32's when the profile is of the real WPF build, which keeps the old ones.
+static bool IsAppFrame(string frame)
+{
+    const string R32Namespace = "GitWorktreeClient.";
+    return frame.StartsWith("SimpleGit.", StringComparison.Ordinal) || frame.StartsWith(R32Namespace, StringComparison.Ordinal);
 }
 
 static bool Interesting(string frame) =>

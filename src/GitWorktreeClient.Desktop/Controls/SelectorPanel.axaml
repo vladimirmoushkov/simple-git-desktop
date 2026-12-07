@@ -47,7 +47,9 @@
           <DataTemplate x:DataType="sel:SelectorItem">
             <Grid ColumnDefinitions="*,Auto" Margin="0,5,0,6" ToolTip.Tip="{Binding Tooltip}">
               <StackPanel Spacing="2">
-                <StackPanel Orientation="Horizontal" Spacing="8">
+                <!-- Title, detail and tags share the width the row actions leave: the longest text trims first, so a
+                     long name never runs under the actions when they appear on hover. -->
+                <gwc:ShrinkPanel Spacing="8" MinItemWidth="48" HorizontalAlignment="Left">
                   <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="260"
                              Classes.muted="{Binding !IsEnabled}" />
                   <TextBlock Text="{Binding Detail}" Classes="muted" IsVisible="{Binding HasDetail}" TextTrimming="CharacterEllipsis" MaxWidth="200" />
@@ -61,7 +63,7 @@
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
-                </StackPanel>
+                </gwc:ShrinkPanel>
                 <TextBlock Text="{Binding Subtitle}" Classes="caption" IsVisible="{Binding HasSubtitle}" TextTrimming="{x:Static TextTrimming.PrefixCharacterEllipsis}" />
               </StackPanel>
               <!-- Row actions: visible on hover and keyboard focus -->

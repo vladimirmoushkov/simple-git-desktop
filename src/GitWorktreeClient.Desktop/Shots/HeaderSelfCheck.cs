@@ -199,6 +199,8 @@ internal static class HeaderSelfCheck
         Check("back in a checkout the Changes tab is enabled again", window.ChangesTab.IsEnabled &&
             ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)");
 
+        LongNamesTrimBeforeRowActions(fixture, window);
+
         SmallScreen(window);
 
         Measure(window, fixture);
@@ -289,6 +291,46 @@ internal static class HeaderSelfCheck
     {
         var sorted = values.OrderBy(value => value).ToArray();
         return sorted.Length % 2 == 1 ? sorted[sorted.Length / 2] : (sorted[sorted.Length / 2 - 1] + sorted[sorted.Length / 2]) / 2;
+    }
+
+    /// <summary>
+    /// A long worktree name trims before the row actions (QA Linux N7: the Lock, Move and Delete buttons that appear on
+    /// hover were drawn over the branch label and the end of the path).
+    /// </summary>
+    private static void LongNamesTrimBeforeRowActions(HeaderFixture fixture, MainWindow window)
+    {
+        const string branch = "long/branch-name-for-the-row";
+        var path = Path.Combine(Path.GetDirectoryName(fixture.Redirects)!, "orchard-worktree-with-a-rather-long-name");
+        fixture.Git(fixture.Main, "worktree", "add", "--quiet", "-b", branch, path);
+        var flyout = window.TitleBar.WorktreeFlyout!;
+        var selector = window.Shell.Title.Worktrees;
+        Press(window, Key.T, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Pump(() => flyout.IsOpen && selector.VisibleItems.Any(candidate => candidate.Title == Path.GetFileName(path)), 10_000);
+        var item = selector.VisibleItems.FirstOrDefault(candidate => candidate.Title == Path.GetFileName(path));
+        var rows = flyout.Panel.FindControl<ListBox>("Rows");
+        if (item != null && rows != null)
+        {
+            // The highlighted row shows its actions, as a hovered one does.
+            ((ISelector)selector).Highlighted = item;
+            Pump(() => rows.ContainerFromItem(item) is ListBoxItem { IsSelected: true }, 2_000);
+            Pump(() => false, 100);
+        }
+        var row = item == null ? null : rows?.ContainerFromItem(item);
+        var actions = row?.GetVisualDescendants().OfType<Button>()
+            .Where(button => button.Classes.Contains("row-actions") && button.IsEffectivelyVisible).ToList() ?? [];
+        var texts = row?.GetVisualDescendants().OfType<TextBlock>()
+            .Where(text => text.IsEffectivelyVisible && text.FindAncestorOfType<Button>() == null).ToList() ?? [];
+        double Left(Visual visual) => visual.TranslatePoint(default, row!)?.X ?? 0;
+        var actionsLeft = actions.Count > 0 ? actions.Min(Left) : 0;
+        var textRight = texts.Count > 0 ? texts.Max(text => Left(text) + text.Bounds.Width) : double.MaxValue;
+        var clear = actions.Count > 0 && textRight <= actionsLeft + 0.5;
+        if (!clear)
+            Console.WriteLine($"      {actions.Count} row actions from x {actionsLeft:0.#}; text reaches x {textRight:0.#}");
+        Check("a long worktree name trims before the row actions", clear);
+        Press(window, Key.Escape);
+        Pump(() => !flyout.IsOpen, 2_000);
+        fixture.Git(fixture.Main, "worktree", "remove", "--force", path);
+        fixture.Git(fixture.Main, "branch", "-D", branch);
     }
 
     private static List<Button> PopupButtons(MainWindow window) =>

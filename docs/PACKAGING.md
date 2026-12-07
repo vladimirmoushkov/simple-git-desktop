@@ -82,9 +82,28 @@ writes a sidecar manifest. The installer holds exactly the portable package's ap
 
 SHA256SUMS lists every package and installer in the version folder.
 
-## Packages (0.33.0)
+## Published release (0.33.0)
+
+The files on the GitHub release `v0.33.0`, built by `packaging/build.ps1` from commit `2b3718e` (the tag) on Windows 11
+with Docker. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite. The Files column counts the files and links each package holds or installs.
+
+| File | Size | Files | SHA-256 |
+| --- | ---: | ---: | --- |
+| `SimpleGitDesktop-0.33.0-win-x64.msi` | 54.5 MB | 238 | `0c32c1e9dfd4f10f752d634795e5747e67a08e6bef771a759c7f7e9cf126600a` |
+| `SimpleGitDesktop-0.33.0-win-x64.zip` | 67.5 MB | 238 | `2e78831988c62d41a7bf039ae62cbe415ed2bcfef85ec2fed189d88d1a10bb50` |
+| `SimpleGitDesktop-0.33.0-osx-arm64.dmg` | 59.9 MB | 455 | `ac4c604951ce940cd45743b18e9f3dae9830280d6ba242e71a4813a2332cffb4` |
+| `SimpleGitDesktop-0.33.0-osx-arm64.zip` | 59.6 MB | 453 | `f96f8d7b194a15e265c9cb81c2e1ea6a141a81fa7dd241f13da32956cb55bc78` |
+| `SimpleGitDesktop-0.33.0-linux-x64.tar.gz` | 65.7 MB | 248 | `84e6a9a32eee655cf35d8e684f0c2f11b1db0cabd0dd364620d8736c788d6030` |
+| `simple-git-desktop_0.33.0_amd64.deb` | 57.5 MB | 249 | `e7e659da631d55820b56ba66549d4061028001e0653b56381b4d8dad28e59215` |
+| `simple-git-desktop-0.33.0-1.x86_64.rpm` | 57.5 MB | 252 | `b6b1540cd89b1e1434a277dc09f747368f659f7d6dac4b18397bcdb747bb854a` |
+| `simple-git-desktop-0.33.0-1-x86_64.pkg.tar.zst` | 50.9 MB | 252 | `544f44b8cd4c313a752605696e2e59d0c66cf1a27265b6d39bd9c3c03ebab55b` |
+
+The release QA tested these exact files: [docs/qa/QA-0.33.0-release.md](qa/QA-0.33.0-release.md).
+
+## Builds before publication (0.33.0)
 
 Written before the project was renamed from Git Worktree Client to Simple Git Desktop; names are as they were then.
+These builds were never published; the release above replaced them.
 
 | Package | Size | Files | Unpacked | SHA-256 |
 | --- | ---: | ---: | ---: | --- |
@@ -92,7 +111,7 @@ Written before the project was renamed from Git Worktree Client to Simple Git De
 | `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | 65.5 MB | 244 | 164.7 MB | `fc82f24cc8bf8a76c6c509ea56fee9bf6ac1b7c53233723565d3548663331256` |
 | `GitWorktreeClient-0.33.0-osx-arm64.zip` | 59.4 MB | 449 entries | 176.9 MB | `bb61f3311b3cf4b4109fc115343e5a73ea783fb7350c98c366dd64638a4f6fde` |
 
-Release packages, built from commit `7935f9f` into `artifacts/packages/0.33.0/`. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
+Release candidate, built from commit `7935f9f`. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
 
 Earlier builds of 0.33.0 that QA tested are kept beside them for comparison:
 
@@ -103,7 +122,7 @@ Earlier builds of 0.33.0 that QA tested are kept beside them for comparison:
 | `artifacts/packages/0.33.0-confirmed/` | `3fabaf0` | QA confirmation run (short list) |
 | `artifacts/packages/0.33.0-delta/` | `de37dc0` | QA delta check (short list) |
 | `artifacts/packages/0.33.0-final-check/` | `c286209` | QA final check (short list) |
-| `artifacts/packages/0.33.0/` | `7935f9f` | QA release check (short list); the release |
+| `artifacts/packages/0.33.0/` | `7935f9f` | QA release check (short list); the last candidate before the rename |
 
 The application changed between these builds only by the fixes each QA round asked for; the full matrix ran on the
 first two, and each later round re-ran the smoke test, the self-check and the checks its fixes touch.

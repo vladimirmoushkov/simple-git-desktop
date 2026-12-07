@@ -52,6 +52,23 @@ be checked out again in a new worktree, and `git worktree prune` removes it). Re
 - Under the heavy load I cannot tell whether the two clean exact-1 s runs went through the new path or Git simply started
   after the handle was closed.
 
+**N3. The held-file fallback in this build also removes other worktrees' entries whose folder is missing.** Severity:
+wrong result (a Missing worktree, e.g. on a disconnected drive, loses its registration; its files stay, but the folder is
+no longer a working checkout when it comes back). Reproduced 2 of 2 on `5b61ed01…`.
+- Steps: in the same disposable repository add a worktree `missing-N` and move its folder elsewhere (the app shows it
+  as "Missing", `git worktree list --porcelain` marks it `prunable`); add `hold-X`; open `hold-X` in the app, Delete
+  it, and hold `.git\worktrees\hold-X\HEAD` open for 10 s as for N2.
+- What happens: "Deleted worktree hold-X"; `missing-N` disappears from `git worktree list` and from the flyout, its
+  `.git/worktrees/missing-N` is deleted; in the moved folder `git status` now fails with "fatal: not a git repository:
+  …/.git/worktrees/missing-N". The locked worktree in the same repository survived. `hold-X`'s own entry stayed
+  behind (N2).
+- Control runs: a deletion without a held file (`plain-a`) and one with a 1 s hold that ended clean (`hold-a`) left
+  `missing-1` listed; the 10 s hold (`hold-b`, `hold-d`) removed it each time (`missing-1`, then a new `missing-2`). A 2 s
+  hold (`hold-c`) ran after `missing-1` was already gone and left its own entry (N2).
+- Expected: deleting one worktree never touches another worktree's registration. (The team lead's replacement deletes
+  only the removed worktree's own `worktrees/<id>` and never runs `prune`.)
+- Evidence: `r4/missing/runs-*.json`, `r4/missing/flyout-missing-0.png`.
+
 ---
 
 ## Confirmation run (final package)

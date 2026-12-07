@@ -119,6 +119,9 @@
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Bottom">
               <Button Name="CancelButton" Content="{Binding CancelText}" IsVisible="{Binding HasCancel}" MinWidth="80"
                       Command="{Binding Cancel}" />
+              <!-- A second way to go on ("Bring changes"), never the default -->
+              <Button Name="SecondaryButton" Content="{Binding SecondaryText}" IsVisible="{Binding HasSecondary}" MinWidth="80"
+                      Command="{Binding AcceptSecondary}" IsEnabled="{Binding !IsBusy}" />
               <Button Name="PrimaryButton" Content="{Binding PrimaryText}" MinWidth="80" Command="{Binding Accept}"
                       IsEnabled="{Binding CanAccept}" Classes.primary="{Binding !IsDestructive}" Classes.danger="{Binding IsDestructive}" />
             </StackPanel>

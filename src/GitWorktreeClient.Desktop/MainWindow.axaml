@@ -32,6 +32,8 @@
     <Panel Name="ComparisonHost" Grid.Row="2" Grid.Column="2">
       <views:ComparisonPane Name="ChangesComparison" />
       <views:ComparisonPane Name="HistoryComparison" IsVisible="False" />
+      <!-- The open stash's file (the stash pane replaces the Changes lists inside the Changes tab) -->
+      <views:ComparisonPane Name="StashComparison" IsVisible="False" />
     </Panel>
 
     <views:WelcomeView Name="Welcome" Grid.Row="2" Grid.ColumnSpan="3" IsVisible="{Binding ShowWelcome}" />

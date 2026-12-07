@@ -28,7 +28,8 @@ namespace GitWorktreeClient.Desktop.Shots;
 /// <item>at 1270×810 and at the minimum size, scale 1.0 and 1.5: each selector flyout open, the sync menu, the status
 /// row busy and with an error, a confirmation dialog, the form dialog base, a message with details, and the welcome
 /// state;</item>
-/// <item>an icon contact sheet.</item>
+/// <item>an icon contact sheet;</item>
+/// <item>the stash states (<see cref="StashShots"/>) on a disposable fixture.</item>
 /// </list>
 /// Settings go to a throwaway file, so the user's settings are never read or written.
 /// </summary>
@@ -88,6 +89,8 @@ internal static class ShotRunner
                 }
                 written += WriteIconSheet(directory, theme);
             }
+            // The stash row, list, a stash, and the stash, switch and delete dialogs (their own disposable fixture).
+            written += StashShots.Render(directory);
         }
         finally
         {

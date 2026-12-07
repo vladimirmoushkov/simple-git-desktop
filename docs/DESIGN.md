@@ -24,7 +24,7 @@ This is the design for the portable frontend. It keeps the R32 layout: a dark ti
 
 ## Tokens
 
-Colors live in `design/palette.json` and are generated into `src/GitWorktreeClient.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 100 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
+Colors live in `design/palette.json` and are generated into `src/GitWorktreeClient.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 104 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
 
 | Level | Role | Light | Dark |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ Colors live in `design/palette.json` and are generated into `src/GitWorktreeClie
 | 3 | Lists and bands (`PanelBg`, `PanelAltBg`) | `#F3F5F9`, `#E9EDF4` | `#1B1F2A`, `#222734` |
 | 3 | Comparison (`SurfaceBg`) | `#FFFFFF` | `#161922` |
 
-Indigo (`Accent`) is used only for the primary action, selection, focus and links. Green and red are reserved for additions and removals. Amber, blue and orange appear only as file status letters.
+Indigo (`Accent`) is used only for the primary action, selection, focus and links, and for the one reminder that work waits on the current branch (stashes made on it). Green and red are reserved for additions and removals. Amber, blue and orange appear only as file status letters.
 
 - Type: Inter for the interface at 13 px, 12 px for secondary text, 11 px for captions. JetBrains Mono for code at 12.5 px with a 20 px line. Both fonts ship with the app so metrics match on every OS.
 - Spacing steps: 4, 8, 12, 16 px. Rows: 26 px for files, 44 px for commits. Controls: 28 px in panels, 30 px in the title.
@@ -73,7 +73,10 @@ Left: the checkout path while idle. During work it shows a spinner, the operatio
 ### Sidebar, level 3
 
 - Tabs: Changes with a count, and History. Text tabs with an accent underline, 32 px. Refresh sits at the right of the tab row for both tabs.
-- Changes: `Unstaged` and `Staged` section headers at 28 px with a count. The header shows Stage all or Unstage all, and a menu with Select all, Clear selection and Invert selection. Each row shows a stage or unstage button on hover and focus. Multi-select, the context menu with exact counts, and keyboard staging stay.
+- Changes: `Unstaged` and `Staged` section headers at 28 px with a count. The header shows Stage all or Unstage all, and a menu with Select all, Clear selection and Invert selection; the Unstaged menu (tooltip "More") adds Stash changes… after a separator. Each row shows a stage or unstage button on hover and focus. Multi-select, the context menu with exact counts, and keyboard staging stay.
+- Stashes belong to the repository, so every worktree shows the same list and each stash names the branch it was made on. The list is read when a checkout opens and on every refresh (F5, returning to the window, after each write), behind a file stamp of the stash reference and its log, so a stash made in another worktree or a terminal appears when you return to the window or refresh. While the repository has any, a quiet 32 px row sits between the lists and the composer, also over "No changes": the archive icon, "Stashes" with a count, "2 from this branch" in `Accent` before the chevron when stashes were made on the current branch (the reminder after switching back; nothing is applied by itself), and a chevron. It is in the tab order; Enter, Space or a click open the stash list in place of the lists and the composer, under the tabs.
+- Stash list: a 36 px header with Back ("Back to Changes"), "Stashes" with its count and Stash changes… at the right. Rows use the commit row: the message ("Work in progress" for Git's automatic one), then the branch icon, the branch (in `Accent` for the current branch) and the relative date in a muted caption; newest first. Arrows move, Enter or a click opens, Esc, Backspace or Alt+Left go back and focus returns to the row it came from. The comparison says "Open a stash to see its changes". When the last stash goes, the tab returns to Changes.
+- A stash: a 48 px header with Back ("Back to stashes"), the message trimmed at the end, and "branch · relative date · stash@{n}" under it; a 40 px action bar with Apply (primary), Delete (quiet, trash icon) and a menu with Apply and delete; then its files as Changes rows without stage buttons (untracked files are Added), the first selected, and the selected file's read-only comparison. Apply returns to Changes, where the applied files show, with "Applied “message”" (or "Applied with conflicts in 2 files · the stash is kept", with "(staged state not restored)" when Git could not stage them again). Delete confirms ("Delete this stash?", Cancel is the default) and returns to the list. Stash, apply and delete are disabled during a merge, rebase, cherry-pick or revert and in a bare repository, with the reason in the tooltip.
 - Composer: message field with the expand button inside its top-right corner, 8 px text padding. Below it the identity chip on the left and the Commit button on the right. The unpushed-commit strip under it uses normal text colors and has Undo at its right.
 - History: search field with a search icon and a clear button. Commit rows have the subject on the first line and the short ID, author and relative date on the second. The footer shows the range and the page buttons together. The changed-files pane below has the commit subject, a copy-ID button, the filter field, and the parent picker for merges.
 
@@ -86,7 +89,10 @@ Left: the checkout path while idle. During work it shows a spinner, the operatio
 
 ### Dialogs
 
-In-window, centered over a scrim. The title and subtitle stay fixed while the body scrolls, and a hairline appears under them once the body has scrolled. The footer holds Cancel and one primary action at the right. A destructive action is red and never the default.
+In-window, centered over a scrim. The title and subtitle stay fixed while the body scrolls, and a hairline appears under them once the body has scrolled. The footer holds Cancel and one primary action at the right. A destructive action is red and never the default. A dialog may offer a second way to go on between Cancel and the primary action; it is never the default.
+
+- Stash changes: "3 changed files on main", an optional message ("Describe the work in progress") and Include untracked files, ticked. Primary: Stash.
+- Switching to a branch with uncommitted changes (untracked files count): "Switch to feature/x with uncommitted changes?" names the files and the current branch. Stash and switch (primary, the default) stashes everything as "Before switching to feature/x" and switches; Bring changes switches with them; Cancel. When Git refuses to bring them (files would be overwritten) its files are listed with the offer to stash and switch. A new branch keeps the changes without asking.
 
 ## Flyout for repository, worktree and branch
 

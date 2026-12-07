@@ -364,6 +364,9 @@ internal static class ChangesSelfCheck
             Check("with a clean index the changes return to Unstaged", changes.Staged.Count == 0 && changes.Unstaged.Count > 0 &&
                 shell.Operations.Notice == "Commit undone · changes unstaged");
 
+            // Stashes: the row, the list and a stash with the keyboard, stash, apply, apply and delete, delete, a conflict.
+            StashSelfCheck.Changes(window, Check);
+
             Conflicts(window);
 
             window.Close();

@@ -11,7 +11,7 @@ namespace GitWorktreeClient.Desktop.Shots;
 /// up once per process); non-zero when any area fails.</item>
 /// </list>
 /// Areas: <c>shell</c> (the default), <c>header</c>, <c>changes</c>, <c>settings</c>, <c>history</c> (<c>--large
-/// &lt;checkout&gt;</c> adds its large read-only cases). Header, settings and history build their own
+/// &lt;checkout&gt;</c> adds its large read-only cases), and for shots only <c>stash</c>. Header, settings and history build their own
 /// fixtures; shell and changes use <c>--repo</c> or, without it, a disposable fixture made by
 /// <c>Shots/New-ChangesFixture.ps1</c> under %TEMP% with a private global Git configuration (removed afterwards).
 /// Nothing is shown on the desktop.
@@ -27,6 +27,8 @@ internal static class AreaRunner
         "changes" => WithFixture(repository, "changes", repo => ChangesShots.Run(directory, repo)),
         "settings" => SettingsShots.Run(directory),
         "history" => HistoryShots.Run(directory, large),
+        // Shots only: the stash states on their own disposable fixture (the changes and header checks cover stashes).
+        "stash" => StashShots.Run(directory),
         var unknown => Unknown(unknown)
     };
 

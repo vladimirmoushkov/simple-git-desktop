@@ -79,6 +79,7 @@ ICONS = {
     "Changes": "file-diff",
     "Link": "link",
     "Pin": "pin",
+    "Archive": "archive",
 }
 
 def fetch(name: str) -> str:

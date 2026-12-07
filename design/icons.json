@@ -64,6 +64,7 @@
     "Unstage": "minus",
     "Changes": "file-diff",
     "Link": "link",
-    "Pin": "pin"
+    "Pin": "pin",
+    "Archive": "archive"
   }
 }

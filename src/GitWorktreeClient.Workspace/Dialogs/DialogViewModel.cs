@@ -18,6 +18,7 @@ public abstract class DialogViewModel : ObservableObject
     private string? _subtitle;
     private string _primaryText = "OK";
     private string? _cancelText = "Cancel";
+    private string? _secondaryText;
     private bool _isDestructive;
     private bool _isBusy;
     private string? _error;
@@ -41,6 +42,17 @@ public abstract class DialogViewModel : ObservableObject
     public string? CancelText { get => _cancelText; set { if (Set(ref _cancelText, value)) Raise(nameof(HasCancel)); } }
 
     public bool HasCancel => _cancelText != null;
+
+    /// <summary>
+    /// A second way to go on, beside the primary action (between Cancel and it); null for none. Choosing it closes the
+    /// dialog as accepted with <see cref="ChoseSecondary"/> set. It is never the default.
+    /// </summary>
+    public string? SecondaryText { get => _secondaryText; set { if (Set(ref _secondaryText, value)) Raise(nameof(HasSecondary)); } }
+
+    public bool HasSecondary => _secondaryText != null;
+
+    /// <summary>The dialog was closed with the secondary action.</summary>
+    public bool ChoseSecondary { get; private set; }
 
     /// <summary>
     /// The primary action destroys something: it is styled as danger, it is never the default (Enter cancels) and
@@ -118,6 +130,15 @@ public abstract class DialogViewModel : ObservableObject
     }
 
     public void Accept() => _ = AcceptAsync();
+
+    /// <summary>Closes the dialog with the secondary action (accepted, <see cref="ChoseSecondary"/> set).</summary>
+    public void AcceptSecondary()
+    {
+        if (IsClosed || _isBusy || !HasSecondary)
+            return;
+        ChoseSecondary = true;
+        Close(true);
+    }
 
     public void Cancel()
     {

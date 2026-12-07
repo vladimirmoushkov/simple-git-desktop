@@ -96,10 +96,11 @@ public abstract class DialogViewModel : ObservableObject
     public bool IsLoading { get => _isLoading; private set => Set(ref _isLoading, value); }
 
     /// <summary>
-    /// A muted footer line while that read runs ("Reading branches…"). It appears only once the read has taken
-    /// <see cref="Operations.OperationTracker.ProgressDelay"/>, so a quick read never flashes; null otherwise.
+    /// A muted footer line about data loading behind the dialog: while a read runs ("Reading branches…"), only once it
+    /// has taken <see cref="Operations.OperationTracker.ProgressDelay"/> so a quick read never flashes; or a note the
+    /// dialog sets when the data arrived ("Full messages loaded; your edits are kept."). Null otherwise.
     /// </summary>
-    public string? LoadingText { get => _loadingText; private set { if (Set(ref _loadingText, value)) Raise(nameof(HasLoadingText)); } }
+    public string? LoadingText { get => _loadingText; protected set { if (Set(ref _loadingText, value)) Raise(nameof(HasLoadingText)); } }
 
     public bool HasLoadingText => !string.IsNullOrEmpty(_loadingText);
 
@@ -147,7 +148,8 @@ public abstract class DialogViewModel : ObservableObject
             var succeeded = false;
             try
             {
-                result = await read(ticket.Token).ConfigureAwait(false);
+                // Closing the dialog cancels on the UI thread; Core's cancellation work (stopping Git) runs on a worker.
+                result = await read(Workflow.OffUiCancellation.From(ticket.Token)).ConfigureAwait(false);
                 succeeded = true;
             }
             catch (OperationCanceledException) when (ticket.Token.IsCancellationRequested) { }

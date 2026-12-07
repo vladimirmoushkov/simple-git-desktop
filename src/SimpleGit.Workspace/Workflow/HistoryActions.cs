@@ -208,17 +208,18 @@ public static class HistoryActions
         var history = shell.History;
         if (shell.Workspace.Session is not { } session || history.SquashPlan is not { } plan || !history.Squash.Allowed)
             return;
-        var messages = await history.ReadMessagesAsync(plan.OldestFirst).ConfigureAwait(true);
-        if (messages == null)
-            return;
-        if (!ReferenceEquals(shell.Workspace.Session, session) || shell.Workspace.Session.Status.Head != plan.ExpectedHead)
-        {
-            shell.Operations.ReportError(new OperationError("The checkout changed. Select the commits again to squash them.",
-                "HEAD moved while the commit messages were read.", "Squash commits"));
-            return;
-        }
-        var dialog = new SquashDialog(plan, messages);
-        if (!await shell.Dialogs.ShowAsync(dialog).ConfigureAwait(true))
+        // The dialog opens at once on the subjects History already holds; the full messages load behind it and replace
+        // them unless the user edited the field. Squash is enabled at once: confirming early uses the field as it is.
+        var dialog = new SquashDialog(plan);
+        var shown = shell.Dialogs.ShowAsync(dialog);
+        var ids = plan.OldestFirst.Select(commit => commit.Id).ToArray();
+        _ = dialog.LoadBehindAsync("Loading the full messages…", token => session.Git.ReadMessagesAsync(session.Location, ids, token),
+            messages =>
+            {
+                if (ReferenceEquals(shell.Workspace.Session?.Location, session.Location))
+                    dialog.MessagesLoaded(messages);
+            }, _ => dialog.MessagesFailed(), shell.Ui, shell.Time);
+        if (!await shown.ConfigureAwait(true))
             return;
 
         // Re-validate after the dialog (R32): same checkout, same tip, same selection, still eligible.

@@ -364,10 +364,11 @@ internal static class ChangesSelfCheck
             Check("with a clean index the changes return to Unstaged", changes.Staged.Count == 0 && changes.Unstaged.Count > 0 &&
                 shell.Operations.Notice == "Commit undone · changes unstaged");
 
+            // ---- the Commit button names the branch (Shots/CommitLabelCheck.cs). It needs this fixture open, so it runs
+            // before the stash checks, which open their own fixture and close it at the end.
+            _failures += CommitLabelCheck.Run(window);
             // Stashes: the row, the list and a stash with the keyboard, stash, apply, apply and delete, delete, a conflict.
             StashSelfCheck.Changes(window, Check);
-            // ---- the Commit button names the branch (Shots/CommitLabelCheck.cs)
-            _failures += CommitLabelCheck.Run(window);
 
             Conflicts(window);
 

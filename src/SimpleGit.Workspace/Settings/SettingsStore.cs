@@ -18,6 +18,9 @@ public sealed class SettingsStore
 {
     public const int RecentLimit = 20;
 
+    /// <summary>How long a save keeps retrying the replace of the file while something holds it (25 ms doubling to 400 ms).</summary>
+    public const int ReplaceRetryMilliseconds = 2_000;
+
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false);
     private readonly TimeProvider _time;
     private readonly object _gate = new();
@@ -120,11 +123,21 @@ public sealed class SettingsStore
         Changed?.Invoke();
     }
 
-    /// <summary>Completes when every scheduled snapshot has been written (or has failed).</summary>
+    /// <summary>
+    /// Completes when every scheduled snapshot has been written (or has failed). A snapshot kept after a failed write is
+    /// tried again first.
+    /// </summary>
     public Task FlushAsync()
     {
         lock (_gate)
+        {
+            if (!_writing && _pending != null)
+            {
+                _writing = true;
+                _writer = Task.Run(WriteLoop);
+            }
             return _writer;
+        }
     }
 
     /// <summary>
@@ -245,6 +258,16 @@ public sealed class SettingsStore
                 var problem = new SettingsProblem($"Settings could not be saved to {Location.File}: {ex.Message}", null);
                 Problem = problem;
                 WriteFailed?.Invoke(problem);
+                lock (_gate)
+                {
+                    // A save is never lost: a newer snapshot already waiting is the retry; otherwise this one is kept
+                    // and written by the next save (or flush).
+                    if (_pending != null)
+                        continue;
+                    _pending = snapshot;
+                    _writing = false;
+                    return;
+                }
             }
         }
     }
@@ -263,17 +286,19 @@ public sealed class SettingsStore
                 stream.Flush(flushToDisk: true);
             }
             // A reader (R32, an indexer, antivirus) holding the file open makes the replace fail for a moment on
-            // Windows; retry briefly instead of losing the update.
-            for (var attempt = 1; ; attempt++)
+            // Windows; retry with back-off (25 ms doubling to 400 ms, about 2 s in all) instead of losing the update.
+            var waited = 0;
+            for (var delay = 25; ; delay = Math.Min(delay * 2, 400))
             {
                 try
                 {
                     File.Move(temporary, file, overwrite: true);
                     break;
                 }
-                catch (Exception ex) when (attempt < 8 && ex is IOException or UnauthorizedAccessException)
+                catch (Exception ex) when (waited + delay <= ReplaceRetryMilliseconds && ex is IOException or UnauthorizedAccessException)
                 {
-                    Thread.Sleep(10 * attempt);
+                    Thread.Sleep(delay);
+                    waited += delay;
                 }
             }
         }

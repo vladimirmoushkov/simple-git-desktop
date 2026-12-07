@@ -177,6 +177,7 @@ internal static class StashSelfCheck
         Pump(() => !stashes.IsOpen, 1_000);
 
         // ---- a conflict keeps the stash
+        AppIdle.Wait(window, fixture.Main);   // the app's delete may still be finishing under load
         fixture.Git(fixture.Main, null, "add", "-A");
         fixture.Git(fixture.Main, null, "commit", "--quiet", "-m", "Keep the applied work");
         fixture.Write("src/settings/Parser.cs", "namespace Orchard.Settings;\n\npublic static class Parser\n{\n    public static string[] Lines(string text) =>\n        text.Split(\"\\r\\n\");\n}\n");
@@ -194,6 +195,7 @@ internal static class StashSelfCheck
             shell.Changes.Selected is { IsConflict: true, Path: "src/settings/Parser.cs" });
         check("with conflicts, Stash changes says why it is disabled",
             shell.Commands[StashCommands.Stash].Tooltip == "Resolve the conflicts first");
+        AppIdle.Wait(window, fixture.Main);
         fixture.Git(fixture.Main, null, "reset", "--quiet", "--hard");
         window.Controller.Refresh();
         WaitIdle(shell);
@@ -295,6 +297,7 @@ internal static class StashSelfCheck
             shell.Operations.Notice == "Switched to topic");
 
         // ---- Bring changes Git refuses: its files, and the offer to stash
+        AppIdle.Wait(window, fixture.Main);
         fixture.Git(fixture.Main, null, "switch", "--quiet", "main");
         fixture.Write("docs/guide.md", "# Guide\n\nWater the trees at noon.\n");
         window.Controller.Refresh();

@@ -364,6 +364,9 @@ internal static class ChangesSelfCheck
             Check("with a clean index the changes return to Unstaged", changes.Staged.Count == 0 && changes.Unstaged.Count > 0 &&
                 shell.Operations.Notice == "Commit undone · changes unstaged");
 
+            // ---- the Commit button names the branch (Shots/CommitLabelCheck.cs)
+            _failures += CommitLabelCheck.Run(window);
+
             Conflicts(window);
 
             window.Close();

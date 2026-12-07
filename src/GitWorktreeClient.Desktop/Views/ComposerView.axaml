@@ -27,24 +27,34 @@
         <TextBlock Classes="caption summary-long" Text="{Binding SummaryHint}" IsVisible="{Binding IsSummaryLong}"
                    ToolTip.Tip="A summary of 72 characters or fewer reads best in logs" Margin="2,0,0,0" />
       </StackPanel>
-      <Grid ColumnDefinitions="*,Auto">
-        <Button Name="IdentityChip" Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" Margin="0,0,8,0"
+      <!-- Identity chip at the left, Commit at the right: Commit takes at most 60 % of the row and its branch trims in the
+           middle; the chip's name trims first and the chip keeps its avatar and chevron (MinWidth). -->
+      <gwc:CommitRowPanel Name="CommitRow" Spacing="8" MaxButtonShare="0.6">
+        <Button Name="IdentityChip" Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" MinWidth="57"
+                HorizontalContentAlignment="Stretch"
                 input:CommandBinder.Command="changes.chooseIdentity" input:CommandBinder.ToolTip="False"
                 ToolTip.Tip="{Binding IdentityTooltip}" AutomationProperties.Name="{Binding IdentityAccessibleName}">
-          <StackPanel Orientation="Horizontal" Spacing="7">
-            <Border Width="20" Height="20" CornerRadius="10" Background="{DynamicResource GwcAccentSoft}">
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <Border Width="20" Height="20" CornerRadius="10" Margin="0,0,7,0" Background="{DynamicResource GwcAccentSoft}">
               <TextBlock Text="{Binding IdentityInitials}" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource GwcAccent}"
                          HorizontalAlignment="Center" VerticalAlignment="Center" />
             </Border>
-            <TextBlock Text="{Binding IdentityName}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="180"
-                       Classes.subtle="{Binding !HasIdentity}" />
-            <gwc:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource GwcTextSubtle}" />
-          </StackPanel>
+            <TextBlock Name="IdentityName" Grid.Column="1" Text="{Binding IdentityName}" VerticalAlignment="Center" Margin="0,0,7,0"
+                       TextTrimming="CharacterEllipsis" MaxWidth="180" Classes.subtle="{Binding !HasIdentity}" />
+            <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource GwcTextSubtle}" />
+          </Grid>
         </Button>
-        <Button Name="CommitButton" Grid.Column="1" Classes="primary" MinWidth="112" Content="{Binding CommitAccessText}"
-                AutomationProperties.Name="{Binding CommitText}"
-                input:CommandBinder.Command="changes.commit" />
-      </Grid>
+        <!-- "Commit to <branch>": the access key (Alt+M) is in the prefix; the branch trims in the middle. -->
+        <Button Name="CommitButton" Classes="primary" MinWidth="112"
+                AutomationProperties.Name="{Binding CommitAccessibleName}"
+                input:CommandBinder.Command="changes.commit">
+          <Grid ColumnDefinitions="Auto,*">
+            <AccessText Name="CommitPrefix" Text="{Binding CommitAccessPrefix}" VerticalAlignment="Center" />
+            <gwc:MiddleTrimmedText Name="CommitBranch" Grid.Column="1" Text="{Binding CommitBranchText}" Margin="4,0,0,0"
+                                   VerticalAlignment="Center" IsVisible="{Binding HasCommitBranchText}" />
+          </Grid>
+        </Button>
+      </gwc:CommitRowPanel>
       <Border Name="PendingStrip" Background="{DynamicResource GwcPanelAltBg}" CornerRadius="6" Padding="8,5,4,5"
               IsVisible="{Binding HasPendingCommit}" ToolTip.Tip="{Binding PendingTooltip}">
         <Grid ColumnDefinitions="Auto,*,Auto">

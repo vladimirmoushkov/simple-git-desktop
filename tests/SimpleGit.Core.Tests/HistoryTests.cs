@@ -34,22 +34,17 @@ public sealed class HistoryTests
         using var sandbox = new Sandbox();
         var repo = sandbox.Init();
         var counter = 0;
-        void CommitAt(long date, string message, string? author, string file)
+        // The committer date goes only to the Git process that commits: a process-wide variable leaked into the commits
+        // of tests running in parallel (StashTests saw stashes dated 2020).
+        static Dictionary<string, string> CommittedAt(string date) => new() { ["GIT_COMMITTER_DATE"] = date };
+        string Commit(long date, string message, string? author = null, string file = "f.txt")
         {
             sandbox.Write(repo, file, $"{counter++}\n");
             Sandbox.Run(repo, "add", file);
             var messageFile = sandbox.Path($"message-{counter}.txt");
             File.WriteAllText(messageFile, message);
-            Sandbox.Run(repo, "-c", $"user.name={author ?? "A U Thor"}", "commit", "--quiet", "--cleanup=verbatim", "--allow-empty-message",
-                $"--date={date} +0530", "-F", messageFile);
-        }
-
-        Environment.SetEnvironmentVariable("GIT_COMMITTER_DATE", null);
-        string Commit(long date, string message, string? author = null, string file = "f.txt")
-        {
-            Environment.SetEnvironmentVariable("GIT_COMMITTER_DATE", $"{date} -0700");
-            try { CommitAt(date, message, author, file); }
-            finally { Environment.SetEnvironmentVariable("GIT_COMMITTER_DATE", null); }
+            Sandbox.RunWith(CommittedAt($"{date} -0700"), repo, "-c", $"user.name={author ?? "A U Thor"}", "commit", "--quiet",
+                "--cleanup=verbatim", "--allow-empty-message", $"--date={date} +0530", "-F", messageFile);
             return Sandbox.Run(repo, "rev-parse", "HEAD").Trim();
         }
 
@@ -68,13 +63,8 @@ public sealed class HistoryTests
                 Commit(1_600_000_200 + branch * 50 + index * 37, $"branch {branch} commit {index}", file: $"b{branch}.txt");
         }
         Sandbox.Run(repo, "checkout", "--quiet", "main");
-        Environment.SetEnvironmentVariable("GIT_COMMITTER_DATE", "1600002000 +0000");
-        try
-        {
-            Sandbox.Run(repo, "merge", "--quiet", "--no-edit", "b0");
-            Sandbox.Run(repo, "merge", "--quiet", "--no-edit", "-s", "ours", "b1", "b2");
-        }
-        finally { Environment.SetEnvironmentVariable("GIT_COMMITTER_DATE", null); }
+        Sandbox.RunWith(CommittedAt("1600002000 +0000"), repo, "merge", "--quiet", "--no-edit", "b0");
+        Sandbox.RunWith(CommittedAt("1600002000 +0000"), repo, "merge", "--quiet", "--no-edit", "-s", "ours", "b1", "b2");
         for (var index = 0; index < 5; index++)
             Commit(1_600_002_000, $"after merges {index} (same date as the merges)");
 

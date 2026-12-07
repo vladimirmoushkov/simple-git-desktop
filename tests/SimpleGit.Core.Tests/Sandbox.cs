@@ -88,7 +88,16 @@ internal sealed class Sandbox : IDisposable
 
     public static string Run(string directory, params string[] args) => RunInput(directory, null, args);
 
-    public static string RunInput(string directory, string? input, params string[] args)
+    /// <summary>
+    /// As <see cref="Run"/>, with variables (such as a fixed <c>GIT_COMMITTER_DATE</c>) for this one Git process. Never
+    /// set them on the test process: tests run in parallel, and every Git process another test starts would inherit them.
+    /// </summary>
+    public static string RunWith(IReadOnlyDictionary<string, string> environment, string directory, params string[] args) =>
+        RunProcess(directory, null, environment, args);
+
+    public static string RunInput(string directory, string? input, params string[] args) => RunProcess(directory, input, null, args);
+
+    private static string RunProcess(string directory, string? input, IReadOnlyDictionary<string, string>? environment, string[] args)
     {
         var info = new ProcessStartInfo(TestEnvironment.Git)
         {
@@ -98,6 +107,8 @@ internal sealed class Sandbox : IDisposable
         };
         info.Environment["LC_ALL"] = "C";
         info.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+        foreach (var (name, value) in environment ?? new Dictionary<string, string>())
+            info.Environment[name] = value;
         foreach (var arg in args)
             info.ArgumentList.Add(arg);
         using var process = Process.Start(info)!;

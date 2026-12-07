@@ -18,7 +18,6 @@ public sealed class AuthenticationSimulationTests : IDisposable
         Path.Combine(Path.GetTempPath(), "simplegit-auth-sim", Guid.NewGuid().ToString("N"))).FullName;
     private readonly string _log;
     private readonly OsFamily _os = OsInfo.Current;
-    private readonly string? _socket = Environment.GetEnvironmentVariable("SSH_AUTH_SOCK");
 
     public AuthenticationSimulationTests()
     {
@@ -28,7 +27,6 @@ public sealed class AuthenticationSimulationTests : IDisposable
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("SSH_AUTH_SOCK", _socket);
         try { Directory.Delete(_root, recursive: true); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -41,6 +39,22 @@ public sealed class AuthenticationSimulationTests : IDisposable
         ["GIT_CONFIG_NOSYSTEM"] = "1",
         ["SSH_AUTH_SOCK"] = Path.Combine(_root, "agent.sock")
     };
+
+    /// <summary>
+    /// The route the app takes for <paramref name="authentication"/>. A route with its own environment (OpenSSH modes
+    /// outside Windows) inherits everything else from the app's process; here the test's isolated environment stands in
+    /// for that inheritance, under the route's own variables, so nothing is set on the test process while other tests run.
+    /// </summary>
+    private TransportRoute Route(GitRepository session, string git, GitAuthentication? authentication)
+    {
+        var route = TransportRoute.For(session, git, authentication, _os);
+        if (!route.UsesOwnEnvironment)
+            return route;
+        var environment = IsolatedEnvironment();
+        foreach (var (name, value) in AuthenticationRules.Setup(authentication, _os).Environment)
+            environment[name] = value;
+        return route with { Git = new GitRepository(git, environment) };
+    }
 
     private string Script(string name, string windowsBatch, string posix)
     {
@@ -101,9 +115,7 @@ public sealed class AuthenticationSimulationTests : IDisposable
         File.Delete(_log);
         var fake = FakeGit();
         var session = new GitRepository(fake, IsolatedEnvironment());
-        var route = TransportRoute.For(session, fake, authentication, _os);
-        // A route with its own environment has none of the session's; give the fake its log path through the process.
-        Environment.SetEnvironmentVariable("SIMPLE_GIT_DESKTOP_FAKE_LOG", _log);
+        var route = Route(session, fake, authentication);
         var location = new RepositoryLocation(_root, _root, _root, false);
         await route.Git.CheckRemoteAsync(location, "origin", TestContext.Current.CancellationToken, route.Authentication);
         return Log();
@@ -175,10 +187,7 @@ public sealed class AuthenticationSimulationTests : IDisposable
         Assert.NotNull(git);
         File.Delete(_log);
         var (session, location) = await RepositoryWithRemote(git!, url);
-        // A route with its own environment (OpenSSH modes outside Windows) inherits these from the process.
-        Environment.SetEnvironmentVariable("SIMPLE_GIT_DESKTOP_FAKE_LOG", _log);
-        Environment.SetEnvironmentVariable("SSH_AUTH_SOCK", Path.Combine(_root, "agent.sock"));
-        var route = TransportRoute.For(session, git, authentication, _os);
+        var route = Route(session, git!, authentication);
         var error = await Assert.ThrowsAsync<GitException>(() =>
             route.Git.CheckRemoteAsync(location, "origin", TestContext.Current.CancellationToken, route.Authentication));
         Assert.Contains("fake ssh: connection refused", error.Message);

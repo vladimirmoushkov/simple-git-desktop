@@ -30,4 +30,11 @@ internal static class TestGitConfig
 
     /// <summary>Writes the file once and points this process (and every Git it starts) at it. Returns its path.</summary>
     public static string Ensure() => File.Value;
+
+    /// <summary>
+    /// Set before any test runs: set lazily by the first harness, the variables changed while tests in other classes
+    /// were already starting Git processes in parallel.
+    /// </summary>
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void Initialize() => Ensure();
 }

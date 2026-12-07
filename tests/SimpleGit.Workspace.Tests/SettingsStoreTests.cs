@@ -334,6 +334,8 @@ public sealed class SettingsStoreTests : IDisposable
                 catch (FileNotFoundException) { }
                 catch (UnauthorizedAccessException) { }   // Windows: the file is being replaced at this instant
                 catch (IOException) { }
+                // A short pause, as a real reader leaves: a loop that never lets go held the file for every retry.
+                Thread.Sleep(2);
             }
         }, TestContext.Current.CancellationToken);
 
@@ -351,6 +353,57 @@ public sealed class SettingsStoreTests : IDisposable
         Assert.Equal("git-199", new SettingsStore(new SettingsLocation(file)).Load().GitPath);
         Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
         Assert.Null(store.Problem);
+    }
+
+    [Fact]
+    public async Task A_file_held_for_a_moment_is_still_replaced()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;   // only Windows refuses to replace a file another process holds open
+        var file = FilePath("settings.json");
+        var store = new SettingsStore(new SettingsLocation(file));
+        store.Load();
+        store.Update(s => s.GitPath = "before");
+        await store.FlushAsync();
+
+        var holder = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
+        var release = Task.Run(async () =>
+        {
+            await Task.Delay(600);
+            await holder.DisposeAsync();
+        }, TestContext.Current.CancellationToken);
+        store.Update(s => s.GitPath = "after");
+        await store.FlushAsync();
+        await release;
+
+        Assert.Null(store.Problem);
+        Assert.Equal("after", new SettingsStore(new SettingsLocation(file)).Load().GitPath);
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task A_save_that_keeps_failing_is_reported_and_kept_for_the_next_save()
+    {
+        var file = FilePath("settings.json");
+        var store = new SettingsStore(new SettingsLocation(file));
+        store.Load();
+        var reported = new List<SettingsProblem>();
+        store.WriteFailed += problem => { lock (reported) reported.Add(problem); };
+        // A folder where the file goes: the replace fails on every OS for as long as it is there.
+        Directory.CreateDirectory(file);
+        store.Update(s => s.GitPath = "kept");
+        await store.FlushAsync();
+
+        Assert.Single(reported);
+        Assert.StartsWith($"Settings could not be saved to {file}", store.Problem?.Message);
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
+
+        // The next save writes it (here a flush; an Update would write its newer snapshot).
+        Directory.Delete(file);
+        await store.FlushAsync();
+        Assert.Equal("kept", new SettingsStore(new SettingsLocation(file)).Load().GitPath);
+        Assert.Single(reported);
+        Assert.Empty(Directory.GetFiles(_root, "*.tmp"));
     }
 
     // ------------------------------------------------------------------ damaged and unreadable files

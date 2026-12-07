@@ -77,16 +77,26 @@ public sealed class ChangesActions
         var message = submitted.Trim();
         var identity = _composer.Identity.Override;
         string? tip = null;
-        var ok = await WriteAsync(session, "Committing…", async () =>
-            {
-                // Core's tracked commit: a stopped Git's lock files are reported; no Cancel once it runs.
-                await session.Git.CommitAsync(session.Location, message, identity, null, CancellationToken.None).ConfigureAwait(false);
-                tip = await session.Git.ResolveTipAsync(session.Location).ConfigureAwait(false);
-            },
-            (unstaged, staged) => _changes.Selection.Section == ChangeSection.Unstaged && !_changes.Selection.IsEmpty
-                ? ChangeSelection.Restore(_changes.Selection, unstaged, staged)
-                : ChangeSelection.Single(unstaged.FirstOrDefault() ?? staged.FirstOrDefault()),
-            notice: null).ConfigureAwait(true);
+        // The button reads "Committing…" until the write and its refresh are done.
+        _composer.IsCommitting = true;
+        bool ok;
+        try
+        {
+            ok = await WriteAsync(session, "Committing…", async () =>
+                {
+                    // Core's tracked commit: a stopped Git's lock files are reported; no Cancel once it runs.
+                    await session.Git.CommitAsync(session.Location, message, identity, null, CancellationToken.None).ConfigureAwait(false);
+                    tip = await session.Git.ResolveTipAsync(session.Location).ConfigureAwait(false);
+                },
+                (unstaged, staged) => _changes.Selection.Section == ChangeSection.Unstaged && !_changes.Selection.IsEmpty
+                    ? ChangeSelection.Restore(_changes.Selection, unstaged, staged)
+                    : ChangeSelection.Single(unstaged.FirstOrDefault() ?? staged.FirstOrDefault()),
+                notice: null).ConfigureAwait(true);
+        }
+        finally
+        {
+            _composer.IsCommitting = false;
+        }
         if (!ok)
             return false;
         _composer.ClearSubmittedDraft(key, submitted, revision);

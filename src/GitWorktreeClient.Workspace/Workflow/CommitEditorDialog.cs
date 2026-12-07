@@ -29,7 +29,7 @@ public sealed class CommitEditorDialog : DialogViewModel
         _detachedText = composer.Message;
         Width = 720;
         CancelText = "Close";
-        PrimaryText = composer.CommitText;
+        PrimaryText = composer.CommitFilesText;
         composer.PropertyChanged += OnComposerChanged;
         composer.CommitStateChanged += OnCommitStateChanged;
     }
@@ -132,7 +132,7 @@ public sealed class CommitEditorDialog : DialogViewModel
 
     private void OnCommitStateChanged()
     {
-        PrimaryText = _composer.CommitText;
+        PrimaryText = _composer.CommitFilesText;
         Raise(nameof(Hint));
         Raise(nameof(BlockedReason));
         RaiseCanAccept();

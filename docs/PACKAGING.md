@@ -60,11 +60,11 @@ JSON parser.
 
 | Package | Size | Files | Unpacked | SHA-256 |
 | --- | ---: | ---: | ---: | --- |
-| `GitWorktreeClient-0.33.0-win-x64.zip` | 67.2 MB | 234 | 167.9 MB | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` |
-| `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | 65.5 MB | 244 | 164.7 MB | `eaf1ea26db3c6ac1c00d57edc01c23a54cab92c0398d1ec89b598ac1bbd94cde` |
-| `GitWorktreeClient-0.33.0-osx-arm64.zip` | 59.4 MB | 449 entries | 176.9 MB | `dc85348b34188d938e7b3d97e014322b9d9d7076d38ad7397eb737052c06a864` |
+| `GitWorktreeClient-0.33.0-win-x64.zip` | 67.2 MB | 234 | 167.9 MB | `d8ba9c663562ef329f95523d464613a719ed61a2cb7f366e23e8577a2f7848fe` |
+| `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | 65.5 MB | 244 | 164.7 MB | `fc82f24cc8bf8a76c6c509ea56fee9bf6ac1b7c53233723565d3548663331256` |
+| `GitWorktreeClient-0.33.0-osx-arm64.zip` | 59.4 MB | 449 entries | 176.9 MB | `bb61f3311b3cf4b4109fc115343e5a73ea783fb7350c98c366dd64638a4f6fde` |
 
-Release packages, built from commit `ba0c506` into `artifacts/packages/0.33.0/`. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
+Release packages, built from commit `24a769c` into `artifacts/packages/0.33.0/`. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
 
 Earlier builds of 0.33.0 that QA tested are kept beside them for comparison:
 
@@ -74,7 +74,8 @@ Earlier builds of 0.33.0 that QA tested are kept beside them for comparison:
 | `artifacts/packages/0.33.0-recheck/` | `cc72c4e` | QA re-check (every defect, full regression pass) |
 | `artifacts/packages/0.33.0-confirmed/` | `389c8d9` | QA confirmation run (short list) |
 | `artifacts/packages/0.33.0-delta/` | `7f6acc9` | QA delta check (short list) |
-| `artifacts/packages/0.33.0/` | `ba0c506` | QA final check (short list); the release |
+| `artifacts/packages/0.33.0-final-check/` | `ba0c506` | QA final check (short list) |
+| `artifacts/packages/0.33.0/` | `24a769c` | QA release check (short list); the release |
 
 The application changed between these builds only by the fixes each QA round asked for; the full matrix ran on the
 first two, and each later round re-ran the smoke test, the self-check and the checks its fixes touch.
@@ -202,7 +203,7 @@ with only the README's runtime packages plus test tools, then `install.sh`/`unin
 
 ### Record
 
-The release packages (commit `ba0c506`) were tested by the QA runs, not by this record: the smoke tests, self-check
+The release packages (commit `24a769c`) were tested by the QA runs, not by this record: the smoke tests, self-check
 loops and every workflow result for them are in the QA reports linked above. The record below is the packaging
 work's own test of an earlier build with the same packaging and publish configuration.
 
@@ -252,8 +253,9 @@ application is fixed.
 
 **Since that record.** The crash is fixed: the comparison no longer changes a visual from inside a render pass, and no
 QA self-check run on any later build crashed. One intermittent self-check failure remains on Linux under load: "the
-context menu opens with the exact count" in the changes area failed 2 of 23 runs of the confirmation build (once on
-Ubuntu, once on Debian); the diagnostic line shows the menu did not open within 10 s. Right-clicks with real input
+context menu opens with the exact count" in the changes area failed 5 of 47 self-check runs over the last four builds
+(Ubuntu and Debian containers, 1 of 8 on the release build); the diagnostic line shows the menu did not open within
+10 s. Right-clicks with real input
 opened the menu in every QA pass. The smoke test can therefore still fail on that check; rerun it and compare the
 failing line.
 

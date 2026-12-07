@@ -14,20 +14,43 @@ public sealed class LinuxLaunchTests : IDisposable
         Path.Combine(Path.GetTempPath(), "simplegit-linux-launch", Guid.NewGuid().ToString("N"))).FullName;
     private readonly string _bin;
     private readonly string _log;
-    private readonly string? _path = Environment.GetEnvironmentVariable("PATH");
+    private readonly FakesFirst _probe;
 
     public LinuxLaunchTests()
     {
         _bin = Directory.CreateDirectory(Path.Combine(_root, "bin")).FullName;
         _log = Path.Combine(_root, "log");
+        _probe = new FakesFirst($"{_bin}:/usr/bin:/bin");
     }
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("PATH", _path);
-        Environment.SetEnvironmentVariable("TERMINAL", null);
         try { Directory.Delete(_root, recursive: true); }
         catch (IOException) { }
+    }
+
+    /// <summary>
+    /// This machine's real probe, but with its own PATH (the fakes first) and <c>$TERMINAL</c>: the planner and discovery
+    /// read the environment through the probe, so nothing is set on the test process while other tests run.
+    /// </summary>
+    private sealed class FakesFirst(string path) : ISystemProbe
+    {
+        private readonly ISystemProbe _machine = SystemProbe.Instance;
+
+        public string? Terminal { get; set; }
+        public OsFamily Os => _machine.Os;
+        public bool FileExists(string file) => _machine.FileExists(file);
+        public bool DirectoryExists(string directory) => _machine.DirectoryExists(directory);
+        public IEnumerable<string> Directories(string directory, string pattern) => _machine.Directories(directory, pattern);
+        public string? Environment(string name) => name switch
+        {
+            "PATH" => path,
+            "TERMINAL" => Terminal,
+            _ => _machine.Environment(name)
+        };
+        public string Folder(KnownFolder folder) => _machine.Folder(folder);
+        public IReadOnlyList<string> NamedPipes() => _machine.NamedPipes();
+        public string RealPath(string file) => _machine.RealPath(file);
     }
 
     private void Fake(string name, int exit = 0)
@@ -37,8 +60,6 @@ public sealed class LinuxLaunchTests : IDisposable
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
-
-    private void UseFakesOnly() => Environment.SetEnvironmentVariable("PATH", $"{_bin}:/usr/bin:/bin");
 
     /// <summary>Runs a plan like the desktop launcher: the first step that starts (or, for checks, exits 0) wins.</summary>
     private static string? Execute(LaunchPlan plan)
@@ -66,16 +87,15 @@ public sealed class LinuxLaunchTests : IDisposable
         Fake("xdg-open");
         Fake("dbus-send", exit: 1);           // no file manager service: reveal falls back to opening the folder
         Fake("konsole");
-        UseFakesOnly();
         var folder = Directory.CreateDirectory(Path.Combine(_root, "my repo")).FullName;
         var file = Path.Combine(folder, "a b.txt");
         File.WriteAllText(file, "x");
-        var planner = LaunchPlanner.Current;
+        var planner = new LaunchPlanner(_probe);
 
         Execute(planner.OpenFolder(folder));
         Execute(planner.RevealFile(file));
         Execute(planner.OpenTerminal(folder));
-        Environment.SetEnvironmentVariable("TERMINAL", "xdg-open");
+        _probe.Terminal = "xdg-open";
         Execute(planner.OpenTerminal(folder));
         Execute(planner.OpenInEditor(null, file));
 
@@ -97,8 +117,7 @@ public sealed class LinuxLaunchTests : IDisposable
         Fake("git");
         Fake("ssh");
         Fake("git-credential-manager");
-        UseFakesOnly();
-        var discovery = ToolDiscovery.Current;
+        var discovery = new ToolDiscovery(_probe);
         Assert.Equal(Path.Combine(_bin, "git"), discovery.GitCandidates()[0]);
         Assert.Contains(Path.Combine(_bin, "ssh"), discovery.SshClients(SshClientKind.OpenSsh, null));
         Assert.Empty(discovery.SshClients(SshClientKind.Plink, null));

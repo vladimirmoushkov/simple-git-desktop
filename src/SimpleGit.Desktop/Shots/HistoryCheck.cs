@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Styling;
+using Avalonia.VisualTree;
 using SimpleGit.Core;
 using SimpleGit.Workspace.Commands;
 using SimpleGit.Workspace.Comparison;
@@ -243,14 +244,15 @@ internal static class HistoryCheck
             shell.Composer.Message.Contains("Bump the version", StringComparison.Ordinal) &&
             shell.Status.IdleText.StartsWith("Commit undone", StringComparison.Ordinal));
 
-        // Squash (disposable fixture): the three newest commits on the new tip.
-        fixture.Git("commit", "--quiet", "-am", "Bump the version to 1.4.0", "--allow-empty");
+        // Squash (disposable fixture): the three newest commits on the new tip (the newest with a body).
+        fixture.Git("commit", "--quiet", "-am", "Bump the version to 1.4.0", "-m", "Release notes follow.", "--allow-empty");
         var before = fixture.Head();
         var tree = fixture.Git("rev-parse", "HEAD^{tree}").Trim();
         window.Controller.Refresh();
         Pump(() => window.Controller.Session?.Status.Head == before && !shell.Operations.IsBusy, 10_000);
         Press(window, Key.D2, RawInputModifiers.Control);
         WaitHistory(window);
+        SquashOpensAtOnce(window);
         var top = history.Commits.Take(3).ToArray();
         history.SetSelection(top, top[0]);
         _ = shell.Commands[HistoryCommands.SquashCommits].ExecuteAsync();
@@ -270,6 +272,117 @@ internal static class HistoryCheck
         Check("History shows the new tip", history.SelectedCommit?.Commit.Id == fixture.Head());
 
         Close(window);
+    }
+
+    /// <summary>
+    /// With Git slowed down (every Git command waits 600 ms; Shots/SlowGit.cs), Squash on the three newest commits opens
+    /// within 150 ms on their subjects, before the full messages are read; "Loading the full messages…" shows only after
+    /// 150 ms; the full messages then replace the untouched field, and a field the user edited is kept with a note.
+    /// </summary>
+    private static void SquashOpensAtOnce(MainWindow window)
+    {
+        var shell = window.Shell;
+        var history = window.Controller.History;
+        var git = GitRepository.FindGit();
+        var self = Environment.ProcessPath;
+        var runnable = git != null && self != null && !Path.GetFileNameWithoutExtension(self).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+        Check("the slowed Git can run (the self-check runs from the built executable)", runnable);
+        if (!runnable)
+            return;
+
+        // The first open builds the dialog's templates (JIT in this build); it has nothing to do with Git.
+        SelectTop(window);
+        var warm = shell.Commands[HistoryCommands.SquashCommits].ExecuteAsync();
+        Pump(() => shell.Dialogs.Current is SquashDialog { IsLoading: false }, 10_000);
+        shell.Dialogs.Current?.Cancel();
+        Pump(() => warm.IsCompleted, 10_000);
+
+        Environment.SetEnvironmentVariable(SlowGit.Variable, $"600|{git}");
+        try
+        {
+            window.Controller.UseGit(self);
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath == self && !window.Controller.IsOpening &&
+                       !shell.Operations.IsBusy, 120_000);
+            WaitHistory(window);
+            SelectTop(window);
+            var subjects = SquashDialog.Combine(history.SquashPlan!.OldestFirst.Select(commit => commit.Subject));
+
+            // Untouched: the full messages replace the subjects.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var run = shell.Commands[HistoryCommands.SquashCommits].ExecuteAsync();
+            var dialog = shell.Dialogs.Current as SquashDialog;
+            var loadingWhenShown = false;
+            Pump(() =>
+            {
+                if (dialog == null || !Shown(window, dialog.Title))
+                    return false;
+                loadingWhenShown = dialog.IsLoading;
+                return true;
+            }, 5_000);
+            var shownAfter = clock.Elapsed.TotalMilliseconds;
+            Check($"Squash: the dialog is visible {shownAfter:0} ms after the command (at most 150), before the messages are read",
+                dialog != null && shownAfter <= 150 && loadingWhenShown && dialog.Message == subjects && dialog.CanAccept);
+            if (dialog != null)
+            {
+                var noLineAtOnce = dialog.LoadingText == null;
+                Pump(() => dialog.HasLoadingText || !dialog.IsLoading, 10_000);
+                var lineAfter = clock.Elapsed.TotalMilliseconds;
+                Pump(() => false, 60);
+                Check($"\"Loading the full messages…\" shows only after 150 ms (at {lineAfter:0} ms)", noLineAtOnce && lineAfter >= 150 &&
+                    Shown(window, "Loading the full messages…"));
+                Pump(() => !dialog.IsLoading, 60_000);
+                Pump(() => false, 60);
+                Check("the full messages replace the untouched field", !dialog.IsEdited &&
+                    dialog.Message.EndsWith("Bump the version to 1.4.0\n\nRelease notes follow.", StringComparison.Ordinal) &&
+                    MessageBox(window)?.Text == dialog.Message && !dialog.HasLoadingText);
+                dialog.Cancel();
+            }
+            Pump(() => run.IsCompleted, 10_000);
+
+            // Edited before the messages arrive: the user's text stays and the footer says so.
+            run = shell.Commands[HistoryCommands.SquashCommits].ExecuteAsync();
+            var edited = shell.Dialogs.Current as SquashDialog;
+            Pump(() => MessageBox(window) != null, 5_000);
+            if (edited != null && MessageBox(window) is { } box)
+            {
+                box.Text = "Tidy, document and version 1.4.0";
+                var editedEarly = edited.IsLoading && edited.IsEdited;
+                Pump(() => !edited.IsLoading, 60_000);
+                Pump(() => false, 60);
+                Check("a field edited before the messages arrive is kept, and the footer says the messages loaded", editedEarly &&
+                    edited.Message == "Tidy, document and version 1.4.0" && box.Text == edited.Message &&
+                    edited.LoadingText == SquashDialog.EditsKept && Shown(window, SquashDialog.EditsKept));
+            }
+            else
+                Check("the squash dialog's message field is shown", false);
+            edited?.Cancel();
+            Pump(() => run.IsCompleted, 10_000);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SlowGit.Variable, null);
+            window.Controller.UseGit(null);
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath != self && !window.Controller.IsOpening &&
+                       !shell.Operations.IsBusy, 60_000);
+            WaitHistory(window);
+        }
+
+        static void SelectTop(MainWindow window)
+        {
+            var top = window.Controller.History.Commits.Take(3).ToArray();
+            window.Controller.History.SetSelection(top, top[0]);
+            // The selection's files and comparison settle first, so the timing below is the dialog's alone.
+            Pump(() => !window.Controller.History.IsLoadingFiles, 10_000);
+            WaitComparison(window);
+            Pump(() => false, 100);
+        }
+
+        static TextBox? MessageBox(MainWindow window) =>
+            window.DialogLayer.GetVisualDescendants().OfType<TextBox>().FirstOrDefault(box => box.Name == "MessageBox");
+
+        static bool Shown(MainWindow window, string text) => window.DialogLayer.IsVisible &&
+            window.DialogLayer.GetVisualDescendants().OfType<TextBlock>()
+                .Any(block => block.Text == text && block.IsEffectivelyVisible && block.Bounds.Width > 0);
     }
 
     private static void Large(string large, string settingsDirectory)

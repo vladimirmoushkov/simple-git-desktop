@@ -4,14 +4,46 @@ Which package each section tested:
 
 | Section | Package SHA-256 | Commit |
 | --- | --- | --- |
-| Delta check (release package) | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` | `7f6acc9` |
+| Final check (release package) | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` | `ba0c506` |
+| Delta check (earlier release build, superseded) | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` | `7f6acc9` |
 | Confirmation run | `245c41124ca042ec90e7d28c00149503c36800eb0c46f1404a0fa8db69eb382e` | `389c8d9` |
 | Re-check (D1–D13, regression pass) | `15cb2db5c08be48669663e3509a22cbbf7340dbeae48cbef6fd25b347b6ace9b` | `cc72c4e` |
 | First round (full matrix) | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` | `853de78` |
 
 Each result below belongs only to the package of its section.
 
-## Delta check (release package)
+## Final check (release package ba0c506)
+
+| Item | Value |
+| --- | --- |
+| Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,495,429 bytes |
+| SHA-256 tested | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` (= `SHA256SUMS` and manifest; 234 files match; unpacked into the QA work folder `pkg5`) |
+| Built from | commit `ba0c506` (`ba0c5065705029d6590619e2d3d1eeef39297b82`, main) |
+| Scope | only the list below; same environment and rules as before (private desktop at 150 %, `GWC_COMPOSITION=redirection`, `GWC_RENDER=software` for screenshots, private Git configuration); fresh disposable repository `<work>\repos5\wtdel` with one worktree, `missing-1`, whose folder was moved away before the test (Missing); heavy background load |
+| Branch note | `git merge --ff-only main` was refused because this branch had one commit (69d2a2f, N3) after the merge base; main changes nothing under `docs/qa`, `tools/qa`, `packaging` or the test scripts, so the work continued on `qa/0.33.0` without merging or rebasing |
+| Evidence | `artifacts/qa/windows/r5/` |
+
+| Check | Result | Method | Details |
+| --- | --- | --- | --- |
+| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+ba0c506…`; self-check inside 166 s; `cold-launch` usable 1,990 ms (`r5/smoke.log`) |
+| `--selfcheck --area all` × 2 | passed 2 of 2 | C | 195 s, 186 s, every area exit 0 |
+| Delete the open worktree, `.git\worktrees\<name>\HEAD` held exactly 1.0 s, 6 runs | passed 6 of 6 | A+D | each: "Deleted worktree hold-N", `main` opened, not listed, `.git\worktrees\hold-N` gone, folder gone; `git worktree prune --dry-run` lists nothing for hold-N (its only line is the deliberately Missing `missing-1`) (`r5/wtdel/hold-1s.json`) |
+| Delete the open worktree, HEAD held 10 s, 2 runs | passed 2 of 2 (stated limit) | A+D | row "Deleting worktree…", then "Deleted worktree long-N" about 4–9 s after the click while the handle was still open; no error; `main` opened; not listed; the entry `.git\worktrees\long-N` stays, `prune --dry-run` says "Removing worktrees/long-N: gitdir file does not exist". long-1's entry also survived long-2's delete (no prune any more). A later manual `git worktree prune` removed both; `prune --dry-run` empty afterwards (`r5/wtdel/hold-10s.json`) |
+| Missing worktree in the same repository, checked after every one of the 15 deletions above and below | passed 15 of 15 | D | `missing-1` listed by `git worktree list` and `.git\worktrees\missing-1` present after every run (it was removed only by my own manual `git worktree prune` at the very end) |
+| Delete the open worktree with nothing held, 5 runs | passed 5 of 5 | A+D | "Deleted worktree open-N", `main` opened, not listed, entry and folder gone (`r5/wtdel/open-and-other.json`) |
+| Delete a worktree that is not open, 2 runs | passed 2 of 2 | A+D | `main` stays open, entry and folder gone |
+| Dirty-worktree dialog, light and dark, 1040×608 at 150 % | passed | A | title "dirty has uncommitted changes"; the whole message is visible and wraps, the worktree path on its own line (wrapped inside the path); Close button inside the dialog (`r5/dialogs/dirty-dialog-light.png`, `-dark.png`) |
+| Error Details dialog (new worktree in an invalid folder) | passed | A | the `fatal:` headline wraps over three lines; the raw "Details" block shows Git's output one line per Git line with a horizontal scrollbar (as in earlier builds) (`r5/dialogs/error-details-dark.png`) |
+
+The Missing-worktree observation for `5b61ed01…` is N3 in the delta-check section below: there the 10 s held-file
+runs removed the Missing worktree's entry (2 of 2); on `ba0c506` it survived every run.
+
+**N2 final result:** fixed on `ba0c506` for the short hold (6 of 6 clean at 1.0 s, against 4 of 6 with a leftover entry
+on `5b61ed01…`). With a 10 s hold the entry still stays until Git prunes it, which is the stated limit of the fix; the
+app reports success and Git no longer lists the worktree. **N3:** fixed on `ba0c506` (the Missing worktree kept its
+entry in 15 of 15 runs).
+
+## Delta check (earlier release build 5b61ed01, superseded)
 
 | Item | Value |
 | --- | --- |

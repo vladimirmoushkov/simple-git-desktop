@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the macOS disk image from the signed portable zip, on Linux, without mounting anything (run by
-# packaging/installers/macos.ps1 in the gwc-dmg image, packaging/docker/dmg.Dockerfile):
-#   1. unpacks the zip with Info-ZIP (modes and symlinks kept) and stages the volume: "Git Worktree Client.app",
+# packaging/installers/macos.ps1 in the simplegit-dmg image, packaging/docker/dmg.Dockerfile):
+#   1. unpacks the zip with Info-ZIP (modes and symlinks kept) and stages the volume: "Simple Git Desktop.app",
 #      .VolumeIcon.icns (the app's icon) and .DS_Store (window layout, packaging/macos/dmg-layout.py);
 #   2. makes an empty HFS+ volume file (mkfs.hfsplus: case-insensitive, not journaled, root 0755 owned by 0:0);
 #   3. adds every folder, file and symlink with libdmg-hfsplus's hfsplus tool, in byte order of the path (so the
@@ -15,7 +15,7 @@
 set -eu
 zip=$1; out=$2; epoch=$3; volname=$4; uuid=$5; report=$6
 here=$(cd "$(dirname "$0")" && pwd)
-app_name='Git Worktree Client.app'
+app_name='Simple Git Desktop.app'
 
 : >"$report"
 log() { printf '%s\n' "$*" | tee -a "$report"; }
@@ -45,7 +45,7 @@ stage="$work/stage"
 mkdir "$stage"
 mv "$work/unzip/$root/$app_name" "$stage/"
 log "zip: $(basename "$zip"): $root/$app_name (not carried: $(cd "$work/unzip/$root" && ls -A | tr '\n' ' ' | sed 's/ $//'))"
-cp "$stage/$app_name/Contents/Resources/GitWorktreeClient.icns" "$stage/.VolumeIcon.icns"
+cp "$stage/$app_name/Contents/Resources/SimpleGitDesktop.icns" "$stage/.VolumeIcon.icns"
 python3 "$here/dmg-layout.py" "$stage/.DS_Store" "$app_name"
 chmod 0644 "$stage/.VolumeIcon.icns" "$stage/.DS_Store"
 

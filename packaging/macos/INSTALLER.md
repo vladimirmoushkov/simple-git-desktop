@@ -1,14 +1,14 @@
 # macOS installer (DMG)
 
-A drag-to-install disk image for Macs with Apple silicon, `GitWorktreeClient-<version>-osx-arm64.dmg`, built on Linux
-in Docker from the portable package `GitWorktreeClient-<version>-osx-arm64.zip`. It carries the zip's signed
-`Git Worktree Client.app` byte for byte, next to a link to `/Applications`. Nothing is rebuilt or re-signed. No Mac was
+A drag-to-install disk image for Macs with Apple silicon, `SimpleGitDesktop-<version>-osx-arm64.dmg`, built on Linux
+in Docker from the portable package `SimpleGitDesktop-<version>-osx-arm64.zip`. It carries the zip's signed
+`Simple Git Desktop.app` byte for byte, next to a link to `/Applications`. Nothing is rebuilt or re-signed. No Mac was
 available: **the image has not been opened on macOS** (see [Not tested](#not-tested)).
 
 | File | What it is |
 | --- | --- |
 | `packaging/installers/macos.ps1` | Checks the zip, builds the DMG in one container, reads it back in another, writes the DMG and its sidecars |
-| `packaging/docker/dmg.Dockerfile` | The `gwc-dmg:1` image: the writers, the readers, every source pinned |
+| `packaging/docker/dmg.Dockerfile` | The `simplegit-dmg:1` image: the writers, the readers, every source pinned |
 | `packaging/macos/make-dmg.sh` | Builds the image (runs in the container) |
 | `packaging/macos/hfs-finish.py` | Sets the volume UUID and the symlink modes in the finished HFS+ volume |
 | `packaging/macos/dmg-layout.py` | Writes the `.DS_Store` (the Finder window) |
@@ -19,17 +19,17 @@ available: **the image has not been opened on macOS** (see [Not tested](#not-tes
 ## Build
 
 ```powershell
-pwsh packaging/installers/macos.ps1 -Archive artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-osx-arm64.zip -OutputDirectory artifacts/packages/0.33.0
+pwsh packaging/installers/macos.ps1 -Archive artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-osx-arm64.zip -OutputDirectory artifacts/packages/0.33.0
 ```
 
 `build.ps1` runs this after the portable packages. Writes:
 
-- `GitWorktreeClient-<version>-osx-arm64.dmg`;
-- `GitWorktreeClient-<version>-osx-arm64.dmg.manifest.json` (schema `gwc-package-manifest/1`): format, volume name and
+- `SimpleGitDesktop-<version>-osx-arm64.dmg`;
+- `SimpleGitDesktop-<version>-osx-arm64.dmg.manifest.json` (schema `simplegit-package-manifest/1`): format, volume name and
   UUID, tool versions, the source zip's name/size/SHA-256, the image's size and SHA-256, and one line per entry of the
   volume (`path` relative to the volume root, `size`, `sha256`, `mode`; symlinks `kind`, hashed over the target). The
   sidecars carry the full image name because `<name>.manifest.json` already belongs to the zip;
-- `GitWorktreeClient-<version>-osx-arm64.dmg.verify.txt`: the build and read-back report.
+- `SimpleGitDesktop-<version>-osx-arm64.dmg.verify.txt`: the build and read-back report.
 
 Needs PowerShell 7.4+ and Docker (Linux containers); network only to build the image. Both containers together take
 2 to 2.5 minutes on the (heavily loaded) development machine. Exit code non-zero on any failure. The `.dmg` is moved
@@ -37,7 +37,7 @@ into the output folder only after it has been verified, and old outputs of the s
 failed build leaves no image there (its working folder `.dmg-work-<name>` stays for inspection). The script:
 
 1. checks the zip's size and SHA-256 against its `.manifest.json`, and reads version, commit and commit time from it;
-2. builds the `gwc-dmg:1` image on first use from `packaging/docker/dmg.Dockerfile` (about 5 minutes; after changing
+2. builds the `simplegit-dmg:1` image on first use from `packaging/docker/dmg.Dockerfile` (about 5 minutes; after changing
    the Dockerfile, remove the image or raise the tag): Ubuntu 24.04 pinned by digest; Mozilla's
    [libdmg-hfsplus](https://github.com/mozilla/libdmg-hfsplus) built from commit `e18579b` (the archive's SHA-256
    pinned); hfsprogs 540.1.linux3 (`mkfs.hfsplus`, `fsck.hfsplus`), libfaketime, 7-Zip, dmg2img from Ubuntu;
@@ -65,9 +65,9 @@ compare the SHA-256 with `SHA256SUMS`.
 
 | Entry | What |
 | --- | --- |
-| `Git Worktree Client.app` | the zip's bundle, unchanged: every file's bytes and mode, the 212 relative symlinks in `Contents/MacOS`, `_CodeSignature` |
+| `Simple Git Desktop.app` | the zip's bundle, unchanged: every file's bytes and mode, the 212 relative symlinks in `Contents/MacOS`, `_CodeSignature` |
 | `Applications` | symlink to `/Applications` (the drag target) |
-| `.VolumeIcon.icns` | the app's icon (the bundle's `GitWorktreeClient.icns`, 16 to 256 px); the volume root has the custom-icon flag |
+| `.VolumeIcon.icns` | the app's icon (the bundle's `SimpleGitDesktop.icns`, 16 to 256 px); the volume root has the custom-icon flag |
 | `.DS_Store` | the Finder window (below) |
 
 Finder hides the two dot files. The zip's `README.txt` is not carried: the window shows only the app and the link.
@@ -81,7 +81,7 @@ sidebar.
 - **Format:** read-only UDIF, zlib level 9 (UDZO), 256 KiB chunks. Disk layout as libdmg-hfsplus writes it: driver
   descriptor map, Apple partition map, ATAPI driver partition, one `Apple_HFSX` partition, free space (as in Firefox's
   Linux-built images).
-- **Volume:** HFS+ "Git Worktree Client", case-insensitive, not journaled, 4 KiB blocks, sized to its contents plus
+- **Volume:** HFS+ "Simple Git Desktop", case-insensitive, not journaled, 4 KiB blocks, sized to its contents plus
   2 % and 16 MiB (0.33.0: a 198 MiB volume with 15 MiB free). Root folder `drwxr-xr-x`, every entry owned by 0:0; a
   copy dragged out of the image belongs to the user who makes it.
 - **Modes:** the zip's, entry for entry: folders `0755`, the 20 Mach-O files `0755`, other files `0644`, symlinks
@@ -177,18 +177,18 @@ All runtime behaviour on a Mac. In particular, what a user would see:
 The app is ad-hoc signed (no Apple Developer ID) and not notarized. Browsers mark downloads as quarantined, and macOS
 checks a quarantined app the first time it opens; apps that are not notarized are blocked until the user allows them.
 
-1. Open the downloaded `.dmg` and drag **Git Worktree Client** onto **Applications**. Eject the disk image.
-2. Open Git Worktree Client from Applications. The first time, macOS refuses ("Apple cannot check “Git Worktree
-   Client” for malicious software", or similar). Click **Done** (or **OK**), not **Move to Trash**.
+1. Open the downloaded `.dmg` and drag **Simple Git Desktop** onto **Applications**. Eject the disk image.
+2. Open Simple Git Desktop from Applications. The first time, macOS refuses ("Apple cannot check “Simple Git
+   Desktop” for malicious software", or similar). Click **Done** (or **OK**), not **Move to Trash**.
 3. Open **System Settings › Privacy & Security**, scroll down to **Security** and click **Open Anyway** next to the
-   message about Git Worktree Client. The warning appears again: click **Open** (macOS may ask for your password).
+   message about Simple Git Desktop. The warning appears again: click **Open** (macOS may ask for your password).
    macOS keeps the app as an exception, and it opens normally from then on.
 
 On macOS 14 and earlier, Control-click (or right-click) the app in Finder › **Open** › **Open** does the same; macOS 15
 removed that shortcut. On any version, removing the quarantine flag in Terminal also works, then open the app normally:
 
 ```sh
-xattr -dr com.apple.quarantine "/Applications/Git Worktree Client.app"
+xattr -dr com.apple.quarantine "/Applications/Simple Git Desktop.app"
 ```
 
 - Open the app from Applications, not from the mounted image: a quarantined app opened where it was downloaded runs
@@ -206,19 +206,19 @@ xattr -dr com.apple.quarantine "/Applications/Git Worktree Client.app"
 On a Mac with Apple silicon, as a normal user, with the image downloaded through a browser so that it is quarantined:
 
 ```sh
-shasum -a 256 GitWorktreeClient-0.33.0-osx-arm64.dmg            # against SHA256SUMS
-xattr -l GitWorktreeClient-0.33.0-osx-arm64.dmg                 # com.apple.quarantine present
-hdiutil imageinfo GitWorktreeClient-0.33.0-osx-arm64.dmg | head -n 20   # Format: UDZO
-hdiutil verify GitWorktreeClient-0.33.0-osx-arm64.dmg           # checksums
+shasum -a 256 SimpleGitDesktop-0.33.0-osx-arm64.dmg            # against SHA256SUMS
+xattr -l SimpleGitDesktop-0.33.0-osx-arm64.dmg                 # com.apple.quarantine present
+hdiutil imageinfo SimpleGitDesktop-0.33.0-osx-arm64.dmg | head -n 20   # Format: UDZO
+hdiutil verify SimpleGitDesktop-0.33.0-osx-arm64.dmg           # checksums
 ```
 
 Then double-click the image and record: whether the window opens by itself and matches [the layout](#layout) (take a
 screenshot), the volume icon, and the Applications link's icon. Drag the app to Applications, eject, and check the copy:
 
 ```sh
-codesign --verify --deep --strict --verbose=2 "/Applications/Git Worktree Client.app"
-spctl --assess --type execute --verbose "/Applications/Git Worktree Client.app"   # expected: rejected (not notarized)
-ls -l "/Applications/Git Worktree Client.app/Contents/MacOS" | head               # symlinks kept, GitWorktreeClient -rwxr-xr-x
+codesign --verify --deep --strict --verbose=2 "/Applications/Simple Git Desktop.app"
+spctl --assess --type execute --verbose "/Applications/Simple Git Desktop.app"   # expected: rejected (not notarized)
+ls -l "/Applications/Simple Git Desktop.app/Contents/MacOS" | head               # symlinks kept, SimpleGitDesktop -rwxr-xr-x
 ```
 
 Open the app and follow [First start](#first-start-on-a-mac-for-users), recording each dialog's text. Report the macOS

@@ -26,6 +26,6 @@ run() {
 }
 run scale2.0 AVALONIA_GLOBAL_SCALE_FACTOR=2
 run scale1.5 AVALONIA_GLOBAL_SCALE_FACTOR=1.5
-echo "Xft.dpi: 144" | xrdb -merge; run xftdpi144 GWC_DUMMY=1; echo "Xft.dpi: 96" | xrdb -merge
-run scale1.0 GWC_DUMMY=1
+echo "Xft.dpi: 144" | xrdb -merge; run xftdpi144 SIMPLE_GIT_DESKTOP_DUMMY=1; echo "Xft.dpi: 96" | xrdb -merge
+run scale1.0 SIMPLE_GIT_DESKTOP_DUMMY=1
 stopapp

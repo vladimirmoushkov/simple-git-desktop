@@ -5,17 +5,17 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Git Worktree Client</string>
+	<string>Simple Git Desktop</string>
 	<key>CFBundleExecutable</key>
-	<string>GitWorktreeClient</string>
+	<string>SimpleGitDesktop</string>
 	<key>CFBundleIconFile</key>
-	<string>GitWorktreeClient.icns</string>
+	<string>SimpleGitDesktop.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>{{BUNDLE_ID}}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Git Worktree Client</string>
+	<string>Simple Git Desktop</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -39,6 +39,6 @@
 	<key>NSRequiresAquaSystemAppearance</key>
 	<false/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Git Worktree Client {{VERSION}} ({{COMMIT_SHORT}})</string>
+	<string>Simple Git Desktop {{VERSION}} ({{COMMIT_SHORT}})</string>
 </dict>
 </plist>

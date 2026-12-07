@@ -1,0 +1,142 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:dlg="using:SimpleGit.Workspace.Dialogs"
+             xmlns:views="using:SimpleGit.Desktop.Views.Dialogs"
+             x:Class="SimpleGit.Desktop.Views.Dialogs.DialogHost"
+             x:DataType="dlg:DialogService"
+             IsVisible="{Binding IsOpen}">
+  <!-- In-window dialogs over a scrim (design/lab MainMock "DialogLayer"). One at a time; focus is trapped inside.
+       Body templates: confirmation, message with details, and the generic form. A feature dialog with its own body
+       registers a view in DialogViews (searched first). -->
+  <UserControl.DataTemplates>
+    <DataTemplate DataType="dlg:ConfirmationDialog">
+      <StackPanel Spacing="10">
+        <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+        <Border IsVisible="{Binding HasTarget}" Background="{DynamicResource SgPanelAltBg}" CornerRadius="6" Padding="10,7">
+          <SelectableTextBlock Text="{Binding Target}" FontFamily="{DynamicResource SgMonoFont}" FontSize="12.5" TextWrapping="Wrap"
+                               AutomationProperties.Name="{Binding Target}" />
+        </Border>
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:MessageDialog">
+      <StackPanel Spacing="10">
+        <!-- The text takes the width the dialog has left (a horizontal stack would let it run past the right edge). -->
+        <Grid ColumnDefinitions="Auto,*">
+          <sg:Icon Data="{StaticResource IconError}" Size="16" Foreground="{DynamicResource SgDanger}" IsVisible="{Binding IsError}"
+                    VerticalAlignment="Top" Margin="0,1,8,0" />
+          <SelectableTextBlock Grid.Column="1" Text="{Binding Message}" TextWrapping="Wrap" />
+        </Grid>
+        <ToggleButton IsVisible="{Binding HasDetails}" IsChecked="{Binding ShowDetails}" Width="NaN" Padding="6,0"
+                      HorizontalAlignment="Left" Classes="details" AutomationProperties.Name="Show details">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <sg:Icon Data="{StaticResource IconChevronRight}" Size="13" Classes="disclosure" />
+            <TextBlock Text="Details" VerticalAlignment="Center" />
+          </StackPanel>
+        </ToggleButton>
+        <Border IsVisible="{Binding ShowDetails}" Background="{DynamicResource SgPanelAltBg}" CornerRadius="6" Padding="10,8">
+          <ScrollViewer MaxHeight="240" HorizontalScrollBarVisibility="Auto">
+            <SelectableTextBlock Text="{Binding Details}" FontFamily="{DynamicResource SgMonoFont}" FontSize="12" />
+          </ScrollViewer>
+        </Border>
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:FormDialog">
+      <ItemsControl ItemsSource="{Binding Fields}">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate><StackPanel Spacing="14" /></ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+      </ItemsControl>
+    </DataTemplate>
+    <!-- Form fields: label above (an access key in the label focuses the field), hint or error below -->
+    <DataTemplate DataType="dlg:TextField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <Label Classes="field" Content="{Binding Label}" Target="{Binding #Input}" />
+        <TextBox Name="Input" Text="{Binding Text}" PlaceholderText="{Binding Placeholder}" AcceptsReturn="{Binding IsMultiline}"
+                 TextWrapping="Wrap" Classes.mono="{Binding IsMonospace}" IsEnabled="{Binding IsEnabled}"
+                 AutomationProperties.Name="{Binding Label}" />
+        <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
+                   IsVisible="{Binding HintOrError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:PathField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <Label Classes="field" Content="{Binding Label}" Target="{Binding #Input}" />
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBox Name="Input" Text="{Binding Text}" IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="{Binding Label}" />
+          <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" Command="{Binding Browse}" IsEnabled="{Binding IsEnabled}"
+                  ToolTip.Tip="{Binding BrowseTooltip}" AutomationProperties.Name="{Binding BrowseTooltip}">
+            <sg:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
+          </Button>
+        </Grid>
+        <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
+                   IsVisible="{Binding HintOrError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:ChoiceField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <Label Classes="field" Content="{Binding Label}" Target="{Binding #Input}" />
+        <ComboBox Name="Input" ItemsSource="{Binding Items}" SelectedItem="{Binding Selected}" HorizontalAlignment="Stretch"
+                  IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="{Binding Label}" />
+        <TextBlock Classes="hint" Classes.error="{Binding HasShownError}" Text="{Binding HintOrError}" TextWrapping="Wrap"
+                   IsVisible="{Binding HintOrError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:CheckField">
+      <StackPanel IsVisible="{Binding IsVisible}">
+        <CheckBox Content="{Binding Label}" IsChecked="{Binding IsChecked}" IsEnabled="{Binding IsEnabled}" />
+        <TextBlock Classes="hint" Text="{Binding Hint}" TextWrapping="Wrap"
+                   IsVisible="{Binding Hint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      </StackPanel>
+    </DataTemplate>
+    <DataTemplate DataType="dlg:NoteField">
+      <TextBlock Classes="secondary" Text="{Binding Text}" TextWrapping="Wrap" />
+    </DataTemplate>
+  </UserControl.DataTemplates>
+  <Panel>
+    <Border Name="Scrim" Background="{DynamicResource SgScrim}" />
+    <Border Name="Surface" Classes="dialog" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24"
+            KeyboardNavigation.TabNavigation="Cycle" Width="{Binding Current.Width, FallbackValue=440}"
+            AutomationProperties.Name="{Binding Current.Title, FallbackValue=''}">
+      <DockPanel DataContext="{Binding Current}" x:DataType="dlg:DialogViewModel">
+        <Border DockPanel.Dock="Bottom" Classes="dialog-footer">
+          <Grid ColumnDefinitions="*,Auto">
+            <!-- Busy text or the error, never both. A plain panel gives the text the column's width, so a long
+                 message wraps beside the buttons instead of running under them. -->
+            <Panel VerticalAlignment="Center" Margin="0,0,12,0">
+              <TextBlock Text="{Binding BusyText}" IsVisible="{Binding IsBusy}" Classes="secondary" VerticalAlignment="Center"
+                         TextWrapping="Wrap" />
+              <TextBlock Text="{Binding Error}" Classes="secondary error" TextWrapping="Wrap"
+                         VerticalAlignment="Center" AutomationProperties.LiveSetting="Assertive">
+                <TextBlock.IsVisible>
+                  <MultiBinding Converter="{x:Static BoolConverters.And}">
+                    <Binding Path="HasError" />
+                    <Binding Path="!IsBusy" />
+                  </MultiBinding>
+                </TextBlock.IsVisible>
+              </TextBlock>
+            </Panel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Bottom">
+              <Button Name="CancelButton" Content="{Binding CancelText}" IsVisible="{Binding HasCancel}" MinWidth="80"
+                      Command="{Binding Cancel}" />
+              <!-- A second way to go on ("Bring changes"), never the default -->
+              <Button Name="SecondaryButton" Content="{Binding SecondaryText}" IsVisible="{Binding HasSecondary}" MinWidth="80"
+                      Command="{Binding AcceptSecondary}" IsEnabled="{Binding !IsBusy}" />
+              <Button Name="PrimaryButton" Content="{Binding PrimaryText}" MinWidth="80" Command="{Binding Accept}"
+                      IsEnabled="{Binding CanAccept}" Classes.primary="{Binding !IsDestructive}" Classes.danger="{Binding IsDestructive}" />
+            </StackPanel>
+          </Grid>
+        </Border>
+        <StackPanel DockPanel.Dock="Top" Margin="20,18,20,12" Spacing="3">
+          <TextBlock Classes="title" Text="{Binding Title}" TextWrapping="Wrap" />
+          <TextBlock Classes="secondary" Text="{Binding Subtitle}" IsVisible="{Binding HasSubtitle}" TextWrapping="Wrap" />
+        </StackPanel>
+        <!-- The gap under the header stays put; a hairline appears once the body has scrolled under it. -->
+        <Border Name="HeaderLine" DockPanel.Dock="Top" Height="1" Background="{DynamicResource SgLine}" Opacity="0" />
+        <ScrollViewer Name="Body" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto" MaxHeight="520">
+          <ContentControl Content="{Binding}" Margin="20,2,20,14" IsEnabled="{Binding !IsBusy}" />
+        </ScrollViewer>
+      </DockPanel>
+    </Border>
+  </Panel>
+</UserControl>

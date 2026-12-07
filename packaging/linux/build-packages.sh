@@ -1,8 +1,8 @@
 #!/bin/sh
 # Writes the Linux installer packages with nFPM and checks them (run by packaging/installers/linux.ps1 in the
-# gwc-nfpm image, packaging/docker/nfpm.Dockerfile):
+# simplegit-nfpm image, packaging/docker/nfpm.Dockerfile):
 #   build-packages.sh <archive.tar.gz> <archive-sha256> <out-dir> <stage-dir> <format>=<file name>=<version> ...
-# <stage-dir> holds what linux.ps1 prepared: nfpm-<format>.yaml, changelog.yml, copyright, git-worktree-client.1,
+# <stage-dir> holds what linux.ps1 prepared: nfpm-<format>.yaml, changelog.yml, copyright, simple-git-desktop.1,
 # licence files. <version> is the package version as the format writes it (0.33.0, 0.33.0-1). Per format (deb, rpm,
 # archlinux) the script
 #   1. builds <out-dir>/<file name> with nFPM from the unpacked portable package;
@@ -32,19 +32,19 @@ mv "$work/unpack"/* "$work/payload"
 cp -a "$work/payload" "$work/payload-deb"
 find "$work/payload-deb/app" -type f -name '*.so' -exec chmod 0644 {} +
 cp -R "$stage"/. "$work/gen/"
-gzip -9n -c "$work/gen/git-worktree-client.1" >"$work/gen/git-worktree-client.1.gz"
+gzip -9n -c "$work/gen/simple-git-desktop.1" >"$work/gen/simple-git-desktop.1.gz"
 gzip -9n -c "$work/gen/changelog" >"$work/gen/changelog.gz"
 
 # What each package must contain: install path -> source file in the payload (or in gen/).
 expected_files() {
   p=$1
   (cd "$p/app" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) |
-    while IFS= read -r f; do printf '/opt/git-worktree-client/app/%s\t%s\n' "$f" "$p/app/$f"; done
-  printf '/opt/git-worktree-client/git-worktree-client\t%s\n' "$p/git-worktree-client"
-  printf '/usr/share/applications/git-worktree-client.desktop\t%s\n' "$p/share/applications/git-worktree-client.desktop"
+    while IFS= read -r f; do printf '/opt/simple-git-desktop/app/%s\t%s\n' "$f" "$p/app/$f"; done
+  printf '/opt/simple-git-desktop/simple-git-desktop\t%s\n' "$p/simple-git-desktop"
+  printf '/usr/share/applications/simple-git-desktop.desktop\t%s\n' "$p/share/applications/simple-git-desktop.desktop"
   (cd "$p/share/icons" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) |
     while IFS= read -r f; do printf '/usr/share/icons/%s\t%s\n' "$f" "$p/share/icons/$f"; done
-  printf '/usr/share/man/man1/git-worktree-client.1.gz\t%s\n' "$work/gen/git-worktree-client.1.gz"
+  printf '/usr/share/man/man1/simple-git-desktop.1.gz\t%s\n' "$work/gen/simple-git-desktop.1.gz"
 }
 
 # path size sha256 mode kind (symlinks: size and hash of the target text, like the portable package's manifest)
@@ -79,7 +79,7 @@ for spec in "$@"; do
   case "$format" in
     deb)
       identity="$(dpkg-deb -f "$tmp" Package) $(dpkg-deb -f "$tmp" Version) $(dpkg-deb -f "$tmp" Architecture)"
-      [ "$identity" = "git-worktree-client $version amd64" ] || fail "deb: package says '$identity', expected 'git-worktree-client $version amd64'"
+      [ "$identity" = "simple-git-desktop $version amd64" ] || fail "deb: package says '$identity', expected 'simple-git-desktop $version amd64'"
       dpkg-deb --info "$tmp" | sed 's/^/  /'
       dpkg-deb -x "$tmp" "$x/root"
       dpkg-deb -e "$tmp" "$x/control"
@@ -90,7 +90,7 @@ for spec in "$@"; do
       ;;
     rpm)
       identity=$(rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}' "$tmp" 2>/dev/null)
-      [ "$identity" = "git-worktree-client $version x86_64" ] || fail "rpm: package says '$identity', expected 'git-worktree-client $version x86_64'"
+      [ "$identity" = "simple-git-desktop $version x86_64" ] || fail "rpm: package says '$identity', expected 'simple-git-desktop $version x86_64'"
       rpm -qp --info "$tmp" 2>/dev/null | sed 's/^/  /'
       rpm -K --nosignature "$tmp" | sed 's/^/  /'
       (cd "$x/root" && rpm2cpio "$tmp" | cpio -idm --quiet --no-absolute-filenames)
@@ -116,7 +116,7 @@ for spec in "$@"; do
       [ "$(tar --zstd -tf "$tmp" | head -n 2 | tr '\n' ' ')" = ".PKGINFO .MTREE " ] || fail "archlinux: .PKGINFO and .MTREE are not first"
       tar --zstd -xf "$tmp" -C "$x/root"
       identity="$(sed -n 's/^pkgname = //p' "$x/root/.PKGINFO") $(sed -n 's/^pkgver = //p' "$x/root/.PKGINFO") $(sed -n 's/^arch = //p' "$x/root/.PKGINFO")"
-      [ "$identity" = "git-worktree-client $version x86_64" ] || fail "archlinux: .PKGINFO says '$identity', expected 'git-worktree-client $version x86_64'"
+      [ "$identity" = "simple-git-desktop $version x86_64" ] || fail "archlinux: .PKGINFO says '$identity', expected 'simple-git-desktop $version x86_64'"
       sed 's/^/  /' "$x/root/.PKGINFO"
       sed -n 's/^depend = //p' "$x/root/.PKGINFO" >"$stage/$format.depends.txt"
       : >"$stage/$format.recommends.txt"
@@ -140,14 +140,14 @@ for spec in "$@"; do
     [ "$mode" = "$(printf '%04o' "0$(stat -c %a "$source")")" ] || { echo "  mode $mode differs from the source's: $path"; problems=$((problems + 1)); }
   done <"$expected"
   # The command symlink.
-  link=$(awk -F '\t' '$1 == "/usr/bin/git-worktree-client" && $5 == "symlink" {print $6}' "$stage/$format.files.tsv")
-  [ "$link" = /opt/git-worktree-client/git-worktree-client ] || { echo "  /usr/bin/git-worktree-client is not a symlink to the launcher (${link:-missing})"; problems=$((problems + 1)); }
+  link=$(awk -F '\t' '$1 == "/usr/bin/simple-git-desktop" && $5 == "symlink" {print $6}' "$stage/$format.files.tsv")
+  [ "$link" = /opt/simple-git-desktop/simple-git-desktop ] || { echo "  /usr/bin/simple-git-desktop is not a symlink to the launcher (${link:-missing})"; problems=$((problems + 1)); }
   # Nothing else but licence files.
   cut -f1 "$expected" | LC_ALL=C sort >"$x/expected-paths"
   extra=$(cut -f1 "$stage/$format.files.tsv" | LC_ALL=C sort | comm -23 - "$x/expected-paths" |
-    grep -v -e '^/usr/bin/git-worktree-client$' -e '^/usr/share/doc/git-worktree-client/' -e '^/usr/share/licenses/git-worktree-client/' || true)
+    grep -v -e '^/usr/bin/simple-git-desktop$' -e '^/usr/share/doc/simple-git-desktop/' -e '^/usr/share/licenses/simple-git-desktop/' || true)
   [ -z "$extra" ] || { echo "$extra" | sed 's/^/  unexpected: /'; problems=$((problems + 1)); }
-  licences=$(cut -f1 "$stage/$format.files.tsv" | grep -e '^/usr/share/doc/git-worktree-client/' -e '^/usr/share/licenses/git-worktree-client/' | tr '\n' ' ')
+  licences=$(cut -f1 "$stage/$format.files.tsv" | grep -e '^/usr/share/doc/simple-git-desktop/' -e '^/usr/share/licenses/simple-git-desktop/' | tr '\n' ' ')
   [ -n "$licences" ] || { echo "  no licence files"; problems=$((problems + 1)); }
   [ "$problems" -eq 0 ] || fail "$format: $problems problem(s) in $name"
   echo "  contents: $(($(wc -l <"$expected") - 1)) files of the portable package (same SHA-256 and mode$([ "$format" = deb ] && echo ', shared libraries 0644')), man page, command symlink, $licences"

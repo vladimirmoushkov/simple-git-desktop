@@ -1,4 +1,4 @@
-# Git Worktree Client interface design
+# Simple Git Desktop interface design
 
 This is the design for the portable frontend. It keeps the R32 layout: a dark title and status area, medium-tone repository, worktree and branch selectors, and lighter working surfaces, with the file list on the left and the comparison on the right. The comparison is the reason the app exists, so every other element is quieter than the code.
 
@@ -24,7 +24,7 @@ This is the design for the portable frontend. It keeps the R32 layout: a dark ti
 
 ## Tokens
 
-Colors live in `design/palette.json` and are generated into `src/GitWorktreeClient.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 104 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
+Colors live in `design/palette.json` and are generated into `src/SimpleGit.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 104 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
 
 | Level | Role | Light | Dark |
 | --- | --- | --- | --- |

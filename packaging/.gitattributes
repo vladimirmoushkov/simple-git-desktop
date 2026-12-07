@@ -1,6 +1,6 @@
 # Files that end up in the Linux and macOS packages must keep LF line endings on every checkout.
 *.sh text eol=lf
-linux/git-worktree-client text eol=lf
+linux/simple-git-desktop text eol=lf
 *.desktop text eol=lf
 *.plist text eol=lf
 *.Dockerfile text eol=lf

@@ -1,18 +1,18 @@
 #requires -Version 7.4
 <#
 .SYNOPSIS
-  Builds the release packages of Git Worktree Client from this checkout.
+  Builds the release packages of Simple Git Desktop from this checkout.
 
 .DESCRIPTION
   For each runtime: dotnet publish (self-contained, the publish configuration below), remove debug symbols, rename the
-  apphost to GitWorktreeClient(.exe), lay out the package, write the archive with a fixed entry order, fixed
+  apphost to SimpleGitDesktop(.exe), lay out the package, write the archive with a fixed entry order, fixed
   timestamps (the commit time) and explicit Unix modes, and write <package>.manifest.json next to it.
 
-    win-x64    GitWorktreeClient-<version>-win-x64.zip      folder + README.txt
-    linux-x64  GitWorktreeClient-<version>-linux-x64.tar.gz app/, launcher, .desktop, hicolor icons, install.sh/uninstall.sh
-    osx-arm64  GitWorktreeClient-<version>-osx-arm64.zip    "Git Worktree Client.app" (arm64-only, ad-hoc signed) + README.txt
+    win-x64    SimpleGitDesktop-<version>-win-x64.zip      folder + README.txt
+    linux-x64  SimpleGitDesktop-<version>-linux-x64.tar.gz app/, launcher, .desktop, hicolor icons, install.sh/uninstall.sh
+    osx-arm64  SimpleGitDesktop-<version>-osx-arm64.zip    "Simple Git Desktop.app" (arm64-only, ad-hoc signed) + README.txt
 
-  The macOS bundle is thinned, signed (rcodesign) and zipped by packaging/macos/sign-and-zip.sh in the gwc-packager
+  The macOS bundle is thinned, signed (rcodesign) and zipped by packaging/macos/sign-and-zip.sh in the simplegit-packager
   Docker image (packaging/docker/packager.Dockerfile, built on first use), or natively with -NoDocker when rcodesign,
   llvm-lipo, llvm-otool, file, zip, unzip and python3 are on PATH. The Linux archive is written by this script
   (System.Formats.Tar) and its listing is checked with GNU tar in the same image (or natively).
@@ -21,10 +21,10 @@
 
   Then the installers, each from its portable package by packaging/installers/<os>.ps1 (skip them with -NoInstallers):
 
-    win-x64    GitWorktreeClient-<version>-win-x64.msi       per-user MSI (WiX 5; Windows only)
-    osx-arm64  GitWorktreeClient-<version>-osx-arm64.dmg     disk image (libdmg-hfsplus in Docker)
-    linux-x64  git-worktree-client_<version>_amd64.deb, git-worktree-client-<version>-1.x86_64.rpm,
-               git-worktree-client-<version>-1-x86_64.pkg.tar.zst   (nFPM in Docker)
+    win-x64    SimpleGitDesktop-<version>-win-x64.msi       per-user MSI (WiX 5; Windows only)
+    osx-arm64  SimpleGitDesktop-<version>-osx-arm64.dmg     disk image (libdmg-hfsplus in Docker)
+    linux-x64  simple-git-desktop_<version>_amd64.deb, simple-git-desktop-<version>-1.x86_64.rpm,
+               simple-git-desktop-<version>-1-x86_64.pkg.tar.zst   (nFPM in Docker)
 
   SHA256SUMS lists every package and installer in the version folder.
 
@@ -37,8 +37,8 @@ param(
     [ValidateSet('win-x64', 'linux-x64', 'osx-arm64', 'all')] [string] $Runtime = 'all',
     [string] $Version,
     [string] $OutputRoot,
-    [string] $BundleId = 'org.gitworktreeclient.GitWorktreeClient',
-    [string] $PackagerImage = 'gwc-packager:1',
+    [string] $BundleId = 'io.github.vladimirmoushkov.simplegitdesktop',
+    [string] $PackagerImage = 'simplegit-packager:1',
     [switch] $NoDocker,
     [switch] $NoInstallers,
     [switch] $KeepStage
@@ -60,10 +60,10 @@ $PublishProperties = [ordered]@{
 }
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$project = Join-Path $root 'src/GitWorktreeClient.Desktop/GitWorktreeClient.Desktop.csproj'
-$assemblyName = 'GitWorktreeClient.Desktop'
-$exeName = 'GitWorktreeClient'
-$wmClass = 'GitWorktreeClient.Desktop'   # X11 WM_CLASS Avalonia sets (entry assembly name), for StartupWMClass
+$project = Join-Path $root 'src/SimpleGit.Desktop/SimpleGit.Desktop.csproj'
+$assemblyName = 'SimpleGit.Desktop'
+$exeName = 'SimpleGitDesktop'
+$wmClass = 'SimpleGit.Desktop'   # X11 WM_CLASS Avalonia sets (entry assembly name), for StartupWMClass
 $runtimes = if ($Runtime -eq 'all') { @('win-x64', 'linux-x64', 'osx-arm64') } else { @($Runtime) }
 
 if (-not $Version) {
@@ -91,7 +91,7 @@ $dirty = [bool](& git -C $root status --porcelain --untracked-files=no)
 $epoch = [long](& git -C $root log -1 --format=%ct).Trim()
 $sdkVersion = (& dotnet --version).Trim()
 $buildTime = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-Write-Host "Git Worktree Client $Version from $commitShort$(if ($dirty) { ' (uncommitted changes)' }), SDK $sdkVersion -> $out"
+Write-Host "Simple Git Desktop $Version from $commitShort$(if ($dirty) { ' (uncommitted changes)' }), SDK $sdkVersion -> $out"
 
 $docker = $null
 function Initialize-Packager {
@@ -137,7 +137,7 @@ function Invoke-PackagerOutput([hashtable] $Mounts, [string[]] $Command) {
 # ---------------------------------------------------------------- per runtime
 $built = @()
 foreach ($rid in $runtimes) {
-    $name = "GitWorktreeClient-$Version-$rid"
+    $name = "SimpleGitDesktop-$Version-$rid"
     $log = Join-Path $out "build-$rid.log"
     Remove-Item -LiteralPath $log -ErrorAction SilentlyContinue
     foreach ($old in Get-ChildItem -LiteralPath $out -Filter "$name.*") { Remove-Item -LiteralPath $old.FullName -Force }
@@ -173,7 +173,7 @@ foreach ($rid in $runtimes) {
     $avalonia = ($deps['libraries'].Keys | Where-Object { $_ -like 'Avalonia/*' } | Select-Object -First 1) -replace '^Avalonia/', ''
     $dotnetRuntime = @($runtimeConfig.runtimeOptions.includedFrameworks | Where-Object name -eq 'Microsoft.NETCore.App')[0].version
     $facts = [ordered]@{
-        product = 'Git Worktree Client'
+        product = 'Simple Git Desktop'
         version = $Version
         runtime = $rid
         commit = $commit
@@ -208,7 +208,7 @@ foreach ($rid in $runtimes) {
                     fileVersion = $info.FileVersion; productVersion = $info.ProductVersion
                     iconPresent = ($null -ne $icon)
                 }
-                if ($info.ProductName -ne 'Git Worktree Client' -or -not $info.ProductVersion.StartsWith($Version)) {
+                if ($info.ProductName -ne 'Simple Git Desktop' -or -not $info.ProductVersion.StartsWith($Version)) {
                     throw "[$rid] version resources are wrong: $($info.ProductName) $($info.ProductVersion)"
                 }
             } else {
@@ -229,17 +229,17 @@ foreach ($rid in $runtimes) {
             $tokens['GLIBC'] = $glibc
             $tokens['RUNTIME_PACKAGES'] = (Get-Content (Join-Path $PSScriptRoot 'linux/runtime-packages.txt') |
                 Where-Object { $_ -match '^[a-z]' } | ForEach-Object { "    $_" }) -join "`n"
-            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/git-worktree-client') (Join-Path $packageRoot 'git-worktree-client') $tokens
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/simple-git-desktop') (Join-Path $packageRoot 'simple-git-desktop') $tokens
             Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/install.sh') (Join-Path $packageRoot 'install.sh') $tokens
             Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/uninstall.sh') (Join-Path $packageRoot 'uninstall.sh') $tokens
             Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/README.txt') (Join-Path $packageRoot 'README.txt') $tokens
-            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/git-worktree-client.desktop') (Join-Path $packageRoot 'share/applications/git-worktree-client.desktop') $tokens
-            $images = Get-IcoPngImages (Join-Path $root 'src/GitWorktreeClient.Desktop/Assets/GitWorktreeClient.ico')
+            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/simple-git-desktop.desktop') (Join-Path $packageRoot 'share/applications/simple-git-desktop.desktop') $tokens
+            $images = Get-IcoPngImages (Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico')
             foreach ($size in 16, 24, 32, 48, 64, 96, 128, 256) {
                 if (-not $images.Contains($size)) { continue }
                 $dir = Join-Path $packageRoot "share/icons/hicolor/${size}x$size/apps"
                 New-Item -ItemType Directory -Force $dir | Out-Null
-                [System.IO.File]::WriteAllBytes((Join-Path $dir 'git-worktree-client.png'), [byte[]]$images[$size])
+                [System.IO.File]::WriteAllBytes((Join-Path $dir 'simple-git-desktop.png'), [byte[]]$images[$size])
             }
             $facts['executable'] = "$name/app/$exeName"
             $package = Join-Path $out "$name.tar.gz"
@@ -251,17 +251,17 @@ foreach ($rid in $runtimes) {
             Invoke-Packager @{ $out = '/out' } @('sh', '/scripts/linux/check-archive.sh', "/out/$name.tar.gz", $name) $listing
         }
         'osx-arm64' {
-            $app = Join-Path $packageRoot 'Git Worktree Client.app'
+            $app = Join-Path $packageRoot 'Simple Git Desktop.app'
             $contents = Join-Path $app 'Contents'
             New-Item -ItemType Directory -Force (Join-Path $contents 'Resources') | Out-Null
             Copy-Item -Recurse $publish (Join-Path $contents 'MacOS')
             Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/Info.plist') (Join-Path $contents 'Info.plist') $tokens
             [System.IO.File]::WriteAllText((Join-Path $contents 'PkgInfo'), 'APPL????')
-            $images = Get-IcoPngImages (Join-Path $root 'src/GitWorktreeClient.Desktop/Assets/GitWorktreeClient.ico')
-            $icnsTypes = New-Icns $images (Join-Path $contents 'Resources/GitWorktreeClient.icns')
+            $images = Get-IcoPngImages (Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico')
+            $icnsTypes = New-Icns $images (Join-Path $contents 'Resources/SimpleGitDesktop.icns')
             Add-Content $log "icns: $($icnsTypes -join ', ')"
             Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/README.txt') (Join-Path $packageRoot 'README.txt') $tokens
-            $facts['executable'] = "$name/Git Worktree Client.app/Contents/MacOS/$exeName"
+            $facts['executable'] = "$name/Simple Git Desktop.app/Contents/MacOS/$exeName"
             $facts['bundleIdentifier'] = $BundleId
             $facts['signature'] = 'ad-hoc (rcodesign), not notarized'
             $package = Join-Path $out "$name.zip"
@@ -298,7 +298,7 @@ if (-not $NoInstallers) {
 # SHA256SUMS over every package and installer in the version folder (sha256sum -c compatible). Test MSIs
 # (-TestVersion, "-test.msi") are never listed.
 $sums = Get-ChildItem -LiteralPath $out -File |
-    Where-Object { $_.Name -cmatch '^GitWorktreeClient-.*\.(zip|tar\.gz|msi|dmg)$' -or $_.Name -cmatch '^git-worktree-client[_-].*\.(deb|rpm|pkg\.tar\.zst)$' } |
+    Where-Object { $_.Name -cmatch '^SimpleGitDesktop-.*\.(zip|tar\.gz|msi|dmg)$' -or $_.Name -cmatch '^simple-git-desktop[_-].*\.(deb|rpm|pkg\.tar\.zst)$' } |
     Where-Object { $_.Name -notlike '*-test.msi' } | Sort-Object Name -CaseSensitive |
     ForEach-Object { "$(Get-Sha256 $_.FullName)  $($_.Name)" }
 [System.IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($sums -join "`n") + "`n"))

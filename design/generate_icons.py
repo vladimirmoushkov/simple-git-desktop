@@ -1,4 +1,4 @@
-"""Generates src/GitWorktreeClient.Desktop/Theme/Icons.axaml from Lucide icons (ISC license).
+"""Generates src/SimpleGit.Desktop/Theme/Icons.axaml from Lucide icons (ISC license).
 
 Run from the repository root:  python design/generate_icons.py
 Downloads the pinned lucide-static release into design/.icon-cache (git-ignored) on first use.
@@ -191,7 +191,7 @@ for app_name, lucide_name in ICONS.items():
     data = convert(fetch(lucide_name))
     out.append(f'  <StreamGeometry x:Key="Icon{app_name}">{data}</StreamGeometry>')
 out += ["</ResourceDictionary>", ""]
-target = root / "src" / "GitWorktreeClient.Desktop" / "Theme" / "Icons.axaml"
+target = root / "src" / "SimpleGit.Desktop" / "Theme" / "Icons.axaml"
 target.write_text("\n".join(out), encoding="utf-8")
 (root / "design" / "icons.json").write_text(json.dumps({"lucide": VERSION, "icons": ICONS}, indent=2) + "\n", encoding="utf-8")
 print(f"wrote {target} ({len(ICONS)} icons, Lucide {VERSION})")

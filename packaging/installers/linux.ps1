@@ -1,22 +1,22 @@
 #requires -Version 7.4
 <#
 .SYNOPSIS
-  Builds the Linux installer packages of Git Worktree Client (.deb, .rpm, Arch .pkg.tar.zst) from the portable
+  Builds the Linux installer packages of Simple Git Desktop (.deb, .rpm, Arch .pkg.tar.zst) from the portable
   Linux package, with nFPM in Docker.
 
 .DESCRIPTION
   Reads version, commit and commit time from the portable package's .manifest.json (next to -Archive), checks the
   archive against it, fills in packaging/linux/nfpm.yaml once per format and runs packaging/linux/build-packages.sh
-  in the gwc-nfpm image (packaging/docker/nfpm.Dockerfile, built on first use). The packages install exactly the
+  in the simplegit-nfpm image (packaging/docker/nfpm.Dockerfile, built on first use). The packages install exactly the
   archive's files:
 
-    /opt/git-worktree-client/app/               the self-contained application (the archive's app/)
-    /opt/git-worktree-client/git-worktree-client the launcher
-    /usr/bin/git-worktree-client                symlink to the launcher
-    /usr/share/applications/git-worktree-client.desktop
-    /usr/share/icons/hicolor/<size>/apps/git-worktree-client.png
-    /usr/share/man/man1/git-worktree-client.1.gz
-    licences: /usr/share/doc/git-worktree-client/copyright (deb), /usr/share/licenses/git-worktree-client/ (rpm, Arch)
+    /opt/simple-git-desktop/app/               the self-contained application (the archive's app/)
+    /opt/simple-git-desktop/simple-git-desktop the launcher
+    /usr/bin/simple-git-desktop                symlink to the launcher
+    /usr/share/applications/simple-git-desktop.desktop
+    /usr/share/icons/hicolor/<size>/apps/simple-git-desktop.png
+    /usr/share/man/man1/simple-git-desktop.1.gz
+    licences: /usr/share/doc/simple-git-desktop/copyright (deb), /usr/share/licenses/simple-git-desktop/ (rpm, Arch)
 
   Writes into -OutputDirectory, per format, the package and <package without extension>.manifest.json (package
   size and SHA-256, build facts, dependencies, one line per installed file), and build-linux-installers.log.
@@ -27,7 +27,7 @@
 
 .PARAMETER LicenseFile
   The project licence text, only for an archive without app/licenses/LICENSE (the app's build puts the project's
-  LICENSE and NOTICE there). Installed as /usr/share/licenses/git-worktree-client/LICENSE (rpm, Arch) and put at the
+  LICENSE and NOTICE there). Installed as /usr/share/licenses/simple-git-desktop/LICENSE (rpm, Arch) and put at the
   top of the Debian copyright file.
 
 .PARAMETER MinimumGitVersion
@@ -35,7 +35,7 @@
   (Ubuntu 22.04 has 2.34.1 and fails the shell self-check).
 
 .EXAMPLE
-  pwsh packaging/installers/linux.ps1 -Archive artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-linux-x64.tar.gz -OutputDirectory artifacts/packages/0.33.0
+  pwsh packaging/installers/linux.ps1 -Archive artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-linux-x64.tar.gz -OutputDirectory artifacts/packages/0.33.0
 #>
 [CmdletBinding()]
 param(
@@ -47,8 +47,8 @@ param(
     [ValidatePattern('^\d+\.\d+(\.\d+)?$')] [string] $MinimumGitVersion = '2.36',
     [string] $Copyright = 'Vladimir Moushkov',
     [string] $Maintainer = 'Vladimir Moushkov <21225376+vladimirmoushkov@users.noreply.github.com>',
-    [string] $Homepage = 'https://github.com/vladimirmoushkov/git-worktree-client',
-    [string] $Image = 'gwc-nfpm:1',
+    [string] $Homepage = 'https://github.com/vladimirmoushkov/simple-git-desktop',
+    [string] $Image = 'simplegit-nfpm:1',
     [switch] $KeepStage
 )
 
@@ -78,7 +78,7 @@ $problems = Test-PackageAgainstManifest -Package $Archive -ManifestPath $sourceM
 if ($problems.Count) { throw "$(Split-Path $Archive -Leaf) does not match its manifest: $($problems -join '; ')" }
 $root = ($source.executable -split '/')[0]   # the archive's root folder
 $paths = @($source.files | ForEach-Object { $_.path })
-foreach ($required in 'app/GitWorktreeClient', 'git-worktree-client', 'share/applications/git-worktree-client.desktop') {
+foreach ($required in 'app/SimpleGitDesktop', 'simple-git-desktop', 'share/applications/simple-git-desktop.desktop') {
     if ("$root/$required" -notin $paths) { throw "The archive has no $root/$required" }
 }
 
@@ -96,9 +96,9 @@ $commitTime = [DateTimeOffset]::ParseExact($commitTimeText, "yyyy-MM-dd'T'HH:mm:
     [Globalization.DateTimeStyles]::AssumeUniversal).UtcDateTime
 
 $targets = [ordered]@{
-    deb = [pscustomobject]@{ File = "git-worktree-client_${debVersion}_amd64.deb"; Version = $debVersion; ConfigVersion = $debVersion; Release = ''; Architecture = 'amd64' }
-    rpm = [pscustomobject]@{ File = "git-worktree-client-$debVersion-$packageRelease.x86_64.rpm"; Version = "$debVersion-$packageRelease"; ConfigVersion = $debVersion; Release = $packageRelease; Architecture = 'x86_64' }
-    archlinux = [pscustomobject]@{ File = "git-worktree-client-$archVersion-$packageRelease-x86_64.pkg.tar.zst"; Version = "$archVersion-$packageRelease"; ConfigVersion = $archVersion; Release = $packageRelease; Architecture = 'x86_64' }
+    deb = [pscustomobject]@{ File = "simple-git-desktop_${debVersion}_amd64.deb"; Version = $debVersion; ConfigVersion = $debVersion; Release = ''; Architecture = 'amd64' }
+    rpm = [pscustomobject]@{ File = "simple-git-desktop-$debVersion-$packageRelease.x86_64.rpm"; Version = "$debVersion-$packageRelease"; ConfigVersion = $debVersion; Release = $packageRelease; Architecture = 'x86_64' }
+    archlinux = [pscustomobject]@{ File = "simple-git-desktop-$archVersion-$packageRelease-x86_64.pkg.tar.zst"; Version = "$archVersion-$packageRelease"; ConfigVersion = $archVersion; Release = $packageRelease; Architecture = 'x86_64' }
 }
 function Get-ManifestPath([string] $Directory, [string] $File) {
     $stem = $File -replace '\.(deb|rpm|pkg\.tar\.zst)$', ''
@@ -116,7 +116,7 @@ foreach ($format in $Formats) {
         Remove-Item -LiteralPath $old -ErrorAction SilentlyContinue
     }
 }
-Write-Host "Git Worktree Client $version ($($source.commit.Substring(0, 10))) linux installers: $($Formats -join ', ') -> $out"
+Write-Host "Simple Git Desktop $version ($($source.commit.Substring(0, 10))) linux installers: $($Formats -join ', ') -> $out"
 
 # ---------------------------------------------------------------- stage: configuration and generated files
 $stageParent = Join-Path $out '.stage'
@@ -143,13 +143,13 @@ try {
 
 $summary = 'Desktop app for everyday Git work across several worktrees'
 $body = @(
-    'Git Worktree Client is a desktop app for everyday Git work across multiple'
+    'Simple Git Desktop is a desktop app for everyday Git work across multiple'
     'checkouts (worktrees) of the same repository: stage and review changes with'
     'unified or side-by-side diffs, browse and search the history, and create,'
     'switch and remove worktrees and branches. It uses the installed Git.'
     ''
     'The app is self-contained (it includes the .NET runtime) and is installed in'
-    '/opt/git-worktree-client. It is an X11 client; on Wayland it runs through'
+    '/opt/simple-git-desktop. It is an X11 client; on Wayland it runs through'
     'Xwayland.'
 )
 function Format-YamlBlock([string[]] $Lines) { ($Lines | ForEach-Object { if ($_) { "  $_" } else { '' } }) -join "`n" }
@@ -164,19 +164,19 @@ foreach ($file in $appFiles) {
 }
 function Get-AppContent([string] $Payload) {
     foreach ($dir in @('') + @($appDirs)) {
-        "  - dst: $(ConvertTo-YamlString ("/opt/git-worktree-client/app" + $(if ($dir) { "/$dir" })))"
+        "  - dst: $(ConvertTo-YamlString ("/opt/simple-git-desktop/app" + $(if ($dir) { "/$dir" })))"
         '    type: dir'
         '    file_info: { mode: 0755 }'
     }
     # Modes as unpacked from the archive (and 0644 shared libraries in payload-deb), read by nFPM from the files.
     foreach ($file in $appFiles) {
         "  - src: $(ConvertTo-YamlString "$Payload/app/$file")"
-        "    dst: $(ConvertTo-YamlString "/opt/git-worktree-client/app/$file")"
+        "    dst: $(ConvertTo-YamlString "/opt/simple-git-desktop/app/$file")"
     }
 }
 
 # Icons: every hicolor PNG of the archive, at the same place under /usr/share/icons.
-$icons = @($paths | ForEach-Object { if ($_ -match "^$([regex]::Escape($root))/share/icons/(hicolor/\d+x\d+/apps/git-worktree-client\.png)$") { $Matches[1] } })
+$icons = @($paths | ForEach-Object { if ($_ -match "^$([regex]::Escape($root))/share/icons/(hicolor/\d+x\d+/apps/simple-git-desktop\.png)$") { $Matches[1] } })
 if (-not $icons.Count) { throw 'The archive has no hicolor icons' }
 function Get-IconContent([string] $Payload) {
     foreach ($icon in $icons) {
@@ -191,7 +191,7 @@ function Get-IconContent([string] $Payload) {
 function Get-LicenceContent([string] $Source, [string] $Name) {
     foreach ($packager in 'rpm', 'archlinux') {
         "  - src: $(ConvertTo-YamlString $Source)"
-        "    dst: $(ConvertTo-YamlString "/usr/share/licenses/git-worktree-client/$Name")"
+        "    dst: $(ConvertTo-YamlString "/usr/share/licenses/simple-git-desktop/$Name")"
         if ($packager -eq 'rpm') { '    type: license' }
         '    file_info: { mode: 0644 }'
         "    packager: $packager"
@@ -229,7 +229,7 @@ foreach ($format in $Formats) {
 
 # Changelogs: one entry for this build. RPM: chglog format, which nFPM turns into %changelog (version-release, as
 # rpmlint expects). Debian: the changelog of a package without a Debian revision (build-packages.sh compresses it).
-$note = "Git Worktree Client $version, built from commit $($source.commit.Substring(0, 10))."
+$note = "Simple Git Desktop $version, built from commit $($source.commit.Substring(0, 10))."
 $changelog = @(
     "- semver: $(ConvertTo-YamlString "$version-$packageRelease")"
     "  date: $($commitTime.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
@@ -241,7 +241,7 @@ $changelog = @(
 [System.IO.File]::WriteAllText((Join-Path $stage 'changelog-rpm.yml'), "$changelog`n", [System.Text.UTF8Encoding]::new($false))
 $debianDate = $commitTime.ToString('ddd, dd MMM yyyy HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + ' +0000'
 $debianChangelog = @(
-    "git-worktree-client ($debVersion) stable; urgency=medium"
+    "simple-git-desktop ($debVersion) stable; urgency=medium"
     ''
     "  * $note"
     '    Release notes:'
@@ -268,7 +268,7 @@ Copy-TextTemplate (Join-Path $packaging 'linux/copyright') (Join-Path $stage 'co
     COPYRIGHT = "$($commitTime.Year) $Copyright"; LICENSE_SECTION = $licenceSection
     THIRD_PARTY_LIST = $thirdPartyList; THIRD_PARTY_TEXTS = $thirdPartyTexts
 }
-Copy-TextTemplate (Join-Path $packaging 'linux/git-worktree-client.1') (Join-Path $stage 'git-worktree-client.1') @{
+Copy-TextTemplate (Join-Path $packaging 'linux/simple-git-desktop.1') (Join-Path $stage 'simple-git-desktop.1') @{
     VERSION = $version; DATE = $commitTime.ToString('yyyy-MM-dd'); HOMEPAGE = $Homepage
 }
 
@@ -304,12 +304,12 @@ $built = foreach ($format in $Formats) {
         $item
     })
     $header = [ordered]@{
-        schema = 'gwc-package-manifest/1'
+        schema = 'simplegit-package-manifest/1'
         product = $source.product
         version = $version
         runtime = 'linux-x64'
         format = $format
-        packageName = 'git-worktree-client'
+        packageName = 'simple-git-desktop'
         packageVersion = $target.Version
         architecture = $target.Architecture
         commit = $source.commit

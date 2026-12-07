@@ -22,7 +22,7 @@ foreach ($run in 1..$Runs) {
         # entry: <scenario>[:<arg>]; "content-fonts:fonts" runs scenario-content.sh fonts on the fonts image
         $name, $arg = $entry -split ':', 2
         $script = if ($name -like 'content*') { 'scenario-content.sh' } else { "scenario-$name.sh" }
-        $image = if ($name -eq 'content-fonts') { 'gwc-qa-linux:ubuntu-fonts' } else { 'gwc-qa-linux:ubuntu' }
+        $image = if ($name -eq 'content-fonts') { 'simplegit-qa-linux:ubuntu-fonts' } else { 'simplegit-qa-linux:ubuntu' }
         $dir = Join-Path $Out "$name-run$run"
         $container = pwsh -NoProfile -File (Join-Path $PSScriptRoot 'run-container.ps1') -Image $image -Package $Package -Evidence $dir 2>&1 | Select-Object -Last 1
         if ($name -eq 'auth') { docker exec $container sh /qa/auth-sshd-root.sh | Out-Null }

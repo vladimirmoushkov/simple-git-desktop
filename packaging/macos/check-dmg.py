@@ -187,9 +187,9 @@ def main():
 
     expected = expected_entries(args.zip, args.app_name)
     app_count = len(expected)
-    icon = expected.get(f'{args.app_name}/Contents/Resources/GitWorktreeClient.icns')
+    icon = expected.get(f'{args.app_name}/Contents/Resources/SimpleGitDesktop.icns')
     if not icon:
-        raise SystemExit('zip: the app has no Contents/Resources/GitWorktreeClient.icns')
+        raise SystemExit('zip: the app has no Contents/Resources/SimpleGitDesktop.icns')
     expected['Applications'] = {'kind': 'symlink', 'mode': '0777', 'target': '/Applications', 'size': 13}
     expected['.VolumeIcon.icns'] = {'kind': 'file', 'mode': '0644', 'size': icon['size'], 'sha256': icon['sha256']}
     expected['.DS_Store'] = {'kind': 'file', 'mode': '0644'}

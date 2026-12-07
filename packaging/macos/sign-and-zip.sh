@@ -1,5 +1,5 @@
 #!/bin/sh
-# Finishes the macOS package on Linux (run by packaging/build.ps1 inside the gwc-packager image, or natively where
+# Finishes the macOS package on Linux (run by packaging/build.ps1 inside the simplegit-packager image, or natively where
 # rcodesign, llvm-lipo, llvm-otool, file, zip, unzip and python3 are on PATH):
 #   1. thins universal Mach-O files to arm64 and fails unless every Mach-O is arm64-only;
 #   2. sets LSMinimumSystemVersion to the highest minos of all Mach-O files;
@@ -9,7 +9,7 @@
 #      unzips into a fresh folder and verifies again.
 #
 #   sign-and-zip.sh <stage-dir> <out-zip> <epoch> <report-file>
-# <stage-dir> holds exactly one folder, which holds "Git Worktree Client.app" (and README.txt).
+# <stage-dir> holds exactly one folder, which holds "Simple Git Desktop.app" (and README.txt).
 set -eu
 stage=$1; out=$2; epoch=$3; report=$4
 here=$(cd "$(dirname "$0")" && pwd)
@@ -24,10 +24,10 @@ trap 'rm -rf "$work"' EXIT
 cp -R "$stage"/. "$work"/
 root=$(ls "$work")
 [ "$(printf '%s\n' "$root" | wc -l)" -eq 1 ] || fail "stage must hold one folder, found: $root"
-app="$work/$root/Git Worktree Client.app"
+app="$work/$root/Simple Git Desktop.app"
 [ -d "$app/Contents/MacOS" ] || fail "no bundle at $app"
 log "rcodesign: $(rcodesign --version)"
-log "bundle: $root/Git Worktree Client.app"
+log "bundle: $root/Simple Git Desktop.app"
 
 machos="$work/machos.txt"
 : >"$machos"
@@ -79,7 +79,7 @@ print("Info.plist: no document or URL types")
 EOF
 exe=$(python3 -c "import plistlib,sys;print(plistlib.load(open(sys.argv[1],'rb'))['CFBundleExecutable'])" "$plist")
 [ -f "$app/Contents/MacOS/$exe" ] || fail "CFBundleExecutable $exe is missing"
-[ -f "$app/Contents/Resources/GitWorktreeClient.icns" ] || fail "icon missing"
+[ -f "$app/Contents/Resources/SimpleGitDesktop.icns" ] || fail "icon missing"
 
 # Contents/MacOS is a nested-code location: Apple's sealing rules (and rcodesign) expect only Mach-O code there.
 # The .NET assemblies, .json files and licenses move to Contents/Resources/app (sealed as resources) and are
@@ -129,9 +129,9 @@ log "zip: $(basename "$out") $(wc -c <"$tmpzip") bytes"
 check="$work/unzipped"
 mkdir "$check"
 unzip -q "$tmpzip" -d "$check"
-capp="$check/$root/Git Worktree Client.app"
+capp="$check/$root/Simple Git Desktop.app"
 [ -x "$capp/Contents/MacOS/$exe" ] || fail "executable bit lost in the zip"
-zipinfo "$tmpzip" "$root/Git Worktree Client.app/Contents/MacOS/$exe" | tee -a "$report"
+zipinfo "$tmpzip" "$root/Simple Git Desktop.app/Contents/MacOS/$exe" | tee -a "$report"
 links=$(cd "$work/$root" && find . -type l | wc -l)
 clinks=$(cd "$check/$root" && find . -type l | wc -l)
 [ "$links" -eq "$clinks" ] || fail "symlinks: $links before zip, $clinks after"

@@ -1,0 +1,44 @@
+.TH SIMPLE\-GIT\-DESKTOP 1 "{{DATE}}" "Simple Git Desktop {{VERSION}}" "User Commands"
+.SH NAME
+simple\-git\-desktop \- desktop app for Git work across several worktrees
+.SH SYNOPSIS
+.B simple\-git\-desktop
+.RI [ path ]
+.SH DESCRIPTION
+.B simple\-git\-desktop
+starts Simple Git Desktop, a desktop app for everyday Git work across
+multiple checkouts (worktrees) of the same repository: changes and diffs,
+history, branches and worktrees.
+It uses the installed
+.BR git (1).
+.PP
+With
+.IR path ,
+it opens the Git checkout at
+.IR path ;
+without it, a checkout it opened before.
+.PP
+The app is an X11 client; in a Wayland session it runs through Xwayland.
+.SH ENVIRONMENT
+.TP
+.B SIMPLE_GIT_DESKTOP_SETTINGS_PATH
+Full path of the settings file to use instead of the default.
+.TP
+.B SIMPLE_GIT_DESKTOP_RENDER
+Set to
+.B software
+to render without OpenGL (for diagnosing display problems).
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/SimpleGitDesktop/settings.json
+Settings (default
+.IR ~/.config/SimpleGitDesktop/settings.json ).
+Removing the package keeps them.
+.TP
+.I /opt/simple\-git\-desktop/
+The application, including the .NET runtime it runs on.
+.SH SEE ALSO
+.BR git (1),
+.BR git\-worktree (1)
+.PP
+{{HOMEPAGE}}

@@ -1,7 +1,7 @@
 #!/bin/sh
-# Removes a per-user install made by install.sh. Settings (~/.config/GitWorktreeClient) are kept.
+# Removes a per-user install made by install.sh. Settings (~/.config/SimpleGitDesktop) are kept.
 #
-#   uninstall.sh                 remove the install in ${XDG_DATA_HOME:-~/.local/share}/git-worktree-client
+#   uninstall.sh                 remove the install in ${XDG_DATA_HOME:-~/.local/share}/simple-git-desktop
 #   uninstall.sh --data-dir DIR  the --data-dir given to install.sh
 #
 # Only paths recorded in the install manifest are removed, and a link only while it still points at the
@@ -17,9 +17,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-target="$data/git-worktree-client"
+target="$data/simple-git-desktop"
 manifest="$target/.install-manifest"
-launcher="$target/git-worktree-client"
+launcher="$target/simple-git-desktop"
 if [ ! -f "$manifest" ]; then
   echo "uninstall.sh: no install found in $target (no .install-manifest)" >&2
   exit 1
@@ -40,5 +40,5 @@ rm -rf "$target"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$data/applications" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "$data/icons/hicolor" 2>/dev/null || true
 
-echo "Removed Git Worktree Client from $target"
-echo "Settings were kept: ${XDG_CONFIG_HOME:-$HOME/.config}/GitWorktreeClient/"
+echo "Removed Simple Git Desktop from $target"
+echo "Settings were kept: ${XDG_CONFIG_HOME:-$HOME/.config}/SimpleGitDesktop/"

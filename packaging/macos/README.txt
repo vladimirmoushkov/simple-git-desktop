@@ -1,4 +1,4 @@
-Git Worktree Client {{VERSION}} for macOS (Apple silicon)
+Simple Git Desktop {{VERSION}} for macOS (Apple silicon)
 Build {{COMMIT}}
 
 STATUS OF THIS BUILD
@@ -18,22 +18,22 @@ FIRST START (the download is ad-hoc signed and not notarized)
 macOS blocks apps from the internet that are not notarized. Do ONE of these:
 
   A) In Terminal, after unzipping:
-       xattr -dr com.apple.quarantine "/path/to/Git Worktree Client.app"
+       xattr -dr com.apple.quarantine "/path/to/Simple Git Desktop.app"
      then open the app normally.
 
-  B) In Finder, right-click (or Control-click) "Git Worktree Client.app" >
+  B) In Finder, right-click (or Control-click) "Simple Git Desktop.app" >
      Open, then click Open in the dialog. On macOS 15 and later, if there is
      no Open button: try to open the app once, then go to System Settings >
      Privacy & Security, click "Open Anyway" next to the message about
-     Git Worktree Client, and confirm.
+     Simple Git Desktop, and confirm.
 
 Move the app to /Applications (or ~/Applications) before the first start if
 you want to keep it there; moving it later is fine too.
 
 WHERE SETTINGS LIVE
-~/Library/Application Support/GitWorktreeClient/settings.json
-To use another file, set GIT_WORKTREE_CLIENT_SETTINGS_PATH to its full path.
+~/Library/Application Support/SimpleGitDesktop/settings.json
+To use another file, set SIMPLE_GIT_DESKTOP_SETTINGS_PATH to its full path.
 
 UNINSTALL
-Move "Git Worktree Client.app" to the Trash. Delete the settings folder above
+Move "Simple Git Desktop.app" to the Trash. Delete the settings folder above
 to remove the settings too.

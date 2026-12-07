@@ -14,10 +14,10 @@ shot() {
   import -window root -crop "${wd}x${ht}+${x}+${y}" +repage "/evidence/$1.png" 2>/dev/null
 }
 shotroot() { if [ -n "${WAYLAND_DISPLAY:-}" ]; then shot "$1"; else import -window root "/evidence/$1.png" 2>/dev/null; fi; }
-# The main window: the largest visible GitWorktreeClient window (dialogs and popups are smaller or override-redirect).
+# The main window: the largest visible SimpleGitDesktop window (dialogs and popups are smaller or override-redirect).
 win() {
   local best="" area=0 w g
-  for w in $(xdotool search --onlyvisible --class GitWorktreeClient 2>/dev/null); do
+  for w in $(xdotool search --onlyvisible --class SimpleGit 2>/dev/null); do
     g=$(xdotool getwindowgeometry "$w" 2>/dev/null | sed -n 's/.*Geometry: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')
     [ -n "$g" ] || continue
     set -- $g
@@ -30,7 +30,7 @@ click() { xdotool mousemove --window "$(win)" "$1" "$2"; sleep 0.25; xdotool cli
 move() { xdotool mousemove --window "$(win)" "$1" "$2"; sleep 0.5; }
 typetext() { xdotool type --delay 40 -- "$1"; sleep 0.5; }
 # $! is the app itself: nohup execs the launcher, which execs the app.
-launch() { pushd "$HOME" >/dev/null; GIT_WORKTREE_CLIENT_SETTINGS_PATH=${SETTINGS:-$HOME/settings.json} nohup "$APP/git-worktree-client" "$@" >>/tmp/app.log 2>&1 & echo $! >/tmp/app.pid; popd >/dev/null; }
+launch() { pushd "$HOME" >/dev/null; SIMPLE_GIT_DESKTOP_SETTINGS_PATH=${SETTINGS:-$HOME/settings.json} nohup "$APP/simple-git-desktop" "$@" >>/tmp/app.log 2>&1 & echo $! >/tmp/app.pid; popd >/dev/null; }
 # Stop only the app this script started (PID recorded by launch; the launcher execs the app, so the PID is the app).
 stopapp() { local p; p=$(cat /tmp/app.pid 2>/dev/null); [ -n "$p" ] || return 0; kill "$p" 2>/dev/null; for i in $(seq 1 20); do running "$p" || break; sleep 0.5; done; rm -f /tmp/app.pid; }
 waitwin() { for i in $(seq 1 180); do [ -n "$(win)" ] && { sleep 4; return 0; }; sleep 0.5; done; echo "no window"; return 1; }

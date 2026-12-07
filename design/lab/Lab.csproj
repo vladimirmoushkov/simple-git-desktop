@@ -16,7 +16,7 @@
     <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.1" />
   </ItemGroup>
   <ItemGroup>
-    <AvaloniaXaml Include="..\..\src\GitWorktreeClient.Desktop\Theme\*.axaml" Link="Theme\%(Filename)%(Extension)" />
-    <Compile Include="..\..\src\GitWorktreeClient.Desktop\Controls\Icon.cs" Link="Controls\Icon.cs" />
+    <AvaloniaXaml Include="..\..\src\SimpleGit.Desktop\Theme\*.axaml" Link="Theme\%(Filename)%(Extension)" />
+    <Compile Include="..\..\src\SimpleGit.Desktop\Controls\Icon.cs" Link="Controls\Icon.cs" />
   </ItemGroup>
 </Project>

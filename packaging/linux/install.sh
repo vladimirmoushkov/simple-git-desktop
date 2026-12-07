@@ -1,17 +1,17 @@
 #!/bin/sh
-# Per-user install of Git Worktree Client. No root needed; nothing outside your home folder is touched.
+# Per-user install of Simple Git Desktop. No root needed; nothing outside your home folder is touched.
 #
 #   ./install.sh                 install (or upgrade) into ~/.local
 #   ./install.sh --data-dir DIR  use DIR instead of ${XDG_DATA_HOME:-~/.local/share}
 #   ./install.sh --bin-dir DIR   put the command link into DIR instead of ~/.local/bin
 #
 # Installs:
-#   <data>/git-worktree-client/                      the application (app/, launcher, uninstall.sh, README.txt)
-#   <data>/applications/git-worktree-client.desktop  menu entry
-#   <data>/icons/hicolor/<size>/apps/git-worktree-client.png
-#   <bin>/git-worktree-client                        symlink to the launcher
+#   <data>/simple-git-desktop/                      the application (app/, launcher, uninstall.sh, README.txt)
+#   <data>/applications/simple-git-desktop.desktop  menu entry
+#   <data>/icons/hicolor/<size>/apps/simple-git-desktop.png
+#   <bin>/simple-git-desktop                        symlink to the launcher
 # Every installed path outside the application folder is recorded in
-# <data>/git-worktree-client/.install-manifest, which uninstall.sh reads.
+# <data>/simple-git-desktop/.install-manifest, which uninstall.sh reads.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -30,13 +30,13 @@ done
 
 case "$data" in /*) ;; *) echo "install.sh: --data-dir must be an absolute path" >&2; exit 2 ;; esac
 case "$bindir" in /*) ;; *) echo "install.sh: --bin-dir must be an absolute path" >&2; exit 2 ;; esac
-[ -x "$here/app/GitWorktreeClient" ] || { echo "install.sh: run it from the unpacked package ($here/app/GitWorktreeClient is missing)" >&2; exit 1; }
+[ -x "$here/app/SimpleGitDesktop" ] || { echo "install.sh: run it from the unpacked package ($here/app/SimpleGitDesktop is missing)" >&2; exit 1; }
 
-target="$data/git-worktree-client"
+target="$data/simple-git-desktop"
 manifest="$target/.install-manifest"
-launcher="$target/git-worktree-client"
-desktop="$data/applications/git-worktree-client.desktop"
-link="$bindir/git-worktree-client"
+launcher="$target/simple-git-desktop"
+desktop="$data/applications/simple-git-desktop.desktop"
+link="$bindir/simple-git-desktop"
 
 if [ -e "$target" ] && [ ! -f "$manifest" ]; then
   echo "install.sh: $target exists and was not created by this installer; not touching it." >&2
@@ -55,12 +55,12 @@ fi
 
 mkdir -p "$target"
 cp -R "$here/app" "$target/app"
-cp "$here/git-worktree-client" "$here/uninstall.sh" "$here/README.txt" "$target/"
-chmod 0755 "$launcher" "$target/uninstall.sh" "$target/app/GitWorktreeClient"
+cp "$here/simple-git-desktop" "$here/uninstall.sh" "$here/README.txt" "$target/"
+chmod 0755 "$launcher" "$target/uninstall.sh" "$target/app/SimpleGitDesktop"
 
 {
-  echo "# Git Worktree Client install manifest; read by uninstall.sh"
-  echo "version $(sed -n 's/^Git Worktree Client \([^ ]*\) .*/\1/p' "$here/README.txt" | head -n 1)"
+  echo "# Simple Git Desktop install manifest; read by uninstall.sh"
+  echo "version $(sed -n 's/^Simple Git Desktop \([^ ]*\) .*/\1/p' "$here/README.txt" | head -n 1)"
 } >"$manifest"
 
 # Menu entry: Exec and TryExec point at the installed launcher (quoted per the Desktop Entry spec).
@@ -72,13 +72,13 @@ while IFS= read -r line || [ -n "$line" ]; do
     TryExec=*) printf 'TryExec=%s\n' "$launcher" ;;
     *) printf '%s\n' "$line" ;;
   esac
-done <"$here/share/applications/git-worktree-client.desktop" >"$desktop"
+done <"$here/share/applications/simple-git-desktop.desktop" >"$desktop"
 chmod 0644 "$desktop"
 echo "file $desktop" >>"$manifest"
 
-for icon in "$here"/share/icons/hicolor/*/apps/git-worktree-client.png; do
+for icon in "$here"/share/icons/hicolor/*/apps/simple-git-desktop.png; do
   size=$(basename "$(dirname "$(dirname "$icon")")")
-  dest="$data/icons/hicolor/$size/apps/git-worktree-client.png"
+  dest="$data/icons/hicolor/$size/apps/simple-git-desktop.png"
   mkdir -p "$(dirname "$dest")"
   cp "$icon" "$dest"
   chmod 0644 "$dest"
@@ -93,8 +93,8 @@ echo "link $link" >>"$manifest"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$data/applications" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "$data/icons/hicolor" 2>/dev/null || true
 
-echo "Installed Git Worktree Client into $target"
+echo "Installed Simple Git Desktop into $target"
 echo "  menu entry: $desktop"
 echo "  command:    $link"
 case ":$PATH:" in *":$bindir:"*) ;; *) echo "  note: $bindir is not on PATH; start it from the menu or with $launcher" ;; esac
-echo "Settings: ${XDG_CONFIG_HOME:-$HOME/.config}/GitWorktreeClient/settings.json (kept by uninstall.sh)"
+echo "Settings: ${XDG_CONFIG_HOME:-$HOME/.config}/SimpleGitDesktop/settings.json (kept by uninstall.sh)"

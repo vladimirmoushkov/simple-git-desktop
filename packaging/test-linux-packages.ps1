@@ -4,7 +4,7 @@
   Install tests of the Linux installer packages (.deb, .rpm, Arch) in clean Docker containers
   (packaging/linux/package-test.sh): install with the distribution's package manager (dependencies from its own
   repositories only), files against the package manifest, run-time libraries, the self-checks through
-  /usr/bin/git-worktree-client as an unprivileged user, one start on Xvfb, desktop-file-validate, the man page,
+  /usr/bin/simple-git-desktop as an unprivileged user, one start on Xvfb, desktop-file-validate, the man page,
   reinstall, the format's linter, and removal without leftovers.
 
 .PARAMETER Directory
@@ -54,7 +54,7 @@ $Lint = if ($Lint) { @($Lint | ForEach-Object { $_ -split ',' } | Where-Object {
 foreach ($distro in $Distros) { if (-not $known.Contains($distro)) { throw "Unknown distribution $distro (known: $($known.Keys -join ', '))" } }
 
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
-$patterns = @{ deb = '^git-worktree-client_.+_amd64\.deb$'; rpm = '^git-worktree-client-.+\.x86_64\.rpm$'; archlinux = '^git-worktree-client-.+-x86_64\.pkg\.tar\.zst$' }
+$patterns = @{ deb = '^simple-git-desktop_.+_amd64\.deb$'; rpm = '^simple-git-desktop-.+\.x86_64\.rpm$'; archlinux = '^simple-git-desktop-.+-x86_64\.pkg\.tar\.zst$' }
 $packages = @{}
 foreach ($format in @($Distros | ForEach-Object { $known[$_].Format } | Select-Object -Unique)) {
     $found = @(Get-ChildItem -LiteralPath $Directory -File | Where-Object { $_.Name -match $patterns[$format] })
@@ -84,7 +84,7 @@ Write-Host "Testing in $($jobs.Count) containers (up to $ThrottleLimit at a time
 $scripts = $PSScriptRoot
 $results = $jobs | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
     $job = $_
-    $name = "gwc-pkgtest-$($job.Distro)-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
+    $name = "simplegit-pkgtest-$($job.Distro)-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
     $arguments = @('run', '--rm', '--name', $name, '-v', "$($using:Directory):/pkg:ro", '-v', "$($using:scripts):/scripts:ro",
         $job.Image, 'sh', '/scripts/linux/package-test.sh', $job.Distro, "/pkg/$($job.Package.File)", "/pkg/$($job.Package.Manifest)")
     if ($job.Lint) { $arguments += 'lint' }

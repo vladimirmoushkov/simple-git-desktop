@@ -1,0 +1,92 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:sel="using:SimpleGit.Workspace.Selectors"
+             xmlns:cmd="using:SimpleGit.Workspace.Commands"
+             x:Class="SimpleGit.Desktop.Controls.SelectorPanel"
+             x:DataType="sel:ISelector"
+             MinWidth="320" MaxWidth="480" MaxHeight="420" KeyboardNavigation.TabNavigation="Cycle">
+  <!-- The flyout of the repository, worktree and branch chips (docs/DESIGN.md, "Flyout"). -->
+  <UserControl.Styles>
+    <!-- The row's accessible name sits on the row itself (title, detail, tags, each fact once). -->
+    <Style Selector="ListBox.selector ListBoxItem" x:DataType="sel:SelectorItem">
+      <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+    </Style>
+  </UserControl.Styles>
+  <DockPanel>
+    <TextBox Name="FilterBox" DockPanel.Dock="Top" Margin="8,8,8,6" Text="{Binding Filter}"
+             PlaceholderText="{Binding Placeholder}" AutomationProperties.Name="{Binding Placeholder}">
+      <TextBox.InnerLeftContent>
+        <sg:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource SgTextSubtle}" Margin="8,0,0,0" />
+      </TextBox.InnerLeftContent>
+    </TextBox>
+
+    <!-- Labeled footer commands -->
+    <StackPanel DockPanel.Dock="Bottom" IsVisible="{Binding HasFooter}">
+      <Rectangle Classes="hline" />
+      <ItemsControl Name="FooterList" ItemsSource="{Binding Footer}" Margin="4">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="cmd:AppCommand">
+            <Button Classes="quiet footer-command" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                    Command="{Binding}" ToolTip.Tip="{Binding Tooltip}" ToolTip.ShowOnDisabled="True"
+                    AutomationProperties.Name="{Binding Label}">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <sg:Icon IconKey="{Binding Icon}" Size="15" Foreground="{DynamicResource SgTextMuted}" />
+                <AccessText Text="{Binding Converter={x:Static sg:SelectorPanel.AccessTextOf}}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </StackPanel>
+
+    <Panel>
+      <ListBox Name="Rows" ItemsSource="{Binding VisibleItems}" Margin="0,0,0,4" AutomationProperties.Name="{Binding Name}"
+               ScrollViewer.HorizontalScrollBarVisibility="Disabled" Classes="selector">
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="sel:SelectorItem">
+            <Grid ColumnDefinitions="*,Auto" Margin="0,5,0,6" ToolTip.Tip="{Binding Tooltip}">
+              <StackPanel Spacing="2">
+                <!-- Title, detail and tags share the width the row actions leave: the longest text trims first, so a
+                     long name never runs under the actions when they appear on hover. -->
+                <sg:ShrinkPanel Spacing="8" MinItemWidth="48" HorizontalAlignment="Left">
+                  <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxWidth="260"
+                             Classes.muted="{Binding !IsEnabled}" />
+                  <TextBlock Text="{Binding Detail}" Classes="muted" IsVisible="{Binding HasDetail}" TextTrimming="CharacterEllipsis" MaxWidth="200" />
+                  <ItemsControl ItemsSource="{Binding Tags}" IsVisible="{Binding HasTags}" VerticalAlignment="Center">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="4" /></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="x:String">
+                        <Border Classes="tag"><TextBlock Text="{Binding}" /></Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </sg:ShrinkPanel>
+                <TextBlock Text="{Binding Subtitle}" Classes="caption" IsVisible="{Binding HasSubtitle}" TextTrimming="{x:Static TextTrimming.PrefixCharacterEllipsis}" />
+              </StackPanel>
+              <!-- Row actions: visible on hover and keyboard focus -->
+              <ItemsControl Grid.Column="1" ItemsSource="{Binding Actions}" IsVisible="{Binding HasActions}" VerticalAlignment="Center">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="2" /></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="sel:SelectorRowAction">
+                    <Button Classes="icon small row-actions" Command="{Binding}" ToolTip.Tip="{Binding Tooltip}" ToolTip.ShowOnDisabled="True"
+                            AutomationProperties.Name="{Binding AccessibleName}">
+                      <sg:Icon IconKey="{Binding Icon}" Size="14" />
+                    </Button>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </Grid>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+      <TextBlock Text="{Binding Message}" IsVisible="{Binding HasMessage}" Classes="secondary" TextWrapping="Wrap"
+                 HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center" Margin="16,14,16,18"
+                 AutomationProperties.LiveSetting="Polite" />
+    </Panel>
+  </DockPanel>
+</UserControl>

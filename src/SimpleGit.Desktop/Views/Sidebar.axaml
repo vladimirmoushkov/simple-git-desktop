@@ -1,0 +1,79 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:input="using:SimpleGit.Desktop.Input"
+             xmlns:views="using:SimpleGit.Desktop.Views"
+             xmlns:shell="using:SimpleGit.Workspace.Shell"
+             xmlns:wf="using:SimpleGit.Workspace.Workflow"
+             x:Class="SimpleGit.Desktop.Views.Sidebar"
+             x:DataType="shell:ShellViewModel"
+             Background="{DynamicResource SgPanelBg}">
+  <!-- Sidebar, level 3: tabs with refresh, then Changes (lists, the stash row, composer) or History. The stash list and a
+       stash replace the Changes lists inside the Changes tab. Owner: shell (frame). -->
+  <UserControl.Styles>
+    <!-- The stash row: a quiet full-width 32 px row between the lists and the composer, a hairline above it -->
+    <Style Selector="Button.stash-row">
+      <Setter Property="Height" Value="32" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="Padding" Value="12,0,10,0" />
+      <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="{DynamicResource SgLine}" />
+      <Setter Property="BorderThickness" Value="0,1,0,0" />
+      <Setter Property="FontWeight" Value="Normal" />
+      <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRingInset}" />
+    </Style>
+    <Style Selector="Button.stash-row:pointerover">
+      <Setter Property="Background" Value="{DynamicResource SgRowHover}" />
+    </Style>
+    <Style Selector="Button.stash-row:pressed">
+      <Setter Property="Background" Value="{DynamicResource SgRowSelectedInactive}" />
+    </Style>
+  </UserControl.Styles>
+  <DockPanel>
+    <Grid DockPanel.Dock="Top" Height="36" ColumnDefinitions="*,Auto">
+      <TabStrip Name="Tabs" Margin="4,0,0,0" VerticalAlignment="Bottom" KeyboardNavigation.TabNavigation="Once"
+                AutomationProperties.Name="Views">
+        <TabStripItem Name="ChangesTab" AutomationProperties.Name="Changes">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <TextBlock Text="Changes" VerticalAlignment="Center" />
+            <Border Classes="badge" IsVisible="{Binding ShowWorkspace}">
+              <TextBlock Text="{Binding Changes.Count}" />
+            </Border>
+          </StackPanel>
+        </TabStripItem>
+        <TabStripItem Name="HistoryTab" Content="History" AutomationProperties.Name="History" />
+      </TabStrip>
+      <Button Grid.Column="1" Classes="icon" Margin="0,0,6,0" VerticalAlignment="Center" input:CommandBinder.Command="workspace.refresh">
+        <sg:Icon Data="{StaticResource IconRefresh}" Size="15" />
+      </Button>
+      <Rectangle Grid.ColumnSpan="2" Classes="hline" VerticalAlignment="Bottom" />
+    </Grid>
+
+    <Panel>
+      <!-- Lists, the stash row, the composer: top to bottom in the tab order too -->
+      <Grid Name="ChangesPane" RowDefinitions="*,Auto,Auto">
+        <views:ChangesView Name="Changes" />
+        <!-- Shown whenever the repository has stashes, also over a clean checkout ("No changes"): outside the lists' overlay -->
+        <Button Name="StashRow" Grid.Row="1" Classes="stash-row" DataContext="{Binding Stashes}" x:DataType="wf:StashWorkflow"
+                IsVisible="{Binding HasStashes}" Command="{Binding OpenListCommand}"
+                ToolTip.Tip="{Binding RowTooltip}" AutomationProperties.Name="{Binding RowAccessibleName}">
+          <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto">
+            <sg:Icon Data="{StaticResource IconArchive}" Size="15" Foreground="{DynamicResource SgTextMuted}" VerticalAlignment="Center" />
+            <TextBlock Grid.Column="1" Text="Stashes" Margin="8,0,0,0" VerticalAlignment="Center" />
+            <Border Grid.Column="2" Classes="badge" Margin="6,0,0,0"><TextBlock Text="{Binding Count}" /></Border>
+            <TextBlock Name="StashCaption" Grid.Column="4" Classes="caption" Text="{Binding RowCaption}" IsVisible="{Binding HasRowCaption}"
+                       Foreground="{DynamicResource SgAccent}" Margin="8,0,6,0" VerticalAlignment="Center" />
+            <sg:Icon Grid.Column="5" Data="{StaticResource IconChevronRight}" Size="14" Foreground="{DynamicResource SgTextMuted}"
+                      VerticalAlignment="Center" />
+          </Grid>
+        </Button>
+        <views:ComposerView Name="Composer" Grid.Row="2" DataContext="{Binding Composer}" />
+      </Grid>
+      <views:StashView Name="Stashes" IsVisible="False" />
+      <views:HistoryView Name="History" IsVisible="False" />
+    </Panel>
+  </DockPanel>
+</UserControl>

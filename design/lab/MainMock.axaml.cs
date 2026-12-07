@@ -5,7 +5,7 @@ using Avalonia.Controls.Documents;
 using Avalonia.Controls.Shapes;
 using Avalonia.Layout;
 using Avalonia.Media;
-using GitWorktreeClient.Desktop.Controls;
+using SimpleGit.Desktop.Controls;
 
 namespace Lab;
 
@@ -23,7 +23,7 @@ public partial class MainMock : Window
         Unstaged.Items.Add(FileRow("_redirects", "docs", "U", "added", stage: true));
         Unstaged.Items.Add(FileRow("link-check.tsv", "", "U", "added", stage: true));
         Unstaged.SelectedIndex = 0;
-        Staged.Items.Add(FileRow("WorkspaceSession.cs", "src/GitWorktreeClient.Workspace", "M", "modified", stage: false));
+        Staged.Items.Add(FileRow("WorkspaceSession.cs", "src/SimpleGit.Workspace", "M", "modified", stage: false));
 
         Commits.Items.Add(CommitRow("Add redirect table for the old documentation URLs", "4c1e9a7d", "Alex Morgan", "19 hours ago", unpushed: true));
         Commits.Items.Add(CommitRow("Cache completed comparisons by object ID and options", "b72f0c15", "Alex Morgan", "3 months ago"));
@@ -54,7 +54,7 @@ public partial class MainMock : Window
             Composer.IsVisible = false;
             HistoryPane.IsVisible = true;
             FileName.Text = "WorkspaceSession.cs";
-            FileDir.Text = "src/GitWorktreeClient.Workspace";
+            FileDir.Text = "src/SimpleGit.Workspace";
         }
         else
         {
@@ -95,7 +95,7 @@ public partial class MainMock : Window
         var text = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
         text.Inlines!.Add(new Run(name));
         if (directory.Length > 0)
-            text.Inlines.Add(new Run("  " + directory) { FontSize = 12, Foreground = Brush("GwcTextMuted") });
+            text.Inlines.Add(new Run("  " + directory) { FontSize = 12, Foreground = Brush("SgTextMuted") });
         grid.Children.Add(text);
         if (stage is { } staging)
         {
@@ -117,13 +117,13 @@ public partial class MainMock : Window
         top.Children.Add(new TextBlock { Text = subject, TextTrimming = TextTrimming.CharacterEllipsis });
         if (unpushed)
         {
-            var mark = new Icon { Data = Geometry("IconArrowUp"), Size = 13, Foreground = Brush("GwcAccent"), Margin = new Thickness(6, 0, 2, 0) };
+            var mark = new Icon { Data = Geometry("IconArrowUp"), Size = 13, Foreground = Brush("SgAccent"), Margin = new Thickness(6, 0, 2, 0) };
             Grid.SetColumn(mark, 1);
             top.Children.Add(mark);
         }
         panel.Children.Add(top);
         var byline = new TextBlock { Classes = { "caption" }, TextTrimming = TextTrimming.CharacterEllipsis };
-        byline.Inlines!.Add(new Run(id) { FontFamily = (FontFamily)this.FindResource("GwcMonoFont")! });
+        byline.Inlines!.Add(new Run(id) { FontFamily = (FontFamily)this.FindResource("SgMonoFont")! });
         byline.Inlines.Add(new Run($"  ·  {author}  ·  {when}"));
         panel.Children.Add(byline);
         return panel;
@@ -192,13 +192,13 @@ public partial class MainMock : Window
 
     private Control DiffRow(Line line)
     {
-        var mono = (FontFamily)this.FindResource("GwcMonoFont")!;
+        var mono = (FontFamily)this.FindResource("SgMonoFont")!;
         if (line.Kind == Kind.Fold)
         {
-            var fold = new Border { Height = 24, Background = Brush("GwcDiffHunkBg") };
+            var fold = new Border { Height = 24, Background = Brush("SgDiffHunkBg") };
             fold.Child = new TextBlock
             {
-                Text = "⋯  " + line.Text, FontSize = 11.5, Foreground = Brush("GwcDiffHunkText"),
+                Text = "⋯  " + line.Text, FontSize = 11.5, Foreground = Brush("SgDiffHunkText"),
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
             };
             return fold;
@@ -213,15 +213,15 @@ public partial class MainMock : Window
 
         var (row, gutter, mark, symbol) = line.Kind switch
         {
-            Kind.Added => (Brush("GwcDiffAddedBg"), Brush("GwcDiffAddedGutter"), Brush("GwcDiffAddedMark"), "+"),
-            Kind.Removed => (Brush("GwcDiffRemovedBg"), Brush("GwcDiffRemovedGutter"), Brush("GwcDiffRemovedMark"), "−"),
-            _ => (null, Brush("GwcDiffGutterBg"), null, "")
+            Kind.Added => (Brush("SgDiffAddedBg"), Brush("SgDiffAddedGutter"), Brush("SgDiffAddedMark"), "+"),
+            Kind.Removed => (Brush("SgDiffRemovedBg"), Brush("SgDiffRemovedGutter"), Brush("SgDiffRemovedMark"), "−"),
+            _ => (null, Brush("SgDiffGutterBg"), null, "")
         };
         grid.Children.Add(new Border { Background = row, [Grid.ColumnSpanProperty] = 3 });
         grid.Children.Add(new Border { Background = gutter });
         grid.Children.Add(new TextBlock
         {
-            Text = line.Number?.ToString(), FontFamily = mono, FontSize = 11.5, Foreground = Brush("GwcDiffLineNumber"),
+            Text = line.Number?.ToString(), FontFamily = mono, FontSize = 11.5, Foreground = Brush("SgDiffLineNumber"),
             HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0)
         });
         if (mark != null)
@@ -235,8 +235,8 @@ public partial class MainMock : Window
             grid.Children.Add(sign);
         }
 
-        var code = new TextBlock { FontFamily = mono, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Foreground = Brush("GwcCodeText") };
-        var inline = line.Kind == Kind.Added ? Brush("GwcDiffAddedInline") : Brush("GwcDiffRemovedInline");
+        var code = new TextBlock { FontFamily = mono, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center, Foreground = Brush("SgCodeText") };
+        var inline = line.Kind == Kind.Added ? Brush("SgDiffAddedInline") : Brush("SgDiffRemovedInline");
         foreach (var (text, brush, start) in Tokenize(line.Text))
         {
             // Split a token where the inline change range begins or ends.
@@ -268,22 +268,22 @@ public partial class MainMock : Window
         foreach (Match match in pattern.Matches(text))
         {
             if (match.Index > index)
-                yield return (text[index..match.Index], Brush("GwcCodeText"), index);
-            var key = match.Groups["comment"].Success ? "GwcCodeComment"
-                : match.Groups["string"].Success ? "GwcCodeString"
-                : match.Groups["keyword"].Success ? "GwcCodeKeyword"
-                : match.Groups["type"].Success ? "GwcCodeType"
-                : match.Groups["number"].Success ? "GwcCodeNumber" : "GwcCodeFunction";
+                yield return (text[index..match.Index], Brush("SgCodeText"), index);
+            var key = match.Groups["comment"].Success ? "SgCodeComment"
+                : match.Groups["string"].Success ? "SgCodeString"
+                : match.Groups["keyword"].Success ? "SgCodeKeyword"
+                : match.Groups["type"].Success ? "SgCodeType"
+                : match.Groups["number"].Success ? "SgCodeNumber" : "SgCodeFunction";
             yield return (match.Value, Brush(key), match.Index);
             index = match.Index + match.Length;
         }
         if (index < text.Length)
-            yield return (text[index..], Brush("GwcCodeText"), index);
+            yield return (text[index..], Brush("SgCodeText"), index);
     }
 
     private IBrush Hatch()
     {
-        var line = new Pen(Brush("GwcDiffFillerHatch"), 1);
+        var line = new Pen(Brush("SgDiffFillerHatch"), 1);
         var drawing = new GeometryDrawing { Pen = line, Geometry = Avalonia.Media.Geometry.Parse("M0,8 L8,0 M-2,2 L2,-2 M6,10 L10,6") };
         return new DrawingBrush(drawing)
         {

@@ -52,7 +52,7 @@ Xvfb :77 -screen 0 640x480x24 -nolisten tcp >/dev/null 2>&1 & probe=$!; sleep 2
 echo "INFO  Mesa on Xvfb: $(DISPLAY=:77 glxinfo -B 2>/dev/null | grep 'OpenGL renderer' || echo 'glxinfo unavailable')"
 kill $probe 2>/dev/null || true
 
-echo "=== smoke test on Xvfb, GWC_RENDER=software"
+echo "=== smoke test on Xvfb, SIMPLE_GIT_DESKTOP_RENDER=software"
 sh "$here/../smoke-linux.sh" "$pkg" --display xvfb --render software --quick --fixture-script "$fixture" --work /tmp/smoke-soft || status=1
 
 if [ -n "$wayland" ]; then
@@ -61,30 +61,30 @@ if [ -n "$wayland" ]; then
 fi
 
 echo "=== per-user install as an unprivileged user"
-useradd -m gwcuser >/dev/null 2>&1 || true
-mkdir -p /tmp/install-test && tar -xzf "$pkg" -C /tmp/install-test && chown -R gwcuser /tmp/install-test
+useradd -m simplegit >/dev/null 2>&1 || true
+mkdir -p /tmp/install-test && tar -xzf "$pkg" -C /tmp/install-test && chown -R simplegit /tmp/install-test
 root=$(ls /tmp/install-test)
 cat >/tmp/install-test/run.sh <<EOF
 set -eu
 cd /tmp/install-test/$root
 ./install.sh
 d=\$HOME/.local/share
-for f in "\$d/git-worktree-client/app/GitWorktreeClient" "\$d/git-worktree-client/git-worktree-client" "\$d/applications/git-worktree-client.desktop" \
-         "\$d/icons/hicolor/48x48/apps/git-worktree-client.png" "\$d/icons/hicolor/256x256/apps/git-worktree-client.png"; do
+for f in "\$d/simple-git-desktop/app/SimpleGitDesktop" "\$d/simple-git-desktop/simple-git-desktop" "\$d/applications/simple-git-desktop.desktop" \
+         "\$d/icons/hicolor/48x48/apps/simple-git-desktop.png" "\$d/icons/hicolor/256x256/apps/simple-git-desktop.png"; do
   [ -e "\$f" ] || { echo "FAIL  missing after install: \$f"; exit 1; }
 done
-[ -L "\$HOME/.local/bin/git-worktree-client" ] || { echo "FAIL  command link missing"; exit 1; }
-desktop-file-validate "\$d/applications/git-worktree-client.desktop" && echo "PASS  desktop-file-validate" || { echo "FAIL  desktop-file-validate"; exit 1; }
-grep -E '^(Exec|TryExec|Icon|StartupWMClass)=' "\$d/applications/git-worktree-client.desktop" | sed 's/^/  /'
-"\$HOME/.local/bin/git-worktree-client" --selfcheck --area settings >/tmp/install-test/selfcheck.log 2>&1 \
+[ -L "\$HOME/.local/bin/simple-git-desktop" ] || { echo "FAIL  command link missing"; exit 1; }
+desktop-file-validate "\$d/applications/simple-git-desktop.desktop" && echo "PASS  desktop-file-validate" || { echo "FAIL  desktop-file-validate"; exit 1; }
+grep -E '^(Exec|TryExec|Icon|StartupWMClass)=' "\$d/applications/simple-git-desktop.desktop" | sed 's/^/  /'
+"\$HOME/.local/bin/simple-git-desktop" --selfcheck --area settings >/tmp/install-test/selfcheck.log 2>&1 \
   && echo "PASS  installed command (symlink -> launcher -> app) runs --selfcheck --area settings" \
   || { echo "FAIL  installed command: \$(tail -n 5 /tmp/install-test/selfcheck.log)"; exit 1; }
 ./install.sh >/dev/null && echo "PASS  install.sh again (upgrade in place)"
-"\$d/git-worktree-client/uninstall.sh"
-left=\$(find "\$d" "\$HOME/.local/bin" -name 'git-worktree-client*' 2>/dev/null | wc -l)
-[ "\$left" -eq 0 ] && echo "PASS  uninstall.sh removed every installed file" || { echo "FAIL  left after uninstall:"; find "\$d" "\$HOME/.local/bin" -name 'git-worktree-client*'; exit 1; }
+"\$d/simple-git-desktop/uninstall.sh"
+left=\$(find "\$d" "\$HOME/.local/bin" -name 'simple-git-desktop*' 2>/dev/null | wc -l)
+[ "\$left" -eq 0 ] && echo "PASS  uninstall.sh removed every installed file" || { echo "FAIL  left after uninstall:"; find "\$d" "\$HOME/.local/bin" -name 'simple-git-desktop*'; exit 1; }
 EOF
-if su gwcuser -s /bin/sh -c 'sh /tmp/install-test/run.sh'; then echo "PASS  install/uninstall"; else echo "FAIL  install/uninstall"; status=1; fi
+if su simplegit -s /bin/sh -c 'sh /tmp/install-test/run.sh'; then echo "PASS  install/uninstall"; else echo "FAIL  install/uninstall"; status=1; fi
 
 echo "=== $key: $(if [ "$status" -eq 0 ]; then echo PASSED; else echo FAILED; fi)"
 exit "$status"

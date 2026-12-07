@@ -22,14 +22,14 @@ param(
     [int] $HoldAfterExit = 5
 )
 $ErrorActionPreference = 'Stop'
-if (-not ('GwcQaHost' -as [type])) {
+if (-not ('SgQaHost' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public static class GwcQaHost
+public static class SgQaHost
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct STARTUPINFOW { public int cb; public IntPtr lpReserved, lpDesktop, lpTitle; public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError; }
@@ -59,7 +59,7 @@ public static class GwcQaHost
 
     public static void Open()
     {
-        DesktopName = "gwc-qa-" + Environment.TickCount64;
+        DesktopName = "simplegit-qa-" + Environment.TickCount64;
         Desktop = CreateDesktopW(DesktopName, IntPtr.Zero, IntPtr.Zero, 0, 0x01FF | 0x000F0000, IntPtr.Zero);
         if (Desktop == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateDesktop");
         Job = CreateJobObjectW(IntPtr.Zero, null);
@@ -116,27 +116,27 @@ function Get-Block([hashtable] $extra) {
     return (($vars.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "`0") + "`0`0"
 }
 
-[GwcQaHost]::Open()
+[SgQaHost]::Open()
 try {
     $quoted = ($AppArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $appPid = 0
-    $appHandle = [GwcQaHost]::Start($exePath, "`"$exePath`" $quoted", (Get-Block $Environment), (Split-Path $exePath), $false, [ref] $appPid)
-    Log "desktop $([GwcQaHost]::DesktopName); app pid $appPid; args $quoted"
+    $appHandle = [SgQaHost]::Start($exePath, "`"$exePath`" $quoted", (Get-Block $Environment), (Split-Path $exePath), $false, [ref] $appPid)
+    Log "desktop $([SgQaHost]::DesktopName); app pid $appPid; args $quoted"
 
     $pwsh = Join-Path $PSHOME 'pwsh.exe'
     $driver = Join-Path $PSScriptRoot 'QaDriver.ps1'
     $driverPid = 0
     $driverCmd = "`"$pwsh`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$driver`" -Session `"$Session`" -AppPid $appPid"
-    $driverHandle = [GwcQaHost]::Start($pwsh, $driverCmd, (Get-Block @{}), $PSScriptRoot, $true, [ref] $driverPid)
+    $driverHandle = [SgQaHost]::Start($pwsh, $driverCmd, (Get-Block @{}), $PSScriptRoot, $true, [ref] $driverPid)
     Log "driver pid $driverPid"
-    @{ desktop = [GwcQaHost]::DesktopName; appPid = $appPid; driverPid = $driverPid; started = (Get-Date).ToString('o') } |
+    @{ desktop = [SgQaHost]::DesktopName; appPid = $appPid; driverPid = $driverPid; started = (Get-Date).ToString('o') } |
         ConvertTo-Json | Set-Content (Join-Path $Session 'host.json')
 
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
     while ((Get-Date) -lt $deadline) {
         if (Test-Path (Join-Path $Session 'stop')) { Log 'stop requested'; break }
-        if ([GwcQaHost]::WaitForSingleObject($appHandle, 0) -eq 0) {
-            $code = 0u; [void][GwcQaHost]::GetExitCodeProcess($appHandle, [ref] $code)
+        if ([SgQaHost]::WaitForSingleObject($appHandle, 0) -eq 0) {
+            $code = 0u; [void][SgQaHost]::GetExitCodeProcess($appHandle, [ref] $code)
             Log "app exited with code $code"
             Set-Content (Join-Path $Session 'app-exit.txt') "$code"
             $hold = (Get-Date).AddSeconds($HoldAfterExit)
@@ -149,7 +149,7 @@ try {
 finally {
     # The Store-packaged pwsh can leave the job object; end the driver this session started by its PID.
     if ($driverPid) { Stop-Process -Id $driverPid -Force -ErrorAction SilentlyContinue }
-    [GwcQaHost]::Close()
+    [SgQaHost]::Close()
     Log 'session closed (job terminated, desktop closed)'
     Set-Content (Join-Path $Session 'closed.txt') (Get-Date).ToString('o')
 }

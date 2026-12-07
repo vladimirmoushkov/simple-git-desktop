@@ -1,6 +1,6 @@
 #!/bin/sh
 # Reads the disk image back with tools that did not write it and compares everything with the signed zip (run by
-# packaging/installers/macos.ps1 in the gwc-dmg image, in a fresh container after make-dmg.sh):
+# packaging/installers/macos.ps1 in the simplegit-dmg image, in a fresh container after make-dmg.sh):
 #   1. read-dmg.py (this folder; standard-library Python): UDIF structure and checksums, the partition map, the HFS+
 #      volume (B-trees, catalog, allocation bitmap); extracts the tree and the raw HFS+ partition;
 #   2. dmg2img decompresses the image on its own: its HFS+ partition must be byte-identical to read-dmg's, and
@@ -14,7 +14,7 @@
 set -eu
 dmg=$1; zip=$2; epoch=$3; volname=$4; listing=$5; report=$6
 here=$(cd "$(dirname "$0")" && pwd)
-app_name='Git Worktree Client.app'
+app_name='Simple Git Desktop.app'
 
 : >"$report"
 log() { printf '%s\n' "$*" | tee -a "$report"; }

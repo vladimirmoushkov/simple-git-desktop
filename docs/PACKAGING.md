@@ -1,6 +1,6 @@
 # Packaging
 
-Release packages of Git Worktree Client for Windows x64, Linux x64 and macOS on Apple silicon, built from one
+Release packages of Simple Git Desktop for Windows x64, Linux x64 and macOS on Apple silicon, built from one
 command. Everything here was produced and tested on 2026-12-06 from commit `308d441` (branch `packaging`) on a
 Windows 11 host (build 26300) with the .NET SDK 10.0.404 and Docker Desktop (Linux containers). No Mac was available.
 
@@ -9,11 +9,11 @@ Windows 11 host (build 26300) with the .NET SDK 10.0.404 and Docker Desktop (Lin
 ```powershell
 pwsh packaging/build.ps1                          # all three into artifacts/packages/<version>/
 pwsh packaging/build.ps1 -Runtime linux-x64       # win-x64 | linux-x64 | osx-arm64 | all
-pwsh packaging/build.ps1 -Version 0.33.1          # default: <Version> in GitWorktreeClient.Desktop.csproj (0.33.0)
+pwsh packaging/build.ps1 -Version 0.33.1          # default: <Version> in SimpleGit.Desktop.csproj (0.33.0)
 ```
 
 Needs PowerShell 7.4+, the .NET SDK from `global.json`, Git, and Docker (Linux containers) for the macOS signing
-step and the Linux archive check. The script builds the `gwc-packager:1` image on first use
+step and the Linux archive check. The script builds the `simplegit-packager:1` image on first use
 (`packaging/docker/packager.Dockerfile`: Debian 12, Info-ZIP, LLVM 14 `llvm-lipo`/`llvm-otool`, `file`, Python 3,
 and `rcodesign` 0.29.0 from apple-platform-rs, downloaded with a pinned SHA-256). On Linux or macOS,
 `-NoDocker` runs the same scripts natively when those tools are on PATH. Build the Windows package on Windows:
@@ -26,7 +26,7 @@ Per runtime the script:
 2. deletes debug symbols (`*.pdb`, `*.dbg`, `*.dSYM`; `libSkiaSharp.pdb` alone is 80 MB) and, on Linux, the LTTng
    trace provider `libcoreclrtraceptprovider.so` (it links `liblttng-ust`, which desktops rarely have, so `ldd`
    reports it missing; the runtime only tries to load it);
-3. renames the apphost to `GitWorktreeClient` / `GitWorktreeClient.exe`;
+3. renames the apphost to `SimpleGitDesktop` / `SimpleGitDesktop.exe`;
 4. lays out the package, writes the archive and `<package>.manifest.json`, and adds the package to `SHA256SUMS`.
 
 Archives are written in ordinal path order with every timestamp set to the commit time, so the file order is
@@ -34,21 +34,21 @@ deterministic. A second win-x64 build of the same commit, an hour later, gave by
 files (executable, composite image and assemblies included); only README.txt differed, because the tree then had
 uncommitted changes and the README says so. A byte-identical archive from a clean tree is expected but was not shown.
 
-**Name of the executable.** The assembly stays `GitWorktreeClient.Desktop`: XAML and C# address resources as
-`avares://GitWorktreeClient.Desktop/...`, so renaming the assembly would change application code. Only the apphost is
-renamed, after publishing; it finds `GitWorktreeClient.Desktop.dll` by the name embedded in it. The bench scripts in
-`src/GitWorktreeClient.Desktop/Bench/` take the executable path as a parameter and the `.dll` keeps its name, so they
-needed no change. On Linux the window's `WM_CLASS` is `"GitWorktreeClient", "GitWorktreeClient.Desktop"` (checked with
-`xprop`); the `.desktop` file's `StartupWMClass` is `GitWorktreeClient.Desktop`.
+**Name of the executable.** The assembly stays `SimpleGit.Desktop`: XAML and C# address resources as
+`avares://SimpleGit.Desktop/...`, so renaming the assembly would change application code. Only the apphost is
+renamed, after publishing; it finds `SimpleGit.Desktop.dll` by the name embedded in it. The bench scripts in
+`src/SimpleGit.Desktop/Bench/` take the executable path as a parameter and the `.dll` keeps its name, so they
+needed no change. On Linux the window's `WM_CLASS` is `"SimpleGitDesktop", "SimpleGit.Desktop"` (checked with
+`xprop`); the `.desktop` file's `StartupWMClass` is `SimpleGit.Desktop`.
 
-**Project file edits** (`src/GitWorktreeClient.Desktop/GitWorktreeClient.Desktop.csproj`, all additive):
-`<Version>0.33.0</Version>`; `<AssemblyTitle>Git Worktree Client</AssemblyTitle>` (the Windows file description);
+**Project file edits** (`src/SimpleGit.Desktop/SimpleGit.Desktop.csproj`, all additive):
+`<Version>0.33.0</Version>`; `<AssemblyTitle>Simple Git Desktop</AssemblyTitle>` (the Windows file description);
 `<PublishReadyToRunComposite>` defaulting to `true` next to the existing self-contained `PublishReadyToRun` default.
 The icon (`ApplicationIcon`), the symbol removal target and `TieredPGO` were already there.
 
 ## Manifest
 
-`GitWorktreeClient-<version>-<rid>.manifest.json`, next to each package (schema `gwc-package-manifest/1`):
+`SimpleGitDesktop-<version>-<rid>.manifest.json`, next to each package (schema `simplegit-package-manifest/1`):
 product, version, runtime, commit (and whether the tree had uncommitted changes), commit and build time, build host,
 SDK, .NET runtime and Avalonia versions, publish properties, executable path, package file/size/SHA-256, file count,
 unpacked size, and one line per archived file `{"path","size","sha256","mode"}` (mode for the tar.gz and the macOS
@@ -64,11 +64,11 @@ writes a sidecar manifest. The installer holds exactly the portable package's ap
 
 | Installer | Script | Tool | Notes |
 | --- | --- | --- | --- |
-| `GitWorktreeClient-<v>-win-x64.msi` | `packaging/installers/windows.ps1` | WiX Toolset 5.0.2 (repo-local .NET tool, `.config/dotnet-tools.json`) | [packaging/windows/INSTALLER.md](../packaging/windows/INSTALLER.md) |
-| `GitWorktreeClient-<v>-osx-arm64.dmg` | `packaging/installers/macos.ps1` | libdmg-hfsplus in the `gwc-dmg:1` image | [packaging/macos/INSTALLER.md](../packaging/macos/INSTALLER.md) |
-| `git-worktree-client_<v>_amd64.deb`, `git-worktree-client-<v>-1.x86_64.rpm`, `git-worktree-client-<v>-1-x86_64.pkg.tar.zst` | `packaging/installers/linux.ps1` | nFPM 2.49.0 in the `gwc-nfpm:1` image | [packaging/linux/INSTALLER.md](../packaging/linux/INSTALLER.md) |
+| `SimpleGitDesktop-<v>-win-x64.msi` | `packaging/installers/windows.ps1` | WiX Toolset 5.0.2 (repo-local .NET tool, `.config/dotnet-tools.json`) | [packaging/windows/INSTALLER.md](../packaging/windows/INSTALLER.md) |
+| `SimpleGitDesktop-<v>-osx-arm64.dmg` | `packaging/installers/macos.ps1` | libdmg-hfsplus in the `simplegit-dmg:1` image | [packaging/macos/INSTALLER.md](../packaging/macos/INSTALLER.md) |
+| `simple-git-desktop_<v>_amd64.deb`, `simple-git-desktop-<v>-1.x86_64.rpm`, `simple-git-desktop-<v>-1-x86_64.pkg.tar.zst` | `packaging/installers/linux.ps1` | nFPM 2.49.0 in the `simplegit-nfpm:1` image | [packaging/linux/INSTALLER.md](../packaging/linux/INSTALLER.md) |
 
-- **Windows:** per-user, into `%LOCALAPPDATA%\Programs\Git Worktree Client`, no elevation; Start menu entry;
+- **Windows:** per-user, into `%LOCALAPPDATA%\Programs\Simple Git Desktop`, no elevation; Start menu entry;
   upgrades in place (fixed UpgradeCode), refuses downgrades. ICE validation runs on every build, and an
   administrative unpack (`msiexec /a`, which installs nothing) is compared file by file with the zip. Product code,
   package code and timestamps are derived from the inputs, so the same zip gives the same MSI bytes. WiX 5 is used
@@ -76,7 +76,7 @@ writes a sidecar manifest. The installer holds exactly the portable package's ap
 - **macOS:** a compressed (UDZO) HFS+ image with the signed app exactly as in the zip, an Applications link and a
   window layout, built without mounting anything; a second container reads it back with other tools (dmg2img,
   fsck.hfsplus, 7-Zip) and checks every entry and the app's signature.
-- **Linux:** `/opt/git-worktree-client` with `/usr/bin/git-worktree-client`, the menu entry, icons, a man page and
+- **Linux:** `/opt/simple-git-desktop` with `/usr/bin/simple-git-desktop`, the menu entry, icons, a man page and
   the licences; dependencies are declared per format (Git 2.36 or later). `packaging/test-linux-packages.ps1`
   installs, checks, starts, reinstalls and removes each package in clean containers of ten distributions.
 
@@ -113,16 +113,16 @@ projects in test data and notes. The commit IDs quoted in these documents were m
 builds above were made before that, so their `README.txt` and manifests show the earlier IDs. The published release
 was built again from the published history (see the release notes).
 
-**Windows** (`GitWorktreeClient-0.33.0-win-x64/`): the publish folder with `GitWorktreeClient.exe` (app icon; product
-"Git Worktree Client", file description "Git Worktree Client", file version 0.33.0.0, product version
+**Windows** (`SimpleGitDesktop-0.33.0-win-x64/`): the publish folder with `SimpleGitDesktop.exe` (app icon; product
+"Simple Git Desktop", file description "Simple Git Desktop", file version 0.33.0.0, product version
 `0.33.0+<commit>`), `licenses/` and `README.txt` (requirements: Windows 10/11 x64 and Git for Windows; how to run; the
 SmartScreen prompt for the unsigned executable; settings in `%LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json`
 with a one-time read-only import of R32's `settings.json`; R32 can stay installed and run at the same time).
 
-**Linux** (`GitWorktreeClient-0.33.0-linux-x64/`): `app/` (publish folder, `app/GitWorktreeClient`),
-`git-worktree-client` (launcher, works through symlinks), `share/applications/git-worktree-client.desktop`,
-`share/icons/hicolor/{16,24,32,48,64,96,128,256}x…/apps/git-worktree-client.png` (the PNG images inside the existing
-`GitWorktreeClient.ico`, not rescaled), `install.sh`/`uninstall.sh` and `README.txt`. Modes are set in the archive:
+**Linux** (`SimpleGitDesktop-0.33.0-linux-x64/`): `app/` (publish folder, `app/SimpleGitDesktop`),
+`simple-git-desktop` (launcher, works through symlinks), `share/applications/simple-git-desktop.desktop`,
+`share/icons/hicolor/{16,24,32,48,64,96,128,256}x…/apps/simple-git-desktop.png` (the PNG images inside the existing
+`SimpleGitDesktop.ico`, not rescaled), `install.sh`/`uninstall.sh` and `README.txt`. Modes are set in the archive:
 owner 0:0, directories, the launcher, the scripts and every ELF file 0755, everything else 0644 (checked with GNU tar
 by `packaging/linux/check-archive.sh` on every build). glibc floor 2.27 (highest `GLIBC_` symbol version of any ELF
 file). Runtime packages (`packaging/linux/runtime-packages.txt`, also printed into the README):
@@ -133,20 +133,20 @@ file). Runtime packages (`packaging/linux/runtime-packages.txt`, also printed in
 | Debian 12 | `git libicu72 libssl3 libfontconfig1 libx11-6 libice6 libsm6 libxext6 libxi6 libxrandr2 libxcursor1` |
 | Fedora 42 | `git-core libicu openssl-libs fontconfig libX11 libICE libSM libXext libXi libXrandr libXcursor` |
 
-`install.sh` installs for the current user only: the app into `~/.local/share/git-worktree-client` (or
-`$XDG_DATA_HOME`), the menu entry with an absolute `Exec`, the icons, and a `~/.local/bin/git-worktree-client` symlink;
+`install.sh` installs for the current user only: the app into `~/.local/share/simple-git-desktop` (or
+`$XDG_DATA_HOME`), the menu entry with an absolute `Exec`, the icons, and a `~/.local/bin/simple-git-desktop` symlink;
 it records what it wrote in `.install-manifest`, refuses to overwrite anything it did not create, and upgrades in
-place. `uninstall.sh` removes exactly the recorded paths and keeps the settings (`~/.config/GitWorktreeClient`).
+place. `uninstall.sh` removes exactly the recorded paths and keeps the settings (`~/.config/SimpleGitDesktop`).
 
-**macOS** (`GitWorktreeClient-0.33.0-osx-arm64/`): `Git Worktree Client.app` and `README.txt` (requirements, the
+**macOS** (`SimpleGitDesktop-0.33.0-osx-arm64/`): `Simple Git Desktop.app` and `README.txt` (requirements, the
 exact first-run steps for an un-notarized download, settings location, and that this build was never started on a
 Mac). The bundle:
 
-- `Contents/Info.plist`: `CFBundleIdentifier` `org.gitworktreeclient.GitWorktreeClient` (a placeholder until there is
+- `Contents/Info.plist`: `CFBundleIdentifier` `io.github.vladimirmoushkov.simplegitdesktop` (a placeholder until there is
   a publisher domain; `-BundleId` changes it), `CFBundleShortVersionString`/`CFBundleVersion` 0.33.0,
-  `CFBundleExecutable` `GitWorktreeClient`, `CFBundleIconFile`, `NSHighResolutionCapable` true,
+  `CFBundleExecutable` `SimpleGitDesktop`, `CFBundleIconFile`, `NSHighResolutionCapable` true,
   `LSMinimumSystemVersion` 14.0, `LSArchitecturePriority` arm64, no document or URL types; plus `Contents/PkgInfo`.
-- `Contents/Resources/GitWorktreeClient.icns`, written by the build from the `.ico`'s PNG images (icp4, ic11, icp5,
+- `Contents/Resources/SimpleGitDesktop.icns`, written by the build from the `.ico`'s PNG images (icp4, ic11, icp5,
   ic12, icp6, ic07, ic13, ic08: 16–256 px and their @2x forms; there is no 512/1024 px source image).
 - `Contents/MacOS/`: the 20 Mach-O files (apphost, `createdump`, runtime and native libraries). Three NuGet dylibs were
   universal (x86_64 + arm64): `libAvaloniaNative`, `libHarfBuzzSharp`, `libSkiaSharp`; they are thinned to arm64. Every
@@ -175,9 +175,9 @@ compilation and TieredPGO left on. It starts about 340–390 ms faster than plai
 30 MB unpacked (166.9 MB vs 136.6 MB for win-x64).
 
 Method: published win-x64 candidates; each had to pass `--selfcheck --area all` from its published folder before it
-was measured. Paired, interleaved A-B-B-A runs with `gwc-bench run --abba` on the private-desktop runner
-(`GWC_COMPOSITION=redirection`, `--hook none`), 16 rounds (32 processes) per pair, on a medium fixture generated for
-this work (`gwc-bench fixture --tier medium`, 20,000 commits, 5,000 paths) outside the shared fixtures.
+was measured. Paired, interleaved A-B-B-A runs with `simplegit-bench run --abba` on the private-desktop runner
+(`SIMPLE_GIT_DESKTOP_COMPOSITION=redirection`, `--hook none`), 16 rounds (32 processes) per pair, on a medium fixture generated for
+this work (`simplegit-bench fixture --tier medium`, 20,000 commits, 5,000 paths) outside the shared fixtures.
 "B−A" is the median over rounds of the per-round difference; "best" is best of 16. Other-process CPU load was 35–87 %
 of all logical CPUs during every run, so medians and best-of-n are what to read, not p95.
 
@@ -204,7 +204,7 @@ of all logical CPUs during every run, so medians and best-of-n are what to read,
 - Native AOT was not tried (the prototype could not link it here: no C++ linker).
 
 Raw results: `artifacts/bench/{startup,cold-launch,history}/<A>-vs-<B>/` with `compare-paired.md` (made by
-`src/GitWorktreeClient.Desktop/Bench/Compare-Paired.ps1`).
+`src/SimpleGit.Desktop/Bench/Compare-Paired.ps1`).
 
 The same configuration is used for Linux and macOS. On Linux it was exercised in the tests below; on macOS the
 composite image was never loaded (no Mac). If it misbehaves there, `-p:PublishReadyToRunComposite=false` in
@@ -215,16 +215,16 @@ composite image was never loaded (no Mac). If it misbehaves there, `-p:PublishRe
 ### Smoke tests (reusable on the exact packages)
 
 ```powershell
-pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-win-x64.zip
-sh   packaging/smoke-linux.sh    GitWorktreeClient-0.33.0-linux-x64.tar.gz [--display xvfb|weston|existing] [--render software] [--quick]
-pwsh packaging/test-linux.ps1    artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-linux-x64.tar.gz [-Distros ...] [-Wayland ...]
+pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.zip
+sh   packaging/smoke-linux.sh    SimpleGitDesktop-0.33.0-linux-x64.tar.gz [--display xvfb|weston|existing] [--render software] [--quick]
+pwsh packaging/test-linux.ps1    artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-linux-x64.tar.gz [-Distros ...] [-Wayland ...]
 ```
 
 Both smoke tests: package SHA-256 and size against the manifest; unpack into a fresh folder; every file's size and
 SHA-256 (and mode on Linux) against the manifest, no extra files; `--selfcheck --area all` from the unpacked files; a
 `--shots --area shell` render on a disposable fixture repository; one bench scenario (`cold-launch`) whose trace must
 reach `usable` and `end` with exit code 0. Windows also checks the version resources and the icon, and runs the
-bench on a private desktop (`Bench/Run-PrivateDesktop.ps1`, `GWC_COMPOSITION=redirection`). Linux also runs `ldd` on
+bench on a private desktop (`Bench/Run-PrivateDesktop.ps1`, `SIMPLE_GIT_DESKTOP_COMPOSITION=redirection`). Linux also runs `ldd` on
 every ELF file (fails on "not found"), starts the display server itself and starts the app through the launcher, and
 records which OpenGL libraries the app maps. Exit code non-zero on any failure; the working folder is kept on failure.
 The self-checks make their fixture with `Shots/New-ChangesFixture.ps1`, which is not part of the package (the
@@ -303,7 +303,7 @@ the seal covers 213 resource files, 19 nested Mach-O files (cdhash) and 212 syml
   (derived from `minos`, never tried on 14); rendering, input, the window chrome (traffic lights) and Git discovery.
 - **Windows:** only Windows 11 (build 26300) on this machine; Windows 10 untested. The app's default presentation
   (DirectComposition) on a real, composed desktop was not exercised: every run here used a private desktop with
-  `GWC_COMPOSITION=redirection`, as the brief requires. SmartScreen behaviour for the unsigned download and the
+  `SIMPLE_GIT_DESKTOP_COMPOSITION=redirection`, as the brief requires. SmartScreen behaviour for the unsigned download and the
   R32-to-0.33 settings import on a real profile were not exercised by these tests.
 - **Linux:** GPU rendering (containers have no GPU: only Mesa llvmpipe or Skia's software renderer ran); real desktop
   sessions (GNOME, KDE: menu entry and icon display, `StartupWMClass` matching); a native Wayland client (the app has

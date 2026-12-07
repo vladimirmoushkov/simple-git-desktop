@@ -1,4 +1,4 @@
-Git Worktree Client {{VERSION}} for Windows (x64)
+Simple Git Desktop {{VERSION}} for Windows (x64)
 Build {{COMMIT}}
 
 REQUIREMENTS
@@ -10,12 +10,12 @@ REQUIREMENTS
 
 HOW TO RUN
 1. Extract the whole zip to a folder you can write to, for example
-   %LOCALAPPDATA%\Programs\GitWorktreeClient-{{VERSION}}
+   %LOCALAPPDATA%\Programs\SimpleGitDesktop-{{VERSION}}
    (Tip: before extracting, right-click the downloaded zip > Properties >
    Unblock, so Windows does not mark every file as downloaded.)
-2. Start GitWorktreeClient.exe. Nothing is installed and no administrator
+2. Start SimpleGitDesktop.exe. Nothing is installed and no administrator
    rights are needed.
-   To open a checkout directly: GitWorktreeClient.exe "C:\path\to\checkout"
+   To open a checkout directly: SimpleGitDesktop.exe "C:\path\to\checkout"
 3. The files are not code-signed. If SmartScreen warns on the first start,
    choose "More info" > "Run anyway".
 
@@ -24,18 +24,18 @@ WHERE SETTINGS LIVE
 - On the first start this version imports the settings of the previous
   release (R32, %LOCALAPPDATA%\GitWorktreeClient\settings.json) once. It reads
   that file and never writes it.
-- To use another settings file, set GIT_WORKTREE_CLIENT_SETTINGS_PATH to its
+- To use another settings file, set SIMPLE_GIT_DESKTOP_SETTINGS_PATH to its
   full path before starting the client.
 
 RUNNING NEXT TO R32
 R32 can stay where it is and can run at the same time as this version. Keep
 the two in different folders (both executables are called
-GitWorktreeClient.exe). They use different settings files, so changes made in
+SimpleGitDesktop.exe). They use different settings files, so changes made in
 one do not affect the other after the one-time import.
 
 UNINSTALL
 Installed with the .msi: Settings > Apps > Installed apps >
-Git Worktree Client > Uninstall. From the .zip: delete the folder.
+Simple Git Desktop > Uninstall. From the .zip: delete the folder.
 To remove the settings too, delete
 %LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json (and settings.json only
 if you no longer use R32).

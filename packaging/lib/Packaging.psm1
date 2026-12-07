@@ -166,7 +166,7 @@ function Write-PackageManifest {
     param([Parameter(Mandatory)] [string] $Package, [Parameter(Mandatory)] [string] $ManifestPath,
           [Parameter(Mandatory)] [System.Collections.IDictionary] $Facts)
     $entries = Get-ArchiveFileEntries $Package
-    $header = [ordered]@{ schema = 'gwc-package-manifest/1' }
+    $header = [ordered]@{ schema = 'simplegit-package-manifest/1' }
     foreach ($key in $Facts.Keys) { $header[$key] = $Facts[$key] }
     $header['package'] = [ordered]@{
         file = Split-Path $Package -Leaf

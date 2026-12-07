@@ -1,4 +1,4 @@
-# Git Worktree Client interface and authentication design
+# Simple Git Desktop interface and authentication design
 
 ## Palette and placement
 

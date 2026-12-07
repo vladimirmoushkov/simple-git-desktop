@@ -1,6 +1,6 @@
 # Third-party notices
 
-Git Worktree Client is licensed under the [Apache License 2.0](LICENSE). The release packages include the components below, each under its own license. The license texts that the packages must carry are in the package's `licenses` folder (`app/licenses` on Linux, `Contents/MacOS/licenses` inside the macOS app, `licenses` on Windows).
+Simple Git Desktop is licensed under the [Apache License 2.0](LICENSE). The release packages include the components below, each under its own license. The license texts that the packages must carry are in the package's `licenses` folder (`app/licenses` on Linux, `Contents/MacOS/licenses` inside the macOS app, `licenses` on Windows).
 
 ## Components in the release packages
 
@@ -19,7 +19,7 @@ Git Worktree Client is licensed under the [Apache License 2.0](LICENSE). The rel
 | Onigwrap 1.0 and Oniguruma | Regular expressions for the grammars | MIT (Onigwrap), BSD-2-Clause (Oniguruma) | [aikawayataro/Onigwrap](https://github.com/aikawayataro/Onigwrap), [kkos/oniguruma](https://github.com/kkos/oniguruma) |
 | Markdig 1.6 | Markdown rendering | BSD-2-Clause | [xoofx/markdig](https://github.com/xoofx/markdig) |
 | Inter (Avalonia.Fonts.Inter) | Interface font | SIL Open Font License 1.1 | [rsms/inter](https://github.com/rsms/inter) |
-| JetBrains Mono | Diff and code font | SIL Open Font License 1.1 ([text](src/GitWorktreeClient.Desktop/Assets/Fonts/JetBrainsMono-OFL.txt)) | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) |
+| JetBrains Mono | Diff and code font | SIL Open Font License 1.1 ([text](src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-OFL.txt)) | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) |
 | Lucide | Icon geometry (generated into the app by `design/generate_icons.py`) | ISC ([text](design/LUCIDE-LICENSE.txt)) | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) |
 
 ## Source-only components
@@ -28,6 +28,6 @@ These are used by projects in this repository that are not part of the release p
 
 | Component | Used by | License | Source |
 | --- | --- | --- | --- |
-| AvalonEdit 6.3 | `src/GitWorktreeClient.App`, the WPF client (R32) kept as the Windows reference | MIT | [icsharpcode/AvalonEdit](https://github.com/icsharpcode/AvalonEdit) |
+| AvalonEdit 6.3 | `src/SimpleGit.R32`, the WPF client (R32) kept as the Windows reference | MIT | [icsharpcode/AvalonEdit](https://github.com/icsharpcode/AvalonEdit) |
 | xUnit v3 and the .NET test SDK | Tests | Apache-2.0 / MIT | [xunit/xunit](https://github.com/xunit/xunit), [microsoft/vstest](https://github.com/microsoft/vstest) |
 | Microsoft.Diagnostics.Tracing.TraceEvent | Benchmark tools in `tools/` | MIT | [microsoft/perfview](https://github.com/microsoft/perfview) |

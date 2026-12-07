@@ -10,9 +10,9 @@ want=$(awk '/"package": \{/{p=1} p&&/"sha256"/{gsub(/[",]/,"",$2); print $2; exi
 have=$(sha256sum "$pkg" | cut -d' ' -f1)
 [ "$want" = "$have" ] || { echo "package SHA-256 $have does not match the manifest ($want)"; exit 1; }
 echo "package SHA-256 $have (matches the manifest)"
-mkdir -p /opt/gwc && tar -xzf "$pkg" -C /opt/gwc
-root=$(ls /opt/gwc); app=/opt/gwc/$root
-chown -R qa:qa /opt/gwc
+mkdir -p /opt/simplegit && tar -xzf "$pkg" -C /opt/simplegit
+root=$(ls /opt/simplegit); app=/opt/simplegit/$root
+chown -R qa:qa /opt/simplegit
 mkdir -p /tmp/runtime-qa && chown qa /tmp/runtime-qa && chmod 700 /tmp/runtime-qa
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 

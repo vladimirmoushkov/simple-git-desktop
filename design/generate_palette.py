@@ -1,9 +1,9 @@
-"""Generates src/GitWorktreeClient.Desktop/Theme/Palette.axaml from design/palette.json.
+"""Generates src/SimpleGit.Desktop/Theme/Palette.axaml from design/palette.json.
 
 Run from the repository root:  python design/generate_palette.py
 Run design/check_contrast.py design/palette.json design/contrast-checks.json first; it must report 0 failures.
 
-Every token becomes a brush `Gwc<Name>` and a color `Gwc<Name>Color` in the Light and Dark theme
+Every token becomes a brush `Sg<Name>` and a color `Sg<Name>Color` in the Light and Dark theme
 dictionaries. The stock Fluent control resources listed below are pointed at the same tokens, so
 text fields, menus, tooltips and scrollbars cannot drift from the checked palette.
 """
@@ -155,8 +155,8 @@ for variant in ("light", "dark"):
     tokens = themes[variant]
     out.append(f'    <ResourceDictionary x:Key="{variant.capitalize()}">')
     for key, value in tokens.items():
-        out.append(f'      <Color x:Key="Gwc{key}Color">{value}</Color>')
-        out.append(f'      <SolidColorBrush x:Key="Gwc{key}" Color="{value}" />')
+        out.append(f'      <Color x:Key="Sg{key}Color">{value}</Color>')
+        out.append(f'      <SolidColorBrush x:Key="Sg{key}" Color="{value}" />')
     out.append('      <!-- Stock control resources -->')
     for key, token in FLUENT_BRUSHES.items():
         out.append(f'      <SolidColorBrush x:Key="{key}" Color="{tokens[token]}" />')
@@ -164,6 +164,6 @@ for variant in ("light", "dark"):
         out.append(f'      <Color x:Key="{key}">{tokens[token]}</Color>')
     out.append('    </ResourceDictionary>')
 out += ['  </ResourceDictionary.ThemeDictionaries>', '</ResourceDictionary>', '']
-target = root / "src" / "GitWorktreeClient.Desktop" / "Theme" / "Palette.axaml"
+target = root / "src" / "SimpleGit.Desktop" / "Theme" / "Palette.axaml"
 target.write_text("\n".join(out), encoding="utf-8")
 print(f"wrote {target} ({len(themes['light'])} tokens per theme, {len(FLUENT_BRUSHES) + len(FLUENT_COLORS)} stock overrides)")

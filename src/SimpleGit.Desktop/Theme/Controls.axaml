@@ -1,0 +1,692 @@
+<!--
+  Control themes and shared styles for the portable frontend. See docs/DESIGN.md.
+  Colors come only from Palette.axaml (Sg* keys). States follow one rule everywhere:
+  hover is a neutral step, selection is the accent tint with a bar, focus is a ring, and
+  disabled changes the text color instead of relying on opacity.
+-->
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:sg="using:SimpleGit.Desktop.Controls">
+
+  <Styles.Resources>
+    <ResourceDictionary>
+      <!-- Metrics used by the stock control themes -->
+      <CornerRadius x:Key="ControlCornerRadius">6</CornerRadius>
+      <CornerRadius x:Key="OverlayCornerRadius">8</CornerRadius>
+      <x:Double x:Key="TextControlThemeMinHeight">28</x:Double>
+      <Thickness x:Key="TextControlThemePadding">8,4,8,4</Thickness>
+      <Thickness x:Key="TextControlBorderThemeThickness">1</Thickness>
+      <Thickness x:Key="TextControlBorderThemeThicknessFocused">1</Thickness>
+      <x:Double x:Key="TextControlPlaceholderOpacity">1</x:Double>
+      <x:Double x:Key="ToolTipContentThemeFontSize">12</x:Double>
+      <Thickness x:Key="ToolTipBorderThemePadding">8,5,8,6</Thickness>
+      <Thickness x:Key="MenuFlyoutPresenterThemePadding">4</Thickness>
+      <Thickness x:Key="MenuFlyoutItemThemePaddingNarrow">10,5,10,6</Thickness>
+      <Thickness x:Key="FlyoutContentThemePadding">0</Thickness>
+      <x:Double x:Key="FlyoutThemeMinWidth">0</x:Double>
+      <x:Double x:Key="FlyoutThemeMinHeight">0</x:Double>
+
+      <!-- Shared focus ring. The ring sits 2 px outside the control, so the adorner must not be clipped to the
+           control's bounds (the default cut it down to its left edge and top corners). -->
+      <FocusAdornerTemplate x:Key="SgFocusRing6">
+        <Border BorderBrush="{DynamicResource SgFocusRing}" BorderThickness="1.5" CornerRadius="8" Margin="-2"
+                AdornerLayer.IsClipEnabled="False" />
+      </FocusAdornerTemplate>
+      <FocusAdornerTemplate x:Key="SgFocusRingInset">
+        <Border BorderBrush="{DynamicResource SgFocusRing}" BorderThickness="1.5" CornerRadius="4" Margin="4,1" />
+      </FocusAdornerTemplate>
+      <!-- A whole pane (the comparison): a square ring just inside its edge -->
+      <FocusAdornerTemplate x:Key="SgFocusRingPane">
+        <Border BorderBrush="{DynamicResource SgFocusRing}" BorderThickness="1.5" Margin="1" />
+      </FocusAdornerTemplate>
+      <FocusAdornerTemplate x:Key="SgFocusRingChrome">
+        <Border BorderBrush="{DynamicResource SgChromeAccent}" BorderThickness="1.5" CornerRadius="8" Margin="-2"
+                AdornerLayer.IsClipEnabled="False" />
+      </FocusAdornerTemplate>
+
+      <!-- ============================== Button ============================== -->
+      <ControlTheme x:Key="{x:Type Button}" TargetType="Button">
+        <Setter Property="Background" Value="{DynamicResource SgRaisedBg}" />
+        <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource SgPopupLine}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Padding" Value="12,0" />
+        <Setter Property="MinHeight" Value="28" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRing6}" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <ContentPresenter Name="PART_ContentPresenter"
+                              Background="{TemplateBinding Background}"
+                              BorderBrush="{TemplateBinding BorderBrush}"
+                              BorderThickness="{TemplateBinding BorderThickness}"
+                              CornerRadius="{TemplateBinding CornerRadius}"
+                              Content="{TemplateBinding Content}"
+                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                              Padding="{TemplateBinding Padding}"
+                              RecognizesAccessKey="True"
+                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+          </ControlTemplate>
+        </Setter>
+
+        <Style Selector="^:pointerover">
+          <Setter Property="Background" Value="{DynamicResource SgRowHover}" />
+        </Style>
+        <Style Selector="^:pressed">
+          <Setter Property="Background" Value="{DynamicResource SgRowSelectedInactive}" />
+        </Style>
+        <Style Selector="^:disabled">
+          <Setter Property="Foreground" Value="{DynamicResource SgTextDisabled}" />
+          <Setter Property="Background" Value="Transparent" />
+          <Setter Property="BorderBrush" Value="{DynamicResource SgLine}" />
+        </Style>
+
+        <!-- Primary: the one filled accent action in a view -->
+        <Style Selector="^.primary">
+          <Setter Property="Background" Value="{DynamicResource SgAccent}" />
+          <Setter Property="Foreground" Value="{DynamicResource SgAccentText}" />
+          <Setter Property="BorderThickness" Value="0" />
+          <Setter Property="FontWeight" Value="SemiBold" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgAccentHover}" />
+          </Style>
+          <Style Selector="^:pressed">
+            <Setter Property="Background" Value="{DynamicResource SgAccentPressed}" />
+          </Style>
+          <Style Selector="^:disabled">
+            <Setter Property="Background" Value="{DynamicResource SgPanelAltBg}" />
+            <Setter Property="Foreground" Value="{DynamicResource SgTextDisabled}" />
+            <Setter Property="FontWeight" Value="Normal" />
+          </Style>
+        </Style>
+
+        <!-- Quiet: no surface until hovered -->
+        <Style Selector="^.quiet">
+          <Setter Property="Background" Value="Transparent" />
+          <Setter Property="BorderThickness" Value="0" />
+          <Setter Property="Padding" Value="8,0" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgRowHover}" />
+          </Style>
+          <Style Selector="^:pressed">
+            <Setter Property="Background" Value="{DynamicResource SgRowSelectedInactive}" />
+          </Style>
+          <Style Selector="^:disabled">
+            <Setter Property="Background" Value="Transparent" />
+          </Style>
+        </Style>
+
+        <!-- Icon: square quiet button for one icon -->
+        <Style Selector="^.icon">
+          <Setter Property="Background" Value="Transparent" />
+          <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+          <Setter Property="BorderThickness" Value="0" />
+          <Setter Property="Padding" Value="0" />
+          <Setter Property="Width" Value="28" />
+          <Setter Property="Height" Value="28" />
+          <Setter Property="MinHeight" Value="0" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgRowHover}" />
+            <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+          </Style>
+          <Style Selector="^:pressed">
+            <Setter Property="Background" Value="{DynamicResource SgRowSelectedInactive}" />
+          </Style>
+          <Style Selector="^:disabled">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource SgTextDisabled}" />
+          </Style>
+          <Style Selector="^.small">
+            <Setter Property="Width" Value="22" />
+            <Setter Property="Height" Value="22" />
+            <Setter Property="CornerRadius" Value="4" />
+          </Style>
+        </Style>
+
+        <!-- Destructive text -->
+        <Style Selector="^.danger">
+          <Setter Property="Foreground" Value="{DynamicResource SgDanger}" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgDangerSoft}" />
+          </Style>
+          <Style Selector="^:disabled">
+            <Setter Property="Foreground" Value="{DynamicResource SgTextDisabled}" />
+          </Style>
+        </Style>
+
+        <!-- Level 2: repository, worktree and branch selectors in the title -->
+        <Style Selector="^.chip">
+          <Setter Property="Background" Value="{DynamicResource SgSelectorBg}" />
+          <Setter Property="Foreground" Value="{DynamicResource SgSelectorText}" />
+          <Setter Property="BorderBrush" Value="Transparent" />
+          <Setter Property="BorderThickness" Value="1" />
+          <Setter Property="Height" Value="30" />
+          <Setter Property="MinHeight" Value="0" />
+          <Setter Property="Padding" Value="9,0,7,0" />
+          <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+          <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRingChrome}" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgSelectorHover}" />
+          </Style>
+          <Style Selector="^:pressed, ^:flyout-open, ^.open">
+            <Setter Property="Background" Value="{DynamicResource SgSelectorOpen}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource SgSelectorLine}" />
+          </Style>
+          <Style Selector="^:disabled">
+            <Setter Property="Background" Value="{DynamicResource SgChromeHover}" />
+            <Setter Property="Foreground" Value="{DynamicResource SgChromeMuted}" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+          </Style>
+        </Style>
+
+        <!-- Level 1: quiet buttons on the title and status rows -->
+        <Style Selector="^.chrome">
+          <Setter Property="Background" Value="Transparent" />
+          <Setter Property="Foreground" Value="{DynamicResource SgChromeMuted}" />
+          <Setter Property="BorderThickness" Value="0" />
+          <Setter Property="Padding" Value="8,0" />
+          <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRingChrome}" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgChromeHover}" />
+            <Setter Property="Foreground" Value="{DynamicResource SgChromeText}" />
+          </Style>
+          <Style Selector="^:pressed">
+            <Setter Property="Background" Value="{DynamicResource SgSelectorBg}" />
+          </Style>
+          <Style Selector="^:disabled">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource SgChromeLine}" />
+          </Style>
+          <Style Selector="^.icon">
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Width" Value="30" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="MinHeight" Value="0" />
+          </Style>
+          <Style Selector="^.status">
+            <Setter Property="Width" Value="22" />
+            <Setter Property="Height" Value="20" />
+            <Setter Property="CornerRadius" Value="4" />
+          </Style>
+        </Style>
+
+        <!-- Sync: the only light element in the title -->
+        <Style Selector="^.sync">
+          <Setter Property="Background" Value="{DynamicResource SgSyncBg}" />
+          <Setter Property="Foreground" Value="{DynamicResource SgSyncText}" />
+          <Setter Property="BorderThickness" Value="0" />
+          <Setter Property="Height" Value="30" />
+          <Setter Property="MinHeight" Value="0" />
+          <Setter Property="Padding" Value="10,0" />
+          <Setter Property="FontWeight" Value="SemiBold" />
+          <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRingChrome}" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgSyncHover}" />
+          </Style>
+          <Style Selector="^:pressed">
+            <Setter Property="Background" Value="{DynamicResource SgSelectorMuted}" />
+          </Style>
+          <Style Selector="^:disabled">
+            <Setter Property="Background" Value="{DynamicResource SgSelectorBg}" />
+            <Setter Property="Foreground" Value="{DynamicResource SgSelectorMuted}" />
+          </Style>
+          <Style Selector="^.left">
+            <Setter Property="CornerRadius" Value="6,0,0,6" />
+          </Style>
+          <Style Selector="^.right">
+            <Setter Property="CornerRadius" Value="0,6,6,0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Width" Value="26" />
+          </Style>
+        </Style>
+
+        <!-- Window controls (Windows and Linux) -->
+        <Style Selector="^.caption">
+          <Setter Property="Background" Value="Transparent" />
+          <Setter Property="Foreground" Value="{DynamicResource SgChromeText}" />
+          <Setter Property="BorderThickness" Value="0" />
+          <Setter Property="CornerRadius" Value="0" />
+          <Setter Property="Padding" Value="0" />
+          <Setter Property="Width" Value="46" />
+          <Setter Property="MinHeight" Value="0" />
+          <Setter Property="VerticalAlignment" Value="Stretch" />
+          <Setter Property="Focusable" Value="False" />
+          <Style Selector="^:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgChromeHover}" />
+          </Style>
+          <Style Selector="^:pressed">
+            <Setter Property="Background" Value="{DynamicResource SgSelectorBg}" />
+          </Style>
+          <Style Selector="^.close:pointerover">
+            <Setter Property="Background" Value="{DynamicResource SgCaptionCloseHover}" />
+            <Setter Property="Foreground" Value="{DynamicResource SgCaptionCloseText}" />
+          </Style>
+        </Style>
+      </ControlTheme>
+
+      <!-- ============================== ToggleButton ============================== -->
+      <ControlTheme x:Key="{x:Type ToggleButton}" TargetType="ToggleButton">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="28" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRing6}" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <ContentPresenter Name="PART_ContentPresenter"
+                              Background="{TemplateBinding Background}"
+                              BorderBrush="{TemplateBinding BorderBrush}"
+                              BorderThickness="{TemplateBinding BorderThickness}"
+                              CornerRadius="{TemplateBinding CornerRadius}"
+                              Content="{TemplateBinding Content}"
+                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                              Padding="{TemplateBinding Padding}"
+                              RecognizesAccessKey="True"
+                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover">
+          <Setter Property="Background" Value="{DynamicResource SgRowHover}" />
+          <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+        </Style>
+        <Style Selector="^:checked">
+          <Setter Property="Background" Value="{DynamicResource SgAccentSoft}" />
+          <Setter Property="Foreground" Value="{DynamicResource SgAccent}" />
+        </Style>
+        <Style Selector="^:checked:pointerover">
+          <Setter Property="Background" Value="{DynamicResource SgAccentSoftHover}" />
+        </Style>
+        <Style Selector="^:disabled">
+          <Setter Property="Background" Value="Transparent" />
+          <Setter Property="Foreground" Value="{DynamicResource SgTextDisabled}" />
+        </Style>
+      </ControlTheme>
+
+      <!-- Segment: one option inside a segmented control (use on RadioButton) -->
+      <ControlTheme x:Key="SgSegment" TargetType="RadioButton" BasedOn="{StaticResource {x:Type ToggleButton}}">
+        <Setter Property="CornerRadius" Value="4" />
+        <Setter Property="Width" Value="28" />
+        <Setter Property="Height" Value="24" />
+      </ControlTheme>
+
+      <!-- ============================== ListBoxItem ============================== -->
+      <ControlTheme x:Key="{x:Type ListBoxItem}" TargetType="ListBoxItem">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+        <Setter Property="Padding" Value="10,0,6,0" />
+        <Setter Property="MinHeight" Value="26" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRingInset}" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Panel>
+              <Border Name="PART_Surface" Margin="4,1" CornerRadius="4" Background="{TemplateBinding Background}" />
+              <Border Name="PART_Bar" Width="2" Margin="4,5,0,5" CornerRadius="1" HorizontalAlignment="Left"
+                      Background="{DynamicResource SgAccent}" IsVisible="False" />
+              <ContentPresenter Name="PART_ContentPresenter"
+                                Margin="4,1"
+                                Padding="{TemplateBinding Padding}"
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+            </Panel>
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover /template/ Border#PART_Surface">
+          <Setter Property="Background" Value="{DynamicResource SgRowHover}" />
+        </Style>
+        <Style Selector="^:selected /template/ Border#PART_Surface">
+          <Setter Property="Background" Value="{DynamicResource SgRowSelected}" />
+        </Style>
+        <Style Selector="^:selected /template/ Border#PART_Bar">
+          <Setter Property="IsVisible" Value="True" />
+        </Style>
+        <Style Selector="^:disabled">
+          <Setter Property="Foreground" Value="{DynamicResource SgTextDisabled}" />
+        </Style>
+      </ControlTheme>
+
+      <!-- ============================== TabStripItem ============================== -->
+      <ControlTheme x:Key="{x:Type TabStripItem}" TargetType="TabStripItem">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="FontWeight" Value="Medium" />
+        <Setter Property="Padding" Value="10,0" />
+        <Setter Property="MinHeight" Value="32" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRingInset}" />
+        <Setter Property="Template">
+          <ControlTemplate>
+            <Panel Background="{TemplateBinding Background}">
+              <ContentPresenter Name="PART_ContentPresenter"
+                                Padding="{TemplateBinding Padding}"
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                RecognizesAccessKey="True"
+                                HorizontalContentAlignment="Center"
+                                VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+              <Border Name="PART_Pipe" Height="2" Margin="10,0" CornerRadius="1" VerticalAlignment="Bottom"
+                      Background="{DynamicResource SgAccent}" IsVisible="False" />
+            </Panel>
+          </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover">
+          <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+        </Style>
+        <Style Selector="^:selected">
+          <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+        </Style>
+        <Style Selector="^:selected /template/ Border#PART_Pipe">
+          <Setter Property="IsVisible" Value="True" />
+        </Style>
+        <Style Selector="^:disabled">
+          <Setter Property="Foreground" Value="{DynamicResource SgTextDisabled}" />
+        </Style>
+      </ControlTheme>
+    </ResourceDictionary>
+  </Styles.Resources>
+
+  <!-- The comparison takes keyboard focus (F6): it shows the shared ring, not the framework's default rectangle -->
+  <Style Selector="sg|DiffView">
+    <Setter Property="FocusAdorner" Value="{StaticResource SgFocusRingPane}" />
+  </Style>
+
+  <!-- ============================== Shared styles ============================== -->
+
+  <!-- Selection in a list without focus keeps its accent bar and loses the accent tint -->
+  <Style Selector="ListBox:not(:focus-within) ListBoxItem:selected /template/ Border#PART_Surface">
+    <Setter Property="Background" Value="{DynamicResource SgRowSelectedInactive}" />
+  </Style>
+
+  <Style Selector="ListBox">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="0" />
+  </Style>
+
+  <Style Selector="TabStrip">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+
+  <Style Selector="TextBox">
+    <Setter Property="FontSize" Value="13" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="SelectionForegroundBrush" Value="{DynamicResource SgText}" />
+  </Style>
+
+  <Style Selector="ToolTip">
+    <Setter Property="CornerRadius" Value="6" />
+  </Style>
+
+  <Style Selector="GridSplitter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+
+  <!-- Text roles -->
+  <Style Selector="TextBlock.muted">
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+  </Style>
+  <Style Selector="TextBlock.subtle">
+    <Setter Property="Foreground" Value="{DynamicResource SgTextSubtle}" />
+  </Style>
+  <Style Selector="TextBlock.secondary">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+  </Style>
+  <Style Selector="TextBlock.caption">
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+  </Style>
+  <Style Selector="TextBlock.section">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+  </Style>
+  <Style Selector="TextBlock.mono">
+    <Setter Property="FontFamily" Value="{DynamicResource SgMonoFont}" />
+  </Style>
+
+  <Style Selector="TextBlock.title">
+    <Setter Property="FontSize" Value="16" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <!-- Form label above a field, and the hint under it. Dialog fields use Label.field (its access key focuses the
+       field); TextBlock.label is the same look where nothing is focused. -->
+  <Style Selector="TextBlock.label">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+    <Setter Property="Margin" Value="0,0,0,4" />
+  </Style>
+  <Style Selector="Label.field">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+    <Setter Property="Margin" Value="0,0,0,4" />
+    <Setter Property="Padding" Value="0" />
+  </Style>
+  <!-- A group heading inside a dialog ("Remote") -->
+  <Style Selector="TextBlock.group">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+  </Style>
+  <!-- What was detected for a choice (an authentication mode's agent or client): a quiet panel with a state icon -->
+  <Style Selector="Border.detection">
+    <Setter Property="Background" Value="{DynamicResource SgPanelAltBg}" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="10,7" />
+  </Style>
+  <Style Selector="Border.detection sg|Icon.ok">
+    <Setter Property="Foreground" Value="{DynamicResource SgSuccess}" />
+  </Style>
+  <Style Selector="Border.detection sg|Icon.problem">
+    <Setter Property="Foreground" Value="{DynamicResource SgWarning}" />
+  </Style>
+  <!-- Inline busy strip inside a dialog section: spinner, text, Cancel -->
+  <Style Selector="Arc.dialog-spinner">
+    <Setter Property="Stroke" Value="{DynamicResource SgAccent}" />
+  </Style>
+  <!-- A framed list inside a dialog (identities, accounts) -->
+  <Style Selector="ListBox.plain">
+    <Setter Property="Background" Value="{DynamicResource SgSurfaceBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource SgLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="2" />
+  </Style>
+  <Style Selector="TextBlock.hint">
+    <Setter Property="FontSize" Value="11.5" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextSubtle}" />
+    <Setter Property="Margin" Value="0,4,0,0" />
+  </Style>
+
+  <!-- Dialog surface and its action row -->
+  <Style Selector="Border.dialog">
+    <Setter Property="Background" Value="{DynamicResource SgRaisedBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource SgPopupLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="ClipToBounds" Value="True" />
+  </Style>
+  <Style Selector="Border.dialog-footer">
+    <Setter Property="Background" Value="{DynamicResource SgPanelBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource SgLine}" />
+    <Setter Property="BorderThickness" Value="0,1,0,0" />
+    <Setter Property="Padding" Value="20,12" />
+  </Style>
+
+  <Style Selector="ComboBox">
+    <Setter Property="MinHeight" Value="28" />
+    <Setter Property="Padding" Value="8,3,0,4" />
+    <Setter Property="FontSize" Value="13" />
+  </Style>
+  <Style Selector="CheckBox">
+    <Setter Property="MinHeight" Value="24" />
+    <Setter Property="FontSize" Value="13" />
+  </Style>
+  <Style Selector="MenuItem">
+    <Setter Property="FontSize" Value="13" />
+  </Style>
+
+  <!-- File status letters: M A D R U and ! for conflicts -->
+  <Style Selector="TextBlock.status">
+    <Setter Property="FontFamily" Value="{DynamicResource SgMonoFont}" />
+    <Setter Property="FontSize" Value="11.5" />
+    <Setter Property="FontWeight" Value="Bold" />
+    <Setter Property="Width" Value="14" />
+    <Setter Property="TextAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+  </Style>
+  <Style Selector="TextBlock.status.modified">
+    <Setter Property="Foreground" Value="{DynamicResource SgStatusModified}" />
+  </Style>
+  <Style Selector="TextBlock.status.added">
+    <Setter Property="Foreground" Value="{DynamicResource SgStatusAdded}" />
+  </Style>
+  <Style Selector="TextBlock.status.deleted">
+    <Setter Property="Foreground" Value="{DynamicResource SgStatusDeleted}" />
+  </Style>
+  <Style Selector="TextBlock.status.renamed">
+    <Setter Property="Foreground" Value="{DynamicResource SgStatusRenamed}" />
+  </Style>
+  <Style Selector="TextBlock.status.conflict">
+    <Setter Property="Foreground" Value="{DynamicResource SgStatusConflict}" />
+  </Style>
+
+  <!-- Count badge beside a tab or section name -->
+  <Style Selector="Border.badge">
+    <Setter Property="Background" Value="{DynamicResource SgPanelAltBg}" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="MinWidth" Value="18" />
+    <Setter Property="Height" Value="16" />
+    <Setter Property="Padding" Value="5,0" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.badge > TextBlock">
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+
+  <!-- Small state label inside flyout rows: Main, Locked, Missing -->
+  <Style Selector="Border.tag">
+    <Setter Property="BorderBrush" Value="{DynamicResource SgLineStrong}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Padding" Value="5,0" />
+    <Setter Property="Height" Value="16" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.tag > TextBlock">
+    <Setter Property="FontSize" Value="10.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+
+  <!-- Segmented control frame -->
+  <Style Selector="Border.segments">
+    <Setter Property="Background" Value="{DynamicResource SgPanelAltBg}" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Padding" Value="2" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.segments RadioButton:checked">
+    <Setter Property="Background" Value="{DynamicResource SgSurfaceBg}" />
+    <Setter Property="Foreground" Value="{DynamicResource SgAccent}" />
+  </Style>
+
+  <!-- Hairlines -->
+  <Style Selector="Rectangle.hline">
+    <Setter Property="Height" Value="1" />
+    <Setter Property="Fill" Value="{DynamicResource SgLine}" />
+  </Style>
+  <Style Selector="Rectangle.vline">
+    <Setter Property="Width" Value="1" />
+    <Setter Property="Fill" Value="{DynamicResource SgLine}" />
+  </Style>
+
+  <!-- Row actions appear on hover and keyboard focus so resting rows stay calm -->
+  <Style Selector="ListBoxItem Button.row-actions">
+    <Setter Property="IsVisible" Value="False" />
+  </Style>
+  <Style Selector="ListBoxItem:pointerover Button.row-actions, ListBoxItem:selected Button.row-actions, ListBoxItem:focus-within Button.row-actions">
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <!-- The same rule for cards in a plain item list (detected identities): the action keeps its place in the tab
+       order, so it is transparent rather than hidden until the card is hovered or holds focus -->
+  <Style Selector="Border.card-row Button.row-actions">
+    <Setter Property="Opacity" Value="0" />
+  </Style>
+  <Style Selector="Border.card-row:pointerover Button.row-actions, Border.card-row:focus-within Button.row-actions">
+    <Setter Property="Opacity" Value="1" />
+  </Style>
+  <!-- ============================== Added by the shell ============================== -->
+
+  <!-- Selector flyout (repository, worktree, branch): raised surface, 8 px radius; the rows scroll inside -->
+  <Style Selector="FlyoutPresenter.selector">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Background" Value="{DynamicResource SgRaisedBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource SgPopupLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="MaxWidth" Value="482" />
+    <Setter Property="MaxHeight" Value="422" />
+    <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+    <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+  </Style>
+  <Style Selector="ListBox.selector ListBoxItem">
+    <Setter Property="Padding" Value="12,0,6,0" />
+  </Style>
+  <Style Selector="Button.footer-command">
+    <Setter Property="Height" Value="30" />
+  </Style>
+
+  <!-- Status row: the spinner turns only while busy (sg:Spinner.IsSpinning, a render-thread animation: one turn per
+       0.9 s, linear); determinate bar in the chrome accent -->
+  <Style Selector="ProgressBar.status">
+    <Setter Property="Foreground" Value="{DynamicResource SgChromeAccent}" />
+    <Setter Property="Background" Value="{DynamicResource SgSelectorBg}" />
+    <Setter Property="CornerRadius" Value="1.5" />
+    <Setter Property="MinWidth" Value="0" />
+  </Style>
+
+  <!-- Errors in dialog footers and under form fields -->
+  <Style Selector="TextBlock.hint.error, TextBlock.secondary.error">
+    <Setter Property="Foreground" Value="{DynamicResource SgDanger}" />
+  </Style>
+  <Style Selector="TextBox.mono">
+    <Setter Property="FontFamily" Value="{DynamicResource SgMonoFont}" />
+    <Setter Property="FontSize" Value="12.5" />
+  </Style>
+
+  <!-- Disclosure toggle (message details) -->
+  <Style Selector="ToggleButton.details">
+    <Setter Property="Width" Value="NaN" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+  </Style>
+  <Style Selector="ToggleButton.details:checked">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource SgText}" />
+  </Style>
+  <Style Selector="ToggleButton.details:checked sg|Icon.disclosure">
+    <Setter Property="RenderTransform" Value="rotate(90deg)" />
+  </Style>
+</Styles>

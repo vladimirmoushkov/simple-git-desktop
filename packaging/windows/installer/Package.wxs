@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Git Worktree Client, per-user MSI (WiX Toolset 5). Built by packaging/installers/windows.ps1, which passes:
+  Simple Git Desktop, per-user MSI (WiX Toolset 5). Built by packaging/installers/windows.ps1, which passes:
     Version        0.33.0 (major.minor.patch, no suffix)
     ProductCode    derived from the payload and these sources, so the same inputs give the same product
-    AppIcon        GitWorktreeClient.ico
+    AppIcon        SimpleGitDesktop.ico
     LicenseRtf     only when packaging/windows/installer/License.rtf exists (see below)
   and Files.wxs, the generated list of payload files (the portable zip, one component per folder).
 
   Per-user: no elevation, everything under the user's profile, registered for this user only. The components'
-  key paths are values under HKCU\Software\GitWorktreeClient (ICE38: per-user files need a per-user key path).
-  Settings in %LOCALAPPDATA%\GitWorktreeClient belong to the app and are never touched.
+  key paths are values under HKCU\Software\SimpleGitDesktop (ICE38: per-user files need a per-user key path).
+  Settings in %LOCALAPPDATA%\SimpleGitDesktop belong to the app and are never touched.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
 
   <!-- The UpgradeCode identifies the product across all versions. Never change it. -->
-  <Package Name="Git Worktree Client"
+  <Package Name="Simple Git Desktop"
            Manufacturer="Vladimir Moushkov"
            Version="$(Version)"
            ProductCode="$(ProductCode)"
@@ -25,7 +25,7 @@
            InstallerVersion="500"
            Compressed="yes">
 
-    <SummaryInformation Description="Git Worktree Client $(Version) (x64)" Keywords="Installer, Git" />
+    <SummaryInformation Description="Simple Git Desktop $(Version) (x64)" Keywords="Installer, Git" />
 
     <!-- Older versions are removed before this one is installed (afterInstallValidate); a rebuild of the same
          version with other contents replaces it; a newer installed version stops this one. -->
@@ -42,19 +42,19 @@
     <!-- Add/Remove Programs -->
     <Icon Id="AppIcon.ico" SourceFile="$(AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/vladimirmoushkov/git-worktree-client" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vladimirmoushkov/git-worktree-client" />
-    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/vladimirmoushkov/git-worktree-client/releases" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/vladimirmoushkov/simple-git-desktop" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vladimirmoushkov/simple-git-desktop" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/vladimirmoushkov/simple-git-desktop/releases" />
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
 
     <!-- The folder chosen at the first install is kept for upgrades, repairs and the uninstall. -->
     <Property Id="INSTALLFOLDER" Secure="yes">
-      <RegistrySearch Id="RememberedInstallFolder" Root="HKCU" Key="Software\GitWorktreeClient" Name="InstallFolder" Type="raw" />
+      <RegistrySearch Id="RememberedInstallFolder" Root="HKCU" Key="Software\SimpleGitDesktop" Name="InstallFolder" Type="raw" />
     </Property>
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="UserProgramsFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="Git Worktree Client" />
+        <Directory Id="INSTALLFOLDER" Name="Simple Git Desktop" />
       </Directory>
     </StandardDirectory>
 
@@ -62,20 +62,20 @@
          (by folder, not [#file], because the exe belongs to another component: ICE69). Icon: the exe's own. -->
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuShortcut">
-        <Shortcut Id="AppShortcut" Name="Git Worktree Client" Description="Everyday Git work across the worktrees of a repository"
-                  Target="[INSTALLFOLDER]GitWorktreeClient.exe" WorkingDirectory="INSTALLFOLDER" />
-        <RegistryValue Root="HKCU" Key="Software\GitWorktreeClient" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="AppShortcut" Name="Simple Git Desktop" Description="Everyday Git work across the worktrees of a repository"
+                  Target="[INSTALLFOLDER]SimpleGitDesktop.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\SimpleGitDesktop" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
 
     <!-- Remembers the folder and removes the (then empty) folders on uninstall; ICE64 wants these for profile folders. -->
     <Component Id="InstallFolderRecord" Directory="INSTALLFOLDER">
-      <RegistryValue Root="HKCU" Key="Software\GitWorktreeClient" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      <RegistryValue Root="HKCU" Key="Software\SimpleGitDesktop" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
       <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
       <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
     </Component>
 
-    <Feature Id="Main" Title="Git Worktree Client" AllowAbsent="no">
+    <Feature Id="Main" Title="Simple Git Desktop" AllowAbsent="no">
       <ComponentGroupRef Id="Payload" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="InstallFolderRecord" />
@@ -98,8 +98,8 @@
     </UI>
     <?endif?>
 
-    <!-- Finish page: "Launch Git Worktree Client", ticked; only after a first install or an upgrade, never in silent mode. -->
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Git Worktree Client" />
+    <!-- Finish page: "Launch Simple Git Desktop", ticked; only after a first install or an upgrade, never in silent mode. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Simple Git Desktop" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <Property Id="WixShellExecTarget" Value="[#AppExe]" />
     <CustomAction Id="LaunchApplication" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" />

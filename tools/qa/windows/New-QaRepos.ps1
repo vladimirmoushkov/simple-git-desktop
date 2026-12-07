@@ -5,7 +5,7 @@
 
 .PARAMETER Shape
   One or more of: basic, empty, bare, detached, worktrees, conflicts, renames, merges, content, twin. "all" builds all.
-  Each shape is made in <Root>\<shape>; an existing folder is replaced only if it holds the .gwc-qa marker.
+  Each shape is made in <Root>\<shape>; an existing folder is replaced only if it holds the .simplegit-qa marker.
 #>
 param(
     [Parameter(Mandatory)] [string] $Root,
@@ -17,7 +17,7 @@ $env:GIT_CONFIG_GLOBAL = $GitConfig
 $env:GIT_CONFIG_NOSYSTEM = '1'
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:GIT_AUTHOR_DATE = $null
-if ($Root -notmatch 'gwc-qa-win-') { throw "Root must be inside the QA work folder: $Root" }
+if ($Root -notmatch 'simplegit-qa-win-') { throw "Root must be inside the QA work folder: $Root" }
 New-Item -ItemType Directory -Force $Root | Out-Null
 
 function G { & git @args; if ($LASTEXITCODE -ne 0) { throw "git $args failed ($LASTEXITCODE)" } }
@@ -30,12 +30,12 @@ function W([string] $repo, [string] $path, [string] $text) {
 function Fresh([string] $name) {
     $dir = Join-Path $Root $name
     if (Test-Path $dir) {
-        if (-not (Test-Path (Join-Path $dir '.gwc-qa'))) { throw "$dir exists without marker" }
+        if (-not (Test-Path (Join-Path $dir '.simplegit-qa'))) { throw "$dir exists without marker" }
         Get-ChildItem -Recurse -Force $dir | ForEach-Object { if (-not $_.PSIsContainer) { $_.Attributes = 'Normal' } }
         Remove-Item -Recurse -Force $dir
     }
     New-Item -ItemType Directory $dir | Out-Null
-    New-Item -ItemType File (Join-Path $dir '.gwc-qa') | Out-Null
+    New-Item -ItemType File (Join-Path $dir '.simplegit-qa') | Out-Null
     return $dir
 }
 $all = $Shape -contains 'all'

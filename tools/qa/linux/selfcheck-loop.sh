@@ -22,7 +22,7 @@ while [ "$i" -le "$runs" ]; do
   n=$(printf %02d "$i")
   t=$(mktemp -d /tmp/sc-run.XXXXXX)
   start=$(date +%s)
-  (cd "$t" && TMPDIR="$t" timeout 1800 "$app/GitWorktreeClient" --selfcheck --area "$area") >"$out/run-$n.log" 2>&1
+  (cd "$t" && TMPDIR="$t" timeout 1800 "$app/SimpleGitDesktop" --selfcheck --area "$area") >"$out/run-$n.log" 2>&1
   code=$?
   secs=$(( $(date +%s) - start ))
   areas=$(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$out/run-$n.log" | awk '{printf "%s:%s ", $2, $1}')

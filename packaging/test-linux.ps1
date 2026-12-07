@@ -6,7 +6,7 @@
   -Wayland lists the distribution), then install.sh/uninstall.sh as an unprivileged user.
 
 .EXAMPLE
-  pwsh packaging/test-linux.ps1 artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-linux-x64.tar.gz
+  pwsh packaging/test-linux.ps1 artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-linux-x64.tar.gz
 #>
 param(
     [Parameter(Mandatory, Position = 0)] [string] $Package,
@@ -36,12 +36,12 @@ if (-not (Test-Path $pwshPath) -or (Get-FileHash $pwshPath -Algorithm SHA256).Ha
     Invoke-WebRequest "https://github.com/PowerShell/PowerShell/releases/download/v$PowerShellVersion/$pwshName" -OutFile $pwshPath
     if ((Get-FileHash $pwshPath -Algorithm SHA256).Hash -ne $PowerShellSha256) { Remove-Item $pwshPath; throw "${pwshName}: checksum mismatch" }
 }
-$shots = Join-Path $root 'src/GitWorktreeClient.Desktop/Shots'
+$shots = Join-Path $root 'src/SimpleGit.Desktop/Shots'
 
 $results = foreach ($distro in $Distros) {
     $image = $images[$distro] ?? $(throw "unknown distribution $distro (known: $($images.Keys -join ', '))")
     $log = Join-Path $Out "linux-$distro.log"
-    $name = "gwc-pkgtest-$distro-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
+    $name = "simplegit-pkgtest-$distro-$([Guid]::NewGuid().ToString('N').Substring(0, 6))"
     $arguments = @('run', '--rm', '--name', $name,
         '-v', "${packageDir}:/pkg:ro", '-v', "${PSScriptRoot}:/scripts:ro", '-v', "${shots}:/fixture:ro", '-v', "${cache}:/cache:ro",
         $image, 'sh', '/scripts/linux/container-test.sh', $distro, "/pkg/$(Split-Path $Package -Leaf)", "/cache/$pwshName",

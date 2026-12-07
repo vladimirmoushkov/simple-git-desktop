@@ -10,9 +10,9 @@
 #    every file of the manifest on disk with its size, SHA-256 and mode, and the package database lists exactly
 #    those; ldd on every ELF file; the libraries the app loads at run time (ICU, OpenSSL, X11, fontconfig) resolve;
 #    the runtime packages runtime-packages.txt lists for this distribution are installed;
-# 3. as an unprivileged user, through /usr/bin/git-worktree-client: --selfcheck --area settings and --selfcheck
+# 3. as an unprivileged user, through /usr/bin/simple-git-desktop: --selfcheck --area settings and --selfcheck
 #    --area shell on a disposable repository with a linked worktree (headless); with "display", one start on Xvfb
-#    (GWC_BENCH=cold-launch, the trace must reach "usable" and "end");
+#    (SIMPLE_GIT_DESKTOP_BENCH=cold-launch, the trace must reach "usable" and "end");
 # 4. desktop-file-validate on the installed menu entry; the man page;
 # 5. reinstall in place (desktop and icon cache triggers/hooks shown), then the file checks again;
 # 6. with "lint": the format's linter (lintian, rpmlint, namcap); its findings are printed, not judged here;
@@ -23,20 +23,20 @@ key=$1; pkg_in=$2; manifest=$3; shift 3
 lint=""; display=""; refuse=""
 for option in "$@"; do case "$option" in lint) lint=1 ;; display) display=1 ;; refuse=*) refuse=${option#refuse=} ;; esac; done
 here=$(cd "$(dirname "$0")" && pwd)
-name=git-worktree-client
+name=simple-git-desktop
 failures=0
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
 info() { echo "INFO  $*"; }
 step() { echo "=== $*"; }
-logs=/tmp/gwc-test; mkdir -p "$logs"
+logs=/tmp/simplegit-test; mkdir -p "$logs"
 
 . /etc/os-release
 info "system: $PRETTY_NAME ($(uname -m)); package $(basename "$pkg_in")"
 # A world-readable copy (apt reads local packages as its _apt user).
-mkdir -p /tmp/gwc-pkg && cp "$pkg_in" /tmp/gwc-pkg/ && chmod 0755 /tmp/gwc-pkg && chmod 0644 /tmp/gwc-pkg/*
-pkg=/tmp/gwc-pkg/$(basename "$pkg_in")
-[ ! -e /opt/git-worktree-client ] || { fail "/opt/git-worktree-client exists before the install"; }
+mkdir -p /tmp/simplegit-pkg && cp "$pkg_in" /tmp/simplegit-pkg/ && chmod 0755 /tmp/simplegit-pkg && chmod 0644 /tmp/simplegit-pkg/*
+pkg=/tmp/simplegit-pkg/$(basename "$pkg_in")
+[ ! -e /opt/simple-git-desktop ] || { fail "/opt/simple-git-desktop exists before the install"; }
 
 case "$pkg" in
   *.deb) format=deb ;;
@@ -51,7 +51,7 @@ case "$format" in
   deb)
     export DEBIAN_FRONTEND=noninteractive
     # Downloads from archive.ubuntu.com were cut off mid-file in this environment; let apt retry.
-    printf 'Acquire::Retries "5";\n' >/etc/apt/apt.conf.d/80-gwc-test-retries
+    printf 'Acquire::Retries "5";\n' >/etc/apt/apt.conf.d/80-simplegit-test-retries
     refresh() { apt-get update -qq; }
     installed_list() { dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' | sed -n 's/^ii *//p' | LC_ALL=C sort; }
     install_package() { apt-get install -y "$pkg"; }
@@ -142,7 +142,7 @@ if [ -n "$refuse" ]; then
     zypper) zypper -n info "$refuse" 2>/dev/null | sed -n 's/^Version *: //p' ;;
     pacman) pacman -Si "$refuse" 2>/dev/null | sed -n 's/^Version *: //p' ;;
   esac)
-  if [ "$code" -ne 0 ] && ! known && [ -n "$reason" ] && [ ! -e /opt/git-worktree-client ]; then
+  if [ "$code" -ne 0 ] && ! known && [ -n "$reason" ] && [ ! -e /opt/simple-git-desktop ]; then
     pass "install refused as expected ($refuse $available in the repositories): $reason"
   else
     tail -n 20 "$logs/install.log" | sed 's/^/  | /'; fail "expected the install to be refused for $refuse (exit $code)"
@@ -202,16 +202,16 @@ else
   LC_ALL=C comm -3 "$logs/expected-paths.txt" "$logs/owned-files.txt" | head -n 20 | sed 's/^\t/  | database only: /; s/^\([^ ]\)/  | manifest only: \1/'
   fail "package database and manifest differ"
 fi
-owned_dirs=$(owned_paths | while IFS= read -r p; do [ -d "$p" ] && [ ! -L "$p" ] && echo "$p"; done | grep -E '^/opt/|/git-worktree-client' | tr '\n' ' ')
+owned_dirs=$(owned_paths | while IFS= read -r p; do [ -d "$p" ] && [ ! -L "$p" ] && echo "$p"; done | grep -E '^/opt/|/simple-git-desktop' | tr '\n' ' ')
 info "directories of its own: $owned_dirs"
-[ "$(owner_of /opt/git-worktree-client)" = "$name" ] && pass "/opt/git-worktree-client belongs to the package" || fail "/opt/git-worktree-client is not owned by the package"
-# (Fedora 42 and Arch merged /usr/sbin into /usr/bin, so PATH may find it as /usr/sbin/git-worktree-client.)
-found=$(command -v git-worktree-client)
-if [ -L /usr/bin/git-worktree-client ] && [ "$(readlink /usr/bin/git-worktree-client)" = /opt/git-worktree-client/git-worktree-client ] &&
-   [ -n "$found" ] && [ "$(readlink -f "$found")" = /opt/git-worktree-client/git-worktree-client ]; then
-  pass "/usr/bin/git-worktree-client -> /opt/git-worktree-client/git-worktree-client; on PATH as $found"
+[ "$(owner_of /opt/simple-git-desktop)" = "$name" ] && pass "/opt/simple-git-desktop belongs to the package" || fail "/opt/simple-git-desktop is not owned by the package"
+# (Fedora 42 and Arch merged /usr/sbin into /usr/bin, so PATH may find it as /usr/sbin/simple-git-desktop.)
+found=$(command -v simple-git-desktop)
+if [ -L /usr/bin/simple-git-desktop ] && [ "$(readlink /usr/bin/simple-git-desktop)" = /opt/simple-git-desktop/simple-git-desktop ] &&
+   [ -n "$found" ] && [ "$(readlink -f "$found")" = /opt/simple-git-desktop/simple-git-desktop ]; then
+  pass "/usr/bin/simple-git-desktop -> /opt/simple-git-desktop/simple-git-desktop; on PATH as $found"
 else
-  fail "git-worktree-client: /usr/bin/git-worktree-client -> $(readlink /usr/bin/git-worktree-client 2>&1); on PATH: ${found:-not found}"
+  fail "simple-git-desktop: /usr/bin/simple-git-desktop -> $(readlink /usr/bin/simple-git-desktop 2>&1); on PATH: ${found:-not found}"
 fi
 
 step "libraries"
@@ -260,8 +260,8 @@ step "test-only tools"
 # shellcheck disable=SC2086
 tools $test_tools || { tail -n 20 "$logs/tools.log"; fail "installing test tools ($test_tools)"; }
 info "test-only tools: $test_tools"
-id gwcuser >/dev/null 2>&1 || useradd -m gwcuser
-home=$(getent passwd gwcuser | cut -d: -f6)
+id simplegit >/dev/null 2>&1 || useradd -m simplegit
+home=$(getent passwd simplegit | cut -d: -f6)
 cat >"$home/fixture.sh" <<'EOF'
 set -eu
 fx=$HOME/fixture; rm -rf "$fx"; mkdir -p "$fx"
@@ -277,8 +277,8 @@ git worktree add -q -b feature "$fx/feature"
 printf 'three\n' >>README.md; printf 'notes\n' >notes.txt
 echo "$fx/repo"
 EOF
-chown gwcuser "$home/fixture.sh"
-as_user() { su gwcuser -s /bin/sh -c "cd && $1"; }
+chown simplegit "$home/fixture.sh"
+as_user() { su simplegit -s /bin/sh -c "cd && $1"; }
 checkout=$(as_user 'sh ./fixture.sh' 2>"$logs/fixture.err" | tail -n 1)
 [ -d "$checkout/.git" ] || { cat "$logs/fixture.err"; fail "fixture repository"; }
 env_fx="GIT_CONFIG_GLOBAL=\$HOME/fixture/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0"
@@ -288,38 +288,38 @@ if command -v fc-list >/dev/null 2>&1; then fonts=$(fc-list 2>/dev/null | wc -l)
 else fonts=$(find /usr/share/fonts /usr/local/share/fonts -type f \( -name '*.ttf' -o -name '*.otf' -o -name '*.ttc' -o -name '*.pcf.gz' -o -name '*.pfb' \) 2>/dev/null | wc -l); fi
 if [ -n "$display" ]; then
   # Before any font is added for the self-checks below: the app itself must start with the fonts the system has.
-  step "start on Xvfb through /usr/bin/git-worktree-client"
+  step "start on Xvfb through /usr/bin/simple-git-desktop"
   info "system fonts: $fonts"
   n=91; Xvfb ":$n" -screen 0 1920x1080x24 -nolisten tcp >"$logs/xvfb.log" 2>&1 & xvfb=$!
   for i in $(seq 1 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
-  as_user "rm -f \$HOME/trace.jsonl; env $env_fx DISPLAY=:$n GWC_BENCH=cold-launch GWC_PERF_TRACE=\$HOME/trace.jsonl GIT_WORKTREE_CLIENT_SETTINGS_PATH=\$HOME/bench-settings.json timeout 300 git-worktree-client '$checkout'" >"$logs/display.log" 2>&1
+  as_user "rm -f \$HOME/trace.jsonl; env $env_fx DISPLAY=:$n SIMPLE_GIT_DESKTOP_BENCH=cold-launch SIMPLE_GIT_DESKTOP_PERF_TRACE=\$HOME/trace.jsonl SIMPLE_GIT_DESKTOP_SETTINGS_PATH=\$HOME/bench-settings.json timeout 300 simple-git-desktop '$checkout'" >"$logs/display.log" 2>&1
   code=$?
   trace="$home/trace.jsonl"
   if [ "$code" -eq 0 ] && grep -q '"ev":"usable"' "$trace" 2>/dev/null && grep -q '"ev":"end"' "$trace"; then
-    pass "window on Xvfb: GWC_BENCH=cold-launch exits 0, trace reaches usable and end"
+    pass "window on Xvfb: SIMPLE_GIT_DESKTOP_BENCH=cold-launch exits 0, trace reaches usable and end"
   else
     tail -n 20 "$logs/display.log" | sed 's/^/  | /'; fail "start on Xvfb (exit $code; trace: $(grep -o '"ev":"[a-z-]*"' "$trace" 2>/dev/null | sort -u | tr '\n' ' '))"
   fi
   kill "$xvfb" 2>/dev/null; wait "$xvfb" 2>/dev/null
 fi
 
-step "self-checks through /usr/bin/git-worktree-client (headless, unprivileged user)"
+step "self-checks through /usr/bin/simple-git-desktop (headless, unprivileged user)"
 # The headless checks (not the app) need a system font: Avalonia's headless setup has no default family without one.
 # Arch and openSUSE images (and their fontconfig) come without any.
 if [ "$fonts" -eq 0 ]; then
   if tools "$font_tool"; then info "no system font: installed $font_tool for the self-checks (test-only)"; else tail -n 10 "$logs/tools.log"; fail "installing $font_tool"; fi
 fi
 start=$(date +%s)
-if as_user "timeout 900 git-worktree-client --selfcheck --area settings" >"$logs/selfcheck-settings.log" 2>&1; then
-  pass "git-worktree-client --selfcheck --area settings ($(( $(date +%s) - start )) s, $(grep -c '^PASS' "$logs/selfcheck-settings.log") checks)"
+if as_user "timeout 900 simple-git-desktop --selfcheck --area settings" >"$logs/selfcheck-settings.log" 2>&1; then
+  pass "simple-git-desktop --selfcheck --area settings ($(( $(date +%s) - start )) s, $(grep -c '^PASS' "$logs/selfcheck-settings.log") checks)"
 else
   grep -vE '^PASS' "$logs/selfcheck-settings.log" | tail -n 20 | sed 's/^/  | /'; fail "--selfcheck --area settings"
 fi
 attempt=1
 while :; do
   start=$(date +%s)
-  if as_user "env $env_fx timeout 900 git-worktree-client --selfcheck --area shell --repo '$checkout'" >"$logs/selfcheck-shell.log" 2>&1; then
-    pass "git-worktree-client --selfcheck --area shell --repo <fixture with a linked worktree> ($(( $(date +%s) - start )) s, $(grep -c '^PASS' "$logs/selfcheck-shell.log") checks)$( [ $attempt -gt 1 ] && echo ", attempt $attempt")"
+  if as_user "env $env_fx timeout 900 simple-git-desktop --selfcheck --area shell --repo '$checkout'" >"$logs/selfcheck-shell.log" 2>&1; then
+    pass "simple-git-desktop --selfcheck --area shell --repo <fixture with a linked worktree> ($(( $(date +%s) - start )) s, $(grep -c '^PASS' "$logs/selfcheck-shell.log") checks)$( [ $attempt -gt 1 ] && echo ", attempt $attempt")"
     break
   fi
   grep -vE '^PASS' "$logs/selfcheck-shell.log" | tail -n 20 | sed 's/^/  | /'
@@ -330,16 +330,16 @@ done
 
 # ---------------------------------------------------------------- 4. menu entry and man page
 step "menu entry and man page"
-if desktop-file-validate /usr/share/applications/git-worktree-client.desktop >"$logs/dfv.log" 2>&1; then
-  pass "desktop-file-validate /usr/share/applications/git-worktree-client.desktop$( [ -s "$logs/dfv.log" ] && echo ' (messages below)' || echo ': no messages')"
+if desktop-file-validate /usr/share/applications/simple-git-desktop.desktop >"$logs/dfv.log" 2>&1; then
+  pass "desktop-file-validate /usr/share/applications/simple-git-desktop.desktop$( [ -s "$logs/dfv.log" ] && echo ' (messages below)' || echo ': no messages')"
   sed 's/^/  | /' "$logs/dfv.log"
 else
   sed 's/^/  | /' "$logs/dfv.log"; fail "desktop-file-validate"
 fi
-info "$(grep -E '^(Exec|TryExec|Icon|StartupWMClass)=' /usr/share/applications/git-worktree-client.desktop | tr '\n' ' ')"
-manpage=/usr/share/man/man1/git-worktree-client.1.gz
+info "$(grep -E '^(Exec|TryExec|Icon|StartupWMClass)=' /usr/share/applications/simple-git-desktop.desktop | tr '\n' ' ')"
+manpage=/usr/share/man/man1/simple-git-desktop.1.gz
 if zcat "$manpage" | groff -man -Tutf8 -ww -z 2>"$logs/man.err" && [ ! -s "$logs/man.err" ] &&
-   zcat "$manpage" | groff -man -Tutf8 2>/dev/null | grep -q 'git-worktree-client'; then
+   zcat "$manpage" | groff -man -Tutf8 2>/dev/null | grep -q 'simple-git-desktop'; then
   pass "man page $manpage renders (groff -man -ww) without warnings"
 else
   sed 's/^/  | /' "$logs/man.err"; fail "man page $manpage"
@@ -388,13 +388,13 @@ if remove_package >"$logs/remove.log" 2>&1 && ! known; then pass "removed; the p
 else tail -n 30 "$logs/remove.log" | sed 's/^/  | /'; fail "remove"; fi
 left=""
 while IFS= read -r p; do [ -e "$p" ] || [ -L "$p" ] && left="$left $p"; done <"$logs/expected-paths.txt"
-[ -e /opt/git-worktree-client ] && left="$left /opt/git-worktree-client"
-[ -e /usr/share/doc/git-worktree-client ] && left="$left /usr/share/doc/git-worktree-client"
-[ -e /usr/share/licenses/git-worktree-client ] && left="$left /usr/share/licenses/git-worktree-client"
-stray=$(find /opt /usr /etc /var/lib -xdev \( -iname '*git-worktree-client*' -o -iname '*GitWorktreeClient*' \) 2>/dev/null | grep -v '^/var/lib/pacman/sync/' | head -n 20 | tr '\n' ' ')
-if [ -z "$left" ] && [ -z "$stray" ]; then pass "nothing of the package remains (its $expected files, /opt/git-worktree-client, doc and licence folders; no *git-worktree-client* or *GitWorktreeClient* under /opt /usr /etc /var/lib)"
+[ -e /opt/simple-git-desktop ] && left="$left /opt/simple-git-desktop"
+[ -e /usr/share/doc/simple-git-desktop ] && left="$left /usr/share/doc/simple-git-desktop"
+[ -e /usr/share/licenses/simple-git-desktop ] && left="$left /usr/share/licenses/simple-git-desktop"
+stray=$(find /opt /usr /etc /var/lib -xdev \( -iname '*simple-git-desktop*' -o -iname '*SimpleGit*' \) 2>/dev/null | grep -v '^/var/lib/pacman/sync/' | head -n 20 | tr '\n' ' ')
+if [ -z "$left" ] && [ -z "$stray" ]; then pass "nothing of the package remains (its $expected files, /opt/simple-git-desktop, doc and licence folders; no *simple-git-desktop* or *SimpleGit* under /opt /usr /etc /var/lib)"
 else fail "left after removal:$left $stray"; fi
-[ -d "$home/.config/GitWorktreeClient" ] && info "user settings kept: $home/.config/GitWorktreeClient/"
+[ -d "$home/.config/SimpleGitDesktop" ] && info "user settings kept: $home/.config/SimpleGitDesktop/"
 
 echo "=== $key: $(if [ "$failures" -eq 0 ]; then echo PASSED; else echo "FAILED ($failures)"; fi)"
 [ "$failures" -eq 0 ]

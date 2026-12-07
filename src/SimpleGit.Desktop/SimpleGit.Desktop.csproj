@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>SimpleGit.Desktop</AssemblyName>
+    <RootNamespace>SimpleGit.Desktop</RootNamespace>
+    <Product>Simple Git Desktop</Product>
+    <!-- Release version (R32 was the last WPF release); packaging/build.ps1 -Version overrides it. -->
+    <Version>0.33.0</Version>
+    <!-- Windows shows AssemblyTitle as the file description (Task Manager, Explorer properties). -->
+    <AssemblyTitle>Simple Git Desktop</AssemblyTitle>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets/SimpleGitDesktop.ico</ApplicationIcon>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TieredPGO>true</TieredPGO>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(SelfContained)' == 'true'">
+    <PublishReadyToRun Condition="'$(PublishReadyToRun)' == ''">true</PublishReadyToRun>
+    <!-- Framework and app in one composite ReadyToRun image: about 340 ms faster startup, +30 MB (docs/PACKAGING.md). -->
+    <PublishReadyToRunComposite Condition="'$(PublishReadyToRunComposite)' == ''">true</PublishReadyToRunComposite>
+  </PropertyGroup>
+  <ItemGroup>
+    <AvaloniaResource Include="Assets/**" />
+    <None Include="Assets/Fonts/JetBrainsMono-OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
+          Link="licenses/JetBrainsMono-OFL.txt" />
+    <!-- The project licence and the notices every package carries (THIRD-PARTY-NOTICES.md lists the components). -->
+    <None Include="../../LICENSE;../../NOTICE;../../THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" Link="licenses/%(Filename)%(Extension)" />
+    <!-- libgit2's licence (GPL-2.0 with the linking exception) from the native package LibGit2Sharp brings in. -->
+    <None Include="$(NuGetPackageRoot)libgit2sharp.nativebinaries/2.0.324/libgit2/libgit2.license.txt"
+          Condition="'$(NuGetPackageRoot)' != ''" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
+          Link="licenses/libgit2.license.txt" />
+    <None Include="Bench/Run-PrivateDesktop.ps1" />
+    <!-- The headless checks make their fixture with it when no repository is given (Shots/AreaRunner.cs); not published. -->
+    <None Update="Shots/New-ChangesFixture.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
+  </ItemGroup>
+  <!-- Native packages ship large .pdb files (libSkiaSharp.pdb alone is 80 MB); they are not needed at runtime. -->
+  <Target Name="RemoveNativeSymbolsFromPublish" AfterTargets="Publish">
+    <ItemGroup>
+      <PublishedSymbols Include="$(PublishDir)*.pdb" />
+    </ItemGroup>
+    <Delete Files="@(PublishedSymbols)" />
+  </Target>
+  <ItemGroup>
+    <ProjectReference Include="../SimpleGit.Workspace/SimpleGit.Workspace.csproj" />
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Headless" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Skia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.HarfBuzz" Version="12.2.1" />
+  </ItemGroup>
+</Project>

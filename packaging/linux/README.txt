@@ -1,8 +1,8 @@
-Git Worktree Client {{VERSION}} for Linux (x64)
+Simple Git Desktop {{VERSION}} for Linux (x64)
 Build {{COMMIT}}
 
 WHAT IS IN HERE
-  git-worktree-client      launcher: run it from this folder, no install needed
+  simple-git-desktop      launcher: run it from this folder, no install needed
   app/                     the application (self-contained: the .NET runtime is included)
   install.sh, uninstall.sh per-user install into ~/.local (no root)
   share/                   menu entry (.desktop) and icons (hicolor 16-256 px)
@@ -20,22 +20,22 @@ REQUIREMENTS
   google-noto-color-emoji-fonts (Fedora).
 
 RUN WITHOUT INSTALLING
-  tar -xzf GitWorktreeClient-{{VERSION}}-linux-x64.tar.gz
-  ./GitWorktreeClient-{{VERSION}}-linux-x64/git-worktree-client [path/to/checkout]
+  tar -xzf SimpleGitDesktop-{{VERSION}}-linux-x64.tar.gz
+  ./SimpleGitDesktop-{{VERSION}}-linux-x64/simple-git-desktop [path/to/checkout]
 
 INSTALL FOR YOUR USER
   ./install.sh
-puts the app in ~/.local/share/git-worktree-client, a menu entry in
+puts the app in ~/.local/share/simple-git-desktop, a menu entry in
 ~/.local/share/applications, icons in ~/.local/share/icons/hicolor and the
-command ~/.local/bin/git-worktree-client. Running install.sh from a newer
+command ~/.local/bin/simple-git-desktop. Running install.sh from a newer
 package upgrades in place. Options: --data-dir DIR, --bin-dir DIR.
 
 UNINSTALL
-  ~/.local/share/git-worktree-client/uninstall.sh
+  ~/.local/share/simple-git-desktop/uninstall.sh
 removes exactly what install.sh recorded. Settings are kept.
 
 WHERE SETTINGS LIVE
-  ${XDG_CONFIG_HOME:-~/.config}/GitWorktreeClient/settings.json
-To use another file, set GIT_WORKTREE_CLIENT_SETTINGS_PATH to its full path.
+  ${XDG_CONFIG_HOME:-~/.config}/SimpleGitDesktop/settings.json
+To use another file, set SIMPLE_GIT_DESKTOP_SETTINGS_PATH to its full path.
 
 Licence (Apache-2.0) and third-party licences: app/licenses/.

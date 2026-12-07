@@ -1,6 +1,6 @@
 # Tools for the macOS disk image (packaging/installers/macos.ps1): writes a compressed UDIF image (UDZO) on Linux
 # without mounting anything, and reads it back with tools that did not write it.
-#   docker build -t gwc-dmg:1 -f packaging/docker/dmg.Dockerfile packaging/docker
+#   docker build -t simplegit-dmg:1 -f packaging/docker/dmg.Dockerfile packaging/docker
 #
 # Writers
 #   mkfs.hfsplus  hfsprogs (Ubuntu), the Linux port of Apple's newfs_hfs: the empty HFS+ volume.

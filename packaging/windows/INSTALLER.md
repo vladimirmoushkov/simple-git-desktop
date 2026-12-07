@@ -181,7 +181,8 @@ function Invoke-Msi([string] $Arguments) { (Start-Process msiexec.exe -ArgumentL
 function Show-State {                         # 5 = installed for this user, -1 = not installed
     foreach ($name in $codes.Keys) { '{0,-44} {1} {2}' -f $name, $codes[$name], $installer.ProductState($codes[$name]) } }
 function Get-Entries {                        # Add/Remove Programs entries named Simple Git Desktop (this user, per machine)
-    # Per-user MSI products keep their entry under UserData\<user SID>, not under HKCU\...\Uninstall.
+    # Per-user MSI products keep their properties under UserData\<user SID>; Windows Installer also writes the usual
+    # HKLM\...\Uninstall\{product code} key for Add/Remove Programs (seen on Windows 11 26300). Both go on uninstall.
     foreach ($s in $sid, 'S-1-5-18') {
         Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$s\Products" -ErrorAction SilentlyContinue |
             ForEach-Object { Get-ItemProperty "$($_.PSPath)\InstallProperties" -ErrorAction SilentlyContinue } |
@@ -208,8 +209,10 @@ $settings = Get-ChildItem -Recurse -File (Join-Path $env:LOCALAPPDATA 'SimpleGit
 # --- 1. install ---
 Invoke-Msi "/i `"$msi`" /qn /l*v `"$work\1-install.log`""                 # expect 0, and no UAC prompt
 Show-State                                                # expect 5 for the release MSI only
-Get-Entries                                               # one entry: 0.33.0, publisher, links, InstallLocation "$dir\",
-                                                          #   DisplayIcon under %APPDATA%\Microsoft\Installer\{code}\, NoModify 1
+Get-Entries                                               # the UserData entry (0.33.0, publisher, links, InstallLocation
+                                                          #   "$dir\", NoModify 1) and the HKLM Uninstall key of the same product
+$installer.ProductInfo($codes['SimpleGitDesktop-0.33.0-win-x64.msi'], 'ProductIcon')   # %APPDATA%\Microsoft\Installer\{code}\AppIcon.ico,
+                                                          #   which exists (DisplayIcon stays empty: Apps reads the product icon)
 Test-Files $dir                                           # expect 0 and 0
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath; $s.WorkingDirectory; $s.Description
 Get-ItemProperty $key                                     # InstallFolder = "$dir\", StartMenuShortcut, Files:., Files:licenses

@@ -44,6 +44,7 @@ public sealed class TitleBarViewModel : ObservableObject
         _commands = commands;
         _operations = workspace.Operations;
         Sync = new SyncViewModel(commands);
+        SyncCard = new SyncCardViewModel(ui, time, () => workspace.Generation);
 
         Repositories = new SelectorViewModel<RepositoryItem>(ui, "Repositories", "Find a repository",
             "Add an existing checkout or clone a repository.", null, ReadRepositoriesAsync, AcceptRepositoryAsync,
@@ -69,6 +70,9 @@ public sealed class TitleBarViewModel : ObservableObject
     public SelectorViewModel<WorktreeItem> Worktrees { get; }
     public SelectorViewModel<BranchItem> Branches { get; }
     public SyncViewModel Sync { get; }
+
+    /// <summary>The commits card of the sync button (follows <see cref="Sync"/> and every status refresh).</summary>
+    public SyncCardViewModel SyncCard { get; }
 
     /// <summary>The header's command handlers (set by <see cref="AttachActions"/>).</summary>
     public HeaderActions? Actions { get; private set; }
@@ -148,6 +152,7 @@ public sealed class TitleBarViewModel : ObservableObject
         {
             _remoteRead.Cancel();
             Sync.Update(null, null);
+            SyncCard.Update(null, Sync.State);
             RepositoryText = "Open a repository";
             RepositoryTooltip = $"Choose a repository ({_commands[RepositoryCommands.ShowRepositories].GestureText})";
             WorktreeText = BranchText = "";
@@ -178,6 +183,7 @@ public sealed class TitleBarViewModel : ObservableObject
         // Remotes: the cached list of this repository is used at once (no provisional verb when switching worktrees);
         // a new repository shows the neutral pending state until its remotes are read.
         Sync.Update(session, Remotes);
+        SyncCard.Update(session, Sync.State);
         ReadRemotes(session, force: false);
     }
 
@@ -209,6 +215,7 @@ public sealed class TitleBarViewModel : ObservableObject
                     if (changed)
                         Raise(nameof(Remotes));
                     Sync.Update(current, names);
+                    SyncCard.Update(current, Sync.State);
                 });
             }
             catch (OperationCanceledException) { }
@@ -222,6 +229,7 @@ public sealed class TitleBarViewModel : ObservableObject
                     {
                         _remotes = (session.Location.CommonDirectory, Array.Empty<string>());
                         Sync.Update(current, []);
+                        SyncCard.Update(current, Sync.State);
                     }
                 });
             }

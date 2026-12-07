@@ -27,24 +27,33 @@
         <TextBlock Classes="caption summary-long" Text="{Binding SummaryHint}" IsVisible="{Binding IsSummaryLong}"
                    ToolTip.Tip="A summary of 72 characters or fewer reads best in logs" Margin="2,0,0,0" />
       </StackPanel>
-      <Grid ColumnDefinitions="*,Auto">
-        <Button Name="IdentityChip" Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" Margin="0,0,8,0"
-                input:CommandBinder.Command="changes.chooseIdentity" input:CommandBinder.ToolTip="False"
-                ToolTip.Tip="{Binding IdentityTooltip}" AutomationProperties.Name="{Binding IdentityAccessibleName}">
-          <StackPanel Orientation="Horizontal" Spacing="7">
-            <Border Width="20" Height="20" CornerRadius="10" Background="{DynamicResource SgAccentSoft}">
-              <TextBlock Text="{Binding IdentityInitials}" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource SgAccent}"
-                         HorizontalAlignment="Center" VerticalAlignment="Center" />
-            </Border>
-            <TextBlock Text="{Binding IdentityName}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="180"
-                       Classes.subtle="{Binding !HasIdentity}" />
-            <sg:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource SgTextSubtle}" />
-          </StackPanel>
-        </Button>
-        <Button Name="CommitButton" Grid.Column="1" Classes="primary" MinWidth="112" Content="{Binding CommitAccessText}"
-                AutomationProperties.Name="{Binding CommitText}"
-                input:CommandBinder.Command="changes.commit" />
-      </Grid>
+      <!-- The identity on its own row, left-aligned with the whole row for its name; it trims only when the name is longer
+           than the row, and never drops its avatar and chevron (MinWidth). -->
+      <Button Name="IdentityChip" Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" MinWidth="57"
+              HorizontalContentAlignment="Stretch"
+              input:CommandBinder.Command="changes.chooseIdentity" input:CommandBinder.ToolTip="False"
+              ToolTip.Tip="{Binding IdentityTooltip}" AutomationProperties.Name="{Binding IdentityAccessibleName}">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Border Width="20" Height="20" CornerRadius="10" Margin="0,0,7,0" Background="{DynamicResource SgAccentSoft}">
+            <TextBlock Text="{Binding IdentityInitials}" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource SgAccent}"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" />
+          </Border>
+          <TextBlock Name="IdentityName" Grid.Column="1" Text="{Binding IdentityName}" VerticalAlignment="Center" Margin="0,0,7,0"
+                     TextTrimming="CharacterEllipsis" Classes.subtle="{Binding !HasIdentity}" />
+          <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource SgTextSubtle}" />
+        </Grid>
+      </Button>
+      <!-- "Commit to <branch>" across the whole row, 32 px: the access key (Alt+M) is in the prefix, and the branch trims in
+           the middle only when it is longer than the row. -->
+      <Button Name="CommitButton" Classes="primary" HorizontalAlignment="Stretch" Height="32"
+              AutomationProperties.Name="{Binding CommitAccessibleName}"
+              input:CommandBinder.Command="changes.commit">
+        <Grid ColumnDefinitions="Auto,*">
+          <AccessText Name="CommitPrefix" Text="{Binding CommitAccessPrefix}" VerticalAlignment="Center" />
+          <sg:MiddleTrimmedText Name="CommitBranch" Grid.Column="1" Text="{Binding CommitBranchText}" Margin="4,0,0,0"
+                                 VerticalAlignment="Center" IsVisible="{Binding HasCommitBranchText}" />
+        </Grid>
+      </Button>
       <Border Name="PendingStrip" Background="{DynamicResource SgPanelAltBg}" CornerRadius="6" Padding="8,5,4,5"
               IsVisible="{Binding HasPendingCommit}" ToolTip.Tip="{Binding PendingTooltip}">
         <Grid ColumnDefinitions="Auto,*,Auto">

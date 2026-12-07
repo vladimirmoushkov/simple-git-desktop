@@ -654,6 +654,18 @@
   <Style Selector="ListBox.selector ListBoxItem">
     <Setter Property="Padding" Value="12,0,6,0" />
   </Style>
+  <!-- The sync button's commits card: the selector flyouts' surface, 440 px wide at most, never focused -->
+  <Style Selector="FlyoutPresenter.sync-card">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Background" Value="{DynamicResource SgRaisedBg}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource SgPopupLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="MaxWidth" Value="440" />
+    <Setter Property="Focusable" Value="False" />
+    <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Disabled" />
+    <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled" />
+  </Style>
   <Style Selector="Button.footer-command">
     <Setter Property="Height" Value="30" />
   </Style>

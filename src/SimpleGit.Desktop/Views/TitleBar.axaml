@@ -48,15 +48,19 @@
 
       <StackPanel Name="SyncGroup" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
                   IsVisible="{Binding Sync.IsVisible}">
-        <!-- Primary segment: the verb chosen from the status and remotes (SyncRules); Down or Alt+Down opens the menu. -->
-        <Button Name="SyncButton" Classes="sync left" input:CommandBinder.Command="sync.primary"
-                AutomationProperties.Name="{Binding Sync.Label}" AutomationProperties.HelpText="{Binding Sync.Tooltip}">
-          <StackPanel Orientation="Horizontal" Spacing="6">
-            <sg:Icon IconKey="{Binding Sync.Icon}" Size="15" />
-            <TextBlock Text="{Binding Sync.Label}" VerticalAlignment="Center" />
-            <TextBlock Text="{Binding Sync.Counts}" IsVisible="{Binding Sync.HasCounts}" FontWeight="Normal" VerticalAlignment="Center" />
-          </StackPanel>
-        </Button>
+        <!-- Primary segment: the verb chosen from the status and remotes (SyncRules); Down or Alt+Down opens the menu.
+             Hover and keyboard focus show the commits card instead of a tooltip; its help text summarizes the card. -->
+        <!-- The pointer is tracked on this transparent area, so the card also opens while the segment is disabled. -->
+        <Panel Name="SyncPrimaryArea" Background="Transparent">
+          <Button Name="SyncButton" Classes="sync left" input:CommandBinder.Command="sync.primary" input:CommandBinder.ToolTip="False"
+                  AutomationProperties.Name="{Binding Sync.Label}" AutomationProperties.HelpText="{Binding Sync.Summary}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <sg:Icon IconKey="{Binding Sync.Icon}" Size="15" />
+              <TextBlock Text="{Binding Sync.Label}" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding Sync.Counts}" IsVisible="{Binding Sync.HasCounts}" FontWeight="Normal" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+        </Panel>
         <!-- Chevron segment: the sync menu (Fetch, Pull, Push, Rewrite remote branch…). -->
         <Button Name="SyncMenuButton" Classes="sync right" Margin="1,0,0,0" input:CommandBinder.Command="sync.showMenu"
                 AutomationProperties.Name="Sync options">

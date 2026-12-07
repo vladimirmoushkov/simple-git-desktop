@@ -302,7 +302,8 @@ public sealed class HeaderGitTests
         Assert.Equal("origin/feature", Cli(clone, "rev-parse", "--abbrev-ref", "feature@{upstream}"));
         Assert.Equal(Cli(clone, "rev-parse", "HEAD"), Cli(origin, "rev-parse", "feature"));
         Assert.Equal("Published feature to origin", harness.Shell.Operations.Notice);
-        Assert.Equal(SyncVerb.Pull, harness.Title.Sync.Verb);
+        // Published and level with its upstream: the button offers Fetch.
+        Assert.Equal(SyncVerb.Fetch, harness.Title.Sync.Verb);
     }
 
     [Fact]
@@ -315,7 +316,8 @@ public sealed class HeaderGitTests
 
         using var harness = new HeaderHarness();
         harness.Open(clone);
-        Assert.Equal(SyncVerb.Pull, harness.Title.Sync.Verb);
+        // Not fetched yet, so level with origin/main as far as this checkout knows: Fetch is the verb, Pull is in the menu.
+        Assert.Equal(SyncVerb.Fetch, harness.Title.Sync.Verb);
         harness.Finish(harness.Execute(RepositoryCommands.Pull));
         Assert.Null(harness.Shell.Operations.Error);
         Assert.Equal(remoteTip, Cli(clone, "rev-parse", "HEAD"));

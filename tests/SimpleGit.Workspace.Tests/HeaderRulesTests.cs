@@ -29,10 +29,10 @@ public sealed class SyncRulesTests
     }
 
     [Theory]
-    // R32 order: resolve, (no remote: configure), push, pull, publish, fetch.
+    // R32 order: resolve, (no remote: configure), push, pull, publish, fetch; level with the upstream fetches (correction 4).
     [InlineData(1, 0, "origin/main", "main", SyncVerb.Push, "Push", "↑1")]
     [InlineData(0, 3, "origin/main", "main", SyncVerb.Pull, "Pull", "↓3")]
-    [InlineData(0, 0, "origin/main", "main", SyncVerb.Pull, "Pull", "")]
+    [InlineData(0, 0, "origin/main", "main", SyncVerb.Fetch, "Fetch", "")]
     [InlineData(0, 0, null, "main", SyncVerb.Publish, "Publish", "")]
     [InlineData(2, 1, "origin/main", "main", SyncVerb.Resolve, "Resolve", "↑2 ↓1")]
     [InlineData(0, 0, null, null, SyncVerb.Fetch, "Fetch", "")]
@@ -43,6 +43,26 @@ public sealed class SyncRulesTests
         Assert.Equal(verb, state.Verb);
         Assert.Equal(label, state.Label);
         Assert.Equal(counts, state.Counts);
+    }
+
+    [Fact]
+    public void Level_with_the_upstream_the_verb_is_fetch_and_pull_stays_in_the_menu()
+    {
+        // The commits card says "Up to date with origin/main": the button offers what can bring something new.
+        var state = SyncRules.Compute(Status(), true, Origin);
+        Assert.Equal(SyncVerb.Fetch, state.Verb);
+        Assert.Equal("Fetch", state.Label);
+        Assert.Equal("IconFetch", state.Icon);
+        Assert.Equal("Fetch from origin\n0 ahead · 0 behind origin/main at last fetch", state.Tooltip);
+        Assert.Equal(SyncCardKind.UpToDate, state.Card);
+        Assert.Equal("Up to date with origin/main", state.Summary);
+        Assert.True(state.CanFetch);
+        Assert.True(state.CanPull);
+        Assert.Contains("Nothing to push", state.PushBlocked, StringComparison.Ordinal);
+        // Behind, it pulls; with no upstream it publishes; without a working tree or a branch it fetches as before.
+        Assert.Equal(SyncVerb.Pull, SyncRules.Compute(Status(behind: 1), true, Origin).Verb);
+        Assert.Equal(SyncVerb.Publish, SyncRules.Compute(Status(upstream: null), true, Origin).Verb);
+        Assert.Equal(SyncCardKind.Message, SyncRules.Compute(Status(upstream: null, branch: null), true, Origin).Card);
     }
 
     [Fact]

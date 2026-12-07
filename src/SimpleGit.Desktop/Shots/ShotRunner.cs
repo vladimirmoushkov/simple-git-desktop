@@ -30,6 +30,7 @@ namespace SimpleGit.Desktop.Shots;
 /// state;</item>
 /// <item>an icon contact sheet;</item>
 /// <item>the stash states (<see cref="StashShots"/>) on a disposable fixture.</item>
+/// <item>the sync button's commits card and the Commit button's label on their own fixture (<see cref="SyncShots"/>).</item>
 /// </list>
 /// Settings go to a throwaway file, so the user's settings are never read or written.
 /// </summary>
@@ -91,6 +92,9 @@ internal static class ShotRunner
             }
             // The stash row, list, a stash, and the stash, switch and delete dialogs (their own disposable fixture).
             written += StashShots.Render(directory);
+            // The sync button's commits card and the Commit button's label need branches ahead of and behind a remote:
+            // they render on their own disposable fixture, never on --repo.
+            written += SyncShots.Render(directory);
         }
         finally
         {

@@ -366,6 +366,8 @@ internal static class ChangesSelfCheck
 
             // Stashes: the row, the list and a stash with the keyboard, stash, apply, apply and delete, delete, a conflict.
             StashSelfCheck.Changes(window, Check);
+            // ---- the Commit button names the branch (Shots/CommitLabelCheck.cs)
+            _failures += CommitLabelCheck.Run(window);
 
             Conflicts(window);
 

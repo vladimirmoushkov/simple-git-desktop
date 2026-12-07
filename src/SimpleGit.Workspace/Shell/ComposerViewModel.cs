@@ -37,6 +37,7 @@ public sealed class ComposerViewModel : ObservableObject
     private ComposerIdentity _identity = ComposerIdentity.Reading;
     private RepositoryIdentityChoice _choice = RepositoryIdentityChoice.Automatic;
     private CommitItem? _pending;
+    private bool _isCommitting;
     private (string Checkout, string Head, bool LocalOnly, string? Upstream, int Ahead)? _pendingKey;
 
     public ComposerViewModel(ShellViewModel shell)
@@ -184,10 +185,64 @@ public sealed class ComposerViewModel : ObservableObject
 
     // ------------------------------------------------------------------ commit enablement
 
-    /// <summary>The Commit button's text with its access key (Alt+M): "Co_mmit 3 files".</summary>
-    public string CommitAccessText => "Co_m" + CommitText[3..];
+    /// <summary>
+    /// The branch a commit goes to, as the Commit button names it: the status's branch (an unborn branch has its name
+    /// too), or null on a detached HEAD, in a bare repository and with nothing open.
+    /// </summary>
+    public string? CommitBranch => _shell.Workspace.Session is { Location.WorktreePath: not null, Status.Branch: { } branch } ? branch : null;
 
-    public string CommitText => _changes.Staged.Count switch
+    /// <summary>A commit would be made on a detached HEAD.</summary>
+    public bool IsCommitDetached => _shell.Workspace.Session is { Location.WorktreePath: not null, Status.Branch: null };
+
+    /// <summary>A commit from the composer is being written.</summary>
+    public bool IsCommitting
+    {
+        get => _isCommitting;
+        internal set
+        {
+            if (Set(ref _isCommitting, value))
+                RaiseCommitState();
+        }
+    }
+
+    /// <summary>
+    /// The Commit button's text: "Commit to feature/x", "Commit (detached HEAD)", "Committing…" while the commit is
+    /// written, and "Commit" with nothing open. The view shows it as <see cref="CommitAccessPrefix"/> followed by the
+    /// branch, which trims in the middle.
+    /// </summary>
+    public string CommitText => _isCommitting ? "Committing…"
+        : CommitBranch is { } branch ? $"Commit to {branch}"
+        : IsCommitDetached ? "Commit (detached HEAD)"
+        : "Commit";
+
+    /// <summary>The text before the branch, with the access key (Alt+M): "Co_mmit to", "Co_mmit (detached HEAD)", "Co_mmitting…".</summary>
+    public string CommitAccessPrefix => _isCommitting ? "Co_mmitting…"
+        : CommitBranch != null ? "Co_mmit to"
+        : IsCommitDetached ? "Co_mmit (detached HEAD)"
+        : "Co_mmit";
+
+    /// <summary>The branch part of the button (empty while committing, on a detached HEAD and with nothing open).</summary>
+    public string CommitBranchText => _isCommitting ? "" : CommitBranch ?? "";
+
+    public bool HasCommitBranchText => CommitBranchText.Length > 0;
+
+    /// <summary>The button's accessible name: "Commit 4 files to feature/x", "Commit 1 file (detached HEAD)", "Committing…".</summary>
+    public string CommitAccessibleName => _isCommitting ? "Committing…" : CommitFilesText +
+        (CommitBranch is { } branch ? $" to {branch}" : IsCommitDetached ? " (detached HEAD)" : "");
+
+    /// <summary>
+    /// The Commit command's description (its tooltip adds the shortcut): "Commit 4 staged files to feature/x",
+    /// "Commit 1 staged file (detached HEAD)". Shown while Commit is enabled; otherwise the tooltip says why it is not.
+    /// </summary>
+    public string CommitDescription => (_changes.Staged.Count switch
+        {
+            0 => "Commit the staged files",
+            1 => "Commit 1 staged file",
+            var count => $"Commit {count:N0} staged files"
+        }) + (CommitBranch is { } target ? $" to {target}" : IsCommitDetached ? " (detached HEAD)" : "");
+
+    /// <summary>"Commit 3 files": the expanded editor's primary button, which has no room to trim a branch name.</summary>
+    public string CommitFilesText => _changes.Staged.Count switch
     {
         0 => "Commit",
         1 => "Commit 1 file",
@@ -228,8 +283,11 @@ public sealed class ComposerViewModel : ObservableObject
 
     private void RaiseCommitState()
     {
-        Raise(nameof(CommitText));
-        Raise(nameof(CommitAccessText));
+        Commit.Description = CommitDescription;
+        foreach (var name in new[] { nameof(CommitBranch), nameof(IsCommitDetached), nameof(CommitText), nameof(CommitAccessPrefix),
+                     nameof(CommitBranchText), nameof(HasCommitBranchText), nameof(CommitAccessibleName), nameof(CommitDescription),
+                     nameof(CommitFilesText) })
+            Raise(name);
         Raise(nameof(StagedHint));
         Raise(nameof(CommitBlockedReason));
         Raise(nameof(CanCommit));

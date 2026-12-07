@@ -19,7 +19,10 @@ public enum SyncVerb
     Configure
 }
 
-/// <summary>The sync button and menu for one status: verb, counts, tooltips and which menu items apply (and why not).</summary>
+/// <summary>
+/// The sync button and menu for one status: verb, counts, tooltips and which menu items apply (and why not), what its
+/// commits card shows (<see cref="Card"/>) and the button's accessible summary of it (<see cref="Summary"/>).
+/// </summary>
 public sealed record SyncState(
     SyncVerb Verb,
     string Label,
@@ -31,7 +34,10 @@ public sealed record SyncState(
     string? PushBlocked,
     string? RewriteBlocked,
     bool PushPublishes,
-    string FetchDescription = SyncRules.FetchDefault)
+    string FetchDescription = SyncRules.FetchDefault,
+    SyncCardKind Card = SyncCardKind.Hidden,
+    string Summary = "",
+    bool IsWorktree = true)
 {
     public bool CanFetch => FetchBlocked == null;
     public bool CanPull => PullBlocked == null;
@@ -45,13 +51,15 @@ public sealed record SyncState(
 }
 
 /// <summary>
-/// R32's sync rules (PARITY §4, <c>MainWindow.Interactions.cs:171-229</c>) as one pure function, with three corrections:
+/// R32's sync rules (PARITY §4, <c>MainWindow.Interactions.cs:171-229</c>) as one pure function, with four corrections:
 /// <list type="bullet">
 /// <item>Inconsistency 1: "Rewrite remote branch…" uses the handler's rule (behind 1–5, ahead 0–5) instead of also
 /// requiring "no resolution needed", which hid it for every diverged branch.</item>
 /// <item>Inconsistency 11: while the remotes of a newly opened repository are unknown the verb is
 /// <see cref="SyncVerb.Pending"/> rather than a brief "Add remote…".</item>
 /// <item>Inconsistency 21: with no remote, Push/Publish points to "Add remote…" rather than to a terminal.</item>
+/// <item>Correction 4: a branch level with its upstream shows Fetch, not Pull ("Fetch &amp; pull" in R32), next to a
+/// commits card that says it is up to date; Pull stays in the menu.</item>
 /// </list>
 /// The menu always lists Fetch, Pull, Push and Rewrite; an item that does not apply is disabled with the reason.
 /// </summary>
@@ -90,12 +98,14 @@ public static class SyncRules
         var diverged = status is { Ahead: > 0, Behind: > 0 };
         var requiresResolution = isWorktree && (status.Operation != null || diverged);
 
+        // Pull only when the upstream has commits this branch lacks; a branch level with its upstream (at the last fetch)
+        // offers Fetch, which is what can bring something new (correction 4).
         var verb = requiresResolution ? SyncVerb.Resolve
             : !known ? SyncVerb.Pending
             : !hasRemote ? SyncVerb.Configure
             : canPush ? SyncVerb.Push
-            : canPull ? SyncVerb.Pull
-            : isWorktree && status is { Branch: not null, Head: not null } ? SyncVerb.Publish
+            : canPull && status.Behind > 0 ? SyncVerb.Pull
+            : isWorktree && status is { Branch: not null, Head: not null, Upstream: null } ? SyncVerb.Publish
             : SyncVerb.Fetch;
 
         var counts = status switch
@@ -149,8 +159,10 @@ public static class SyncRules
             : status.Ahead == 0 ? $"Nothing to push: this branch matches {status.Upstream} at last fetch"
             : null;
 
+        var card = SyncCardRules.KindOf(verb, status);
         return new SyncState(verb, label, icon, counts, tooltip, fetchBlocked, pullBlocked, pushBlocked,
-            RewriteBlockedReason(status, isWorktree, hasRemote, known), publishes, fetchDescription);
+            RewriteBlockedReason(status, isWorktree, hasRemote, known), publishes, fetchDescription, card,
+            SyncCardRules.Summary(card, verb, status, tooltip, isWorktree), isWorktree);
     }
 
     /// <summary>

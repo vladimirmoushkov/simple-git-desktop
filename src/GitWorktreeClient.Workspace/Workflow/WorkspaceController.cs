@@ -235,6 +235,8 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     Opened?.Invoke();
                     Settings.RememberRecent(location, main);
                     WarmUp(session);
+                    // After the lists: the stash row is not on the path to the first usable frame.
+                    Stashes.Read(session);
                 });
             }
             catch (OperationCanceledException) { }
@@ -289,12 +291,12 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     }
                     Session = next;
                     operation.Complete();
-                    // Stashes belong to the repository: a stash made in another worktree or a terminal shows after a refresh.
-                    Stashes.Read(next);
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false);
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Refreshed?.Invoke();
+                    // Stashes belong to the repository: a stash made in another worktree or a terminal shows after a refresh.
+                    Stashes.Read(next);
                 });
             }
             catch (OperationCanceledException) { }

@@ -285,16 +285,17 @@ public sealed class StashWorkflow : ObservableObject
 
     // ------------------------------------------------------------------ reading the list
 
-    /// <summary>A checkout opened: back to its Changes lists, then read the list (another repository's rows go at once).</summary>
+    /// <summary>A checkout opened: back to its Changes lists; another repository's rows go at once (the list is read next).</summary>
     internal void Opened(WorkspaceSession session)
     {
         Close();
         if (!PathKeys.Same(_itemsRepository, session.Location.CommonDirectory))
         {
+            _listRead.Cancel();
+            EndListOperation();
             ListSelection = null;
             Items = [];
         }
-        Read(session);
     }
 
     /// <summary>The open checkout was closed: no list, no stash.</summary>

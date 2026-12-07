@@ -36,7 +36,7 @@ public sealed class DraftStore
 
     public Task Loaded { get; private set; } = Task.CompletedTask;
 
-    /// <summary>The drafts file next to a settings file: <c>desktop-settings.json</c> → <c>desktop-settings.drafts.json</c>.</summary>
+    /// <summary>The drafts file next to a settings file: <c>settings.json</c> → <c>settings.drafts.json</c>.</summary>
     public static string PathBeside(string settingsFile) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(settingsFile)) ?? ".", Path.GetFileNameWithoutExtension(settingsFile) + ".drafts.json");
 

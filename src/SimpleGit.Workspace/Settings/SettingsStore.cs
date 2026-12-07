@@ -39,7 +39,10 @@ public sealed class SettingsStore
     /// <summary>Set when the file was corrupt, unreadable, or the last write failed.</summary>
     public SettingsProblem? Problem { get; private set; }
 
-    /// <summary>True when this run adopted R32's settings because no desktop settings existed yet.</summary>
+    /// <summary>True when this run adopted the pre-release builds' settings because the settings file did not exist yet.</summary>
+    public bool ImportedFromPreRelease { get; private set; }
+
+    /// <summary>True when this run adopted R32's settings because neither the settings file nor the pre-release one existed.</summary>
     public bool ImportedFromR32 { get; private set; }
 
     /// <summary>True when the file exists but could not be read: changes stay in memory and are never written.</summary>
@@ -51,7 +54,10 @@ public sealed class SettingsStore
     /// <summary>Raised on the writer thread when a write fails.</summary>
     public event Action<SettingsProblem>? WriteFailed;
 
-    /// <summary>Reads the file (or imports R32's on the first Windows run). Blocking: call it off the UI thread.</summary>
+    /// <summary>
+    /// Reads the file, or on the first run imports the pre-release builds' file, else R32's (Windows). Blocking: call it
+    /// off the UI thread.
+    /// </summary>
     public AppSettings Load()
     {
         var file = Location.File;
@@ -81,14 +87,26 @@ public sealed class SettingsStore
             return Current = new AppSettings();
         }
 
-        if (Location.ImportFrom is { } r32 && TryImport(r32) is { } imported)
+        // First run: the older files are only read. A missing or unusable one is skipped, never repaired or set aside.
+        if (Location.PreReleaseImport is { } preRelease && TryImport(preRelease) is { } fromPreRelease)
+        {
+            ImportedFromPreRelease = true;
+            return Adopt(fromPreRelease);
+        }
+        if (Location.R32Import is { } r32 && TryImport(r32) is { } fromR32)
         {
             ImportedFromR32 = true;
-            Current = imported;
-            Schedule(imported.Serialize());
-            return Current;
+            return Adopt(fromR32);
         }
         return Current = new AppSettings();
+    }
+
+    /// <summary>Uses imported settings and saves them to <see cref="SettingsLocation.File"/>, so the import happens once.</summary>
+    private AppSettings Adopt(AppSettings imported)
+    {
+        Current = imported;
+        Schedule(imported.Serialize());
+        return Current;
     }
 
     /// <summary>Changes the settings and schedules a save. UI thread.</summary>
@@ -162,7 +180,7 @@ public sealed class SettingsStore
         catch (InvalidOperationException) { return null; }
     }
 
-    /// <summary>R32's file, read without writing, renaming or locking it. Null when missing or unusable.</summary>
+    /// <summary>An older file (pre-release or R32), read without writing, renaming or locking it. Null when missing or unusable.</summary>
     private static AppSettings? TryImport(string file)
     {
         try { return ReadShared(file) is { } text ? TryParse(text) : null; }

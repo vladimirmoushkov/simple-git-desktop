@@ -32,7 +32,10 @@ public sealed partial class HeaderActions
         ?? (Session is { Location.IsBare: true } ? "A bare repository has no checked-out branch"
             : Session?.Status.Operation is { } operation ? $"{operation}. Finish it first" : null);
 
-    /// <summary>Choosing a branch: the current one does nothing, one checked out elsewhere opens that worktree, else switch.</summary>
+    /// <summary>
+    /// Choosing a branch: the current one does nothing, one checked out elsewhere opens that worktree, else switch. With
+    /// uncommitted changes (untracked files count) the user chooses first: stash them, or bring them along.
+    /// </summary>
     private async Task SwitchAsync(BranchItem? item)
     {
         if (item == null || item.IsCurrent || Session is not { } session)
@@ -43,6 +46,11 @@ public sealed partial class HeaderActions
             return;
         }
         var name = item.Branch.Name;
+        if (session.Status.Changes.Count > 0)
+        {
+            await SwitchWithChangesAsync(session, name).ConfigureAwait(true);
+            return;
+        }
         await RunWriteAsync($"Switching to {name}…", operation => WithProgress(operation, $"Switching to {name}",
                 progress => session.Git.SwitchAsync(session.Location, name, progress, operation.Token)), $"Switched to {name}",
             OperationOptions.UncancellableWrite).ConfigureAwait(true);

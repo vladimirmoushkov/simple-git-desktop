@@ -29,8 +29,9 @@ public sealed partial class HeaderActions
             return rule(item.Tree) ? item.Tree : null;
         if (Session is not { } session)
             return null;
-        var trees = await ReadAsync("Reading worktrees…", token => session.Git.ListWorktreesAsync(session.Location, token))
-            .ConfigureAwait(true);
+        // The cached rows, so the dialog opens at once; read only when nothing was read yet for this repository.
+        var trees = _title.CachedInventory?.Worktrees ?? await ReadAsync("Reading worktrees…",
+            token => session.Git.ListWorktreesAsync(session.Location, token)).ConfigureAwait(true);
         return trees?.FirstOrDefault(tree => PathKeys.Same(tree.Path, session.CheckoutPath) && rule(tree));
     }
 
@@ -43,21 +44,26 @@ public sealed partial class HeaderActions
         _title.CloseFlyouts();
         if (Session is not { } session)
             return;
-        var read = await ReadAsync("Reading branches…", async token =>
-        {
-            var details = BranchInventory.ReadAsync(session.Location, token);
-            var branches = await session.Git.ListBranchesAsync(session.Location, token).ConfigureAwait(false);
-            return new Tuple<IReadOnlyList<BranchReference>, BranchDetails>(branches, await details.ConfigureAwait(false));
-        }).ConfigureAwait(true);
-        if (read == null || !SameCheckout(session))
-            return;
-        var (branches, details) = (read.Item1, read.Item2);
+        // The dialog opens at once with the cached branches; they and the remote branches are read again behind it.
         var current = session.Status.Branch;
-        var starts = new List<string> { current ?? "HEAD" };
-        starts.AddRange(branches.Select(branch => branch.Name).Where(name => name != current));
-        starts.AddRange(details.RemoteBranches);
-        var dialog = new NewWorktreeDialog(session.RepositoryName, session.MainPath, branches, starts, initialBranch);
-        if (!await _dialogs.ShowAsync(dialog).ConfigureAwait(true) || !CanStillWrite(session))
+        List<string> StartPoints(IReadOnlyList<BranchReference> branches, BranchDetails? details)
+        {
+            var starts = new List<string> { current ?? "HEAD" };
+            starts.AddRange(branches.Select(branch => branch.Name).Where(name => name != current));
+            starts.AddRange(details?.RemoteBranches ?? []);
+            return starts;
+        }
+        var cached = _title.CachedInventory?.Branches ?? [];
+        var dialog = new NewWorktreeDialog(session.RepositoryName, session.MainPath, cached,
+            StartPoints(cached, _title.CachedBranchDetails), initialBranch);
+        var shown = _dialogs.ShowAsync(dialog);
+        LoadBehind(dialog, session, "Reading branches…", async token =>
+        {
+            var details = _title.ReadBranchDetailsAsync(session, token);
+            var branches = (await _title.ReadInventoryAsync(session, token).ConfigureAwait(false)).Branches;
+            return (Branches: branches, Details: await details.ConfigureAwait(false));
+        }, read => dialog.UpdateBranches(read.Branches, StartPoints(read.Branches, read.Details)));
+        if (!await shown.ConfigureAwait(true) || !CanStillWrite(session))
             return;
 
         var name = dialog.Branch.Text.Trim();
@@ -123,48 +129,54 @@ public sealed partial class HeaderActions
     }
 
     /// <summary>
-    /// "Delete…": only a clean linked worktree (checked first, so a dirty one gets an explanation instead of a Git
-    /// error); confirms naming the folder; deleting the open worktree runs Git from the main checkout (or another
-    /// present one) and opens it afterwards (R32).
+    /// "Delete…": confirms naming the folder. The confirmation opens at once and checks behind it that the worktree is
+    /// still a clean, unlocked linked worktree (a dirty one gets an explanation instead of a Git error) and, for the
+    /// open worktree, that another checkout is present; Delete waits for that check and is disabled when it fails.
+    /// Deleting the open worktree runs Git from the main checkout (or another present one) and opens it afterwards (R32).
     /// </summary>
     private async Task DeleteAsync(WorktreeItem? item)
     {
         _title.CloseFlyouts();
         if (Session is not { } session || await TargetAsync(item, WorktreeRules.CanDelete).ConfigureAwait(true) is not { } tree)
             return;
-        var check = await ReadAsync($"Checking {tree.Name}…", async token =>
+        var isActive = PathKeys.Same(tree.Path, session.CheckoutPath);
+        var dialog = new DeleteWorktreeDialog(tree);
+        var shown = _dialogs.ShowAsync(dialog);
+        LoadBehind(dialog, session, $"Checking {tree.Name}…", async token =>
         {
             var trees = await session.Git.ListWorktreesAsync(session.Location, token).ConfigureAwait(false);
+            var listed = trees.FirstOrDefault(candidate => PathKeys.Same(candidate.Path, tree.Path));
+            if (listed == null || !WorktreeRules.CanDelete(listed))
+                return (Trees: trees, Listed: listed, Status: (RepositoryStatus?)null);
             var location = await session.Git.OpenAsync(tree.Path, token).ConfigureAwait(false);
             var status = await session.Git.GetStatusAsync(location, token).ConfigureAwait(false);
-            return new Tuple<IReadOnlyList<Worktree>, RepositoryStatus>(trees, status);
-        }).ConfigureAwait(true);
-        if (check == null || !SameCheckout(session))
-            return;
-        var (trees, status) = (check.Item1, check.Item2);
-        if (status.Changes.Count > 0)
+            return (Trees: trees, Listed: listed, Status: status);
+        }, check =>
         {
-            await _dialogs.ShowMessageAsync($"{tree.Name} has uncommitted changes",
-                $"Git deletes only clean worktrees. Commit, stash or discard the {status.Changes.Count:N0} changed " +
-                $"{(status.Changes.Count == 1 ? "file" : "files")} first." + Environment.NewLine + tree.Path).ConfigureAwait(true);
+            var changed = check.Status?.Changes.Count ?? 0;
+            var fallback = WorktreeRules.DeleteFallback(check.Trees, tree);
+            if (check.Listed == null || check.Status == null)
+                dialog.Refuse(check.Listed is { IsLocked: true }
+                    ? $"{tree.Name} is locked. Git does not delete a locked worktree; unlock it first."
+                    : $"{tree.Name} is no longer a worktree Git can delete.");
+            else if (changed > 0)
+                dialog.Refuse($"{tree.Name} has uncommitted changes. Git deletes only clean worktrees: commit, stash or discard " +
+                              $"the {changed:N0} changed {(changed == 1 ? "file" : "files")} first.");
+            else if (isActive && fallback == null)
+                dialog.Refuse("Open a different checkout before removing this one.");
+            else
+                dialog.Passed(fallback);
+        }, error => dialog.Refuse(OperationError.From(error).Summary));
+        if (!await shown.ConfigureAwait(true) || !CanStillWrite(session))
             return;
-        }
-        var isActive = PathKeys.Same(tree.Path, session.CheckoutPath);
-        var fallback = WorktreeRules.DeleteFallback(trees, tree);
-        if (isActive && fallback == null)
-        {
-            _operations.ShowNotice("Open a different checkout before removing this one.");
-            return;
-        }
-        var branch = tree.Branch is { } name ? $"Commits on {name} stay in the repository." : "Its commits stay in the repository.";
-        if (!await _dialogs.ConfirmAsync($"Delete worktree {tree.Name}?", $"Git removes this folder and its files. {branch}",
-                tree.Path, "Delete worktree", destructive: true).ConfigureAwait(true) || !CanStillWrite(session))
+        var target = dialog.Fallback;
+        if (isActive && target == null)
             return;
         await RunWriteAsync("Deleting worktree…", async _ =>
         {
-            var target = isActive ? await session.Git.OpenAsync(fallback!.Path).ConfigureAwait(true) : session.Location;
-            await session.Git.RemoveWorktreeAsync(target, tree).ConfigureAwait(true);
+            var location = isActive ? await session.Git.OpenAsync(target!.Path).ConfigureAwait(true) : session.Location;
+            await session.Git.RemoveWorktreeAsync(location, tree).ConfigureAwait(true);
         }, $"Deleted worktree {tree.Name}", OperationOptions.UncancellableWrite,
-            isActive ? () => OpenWithNotice(fallback!.Path, $"Deleted worktree {tree.Name}") : null).ConfigureAwait(true);
+            isActive ? () => OpenWithNotice(target!.Path, $"Deleted worktree {tree.Name}") : null).ConfigureAwait(true);
     }
 }

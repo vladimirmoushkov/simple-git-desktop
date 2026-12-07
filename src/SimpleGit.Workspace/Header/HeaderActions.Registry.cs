@@ -63,13 +63,19 @@ public sealed partial class HeaderActions
     {
         _title.CloseFlyouts();
         var recent = _workspace.Settings.Current.Recent.FirstOrDefault()?.MainPath ?? Session?.MainPath;
-        var parent = recent == null ? null : await Task.Run(() =>
-        {
-            var directory = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(recent));
-            return directory != null && Directory.Exists(directory) ? directory : null;
-        }).ConfigureAwait(true);
+        // The folder of the last repository suggests where the clone goes. The dialog opens at once; whether that folder
+        // still exists is checked behind it (a slow or missing drive never holds it back).
+        var parent = recent == null ? null : Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(recent));
         var dialog = new CloneDialog(parent, _title.AuthenticationChoice) { Run = RunCloneAsync };
-        if (await _dialogs.ShowAsync(dialog).ConfigureAwait(true) && dialog.ClonedPath is { } cloned)
+        var shown = _dialogs.ShowAsync(dialog);
+        if (parent != null)
+            _ = dialog.LoadBehindAsync("Checking the suggested folder…", token => Task.Run(() => Directory.Exists(parent), token),
+                exists =>
+                {
+                    if (!exists)
+                        dialog.ForgetDefaultParent();
+                }, null, _workspace.Ui, _workspace.Time);
+        if (await shown.ConfigureAwait(true) && dialog.ClonedPath is { } cloned)
             OpenWithNotice(cloned, "Repository cloned");
     }
 

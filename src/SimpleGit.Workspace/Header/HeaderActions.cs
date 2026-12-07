@@ -159,6 +159,23 @@ public sealed partial class HeaderActions
         return null;
     }
 
+    /// <summary>
+    /// Reads what an open dialog needs behind it (the dialog opened at once with the cached data): off the UI thread,
+    /// latest request wins, cancelled when the dialog closes, a muted line in the dialog only after 150 ms. The result
+    /// is applied while the same checkout is open. A failed read, or one for a checkout that is no longer open, goes to
+    /// <paramref name="failed"/>; by default the dialog keeps the cached data (Git still rejects a real conflict when the
+    /// user goes ahead, and the write checks the checkout again).
+    /// </summary>
+    private void LoadBehind<T>(DialogViewModel dialog, WorkspaceSession session, string text, Func<CancellationToken, Task<T>> read,
+        Action<T> apply, Action<Exception>? failed = null) =>
+        _ = dialog.LoadBehindAsync(text, read, result =>
+        {
+            if (SameCheckout(session))
+                apply(result);
+            else
+                failed?.Invoke(new InvalidOperationException(CheckoutChanged));
+        }, failed, _workspace.Ui, _workspace.Time);
+
     /// <summary>Runs a Core write with its progress shown on <paramref name="operation"/> (Git's phase and percent).</summary>
     private async Task WithProgress(Operation operation, string subject, Func<IProgress<GitProgress>, Task> work)
     {

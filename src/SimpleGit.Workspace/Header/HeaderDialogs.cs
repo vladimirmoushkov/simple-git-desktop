@@ -44,7 +44,7 @@ public interface IAuthenticationChoice
 /// </summary>
 public sealed class CloneDialog : FormDialog
 {
-    private readonly string? _defaultParent;
+    private string? _defaultParent;
     private bool _destinationEdited;
     private bool _suggesting;
 
@@ -85,6 +85,12 @@ public sealed class CloneDialog : FormDialog
 
     /// <summary>Updates the busy text while the clone runs ("Cloning orchard… 12 s").</summary>
     public void ShowProgress(string text) => BusyText = text;
+
+    /// <summary>
+    /// The suggested parent folder does not exist (checked behind the open dialog): no destination is suggested from now
+    /// on. One suggested before the check ended is refused on accept ("Choose a destination inside an existing folder").
+    /// </summary>
+    public void ForgetDefaultParent() => _defaultParent = null;
 
     protected override async Task<bool> OnAcceptingAsync(CancellationToken token)
     {
@@ -141,7 +147,7 @@ public sealed class CloneDialog : FormDialog
 /// <summary>"New worktree" (design/lab mock): branch, start point, folder, and an option to lock it.</summary>
 public sealed class NewWorktreeDialog : FormDialog
 {
-    private readonly IReadOnlyList<BranchReference> _branches;
+    private IReadOnlyList<BranchReference> _branches;
     private readonly string _mainPath;
     private readonly string _repositoryName;
     private bool _folderEdited;
@@ -185,6 +191,15 @@ public sealed class NewWorktreeDialog : FormDialog
 
     /// <summary>The typed branch is checked out in a worktree: accepting opens that worktree instead.</summary>
     public string? OccupiedBy => Existing?.WorktreePath;
+
+    /// <summary>The branches and start points as read behind the open dialog (it opened with the cached ones).</summary>
+    public void UpdateBranches(IReadOnlyList<BranchReference> branches, IReadOnlyList<string> startPoints)
+    {
+        _branches = branches;
+        StartPoint.SetItems(startPoints.Cast<object>().ToArray());
+        Branch.Revalidate();
+        OnBranchChanged();
+    }
 
     protected override async Task<bool> OnAcceptingAsync(CancellationToken token)
     {
@@ -282,10 +297,73 @@ public sealed class LockWorktreeDialog : FormDialog
     public TextField Reason { get; }
 }
 
+/// <summary>
+/// "Delete worktree orchard-hotfix?" naming the folder. It opens at once; the check that Git can delete the worktree
+/// (still listed, unlocked, no uncommitted changes, and for the open worktree another checkout to go to) runs behind it.
+/// A failed check shows its reason in the footer and disables Delete; accepting before the check ends waits for it, so
+/// nothing is deleted unchecked. Destructive: Cancel is the default.
+/// </summary>
+public sealed class DeleteWorktreeDialog : ConfirmationDialog
+{
+    private readonly TaskCompletionSource _checked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private string? _refusal;
+
+    public DeleteWorktreeDialog(Worktree tree)
+        : base($"Delete worktree {tree.Name}?",
+            $"Git removes this folder and its files. {(tree.Branch is { } name ? $"Commits on {name} stay in the repository." : "Its commits stay in the repository.")}",
+            tree.Path, "Delete worktree", destructive: true)
+    {
+        Tree = tree;
+        Width = 480;
+    }
+
+    public Worktree Tree { get; }
+
+    /// <summary>The check finished (passed or refused).</summary>
+    public bool IsChecked => _checked.Task.IsCompleted;
+
+    /// <summary>Why the worktree cannot be deleted, or null.</summary>
+    public string? Refusal => _refusal;
+
+    /// <summary>When the open worktree is deleted: the checkout Git runs in and that opens afterwards (set by the check).</summary>
+    public Worktree? Fallback { get; private set; }
+
+    public override bool CanAccept => base.CanAccept && _refusal == null;
+
+    /// <summary>The check passed.</summary>
+    public void Passed(Worktree? fallback)
+    {
+        Fallback = fallback;
+        _checked.TrySetResult();
+    }
+
+    /// <summary>The check failed: the reason shows in the footer and Delete is disabled.</summary>
+    public void Refuse(string reason)
+    {
+        _refusal = reason;
+        Error = reason;
+        RaiseCanAccept();
+        _checked.TrySetResult();
+    }
+
+    protected override async Task<bool> OnAcceptingAsync(CancellationToken token)
+    {
+        if (!IsChecked)
+        {
+            BusyText = $"Checking {Tree.Name}…";
+            await _checked.Task.WaitAsync(token).ConfigureAwait(true);
+        }
+        if (_refusal == null)
+            return true;
+        Error = _refusal;
+        return false;
+    }
+}
+
 /// <summary>"New branch" at the current commit (R32: "The new branch starts at the selected checkout's HEAD.").</summary>
 public sealed class NewBranchDialog : FormDialog
 {
-    private readonly IReadOnlyCollection<string> _existing;
+    private IReadOnlyCollection<string> _existing;
 
     public NewBranchDialog(string checkoutName, string? head, IReadOnlyCollection<string> existing) : base("New branch")
     {
@@ -298,6 +376,13 @@ public sealed class NewBranchDialog : FormDialog
     }
 
     public TextField Name { get; }
+
+    /// <summary>The branch names as read behind the open dialog (it opened with the cached ones).</summary>
+    public void UpdateExisting(IReadOnlyCollection<string> existing)
+    {
+        _existing = existing;
+        Name.Revalidate();
+    }
 
     private string? Validate(string text) =>
         _existing.Contains(text.Trim()) ? $"A branch named {text.Trim()} already exists." : RepositoryRegistry.BranchNameProblem(text.Trim());
@@ -320,13 +405,26 @@ public sealed class PublishDialog : FormDialog
 /// <summary>
 /// "Rewrite remote branch": names the exact replacement and asks for the branch name typed exactly (ordinal), as R32.
 /// The primary button stays disabled until it matches. Destructive: Enter cancels and focus starts on Cancel.
+/// <para>
+/// It opens at once on the branch's upstream; the rewrite (the lease pinned to the last fetched remote tip) is prepared
+/// behind it (<see cref="Prepared"/>), and the subtitle then names both commits. A preparation Git refuses shows its
+/// reason in the footer and disables the button; accepting before it ends waits for it.
+/// </para>
 /// </summary>
 public sealed class RewriteRemoteDialog : FormDialog
 {
-    public RewriteRemoteDialog(RemoteRewrite rewrite, int ahead, int behind) : base("Rewrite remote branch")
+    private readonly TaskCompletionSource _prepared = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private string? _refusal;
+
+    public RewriteRemoteDialog(RemoteRewrite rewrite, int ahead, int behind)
+        : this(rewrite.Remote, BranchOf(rewrite.RemoteRef), rewrite.LocalCommit, ahead, behind) => Prepared(rewrite);
+
+    /// <param name="remote">The upstream's remote, from the status.</param>
+    /// <param name="remoteBranch">The upstream's branch on that remote, from the status (replaced by the prepared one).</param>
+    public RewriteRemoteDialog(string remote, string remoteBranch, string localCommit, int ahead, int behind) : base("Rewrite remote branch")
     {
-        RemoteBranch = rewrite.RemoteRef.StartsWith("refs/heads/", StringComparison.Ordinal) ? rewrite.RemoteRef["refs/heads/".Length..] : rewrite.RemoteRef;
-        Subtitle = $"Replace {rewrite.Remote}/{RemoteBranch} at {rewrite.ExpectedRemoteCommit[..8]} with {rewrite.LocalCommit[..8]}.";
+        RemoteBranch = remoteBranch;
+        Subtitle = $"Replace {remote}/{RemoteBranch} with {localCommit[..Math.Min(8, localCommit.Length)]}.";
         PrimaryText = "Rewrite remote branch";
         IsDestructive = true;
         Add(new NoteField(behind == 1
@@ -339,8 +437,59 @@ public sealed class RewriteRemoteDialog : FormDialog
             { IsMonospace = true });
     }
 
-    public string RemoteBranch { get; }
+    public string RemoteBranch { get; private set; }
     public TextField Confirmation { get; }
+
+    /// <summary>The prepared rewrite, or null while it is prepared behind the dialog (or was refused).</summary>
+    public RemoteRewrite? Rewrite { get; private set; }
+
+    /// <summary>Why Git refused to prepare the rewrite, or null.</summary>
+    public string? Refusal => _refusal;
+
+    public override bool CanAccept => base.CanAccept && _refusal == null;
+
+    /// <summary>The rewrite is prepared: the subtitle names the remote commit it replaces.</summary>
+    public void Prepared(RemoteRewrite rewrite)
+    {
+        Rewrite = rewrite;
+        RemoteBranch = BranchOf(rewrite.RemoteRef);
+        Subtitle = $"Replace {rewrite.Remote}/{RemoteBranch} at {rewrite.ExpectedRemoteCommit[..8]} with {rewrite.LocalCommit[..8]}.";
+        Confirmation.Revalidate();
+        _prepared.TrySetResult();
+    }
+
+    /// <summary>Git refused to prepare it: the reason shows in the footer and the button is disabled.</summary>
+    public void Refuse(string reason)
+    {
+        _refusal = reason;
+        Error = reason;
+        RaiseCanAccept();
+        _prepared.TrySetResult();
+    }
+
+    protected override async Task<bool> OnAcceptingAsync(CancellationToken token)
+    {
+        if (!_prepared.Task.IsCompleted)
+        {
+            BusyText = "Preparing remote rewrite…";
+            await _prepared.Task.WaitAsync(token).ConfigureAwait(true);
+        }
+        if (_refusal != null)
+        {
+            Error = _refusal;
+            return false;
+        }
+        // The prepared remote branch can differ from the upstream's name the dialog opened with.
+        if (Rewrite == null || !string.Equals(Confirmation.Text, RemoteBranch, StringComparison.Ordinal))
+        {
+            Error = "The remote branch name did not match.";
+            return false;
+        }
+        return true;
+    }
+
+    private static string BranchOf(string remoteRef) =>
+        remoteRef.StartsWith("refs/heads/", StringComparison.Ordinal) ? remoteRef["refs/heads/".Length..] : remoteRef;
 
     private static string Plural(int count) => count == 1 ? "1 local commit" : $"{count} local commits";
 }

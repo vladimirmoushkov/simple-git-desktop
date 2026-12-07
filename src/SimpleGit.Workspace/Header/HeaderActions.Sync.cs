@@ -70,9 +70,13 @@ public sealed partial class HeaderActions
                 _operations.ShowNotice("Add a remote with Add remote… before publishing this branch.");
             return;
         }
+        // The dialog opens with the cached remotes; they are read again behind it.
         var dialog = new PublishDialog(branch, remotes);
-        if (!await _dialogs.ShowAsync(dialog).ConfigureAwait(true) || dialog.Remote.Selected is not string remote ||
-            !remotes.Contains(remote) || !CanStillWrite(session))
+        var shown = _dialogs.ShowAsync(dialog);
+        LoadBehind(dialog, session, "Reading remotes…", token => _title.ReadInventoryAsync(session, token),
+            inventory => dialog.Remote.SetItems(inventory.Remotes.Cast<object>().ToArray()));
+        if (!await shown.ConfigureAwait(true) || dialog.Remote.Selected is not string remote ||
+            !dialog.Remote.Items.Contains(remote) || !CanStillWrite(session))
             return;
         await RunTransportAsync(session, remote, $"Publishing {branch} to {remote}…", $"Publishing {branch}", (transport, progress, token) =>
                 transport.Git.PushAsync(session.Location, branch, remote, progress, token, transport.Profiles),
@@ -80,25 +84,24 @@ public sealed partial class HeaderActions
     }
 
     /// <summary>
-    /// "Rewrite remote branch…" (R32 <c>OnRewriteRemote</c>): prepare (a cancellable read that pins the lease to the
-    /// last fetched remote tip), confirm by typing the branch name exactly, then a force-with-lease push of that tip.
-    /// Nothing fetches in between, so if the remote moved after the last fetch Git refuses the push ("stale info").
+    /// "Rewrite remote branch…" (R32 <c>OnRewriteRemote</c>): the confirmation opens at once on the upstream and
+    /// prepares behind it (a read that pins the lease to the last fetched remote tip); confirm by typing the branch name
+    /// exactly, then a force-with-lease push of that tip. Nothing fetches in between, so if the remote moved after the
+    /// last fetch Git refuses the push ("stale info").
     /// </summary>
     private async Task RewriteRemoteAsync()
     {
-        if (Session is not { Status: { Branch: { } branch, Head: { } head } status } session || !_title.Sync.State.CanRewrite)
+        if (Session is not { Status: { Branch: { } branch, Head: { } head, Upstream: { } upstream } status } session ||
+            !_title.Sync.State.CanRewrite)
             return;
-        var rewrite = await ReadAsync("Preparing remote rewrite…",
-            token => session.Git.PrepareRemoteRewriteAsync(session.Location, branch, head, token)).ConfigureAwait(true);
-        if (rewrite == null)
-            return;
-        if (!SameCheckout(session) || Session?.Status.Head != head)
-        {
-            _operations.ShowNotice(CheckoutChanged);
-            return;
-        }
-        var dialog = new RewriteRemoteDialog(rewrite, status.Ahead, status.Behind);
-        if (!await _dialogs.ShowAsync(dialog).ConfigureAwait(true))
+        var remoteName = RemoteOf(upstream) ?? "";
+        var dialog = new RewriteRemoteDialog(remoteName, remoteName.Length > 0 ? upstream[(remoteName.Length + 1)..] : upstream, head,
+            status.Ahead, status.Behind);
+        var shown = _dialogs.ShowAsync(dialog);
+        LoadBehind(dialog, session, "Preparing remote rewrite…",
+            token => session.Git.PrepareRemoteRewriteAsync(session.Location, branch, head, token), dialog.Prepared,
+            error => dialog.Refuse(OperationError.From(error).Summary));
+        if (!await shown.ConfigureAwait(true) || dialog.Rewrite is not { } rewrite)
             return;
         if (!string.Equals(dialog.Confirmation.Text, dialog.RemoteBranch, StringComparison.Ordinal))
         {
@@ -107,6 +110,11 @@ public sealed partial class HeaderActions
         }
         if (!CanStillWrite(session))
             return;
+        if (Session?.Status.Head != head)
+        {
+            _operations.ShowNotice(CheckoutChanged);
+            return;
+        }
         await RunTransportAsync(session, rewrite.Remote, $"Rewriting {rewrite.Remote}/{dialog.RemoteBranch}…",
             $"Rewriting {rewrite.Remote}/{dialog.RemoteBranch}", async (transport, progress, token) =>
             {

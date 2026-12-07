@@ -23,11 +23,11 @@
   Exits non-zero on any failure; a format that failed leaves no package behind.
 
 .PARAMETER License
-  The project licence as an SPDX expression for the package metadata. Until it is decided the packages say
-  LicenseRef-Undecided.
+  The project licence as an SPDX expression for the package metadata. Default: Apache-2.0.
 
 .PARAMETER LicenseFile
-  The project licence text. Installed as /usr/share/licenses/git-worktree-client/LICENSE (rpm, Arch) and put at the
+  The project licence text, only for an archive without app/licenses/LICENSE (the app's build puts the project's
+  LICENSE and NOTICE there). Installed as /usr/share/licenses/git-worktree-client/LICENSE (rpm, Arch) and put at the
   top of the Debian copyright file.
 
 .PARAMETER MinimumGitVersion
@@ -42,11 +42,11 @@ param(
     [Parameter(Mandatory)] [string] $Archive,
     [Parameter(Mandatory)] [string] $OutputDirectory,
     [string[]] $Formats = @('deb', 'rpm', 'archlinux'),
-    [string] $License,
+    [string] $License = 'Apache-2.0',
     [string] $LicenseFile,
     [ValidatePattern('^\d+\.\d+(\.\d+)?$')] [string] $MinimumGitVersion = '2.36',
     [string] $Copyright = 'Vladimir Moushkov',
-    [string] $Maintainer = 'Vladimir Moushkov <vladimirmoushkov@users.noreply.github.com>',
+    [string] $Maintainer = 'Vladimir Moushkov <21225376+vladimirmoushkov@users.noreply.github.com>',
     [string] $Homepage = 'https://github.com/vladimirmoushkov/git-worktree-client',
     [string] $Image = 'gwc-nfpm:1',
     [switch] $KeepStage
@@ -105,10 +105,6 @@ function Get-ManifestPath([string] $Directory, [string] $File) {
     Join-Path $Directory "$stem.manifest.json"
 }
 
-if (-not $License) {
-    $License = 'LicenseRef-Undecided'
-    Write-Warning "No -License: the packages say License '$License' until the project licence is decided."
-}
 if ($LicenseFile) { $LicenseFile = (Resolve-Path -LiteralPath $LicenseFile).Path }
 
 New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
@@ -202,6 +198,11 @@ function Get-LicenceContent([string] $Source, [string] $Name) {
     }
 }
 $licenceLines = @(foreach ($name in $licenceTexts.Keys) { Get-LicenceContent "/work/payload/app/licenses/$name" $name })
+# The archive normally carries the project's LICENSE itself; -LicenseFile is only for one that does not.
+if ($LicenseFile -and $licenceTexts.Contains('LICENSE')) {
+    Write-Host "  -LicenseFile ignored: the archive has app/licenses/LICENSE"
+    $LicenseFile = $null
+}
 if ($LicenseFile) {
     Copy-Item -LiteralPath $LicenseFile -Destination (Join-Path $stage 'LICENSE')
     $licenceLines += Get-LicenceContent '/work/gen/LICENSE' 'LICENSE'
@@ -251,13 +252,17 @@ $debianChangelog = @(
 [System.IO.File]::WriteAllText((Join-Path $stage 'changelog'), "$debianChangelog`n", [System.Text.UTF8Encoding]::new($false))
 
 # Debian copyright file.
-$licenceSection = if ($LicenseFile) {
-    "Licence: $License`n`n" + ((Get-Content -LiteralPath $LicenseFile -Raw).Replace("`r`n", "`n").TrimEnd())
-} else {
-    "Licence: not decided yet. See`n$Homepage for the current terms."
-}
-$thirdPartyList = ($licenceTexts.Keys | ForEach-Object { "  $_" }) -join "`n"
-$thirdPartyTexts = ($licenceTexts.Keys | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
+# The project's own texts (LICENSE, NOTICE from app/licenses, or -LicenseFile) first; the rest are third-party.
+$projectNames = @('LICENSE', 'NOTICE')
+$projectLicence = $null
+if ($LicenseFile) { $projectLicence = (Get-Content -LiteralPath $LicenseFile -Raw).Replace("`r`n", "`n").TrimEnd() }
+elseif ($licenceTexts.Contains('LICENSE')) { $projectLicence = $licenceTexts['LICENSE'] }
+$licenceSection = "Licence: $License"
+if ($licenceTexts.Contains('NOTICE')) { $licenceSection += "`n`n$($licenceTexts['NOTICE'])" }
+$licenceSection += if ($projectLicence) { "`n`n$projectLicence" } else { "`n`nSee $Homepage for the licence text." }
+$thirdPartyNames = @($licenceTexts.Keys | Where-Object { $_ -notin $projectNames })
+$thirdPartyList = ($thirdPartyNames | ForEach-Object { "  $_" }) -join "`n"
+$thirdPartyTexts = ($thirdPartyNames | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
 Copy-TextTemplate (Join-Path $packaging 'linux/copyright') (Join-Path $stage 'copyright') @{
     VERSION = $version; HOMEPAGE = $Homepage; ARCHIVE = (Split-Path $Archive -Leaf); COMMIT = $source.commit
     COPYRIGHT = "$($commitTime.Year) $Copyright"; LICENSE_SECTION = $licenceSection

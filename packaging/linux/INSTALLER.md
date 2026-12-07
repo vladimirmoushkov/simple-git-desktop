@@ -82,10 +82,11 @@ when the package is removed.
 **Shared libraries in the `.deb` are 0644** (Debian policy 8.1; lintian reports 0755 libraries as errors); in the
 archive, the `.rpm` and the Arch package they stay 0755 as distribution packages there have them. Same bytes.
 
-**Licence.** The project licence is not decided. Until it is, the packages say `LicenseRef-Undecided` and the
-Debian copyright file says "not decided yet". When it is: pass `-License <SPDX id> -LicenseFile <path>`; the text
-goes to the top of the Debian copyright file and to `/usr/share/licenses/git-worktree-client/LICENSE` (RPM, Arch).
-The copyright line is `<commit year> Vladimir Moushkov` (`-Copyright` changes the holder).
+**Licence.** Apache-2.0 (`-License` changes the SPDX expression in the metadata). The app's build puts the project's
+`LICENSE` and `NOTICE` into `app/licenses/` next to the third-party texts. The Debian copyright file starts with the
+notice and the licence, then lists the third-party texts; the RPM and Arch packages install every file of
+`app/licenses/` into `/usr/share/licenses/git-worktree-client/`. `-LicenseFile` is only for an archive without
+`app/licenses/LICENSE`. The copyright line is `<commit year> Vladimir Moushkov` (`-Copyright` changes the holder).
 
 ## Dependencies
 
@@ -256,10 +257,9 @@ payload or the `/opt` layout the brief asks for.
 | `unstripped-binary-or-object` libHarfBuzzSharp.so, libSkiaSharp.so, libgit2-5853918.so (lintian E, rpmlint W, namcap W) | all | stripping would change the archive's bytes; could be done in `build.ps1` for every package (size gain not measured) |
 | `binary-or-shlib-defines-rpath` createdump, libmscordbi.so (`RUNPATH $ORIGIN`) | rpmlint | .NET runtime binaries; `$ORIGIN` only |
 | hardening-no-fortify-functions, hardening-no-bindnow, "lacks FULL RELRO", binary-has-unneeded-section, exit-in-shared-library, spelling-error-in-binary; namcap "Unused shared library" (libdl, libpthread, librt, libm) | lintian I/X, namcap W | upstream .NET, SkiaSharp, HarfBuzzSharp, libgit2 and Oniguruma builds |
-| `package-contains-documentation-outside-usr-share-doc` app/licenses/JetBrainsMono-OFL.txt | lintian I | part of the application folder; the text is also in the copyright file |
+| `package-contains-documentation-outside-usr-share-doc` app/licenses/* | lintian I | part of the application folder; the texts are also in the copyright file |
 | `spelling-error` "worktrees" | rpmlint | Git's own term |
 | `explicit-lib-dependency libicu` | rpmlint | ICU is loaded with dlopen and its soname is versioned, so the package name is the only portable requirement |
-| `invalid-license LicenseRef-Undecided` | rpmlint | the licence is not decided (`-License`) |
 | `zero-perms /usr/bin/git-worktree-client` | rpmlint | nFPM writes RPM symlinks with mode 0; Linux ignores symlink modes |
 | "Dependency included, but may not be needed" (icu, openssl, the X11 libraries, git, bash, libgcc) | namcap | loaded with dlopen or used by the launcher/at run time; namcap only sees link-time needs |
 | "Referenced library 'sh' is an uninstalled dependency" | namcap | `bash` (which provides `sh`) is a dependency; namcap does not match the two |

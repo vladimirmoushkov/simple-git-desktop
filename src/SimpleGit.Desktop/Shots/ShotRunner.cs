@@ -69,6 +69,8 @@ internal static class ShotRunner
                     var window = OpenWindow(settingsDirectory, preference, comparisons, width, height, repository);
                     if (window == null)
                         return 1;
+                    // A typed message, so the Changes shots show Commit as it looks when it can commit.
+                    window.Shell.Composer.Message = "Raise the moisture target on hot days";
                     foreach (var view in new[] { WorkspaceView.Changes, WorkspaceView.History })
                     {
                         if (view == WorkspaceView.History)
@@ -133,6 +135,8 @@ internal static class ShotRunner
         var workflow = view == WorkspaceView.History ? window.Controller.History.Comparison : window.Controller.Changes.Comparison;
         Pump(() => workflow.Document is { Status: not ComparisonStatus.Loading } || workflow.Request == null && !workflow.IsLoading
             && (view == WorkspaceView.Changes || !window.Controller.History.IsLoadingCommits && !window.Controller.History.IsLoadingFiles), 60_000);
+        // Reads that finish after the comparison (the stash list, the remotes) change the sidebar and the status row.
+        Pump(() => !window.Shell.Operations.IsBusy, 30_000);
         // Let syntax colors for the visible range land.
         WaitForTokens(pane.Diff.Document);
         Pump(() => false, 120);

@@ -39,12 +39,20 @@ It stays responsive on large repositories. Every Git read runs off the UI thread
 ## Features
 
 - **Worktrees first.** Add, move, lock, unlock and delete worktrees from the worktree selector. Missing and locked worktrees are marked, and a dirty worktree is never deleted by accident.
-- **Changes.** Unstaged and staged lists with compact rows; stage and unstage from the row, the context menu or the keyboard. Commit with a saved identity, then undo the newest commit if you need to.
+- **Changes.** Unstaged and staged lists with compact rows; stage and unstage from the row, the context menu or the keyboard. **Commit to feature/x** names the branch the commit lands on; pick a saved identity, and undo the newest commit if you need to.
+- **Stashes.** Switching branches with uncommitted changes offers **Stash and switch**. The stashes row under the file list shows how many stashes there are and how many come from the current branch. Open one to see its files and diffs, then **Apply** it, or **Apply and delete** it, or **Delete** it.
 - **A diff that reads well.** Unified, side-by-side and stacked layouts; syntax colors; word-level marks inside changed lines; a whitespace toggle; linked scrolling on both axes. Renames, binary files, mode changes, CRLF and very long lines are all handled.
 - **History.** Commits with the unpushed ones marked. Search by commit ID or message, filter the changed files, compare a merge with any of its parents, and squash consecutive commits.
-- **Sync.** One button shows the next useful action — Fetch, Pull or Push — with the commit counts. Progress and **Cancel** sit in the status row; a write that has started always finishes cleanly.
-- **Branches and remotes.** Create, switch, merge and delete branches; manage remotes and per-repository sign-in (Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink with Pageant). Passwords, passphrases and tokens stay with Git's helpers; the app never stores them.
+- **Sync.** One button shows the next useful action — Fetch, Pull or Push — with the commit counts. Rest the pointer on it to see the commits it will push or pull, with author, ID and age. Progress and **Cancel** sit in the status row; a write that has started always finishes cleanly.
+- **Branches and remotes.** Create, switch, merge and delete branches; manage remotes and per-repository sign-in (Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink with Pageant). Passwords, passphrases and tokens stay with Git's helpers; the app never stores them. Every dialog opens at once and loads what it needs behind it.
 - **Light and dark**, keyboard access throughout, tooltips and accessible names on every icon, and high-DPI rendering.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/sync-card-dark.png">
+    <img src="docs/images/sync-card-light.png" width="480" alt="The commits card under the sync button: three commits to pull with their authors, two commits to push, and the next step.">
+  </picture>
+</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/history-dark.png">

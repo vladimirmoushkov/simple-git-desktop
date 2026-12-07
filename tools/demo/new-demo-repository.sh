@@ -1,6 +1,6 @@
 #!/bin/sh
 # Creates the demo repository the README screenshots are rendered from: a small "orchard" service with a remote,
-# a history by three fictional authors, two linked worktrees, one unpushed commit, and staged and unstaged edits.
+# a history by three fictional authors, two linked worktrees, one unpushed commit, a stash, and staged and unstaged edits.
 # Code lines stay within 49 characters so that both side-by-side panes show them whole at 1270 px.
 #
 #   tools/demo/new-demo-repository.sh <parent-folder> [<remote-folder>]
@@ -238,6 +238,11 @@ commit "$mira" "$mira_mail" "$(at 2 4)" "Add the heat-wave rule"
 git -C "$heat" push -q -u origin feature/heat-wave
 edit "$heat/src/Orchard/IrrigationScheduler.cs" 's/    ISoilSensor soil,\n    ILogger log\)/    ISoilSensor soil,\n    IEveningQueue evening,\n    ILogger log)/; s/(    static readonly TimeSpan Max = Minutes\(25\);\n)/$1    static readonly TimeSpan Late = Minutes(8);\n/; s/(        log.Info\(\$"\{zone.Id\}: \{minutes:0\} min"\);\n)/$1        if (forecast.IsHot && zone.IsYoung)\n            evening.Add(zone.Id, Late);\n/'
 commit "$alex" "$alex_mail" "$(at 0 3)" "Water young trees twice on hot days"
+
+# An idea set aside on feature/heat-wave, so the stash row reads "1 from this branch".
+edit "$heat/src/Orchard/Zone.cs" 's/TreeAgeYears <= 3;/TreeAgeYears <= 4;/'
+GIT_COMMITTER_DATE="$(at 0 2)" GIT_AUTHOR_DATE="$(at 0 2)" \
+    git -C "$heat" stash push -q -m "Count four-year-old trees as young"
 
 # Uncommitted work in the heat-wave worktree: staged and unstaged.
 edit "$heat/src/Orchard/IrrigationScheduler.cs" 's/        if \(moisture >= Target\)\n            return null;\n\n        var deficit = Target - moisture;/        var target = TargetFor(forecast);\n        if (moisture >= target)\n            return null;\n\n        var deficit = target - moisture;/; s/(    static TimeSpan Minutes)/    static double TargetFor(Forecast forecast) =>\n        forecast.IsHot ? 0.36 : Target;\n\n$1/'

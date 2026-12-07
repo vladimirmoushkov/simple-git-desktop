@@ -9,7 +9,9 @@ The first cross-platform release, and the first under the name Simple Git Deskto
 - Packages for **Windows x64**, **macOS on Apple silicon** and **Linux x64**, each with the .NET runtime included.
 - Installers: a per-user **MSI** for Windows (no administrator rights), a drag-to-Applications **DMG** for macOS, and **.deb**, **.rpm** and **Arch Linux** packages. Portable `.zip` and `.tar.gz` packages remain available.
 - A compact title bar with **repository → worktree → branch** selectors. Each opens a searchable list with its actions on the rows: open, clone and initialize repositories; add, move, lock, unlock and delete worktrees; create, merge and delete branches.
-- A sync button that offers the next useful action (Fetch, Pull or Push) with the commit counts, and a status row with progress and **Cancel**.
+- A sync button that offers the next useful action (Fetch, Pull or Push) with the commit counts. Resting the pointer on it shows a card with the commits it will push and pull. A status row shows progress and **Cancel**.
+- Stashes: **Stash and switch** when you change branches with uncommitted changes, a stashes row under the file list that counts the stashes from the current branch, and a list where a stash shows its files and diffs with **Apply**, **Apply and delete** and **Delete**.
+- The Commit button names its branch, **Commit to feature/x**, on its own full-width row under the identity.
 - A drawn diff control: unified, side-by-side and stacked layouts, syntax colors, word-level marks, a whitespace toggle and linked scrolling on both axes. Large diffs scroll at full speed.
 - History search by commit ID or message, a file filter, comparison of a merge with any of its parents, undo of the newest commit, and squash of consecutive commits.
 - Per-repository remotes and sign-in: Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink with Pageant.
@@ -18,6 +20,8 @@ The first cross-platform release, and the first under the name Simple Git Deskto
 ### Changed
 
 - Every Git read runs off the UI thread, the latest request wins, and caches are bounded. Measured against R32 on the packaged build, the first History row arrives in 33 ms instead of 163 ms (median), and a refresh with a diff open takes 37 ms instead of 510 ms. See [docs/perf/FINAL.md](docs/perf/FINAL.md).
+- Dialogs open at once and load the data they need behind them, so New branch, New worktree and Delete worktree no longer wait for Git.
+- Pull is the sync verb only when the upstream has commits the branch lacks; a branch level with its upstream offers Fetch (R32 offered Pull for every branch with an upstream).
 - Settings now live in a `SimpleGitDesktop` folder. The first start imports older settings once, read-only: those of the pre-release builds, or on Windows R32's, so both versions can be installed side by side.
 
 ### Known issues

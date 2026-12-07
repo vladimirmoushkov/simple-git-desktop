@@ -51,7 +51,7 @@ case "$format" in
   deb)
     export DEBIAN_FRONTEND=noninteractive
     # Downloads from archive.ubuntu.com were cut off mid-file in this environment; let apt retry.
-    printf 'Acquire::Retries "5";\n' >/etc/apt/apt.conf.d/80-simplegit-test-retries
+    printf 'Acquire::Retries "5";\n' >/etc/apt/apt.conf.d/80-package-test-retries
     refresh() { apt-get update -qq; }
     installed_list() { dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' | sed -n 's/^ii *//p' | LC_ALL=C sort; }
     install_package() { apt-get install -y "$pkg"; }

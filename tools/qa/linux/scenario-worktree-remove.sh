@@ -65,28 +65,32 @@ check "WR-refuse: locked and dirty worktrees still listed, folders intact" "$bef
 git -C ~/twin/w worktree lock ../w-lk 2>/dev/null; echo dirty >>~/twin/w-dt/a.txt
 note "CLI on the twin: locked -> $(git -C ~/twin/w worktree remove ../w-lk 2>&1 | head -1); dirty -> $(git -C ~/twin/w worktree remove ../w-dt 2>&1 | head -1)"
 
-# --- Core's fallback: remove fails after the folder is deleted; entry released after ~1.5 s
+# --- Core's fallback: remove fails after the folder is deleted. A second worktree (w-moved) has its folder moved away
+# (not deleted on purpose): it must still be listed afterwards and keep its entry.
+moved_state() { echo "listed=$(git -C ~/wr/w worktree list --porcelain | grep -c '^worktree .*/w-moved$') entry=$(test -d ~/wr/w/.git/worktrees/w-moved && echo yes || echo no)"; }
 stopapp; export SETTINGS=/home/qa/s-fallback.json; rm -f "$SETTINGS"
-setup c; launch ~/wr/w; waitwin
+setup c moved; mkdir -p ~/away; mv ~/wr/w-moved ~/away/; launch ~/wr/w; waitwin
 delete_via_flyout w-c; shot wr-fallback-confirm
 chmod 555 ~/wr/w/.git/worktrees
 ( sleep 1.5; chmod 755 ~/wr/w/.git/worktrees ) &
 confirm_delete; sleep 4; shot wr-fallback-after
-note "fallback (released): CLI behaviour for comparison: see the unreleased case below"
-check "WR-fallback-list: worktree gone from git worktree list" "w refs/heads/main;" "$(names ~/wr/w)"
-check "WR-fallback-entry: .git/worktrees/w-c removed" "" "$(entries ~/wr/w)"
+check "WR-fallback-list: w-c gone from git worktree list" "" "$(git -C ~/wr/w worktree list --porcelain | grep '^worktree .*/w-c$')"
+check "WR-fallback-entry: .git/worktrees/w-c removed" "no" "$(test -d ~/wr/w/.git/worktrees/w-c && echo yes || echo no)"
+check "WR-fallback-prune: git worktree prune -v --dry-run mentions nothing about w-c" "" "$(git -C ~/wr/w worktree prune -v --dry-run 2>&1 | grep w-c)"
+note "fallback (released): prune dry-run says: $(git -C ~/wr/w worktree prune -v --dry-run 2>&1 | tr '\n' ' ')"
 checktrue "WR-fallback-folder: folder removed" test ! -e ~/wr/w-c
 check "WR-fallback-branch: branch c kept" "c" "$(git -C ~/wr/w branch --list c | tr -d ' *')"
+check "WR-fallback-moved: the moved-away worktree is still listed and keeps its entry" "listed=1 entry=yes" "$(moved_state)"
 
-# --- the same, never released: the app must report a failure, not success
+# --- the same, never released: success reported, the entry stays (stated limit), the moved worktree untouched
 stopapp; export SETTINGS=/home/qa/s-fallback2.json; rm -f "$SETTINGS"
-setup d; launch ~/wr/w; waitwin
+setup d moved; rm -rf ~/away; mkdir -p ~/away; mv ~/wr/w-moved ~/away/; launch ~/wr/w; waitwin
 delete_via_flyout w-d
 chmod 555 ~/wr/w/.git/worktrees
 confirm_delete; sleep 10; shot wr-fallback-unreleased
 note "unreleased: git worktree list now: $(names ~/wr/w); entries: $(entries ~/wr/w); folder $(test -e ~/wr/w-d && echo present || echo gone)"
 chmod 755 ~/wr/w/.git/worktrees
-cp -a ~/twin ~/twin2 2>/dev/null; chmod 555 ~/twin/w/.git/worktrees
-note "CLI on the twin with the same lock: $(git -C ~/twin/w worktree remove ../w-d 2>&1 | head -1)"
-chmod 755 ~/twin/w/.git/worktrees
+check "WR-unreleased-list: w-d gone from git worktree list" "" "$(git -C ~/wr/w worktree list --porcelain | grep '^worktree .*/w-d$')"
+check "WR-unreleased-entry: the w-d entry stays (stated limit)" "yes" "$(test -d ~/wr/w/.git/worktrees/w-d && echo yes || echo no)"
+check "WR-unreleased-moved: the moved-away worktree is still listed and keeps its entry" "listed=1 entry=yes" "$(moved_state)"
 checktrue "WR-alive: app running" appalive

@@ -325,7 +325,7 @@ internal static class ShotRunner
             stable = now == version && now > 0 ? stable + 1 : 0;
             version = now;
             return stable > 20;
-        }, 5_000);
+        }, 30_000); // the first grammar load can take several seconds on a busy machine; a shot without colors is wrong
     }
 
     private static void Pump(Func<bool> done, int timeoutMs)

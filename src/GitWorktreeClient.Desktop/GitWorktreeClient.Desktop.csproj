@@ -27,6 +27,13 @@
     <AvaloniaResource Include="Assets/**" />
     <None Include="Assets/Fonts/JetBrainsMono-OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
           Link="licenses/JetBrainsMono-OFL.txt" />
+    <!-- The project licence and the notices every package carries (THIRD-PARTY-NOTICES.md lists the components). -->
+    <None Include="../../LICENSE;../../NOTICE;../../THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" Link="licenses/%(Filename)%(Extension)" />
+    <!-- libgit2's licence (GPL-2.0 with the linking exception) from the native package LibGit2Sharp brings in. -->
+    <None Include="$(NuGetPackageRoot)libgit2sharp.nativebinaries/2.0.324/libgit2/libgit2.license.txt"
+          Condition="'$(NuGetPackageRoot)' != ''" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
+          Link="licenses/libgit2.license.txt" />
     <None Include="Bench/Run-PrivateDesktop.ps1" />
     <!-- The headless checks make their fixture with it when no repository is given (Shots/AreaRunner.cs); not published. -->
     <None Update="Shots/New-ChangesFixture.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />

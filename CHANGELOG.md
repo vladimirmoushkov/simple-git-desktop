@@ -1,0 +1,35 @@
+# Changelog
+
+## 0.33.0 — 2026-12-07
+
+The first cross-platform release. The Windows-only WPF client (R32) was ported to Avalonia 12, with its workflows moved into a UI-free library, and it now runs on Windows, macOS and Linux.
+
+### Added
+
+- Packages for **Windows x64**, **macOS on Apple silicon** and **Linux x64**, each with the .NET runtime included.
+- Installers: a per-user **MSI** for Windows (no administrator rights), a drag-to-Applications **DMG** for macOS, and **.deb**, **.rpm** and **Arch Linux** packages. Portable `.zip` and `.tar.gz` packages remain available.
+- A compact title bar with **repository → worktree → branch** selectors. Each opens a searchable list with its actions on the rows: open, clone and initialize repositories; add, move, lock, unlock and delete worktrees; create, merge and delete branches.
+- A sync button that offers the next useful action (Fetch, Pull or Push) with the commit counts, and a status row with progress and **Cancel**.
+- A drawn diff control: unified, side-by-side and stacked layouts, syntax colors, word-level marks, a whitespace toggle and linked scrolling on both axes. Large diffs scroll at full speed.
+- History search by commit ID or message, a file filter, comparison of a merge with any of its parents, undo of the newest commit, and squash of consecutive commits.
+- Per-repository remotes and sign-in: Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink with Pageant.
+- Light and dark themes, keyboard access, and tooltips and accessible names on every icon.
+
+### Changed
+
+- Every Git read runs off the UI thread, the latest request wins, and caches are bounded. Measured against R32 on the packaged build, the first History row arrives in 33 ms instead of 163 ms (median), and a refresh with a diff open takes 37 ms instead of 510 ms. See [docs/perf/FINAL.md](docs/perf/FINAL.md).
+- Settings now live in a new file. On Windows the first start imports R32's settings once, read-only, so both versions can be installed side by side.
+
+### Known issues
+
+- **macOS has not been run on a Mac.** The package is built and verified on Linux only.
+- Real HTTPS, SSH and security-key sign-in were tested only with simulated helpers.
+- The packages are not code-signed or notarized: SmartScreen and Gatekeeper ask before the first start (see [docs/INSTALL.md](docs/INSTALL.md)).
+- Memory use is higher than R32: about 276 MB once usable, and up to about 433 MB with the largest diffs open (R32: 126 MB).
+- A slow fetch that needs no sign-in can briefly show "Waiting for sign-in…".
+- If another program holds a file inside a worktree's Git entry for more than about two seconds while that worktree is deleted, the deletion reports success and leaves the entry behind. `git worktree prune` removes it.
+- On Linux the app is an X11 client; under Wayland it runs through Xwayland.
+
+## R32
+
+The last Windows-only release, built with WPF. Its source is the first commit of this repository (tag `r32-baseline`), and `src/GitWorktreeClient.App` keeps it as the Windows reference.

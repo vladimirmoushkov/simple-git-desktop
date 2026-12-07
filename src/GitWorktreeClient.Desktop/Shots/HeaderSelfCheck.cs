@@ -205,6 +205,9 @@ internal static class HeaderSelfCheck
 
         Measure(window, fixture);
 
+        // Switching branches with uncommitted changes: stash and switch, bring changes, Git's refusal, the reminder.
+        StashSelfCheck.Switching(window, Check);
+
         // Close while a write that must finish runs: refused now, closes itself afterwards (inconsistency 20).
         var guard = title.Actions!.CloseGuard;
         var push = shell.Operations.Start("Pushing main…", OperationOptions.UncancellableWrite);

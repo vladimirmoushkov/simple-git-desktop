@@ -92,7 +92,7 @@ image, notarization (both need an Apple Developer ID).
 
 ## Verification (0.33.0)
 
-Built from `GitWorktreeClient-0.33.0-osx-arm64.zip` (62,312,610 bytes, sha256 `bb61f331…6fde`, commit `24a769c`):
+Built from `GitWorktreeClient-0.33.0-osx-arm64.zip` (62,312,610 bytes, sha256 `bb61f331…6fde`, commit `7935f9f`):
 
 | Check | Result |
 | --- | --- |

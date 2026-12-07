@@ -39,12 +39,12 @@ first entry missed once at p95 (67 ms, 93 % load) in one series. The ten gaps:
 | Build | Source | Notes |
 | --- | --- | --- |
 | R32 | `artifacts\qa-fix-review\win-x64-r32` of the main checkout (hashes of `.exe`/`.dll` match `BASELINE-R32.md`) | WPF, probe `tools/GitWorktreeClient.WpfProbe` |
-| before | starting commit `55aead2` | packaging configuration: self-contained, `PublishReadyToRun` + `PublishReadyToRunComposite`, not trimmed (`packaging/build.ps1`) |
-| base | `55aead2` + the trace extension (`ab5bb81`) | same; "before" with commit times |
+| before | starting commit `b63e7b7` | packaging configuration: self-contained, `PublishReadyToRun` + `PublishReadyToRunComposite`, not trimmed (`packaging/build.ps1`) |
+| base | `b63e7b7` + the trace extension (`44b4229`) | same; "before" with commit times |
 | base-fix | `base` + the one-line `Presented` fix (gap 6) | the refresh scenario cannot run without it |
-| v2 | `cca7d89` | large-diff series |
-| v3 | `01abcef` (v2 + `Presented` fix + memory trace field) | search, startup, History, tabs, file selection, refresh |
-| v4 | `09afb2d` (v3 + status threshold 100 ms) | refresh; differs from v3 only in the status route choice |
+| v2 | `7ac725a` | large-diff series |
+| v3 | `b4872ba` (v2 + `Presented` fix + memory trace field) | search, startup, History, tabs, file selection, refresh |
+| v4 | `7d1ac01` (v3 + status threshold 100 ms) | refresh; differs from v3 only in the status route choice |
 
 ## Method
 

@@ -1,7 +1,7 @@
 # Packaging
 
 Release packages of Git Worktree Client for Windows x64, Linux x64 and macOS on Apple silicon, built from one
-command. Everything here was produced and tested on 2026-12-06 from commit `13ea7da` (branch `packaging`) on a
+command. Everything here was produced and tested on 2026-12-06 from commit `308d441` (branch `packaging`) on a
 Windows 11 host (build 26300) with the .NET SDK 10.0.404 and Docker Desktop (Linux containers). No Mac was available.
 
 ## Build
@@ -90,18 +90,18 @@ SHA256SUMS lists every package and installer in the version folder.
 | `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | 65.5 MB | 244 | 164.7 MB | `fc82f24cc8bf8a76c6c509ea56fee9bf6ac1b7c53233723565d3548663331256` |
 | `GitWorktreeClient-0.33.0-osx-arm64.zip` | 59.4 MB | 449 entries | 176.9 MB | `bb61f3311b3cf4b4109fc115343e5a73ea783fb7350c98c366dd64638a4f6fde` |
 
-Release packages, built from commit `24a769c` into `artifacts/packages/0.33.0/`. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
+Release packages, built from commit `7935f9f` into `artifacts/packages/0.33.0/`. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
 
 Earlier builds of 0.33.0 that QA tested are kept beside them for comparison:
 
 | Folder | Commit | Tested in |
 | --- | --- | --- |
-| `artifacts/packages/0.33.0-first-qa/` | `853de78` | QA first round (full matrix) |
-| `artifacts/packages/0.33.0-recheck/` | `cc72c4e` | QA re-check (every defect, full regression pass) |
-| `artifacts/packages/0.33.0-confirmed/` | `389c8d9` | QA confirmation run (short list) |
-| `artifacts/packages/0.33.0-delta/` | `7f6acc9` | QA delta check (short list) |
-| `artifacts/packages/0.33.0-final-check/` | `ba0c506` | QA final check (short list) |
-| `artifacts/packages/0.33.0/` | `24a769c` | QA release check (short list); the release |
+| `artifacts/packages/0.33.0-first-qa/` | `b6cb391` | QA first round (full matrix) |
+| `artifacts/packages/0.33.0-recheck/` | `9ed8581` | QA re-check (every defect, full regression pass) |
+| `artifacts/packages/0.33.0-confirmed/` | `3fabaf0` | QA confirmation run (short list) |
+| `artifacts/packages/0.33.0-delta/` | `de37dc0` | QA delta check (short list) |
+| `artifacts/packages/0.33.0-final-check/` | `c286209` | QA final check (short list) |
+| `artifacts/packages/0.33.0/` | `7935f9f` | QA release check (short list); the release |
 
 The application changed between these builds only by the fixes each QA round asked for; the full matrix ran on the
 first two, and each later round re-ran the smoke test, the self-check and the checks its fixes touch.
@@ -234,11 +234,11 @@ with only the README's runtime packages plus test tools, then `install.sh`/`unin
 
 ### Record
 
-The release packages (commit `24a769c`) were tested by the QA runs, not by this record: the smoke tests, self-check
+The release packages (commit `7935f9f`) were tested by the QA runs, not by this record: the smoke tests, self-check
 loops and every workflow result for them are in the QA reports linked above. The record below is the packaging
 work's own test of an earlier build with the same packaging and publish configuration.
 
-Packages from commit `13ea7da` unless noted (the test scripts got better failure output afterwards; the packages did not change). "Pre-commit build" is the same application code and configuration built
+Packages from commit `308d441` unless noted (the test scripts got better failure output afterwards; the packages did not change). "Pre-commit build" is the same application code and configuration built
 an hour earlier from the uncommitted packaging tree (different archive hashes, `.desktop` `Version=1.5`).
 
 **Windows 11 Pro build 26300 (x64), Git 2.46.2.windows.1**, `smoke-windows.ps1` on the final zip:
@@ -246,7 +246,7 @@ an hour earlier from the uncommitted packaging tree (different archive hashes, `
 | Step | Run 1 | Run 2 |
 | --- | --- | --- |
 | package and 234 file hashes against the manifest, no extra files | pass | pass |
-| version resources (`Git Worktree Client`, 0.33.0.0, `0.33.0+13ea7da…`) and icon | pass | pass |
+| version resources (`Git Worktree Client`, 0.33.0.0, `0.33.0+308d441…`) and icon | pass | pass |
 | `--selfcheck --area all` | **fail**: shell "shortcuts are suspended behind a dialog" (header, changes, settings pass) | pass (72 s) |
 | `--shots --area shell` | pass, 108 PNG | pass, 108 PNG |
 | `cold-launch` on a private desktop, `GWC_COMPOSITION=redirection` | pass | pass |

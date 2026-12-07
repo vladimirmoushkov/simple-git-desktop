@@ -5,7 +5,7 @@ Scope: `src/GitWorktreeClient.Core` (Git layer shared by the R32 WPF client and 
 ## Conditions that apply to every number
 
 - Windows 11 Pro 10.0.26300, 12th Gen Intel Core, 20 logical processors, .NET 10.0.15, Git for Windows 2.46.2. The machine was saturated by unrelated jobs during the whole session (whole-machine CPU 84–100 %, recorded per sample in the "Load %" column). Absolute numbers are therefore pessimistic and noisy; only the **interleaved** comparisons count: within every iteration all strategies of one operation run back to back in a rotated order, so a load change hits all of them alike.
-- "R32" is Core as of commit 327aa91 (the R32 baseline), compiled from Git history under another assembly name and loaded into the same process; "current" is this branch. Both read the same repositories in the same process.
+- "R32" is Core as of commit da97bb0 (the R32 baseline), compiled from Git history under another assembly name and loaded into the same process; "current" is this branch. Both read the same repositories in the same process.
 - n = 20 samples per series after one warm-up call (reported as "First ms", which includes starting helpers and opening handles). p95 is nearest-rank (the sample at rank ⌈0.95 n⌉). "Best" is the minimum, the closest estimate of unloaded behaviour.
 - Repositories: `ref` = C:\dev\reference-repo (1,160 tracked files, 6 commits, read-only), `medium` and `large` = `gwc-bench` fixtures (5,000 / 100,000 tracked paths, 20,000 / 1,000,000 commits). Every operation is read-only.
 - "Same result" compares each series with the first one of its operation (for patches the first is Git's own `git diff` output). A "NO" on an R32 row means R32 returned something different from Git.
@@ -22,7 +22,7 @@ artifacts/build/core/bin/GitWorktreeClient.CoreBench/release/gwc-corebench.exe c
 
 ## Results: Windows, before (R32) and after, interleaved
 
-Measured at commit 3cdb5d1 (the later 9414803 only changes how UTC dates are printed for Git versions other than 2.46). Summary of medians (p95 in parentheses), R32 → current, same process, interleaved:
+Measured at commit 6ab979d (the later 5579815 only changes how UTC dates are printed for Git versions other than 2.46). Summary of medians (p95 in parentheses), R32 → current, same process, interleaved:
 
 | Operation | ref (1,160 paths) | medium (5,000 paths) | large (100,000 paths) |
 | --- | --- | --- | --- |

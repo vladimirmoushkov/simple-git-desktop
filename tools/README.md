@@ -18,7 +18,7 @@ The runner finds the probe at `artifacts/build/bench/bin/GitWorktreeClient.WpfPr
 
 ## Core micro-benchmark (`gwc-corebench`)
 
-`GitWorktreeClient.CoreBench` times `GitWorktreeClient.Core` operations in-process, R32's Core (compiled from commit 327aa91 under the name `GitWorktreeClient.Core.Baseline` by `Baseline/*.csproj`, which runs `git archive` at build time) against the current Core, interleaved round by round. Results and method: `docs/perf/CORE.md`.
+`GitWorktreeClient.CoreBench` times `GitWorktreeClient.Core` operations in-process, R32's Core (compiled from commit da97bb0 under the name `GitWorktreeClient.Core.Baseline` by `Baseline/*.csproj`, which runs `git archive` at build time) against the current Core, interleaved round by round. Results and method: `docs/perf/CORE.md`.
 
 ```powershell
 dotnet build tools/GitWorktreeClient.CoreBench -c Release --artifacts-path artifacts/build/core

@@ -105,7 +105,7 @@ public sealed partial class HeaderActions
         }), null, TimeSpan.FromMilliseconds(250), TimeSpan.FromMilliseconds(250));
         try
         {
-            // Core runs every saved mode itself (an executable SSH client on every OS since main 116359b).
+            // Core runs every saved mode itself (an executable SSH client on every OS since main bc3d7f0).
             var location = await git.CloneAsync(url, destination, progress, operation.Token, authentication).ConfigureAwait(true);
             if (authentication is { Kind: not GitAuthenticationKind.GitDefaults })
             {

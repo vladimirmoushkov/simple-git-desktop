@@ -13,7 +13,7 @@ param(
     [string] $Settings,
     [int] $TimeoutMinutes = 90,
     [int] $HoldAfterExit = 5,
-    # Folder (under the work folder) holding the extracted package: pkg (first round), pkg2 (re-check build) pkg3 (final build) pkg4 (release build 5b61ed01) pkg5 (release build ba0c506) or pkg6 (shipping build 24a769c).
+    # Folder (under the work folder) holding the extracted package: pkg (first round), pkg2 (re-check build) pkg3 (final build) pkg4 (release build 5b61ed01) pkg5 (release build c286209) or pkg6 (shipping build 7935f9f).
     [string] $Package = 'pkg6'
 )
 $session = Join-Path $WorkDir "sessions\$Name"

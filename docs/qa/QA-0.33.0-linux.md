@@ -1,24 +1,24 @@
 # QA 0.33.0: Linux package
 
-## Release packages 24a769c (the packages that ship), 2026-12-07
+## Release packages 7935f9f (the packages that ship), 2026-12-07
 
 **Which results come from which package.**
 
 | Round | Linux package | Commit | What ran on it |
 | --- | --- | --- | --- |
-| First round | `e16acf2f…` | `853de78` | full matrix (rows 1–93) |
-| Re-check | `22746e68…` | `cc72c4e` | every first-round defect with its original steps; full regression (two runs per scenario) |
-| Confirmation | `b1f878ae…` | `389c8d9` | the confirmation list |
-| Delta | `a460d05e…` | `7f6acc9` | the delta list (worktree removal, self-check ×5, scale fit, macOS) |
-| Final check | `eaf1ea26…` | `ba0c506` | the final-check list (N5, N6, worktree removal, self-check ×5, macOS) |
-| **Release (this section)** | **`fc82f24c…`** | **`24a769c`** | **only the list below** |
+| First round | `e16acf2f…` | `b6cb391` | full matrix (rows 1–93) |
+| Re-check | `22746e68…` | `9ed8581` | every first-round defect with its original steps; full regression (two runs per scenario) |
+| Confirmation | `b1f878ae…` | `3fabaf0` | the confirmation list |
+| Delta | `a460d05e…` | `de37dc0` | the delta list (worktree removal, self-check ×5, scale fit, macOS) |
+| Final check | `eaf1ea26…` | `c286209` | the final-check list (N5, N6, worktree removal, self-check ×5, macOS) |
+| **Release (this section)** | **`fc82f24c…`** | **`7935f9f`** | **only the list below** |
 
 | | |
 | --- | --- |
-| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `fc82f24cc8bf8a76c6c509ea56fee9bf6ac1b7c53233723565d3548663331256` (matches `SHA256SUMS` and the manifest; manifest commit `24a769c8ae2ff8e636d9e304bb3b8d041965152a`, `commitDirty: false`; re-checked in every container) |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `fc82f24cc8bf8a76c6c509ea56fee9bf6ac1b7c53233723565d3548663331256` (matches `SHA256SUMS` and the manifest; manifest commit `7935f9f0fb5567192369dacc80164fc4cc610a7a`, `commitDirty: false`; re-checked in every container) |
 | macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `bb61f3311b3cf4b4109fc115343e5a73ea783fb7350c98c366dd64638a4f6fde` |
 | Change since `eaf1ea26…` | N7: flyout rows share the width left by the row actions (longest text trims first); header self-check "a long worktree name trims before the row actions" |
-| Worktree | `C:\dev\gwc-wt\qa` fast-forwarded to `main` (`24a769c`) |
+| Worktree | `C:\dev\gwc-wt\qa` fast-forwarded to `main` (`7935f9f`) |
 | Evidence | `artifacts/qa/linux/ship/` |
 
 | # | Check | Result | Evidence (`ship/`) |
@@ -40,25 +40,25 @@ findings on this package.
 
 ---
 
-## Final check (release package ba0c506), 2026-12-07
+## Final check (release package c286209), 2026-12-07
 
 **Which results come from which package.**
 
 | Round | Linux package | Commit | What ran on it |
 | --- | --- | --- | --- |
-| First round | `e16acf2f…` | `853de78` | full matrix (rows 1–93) |
-| Re-check | `22746e68…` | `cc72c4e` | every first-round defect with its original steps; full regression (two runs per scenario) |
-| Confirmation | `b1f878ae…` | `389c8d9` | the confirmation list |
-| Delta | `a460d05e…` | `7f6acc9` | the delta list (worktree removal, self-check ×5, scale fit, macOS) |
-| **Final (this section)** | **`eaf1ea26…`** | **`ba0c506`** | **only the list below** |
+| First round | `e16acf2f…` | `b6cb391` | full matrix (rows 1–93) |
+| Re-check | `22746e68…` | `9ed8581` | every first-round defect with its original steps; full regression (two runs per scenario) |
+| Confirmation | `b1f878ae…` | `3fabaf0` | the confirmation list |
+| Delta | `a460d05e…` | `de37dc0` | the delta list (worktree removal, self-check ×5, scale fit, macOS) |
+| **Final (this section)** | **`eaf1ea26…`** | **`c286209`** | **only the list below** |
 
 | | |
 | --- | --- |
-| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `eaf1ea26db3c6ac1c00d57edc01c23a54cab92c0398d1ec89b598ac1bbd94cde` (matches `SHA256SUMS` and the manifest; manifest commit `ba0c5065705029d6590619e2d3d1eeef39297b82`, `commitDirty: false`; re-checked in every container) |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `eaf1ea26db3c6ac1c00d57edc01c23a54cab92c0398d1ec89b598ac1bbd94cde` (matches `SHA256SUMS` and the manifest; manifest commit `c286209bb50c634a38602ffbbb605e8124d367f8`, `commitDirty: false`; re-checked in every container) |
 | macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `dc85348b34188d938e7b3d97e014322b9d9d7076d38ad7397eb737052c06a864` |
 | Changes since `a460d05e…` | N6: the removal fallback deletes the worktree's own entry folder (retries ~2 s) instead of running `git worktree prune`; N5: message dialogs wrap, the uncommitted-changes message puts the path on its own line |
 | Evidence | `artifacts/qa/linux/release/` |
-| Branch note | `qa/0.33.0` (with the Windows QA commits `4371d14`, `69d2a2f`) and `main` (`ba0c506`) have diverged, so `git merge --ff-only main` was not possible and nothing was merged; `packaging/`, `tools/qa/linux/` and the fixture script are identical on both, and the package under test was built from `ba0c506` |
+| Branch note | `qa/0.33.0` (with the Windows QA commits `19a31b8`, `942bb1e`) and `main` (`c286209`) have diverged, so `git merge --ff-only main` was not possible and nothing was merged; `packaging/`, `tools/qa/linux/` and the fixture script are identical on both, and the package under test was built from `c286209` |
 
 | # | Check | Result | Evidence (`release/`) |
 | --- | --- | --- | --- |
@@ -88,14 +88,14 @@ Earlier rounds used short worktree names, so this is probably not new in this bu
 
 ## Delta check (release package), 2026-12-07
 
-**Which results come from which package.** First round: `e16acf2f…` (commit `853de78`), full matrix. Re-check:
-`22746e68…` (`cc72c4e`), every defect with its original steps and the full regression. Confirmation: `b1f878ae…`
-(`389c8d9`), the confirmation list below. Delta (this section): `a460d05e…` (`7f6acc9`), only the list in this
+**Which results come from which package.** First round: `e16acf2f…` (commit `b6cb391`), full matrix. Re-check:
+`22746e68…` (`9ed8581`), every defect with its original steps and the full regression. Confirmation: `b1f878ae…`
+(`3fabaf0`), the confirmation list below. Delta (this section): `a460d05e…` (`de37dc0`), only the list in this
 section. Nothing else was re-run on the release package.
 
 | | |
 | --- | --- |
-| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `a460d05e3d87bfe0c3c8355519a4f1c85105acf246537916403b0f499a36c970` (matches `SHA256SUMS` and the manifest; manifest commit `7f6acc9fd2aef9682e5711a95104baf82c61054a`, `commitDirty: false`; re-checked in every container) |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `a460d05e3d87bfe0c3c8355519a4f1c85105acf246537916403b0f499a36c970` (matches `SHA256SUMS` and the manifest; manifest commit `de37dc06fc8c1b29d224078cea8f23badfd1e562`, `commitDirty: false`; re-checked in every container) |
 | macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `9339ab712eddb9aac57df7cb64515478e1098cef20e6adca00714c69a42e523b` |
 | Change since `b1f878ae…` | Core's worktree removal: if `git worktree remove` fails after deleting the folder, prune with retries and report success once Git no longer lists the worktree |
 | Evidence | `artifacts/qa/linux/delta/` |
@@ -143,7 +143,7 @@ scenario twice, large fixture, Settings, launchers, AT-SPI, authentication modes
 
 | | |
 | --- | --- |
-| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `b1f878aebc6e5dba1edaf5de84749d1981ead8cc65bbfbd9e4a3a2356febb9a0` (matches `SHA256SUMS` and the manifest; manifest commit `389c8d916ef9fa1544207c8470a80a3415623f77`, `commitDirty: false`; re-checked in every container) |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `b1f878aebc6e5dba1edaf5de84749d1981ead8cc65bbfbd9e4a3a2356febb9a0` (matches `SHA256SUMS` and the manifest; manifest commit `3fabaf0ba8ce02d0aeac89f1694313d0d6a14c40`, `commitDirty: false`; re-checked in every container) |
 | macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `43cd75af7e8d120ee85defc07adf53056ac2eb1913c2b59f684443dfcd24b16e` |
 | Set-up | as before: Ubuntu 24.04.5 / Debian 12 / Fedora 42; real input on Xvfb 1920×1080 + openbox (system frame, `GWC_LINUX_CSD` unset); host under heavy load |
 | Evidence | `artifacts/qa/linux/final/` |
@@ -185,11 +185,11 @@ remote…"); nothing asks for a sign-in. Evidence: `final/interactive/m-fc1.png`
 
 ---
 
-## Re-check (second round, 2026-12-06/07): rebuilt packages from `cc72c4e`
+## Re-check (second round, 2026-12-06/07): rebuilt packages from `9ed8581`
 
 | | |
 | --- | --- |
-| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, 68,641,457 bytes, SHA-256 `22746e68caf3b02d803184b643d20d8bef9d6cd5ea03316f08b53e4ba5936e9d` (matches `SHA256SUMS` and the manifest; manifest commit `cc72c4efa930269d1b932eced4a400afdbcb9863`, `commitDirty: false`; re-checked in every container) |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, 68,641,457 bytes, SHA-256 `22746e68caf3b02d803184b643d20d8bef9d6cd5ea03316f08b53e4ba5936e9d` (matches `SHA256SUMS` and the manifest; manifest commit `9ed85810d5d789b53004ffe23989d9437cdd838c`, `commitDirty: false`; re-checked in every container) |
 | macOS package (static only) | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `e236690f53d7b19a3dc42aeb5346b7765998f86b81bf3bfc18df8f0e079733cc` |
 | Same set-up as the first round | Ubuntu 24.04.5 / Debian 12 / Fedora 42 images; Xvfb 21.1.12 + openbox 3.6.1 for real input; weston 13 headless + Xwayland 23.2.6 for start-up only. The host was under heavy load |
 | Evidence | `artifacts/qa/linux/r2/` (git-ignored); scripts `tools/qa/linux/` (new: `run-round.ps1`, `scenario-large.sh`) |
@@ -322,7 +322,7 @@ Info.plist and CodeResources; 213 resource files hashed, 19 nested Mach-O files 
 
 ---
 
-# First round (package `e16acf2f…`, commit `853de78`)
+# First round (package `e16acf2f…`, commit `b6cb391`)
 
 Independent QA of the packaged Linux build, run on 2026-12-06 in Docker containers on a Windows 11 host
 (Docker Desktop 29.8.0, Linux containers, WSL 2 kernel 6.18, VM with 8 CPUs, no GPU). The host was also running
@@ -334,7 +334,7 @@ mounted from the user's home, `.ssh` or private repositories; no window appeared
 | | |
 | --- | --- |
 | Package | `GitWorktreeClient-0.33.0-linux-x64.tar.gz`, 68,573,403 bytes, 244 files |
-| SHA-256 | `e16acf2f57a861f75108411a30d16c788fffa8d3f212a6427c310f4bcd05db13`: matches `SHA256SUMS` and the manifest; manifest commit `853de78694abc84c835bbc6d2547235aef5a471c`, `commitDirty: false`. Every container re-checked the hash before unpacking |
+| SHA-256 | `e16acf2f57a861f75108411a30d16c788fffa8d3f212a6427c310f4bcd05db13`: matches `SHA256SUMS` and the manifest; manifest commit `b6cb391ed0f62dd57b0f209a7e8046c40e79e4c3`, `commitDirty: false`. Every container re-checked the hash before unpacking |
 | macOS package (static only) | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `3c3a0551…da46`: matches `SHA256SUMS` and the manifest |
 | Evidence | `artifacts/qa/linux/` (git-ignored); paths below are relative to it |
 | Scripts | `tools/qa/linux/` (images, session set-up, scenarios, servers) |

@@ -119,7 +119,7 @@ the same bytes.
 - `GitWorktreeClient-0.33.0-win-x64.msi`: 56,852,480 bytes (54.2 MB, against 67.2 MB for the zip),
   SHA-256 `09e310f950e88a96f67a215cbe5114b02e2adf75cac07fc90af55cad7c33c017`, product code
   `{C7933779-B9CA-524E-BED1-F6234D99D7E1}`, package code `{8A6F0EC6-E318-563A-83AA-81D830AC7A77}`, installer sources
-  at commit `4df5fc5`.
+  at commit `79109b6`.
 - Reproducible: the same bytes from this worktree (LF files) and from a fresh clone of the branch (CRLF checkout,
   extensions downloaded again and matched to the pinned hashes), and from two earlier builds into different folders.
 - `-TestVersion 0.33.1` gives `GitWorktreeClient-0.33.1-win-x64-test.msi` with its own product code and the same

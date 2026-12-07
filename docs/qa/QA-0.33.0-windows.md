@@ -4,28 +4,28 @@ Which package each section tested:
 
 | Section | Package SHA-256 | Commit |
 | --- | --- | --- |
-| Release package 24a769c (ships) | `d8ba9c663562ef329f95523d464613a719ed61a2cb7f366e23e8577a2f7848fe` | `24a769c` |
-| Final check (earlier release build, superseded) | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` | `ba0c506` |
-| Delta check (earlier release build, superseded) | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` | `7f6acc9` |
-| Confirmation run | `245c41124ca042ec90e7d28c00149503c36800eb0c46f1404a0fa8db69eb382e` | `389c8d9` |
-| Re-check (D1–D13, regression pass) | `15cb2db5c08be48669663e3509a22cbbf7340dbeae48cbef6fd25b347b6ace9b` | `cc72c4e` |
-| First round (full matrix) | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` | `853de78` |
+| Release package 7935f9f (ships) | `d8ba9c663562ef329f95523d464613a719ed61a2cb7f366e23e8577a2f7848fe` | `7935f9f` |
+| Final check (earlier release build, superseded) | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` | `c286209` |
+| Delta check (earlier release build, superseded) | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` | `de37dc0` |
+| Confirmation run | `245c41124ca042ec90e7d28c00149503c36800eb0c46f1404a0fa8db69eb382e` | `3fabaf0` |
+| Re-check (D1–D13, regression pass) | `15cb2db5c08be48669663e3509a22cbbf7340dbeae48cbef6fd25b347b6ace9b` | `9ed8581` |
+| First round (full matrix) | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` | `b6cb391` |
 
 Each result below belongs only to the package of its section.
 
-## Release package 24a769c
+## Release package 7935f9f
 
 | Item | Value |
 | --- | --- |
 | Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,498,616 bytes |
 | SHA-256 tested | `d8ba9c663562ef329f95523d464613a719ed61a2cb7f366e23e8577a2f7848fe` (= `SHA256SUMS` and manifest; 234 files match; unpacked into the QA work folder `pkg6`) |
-| Built from | commit `24a769c` (`24a769c8ae2ff8e636d9e304bb3b8d041965152a`, main); `qa/0.33.0` fast-forwarded to it |
+| Built from | commit `7935f9f` (`7935f9f0fb5567192369dacc80164fc4cc610a7a`, main); `qa/0.33.0` fast-forwarded to it |
 | Scope | only the list below (the flyout row change); same environment and rules as before; disposable repository `<work>\repos6\flyout` with worktrees `w-dirty-worktree-with-a-long-name` (branch `dirty`, one uncommitted edit), a 60-character worktree on a 40-character branch (`feature/kkk…`), `wt-a`, `wt-b`, a 70-character branch `release/long-branch-name-…`, and a 71-character repository alias |
 | Evidence | `artifacts/qa/windows/r6/` |
 
 | Check | Result | Method | Details |
 | --- | --- | --- | --- |
-| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+24a769c…`; self-check inside 203 s; `cold-launch` usable 1,549 ms (`r6/smoke.log`) |
+| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+7935f9f…`; self-check inside 203 s; `cold-launch` usable 1,549 ms (`r6/smoke.log`) |
 | `--selfcheck --area all` × 2 | passed 2 of 2 | C | 163 s, 148 s; every area exit 0; "a long worktree name trims before the row actions" passed in both |
 | Worktree flyout, highlight moved with the arrows onto each row, light, 150 % | passed | A | highlighted `w-dirty-…` row: name "w-dirty-worktree-with-a-long-…", branch "dir…", both end at or before the row actions' left edge (UIA: texts end ≤ 1496 px, actions start at 1496 px); 60-character row: "worktree-abcde…" and "feature/kkkkkkk…" end at 1292/1496 px; no text under Lock/Move/Delete; short rows (`main`, `wt-a`, `wt-b`) unchanged; second line (path) trims at the start; tooltip = full path (`r6/flyout/wt-flyout-light-*.png`) |
 | Same, dark, 150 % | passed | A | same layout (`wt-flyout-dark-*.png`) |
@@ -42,20 +42,20 @@ Each result below belongs only to the package of its section.
 
 ---
 
-## Final check (release package ba0c506)
+## Final check (release package c286209)
 
 | Item | Value |
 | --- | --- |
 | Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,495,429 bytes |
 | SHA-256 tested | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` (= `SHA256SUMS` and manifest; 234 files match; unpacked into the QA work folder `pkg5`) |
-| Built from | commit `ba0c506` (`ba0c5065705029d6590619e2d3d1eeef39297b82`, main) |
+| Built from | commit `c286209` (`c286209bb50c634a38602ffbbb605e8124d367f8`, main) |
 | Scope | only the list below; same environment and rules as before (private desktop at 150 %, `GWC_COMPOSITION=redirection`, `GWC_RENDER=software` for screenshots, private Git configuration); fresh disposable repository `<work>\repos5\wtdel` with one worktree, `missing-1`, whose folder was moved away before the test (Missing); heavy background load |
-| Branch note | `git merge --ff-only main` was refused because this branch had one commit (69d2a2f, N3) after the merge base; main changes nothing under `docs/qa`, `tools/qa`, `packaging` or the test scripts, so the work continued on `qa/0.33.0` without merging or rebasing |
+| Branch note | `git merge --ff-only main` was refused because this branch had one commit (942bb1e, N3) after the merge base; main changes nothing under `docs/qa`, `tools/qa`, `packaging` or the test scripts, so the work continued on `qa/0.33.0` without merging or rebasing |
 | Evidence | `artifacts/qa/windows/r5/` |
 
 | Check | Result | Method | Details |
 | --- | --- | --- | --- |
-| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+ba0c506…`; self-check inside 166 s; `cold-launch` usable 1,990 ms (`r5/smoke.log`) |
+| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+c286209…`; self-check inside 166 s; `cold-launch` usable 1,990 ms (`r5/smoke.log`) |
 | `--selfcheck --area all` × 2 | passed 2 of 2 | C | 195 s, 186 s, every area exit 0 |
 | Delete the open worktree, `.git\worktrees\<name>\HEAD` held exactly 1.0 s, 6 runs | passed 6 of 6 | A+D | each: "Deleted worktree hold-N", `main` opened, not listed, `.git\worktrees\hold-N` gone, folder gone; `git worktree prune --dry-run` lists nothing for hold-N (its only line is the deliberately Missing `missing-1`) (`r5/wtdel/hold-1s.json`) |
 | Delete the open worktree, HEAD held 10 s, 2 runs | passed 2 of 2 (stated limit) | A+D | row "Deleting worktree…", then "Deleted worktree long-N" about 4–9 s after the click while the handle was still open; no error; `main` opened; not listed; the entry `.git\worktrees\long-N` stays, `prune --dry-run` says "Removing worktrees/long-N: gitdir file does not exist". long-1's entry also survived long-2's delete (no prune any more). A later manual `git worktree prune` removed both; `prune --dry-run` empty afterwards (`r5/wtdel/hold-10s.json`) |
@@ -66,11 +66,11 @@ Each result below belongs only to the package of its section.
 | Error Details dialog (new worktree in an invalid folder) | passed | A | the `fatal:` headline wraps over three lines; the raw "Details" block shows Git's output one line per Git line with a horizontal scrollbar (as in earlier builds) (`r5/dialogs/error-details-dark.png`) |
 
 The Missing-worktree observation for `5b61ed01…` is N3 in the delta-check section below: there the 10 s held-file
-runs removed the Missing worktree's entry (2 of 2); on `ba0c506` it survived every run.
+runs removed the Missing worktree's entry (2 of 2); on `c286209` it survived every run.
 
-**N2 final result:** fixed on `ba0c506` for the short hold (6 of 6 clean at 1.0 s, against 4 of 6 with a leftover entry
+**N2 final result:** fixed on `c286209` for the short hold (6 of 6 clean at 1.0 s, against 4 of 6 with a leftover entry
 on `5b61ed01…`). With a 10 s hold the entry still stays until Git prunes it, which is the stated limit of the fix; the
-app reports success and Git no longer lists the worktree. **N3:** fixed on `ba0c506` (the Missing worktree kept its
+app reports success and Git no longer lists the worktree. **N3:** fixed on `c286209` (the Missing worktree kept its
 entry in 15 of 15 runs).
 
 ## Delta check (earlier release build 5b61ed01, superseded)
@@ -79,13 +79,13 @@ entry in 15 of 15 runs).
 | --- | --- |
 | Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,496,079 bytes |
 | SHA-256 tested | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` (= `SHA256SUMS` and manifest; 234 files match; unpacked into the QA work folder `pkg4`) |
-| Built from | commit `7f6acc9` (`7f6acc9fd2aef9682e5711a95104baf82c61054a`, main) |
+| Built from | commit `de37dc0` (`de37dc06fc8c1b29d224078cea8f23badfd1e562`, main) |
 | Scope | only the list below; same environment and rules as before; fresh disposable repositories `<work>\repos4`; heavy background load |
 | Evidence | `artifacts/qa/windows/r4/` |
 
 | Check | Result | Method | Details |
 | --- | --- | --- | --- |
-| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+7f6acc9…`; self-check inside 299 s; `cold-launch` usable 1,765 ms (`r4/smoke.log`) |
+| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+de37dc0…`; self-check inside 299 s; `cold-launch` usable 1,765 ms (`r4/smoke.log`) |
 | `--selfcheck --area all` × 2 | passed 2 of 2 | C | 271 s, 169 s, every area exit 0 |
 | Delete the open worktree, 10 runs (no file held) | passed 10 of 10 | A+D | each `wt-N` opened through the flyout, History and back, Delete, confirm: "Deleted worktree wt-N", the app opens `main`, not in `git worktree list --porcelain`, admin folder and folder gone, `git worktree prune --dry-run` empty (`r4/wtdel/open-delete.json`) |
 | Delete the open worktree with `.git\worktrees\<name>\HEAD` held about 1 s | **failed** in 4 of 6 runs (see N2) | A+D | first 3 runs (`hold-1..3`): my status polling made the hold about 2 s; "Deleted worktree hold-N", `main` opened, not listed, folder gone, **but `.git/worktrees/hold-N` left behind** and `prune --dry-run` reports "Removing worktrees/hold-N: gitdir file does not exist" (3 of 3). Then 3 runs with an exact 1.0 s hold (`hold-4..6`): 2 clean, 1 with the same leftover (`hold-5`). Leftovers of hold-1…3 disappeared during later deletions; hold-5's survived the next deletion (`r4/wtdel/hold-1s*.json`) |
@@ -139,14 +139,14 @@ no longer a working checkout when it comes back). Reproduced 2 of 2 on `5b61ed01
 | --- | --- |
 | Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,484,936 bytes |
 | SHA-256 tested | `245c41124ca042ec90e7d28c00149503c36800eb0c46f1404a0fa8db69eb382e` (= `SHA256SUMS` and manifest; 234 files match, unpacked into the QA work folder `pkg3`, not next to the zip) |
-| Built from | commit `389c8d9` (`389c8d916ef9fa1544207c8470a80a3415623f77`, main) |
+| Built from | commit `3fabaf0` (`3fabaf0ba8ce02d0aeac89f1694313d0d6a14c40`, main) |
 | Scope | **Only the list below ran on this final package.** The full re-check (D1–D13, oddities, regression pass) ran on the previous build `15cb2db5…` and is reported in the next section; the first round below that. |
 | Environment | as before (Windows 11 Pro 26300, Git 2.46.2, private desktop at 150 %, `GWC_COMPOSITION=redirection`, `GWC_RENDER=software` for screenshot sessions, private Git configuration and settings, fresh repositories `<work>\repos3`); heavy background load |
 | Evidence | `artifacts/qa/windows/r3/` |
 
 | Check | Result | Method | Details |
 | --- | --- | --- | --- |
-| `smoke-windows.ps1` on the final zip | passed | C | 6 of 6: hash, 234 files, resources `0.33.0+389c8d9…` and icon, `--selfcheck --area all` (164 s), `--shots --area shell` 108 PNG, `cold-launch` usable 1,796 ms (`r3/smoke.log`) |
+| `smoke-windows.ps1` on the final zip | passed | C | 6 of 6: hash, 234 files, resources `0.33.0+3fabaf0…` and icon, `--selfcheck --area all` (164 s), `--shots --area shell` 108 PNG, `cold-launch` usable 1,796 ms (`r3/smoke.log`) |
 | `--selfcheck --area all` × 3 | passed 3 of 3 | C | 288 s, 230 s, 267 s; every area exit 0 (`r3/selfcheck-1..3.log`) |
 | Shell self-check × 6 more (N1 count) | passed 6 of 6 | C | N1 "Cancel is acknowledged synchronously": **0 failures in 10 shell runs** on this package (smoke 1 + full rounds 3 + repeats 6), so no diagnostic line was printed; previous build 3 of 9 |
 | Cancel a slow fetch while selecting another file and switching to History | passed, 2 of 2 | A+D | `remote.origin.uploadpack = sleep 20 && git-upload-pack`, a new commit on the remote. The row shows "Fetching…", then the fetch's own "Waiting for sign-in…" hint, and keeps it after a file selection, History and back; Cancel → "Cancelled"; refs and remote unchanged also 22 s later; no fetch process left |
@@ -186,7 +186,7 @@ worktree list` showed them gone with no leftovers). Final `git worktree list`: o
 | --- | --- |
 | Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,483,608 bytes |
 | SHA-256 tested | `15cb2db5c08be48669663e3509a22cbbf7340dbeae48cbef6fd25b347b6ace9b` (= `SHA256SUMS` and manifest; 234 extracted files match, no extra files) |
-| Built from | commit `cc72c4e` (`cc72c4efa930269d1b932eced4a400afdbcb9863`, main) |
+| Built from | commit `9ed8581` (`9ed85810d5d789b53004ffe23989d9437cdd838c`, main) |
 | Environment | as in the first round: Windows 11 Pro 26300, Git 2.46.2, private desktop at 150 %, `GWC_COMPOSITION=redirection`, `GWC_RENDER=software` for screenshot sessions, private Git configuration and settings; the machine was under heavy load |
 | Methods | A (real input on a real window), B (bench), C (headless), D (Git CLI comparison), as described below; fresh disposable repositories (`<work>\repos2`) |
 | Evidence | `artifacts/qa/windows/r2/` |
@@ -200,7 +200,7 @@ accessibility observation (O-R1). Smoke test passed. Regression pass over every 
 
 | Run | Result |
 | --- | --- |
-| `packaging/smoke-windows.ps1` on the new zip | **passed**, 6 of 6: hash; 234 files; resources `0.33.0+cc72c4e…`, icon; `--selfcheck --area all` (219 s, all 5 areas); `--shots --area shell` 108 PNG; `cold-launch` usable 2,543 ms (`r2/smoke.log`) |
+| `packaging/smoke-windows.ps1` on the new zip | **passed**, 6 of 6: hash; 234 files; resources `0.33.0+9ed8581…`, icon; `--selfcheck --area all` (219 s, all 5 areas); `--shots --area shell` 108 PNG; `cold-launch` usable 2,543 ms (`r2/smoke.log`) |
 | `--selfcheck --area all`, round 1 | passed (243 s) |
 | `--selfcheck --area all`, round 2 | **failed**: shell exit 1, `FAIL  Cancel is acknowledged synchronously`; header, changes, settings, history passed (286 s) |
 | `--selfcheck --area all`, round 3 | passed (205 s) |
@@ -283,7 +283,7 @@ walks, the 232-control accessibility walk (only the targeted names above), 2.0×
 
 ---
 
-# First round (package `f9c529a8…`, commit `853de78`)
+# First round (package `f9c529a8…`, commit `b6cb391`)
 
 **Summary.** Matrix: 76 passed, 6 failed, 2 partly checked, 1 untested. Simulated authentication: 5 passed, SSH
 untested. Real authentication: 5 modes untested by instruction. Bench scenarios: 6 passed (2 runs not counted, see
@@ -297,7 +297,7 @@ The shared fixtures and the private repository were byte-identical in `.git` aft
 | --- | --- |
 | Package | `GitWorktreeClient-0.33.0-win-x64.zip`, 70,409,731 bytes |
 | SHA-256 tested | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` (matches `SHA256SUMS` and the manifest; the 234 extracted files match the manifest's sizes and hashes, no extra files) |
-| Built from | commit `853de78` (manifest `commit`, `commitDirty: false`); report written on branch `qa/0.33.0` at the same commit |
+| Built from | commit `b6cb391` (manifest `commit`, `commitDirty: false`); report written on branch `qa/0.33.0` at the same commit |
 | Windows | Windows 11 Pro 10.0.26300 (x64); Windows 10 not available |
 | Session | the app and the QA driver ran on private desktops (`CreateDesktop`, never the input desktop) inside job objects, started from a non-interactive tool shell; nothing was shown on or captured from the interactive desktop |
 | Git | 2.46.2.windows.1; every Git process (app and CLI) used a private `GIT_CONFIG_GLOBAL` in the QA work folder and `GIT_CONFIG_NOSYSTEM=1` |

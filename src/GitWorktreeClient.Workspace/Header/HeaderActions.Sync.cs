@@ -160,7 +160,7 @@ public sealed partial class HeaderActions
 /// <summary>The Git instance and saved authentication for one transport, and the Core calls without an overload yet.</summary>
 public static class SyncTransport
 {
-    /// <summary>Rewrite is cancellable until every object is written (Core main f5245d8); then "Finishing…".</summary>
+    /// <summary>Rewrite is cancellable until every object is written (Core main b96d629); then "Finishing…".</summary>
     public static OperationOptions RewriteOptions { get; } = OperationOptions.Write;
 
     public static Task RewriteRemoteAsync(GitRepository git, RepositoryLocation location, RemoteRewrite rewrite,
@@ -174,7 +174,7 @@ public static class SyncTransport
     /// <summary>
     /// What a transport runs with: the session's Git, the saved authentication by remote (<see cref="Profiles"/>, for
     /// Core's fetch, pull and push) and the one remote's (<see cref="Single"/>). Core runs every saved mode itself
-    /// (main 116359b accepts executable SSH clients on macOS and Linux), so no routed Git instance is needed.
+    /// (main bc3d7f0 accepts executable SSH clients on macOS and Linux), so no routed Git instance is needed.
     /// </summary>
     public sealed record Plan(GitRepository Git, IReadOnlyDictionary<string, GitAuthentication> Profiles, GitAuthentication? Single,
         bool MayPrompt) : IDisposable

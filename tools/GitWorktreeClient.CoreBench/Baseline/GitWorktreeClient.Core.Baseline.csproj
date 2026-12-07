@@ -12,7 +12,7 @@
     <RootNamespace>GitWorktreeClient.Core</RootNamespace>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
-    <BaselineCommit Condition="'$(BaselineCommit)' == ''">327aa91266bf1583a67a21c6c863ee60b5c5ecd6</BaselineCommit>
+    <BaselineCommit Condition="'$(BaselineCommit)' == ''">da97bb0c98e9a14a14ecc0b966aa7403f3a61a58</BaselineCommit>
     <RepositoryRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../..'))</RepositoryRoot>
     <BaselineSource>$(BaseIntermediateOutputPath)baseline-src/$(BaselineCommit)/</BaselineSource>
   </PropertyGroup>

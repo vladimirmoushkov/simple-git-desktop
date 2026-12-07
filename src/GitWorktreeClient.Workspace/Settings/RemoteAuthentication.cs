@@ -147,7 +147,7 @@ public static class AuthenticationRules
         "'" + (os == OsFamily.Windows ? path.Replace('\\', '/') : path).Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
 
     /// <summary>
-    /// Whether Core can run this mode itself. Core (main 116359b) accepts an executable SSH client on every OS
+    /// Whether Core can run this mode itself. Core (main bc3d7f0) accepts an executable SSH client on every OS
     /// (<c>.exe</c> on Windows, an execute permission elsewhere), so every mode goes straight to Core except Pageant
     /// outside Windows, which Core refuses (only that case still uses <see cref="TransportRoute"/>'s own environment).
     /// </summary>

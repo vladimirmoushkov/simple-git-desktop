@@ -198,8 +198,8 @@ AlmaLinux 9, openSUSE Tumbleweed, Arch, and Ubuntu 22.04, where the install must
 ## Results
 
 2026-12-07, Windows 11 host (build 26300) with Docker Desktop (WSL 2, x86_64, no GPU), heavily loaded. Packages built
-by `linux.ps1` at commit `d292e95` (branch `pkg/linux-installers`) from `GitWorktreeClient-0.33.0-linux-x64.tar.gz`
-(SHA-256 `fc82f24c…1256`, app commit `24a769c`), nFPM 2.49.0, tested with the scripts at `d6877f8`:
+by `linux.ps1` at commit `ddb5044` (branch `pkg/linux-installers`) from `GitWorktreeClient-0.33.0-linux-x64.tar.gz`
+(SHA-256 `fc82f24c…1256`, app commit `7935f9f`), nFPM 2.49.0, tested with the scripts at `2662ed2`:
 
 | Package | Size | Files | SHA-256 |
 | --- | ---: | ---: | --- |

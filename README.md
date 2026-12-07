@@ -45,3 +45,4 @@ dotnet test tests/GitWorktreeClient.Workspace.Tests -c Release
 - [Performance](docs/perf/FINAL.md): final timings against R32, with the [R32 baseline](docs/perf/BASELINE-R32.md).
 - [Packaging](docs/PACKAGING.md): the build, publish configuration, package contents and smoke tests.
 - [Parity](docs/PARITY.md): every R32 behavior and where it lives in the new client.
+- QA reports for the packaged builds: [Windows](docs/qa/QA-0.33.0-windows.md), [Linux and macOS](docs/qa/QA-0.33.0-linux.md).

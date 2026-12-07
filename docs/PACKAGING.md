@@ -60,11 +60,26 @@ JSON parser.
 
 | Package | Size | Files | Unpacked | SHA-256 |
 | --- | ---: | ---: | ---: | --- |
-| `GitWorktreeClient-0.33.0-win-x64.zip` | 66.8 MB | 234 | 166.9 MB | `cc12042c59f089c78caa71590c249e53a8b00f1028f283171b031288cd51d9cb` |
-| `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | 65.1 MB | 244 | 163.7 MB | `3e709080a94d496c4c93bc01b30b211b977e247b0dff6bdb7a62b4a8e1ef574a` |
-| `GitWorktreeClient-0.33.0-osx-arm64.zip` | 59.0 MB | 449 entries | 175.8 MB | `a5ed90f10b6d16a004e17189e88cf1ddba13f484e94157251778f872fdfff860` |
+| `GitWorktreeClient-0.33.0-win-x64.zip` | 67.2 MB | 234 | 167.9 MB | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` |
+| `GitWorktreeClient-0.33.0-linux-x64.tar.gz` | 65.5 MB | 244 | 164.7 MB | `eaf1ea26db3c6ac1c00d57edc01c23a54cab92c0398d1ec89b598ac1bbd94cde` |
+| `GitWorktreeClient-0.33.0-osx-arm64.zip` | 59.4 MB | 449 entries | 176.9 MB | `dc85348b34188d938e7b3d97e014322b9d9d7076d38ad7397eb737052c06a864` |
 
-All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
+Release packages, built from commit `ba0c506` into `artifacts/packages/0.33.0/`. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite.
+
+Earlier builds of 0.33.0 that QA tested are kept beside them for comparison:
+
+| Folder | Commit | Tested in |
+| --- | --- | --- |
+| `artifacts/packages/0.33.0-first-qa/` | `853de78` | QA first round (full matrix) |
+| `artifacts/packages/0.33.0-recheck/` | `cc72c4e` | QA re-check (every defect, full regression pass) |
+| `artifacts/packages/0.33.0-confirmed/` | `389c8d9` | QA confirmation run (short list) |
+| `artifacts/packages/0.33.0-delta/` | `7f6acc9` | QA delta check (short list) |
+| `artifacts/packages/0.33.0/` | `ba0c506` | QA final check (short list); the release |
+
+The application changed between these builds only by the fixes each QA round asked for; the full matrix ran on the
+first two, and each later round re-ran the smoke test, the self-check and the checks its fixes touch.
+
+The QA reports say which result came from which build: [Windows](qa/QA-0.33.0-windows.md), [Linux and macOS](qa/QA-0.33.0-linux.md).
 
 **Windows** (`GitWorktreeClient-0.33.0-win-x64/`): the publish folder with `GitWorktreeClient.exe` (app icon; product
 "Git Worktree Client", file description "Git Worktree Client", file version 0.33.0.0, product version
@@ -187,6 +202,10 @@ with only the README's runtime packages plus test tools, then `install.sh`/`unin
 
 ### Record
 
+The release packages (commit `ba0c506`) were tested by the QA runs, not by this record: the smoke tests, self-check
+loops and every workflow result for them are in the QA reports linked above. The record below is the packaging
+work's own test of an earlier build with the same packaging and publish configuration.
+
 Packages from commit `13ea7da` unless noted (the test scripts got better failure output afterwards; the packages did not change). "Pre-commit build" is the same application code and configuration built
 an hour earlier from the uncommitted packaging tree (different archive hashes, `.desktop` `Version=1.5`).
 
@@ -230,6 +249,13 @@ plain ReadyToRun publish in Ubuntu containers: composite 1 of 12 failed vs plain
 10 of 30 vs 9 of 30 in two containers at once (crashes 4 vs 2). Both configurations fail at the same rate under load. The
 smoke tests stay strict: a crash is a real failure, so the QA runs should expect these intermittent failures until the
 application is fixed.
+
+**Since that record.** The crash is fixed: the comparison no longer changes a visual from inside a render pass, and no
+QA self-check run on any later build crashed. One intermittent self-check failure remains on Linux under load: "the
+context menu opens with the exact count" in the changes area failed 2 of 23 runs of the confirmation build (once on
+Ubuntu, once on Debian); the diagnostic line shows the menu did not open within 10 s. Right-clicks with real input
+opened the menu in every QA pass. The smoke test can therefore still fail on that check; rerun it and compare the
+failing line.
 
 **macOS:** static verification only, on Linux in the packager image, during every build (`*.verify.txt`): 20 Mach-O
 files, arm64-only (3 thinned from universal), minos 11.0–14.0; Info.plist values above; every code-page hash recomputed;

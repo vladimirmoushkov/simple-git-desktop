@@ -11,7 +11,7 @@ public enum SyncCardKind
     Hidden,
     /// <summary>No remote, detached HEAD, remotes being read, a bare repository, an operation in progress: one line.</summary>
     Message,
-    /// <summary>Tracking an upstream with nothing on either side.</summary>
+    /// <summary>Tracking an upstream with nothing on either side (the Fetch verb).</summary>
     UpToDate,
     /// <summary>Commits to push (the Push verb).</summary>
     Ahead,
@@ -137,7 +137,10 @@ public static class SyncCardRules
     {
         SyncVerb.None => SyncCardKind.Hidden,
         SyncVerb.Push => SyncCardKind.Ahead,
-        SyncVerb.Pull => status.Behind > 0 ? SyncCardKind.Behind : SyncCardKind.UpToDate,
+        SyncVerb.Pull => SyncCardKind.Behind,
+        // Fetch on a branch that tracks an upstream: level with it at the last fetch (a bare repository, a detached HEAD
+        // and an unborn branch have no upstream; without remotes the verb is Add remote…).
+        SyncVerb.Fetch when status is { Branch: not null, Upstream: not null, Ahead: 0, Behind: 0, Operation: null } => SyncCardKind.UpToDate,
         SyncVerb.Resolve when status is { Operation: null, Ahead: > 0, Behind: > 0, Upstream: not null } => SyncCardKind.Diverged,
         SyncVerb.Publish => SyncCardKind.Publish,
         _ => SyncCardKind.Message

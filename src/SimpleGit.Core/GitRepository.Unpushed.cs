@@ -51,8 +51,11 @@ public sealed partial class GitRepository
         return commits;
     }
 
-    /// <summary>Git's answers (LC_ALL=C) when there is nothing to compare against.</summary>
-    private static bool IsMissingUpstream(string error)
+    /// <summary>
+    /// Git's answers (LC_ALL=C) when there is nothing to compare against: older Git (2.39) gives them with exit 128 even
+    /// to <c>rev-parse --verify --quiet @{upstream}</c>, which newer Git answers with a quiet exit 1.
+    /// </summary>
+    internal static bool IsMissingUpstream(string error)
     {
         var message = error.Trim();
         return message.StartsWith("fatal: no upstream configured for branch ", StringComparison.Ordinal) ||

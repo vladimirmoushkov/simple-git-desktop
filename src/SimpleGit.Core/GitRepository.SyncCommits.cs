@@ -51,7 +51,10 @@ public sealed partial class GitRepository
             return new GitSyncTips(head.ExitCode == 0 ? head.Output.Trim() : null, null);
         var upstream = await _git.RunAsync(directory, ["rev-parse", "--verify", "--quiet", "@{upstream}^{commit}"], token)
             .ConfigureAwait(false);
-        // Exit 1 without output: detached, no upstream configured, or its ref is gone.
+        // Exit 1 without output: detached, no upstream configured, or its ref is gone. Older Git (2.39, the Git of
+        // Debian 12 and of Apple's Command Line Tools) exits 128 with a message for the first two instead.
+        if (upstream.ExitCode == 128 && IsMissingUpstream(upstream.Error))
+            return new GitSyncTips(head.Output.Trim(), null);
         upstream.EnsureSuccess(1);
         return new GitSyncTips(head.Output.Trim(), upstream.ExitCode == 0 ? upstream.Output.Trim() : null);
     }

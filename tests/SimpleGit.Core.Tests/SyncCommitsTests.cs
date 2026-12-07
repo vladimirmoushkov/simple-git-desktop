@@ -19,6 +19,20 @@ public sealed class SyncCommitsTests
     private static (string Id, string Author, string Subject)[] Rows(GitCommitRange range) =>
         range.Commits.Select(commit => (commit.Id, commit.Author, commit.Subject)).ToArray();
 
+    /// <summary>
+    /// Git 2.39 (Debian 12, Apple's Command Line Tools) answers <c>rev-parse --verify --quiet @{upstream}</c> on a branch
+    /// without an upstream, and on a detached HEAD, with exit 128 and a message instead of a quiet exit 1: the command
+    /// route reads that as "no upstream", not as an error. Newer Git cannot produce these answers, so they are pinned here.
+    /// </summary>
+    [Theory]
+    [InlineData("fatal: no upstream configured for branch 'docs/getting-started'\n", true)]
+    [InlineData("fatal: HEAD does not point to a branch\n", true)]
+    [InlineData("fatal: upstream branch 'refs/heads/main' not stored as a remote-tracking branch\n", true)]
+    [InlineData("fatal: not a git repository (or any of the parent directories): .git\n", false)]
+    [InlineData("fatal: bad object HEAD\n", false)]
+    public void Older_Git_missing_upstream_answers_mean_no_upstream(string error, bool missing) =>
+        Assert.Equal(missing, GitRepository.IsMissingUpstream(error));
+
     private static string? RevParse(string repo, string name)
     {
         try { return Sandbox.Run(repo, "rev-parse", "--verify", "--quiet", name).Trim(); }

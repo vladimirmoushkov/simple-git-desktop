@@ -19,7 +19,7 @@
            Manufacturer="Vladimir Moushkov"
            Version="$(Version)"
            ProductCode="$(ProductCode)"
-           UpgradeCode="{16DF99CD-81BB-4418-BE20-E3B7AD2C63AC}"
+           UpgradeCode="{581FE9CD-B57B-46A2-9B2E-85FF2C05DDF8}"
            Scope="perUser"
            Language="1033"
            InstallerVersion="500"

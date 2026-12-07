@@ -80,7 +80,7 @@ icon). No desktop shortcut.
 the app's `.ico`), help, about and update links to `https://github.com/vladimirmoushkov/simple-git-desktop` (update:
 `/releases`), install location, no Modify button (WixUI_InstallDir sets `ARPNOMODIFY`); Repair and Uninstall stay.
 
-**Upgrades.** UpgradeCode `{16DF99CD-81BB-4418-BE20-E3B7AD2C63AC}`: never change it. `MajorUpgrade` with
+**Upgrades.** UpgradeCode `{581FE9CD-B57B-46A2-9B2E-85FF2C05DDF8}`: never change it. `MajorUpgrade` with
 `AllowSameVersionUpgrades`: a newer version, or another build of the same version, replaces the installed one in place.
 A newer installed version stops an older package with "A newer version of Simple Git Desktop is already installed…"
 (exit code 1603 when quiet). The product code is derived from the inputs, so installing the same MSI again finds the

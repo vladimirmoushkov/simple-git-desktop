@@ -58,7 +58,7 @@ $SuppressedIces = [ordered]@{
 $AcceptedIceWarnings = [ordered]@{
     ICE61 = 'the upgrade range includes this version on purpose (MajorUpgrade AllowSameVersionUpgrades), so a rebuild of the same version replaces the installed one instead of adding a second entry'
 }
-$UpgradeCode = '{16DF99CD-81BB-4418-BE20-E3B7AD2C63AC}'   # also in Package.wxs; never changes
+$UpgradeCode = '{581FE9CD-B57B-46A2-9B2E-85FF2C05DDF8}'   # also in Package.wxs; never changes
 $RegistryKey = 'Software\SimpleGitDesktop'                 # HKCU; the components' key paths (Package.wxs too)
 $ExeName = 'SimpleGitDesktop.exe'
 

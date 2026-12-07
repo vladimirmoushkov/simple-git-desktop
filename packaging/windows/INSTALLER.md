@@ -156,8 +156,8 @@ replacement for the next reboot (exit 3010).
 
 ```powershell
 # --- inputs: the MSI under test and two test packages from the same zip ---
-$repo  = 'C:\dev\gwc-wt\inst-win'                                  # or wherever this branch is checked out
-$zip   = 'C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip'
+$repo  = (git rev-parse --show-toplevel)                           # this repository's checkout
+$zip   = "$repo\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip"   # the zip under test
 $work  = Join-Path $env:LOCALAPPDATA "Temp\gwc-msi-qa-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
 New-Item -ItemType Directory $work | Out-Null
 Copy-Item $zip, ($zip -replace '\.zip$', '.manifest.json') $work   # never build inside the release folder

@@ -9,7 +9,7 @@
 #>
 param(
     [string] $Image = 'gwc-qa-linux:ubuntu',
-    [string] $Package = 'C:\dev\gwc-wt\polish\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz',
+    [string] $Package = (Join-Path $PSScriptRoot '../../../artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-linux-x64.tar.gz'),
     [Parameter(Mandatory)] [string] $Evidence,
     [ValidateSet('xvfb', 'weston', 'none')] [string] $Display = 'xvfb',
     [string] $Geometry = '1920x1080',

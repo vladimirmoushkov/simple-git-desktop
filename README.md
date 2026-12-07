@@ -51,14 +51,14 @@ It stays responsive on large repositories. Every Git read runs off the UI thread
 
 ## Download
 
-Get the latest version from the [Releases page](https://github.com/vladimirmoushkov/git-worktree-client/releases/latest). Every package includes the .NET runtime; you only need [Git](https://git-scm.com/downloads).
+Get the latest version from the [Releases page](https://github.com/vladimirmoushkov/git-worktree-client/releases/latest). Every package includes the .NET runtime; you only need [Git](https://git-scm.com/downloads) 2.36 or later.
 
 | System | Installer | Portable |
 | --- | --- | --- |
 | Windows 10 or 11, x64 | `GitWorktreeClient-<version>-win-x64.msi` — per-user, no administrator rights | `GitWorktreeClient-<version>-win-x64.zip` |
 | macOS 14 or later, Apple silicon | `GitWorktreeClient-<version>-osx-arm64.dmg` — drag to Applications | `GitWorktreeClient-<version>-osx-arm64.zip` |
-| Debian, Ubuntu | `git-worktree-client_<version>_amd64.deb` | `GitWorktreeClient-<version>-linux-x64.tar.gz` |
-| Fedora, RHEL family | `git-worktree-client-<version>-1.x86_64.rpm` | ″ |
+| Debian 12+, Ubuntu 24.04+ | `git-worktree-client_<version>_amd64.deb` | `GitWorktreeClient-<version>-linux-x64.tar.gz` |
+| Fedora, RHEL 9 family, openSUSE | `git-worktree-client-<version>-1.x86_64.rpm` | ″ |
 | Arch Linux | `git-worktree-client-<version>-1-x86_64.pkg.tar.zst` | ″ |
 
 The packages are not code-signed or notarized yet, so Windows SmartScreen and macOS Gatekeeper ask before the first start. The [install guide](docs/INSTALL.md) has the exact steps for each system, how to verify the `SHA256SUMS`, and how to uninstall.

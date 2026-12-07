@@ -1,6 +1,6 @@
 # Install Git Worktree Client
 
-Download the file for your system from the [Releases page](https://github.com/vladimirmoushkov/git-worktree-client/releases/latest). Every package includes the .NET runtime. The only other thing the app needs is Git.
+Download the file for your system from the [Releases page](https://github.com/vladimirmoushkov/git-worktree-client/releases/latest). Every package includes the .NET runtime. The only other thing the app needs is Git, version 2.36 or later.
 
 - [Windows](#windows)
 - [macOS](#macos)
@@ -10,7 +10,7 @@ Download the file for your system from the [Releases page](https://github.com/vl
 
 ## Windows
 
-**Requires** Windows 10 or 11 (x64) and [Git for Windows](https://git-scm.com/download/win). The app finds `git.exe` on `PATH`, in `Program Files\Git`, in `%LOCALAPPDATA%\Programs\Git` or in a Scoop install.
+**Requires** Windows 10 or 11 (x64) and [Git for Windows](https://git-scm.com/download/win) 2.36 or later. The app finds `git.exe` on `PATH`, in `Program Files\Git`, in `%LOCALAPPDATA%\Programs\Git` or in a Scoop install.
 
 ### Installer (`.msi`)
 
@@ -38,7 +38,7 @@ To remove it, delete the folder.
 
 ## macOS
 
-**Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported. For Git, install the Xcode Command Line Tools (`xcode-select --install`) or Git from [Homebrew](https://brew.sh); the app finds either.
+**Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported. For Git, install the Xcode Command Line Tools (`xcode-select --install`) or Git from [Homebrew](https://brew.sh); the app finds either, and both are new enough.
 
 > **Untested on a Mac.** The macOS package is built and verified on Linux: every executable is arm64 and its signature is checked. It has not yet been started on a Mac. Please [open an issue](https://github.com/vladimirmoushkov/git-worktree-client/issues) with what you see.
 
@@ -71,9 +71,12 @@ To uninstall, move the app to the Trash.
 
 | Distribution | Install | Uninstall |
 | --- | --- | --- |
-| Ubuntu 22.04+, Debian 12+ | `sudo apt install ./git-worktree-client_<version>_amd64.deb` | `sudo apt remove git-worktree-client` |
-| Fedora | `sudo dnf install ./git-worktree-client-<version>-1.x86_64.rpm` | `sudo dnf remove git-worktree-client` |
+| Ubuntu 24.04+, Debian 12+ | `sudo apt install ./git-worktree-client_<version>_amd64.deb` | `sudo apt remove git-worktree-client` |
+| Fedora, RHEL 9 and its rebuilds | `sudo dnf install ./git-worktree-client-<version>-1.x86_64.rpm` | `sudo dnf remove git-worktree-client` |
+| openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./git-worktree-client-<version>-1.x86_64.rpm` | `sudo zypper remove git-worktree-client` |
 | Arch Linux | `sudo pacman -U git-worktree-client-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -R git-worktree-client` |
+
+These were tested on Ubuntu 24.04 and 26.04, Debian 12 and 13, Fedora 42 and 45, AlmaLinux 9, openSUSE Tumbleweed and Arch Linux. Ubuntu 22.04 ships Git 2.34, which is too old, so `apt` refuses the package there; a newer Git (for example from the `git-core` PPA) is needed first, which has not been tested.
 
 The packages install the app to `/opt/git-worktree-client`, the `git-worktree-client` command to `/usr/bin`, and a menu entry with icons. Start it from the application menu, or from a terminal with `git-worktree-client [path/to/checkout]`.
 

@@ -3,9 +3,9 @@ Build {{COMMIT}}
 
 REQUIREMENTS
 - Windows 10 or Windows 11, 64-bit (x64).
-- Git for Windows (https://git-scm.com/download/win). The client runs Git for
-  its work. It finds git.exe on PATH, in "Program Files\Git", in
-  %LOCALAPPDATA%\Programs\Git or in a Scoop install.
+- Git for Windows 2.36 or later (https://git-scm.com/download/win). The
+  client runs Git for its work. It finds git.exe on PATH, in
+  "Program Files\Git", in %LOCALAPPDATA%\Programs\Git or in a Scoop install.
 - Nothing else: the .NET runtime is included in this folder.
 
 HOW TO RUN
@@ -34,8 +34,10 @@ GitWorktreeClient.exe). They use different settings files, so changes made in
 one do not affect the other after the one-time import.
 
 UNINSTALL
-Delete the folder. To remove the settings too, delete
+Installed with the .msi: Settings > Apps > Installed apps >
+Git Worktree Client > Uninstall. From the .zip: delete the folder.
+To remove the settings too, delete
 %LOCALAPPDATA%\GitWorktreeClient\desktop-settings.json (and settings.json only
 if you no longer use R32).
 
-Third-party licenses: licenses\ in this folder.
+Licence (Apache-2.0) and third-party licences: licenses\ in this folder.

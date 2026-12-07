@@ -11,6 +11,7 @@ REQUIREMENTS
 - x86-64 Linux with glibc {{GLIBC}} or later and an X11 session, or a Wayland
   session with Xwayland (the app is an X11 client; it has no native Wayland
   backend).
+- Git 2.36 or later (Ubuntu 22.04's Git 2.34 is too old).
 - These packages (names as on the tested distributions):
 {{RUNTIME_PACKAGES}}
   OpenGL (libgl1 / mesa) is optional: without it the app renders in software.
@@ -37,4 +38,4 @@ WHERE SETTINGS LIVE
   ${XDG_CONFIG_HOME:-~/.config}/GitWorktreeClient/settings.json
 To use another file, set GIT_WORKTREE_CLIENT_SETTINGS_PATH to its full path.
 
-Third-party licenses: app/licenses/.
+Licence (Apache-2.0) and third-party licences: app/licenses/.

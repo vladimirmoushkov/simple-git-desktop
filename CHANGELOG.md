@@ -29,6 +29,7 @@ The first cross-platform release. The Windows-only WPF client (R32) was ported t
 - A slow fetch that needs no sign-in can briefly show "Waiting for sign-in…".
 - If another program holds a file inside a worktree's Git entry for more than about two seconds while that worktree is deleted, the deletion reports success and leaves the entry behind. `git worktree prune` removes it.
 - On Linux the app is an X11 client; under Wayland it runs through Xwayland.
+- Git 2.36 or later is required: the app lists worktrees with `git worktree list --porcelain -z`. Ubuntu 22.04 ships Git 2.34, so the `.deb` does not install there without a newer Git.
 
 ## R32
 

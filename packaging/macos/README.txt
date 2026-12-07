@@ -12,7 +12,7 @@ REQUIREMENTS
   Intel Macs are not supported by this package.
 - Git: install the Xcode Command Line Tools (run "xcode-select --install" in
   Terminal) or Git from Homebrew (/opt/homebrew/bin/git). The client finds
-  either.
+  either. It needs Git 2.36 or later; both are newer.
 
 FIRST START (the download is ad-hoc signed and not notarized)
 macOS blocks apps from the internet that are not notarized. Do ONE of these:

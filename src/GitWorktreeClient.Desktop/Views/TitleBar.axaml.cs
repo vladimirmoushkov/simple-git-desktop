@@ -132,7 +132,7 @@ public sealed partial class TitleBar : UserControl
 
     /// <summary>
     /// The commits card (<see cref="SyncCardViewModel"/> decides when it opens and closes): a transient flyout under the
-    /// sync group, right edges aligned, that never takes focus. This view only forwards the pointer over the primary
+    /// sync group, right edges aligned, 440 px wide (narrower only where the window has less room), that never takes focus. This view only forwards the pointer over the primary
     /// segment and the card, keyboard focus on the segment, and what dismisses it: a click on the segment (its verb still
     /// runs), a click anywhere else, Escape, and the window losing activation.
     /// </summary>
@@ -158,7 +158,10 @@ public sealed partial class TitleBar : UserControl
         card.Opened += open =>
         {
             if (open && SyncGroup.IsEffectivelyVisible)
+            {
+                content.Width = CardContentWidth();
                 _syncCard.ShowAt(SyncGroup);
+            }
             else
                 _syncCard.Hide();
             WatchWindow(open);
@@ -174,6 +177,17 @@ public sealed partial class TitleBar : UserControl
         };
         SyncButton.LostFocus += (_, _) => card.KeyboardFocusLeft();
         SyncButton.Click += (_, _) => card.Dismiss();
+    }
+
+    /// <summary>The card's width: 440 px, or what the window leaves left of the sync group's right edge (8 px margin).</summary>
+    public const double CardWidth = 440;
+
+    private double CardContentWidth()
+    {
+        // The flyout presenter adds a 1 px border on each side.
+        var right = TopLevel.GetTopLevel(this) is { } top ? SyncGroup.TranslatePoint(new Point(SyncGroup.Bounds.Width, 0), top)?.X : null;
+        var room = right is { } edge ? edge - 8 : CardWidth;
+        return Math.Max(200, Math.Min(CardWidth, room)) - 2;
     }
 
     /// <summary>While the card is open: Escape and a click outside it dismiss it, and so does the window losing activation.</summary>

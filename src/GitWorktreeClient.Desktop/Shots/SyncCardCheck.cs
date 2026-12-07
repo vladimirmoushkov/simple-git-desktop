@@ -48,8 +48,8 @@ internal static class SyncCardCheck
         var group = title.FindControl<StackPanel>("SyncGroup")!;
         var groupRight = group.TranslatePoint(new Point(group.Bounds.Width, group.Bounds.Height), window);
         var cardOrigin = presenter?.TranslatePoint(default, window);
-        Check("the card is open in its flyout, 360 px wide", title.SyncCardFlyout?.IsOpen == true && presenter != null &&
-            Math.Abs(presenter.Bounds.Width - 360) < 0.5);
+        Check("the card is open in its flyout, 440 px wide", title.SyncCardFlyout?.IsOpen == true && presenter != null &&
+            Math.Abs(presenter.Bounds.Width - Views.TitleBar.CardWidth) < 0.5);
         if (presenter != null && groupRight is { } right && cardOrigin is { } origin)
         {
             var aligned = Math.Abs(origin.X + presenter.Bounds.Width - right.X) < 1 && origin.Y >= right.Y;
@@ -83,14 +83,15 @@ internal static class SyncCardCheck
         var overCard = false;
         EventHandler<PointerEventArgs> entered = (_, _) => overCard = true;
         content.PointerEntered += entered;
-        var target = Centre(window, content);
+        // A spot with no text under it (the card's left padding): the whole card holds the pointer, not only its text.
+        var target = content.TranslatePoint(new Point(4, content.Bounds.Height / 2), window) ?? Centre(window, content);
         window.MouseMove(target);
         Pump(() => false, 500);
         content.PointerEntered -= entered;
         if (!card.IsOpen)
             Console.WriteLine($"      pointer at {target}; the card {(overCard ? "saw" : "did not see")} it; card at " +
                               $"{content.TranslatePoint(default, window)} size {content.Bounds.Size}; window {window.Bounds.Size}");
-        Check("the card stays open while the pointer is over it", card.IsOpen);
+        Check("the card stays open while the pointer is over it, also where it has no text", card.IsOpen && overCard);
         clock.Restart();
         Rest(window);
         Pump(() => !card.IsOpen, 2_000);
@@ -183,7 +184,8 @@ internal static class SyncCardCheck
         Check("no upstream: “3 commits not on any remote”, and the verb stays Publish",
             publish.Sections.SingleOrDefault()?.Header == "3 commits not on any remote" && shell.Title.Sync.Label == "Publish");
 
-        Open(window, fixture.Main, SyncVerb.Pull);
+        // Level with its upstream: the verb is Fetch, not Pull, beside "Up to date".
+        Open(window, fixture.Main, SyncVerb.Fetch);
         var upToDate = Hover(window, card);
         // The fixture's last fetch is dated 12 minutes before it was built (a few minutes ago now).
         var minutes = System.Text.RegularExpressions.Regex.Match(upToDate.Detail ?? "", @"^Fetched (\d+) min ago$");
@@ -191,15 +193,37 @@ internal static class SyncCardCheck
             upToDate is { Line: "Up to date with origin/main", Sections.Count: 0 } && minutes.Success &&
             int.Parse(minutes.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) is >= 12 and <= 30);
 
-        // A click on the segment closes the card and still runs the verb (Pull, already up to date: nothing changes).
+        // A click on the segment closes the card and still runs the verb (Fetch: nothing new on the remote).
         var notice = shell.Operations.Notice;
         Click(window, button);
         Check("a click on the segment closes the card", !card.IsOpen);
         Pump(() => !shell.Operations.IsBusy && shell.Operations.Notice != notice, 30_000);
-        Check($"and its verb still runs (notice: {shell.Operations.Notice})", shell.Operations.Notice == "Pull completed");
+        Check($"and its verb still runs (notice: {shell.Operations.Notice})", shell.Operations.Notice == "Fetch completed");
         Pump(() => false, 800);
         Check("after the click it stays closed while the pointer stays", !card.IsOpen);
         Rest(window);
+
+        // At the minimum window the card keeps its width and stays inside the window, right edges aligned.
+        window.Width = 1040;
+        window.Height = 608;
+        Pump(() => window.Bounds.Width == 1040 && window.Bounds.Height == 608, 2_000);
+        Open(window, fixture.Diverged, SyncVerb.Resolve);
+        Hover(window, card);
+        var small = title.SyncCardContent!.FindAncestorOfType<FlyoutPresenter>();
+        var smallOrigin = small?.TranslatePoint(default, window);
+        var smallGroup = group.TranslatePoint(new Point(group.Bounds.Width, 0), window);
+        var inside = small != null && smallOrigin is { } at && smallGroup is { } edge && at.X >= 0 &&
+                     at.X + small.Bounds.Width <= window.Bounds.Width + 0.5 && Math.Abs(at.X + small.Bounds.Width - edge.X) < 1 &&
+                     at.Y + small.Bounds.Height <= window.Bounds.Height + 0.5;
+        if (!inside)
+            Console.WriteLine($"      card at {smallOrigin} size {small?.Bounds.Size}; group right {smallGroup}; window {window.Bounds.Size}");
+        Check($"at 1040×608 the card is {small?.Bounds.Width:0} px wide and inside the window, right edges aligned",
+            inside && Math.Abs(small!.Bounds.Width - Views.TitleBar.CardWidth) < 0.5);
+        Rest(window);
+        Pump(() => !card.IsOpen, 2_000);
+        window.Width = 1270;
+        window.Height = 810;
+        Pump(() => window.Bounds.Width == 1270, 2_000);
 
         // Back to the header fixture's checkout for the remaining header checks, before this fixture is deleted.
         window.Controller.Open(returnTo);

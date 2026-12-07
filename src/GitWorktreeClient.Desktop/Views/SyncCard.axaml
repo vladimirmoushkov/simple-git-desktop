@@ -5,10 +5,12 @@
              xmlns:shell="using:GitWorktreeClient.Workspace.Shell"
              x:Class="GitWorktreeClient.Desktop.Views.SyncCard"
              x:DataType="shell:SyncCardViewModel"
-             Width="358" Focusable="False">
+             Width="438" Focusable="False" Background="Transparent">
   <!-- The sync button's commits card (docs/DESIGN.md "Title"): what a push sends and a pull brings, or one line. It is
-       not focusable and has no interactive rows. The flyout presenter (class sync-card) draws the 360 px surface. Owner:
-       header feature. -->
+       not focusable and has no interactive rows. The flyout presenter (class sync-card) draws the surface; the title bar
+       sets the width (440 px with the border, less only where the window has less room). The transparent background makes
+       the whole card count as under the pointer, not only its text, so the pointer on a gap between texts keeps it open.
+       Owner: header feature. -->
   <UserControl.Styles>
     <!-- 28 px rows, 24 px for the "and N more" caption; rows line up with the header text after the 16 px icon -->
     <Style Selector="Panel.row">

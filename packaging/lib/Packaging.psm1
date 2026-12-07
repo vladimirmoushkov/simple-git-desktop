@@ -236,30 +236,6 @@ function Get-IcoPngImages([Parameter(Mandatory)] [string] $IcoPath) {
     return $images
 }
 
-<# Writes an .icns from PNG images: icp4/icp5/icp6/ic07/ic08 (16..256) and the @2x types ic11/ic12/ic13. #>
-function New-Icns([Parameter(Mandatory)] $Images, [Parameter(Mandatory)] [string] $Path) {
-    $types = @(@('icp4', 16), @('ic11', 32), @('icp5', 32), @('ic12', 64), @('icp6', 64), @('ic07', 128), @('ic13', 256), @('ic08', 256))
-    $body = [System.IO.MemoryStream]::new()
-    $used = @()
-    foreach ($pair in $types) {
-        $type, $size = $pair
-        if (-not $Images.Contains($size)) { continue }
-        $png = [byte[]]$Images[$size]
-        $body.Write([Text.Encoding]::ASCII.GetBytes($type), 0, 4)
-        $length = [BitConverter]::GetBytes([uint32]($png.Length + 8)); [Array]::Reverse($length)
-        $body.Write($length, 0, 4)
-        $body.Write($png, 0, $png.Length)
-        $used += "$type=${size}px"
-    }
-    $out = [System.IO.MemoryStream]::new()
-    $out.Write([Text.Encoding]::ASCII.GetBytes('icns'), 0, 4)
-    $total = [BitConverter]::GetBytes([uint32]($body.Length + 8)); [Array]::Reverse($total)
-    $out.Write($total, 0, 4)
-    $body.WriteTo($out)
-    [System.IO.File]::WriteAllBytes($Path, $out.ToArray())
-    return $used
-}
-
 <# Copies a text template, replacing {{KEY}} tokens and normalizing line endings ("`n" or "`r`n"). #>
 function Copy-TextTemplate {
     param([Parameter(Mandatory)] [string] $Source, [Parameter(Mandatory)] [string] $Destination,
@@ -273,4 +249,4 @@ function Copy-TextTemplate {
 }
 
 Export-ModuleMember -Function Get-Sha256, Get-RelativeFiles, Get-UnixModeFor, Write-DeterministicZip, Write-DeterministicTarGz,
-    Get-ArchiveFileEntries, Write-PackageManifest, Test-PackageAgainstManifest, Get-IcoPngImages, New-Icns, Copy-TextTemplate
+    Get-ArchiveFileEntries, Write-PackageManifest, Test-PackageAgainstManifest, Get-IcoPngImages, Copy-TextTemplate

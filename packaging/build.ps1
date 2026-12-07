@@ -257,9 +257,10 @@ foreach ($rid in $runtimes) {
             Copy-Item -Recurse $publish (Join-Path $contents 'MacOS')
             Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/Info.plist') (Join-Path $contents 'Info.plist') $tokens
             [System.IO.File]::WriteAllText((Join-Path $contents 'PkgInfo'), 'APPL????')
-            $images = Get-IcoPngImages (Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico')
-            $icnsTypes = New-Icns $images (Join-Path $contents 'Resources/SimpleGitDesktop.icns')
-            Add-Content $log "icns: $($icnsTypes -join ', ')"
+            # The approved icon (design/icon/README.md), copied as it is; Info.plist's CFBundleIconFile names this file.
+            $icns = Join-Path $PSScriptRoot 'macos/SimpleGitDesktop.icns'
+            Copy-Item -LiteralPath $icns -Destination (Join-Path $contents 'Resources/SimpleGitDesktop.icns')
+            Add-Content $log "icns: packaging/macos/SimpleGitDesktop.icns, sha256 $(Get-Sha256 $icns)"
             Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/README.txt') (Join-Path $packageRoot 'README.txt') $tokens
             $facts['executable'] = "$name/Simple Git Desktop.app/Contents/MacOS/$exeName"
             $facts['bundleIdentifier'] = $BundleId

@@ -123,8 +123,8 @@ one-time read-only import of the pre-release builds' or R32's settings; R32 can 
 
 **Linux** (`SimpleGitDesktop-0.33.0-linux-x64/`): `app/` (publish folder, `app/SimpleGitDesktop`),
 `simple-git-desktop` (launcher, works through symlinks), `share/applications/simple-git-desktop.desktop`,
-`share/icons/hicolor/{16,24,32,48,64,96,128,256}x…/apps/simple-git-desktop.png` (the PNG images inside the existing
-`SimpleGitDesktop.ico`, not rescaled), `install.sh`/`uninstall.sh` and `README.txt`. Modes are set in the archive:
+`share/icons/hicolor/{16,24,32,48,64,96,128,256}x…/apps/simple-git-desktop.png` (the PNG images inside
+`SimpleGitDesktop.ico`, not rescaled; see `design/icon/`), `install.sh`/`uninstall.sh` and `README.txt`. Modes are set in the archive:
 owner 0:0, directories, the launcher, the scripts and every ELF file 0755, everything else 0644 (checked with GNU tar
 by `packaging/linux/check-archive.sh` on every build). glibc floor 2.27 (highest `GLIBC_` symbol version of any ELF
 file). Runtime packages (`packaging/linux/runtime-packages.txt`, also printed into the README):
@@ -148,8 +148,8 @@ Mac). The bundle:
   the owner's GitHub Pages domain; `-BundleId` changes it), `CFBundleShortVersionString`/`CFBundleVersion` 0.33.0,
   `CFBundleExecutable` `SimpleGitDesktop`, `CFBundleIconFile`, `NSHighResolutionCapable` true,
   `LSMinimumSystemVersion` 14.0, `LSArchitecturePriority` arm64, no document or URL types; plus `Contents/PkgInfo`.
-- `Contents/Resources/SimpleGitDesktop.icns`, written by the build from the `.ico`'s PNG images (icp4, ic11, icp5,
-  ic12, icp6, ic07, ic13, ic08: 16–256 px and their @2x forms; there is no 512/1024 px source image).
+- `Contents/Resources/SimpleGitDesktop.icns`, the approved icon from `packaging/macos/`, copied as it is (icp4, ic11,
+  icp5, ic12, icp6, ic07, ic13, ic08: 16–256 px and their @2x forms, the `.ico`'s images; no 512/1024 px image).
 - `Contents/MacOS/`: the 20 Mach-O files (apphost, `createdump`, runtime and native libraries). Three NuGet dylibs were
   universal (x86_64 + arm64): `libAvaloniaNative`, `libHarfBuzzSharp`, `libSkiaSharp`; they are thinned to arm64. Every
   Mach-O is checked arm64-only with `llvm-lipo -archs` and `file`.

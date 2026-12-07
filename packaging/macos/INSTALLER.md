@@ -122,7 +122,7 @@ and `check-dmg.py` checks every value. If Finder ignores it, the image opens in 
 usable.
 
 **Volume icon.** `.VolumeIcon.icns` plus the custom-icon flag on the root folder, as Firefox and dmgbuild set it. The
-largest image in the icon is 256 px: the source `.ico` has nothing larger.
+largest image in the icon is 256 px: the approved `packaging/macos/SimpleGitDesktop.icns` has nothing larger.
 
 **Not included:** a background image (its look cannot be checked without a Mac), a license agreement, a code signature
 on the image, notarization (both need an Apple Developer ID), `README.txt` (the window holds only the app and the link;

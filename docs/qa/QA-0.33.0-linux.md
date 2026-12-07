@@ -1,5 +1,51 @@
 # QA 0.33.0: Linux package
 
+## Final check (release package ba0c506), 2026-12-07
+
+**Which results come from which package.**
+
+| Round | Linux package | Commit | What ran on it |
+| --- | --- | --- | --- |
+| First round | `e16acf2f…` | `853de78` | full matrix (rows 1–93) |
+| Re-check | `22746e68…` | `cc72c4e` | every first-round defect with its original steps; full regression (two runs per scenario) |
+| Confirmation | `b1f878ae…` | `389c8d9` | the confirmation list |
+| Delta | `a460d05e…` | `7f6acc9` | the delta list (worktree removal, self-check ×5, scale fit, macOS) |
+| **Final (this section)** | **`eaf1ea26…`** | **`ba0c506`** | **only the list below** |
+
+| | |
+| --- | --- |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `eaf1ea26db3c6ac1c00d57edc01c23a54cab92c0398d1ec89b598ac1bbd94cde` (matches `SHA256SUMS` and the manifest; manifest commit `ba0c5065705029d6590619e2d3d1eeef39297b82`, `commitDirty: false`; re-checked in every container) |
+| macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `dc85348b34188d938e7b3d97e014322b9d9d7076d38ad7397eb737052c06a864` |
+| Changes since `a460d05e…` | N6: the removal fallback deletes the worktree's own entry folder (retries ~2 s) instead of running `git worktree prune`; N5: message dialogs wrap, the uncommitted-changes message puts the path on its own line |
+| Evidence | `artifacts/qa/linux/release/` |
+| Branch note | `qa/0.33.0` (with the Windows QA commits `4371d14`, `69d2a2f`) and `main` (`ba0c506`) have diverged, so `git merge --ff-only main` was not possible and nothing was merged; `packaging/`, `tools/qa/linux/` and the fixture script are identical on both, and the package under test was built from `ba0c506` |
+
+| # | Check | Result | Evidence (`release/`) |
+| --- | --- | --- | --- |
+| 1 | `pwsh packaging/test-linux.ps1` on Ubuntu 24.04, Debian 12, Fedora 42 | **passed 3/3**: every step, including `--selfcheck --area all` with all five areas (64 s, 78 s, 116 s), `--shots`, cold launch on Xvfb, Xvfb software and (Ubuntu) weston/Xwayland, install/upgrade/uninstall, `desktop-file-validate` | `test-linux/linux-*.log` |
+| 2 | `--selfcheck --area all` ×5 on Ubuntu, system frame | **4/5 passed**; run 02 failed "the context menu opens with the exact count" (N3) with the same diagnostic line as before: `menu open False; first item _Stage selected files; selection 3 in Unstaged; label Stage 3 files; window active True; rows 9`. Header 5/5 | `selfcheck/ubuntu-24.04/` |
+| 3a | Delete the open linked worktree (real input), 3 runs, compared with `git worktree remove` on a twin | **passed 3/3** (list, `.git/worktrees` entries, folder, branch kept, fallback to the main checkout) | `worktree/results-worktree-remove.txt` |
+| 3b | Delete another linked worktree, 2 runs | **passed 2/2** | same |
+| 3c | Locked worktree refused (row offers only Unlock) and dirty worktree refused (CLI: "cannot remove a locked working tree", "contains modified or untracked files") | **passed** | same, `wr-locked-row.png`, `wr-dirty-dialog.png` |
+| 3d | Fallback, `.git/worktrees` non-writable during the delete and released after 1.5 s; a second worktree `w-moved` whose folder was moved away | **passed**: "Deleted worktree w-c"; `w-c` not listed; `.git/worktrees/w-c` removed; `git worktree prune -v --dry-run` mentions nothing about `w-c` (it lists only `w-moved`, whose folder is away on purpose); folder gone; branch kept; `w-moved` still listed and its entry still present | same |
+| 3e | Fallback never released, with `w-moved` | **passed**: success reported, `w-d` no longer listed, its entry folder stays (the stated limit), `w-moved` still listed with its entry | same |
+| 4 | N5: dirty-worktree dialog, light and dark, scale 1.0 and 2.0 | **passed**: the title wraps ("w-dirty-worktree-with-a-long-name has / uncommitted changes"), the body wraps ("Commit, stash or discard the 1 / changed file first."), the path is on its own line; nothing is cut in any of the four | `worktree/m-n5.png`, `n5-*.png` |
+| 5 | macOS static verification on the release zip (never started on a Mac) | **passed**: hash in `SHA256SUMS` and the manifest; seal 213 resources, 19 nested Mach-O cdhashes, 212 symlinks, 0 problems; 20 Mach-O files arm64-only; Info.plist values as before | `macos/macos-static.txt` |
+
+**Final result of the delta findings:** N5 **fixed**; N6 **fixed** (entry removed when it can be; left only when it
+stays undeletable, as stated; other worktrees' entries untouched). N3 is still intermittent: 1 of 8 self-checks on
+this package (5 loop runs + 3 in `test-linux.ps1`), same line and diagnostic as before.
+
+**New finding (cosmetic, likely pre-existing).** **N7. A long worktree name in the worktree flyout runs under the
+row actions.** Reproduced 3/3 (twice at scale 1.0, once at 2.0). Steps: `git init w`, commit; `git worktree add
+../w-dirty-worktree-with-a-long-name -b dirty`; launch on `w`; Ctrl+Shift+T; type `w-dirty`; hover the row. Result:
+the Lock, Move and Delete icons are drawn over the branch label ("dirty") and over the end of the path line; neither
+text trims before the actions. Expected (DESIGN "Flyout"): names trim and the row actions keep their own space.
+Earlier rounds used short worktree names, so this is probably not new in this build. Evidence:
+`release/worktree/n7-zoom.png`, `n7-flyout-1.0-*.png`, `n5-scale2-flyout.png`.
+
+---
+
 ## Delta check (release package), 2026-12-07
 
 **Which results come from which package.** First round: `e16acf2f…` (commit `853de78`), full matrix. Re-check:
@@ -28,14 +74,14 @@ section. Nothing else was re-run on the release package.
 
 **New findings on the release package.**
 
-**N5. The dirty-worktree refusal dialog cuts its text off at the right edge.** Severity: cosmetic. Reproduced 2/2.
+**N5. The dirty-worktree refusal dialog cuts its text off at the right edge.** **Final package `eaf1ea26…`: fixed.** Severity: cosmetic. Reproduced 2/2.
 Steps: `git init w`, commit; `git worktree add ../w-dirty -b dirty`; `echo x >> ../w-dirty/a.txt`; launch on `w`;
 Ctrl+Shift+T; type `w-dirty`; hover the row; click its Delete action. Result: "Git deletes only clean worktrees.
 Commit, stash or discard the 1 c" — the rest of the line is clipped at the dialog's right padding, then
 "in /home/qa/wr/w-dirty first." on the next line. Expected: the sentence wraps. Evidence:
 `delta/worktree/wr-01-dirty-dialog.png`, `wr-dirty-dialog.png`.
 
-**N6. The new removal fallback leaves an empty `.git/worktrees/<name>` directory.** Severity: minor (Git does not
+**N6. The new removal fallback leaves an empty `.git/worktrees/<name>` directory.** **Final package `eaf1ea26…`: fixed.** Severity: minor (Git does not
 list it and `git worktree prune` removes it).
 Reproduced 2/2 (released after 1.5 s and never released). Steps: `git init w`, commit, `git worktree add ../w-c -b c`;
 launch on `w`; Ctrl+Shift+T, type `w-c`, click Delete; just before clicking "Delete worktree" run

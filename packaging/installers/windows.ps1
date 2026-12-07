@@ -1,13 +1,13 @@
 #requires -Version 7.4
 <#
 .SYNOPSIS
-  Builds the per-user Windows installer (MSI) of Git Worktree Client from the portable win-x64 zip.
+  Builds the per-user Windows installer (MSI) of Simple Git Desktop from the portable win-x64 zip.
 
 .DESCRIPTION
-  Input: GitWorktreeClient-<version>-win-x64.zip and its .manifest.json beside it (written by packaging/build.ps1).
+  Input: SimpleGitDesktop-<version>-win-x64.zip and its .manifest.json beside it (written by packaging/build.ps1).
   Output in -OutputDirectory:
-    GitWorktreeClient-<version>-win-x64.msi
-    GitWorktreeClient-<version>-win-x64.msi.manifest.json   size, SHA-256, product code, source zip, checks
+    SimpleGitDesktop-<version>-win-x64.msi
+    SimpleGitDesktop-<version>-win-x64.msi.manifest.json   size, SHA-256, product code, source zip, checks
 
   Steps: check the zip against its manifest; unpack it and check every file; list the files for WiX (one component
   per folder, key paths in HKCU); build with WiX Toolset 5.0.2 (repo-local .NET tool, .config/dotnet-tools.json) and
@@ -23,13 +23,13 @@
   MSI again finds the product installed (repair or removal); any other build of the same version replaces it.
 
   -TestVersion builds a test package with another version number and the same payload, named
-  GitWorktreeClient-<version>-win-x64-test.msi, with a product code of its own: for upgrade, same-version and
+  SimpleGitDesktop-<version>-win-x64-test.msi, with a product code of its own: for upgrade, same-version and
   downgrade tests only (packaging/windows/INSTALLER.md). Never publish one.
 
   Needs Windows (msi.dll), PowerShell 7.4+, the .NET SDK, and nuget.org on first use (WiX and its extensions).
 
 .EXAMPLE
-  pwsh packaging/installers/windows.ps1 -Archive artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-win-x64.zip -OutputDirectory artifacts/packages/0.33.0
+  pwsh packaging/installers/windows.ps1 -Archive artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.zip -OutputDirectory artifacts/packages/0.33.0
 #>
 [CmdletBinding()]
 param(
@@ -59,12 +59,12 @@ $AcceptedIceWarnings = [ordered]@{
     ICE61 = 'the upgrade range includes this version on purpose (MajorUpgrade AllowSameVersionUpgrades), so a rebuild of the same version replaces the installed one instead of adding a second entry'
 }
 $UpgradeCode = '{16DF99CD-81BB-4418-BE20-E3B7AD2C63AC}'   # also in Package.wxs; never changes
-$RegistryKey = 'Software\GitWorktreeClient'                 # HKCU; the components' key paths (Package.wxs too)
-$ExeName = 'GitWorktreeClient.exe'
+$RegistryKey = 'Software\SimpleGitDesktop'                 # HKCU; the components' key paths (Package.wxs too)
+$ExeName = 'SimpleGitDesktop.exe'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $sources = Join-Path $root 'packaging/windows/installer'
-$iconPath = Join-Path $root 'src/GitWorktreeClient.Desktop/Assets/GitWorktreeClient.ico'
+$iconPath = Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico'
 $licensePath = Join-Path $sources 'License.rtf'
 
 function Invoke-Tool([string] $File, [string[]] $Arguments, [string] $Log, [string] $WorkingDirectory) {
@@ -109,11 +109,11 @@ output is the same for the same inputs. This sets them from the inputs (package 
 last saved), through msi.dll, so the same inputs give the same MSI bytes.
 #>
 function Set-MsiSummaryStamp([string] $Path, [string] $PackageCode, [DateTime] $TimeUtc) {
-    if (-not ('GwcMsiSummary' -as [type])) {
+    if (-not ('SgMsiSummary' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class GwcMsiSummary {
+public static class SgMsiSummary {
     [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiOpenDatabaseW(string path, IntPtr persist, out IntPtr db);
     [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiGetSummaryInformationW(IntPtr db, string path, uint updates, out IntPtr summary);
     [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiSummaryInfoSetPropertyW(IntPtr summary, uint property, uint type, int value, ref long fileTime, string text);
@@ -140,7 +140,7 @@ public static class GwcMsiSummary {
 }
 '@
     }
-    [GwcMsiSummary]::Stamp($Path, $PackageCode, $TimeUtc.ToFileTimeUtc())
+    [SgMsiSummary]::Stamp($Path, $PackageCode, $TimeUtc.ToFileTimeUtc())
 
     # msi.dll also writes the commit time of the database into the root entry of the compound file (structured
     # storage header -> first directory sector -> entry 0, "Root Entry", modified time at offset 0x6C).
@@ -173,7 +173,7 @@ $version = if ($TestVersion) { $TestVersion } else { [string]$facts.version }
 if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$') { throw "Version '$version' is not major.minor.patch[-suffix]" }
 if ([int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535) { throw "Version $version does not fit an MSI ProductVersion (255.255.65535)" }
 $msiVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"   # a -suffix is kept in the file name only
-$packageName = "GitWorktreeClient-$version-win-x64"
+$packageName = "SimpleGitDesktop-$version-win-x64"
 $rootName = ($facts.executable -split '/')[0]
 if ($facts.executable -ne "$rootName/$ExeName") { throw "Unexpected executable path in the manifest: $($facts.executable)" }
 $msiName = if ($TestVersion) { "$packageName-test.msi" } else { "$packageName.msi" }
@@ -188,7 +188,7 @@ $log = Join-Path $work 'build.log'
 $msiPath = Join-Path $OutputDirectory $msiName
 $sidecarPath = "$msiPath.manifest.json"
 foreach ($old in $msiPath, $sidecarPath) { Remove-Item -LiteralPath $old -ErrorAction SilentlyContinue }
-Write-Host "Git Worktree Client $version MSI from $(Split-Path $Archive -Leaf) -> $OutputDirectory"
+Write-Host "Simple Git Desktop $version MSI from $(Split-Path $Archive -Leaf) -> $OutputDirectory"
 
 $problems = Test-PackageAgainstManifest -Package $Archive -ManifestPath $Manifest
 if ($problems.Count) { throw "The archive does not match its manifest: $($problems -join '; ')" }
@@ -369,8 +369,8 @@ Write-Host ("[msi] {0} files identical to the zip (path, size, SHA-256), none ex
 # ---------------------------------------------------------------- output
 Copy-Item -LiteralPath $built -Destination $msiPath
 $sidecar = [ordered]@{
-    schema = 'gwc-installer-manifest/1'
-    product = 'Git Worktree Client'
+    schema = 'simplegit-installer-manifest/1'
+    product = 'Simple Git Desktop'
     version = $version
     runtime = 'win-x64'
     kind = if ($TestVersion) { 'msi (test package: version changed, payload from the source zip)' } else { 'msi' }
@@ -382,14 +382,14 @@ $sidecar = [ordered]@{
     installerSources = [ordered]@{ commit = $sourceCommit; uncommittedChanges = $sourceDirty }
     toolset = [ordered]@{ wix = $WixVersion; extensions = $extensionFacts }
     msi = [ordered]@{
-        productName = 'Git Worktree Client'
+        productName = 'Simple Git Desktop'
         manufacturer = 'Vladimir Moushkov'
         productVersion = $msiVersion
         productCode = $productCode
         packageCode = $packageCode
         upgradeCode = $UpgradeCode
         scope = 'perUser'
-        defaultInstallFolder = '%LOCALAPPDATA%\Programs\Git Worktree Client'
+        defaultInstallFolder = '%LOCALAPPDATA%\Programs\Simple Git Desktop'
         licensePage = $license
     }
     source = [ordered]@{ file = $facts.package.file; size = $facts.package.size; sha256 = $facts.package.sha256 }

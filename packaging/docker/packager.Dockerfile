@@ -1,5 +1,5 @@
 # Tools for the macOS bundle (thin, ad-hoc sign, zip) and for static checks of all packages.
-#   docker build -t gwc-packager:1 -f packaging/docker/packager.Dockerfile packaging/docker
+#   docker build -t simplegit-packager:1 -f packaging/docker/packager.Dockerfile packaging/docker
 # rcodesign (Apple Codesign, https://github.com/indygreg/apple-platform-rs) signs and verifies Mach-O code on Linux.
 FROM debian:12
 RUN apt-get update \

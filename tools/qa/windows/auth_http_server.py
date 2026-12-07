@@ -36,7 +36,7 @@ class Handler(BaseHTTPRequestHandler):
         if auth != expected:
             log(f'{method} {self.path} -> 401 (credentials {"wrong" if auth else "absent"})')
             self.send_response(401)
-            self.send_header('WWW-Authenticate', 'Basic realm="gwc-qa"')
+            self.send_header('WWW-Authenticate', 'Basic realm="simplegit-qa"')
             self.send_header('Content-Length', '0')
             self.end_headers()
             return

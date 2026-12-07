@@ -6,10 +6,10 @@ The portable client is an Avalonia 12 frontend over two UI-free libraries. The W
 
 | Project | Role | UI framework |
 | --- | --- | --- |
-| `GitWorktreeClient.Core` | Git reads and writes: in-process reads through libgit2 where they are provably identical to Git, the Git command line everywhere else | none |
-| `GitWorktreeClient.Workspace` | Workflows, view state, cancellation, caches, the comparison model, syntax tokenizing, settings, the operation tracker, the command registry, and the interfaces for OS-specific services | none |
-| `GitWorktreeClient.Desktop` | Avalonia views, the custom-drawn comparison control, the theme, and the OS adapters in `Platform/` | Avalonia 12.2 |
-| `GitWorktreeClient.App` | The WPF client as shipped in R32 | WPF, Windows only |
+| `SimpleGit.Core` | Git reads and writes: in-process reads through libgit2 where they are provably identical to Git, the Git command line everywhere else | none |
+| `SimpleGit.Workspace` | Workflows, view state, cancellation, caches, the comparison model, syntax tokenizing, settings, the operation tracker, the command registry, and the interfaces for OS-specific services | none |
+| `SimpleGit.Desktop` | Avalonia views, the custom-drawn comparison control, the theme, and the OS adapters in `Platform/` | Avalonia 12.2 |
+| `SimpleGit.R32` | The WPF client as shipped in R32 | WPF, Windows only |
 
 ## Why Avalonia
 

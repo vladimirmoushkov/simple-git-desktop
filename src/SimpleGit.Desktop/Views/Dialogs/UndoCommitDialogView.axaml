@@ -1,0 +1,14 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:wf="using:SimpleGit.Workspace.Workflow"
+             x:Class="SimpleGit.Desktop.Views.Dialogs.UndoCommitDialogView"
+             x:DataType="wf:UndoCommitDialog">
+  <!-- Undo: names the commit and the branch, and where the changes go. Cancel is the default. Owner: history feature. -->
+  <StackPanel Spacing="10">
+    <Border Background="{DynamicResource SgPanelAltBg}" CornerRadius="6" Padding="10,7">
+      <SelectableTextBlock Text="{Binding Target}" FontFamily="{DynamicResource SgMonoFont}" FontSize="12.5" TextWrapping="Wrap"
+                           AutomationProperties.Name="{Binding Target}" />
+    </Border>
+    <TextBlock Text="{Binding Explanation}" TextWrapping="Wrap" />
+  </StackPanel>
+</UserControl>

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Walks the AT-SPI tree of every application on the session's accessibility bus and lists, for the Git Worktree
-Client, every push button / toggle button / menu item without a name. Prints a summary and writes the full tree.
+"""Walks the AT-SPI tree of every application on the session's accessibility bus and lists, for the Simple Git
+Desktop, every push button / toggle button / menu item without a name. Prints a summary and writes the full tree.
     python3 atspi-walk.py OUT.txt
 """
 import sys
@@ -14,7 +14,7 @@ apps = [desktop.get_child_at_index(i) for i in range(desktop.get_child_count())]
 print("applications on the bus:", [a.get_name() for a in apps if a])
 target = [a for a in apps if a and "Worktree" in (a.get_name() or "")]
 if not target:
-    print("RESULT no Git Worktree Client application on the AT-SPI bus")
+    print("RESULT no Simple Git Desktop application on the AT-SPI bus")
     sys.exit(2)
 count = {"nodes": 0, "buttons": 0, "unnamed": 0}
 unnamed = []

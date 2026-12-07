@@ -14,10 +14,10 @@ A per-user MSI of the portable `win-x64` package, built with WiX Toolset 5.0.2.
 ## Build
 
 ```powershell
-pwsh packaging/installers/windows.ps1 -Archive artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-win-x64.zip -OutputDirectory artifacts/packages/0.33.0
+pwsh packaging/installers/windows.ps1 -Archive artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.zip -OutputDirectory artifacts/packages/0.33.0
 ```
 
-Writes `GitWorktreeClient-<version>-win-x64.msi` and `GitWorktreeClient-<version>-win-x64.msi.manifest.json` (size,
+Writes `SimpleGitDesktop-<version>-win-x64.msi` and `SimpleGitDesktop-<version>-win-x64.msi.manifest.json` (size,
 SHA-256, product and package codes, source zip, validation result). Needs Windows, PowerShell 7.4+, the .NET SDK and,
 on first use, nuget.org. Takes about 3 minutes here, most of it compressing the cabinet (LZX). Exit code non-zero on
 any failure. The script:
@@ -34,7 +34,7 @@ any failure. The script:
    extra file and nothing outside the install folder.
 
 `-TestVersion 0.33.1` builds a test package from the same zip with another version number
-(`GitWorktreeClient-0.33.1-win-x64-test.msi`, its own product code) for upgrade and downgrade tests. Never publish one.
+(`SimpleGitDesktop-0.33.1-win-x64-test.msi`, its own product code) for upgrade and downgrade tests. Never publish one.
 `-KeepWork` keeps the work folder (`<OutputDirectory>/.stage/msi-win-x64`: `Files.wxs`, build log, administrative
 image and its log).
 
@@ -51,38 +51,38 @@ custom code beyond WiX's own UI and launch actions. Moving to WiX 6 or 7 later m
 not need changes.
 
 **Per user, no elevation.** `Scope="perUser"` (summary word count 10: compressed, no elevation). Default folder
-`%LOCALAPPDATA%\Programs\Git Worktree Client`, changeable in the wizard or with `INSTALLFOLDER=...`. The chosen folder
-is stored in `HKCU\Software\GitWorktreeClient\InstallFolder` and read back on upgrade, repair and removal, so a custom
+`%LOCALAPPDATA%\Programs\Simple Git Desktop`, changeable in the wizard or with `INSTALLFOLDER=...`. The chosen folder
+is stored in `HKCU\Software\SimpleGitDesktop\InstallFolder` and read back on upgrade, repair and removal, so a custom
 folder is kept. `ALLUSERS` on the command line is refused (a launch condition), because a per-machine install of
 files in a profile folder would be broken for other users.
 
 **Components.** One component per folder (two: the top folder and `licenses\`), each with a value under
-`HKCU\Software\GitWorktreeClient` as its key path, which is what ICE38 asks of files in a profile folder; plus one for the
+`HKCU\Software\SimpleGitDesktop` as its key path, which is what ICE38 asks of files in a profile folder; plus one for the
 shortcut and one for the folder record. Component GUIDs are derived from the folder name and stay the same across
 versions. Upgrades remove the old version completely before installing the new one (`RemoveExistingProducts` after
 `InstallValidate`), so a component whose file list changes between versions is not a problem. Each profile folder has a
 `RemoveFolder` entry (ICE64), which removes it on uninstall only when it is empty: `%LOCALAPPDATA%\Programs` goes only
 if nothing else is in it.
 
-**What uninstall removes.** The installed files, both folders, the shortcut, the `HKCU\Software\GitWorktreeClient`
+**What uninstall removes.** The installed files, both folders, the shortcut, the `HKCU\Software\SimpleGitDesktop`
 values and, once empty, the key (expected Windows Installer behaviour; QA step 6 checks it), the Add/Remove Programs entry (for a per-user
 product Windows Installer keeps it under `HKLM\…\Installer\UserData\<user SID>\Products`, not under
 `HKCU\…\Uninstall`) and its cached icon.
-It does not touch `%LOCALAPPDATA%\GitWorktreeClient` (settings) or anything the app writes elsewhere. Files someone
+It does not touch `%LOCALAPPDATA%\SimpleGitDesktop` (settings) or anything the app writes elsewhere. Files someone
 adds to the install folder stay, with the folder; the installer never deletes folders recursively, because the folder
 can be one the user picked.
 
-**Start menu.** "Git Worktree Client" directly under the user's Start menu Programs folder, not advertised, target
-`[INSTALLFOLDER]GitWorktreeClient.exe`, working folder the install folder; its icon is the executable's own (the app
+**Start menu.** "Simple Git Desktop" directly under the user's Start menu Programs folder, not advertised, target
+`[INSTALLFOLDER]SimpleGitDesktop.exe`, working folder the install folder; its icon is the executable's own (the app
 icon). No desktop shortcut.
 
-**Add/Remove Programs.** Name "Git Worktree Client", publisher "Vladimir Moushkov", version, icon (`ARPPRODUCTICON`,
-the app's `.ico`), help, about and update links to `https://github.com/vladimirmoushkov/git-worktree-client` (update:
+**Add/Remove Programs.** Name "Simple Git Desktop", publisher "Vladimir Moushkov", version, icon (`ARPPRODUCTICON`,
+the app's `.ico`), help, about and update links to `https://github.com/vladimirmoushkov/simple-git-desktop` (update:
 `/releases`), install location, no Modify button (WixUI_InstallDir sets `ARPNOMODIFY`); Repair and Uninstall stay.
 
 **Upgrades.** UpgradeCode `{16DF99CD-81BB-4418-BE20-E3B7AD2C63AC}`: never change it. `MajorUpgrade` with
 `AllowSameVersionUpgrades`: a newer version, or another build of the same version, replaces the installed one in place.
-A newer installed version stops an older package with "A newer version of Git Worktree Client is already installed…"
+A newer installed version stops an older package with "A newer version of Simple Git Desktop is already installed…"
 (exit code 1603 when quiet). The product code is derived from the inputs, so installing the same MSI again finds the
 product installed: the wizard offers Repair and Remove, and a quiet `/i` changes nothing.
 
@@ -94,7 +94,7 @@ two navigation events with a higher order override WixUI's Welcome → licence a
 Installer runs only the NewDialog event with the largest order). **To add the licence**, put the RTF at
 `packaging/windows/installer/License.rtf`; the build then passes it to WixUI and the stock licence page appears.
 (Without it the unused licence dialog still exists in the MSI, holding WiX's placeholder text.) The finish page offers
-"Launch Git Worktree Client", ticked, after a first install or an upgrade only; quiet installs never start the app.
+"Launch Simple Git Desktop", ticked, after a first install or an upgrade only; quiet installs never start the app.
 
 **Bitmaps.** White banner with a 40 px icon at the right (the page title and description are drawn in black over the
 left part); the dialog bitmap has a 164 px near-white band (`PanelBg`, edge `Line`) with a 96 px icon, and white where
@@ -143,7 +143,7 @@ the same bytes.
 - **A real install, upgrade, repair or uninstall**, and anything only those show: the Start menu entry, the Add/Remove
   Programs entry, the remembered folder, registry and folder clean-up, files in use. QA runs these (below).
 - **The wizard on screen**: page order without the licence page, the bitmaps in the real dialogs at 100–200 %,
-  "Launch Git Worktree Client". Only the tables and the preview renders were checked.
+  "Launch Simple Git Desktop". Only the tables and the preview renders were checked.
 - Windows 10; a non-English Windows (the wizard is English only); a roaming profile; installing next to R32.
 - Signing: the MSI is unsigned, like the executable, so SmartScreen will warn on download.
 
@@ -157,36 +157,36 @@ replacement for the next reboot (exit 3010).
 ```powershell
 # --- inputs: the MSI under test and two test packages from the same zip ---
 $repo  = (git rev-parse --show-toplevel)                           # this repository's checkout
-$zip   = "$repo\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip"   # the zip under test
-$work  = Join-Path $env:LOCALAPPDATA "Temp\gwc-msi-qa-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+$zip   = "$repo\artifacts\packages\0.33.0\SimpleGitDesktop-0.33.0-win-x64.zip"   # the zip under test
+$work  = Join-Path $env:LOCALAPPDATA "Temp\simplegit-msi-qa-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
 New-Item -ItemType Directory $work | Out-Null
 Copy-Item $zip, ($zip -replace '\.zip$', '.manifest.json') $work   # never build inside the release folder
 $zipCopy = Join-Path $work (Split-Path $zip -Leaf)
 pwsh $repo\packaging\installers\windows.ps1 -Archive $zipCopy -OutputDirectory $work\msi
 pwsh $repo\packaging\installers\windows.ps1 -Archive $zipCopy -OutputDirectory $work\msi -TestVersion 0.33.0
 pwsh $repo\packaging\installers\windows.ps1 -Archive $zipCopy -OutputDirectory $work\msi -TestVersion 0.33.1
-$msi  = "$work\msi\GitWorktreeClient-0.33.0-win-x64.msi"          # record its SHA-256 (sidecar .manifest.json)
-$same = "$work\msi\GitWorktreeClient-0.33.0-win-x64-test.msi"     # same version, other product code
-$up   = "$work\msi\GitWorktreeClient-0.33.1-win-x64-test.msi"     # newer version
+$msi  = "$work\msi\SimpleGitDesktop-0.33.0-win-x64.msi"          # record its SHA-256 (sidecar .manifest.json)
+$same = "$work\msi\SimpleGitDesktop-0.33.0-win-x64-test.msi"     # same version, other product code
+$up   = "$work\msi\SimpleGitDesktop-0.33.1-win-x64-test.msi"     # newer version
 
 $installer = New-Object -ComObject WindowsInstaller.Installer
-$dir  = Join-Path $env:LOCALAPPDATA 'Programs\Git Worktree Client'
-$lnk  = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Git Worktree Client.lnk'
-$key  = 'HKCU:\Software\GitWorktreeClient'
+$dir  = Join-Path $env:LOCALAPPDATA 'Programs\Simple Git Desktop'
+$lnk  = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Simple Git Desktop.lnk'
+$key  = 'HKCU:\Software\SimpleGitDesktop'
 $sid  = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $codes = [ordered]@{}; foreach ($m in $msi, $same, $up) { $codes[(Split-Path $m -Leaf)] = (Get-Content "$m.manifest.json" -Raw | ConvertFrom-Json).msi.productCode }
 function Invoke-Msi([string] $Arguments) { (Start-Process msiexec.exe -ArgumentList $Arguments -Wait -PassThru -NoNewWindow).ExitCode }
 function Show-State {                         # 5 = installed for this user, -1 = not installed
     foreach ($name in $codes.Keys) { '{0,-44} {1} {2}' -f $name, $codes[$name], $installer.ProductState($codes[$name]) } }
-function Get-Entries {                        # Add/Remove Programs entries named Git Worktree Client (this user, per machine)
+function Get-Entries {                        # Add/Remove Programs entries named Simple Git Desktop (this user, per machine)
     # Per-user MSI products keep their entry under UserData\<user SID>, not under HKCU\...\Uninstall.
     foreach ($s in $sid, 'S-1-5-18') {
         Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$s\Products" -ErrorAction SilentlyContinue |
             ForEach-Object { Get-ItemProperty "$($_.PSPath)\InstallProperties" -ErrorAction SilentlyContinue } |
-            Where-Object DisplayName -eq 'Git Worktree Client' |
+            Where-Object DisplayName -eq 'Simple Git Desktop' |
             Select-Object DisplayName, DisplayVersion, Publisher, InstallLocation, DisplayIcon, HelpLink, URLInfoAbout, URLUpdateInfo, NoModify, UninstallString }
     foreach ($u in 'HKCU:', 'HKLM:', 'HKLM:\SOFTWARE\WOW6432Node' | ForEach-Object { "$_\Software\Microsoft\Windows\CurrentVersion\Uninstall" }) {
-        Get-ChildItem $u -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object DisplayName -eq 'Git Worktree Client' |
+        Get-ChildItem $u -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object DisplayName -eq 'Simple Git Desktop' |
             Select-Object PSPath, DisplayName, DisplayVersion }
 }
 function Test-Files([string] $Folder) {      # the installed files against the zip's manifest
@@ -201,7 +201,7 @@ function Test-Files([string] $Folder) {      # the installed files against the z
 Show-State; Get-Entries                                   # expect: -1 for all three; no entries
 Test-Path $dir, $lnk, $key                                # expect: False False False
 $programsBefore = Test-Path (Join-Path $env:LOCALAPPDATA 'Programs')
-$settings = Get-ChildItem -Recurse -File (Join-Path $env:LOCALAPPDATA 'GitWorktreeClient') -ErrorAction SilentlyContinue | Get-FileHash
+$settings = Get-ChildItem -Recurse -File (Join-Path $env:LOCALAPPDATA 'SimpleGitDesktop') -ErrorAction SilentlyContinue | Get-FileHash
 
 # --- 1. install ---
 Invoke-Msi "/i `"$msi`" /qn /l*v `"$work\1-install.log`""                 # expect 0, and no UAC prompt
@@ -213,11 +213,11 @@ $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath; 
 Get-ItemProperty $key                                     # InstallFolder = "$dir\", StartMenuShortcut, Files:., Files:licenses
 # headless self-check from the installed folder, on a disposable repository (nothing is written into $dir)
 $fixture = Join-Path $work 'fixture'
-$checkout = pwsh -NoProfile -File $repo\src\GitWorktreeClient.Desktop\Shots\New-ChangesFixture.ps1 -Root $fixture | Select-Object -Last 1
+$checkout = pwsh -NoProfile -File $repo\src\SimpleGit.Desktop\Shots\New-ChangesFixture.ps1 -Root $fixture | Select-Object -Last 1
 $env:GIT_CONFIG_GLOBAL = "$fixture\gitconfig"; $env:GIT_CONFIG_NOSYSTEM = '1'; $env:GIT_TERMINAL_PROMPT = '0'
-$env:GIT_WORKTREE_CLIENT_SETTINGS_PATH = "$work\settings.json"
-& "$dir\GitWorktreeClient.exe" --selfcheck --area shell --repo $checkout | Out-Host; $LASTEXITCODE   # expect 0
-Remove-Item Env:GIT_CONFIG_GLOBAL, Env:GIT_CONFIG_NOSYSTEM, Env:GIT_TERMINAL_PROMPT, Env:GIT_WORKTREE_CLIENT_SETTINGS_PATH
+$env:SIMPLE_GIT_DESKTOP_SETTINGS_PATH = "$work\settings.json"
+& "$dir\SimpleGitDesktop.exe" --selfcheck --area shell --repo $checkout | Out-Host; $LASTEXITCODE   # expect 0
+Remove-Item Env:GIT_CONFIG_GLOBAL, Env:GIT_CONFIG_NOSYSTEM, Env:GIT_TERMINAL_PROMPT, Env:SIMPLE_GIT_DESKTOP_SETTINGS_PATH
 
 # --- 2. the same MSI again, then a repair ---
 Invoke-Msi "/i `"$msi`" /qn /l*v `"$work\2-again.log`""                   # expect 0; Show-State and Get-Entries unchanged
@@ -237,20 +237,20 @@ Test-Files $dir                                           # expect 0 and 0, same
 
 # --- 5. downgrade is refused ---
 Invoke-Msi "/i `"$msi`" /qn /l*v `"$work\5-downgrade.log`""               # expect 1603
-Select-String 'A newer version of Git Worktree Client is already installed' "$work\5-downgrade.log"
+Select-String 'A newer version of Simple Git Desktop is already installed' "$work\5-downgrade.log"
 Show-State                                                # still 5 for 0.33.1 only
 
 # --- 6. uninstall and check that nothing remains ---
-$code = $codes['GitWorktreeClient-0.33.1-win-x64-test.msi']
+$code = $codes['SimpleGitDesktop-0.33.1-win-x64-test.msi']
 Invoke-Msi "/x `"$up`" /qn /l*v `"$work\6-uninstall.log`""                # expect 0
 Show-State; Get-Entries                                   # expect -1 for all three; no entries
 Test-Path $dir, $lnk, $key, "$env:APPDATA\Microsoft\Installer\$code"      # expect False False False False
 Test-Path (Join-Path $env:LOCALAPPDATA 'Programs')        # as before ($programsBefore), unless it held nothing else
-$after = Get-ChildItem -Recurse -File (Join-Path $env:LOCALAPPDATA 'GitWorktreeClient') -ErrorAction SilentlyContinue | Get-FileHash
+$after = Get-ChildItem -Recurse -File (Join-Path $env:LOCALAPPDATA 'SimpleGitDesktop') -ErrorAction SilentlyContinue | Get-FileHash
 Compare-Object @($settings) @($after) -Property Path, Hash # expect no output: settings untouched
 
 # --- 7. a custom folder is kept across an upgrade and removed on uninstall ---
-$custom = Join-Path $work 'GWC Custom'
+$custom = Join-Path $work 'SimpleGitDesktop Custom'
 Invoke-Msi "/i `"$msi`" /qn INSTALLFOLDER=`"$custom`" /l*v `"$work\7-custom.log`""   # expect 0
 Test-Files $custom; Test-Path $dir                        # 0 and 0; False
 Invoke-Msi "/i `"$up`" /qn /l*v `"$work\7-custom-upgrade.log`""           # expect 0

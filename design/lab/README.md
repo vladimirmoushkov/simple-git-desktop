@@ -1,7 +1,7 @@
 # Design lab
 
 Renders a static mock of the main window with the real theme files
-(`src/GitWorktreeClient.Desktop/Theme/*.axaml`) through Avalonia's headless Skia backend,
+(`src/SimpleGit.Desktop/Theme/*.axaml`) through Avalonia's headless Skia backend,
 in light and dark, for the Changes view, the History view and an open selector flyout.
 It needs no display and no repository.
 

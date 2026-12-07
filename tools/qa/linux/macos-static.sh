@@ -1,18 +1,18 @@
 #!/bin/sh
-# Static verification of the macOS package, re-run by QA in the gwc-packager:1 image (no Mac):
+# Static verification of the macOS package, re-run by QA in the simplegit-packager:1 image (no Mac):
 #   docker run --rm -v <packages>:/pkg:ro -v <repo>/packaging/macos:/mac:ro -v <repo>/tools/qa/linux:/qa:ro \
-#     -v <evidence>:/evidence gwc-packager:1 sh /qa/macos-static.sh
+#     -v <evidence>:/evidence simplegit-packager:1 sh /qa/macos-static.sh
 # Hash against SHA256SUMS and the manifest; fresh unzip; every file against the manifest; check-seal.py (seal,
 # code-page hashes, nested cdhashes, symlinks); every Mach-O arm64-only (llvm-lipo and file); Info.plist values;
 # rcodesign parses the main executable's signature.
 set -u
-zip=/pkg/GitWorktreeClient-0.33.0-osx-arm64.zip
-manifest=/pkg/GitWorktreeClient-0.33.0-osx-arm64.manifest.json
+zip=/pkg/SimpleGitDesktop-0.33.0-osx-arm64.zip
+manifest=/pkg/SimpleGitDesktop-0.33.0-osx-arm64.manifest.json
 fails=0
 ok() { echo "PASS  $*"; }
 bad() { echo "FAIL  $*"; fails=$((fails + 1)); }
 have=$(sha256sum "$zip" | cut -d' ' -f1)
-grep -q "^$have  GitWorktreeClient-0.33.0-osx-arm64.zip" /pkg/SHA256SUMS && ok "zip SHA-256 $have in SHA256SUMS" || bad "zip SHA-256 $have not in SHA256SUMS"
+grep -q "^$have  SimpleGitDesktop-0.33.0-osx-arm64.zip" /pkg/SHA256SUMS && ok "zip SHA-256 $have in SHA256SUMS" || bad "zip SHA-256 $have not in SHA256SUMS"
 grep -q "\"sha256\": \"$have\"" "$manifest" && ok "zip SHA-256 matches the manifest" || bad "zip SHA-256 differs from the manifest"
 work=$(mktemp -d); unzip -q "$zip" -d "$work"
 # every manifest entry: size and SHA-256 (symlinks are listed by their target text when the manifest says so)
@@ -41,15 +41,15 @@ done <"$work/files.txt"
 python3 - "$app/Contents/Info.plist" <<'EOF'
 import plistlib, sys
 p = plistlib.load(open(sys.argv[1], 'rb'))
-want = {"CFBundleIdentifier": "org.gitworktreeclient.GitWorktreeClient", "CFBundleShortVersionString": "0.33.0",
-        "CFBundleVersion": "0.33.0", "CFBundleExecutable": "GitWorktreeClient", "NSHighResolutionCapable": True,
+want = {"CFBundleIdentifier": "io.github.vladimirmoushkov.simplegitdesktop", "CFBundleShortVersionString": "0.33.0",
+        "CFBundleVersion": "0.33.0", "CFBundleExecutable": "SimpleGitDesktop", "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "14.0"}
 for k, v in want.items():
     print(("PASS" if p.get(k) == v else "FAIL") + f"  Info.plist {k} = {p.get(k)!r}")
 print(("PASS" if "CFBundleDocumentTypes" not in p and "CFBundleURLTypes" not in p else "FAIL") + "  Info.plist has no document or URL types")
 print("INFO  Info.plist LSArchitecturePriority = %r, CFBundleIconFile = %r" % (p.get("LSArchitecturePriority"), p.get("CFBundleIconFile")))
 EOF
-exe="$app/Contents/MacOS/GitWorktreeClient"
+exe="$app/Contents/MacOS/SimpleGitDesktop"
 [ -x "$exe" ] && ok "main executable is executable ($(stat -c %A "$exe"))" || bad "main executable mode"
 rcodesign print-signature-info "$exe" >"$work/sig.txt" 2>&1 && ok "rcodesign print-signature-info parses the main executable" || bad "rcodesign print-signature-info"
 grep -iE 'adhoc|flags' "$work/sig.txt" | head -n 3 | sed 's/^/INFO  /'

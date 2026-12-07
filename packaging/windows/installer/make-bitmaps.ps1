@@ -12,8 +12,8 @@
   Both are 24-bit BMP files at 96 DPI. Windows Installer stretches them to the dialog size (2x at 200 % scaling),
   so keep them flat: solid fills, the icon, no gradients, no thin detail.
 
-  Colours come from design/palette.json (light theme), the icon from src/GitWorktreeClient.Desktop/Assets/
-  GitWorktreeClient.png. Change the layout values below and run the script again; it rewrites the two files next to
+  Colours come from design/palette.json (light theme), the icon from src/SimpleGit.Desktop/Assets/
+  SimpleGitDesktop.png. Change the layout values below and run the script again; it rewrites the two files next to
   it, and with -Preview it also renders mock wizard pages at 100, 150 and 200 % (bitmaps stretched with nearest
   neighbour, as StretchBlt does) so the art can be checked against where WixUI puts its text.
 
@@ -30,7 +30,7 @@ Add-Type -AssemblyName System.Drawing
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $palette = (Get-Content (Join-Path $root 'design/palette.json') -Raw | ConvertFrom-Json).light
-$iconPath = Join-Path $root 'src/GitWorktreeClient.Desktop/Assets/GitWorktreeClient.png'
+$iconPath = Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.png'
 
 # ---------------------------------------------------------------- layout (pixels at 100 %)
 $Layout = @{
@@ -40,7 +40,7 @@ $Layout = @{
     PanelWidth  = 164                  # WixUI's text starts at 135 dialog units = 180 px
     DialogIcon  = 96                   # icon size in the band
     DialogIconTop = 48
-    ProductName = $null                # e.g. 'Git Worktree Client' to print the name under the icon
+    ProductName = $null                # e.g. 'Simple Git Desktop' to print the name under the icon
     NameColor   = $palette.Text
     BannerIcon  = 40                   # icon size in the banner
     BannerIconRight = 12               # gap to the right edge
@@ -161,8 +161,8 @@ foreach ($scale in 100, 150, 200) {
     $u = 4.0 / 3.0 * $scale / 100
     $page, $g = New-Page $u
     Draw-Stretched $g $dialogBmp 370 234 $u
-    Draw-Text $g 'Welcome to the Git Worktree Client Setup Wizard' 135 20 220 60 $u 12 $false
-    Draw-Text $g 'The Setup Wizard will install Git Worktree Client on your computer. Click Next to continue or Cancel to exit the Setup Wizard.' 135 80 220 60 $u 8 $false
+    Draw-Text $g 'Welcome to the Simple Git Desktop Setup Wizard' 135 20 220 60 $u 12 $false
+    Draw-Text $g 'The Setup Wizard will install Simple Git Desktop on your computer. Click Next to continue or Cancel to exit the Setup Wizard.' 135 80 220 60 $u 8 $false
     Draw-Bottom $g $u 'Next'
     $g.Dispose(); $page.Save((Join-Path $Preview "welcome-$scale.png"), [System.Drawing.Imaging.ImageFormat]::Png); $page.Dispose()
 
@@ -171,16 +171,16 @@ foreach ($scale in 100, 150, 200) {
     $g.FillRectangle([System.Drawing.Brushes]::DarkGray, 0, [int](44 * $u), [int](370 * $u), [Math]::Max(1, [int]($u * 0.75)))
     Draw-Text $g 'Destination Folder' 15 6 200 15 $u 9 $true
     Draw-Text $g 'Click Next to install to the default folder or click Change to choose another.' 25 23 280 15 $u 8 $false
-    Draw-Text $g 'Install Git Worktree Client to:' 20 60 290 30 $u 8 $false
-    Draw-Text $g 'C:\Users\you\AppData\Local\Programs\Git Worktree Client\' 20 80 320 18 $u 8 $false
+    Draw-Text $g 'Install Simple Git Desktop to:' 20 60 290 30 $u 8 $false
+    Draw-Text $g 'C:\Users\you\AppData\Local\Programs\Simple Git Desktop\' 20 80 320 18 $u 8 $false
     Draw-Bottom $g $u 'Next'
     $g.Dispose(); $page.Save((Join-Path $Preview "folder-$scale.png"), [System.Drawing.Imaging.ImageFormat]::Png); $page.Dispose()
 
     $page, $g = New-Page $u
     Draw-Stretched $g $dialogBmp 370 234 $u
-    Draw-Text $g 'Completed the Git Worktree Client Setup Wizard' 135 20 220 60 $u 12 $false
+    Draw-Text $g 'Completed the Simple Git Desktop Setup Wizard' 135 20 220 60 $u 12 $false
     Draw-Text $g 'Click the Finish button to exit the Setup Wizard.' 135 70 220 40 $u 8 $false
-    Draw-Text $g '[x] Launch Git Worktree Client' 135 190 220 40 $u 8 $false
+    Draw-Text $g '[x] Launch Simple Git Desktop' 135 190 220 40 $u 8 $false
     Draw-Bottom $g $u 'Finish'
     $g.Dispose(); $page.Save((Join-Path $Preview "finish-$scale.png"), [System.Drawing.Imaging.ImageFormat]::Png); $page.Dispose()
 }

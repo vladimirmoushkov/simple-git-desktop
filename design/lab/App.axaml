@@ -8,8 +8,8 @@
         <ResourceInclude Source="avares://Lab/Theme/Palette.axaml" />
         <ResourceInclude Source="avares://Lab/Theme/Icons.axaml" />
       </ResourceDictionary.MergedDictionaries>
-      <FontFamily x:Key="GwcUiFont">fonts:Inter#Inter, Segoe UI, sans-serif</FontFamily>
-      <FontFamily x:Key="GwcMonoFont">Cascadia Mono, Consolas, monospace</FontFamily>
+      <FontFamily x:Key="SgUiFont">fonts:Inter#Inter, Segoe UI, sans-serif</FontFamily>
+      <FontFamily x:Key="SgMonoFont">Cascadia Mono, Consolas, monospace</FontFamily>
     </ResourceDictionary>
   </Application.Resources>
   <Application.Styles>

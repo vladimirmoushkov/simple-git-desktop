@@ -7,7 +7,7 @@ rounds=${1:-8}; mode=${2:-wm}
 gitsetup; rm -rf ~/cl && git init -q ~/cl && cd ~/cl && echo a >a.txt && git add . && git commit -qm init && cd ~
 for r in $(seq 1 "$rounds"); do
   export SETTINGS=/home/qa/settings-cl-$r.json; rm -f "$SETTINGS"
-  if [ "$mode" = csd ]; then GWC_LINUX_CSD=1 launch ~/cl; else launch ~/cl; fi
+  if [ "$mode" = csd ]; then SIMPLE_GIT_DESKTOP_LINUX_CSD=1 launch ~/cl; else launch ~/cl; fi
   waitwin; pid=$(apppid); w=$(win)
   xdotool windowminimize "$w"; sleep 2; xdotool windowactivate "$w"; sleep 2
   echo "edit $r" >>~/cl/a.txt; sleep 2; shot "cl-$mode-$r-before-close"

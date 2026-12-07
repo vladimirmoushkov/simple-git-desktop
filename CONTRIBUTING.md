@@ -4,7 +4,7 @@ Thanks for helping. Bug reports, macOS test results and focused pull requests ar
 
 ## Reporting a problem
 
-[Open an issue](https://github.com/vladimirmoushkov/git-worktree-client/issues) with:
+[Open an issue](https://github.com/vladimirmoushkov/simple-git-desktop/issues) with:
 
 - the version and package you installed (for example `0.33.0`, `win-x64.msi`), and your OS version;
 - what you did, what you expected, and what happened, as exact steps;
@@ -17,24 +17,24 @@ Remove anything private (repository names, paths, remote URLs) before posting. F
 You need the [.NET 10 SDK](https://dotnet.microsoft.com/download) and Git. The SDK version is pinned in `global.json`.
 
 ```sh
-dotnet build GitWorktreeClient.sln -c Release
-dotnet run --project src/GitWorktreeClient.Desktop -c Release -- [path/to/checkout]
-dotnet test tests/GitWorktreeClient.Core.Tests -c Release
-dotnet test tests/GitWorktreeClient.Workspace.Tests -c Release
+dotnet build SimpleGit.sln -c Release
+dotnet run --project src/SimpleGit.Desktop -c Release -- [path/to/checkout]
+dotnet test tests/SimpleGit.Core.Tests -c Release
+dotnet test tests/SimpleGit.Workspace.Tests -c Release
 ```
 
 The app also has headless modes that render the real window without showing it. They are useful for UI changes:
 
 ```sh
 # Drive every area against throwaway fixture repositories and check the result
-dotnet run --project src/GitWorktreeClient.Desktop -c Release -- --selfcheck --area all
+dotnet run --project src/SimpleGit.Desktop -c Release -- --selfcheck --area all
 # Render screenshots of an area in light and dark, at several sizes and scales
-dotnet run --project src/GitWorktreeClient.Desktop -c Release -- --shots artifacts/shots --area changes
+dotnet run --project src/SimpleGit.Desktop -c Release -- --shots artifacts/shots --area changes
 ```
 
 The areas are `shell`, `header`, `changes`, `history` and `settings`; `--shots <dir> --area sync` renders only the sync button's commits card and the Commit button on their own fixture. Release packages and installers are built with `pwsh packaging/build.ps1`; see [docs/PACKAGING.md](docs/PACKAGING.md).
 
-`src/GitWorktreeClient.App` is the WPF client from R32. It builds on Windows only and is kept as a reference; new work goes into Core, Workspace and Desktop.
+`src/SimpleGit.R32` is the WPF client from R32. It builds on Windows only and is kept as a reference; new work goes into Core, Workspace and Desktop.
 
 ## Making a change
 

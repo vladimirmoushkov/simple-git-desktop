@@ -6,7 +6,7 @@
 #   tools/demo/new-demo-repository.sh <parent-folder> [<remote-folder>]
 #
 # Then render it headlessly (no window is shown):
-#   dotnet run --project src/GitWorktreeClient.Desktop -c Release -- --shots <out> --repo <parent-folder>/orchard-heatwave
+#   dotnet run --project src/SimpleGit.Desktop -c Release -- --shots <out> --repo <parent-folder>/orchard-heatwave
 #
 # Everything it writes is below the two folders it is given; it refuses to run if any target exists.
 set -eu

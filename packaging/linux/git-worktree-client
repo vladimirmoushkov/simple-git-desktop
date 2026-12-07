@@ -1,6 +1,0 @@
-#!/bin/sh
-# Starts Git Worktree Client from the folder this launcher lives in (also when started through a symlink).
-# Usage: git-worktree-client [path-to-checkout]
-self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
-here=$(dirname "$self")
-exec "$here/app/GitWorktreeClient" "$@"

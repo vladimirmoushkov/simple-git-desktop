@@ -1,0 +1,6 @@
+#!/bin/sh
+# Starts Simple Git Desktop from the folder this launcher lives in (also when started through a symlink).
+# Usage: simple-git-desktop [path-to-checkout]
+self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+here=$(dirname "$self")
+exec "$here/app/SimpleGitDesktop" "$@"

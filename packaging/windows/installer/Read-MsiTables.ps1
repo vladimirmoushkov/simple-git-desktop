@@ -9,7 +9,7 @@
   of packaging/installers/windows.ps1 and for QA.
 
 .EXAMPLE
-  pwsh packaging/windows/installer/Read-MsiTables.ps1 artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-win-x64.msi
+  pwsh packaging/windows/installer/Read-MsiTables.ps1 artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.msi
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory, Position = 0)] [string] $Msi)

@@ -2,7 +2,7 @@
   <img src="docs/images/icon.png" width="88" height="88" alt="">
 </p>
 
-<h1 align="center">Git Worktree Client</h1>
+<h1 align="center">Simple Git Desktop</h1>
 
 <p align="center">
   A fast, focused desktop Git client for working in several checkouts of one repository at once.<br>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/vladimirmoushkov/git-worktree-client/releases/latest"><b>Download</b></a> ·
+  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest"><b>Download</b></a> ·
   <a href="docs/INSTALL.md">Install guide</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a>
@@ -23,7 +23,7 @@
 
 ## Why
 
-[Git worktrees](https://git-scm.com/docs/git-worktree) let one repository keep several branches checked out side by side: a feature in one folder, a hotfix in another, a review in a third. Git Worktree Client is built around that. The title bar holds three selectors — **repository → worktree → branch** — so moving between checkouts is one click, and everything below them is about the change in front of you: what is modified, what is staged, and what the diff says.
+[Git worktrees](https://git-scm.com/docs/git-worktree) let one repository keep several branches checked out side by side: a feature in one folder, a hotfix in another, a review in a third. Simple Git Desktop is built around that. The title bar holds three selectors — **repository → worktree → branch** — so moving between checkouts is one click, and everything below them is about the change in front of you: what is modified, what is staged, and what the diff says.
 
 <p align="center">
   <picture>
@@ -51,15 +51,15 @@ It stays responsive on large repositories. Every Git read runs off the UI thread
 
 ## Download
 
-Get the latest version from the [Releases page](https://github.com/vladimirmoushkov/git-worktree-client/releases/latest). Every package includes the .NET runtime; you only need [Git](https://git-scm.com/downloads) 2.36 or later.
+Get the latest version from the [Releases page](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest). Every package includes the .NET runtime; you only need [Git](https://git-scm.com/downloads) 2.36 or later.
 
 | System | Installer | Portable |
 | --- | --- | --- |
-| Windows 10 or 11, x64 | `GitWorktreeClient-<version>-win-x64.msi` — per-user, no administrator rights | `GitWorktreeClient-<version>-win-x64.zip` |
-| macOS 14 or later, Apple silicon | `GitWorktreeClient-<version>-osx-arm64.dmg` — drag to Applications | `GitWorktreeClient-<version>-osx-arm64.zip` |
-| Debian 12+, Ubuntu 24.04+ | `git-worktree-client_<version>_amd64.deb` | `GitWorktreeClient-<version>-linux-x64.tar.gz` |
-| Fedora, RHEL 9 family, openSUSE | `git-worktree-client-<version>-1.x86_64.rpm` | ″ |
-| Arch Linux | `git-worktree-client-<version>-1-x86_64.pkg.tar.zst` | ″ |
+| Windows 10 or 11, x64 | `SimpleGitDesktop-<version>-win-x64.msi` — per-user, no administrator rights | `SimpleGitDesktop-<version>-win-x64.zip` |
+| macOS 14 or later, Apple silicon | `SimpleGitDesktop-<version>-osx-arm64.dmg` — drag to Applications | `SimpleGitDesktop-<version>-osx-arm64.zip` |
+| Debian 12+, Ubuntu 24.04+ | `simple-git-desktop_<version>_amd64.deb` | `SimpleGitDesktop-<version>-linux-x64.tar.gz` |
+| Fedora, RHEL 9 family, openSUSE | `simple-git-desktop-<version>-1.x86_64.rpm` | ″ |
+| Arch Linux | `simple-git-desktop-<version>-1-x86_64.pkg.tar.zst` | ″ |
 
 The packages are not code-signed or notarized yet, so Windows SmartScreen and macOS Gatekeeper ask before the first start. The [install guide](docs/INSTALL.md) has the exact steps for each system, how to verify the `SHA256SUMS`, and how to uninstall.
 
@@ -67,7 +67,7 @@ The packages are not code-signed or notarized yet, so Windows SmartScreen and ma
 
 Measured on the packaged build against R32, the last Windows-only (WPF) release, in 20 interleaved rounds on the same machine under the same background load. The interactions ran on a private reference repository with 1,160 files; the scroll test ran on generated scale fixtures (up to 100,000 files and 1,000,000 commits), which `tools/` can recreate. Median / p95 in milliseconds.
 
-| Interaction | Target (p95) | R32 | Git Worktree Client |
+| Interaction | Target (p95) | R32 | Simple Git Desktop |
 | --- | ---: | ---: | ---: |
 | Switch to History, first response | 50 | 30.4 / 40.1 | **11.1 / 17.0** |
 | First History row | 300 | 163 / 286 | **33.0 / 102** |
@@ -84,16 +84,16 @@ The price is memory: about 276 MB once usable, against R32's 126 MB. The full me
 You need the [.NET 10 SDK](https://dotnet.microsoft.com/download) and Git.
 
 ```sh
-git clone https://github.com/vladimirmoushkov/git-worktree-client.git
-cd git-worktree-client
-dotnet run --project src/GitWorktreeClient.Desktop -c Release
+git clone https://github.com/vladimirmoushkov/simple-git-desktop.git
+cd simple-git-desktop
+dotnet run --project src/SimpleGit.Desktop -c Release
 ```
 
 Run the tests:
 
 ```sh
-dotnet test tests/GitWorktreeClient.Core.Tests -c Release
-dotnet test tests/GitWorktreeClient.Workspace.Tests -c Release
+dotnet test tests/SimpleGit.Core.Tests -c Release
+dotnet test tests/SimpleGit.Workspace.Tests -c Release
 ```
 
 Build the release packages and installers (PowerShell 7.4+; Docker for the macOS and Linux steps):
@@ -108,10 +108,10 @@ They are written to `artifacts/packages/<version>/` with a `SHA256SUMS` file. [P
 
 | Project | Role |
 | --- | --- |
-| [`GitWorktreeClient.Core`](src/GitWorktreeClient.Core) | Git reads and writes: in-process reads through libgit2 where they match Git exactly, the Git command line everywhere else |
-| [`GitWorktreeClient.Workspace`](src/GitWorktreeClient.Workspace) | Workflows, view state, cancellation, bounded caches, the comparison model and settings — no UI framework |
-| [`GitWorktreeClient.Desktop`](src/GitWorktreeClient.Desktop) | The Avalonia 12 app: views, the drawn comparison control, the theme, and small OS adapters in `Platform/` |
-| [`GitWorktreeClient.App`](src/GitWorktreeClient.App) | The WPF client that R32 was built from, kept as the Windows reference (Windows only) |
+| [`SimpleGit.Core`](src/SimpleGit.Core) | Git reads and writes: in-process reads through libgit2 where they match Git exactly, the Git command line everywhere else |
+| [`SimpleGit.Workspace`](src/SimpleGit.Workspace) | Workflows, view state, cancellation, bounded caches, the comparison model and settings — no UI framework |
+| [`SimpleGit.Desktop`](src/SimpleGit.Desktop) | The Avalonia 12 app: views, the drawn comparison control, the theme, and small OS adapters in `Platform/` |
+| [`SimpleGit.R32`](src/SimpleGit.R32) | The WPF client that R32 was built from, kept as the Windows reference (Windows only) |
 
 Read the [architecture decision](docs/ARCHITECTURE.md) for why Avalonia and the rules the code follows, and [Design](docs/DESIGN.md) for the surfaces, colors and spacing.
 
@@ -131,4 +131,4 @@ Version 0.33.0 is the first cross-platform release. Windows and Linux were teste
 
 ## License
 
-Git Worktree Client is licensed under the [Apache License 2.0](LICENSE). It includes third-party components under their own licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+Simple Git Desktop is licensed under the [Apache License 2.0](LICENSE). It includes third-party components under their own licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

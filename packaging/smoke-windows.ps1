@@ -6,24 +6,24 @@
 .DESCRIPTION
   1. Package SHA-256 and size against <package>.manifest.json.
   2. Unpacks into a fresh folder; every file's size and SHA-256 against the manifest, no extra files.
-  3. GitWorktreeClient.exe: product name, version (manifest version) and icon resources.
+  3. SimpleGitDesktop.exe: product name, version (manifest version) and icon resources.
   4. --selfcheck --area all from the unpacked folder (its fixture script, Shots\New-ChangesFixture.ps1, is a
      test-only file copied in after the manifest check and removed afterwards).
   5. A --shots render of the shell area on a disposable fixture repository.
-  6. One bench scenario on a private desktop (src/GitWorktreeClient.Desktop/Bench/Run-PrivateDesktop.ps1;
-     nothing appears on the interactive desktop), GWC_COMPOSITION=redirection; the trace must reach usable and end.
+  6. One bench scenario on a private desktop (src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1;
+     nothing appears on the interactive desktop), SIMPLE_GIT_DESKTOP_COMPOSITION=redirection; the trace must reach usable and end.
   Writes are only made under the working folder; Git uses a private global configuration there.
 
 .EXAMPLE
-  pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-win-x64.zip
+  pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.zip
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)] [string] $Package,
     [string] $Manifest,
     [string] $WorkDir,
-    [string] $FixtureScript = (Join-Path $PSScriptRoot '../src/GitWorktreeClient.Desktop/Shots/New-ChangesFixture.ps1'),
-    [string] $BenchRunner = (Join-Path $PSScriptRoot '../src/GitWorktreeClient.Desktop/Bench/Run-PrivateDesktop.ps1'),
+    [string] $FixtureScript = (Join-Path $PSScriptRoot '../src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1'),
+    [string] $BenchRunner = (Join-Path $PSScriptRoot '../src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1'),
     [string] $Scenario = 'cold-launch',
     [int] $TimeoutMinutes = 30,
     [switch] $Keep
@@ -65,7 +65,7 @@ function Invoke-App([string] $Exe, [string[]] $Arguments, [hashtable] $Environme
 
 $Package = (Resolve-Path -LiteralPath $Package).Path
 if (-not $Manifest) { $Manifest = $Package -replace '\.zip$', '.manifest.json' }
-if (-not $WorkDir) { $WorkDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Temp\gwc-smoke-$([Guid]::NewGuid().ToString('N').Substring(0, 8))" }
+if (-not $WorkDir) { $WorkDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Temp\simplegit-smoke-$([Guid]::NewGuid().ToString('N').Substring(0, 8))" }
 if ((Test-Path $WorkDir) -and (Get-ChildItem -Force $WorkDir | Select-Object -First 1)) { throw "$WorkDir is not empty" }
 New-Item -ItemType Directory -Force $WorkDir | Out-Null
 $work = (Resolve-Path $WorkDir).Path
@@ -94,8 +94,8 @@ $appDir = Split-Path $exe
 $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
 Add-Type -AssemblyName System.Drawing
 $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
-if ($info.ProductName -eq 'Git Worktree Client' -and $info.ProductVersion -like "$($facts.version)*" -and $icon) {
-    Pass "GitWorktreeClient.exe: '$($info.FileDescription)' $($info.ProductVersion), file version $($info.FileVersion), icon present"
+if ($info.ProductName -eq 'Simple Git Desktop' -and $info.ProductVersion -like "$($facts.version)*" -and $icon) {
+    Pass "SimpleGitDesktop.exe: '$($info.FileDescription)' $($info.ProductVersion), file version $($info.FileVersion), icon present"
 } else { Fail "resources: product '$($info.ProductName)', version '$($info.ProductVersion)', icon $([bool]$icon)" }
 
 # 4. Headless checks
@@ -122,7 +122,7 @@ if ($code -eq 0 -and $pngs.Count -gt 0) { Pass "--shots --area shell: $($pngs.Co
 # 6. One bench scenario on a private desktop
 $benchOut = Join-Path $work 'bench'
 $environment = $gitEnv.Clone()
-$environment['GWC_COMPOSITION'] = 'redirection'
+$environment['SIMPLE_GIT_DESKTOP_COMPOSITION'] = 'redirection'
 & $BenchRunner -Exe $exe -Repo $checkout -Scenario $Scenario -Runs 1 -WarmupRuns 0 -Out $benchOut -TimeoutSeconds 300 -Environment $environment *> (Join-Path $work 'bench.log')
 $trace = Get-ChildItem $benchOut -Filter "$Scenario-01.jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1
 $events = if ($trace) { @(Get-Content $trace.FullName | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() }

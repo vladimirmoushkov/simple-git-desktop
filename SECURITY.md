@@ -12,7 +12,7 @@ Only the latest release receives security fixes.
 
 ## What is in scope
 
-Git Worktree Client runs your installed Git and the credential helpers you choose (Git Credential Manager, OpenSSH, Pageant). The app stores the sign-in method, the helper path and the key file path in its settings. It never stores passwords, passphrases, PINs or tokens, and the clone dialog refuses an HTTPS URL that contains a password.
+Simple Git Desktop runs your installed Git and the credential helpers you choose (Git Credential Manager, OpenSSH, Pageant). The app stores the sign-in method, the helper path and the key file path in its settings. It never stores passwords, passphrases, PINs or tokens, and the clone dialog refuses an HTTPS URL that contains a password.
 
 Especially relevant reports:
 

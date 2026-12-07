@@ -33,4 +33,4 @@ The first cross-platform release. The Windows-only WPF client (R32) was ported t
 
 ## R32
 
-The last Windows-only release, built with WPF. Its source is the first commit of this repository (tag `r32-baseline`), and `src/GitWorktreeClient.App` keeps it as the Windows reference.
+The last Windows-only release, built with WPF. Its source is the first commit of this repository (tag `r32-baseline`), and `src/SimpleGit.R32` keeps it as the Windows reference.

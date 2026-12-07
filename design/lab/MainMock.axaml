@@ -1,52 +1,52 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+        xmlns:sg="using:SimpleGit.Desktop.Controls"
         x:Class="Lab.MainMock"
-        FontFamily="{DynamicResource GwcUiFont}" FontSize="13"
-        Background="{DynamicResource GwcPanelBg}" Foreground="{DynamicResource GwcText}">
+        FontFamily="{DynamicResource SgUiFont}" FontSize="13"
+        Background="{DynamicResource SgPanelBg}" Foreground="{DynamicResource SgText}">
   <Grid RowDefinitions="44,24,*" ColumnDefinitions="382,1,*">
     <!-- Level 1: title and status -->
-    <Border Grid.ColumnSpan="3" Grid.RowSpan="2" Background="{DynamicResource GwcChromeBg}" />
+    <Border Grid.ColumnSpan="3" Grid.RowSpan="2" Background="{DynamicResource SgChromeBg}" />
 
     <!-- Level 2: repository chip spans the sidebar -->
     <Button Classes="chip" Margin="8,0,7,0" VerticalAlignment="Center" HorizontalAlignment="Stretch" ToolTip.Tip="Repositories">
       <Grid ColumnDefinitions="Auto,*,Auto">
-        <gwc:Icon Data="{StaticResource IconRepository}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
+        <sg:Icon Data="{StaticResource IconRepository}" Foreground="{DynamicResource SgSelectorMuted}" Margin="0,0,8,0" />
         <TextBlock Grid.Column="1" Text="orchard" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-        <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
+        <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
       </Grid>
     </Button>
 
     <Grid Grid.Column="2" ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto">
       <Button Name="WorktreeChip" Classes="chip" Margin="8,0,0,0" MaxWidth="240" VerticalAlignment="Center" ToolTip.Tip="Worktree">
         <Grid ColumnDefinitions="Auto,*,Auto">
-          <gwc:Icon Data="{StaticResource IconWorktree}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
+          <sg:Icon Data="{StaticResource IconWorktree}" Foreground="{DynamicResource SgSelectorMuted}" Margin="0,0,8,0" />
           <TextBlock Grid.Column="1" Text="orchard" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-          <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
+          <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
         </Grid>
       </Button>
       <Button Grid.Column="1" Classes="chip" Margin="8,0,0,0" MaxWidth="300" VerticalAlignment="Center" ToolTip.Tip="Branch">
         <Grid ColumnDefinitions="Auto,*,Auto">
-          <gwc:Icon Data="{StaticResource IconBranch}" Foreground="{DynamicResource GwcSelectorMuted}" Margin="0,0,8,0" />
+          <sg:Icon Data="{StaticResource IconBranch}" Foreground="{DynamicResource SgSelectorMuted}" Margin="0,0,8,0" />
           <TextBlock Grid.Column="1" Text="feature/redirect-table" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-          <gwc:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource GwcSelectorMuted}" Margin="6,0,0,0" />
+          <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
         </Grid>
       </Button>
 
       <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0">
         <Button Classes="sync left" ToolTip.Tip="Push 1 commit to origin">
           <StackPanel Orientation="Horizontal" Spacing="6">
-            <gwc:Icon Data="{StaticResource IconPush}" Size="15" />
+            <sg:Icon Data="{StaticResource IconPush}" Size="15" />
             <TextBlock Text="Push" VerticalAlignment="Center" />
             <TextBlock Text="↑1" FontWeight="Normal" VerticalAlignment="Center" />
           </StackPanel>
         </Button>
         <Button Classes="sync right" Margin="1,0,0,0" ToolTip.Tip="Sync options">
-          <gwc:Icon Data="{StaticResource IconChevronDown}" Size="14" />
+          <sg:Icon Data="{StaticResource IconChevronDown}" Size="14" />
         </Button>
       </StackPanel>
       <Button Grid.Column="4" Classes="chrome icon" Margin="0,0,4,0" VerticalAlignment="Center" ToolTip.Tip="Settings">
-        <gwc:Icon Data="{StaticResource IconSettings}" />
+        <sg:Icon Data="{StaticResource IconSettings}" />
       </Button>
       <StackPanel Grid.Column="5" Orientation="Horizontal">
         <Button Classes="caption" ToolTip.Tip="Minimize">
@@ -65,37 +65,37 @@
     <DockPanel Grid.Row="1" Grid.ColumnSpan="3" Margin="12,0,6,4">
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
         <Button Classes="chrome icon status" ToolTip.Tip="Open the checkout folder">
-          <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="14" />
+          <sg:Icon Data="{StaticResource IconFolderOpen}" Size="14" />
         </Button>
         <Button Classes="chrome icon status" ToolTip.Tip="Open a terminal in the checkout">
-          <gwc:Icon Data="{StaticResource IconTerminal}" Size="14" />
+          <sg:Icon Data="{StaticResource IconTerminal}" Size="14" />
         </Button>
       </StackPanel>
-      <TextBlock Name="StatusIdle" Text="C:\dev\orchard" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+      <TextBlock Name="StatusIdle" Text="C:\dev\orchard" FontSize="12" Foreground="{DynamicResource SgChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
       <!-- Busy: spinner, operation, determinate bar where Git reports progress, Cancel -->
       <StackPanel Name="StatusBusy" IsVisible="False" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-        <Arc Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource GwcChromeAccent}" StrokeThickness="1.5" VerticalAlignment="Center" />
-        <TextBlock Text="Fetching origin · receiving objects" FontSize="12" Foreground="{DynamicResource GwcChromeText}" VerticalAlignment="Center" />
+        <Arc Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource SgChromeAccent}" StrokeThickness="1.5" VerticalAlignment="Center" />
+        <TextBlock Text="Fetching origin · receiving objects" FontSize="12" Foreground="{DynamicResource SgChromeText}" VerticalAlignment="Center" />
         <Panel Width="120" Height="3" VerticalAlignment="Center">
-          <Border Background="{DynamicResource GwcSelectorBg}" CornerRadius="1.5" />
-          <Border Background="{DynamicResource GwcChromeAccent}" CornerRadius="1.5" Width="50" HorizontalAlignment="Left" />
+          <Border Background="{DynamicResource SgSelectorBg}" CornerRadius="1.5" />
+          <Border Background="{DynamicResource SgChromeAccent}" CornerRadius="1.5" Width="50" HorizontalAlignment="Left" />
         </Panel>
-        <TextBlock Text="42%" FontSize="12" Foreground="{DynamicResource GwcChromeMuted}" VerticalAlignment="Center" />
+        <TextBlock Text="42%" FontSize="12" Foreground="{DynamicResource SgChromeMuted}" VerticalAlignment="Center" />
         <Button Classes="chrome" Height="20" MinHeight="0" Padding="8,0" FontSize="12" Content="Cancel" VerticalAlignment="Center" />
       </StackPanel>
       <!-- Error: stays until dismissed or the next operation -->
       <StackPanel Name="StatusError" IsVisible="False" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-        <gwc:Icon Data="{StaticResource IconError}" Size="13" Foreground="{DynamicResource GwcChromeDanger}" />
-        <TextBlock Text="Push was rejected because origin has commits you do not have." FontSize="12" Foreground="{DynamicResource GwcChromeDanger}" VerticalAlignment="Center" />
+        <sg:Icon Data="{StaticResource IconError}" Size="13" Foreground="{DynamicResource SgChromeDanger}" />
+        <TextBlock Text="Push was rejected because origin has commits you do not have." FontSize="12" Foreground="{DynamicResource SgChromeDanger}" VerticalAlignment="Center" />
         <Button Classes="chrome" Height="20" MinHeight="0" Padding="8,0" FontSize="12" Content="Details" VerticalAlignment="Center" />
       </StackPanel>
     </DockPanel>
 
     <!-- Seam -->
-    <Rectangle Grid.Row="2" Grid.Column="1" Fill="{DynamicResource GwcLine}" />
+    <Rectangle Grid.Row="2" Grid.Column="1" Fill="{DynamicResource SgLine}" />
 
     <!-- Level 3: sidebar -->
-    <DockPanel Grid.Row="2" Background="{DynamicResource GwcPanelBg}">
+    <DockPanel Grid.Row="2" Background="{DynamicResource SgPanelBg}">
       <Grid DockPanel.Dock="Top" Height="36" ColumnDefinitions="*,Auto">
         <TabStrip Name="Tabs" Margin="4,0,0,0" VerticalAlignment="Bottom">
           <TabStripItem>
@@ -107,42 +107,42 @@
           <TabStripItem Content="History" />
         </TabStrip>
         <Button Grid.Column="1" Classes="icon" Margin="0,0,6,0" VerticalAlignment="Center" ToolTip.Tip="Refresh (F5)">
-          <gwc:Icon Data="{StaticResource IconRefresh}" Size="15" />
+          <sg:Icon Data="{StaticResource IconRefresh}" Size="15" />
         </Button>
         <Rectangle Grid.ColumnSpan="2" Classes="hline" VerticalAlignment="Bottom" />
       </Grid>
 
       <!-- Changes: composer -->
-      <Border Name="Composer" DockPanel.Dock="Bottom" Padding="8,8,8,8" BorderBrush="{DynamicResource GwcLine}" BorderThickness="0,1,0,0">
+      <Border Name="Composer" DockPanel.Dock="Bottom" Padding="8,8,8,8" BorderBrush="{DynamicResource SgLine}" BorderThickness="0,1,0,0">
         <StackPanel Spacing="8">
           <Panel>
             <TextBox AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64" VerticalContentAlignment="Top" Padding="8,6,30,6"
                      PlaceholderText="Commit message" />
             <Button Classes="icon small" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,4,4,0" ToolTip.Tip="Expand the commit editor">
-              <gwc:Icon Data="{StaticResource IconExpand}" Size="13" />
+              <sg:Icon Data="{StaticResource IconExpand}" Size="13" />
             </Button>
           </Panel>
           <Grid ColumnDefinitions="*,Auto">
             <Button Classes="quiet" HorizontalAlignment="Left" Padding="4,0,6,0" ToolTip.Tip="Commit identity">
               <StackPanel Orientation="Horizontal" Spacing="7">
-                <Border Width="20" Height="20" CornerRadius="10" Background="{DynamicResource GwcAccentSoft}">
-                  <TextBlock Text="AM" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource GwcAccent}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                <Border Width="20" Height="20" CornerRadius="10" Background="{DynamicResource SgAccentSoft}">
+                  <TextBlock Text="AM" FontSize="9.5" FontWeight="SemiBold" Foreground="{DynamicResource SgAccent}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                 </Border>
                 <TextBlock Text="Alex Morgan" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                <gwc:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource GwcTextSubtle}" />
+                <sg:Icon Data="{StaticResource IconChevronDown}" Size="13" Foreground="{DynamicResource SgTextSubtle}" />
               </StackPanel>
             </Button>
             <Button Grid.Column="1" Classes="primary" MinWidth="112" Content="Commit 1 file" />
           </Grid>
-          <Border Background="{DynamicResource GwcPanelAltBg}" CornerRadius="6" Padding="8,5,4,5">
+          <Border Background="{DynamicResource SgPanelAltBg}" CornerRadius="6" Padding="8,5,4,5">
             <Grid ColumnDefinitions="Auto,*,Auto">
-              <gwc:Icon Data="{StaticResource IconArrowUp}" Size="14" Foreground="{DynamicResource GwcTextMuted}" Margin="0,0,8,0" VerticalAlignment="Center" />
+              <sg:Icon Data="{StaticResource IconArrowUp}" Size="14" Foreground="{DynamicResource SgTextMuted}" Margin="0,0,8,0" VerticalAlignment="Center" />
               <StackPanel Grid.Column="1" VerticalAlignment="Center">
                 <TextBlock Text="Add redirect table for the old documentation URLs" TextTrimming="CharacterEllipsis" />
                 <TextBlock Classes="caption" Text="Not pushed · 19 hours ago" />
               </StackPanel>
               <Button Grid.Column="2" Classes="icon small" ToolTip.Tip="Undo the latest local commit">
-                <gwc:Icon Data="{StaticResource IconUndo}" Size="14" />
+                <sg:Icon Data="{StaticResource IconUndo}" Size="14" />
               </Button>
             </Grid>
           </Border>
@@ -156,10 +156,10 @@
           <Border Grid.Column="1" Classes="badge" Margin="6,0,0,0"><TextBlock Text="4" /></Border>
           <StackPanel Grid.Column="3" Orientation="Horizontal">
             <Button Classes="icon small" ToolTip.Tip="Stage all">
-              <gwc:Icon Data="{StaticResource IconPlus}" Size="14" />
+              <sg:Icon Data="{StaticResource IconPlus}" Size="14" />
             </Button>
             <Button Classes="icon small" ToolTip.Tip="Selection">
-              <gwc:Icon Data="{StaticResource IconMore}" Size="14" />
+              <sg:Icon Data="{StaticResource IconMore}" Size="14" />
             </Button>
           </StackPanel>
         </Grid>
@@ -168,7 +168,7 @@
           <TextBlock Classes="section" Text="Staged" VerticalAlignment="Center" />
           <Border Grid.Column="1" Classes="badge" Margin="6,0,0,0"><TextBlock Text="1" /></Border>
           <Button Grid.Column="3" Classes="icon small" ToolTip.Tip="Unstage all">
-            <gwc:Icon Data="{StaticResource IconMinus}" Size="14" />
+            <sg:Icon Data="{StaticResource IconMinus}" Size="14" />
           </Button>
         </Grid>
         <ListBox Name="Staged" />
@@ -178,7 +178,7 @@
       <Grid Name="HistoryPane" IsVisible="False" RowDefinitions="Auto,*,Auto,Auto,Auto,220">
         <TextBox Margin="8,8,8,6" PlaceholderText="Search commits by ID or message">
           <TextBox.InnerLeftContent>
-            <gwc:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource GwcTextSubtle}" Margin="8,0,0,0" />
+            <sg:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource SgTextSubtle}" Margin="8,0,0,0" />
           </TextBox.InnerLeftContent>
         </TextBox>
         <ListBox Name="Commits" Grid.Row="1" />
@@ -186,10 +186,10 @@
           <TextBlock Classes="caption" Text="1–6 of 6 commits" VerticalAlignment="Center" />
           <StackPanel Grid.Column="1" Orientation="Horizontal">
             <Button Classes="icon small" IsEnabled="False" ToolTip.Tip="Newer commits">
-              <gwc:Icon Data="{StaticResource IconChevronLeft}" Size="14" />
+              <sg:Icon Data="{StaticResource IconChevronLeft}" Size="14" />
             </Button>
             <Button Classes="icon small" IsEnabled="False" ToolTip.Tip="Older commits">
-              <gwc:Icon Data="{StaticResource IconChevronRight}" Size="14" />
+              <sg:Icon Data="{StaticResource IconChevronRight}" Size="14" />
             </Button>
           </StackPanel>
         </Grid>
@@ -198,15 +198,15 @@
           <Grid ColumnDefinitions="*,Auto">
             <StackPanel>
               <TextBlock Text="Add redirect table for the old documentation URLs" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-              <TextBlock Classes="caption"><Run Text="4c1e9a7d" FontFamily="{DynamicResource GwcMonoFont}" /><Run Text="  ·  746 files" /></TextBlock>
+              <TextBlock Classes="caption"><Run Text="4c1e9a7d" FontFamily="{DynamicResource SgMonoFont}" /><Run Text="  ·  746 files" /></TextBlock>
             </StackPanel>
             <Button Grid.Column="1" Classes="icon small" VerticalAlignment="Top" ToolTip.Tip="Copy the commit ID">
-              <gwc:Icon Data="{StaticResource IconCopy}" Size="14" />
+              <sg:Icon Data="{StaticResource IconCopy}" Size="14" />
             </Button>
           </Grid>
           <TextBox PlaceholderText="Filter changed files">
             <TextBox.InnerLeftContent>
-              <gwc:Icon Data="{StaticResource IconFilter}" Size="14" Foreground="{DynamicResource GwcTextSubtle}" Margin="8,0,0,0" />
+              <sg:Icon Data="{StaticResource IconFilter}" Size="14" Foreground="{DynamicResource SgTextSubtle}" Margin="8,0,0,0" />
             </TextBox.InnerLeftContent>
           </TextBox>
         </StackPanel>
@@ -215,51 +215,51 @@
     </DockPanel>
 
     <!-- Level 3: comparison -->
-    <DockPanel Grid.Row="2" Grid.Column="2" Background="{DynamicResource GwcSurfaceBg}">
+    <DockPanel Grid.Row="2" Grid.Column="2" Background="{DynamicResource SgSurfaceBg}">
       <Grid DockPanel.Dock="Top" Height="40" ColumnDefinitions="*,Auto" Margin="14,0,6,0">
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
           <TextBlock Name="FileName" Text="README.md" FontWeight="SemiBold" />
           <TextBlock Name="FileDir" Text="docs" Classes="muted" Margin="8,0,0,0" />
-          <TextBlock Name="Added" Text="+10" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12" Foreground="{DynamicResource GwcDiffAddedMark}" Margin="14,0,0,0" VerticalAlignment="Center" />
-          <TextBlock Name="Removed" Text="−2" FontFamily="{DynamicResource GwcMonoFont}" FontSize="12" Foreground="{DynamicResource GwcDiffRemovedMark}" Margin="6,0,0,0" VerticalAlignment="Center" />
+          <TextBlock Name="Added" Text="+10" FontFamily="{DynamicResource SgMonoFont}" FontSize="12" Foreground="{DynamicResource SgDiffAddedMark}" Margin="14,0,0,0" VerticalAlignment="Center" />
+          <TextBlock Name="Removed" Text="−2" FontFamily="{DynamicResource SgMonoFont}" FontSize="12" Foreground="{DynamicResource SgDiffRemovedMark}" Margin="6,0,0,0" VerticalAlignment="Center" />
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="2">
           <Border Classes="segments" Margin="0,0,6,0">
             <StackPanel Orientation="Horizontal">
-              <RadioButton Theme="{StaticResource GwcSegment}" GroupName="layout" ToolTip.Tip="Unified">
-                <gwc:Icon Data="{StaticResource IconLayoutUnified}" Size="15" />
+              <RadioButton Theme="{StaticResource SgSegment}" GroupName="layout" ToolTip.Tip="Unified">
+                <sg:Icon Data="{StaticResource IconLayoutUnified}" Size="15" />
               </RadioButton>
-              <RadioButton Theme="{StaticResource GwcSegment}" GroupName="layout" IsChecked="True" ToolTip.Tip="Side by side">
-                <gwc:Icon Data="{StaticResource IconLayoutSplit}" Size="15" />
+              <RadioButton Theme="{StaticResource SgSegment}" GroupName="layout" IsChecked="True" ToolTip.Tip="Side by side">
+                <sg:Icon Data="{StaticResource IconLayoutSplit}" Size="15" />
               </RadioButton>
-              <RadioButton Theme="{StaticResource GwcSegment}" GroupName="layout" ToolTip.Tip="Stacked">
-                <gwc:Icon Data="{StaticResource IconLayoutStacked}" Size="15" />
+              <RadioButton Theme="{StaticResource SgSegment}" GroupName="layout" ToolTip.Tip="Stacked">
+                <sg:Icon Data="{StaticResource IconLayoutStacked}" Size="15" />
               </RadioButton>
             </StackPanel>
           </Border>
           <ToggleButton ToolTip.Tip="Ignore whitespace changes">
-            <gwc:Icon Data="{StaticResource IconWhitespace}" Size="15" />
+            <sg:Icon Data="{StaticResource IconWhitespace}" Size="15" />
           </ToggleButton>
           <ToggleButton IsChecked="True" ToolTip.Tip="Show the whole file">
-            <gwc:Icon Data="{StaticResource IconFullContext}" Size="15" />
+            <sg:Icon Data="{StaticResource IconFullContext}" Size="15" />
           </ToggleButton>
           <Rectangle Classes="vline" Height="16" Margin="6,0" />
           <Button Classes="icon" ToolTip.Tip="Previous change">
-            <gwc:Icon Data="{StaticResource IconArrowUp}" Size="15" />
+            <sg:Icon Data="{StaticResource IconArrowUp}" Size="15" />
           </Button>
           <TextBlock Classes="caption" Text="1 / 2" VerticalAlignment="Center" Margin="2,0" />
           <Button Classes="icon" ToolTip.Tip="Next change">
-            <gwc:Icon Data="{StaticResource IconArrowDown}" Size="15" />
+            <sg:Icon Data="{StaticResource IconArrowDown}" Size="15" />
           </Button>
           <Button Classes="icon" ToolTip.Tip="More">
-            <gwc:Icon Data="{StaticResource IconMore}" Size="15" />
+            <sg:Icon Data="{StaticResource IconMore}" Size="15" />
           </Button>
         </StackPanel>
       </Grid>
       <Rectangle DockPanel.Dock="Top" Classes="hline" />
       <Grid ColumnDefinitions="*,1,*">
         <StackPanel Name="Before" />
-        <Rectangle Grid.Column="1" Fill="{DynamicResource GwcLine}" />
+        <Rectangle Grid.Column="1" Fill="{DynamicResource SgLine}" />
         <StackPanel Name="After" Grid.Column="2" />
       </Grid>
     </DockPanel>
@@ -267,19 +267,19 @@
     <!-- Selector flyout, drawn inline for the mock -->
     <Border Name="Flyout" IsVisible="False" Grid.Row="1" Grid.RowSpan="2" Grid.Column="2" Width="360" Margin="8,-3,0,0"
             HorizontalAlignment="Left" VerticalAlignment="Top"
-            Background="{DynamicResource GwcRaisedBg}" BorderBrush="{DynamicResource GwcPopupLine}" BorderThickness="1"
+            Background="{DynamicResource SgRaisedBg}" BorderBrush="{DynamicResource SgPopupLine}" BorderThickness="1"
             CornerRadius="8">
       <StackPanel>
         <TextBox Margin="8,8,8,6" PlaceholderText="Find a worktree">
           <TextBox.InnerLeftContent>
-            <gwc:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource GwcTextSubtle}" Margin="8,0,0,0" />
+            <sg:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource SgTextSubtle}" Margin="8,0,0,0" />
           </TextBox.InnerLeftContent>
         </TextBox>
         <ListBox Name="FlyoutRows" Margin="0,0,0,4" />
         <Rectangle Classes="hline" />
         <Button Classes="quiet" Margin="4" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
           <StackPanel Orientation="Horizontal" Spacing="8">
-            <gwc:Icon Data="{StaticResource IconPlus}" Size="15" Foreground="{DynamicResource GwcTextMuted}" />
+            <sg:Icon Data="{StaticResource IconPlus}" Size="15" Foreground="{DynamicResource SgTextMuted}" />
             <TextBlock Text="New worktree…" VerticalAlignment="Center" />
           </StackPanel>
         </Button>
@@ -288,16 +288,16 @@
     <!-- Sync menu: right edges aligned with the sync button, opens below the title -->
     <Border Name="SyncMenu" IsVisible="False" Grid.Row="1" Grid.RowSpan="2" Grid.Column="2" Width="250" Margin="0,-3,174,0"
             HorizontalAlignment="Right" VerticalAlignment="Top" Padding="4"
-            Background="{DynamicResource GwcRaisedBg}" BorderBrush="{DynamicResource GwcPopupLine}" BorderThickness="1" CornerRadius="8">
+            Background="{DynamicResource SgRaisedBg}" BorderBrush="{DynamicResource SgPopupLine}" BorderThickness="1" CornerRadius="8">
       <StackPanel>
         <MenuItem Header="Fetch" InputGesture="Ctrl+Shift+F">
-          <MenuItem.Icon><gwc:Icon Data="{StaticResource IconFetch}" Size="15" /></MenuItem.Icon>
+          <MenuItem.Icon><sg:Icon Data="{StaticResource IconFetch}" Size="15" /></MenuItem.Icon>
         </MenuItem>
         <MenuItem Header="Pull" InputGesture="Ctrl+Shift+L">
-          <MenuItem.Icon><gwc:Icon Data="{StaticResource IconPull}" Size="15" /></MenuItem.Icon>
+          <MenuItem.Icon><sg:Icon Data="{StaticResource IconPull}" Size="15" /></MenuItem.Icon>
         </MenuItem>
         <MenuItem Header="Push" InputGesture="Ctrl+Shift+P">
-          <MenuItem.Icon><gwc:Icon Data="{StaticResource IconPush}" Size="15" /></MenuItem.Icon>
+          <MenuItem.Icon><sg:Icon Data="{StaticResource IconPush}" Size="15" /></MenuItem.Icon>
         </MenuItem>
         <Separator />
         <MenuItem Header="Rewrite remote branch…" IsEnabled="False" />
@@ -305,9 +305,9 @@
     </Border>
 
     <!-- Welcome: nothing open -->
-    <Border Name="Welcome" IsVisible="False" Grid.Row="2" Grid.ColumnSpan="3" Background="{DynamicResource GwcPanelBg}">
+    <Border Name="Welcome" IsVisible="False" Grid.Row="2" Grid.ColumnSpan="3" Background="{DynamicResource SgPanelBg}">
       <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Width="420" Spacing="6">
-        <gwc:Icon Data="{StaticResource IconWorktree}" Size="32" Stroke="1.5" Foreground="{DynamicResource GwcAccent}" HorizontalAlignment="Left" Margin="0,0,0,8" />
+        <sg:Icon Data="{StaticResource IconWorktree}" Size="32" Stroke="1.5" Foreground="{DynamicResource SgAccent}" HorizontalAlignment="Left" Margin="0,0,0,8" />
         <TextBlock Classes="title" Text="Open a repository" />
         <TextBlock Classes="muted" TextWrapping="Wrap" Text="Add a checkout you already have, clone one, or start a new repository. Its worktrees and branches appear in the title bar." />
         <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,14,0,0">
@@ -320,7 +320,7 @@
 
     <!-- Dialog over a scrim -->
     <Panel Name="DialogLayer" IsVisible="False" Grid.RowSpan="3" Grid.ColumnSpan="3">
-      <Border Background="{DynamicResource GwcScrim}" />
+      <Border Background="{DynamicResource SgScrim}" />
       <Border Classes="dialog" Width="440" HorizontalAlignment="Center" VerticalAlignment="Center">
         <StackPanel>
           <StackPanel Margin="20,18,20,4" Spacing="14">
@@ -344,7 +344,7 @@
               <Grid ColumnDefinitions="*,Auto">
                 <TextBox Text="C:\dev\worktrees\orchard-redirect-cleanup" />
                 <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" ToolTip.Tip="Choose a folder">
-                  <gwc:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
+                  <sg:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
                 </Button>
               </Grid>
               <TextBlock Classes="hint" Text="The folder is created. It must not exist yet." />
@@ -363,7 +363,7 @@
 
     <!-- Expanded commit editor over a scrim -->
     <Panel Name="EditorLayer" IsVisible="False" Grid.Row="2" Grid.ColumnSpan="3">
-      <Border Background="{DynamicResource GwcScrim}" />
+      <Border Background="{DynamicResource SgScrim}" />
       <Border Classes="dialog" Width="720" Height="440" HorizontalAlignment="Center" VerticalAlignment="Center">
         <DockPanel>
           <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="20,14,10,10">
@@ -371,12 +371,12 @@
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2">
               <Border Classes="segments" Margin="0,0,6,0">
                 <StackPanel Orientation="Horizontal">
-                  <RadioButton Theme="{StaticResource GwcSegment}" Width="NaN" Padding="10,0" GroupName="editor" IsChecked="True" Content="Write" />
-                  <RadioButton Theme="{StaticResource GwcSegment}" Width="NaN" Padding="10,0" GroupName="editor" Content="Preview" />
+                  <RadioButton Theme="{StaticResource SgSegment}" Width="NaN" Padding="10,0" GroupName="editor" IsChecked="True" Content="Write" />
+                  <RadioButton Theme="{StaticResource SgSegment}" Width="NaN" Padding="10,0" GroupName="editor" Content="Preview" />
                 </StackPanel>
               </Border>
               <Button Classes="icon" ToolTip.Tip="Collapse the editor">
-                <gwc:Icon Data="{StaticResource IconCollapse}" Size="15" />
+                <sg:Icon Data="{StaticResource IconCollapse}" Size="15" />
               </Button>
             </StackPanel>
           </Grid>
@@ -390,7 +390,7 @@
             </Grid>
           </Border>
           <TextBox Margin="20,0,20,16" AcceptsReturn="True" TextWrapping="Wrap" VerticalContentAlignment="Top" Padding="10,8"
-                   FontFamily="{DynamicResource GwcMonoFont}" FontSize="12.5"
+                   FontFamily="{DynamicResource SgMonoFont}" FontSize="12.5"
                    Text="Add redirect table for the old documentation URLs&#10;&#10;The site used to be served from `docs\`, so old links still&#10;arrive there. Add a redirect table and note where the&#10;publish root is configured.&#10;&#10;- `/docs/*` now redirects to `/guide/`&#10;- README explains the host configuration" />
         </DockPanel>
       </Border>

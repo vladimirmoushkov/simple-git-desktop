@@ -1,0 +1,16 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:shell="using:SimpleGit.Workspace.Shell"
+             x:Class="SimpleGit.Desktop.Controls.EmptyState"
+             x:DataType="shell:ViewState"
+             IsVisible="{Binding IsVisible}">
+  <!-- Centered message with at most one action, in place of a list or the comparison. Loading appears after 150 ms. -->
+  <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="10" MaxWidth="360" Margin="16"
+              AutomationProperties.LiveSetting="Polite" AutomationProperties.Name="{Binding Message}">
+    <sg:Icon Data="{StaticResource IconError}" Size="18" Foreground="{DynamicResource SgDanger}" HorizontalAlignment="Center"
+              IsVisible="{Binding IsError}" />
+    <TextBlock Text="{Binding Message}" Classes="secondary" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" />
+    <Button Content="{Binding ActionLabel}" Command="{Binding Action}" IsVisible="{Binding HasAction}" HorizontalAlignment="Center" />
+  </StackPanel>
+</UserControl>

@@ -1,5 +1,5 @@
 # Builds and inspects the Linux installer packages (.deb, .rpm, Arch .pkg.tar.zst) with nFPM.
-#   docker build -t gwc-nfpm:1 -f packaging/docker/nfpm.Dockerfile packaging/docker
+#   docker build -t simplegit-nfpm:1 -f packaging/docker/nfpm.Dockerfile packaging/docker
 # Used by packaging/installers/linux.ps1 (which builds the image on first use). nFPM (https://nfpm.goreleaser.com)
 # writes all three formats from one configuration; dpkg-deb, rpm/rpm2cpio/cpio and tar+zstd only read the packages
 # back to check and list what they contain.

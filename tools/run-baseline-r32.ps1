@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Runs the R32 performance baseline (all scenarios) with gwc-bench.
+  Runs the R32 performance baseline (all scenarios) with simplegit-bench.
 
 .DESCRIPTION
   Verifies the R32 package hashes against artifacts\qa-fix-review\evidence\package-r32.json, builds the tools,
@@ -23,7 +23,7 @@ $root = Split-Path $PSScriptRoot -Parent
 if (-not $Out) { $Out = Join-Path $root 'artifacts\perf\baseline-r32' }
 $package = Join-Path $root 'artifacts\qa-fix-review\win-x64-r32'
 $exe = Join-Path $package 'GitWorktreeClient.exe'
-$bench = Join-Path $root 'artifacts\build\bench\bin\GitWorktreeClient.Bench\release\gwc-bench.exe'
+$bench = Join-Path $root 'artifacts\build\bench\bin\SimpleGit.Bench\release\simplegit-bench.exe'
 New-Item -ItemType Directory -Force $Out | Out-Null
 
 # 1. Package identity.
@@ -43,10 +43,10 @@ if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 # Run from a copy so the tools can be rebuilt while a long baseline is in progress.
 $toolCopy = Join-Path $Out '_tools'
 Remove-Item -Recurse -Force $toolCopy -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $root 'artifacts\build\bench\bin\GitWorktreeClient.Bench\release') (Join-Path $toolCopy 'bench') -Recurse
-Copy-Item (Join-Path $root 'artifacts\build\bench\bin\GitWorktreeClient.WpfProbe\release') (Join-Path $toolCopy 'probe') -Recurse
-$bench = Join-Path $toolCopy 'bench\gwc-bench.exe'
-$hook = Join-Path $toolCopy 'probe\GitWorktreeClient.WpfProbe.dll'
+Copy-Item (Join-Path $root 'artifacts\build\bench\bin\SimpleGit.Bench\release') (Join-Path $toolCopy 'bench') -Recurse
+Copy-Item (Join-Path $root 'artifacts\build\bench\bin\SimpleGit.WpfProbe\release') (Join-Path $toolCopy 'probe') -Recurse
+$bench = Join-Path $toolCopy 'bench\simplegit-bench.exe'
+$hook = Join-Path $toolCopy 'probe\SimpleGit.WpfProbe.dll'
 
 function Get-GitSnapshot([string] $repo) {
     Get-ChildItem (Join-Path $repo '.git') -Recurse -File -Force | Sort-Object FullName |

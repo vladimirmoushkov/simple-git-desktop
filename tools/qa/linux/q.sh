@@ -23,14 +23,14 @@ shot() {
   import -window root -crop "${wd}x${ht}+${x}+${y}" +repage "/evidence/$1.png" 2>/dev/null; echo "/evidence/$1.png"
 }
 shotroot() { import -window root "/evidence/$1.png" 2>/dev/null; echo "/evidence/$1.png"; }
-win() { xdotool search --onlyvisible --class GitWorktreeClient 2>/dev/null | head -n 1; }
+win() { xdotool search --onlyvisible --class SimpleGit 2>/dev/null | head -n 1; }
 key() { xdotool key --delay 80 "$@"; sleep 0.5; }
 click() { xdotool mousemove --window "$(win)" "$1" "$2"; sleep 0.2; xdotool click "${3:-1}"; sleep 0.5; }
 dclick() { xdotool mousemove --window "$(win)" "$1" "$2"; sleep 0.2; xdotool click --repeat 2 --delay 80 1; sleep 0.5; }
 move() { xdotool mousemove --window "$(win)" "$1" "$2"; sleep 0.4; }
 typetext() { xdotool type --delay 40 -- "$1"; sleep 0.4; }
 geom() { xdotool getwindowgeometry "$(win)"; }
-launch() { (GIT_WORKTREE_CLIENT_SETTINGS_PATH=${SETTINGS:-$HOME/settings.json} nohup "$APP/git-worktree-client" "$@" >>/tmp/app.log 2>&1 &); }
+launch() { (SIMPLE_GIT_DESKTOP_SETTINGS_PATH=${SETTINGS:-$HOME/settings.json} nohup "$APP/simple-git-desktop" "$@" >>/tmp/app.log 2>&1 &); }
 waitwin() { for i in $(seq 1 180); do [ -n "$(win)" ] && { sleep 3; return 0; }; sleep 0.5; done; echo "no window"; return 1; }
-appalive() { pgrep -f "$APP/app/GitWorktreeClient" >/dev/null && echo alive || echo "NOT RUNNING"; }
+appalive() { pgrep -f "$APP/app/SimpleGitDesktop" >/dev/null && echo alive || echo "NOT RUNNING"; }
 eval "$1"

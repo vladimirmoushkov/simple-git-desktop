@@ -1,0 +1,87 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:input="using:SimpleGit.Desktop.Input"
+             xmlns:shell="using:SimpleGit.Workspace.Shell"
+             x:Class="SimpleGit.Desktop.Views.TitleBar"
+             x:DataType="shell:TitleBarViewModel"
+             Height="44">
+  <!-- Title, 44 px, level 1 (docs/DESIGN.md "Title"). Owner: header feature. -->
+  <Grid Name="Columns" ColumnDefinitions="382,1,*">
+    <Border Name="DragRegion" Grid.ColumnSpan="3" Background="Transparent" />
+
+    <!-- Repository chip spans the sidebar -->
+    <Button Name="RepositoryChip" Classes="chip" Margin="8,0,7,0" VerticalAlignment="Center" HorizontalAlignment="Stretch"
+            ToolTip.Tip="{Binding RepositoryTooltip}" AutomationProperties.Name="Repository"
+            AutomationProperties.HelpText="{Binding RepositoryText}" IsEnabled="{Binding CanSwitch}">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <sg:Icon Data="{StaticResource IconRepository}" Foreground="{DynamicResource SgSelectorMuted}" Margin="0,0,8,0" />
+        <sg:MiddleTrimmedText Name="RepositoryName" Grid.Column="1" Text="{Binding RepositoryText}" FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+        <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
+      </Grid>
+    </Button>
+
+    <Grid Name="TitleRight" Grid.Column="2" ColumnDefinitions="*,Auto,Auto,Auto">
+      <!-- The chips share what the sync button and window controls leave: the longer name trims first, and at least
+           32 px of drag region stays between the branch chip and the sync button. -->
+      <sg:ShrinkPanel Name="Chips" Spacing="8" Margin="8,0,32,0" HorizontalAlignment="Left" VerticalAlignment="Center">
+      <Button Name="WorktreeChip" Classes="chip" MaxWidth="240" VerticalAlignment="Center"
+              ToolTip.Tip="{Binding WorktreeTooltip}" AutomationProperties.Name="Worktree"
+              AutomationProperties.HelpText="{Binding WorktreeText}" IsVisible="{Binding HasSession}" IsEnabled="{Binding CanSwitch}">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <sg:Icon Data="{StaticResource IconWorktree}" Foreground="{DynamicResource SgSelectorMuted}" Margin="0,0,8,0" />
+          <sg:MiddleTrimmedText Grid.Column="1" Text="{Binding WorktreeText}" FontWeight="SemiBold" VerticalAlignment="Center" />
+          <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
+        </Grid>
+      </Button>
+      <Button Name="BranchChip" Classes="chip" MaxWidth="300" VerticalAlignment="Center"
+              ToolTip.Tip="{Binding BranchTooltip}" AutomationProperties.Name="Branch"
+              AutomationProperties.HelpText="{Binding BranchText}" IsVisible="{Binding ShowBranch}" IsEnabled="{Binding CanSwitchBranch}">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <sg:Icon Data="{StaticResource IconBranch}" Foreground="{DynamicResource SgSelectorMuted}" Margin="0,0,8,0" />
+          <sg:MiddleTrimmedText Grid.Column="1" Text="{Binding BranchText}" FontWeight="SemiBold" VerticalAlignment="Center" />
+          <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
+        </Grid>
+      </Button>
+      </sg:ShrinkPanel>
+
+      <StackPanel Name="SyncGroup" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0"
+                  IsVisible="{Binding Sync.IsVisible}">
+        <!-- Primary segment: the verb chosen from the status and remotes (SyncRules); Down or Alt+Down opens the menu.
+             Hover and keyboard focus show the commits card instead of a tooltip; its help text summarizes the card. -->
+        <!-- The pointer is tracked on this transparent area, so the card also opens while the segment is disabled. -->
+        <Panel Name="SyncPrimaryArea" Background="Transparent">
+          <Button Name="SyncButton" Classes="sync left" input:CommandBinder.Command="sync.primary" input:CommandBinder.ToolTip="False"
+                  AutomationProperties.Name="{Binding Sync.Label}" AutomationProperties.HelpText="{Binding Sync.Summary}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <sg:Icon IconKey="{Binding Sync.Icon}" Size="15" />
+              <TextBlock Text="{Binding Sync.Label}" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding Sync.Counts}" IsVisible="{Binding Sync.HasCounts}" FontWeight="Normal" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+        </Panel>
+        <!-- Chevron segment: the sync menu (Fetch, Pull, Push, Rewrite remote branch…). -->
+        <Button Name="SyncMenuButton" Classes="sync right" Margin="1,0,0,0" input:CommandBinder.Command="sync.showMenu"
+                AutomationProperties.Name="Sync options">
+          <sg:Icon Data="{StaticResource IconChevronDown}" Size="14" />
+        </Button>
+      </StackPanel>
+      <Button Name="SettingsButton" Grid.Column="2" Classes="chrome icon" Margin="0,0,4,0" VerticalAlignment="Center"
+              input:CommandBinder.Command="settings.open" AutomationProperties.Name="Settings">
+        <sg:Icon Data="{StaticResource IconSettings}" />
+      </Button>
+      <StackPanel Name="CaptionButtons" Grid.Column="3" Orientation="Horizontal">
+        <Button Name="MinimizeButton" Classes="caption" ToolTip.Tip="Minimize" AutomationProperties.Name="Minimize">
+          <Path Data="M0,5.5 H10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" Width="10" Height="10" />
+        </Button>
+        <Button Name="MaximizeButton" Classes="caption" ToolTip.Tip="Maximize" AutomationProperties.Name="Maximize">
+          <Path Data="M0.5,0.5 H9.5 V9.5 H0.5 Z" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" Width="10" Height="10" />
+        </Button>
+        <Button Name="CloseButton" Classes="caption close" ToolTip.Tip="Close" AutomationProperties.Name="Close">
+          <Path Data="M0,0 L10,10 M10,0 L0,10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1" Width="10" Height="10" />
+        </Button>
+      </StackPanel>
+    </Grid>
+  </Grid>
+</UserControl>

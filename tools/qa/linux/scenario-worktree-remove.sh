@@ -33,7 +33,7 @@ for r in 1 2 3; do
   check "WR-open-$r-entries: .git/worktrees entries = twin" "$(entries ~/twin/w)" "$(entries ~/wr/w)"
   checktrue "WR-open-$r-folder: folder removed" test ! -e ~/wr/w-a
   check "WR-open-$r-branch: branch kept" "$(git -C ~/twin/w branch --list a | tr -d ' *')" "$(git -C ~/wr/w branch --list a | tr -d ' *')"
-  check "WR-open-$r-fallback: the app now shows the main checkout" "w · Git Worktree Client" "$(xdotool getwindowname "$(win)")"
+  check "WR-open-$r-fallback: the app now shows the main checkout" "w · Simple Git Desktop" "$(xdotool getwindowname "$(win)")"
 done
 
 # --- another linked worktree (not the open one), 2 runs
@@ -45,7 +45,7 @@ for r in 1 2; do
   check "WR-other-$r-list: worktree list = twin" "$(names ~/twin/w)" "$(names ~/wr/w)"
   check "WR-other-$r-entries: .git/worktrees entries = twin" "$(entries ~/twin/w)" "$(entries ~/wr/w)"
   checktrue "WR-other-$r-folder: folder removed" test ! -e ~/wr/w-b
-  check "WR-other-$r-still-main: the main checkout stays open" "w · Git Worktree Client" "$(xdotool getwindowname "$(win)")"
+  check "WR-other-$r-still-main: the main checkout stays open" "w · Simple Git Desktop" "$(xdotool getwindowname "$(win)")"
 done
 
 # --- locked and dirty worktrees are refused

@@ -1,28 +1,28 @@
 # Performance tools
 
-Two projects, built outside `GitWorktreeClient.sln`:
+Two projects, built outside `SimpleGit.sln`:
 
 | Project | What it is |
 | --- | --- |
-| `GitWorktreeClient.Bench` (`gwc-bench`, net10.0 console, cross-platform) | Fixture generator, benchmark runner, report and compare. Windows-only code (private desktop, job object, CPU accounting) sits behind `OperatingSystem.IsWindows()`. |
-| `GitWorktreeClient.WpfProbe` (net10.0-windows) | `DOTNET_STARTUP_HOOKS` assembly for the unmodified WPF package (R32). Drives the app by control name and writes trace contract v1. Inactive unless `GWC_BENCH_TRACE` is set. |
+| `SimpleGit.Bench` (`simplegit-bench`, net10.0 console, cross-platform) | Fixture generator, benchmark runner, report and compare. Windows-only code (private desktop, job object, CPU accounting) sits behind `OperatingSystem.IsWindows()`. |
+| `SimpleGit.WpfProbe` (net10.0-windows) | `DOTNET_STARTUP_HOOKS` assembly for the unmodified WPF package (R32). Drives the app by control name and writes trace contract v1. Inactive unless `SIMPLE_GIT_DESKTOP_BENCH_TRACE` is set. |
 
 Build both into a private artifacts folder so the output never collides with a build of `src/`:
 
 ```powershell
 dotnet build tools/Tools.slnx -c Release --artifacts-path artifacts/build/bench
-$bench = "artifacts/build/bench/bin/GitWorktreeClient.Bench/release/gwc-bench.exe"
+$bench = "artifacts/build/bench/bin/SimpleGit.Bench/release/simplegit-bench.exe"
 ```
 
-The runner finds the probe at `artifacts/build/bench/bin/GitWorktreeClient.WpfProbe/release/GitWorktreeClient.WpfProbe.dll` (or pass `--hook`).
+The runner finds the probe at `artifacts/build/bench/bin/SimpleGit.WpfProbe/release/SimpleGit.WpfProbe.dll` (or pass `--hook`).
 
-## Core micro-benchmark (`gwc-corebench`)
+## Core micro-benchmark (`simplegit-corebench`)
 
-`GitWorktreeClient.CoreBench` times `GitWorktreeClient.Core` operations in-process, R32's Core (compiled from commit da97bb0 under the name `GitWorktreeClient.Core.Baseline` by `Baseline/*.csproj`, which runs `git archive` at build time) against the current Core, interleaved round by round. Results and method: `docs/perf/CORE.md`.
+`SimpleGit.CoreBench` times `SimpleGit.Core` operations in-process, R32's Core (compiled from commit da97bb0 under the name `SimpleGit.Core.Baseline` by `Baseline/*.csproj`, which runs `git archive` at build time) against the current Core, interleaved round by round. Results and method: `docs/perf/CORE.md`.
 
 ```powershell
-dotnet build tools/GitWorktreeClient.CoreBench -c Release --artifacts-path artifacts/build/core
-$core = "artifacts/build/core/bin/GitWorktreeClient.CoreBench/release/gwc-corebench.exe"
+dotnet build tools/SimpleGit.CoreBench -c Release --artifacts-path artifacts/build/core
+$core = "artifacts/build/core/bin/SimpleGit.CoreBench/release/simplegit-corebench.exe"
 & $core core --n 20 --repo ref=C:\dev\reference-repo --repo large=C:\dev\gwc-fixtures\large\repo [--ops status,files,...] --out r.json --md r.md
 & $core synth C:\dev\gwc-fixtures\synth\s8000 8000        # synthetic checkout with N tracked files (status crossover)
 & $core patch-probe <repo> <commits>                      # libgit2 patch text vs `git diff`, read-only
@@ -53,7 +53,7 @@ The disposable fixture (`remote.git`, `work`, `wt-feature`, `wt-locked`) is rege
 ## Running scenarios
 
 ```powershell
-& $bench run --target <GitWorktreeClient.exe> --scenario <name> --repo <checkout> --runs 10 --out <dir> `
+& $bench run --target <SimpleGitDesktop.exe> --scenario <name> --repo <checkout> --runs 10 --out <dir> `
     [--set key=value]... [--recent <checkout>]... [--fresh-disposable <dir>] [--timeout 900] [--max-load 60 --max-wait 600] [--env KEY=VALUE]
 & $bench run --target <A.exe> --target-b <B.exe> [--hook-b <dll>|none] [--label <a>] [--label-b <b>] [--abba] ...
                                             # paired: A, B, A, B ... (or A, B, B, A with --abba) in one session;
@@ -63,7 +63,7 @@ The disposable fixture (`remote.git`, `work`, `wt-feature`, `wt-locked`) is rege
 & $bench compare <before>/results.json <after>/results.json --out compare.md
 ```
 
-Each run is a fresh process. On Windows the runner creates a desktop with `CreateDesktop` and passes it in `STARTUPINFO.lpDesktop`, so nothing appears on the interactive desktop and focus is never taken; the process tree runs in a job object (`KILL_ON_JOB_CLOSE`) so every process is killed after the run. `--hook none` launches a target that writes trace contract v1 itself (it reads `GWC_BENCH_TRACE`, `GWC_BENCH_SCENARIO`, `GWC_BENCH_OPTIONS`); otherwise `DOTNET_STARTUP_HOOKS` is set to the WPF probe. `GIT_WORKTREE_CLIENT_SETTINGS_PATH` always points to a throwaway `run-NN/settings.json` (seeded with `--recent` entries). `tools/run-baseline-r32.ps1` runs the whole R32 baseline.
+Each run is a fresh process. On Windows the runner creates a desktop with `CreateDesktop` and passes it in `STARTUPINFO.lpDesktop`, so nothing appears on the interactive desktop and focus is never taken; the process tree runs in a job object (`KILL_ON_JOB_CLOSE`) so every process is killed after the run. `--hook none` launches a target that writes trace contract v1 itself (it reads `SIMPLE_GIT_DESKTOP_BENCH_TRACE`, `SIMPLE_GIT_DESKTOP_BENCH_SCENARIO`, `SIMPLE_GIT_DESKTOP_BENCH_OPTIONS`); otherwise `DOTNET_STARTUP_HOOKS` is set to the WPF probe. `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` always points to a throwaway `run-NN/settings.json` (seeded with `--recent` entries). `tools/run-baseline-r32.ps1` runs the whole R32 baseline.
 
 | Scenario | Actions (milestone prefixes) | Options (`--set`) |
 | --- | --- | --- |
@@ -88,11 +88,11 @@ Every scenario first records the startup milestones. Between actions the driver 
 ```powershell
 & $bench run ... --env DOTNET_EnableEventPipe=1 --env "DOTNET_EventPipeOutputPath={runDir}\profile.nettrace" `
     --env "DOTNET_EventPipeConfig=Microsoft-DotNETCore-SampleProfiler:0:5,Microsoft-Windows-DotNETRuntime:0x4c14fccbd:5"
-dotnet build tools/GitWorktreeClient.ProfileDigest -c Release --artifacts-path artifacts/build/bench
-artifacts/build/bench/bin/GitWorktreeClient.ProfileDigest/release/gwc-profile-digest.exe <out>/run-01 <out>/run-02 --action history.enter --milestone first
+dotnet build tools/SimpleGit.ProfileDigest -c Release --artifacts-path artifacts/build/bench
+artifacts/build/bench/bin/SimpleGit.ProfileDigest/release/simplegit-profile-digest.exe <out>/run-01 <out>/run-02 --action history.enter --milestone first
 ```
 
-`gwc-profile-digest` aligns samples to the trace by absolute time, picks the thread that runs the dispatcher loop, and classifies each ~1 ms sample (WPF render pass: layout vs render/commit, XAML load, window show, app code by outermost app method, idle waiting for messages, runtime start). Profiled runs are slower; use them for attribution, not for the baseline numbers.
+`simplegit-profile-digest` aligns samples to the trace by absolute time, picks the thread that runs the dispatcher loop, and classifies each ~1 ms sample (WPF render pass: layout vs render/commit, XAML load, window show, app code by outermost app method, idle waiting for messages, runtime start). Profiled runs are slower; use them for attribution, not for the baseline numbers.
 
 ## Results
 
@@ -145,7 +145,7 @@ for like.
   and `done` when it knows it: the time Avalonia's internal `Compositor.AfterCommit` fired for the composition batch
   that carries the change (UI thread, end of the commit). For `usable` it is, like `utc`, an input-priority callback
   queued after that commit has run. `processedUtc` (the render thread picked the batch up) stays as before.
-- `gwc-bench analyze` adds a milestone `<name>@commit` (`startup.usable@commit`, `search.cancel.ack@commit`, ...) for
+- `simplegit-bench analyze` adds a milestone `<name>@commit` (`startup.usable@commit`, `search.cancel.ack@commit`, ...) for
   every event that has `committedUtc`, and for traces of the WPF probe (they have a `hook` event) with the event's own
   `utc`, which already is WPF's UI-thread commit. `noFrame` events have no `@commit` value. So `@commit` rows compare
   R32 and the new app at the same point; the plain rows stay what they were (presented for Avalonia).

@@ -1,13 +1,13 @@
 #!/bin/sh
 # Packaged-app smoke test for the Linux package. Exit code 0 only when every step passes.
 #
-#   smoke-linux.sh <GitWorktreeClient-<version>-linux-x64.tar.gz> [options]
+#   smoke-linux.sh <SimpleGitDesktop-<version>-linux-x64.tar.gz> [options]
 #     --manifest FILE        default: <package without .tar.gz>.manifest.json
 #     --work DIR             fresh working folder (default: mktemp under /tmp); must not exist or be empty
-#     --fixture-script FILE  New-ChangesFixture.ps1 (default: ../src/GitWorktreeClient.Desktop/Shots/ next to this script)
+#     --fixture-script FILE  New-ChangesFixture.ps1 (default: ../src/SimpleGit.Desktop/Shots/ next to this script)
 #     --display MODE         xvfb (start Xvfb), weston (start weston --backend=headless with Xwayland),
 #                            existing (use $DISPLAY). Default: existing when DISPLAY is set, else xvfb.
-#     --render MODE          default (the app's own choice) or software (GWC_RENDER=software). Default: default.
+#     --render MODE          default (the app's own choice) or software (SIMPLE_GIT_DESKTOP_RENDER=software). Default: default.
 #     --scenario NAME        bench scenario for the start-up run (default: cold-launch)
 #     --keep                 keep the working folder
 #     --quick                skip --selfcheck and --shots (for a second display server run)
@@ -26,7 +26,7 @@ pkg=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
 here=$(cd "$(dirname "$0")" && pwd)
 manifest=${pkg%.tar.gz}.manifest.json
 work=""
-fixture_script="$here/../src/GitWorktreeClient.Desktop/Shots/New-ChangesFixture.ps1"
+fixture_script="$here/../src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1"
 display_mode=""
 render=default
 scenario=cold-launch
@@ -46,7 +46,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$display_mode" ] || { if [ -n "${DISPLAY:-}" ]; then display_mode=existing; else display_mode=xvfb; fi; }
-if [ -z "$work" ]; then work=$(mktemp -d /tmp/gwc-smoke.XXXXXX); else
+if [ -z "$work" ]; then work=$(mktemp -d /tmp/simplegit-smoke.XXXXXX); else
   if [ -e "$work" ] && [ -n "$(ls -A "$work" 2>/dev/null)" ]; then echo "smoke-linux.sh: $work is not empty" >&2; exit 2; fi
   mkdir -p "$work"; work=$(cd "$work" && pwd)
 fi
@@ -102,7 +102,7 @@ extra=$(comm -13 "$work/expected-paths.txt" "$work/actual.txt" | wc -l)
 [ "$extra" -eq 0 ] || { comm -13 "$work/expected-paths.txt" "$work/actual.txt" | sed 's/^/  not in manifest: /'; bad=$((bad + extra)); }
 if [ "$expected" -gt 0 ] && [ "$bad" -eq 0 ]; then pass "$expected files match the manifest (size, SHA-256, mode); no extra files"
 else fail "$bad file problem(s) against the manifest ($expected listed)"; fi
-[ -x "$base/git-worktree-client" ] && [ -x "$app/GitWorktreeClient" ] && pass "launcher and executable are executable" || fail "executable bit missing"
+[ -x "$base/simple-git-desktop" ] && [ -x "$app/SimpleGitDesktop" ] && pass "launcher and executable are executable" || fail "executable bit missing"
 
 # ---------------------------------------------------------------- 3. native dependencies
 missing=0
@@ -125,7 +125,7 @@ if [ "$quick" -eq 1 ]; then info "--quick: --selfcheck and --shots skipped"; els
 mkdir -p "$app/Shots"
 cp "$fixture_script" "$app/Shots/New-ChangesFixture.ps1"
 start=$(date +%s)
-if (cd "$work" && TMPDIR="$work" timeout 1800 "$app/GitWorktreeClient" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
+if (cd "$work" && TMPDIR="$work" timeout 1800 "$app/SimpleGitDesktop" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
   pass "--selfcheck --area all ($(( $(date +%s) - start )) s): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s; ", $2, $1}')"
 else
   fail "--selfcheck --area all (exit $?): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s %s %s; ", $2, $1, $3, $4}')"
@@ -142,7 +142,7 @@ checkout=$(pwsh -NoProfile -NonInteractive -File "$fixture_script" -Root "$work/
 if [ ! -d "$checkout/.git" ]; then fail "fixture repository: $(cat "$work/fixture.err")"; finish; fi
 export GIT_CONFIG_GLOBAL="$work/fixture/gitconfig" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 if [ "$quick" -eq 1 ]; then :
-elif timeout 600 "$app/GitWorktreeClient" --shots "$work/shots" --area shell --repo "$checkout" >"$work/shots.log" 2>&1; then
+elif timeout 600 "$app/SimpleGitDesktop" --shots "$work/shots" --area shell --repo "$checkout" >"$work/shots.log" 2>&1; then
   count=$(find "$work/shots" -name '*.png' -size +1k | wc -l)
   [ "$count" -gt 0 ] && pass "--shots --area shell: $count PNG files" || fail "--shots wrote no PNG files"
 else
@@ -166,7 +166,7 @@ case "$display_mode" in
   weston)
     export XDG_RUNTIME_DIR="$work/runtime"
     before=$(ls /tmp/.X11-unix 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')
-    weston --backend=headless --xwayland --socket=gwc-smoke --width=1920 --height=1080 --idle-time=0 \
+    weston --backend=headless --xwayland --socket=simplegit-smoke --width=1920 --height=1080 --idle-time=0 \
       >"$work/xserver.log" 2>&1 &
     server_pid=$!
     n=""
@@ -179,16 +179,16 @@ case "$display_mode" in
       [ -n "$n" ] && break; sleep 0.1
     done
     [ -n "$n" ] || { fail "weston/Xwayland did not provide an X display: $(tail -n 20 "$work/xserver.log")"; finish; }
-    export DISPLAY=":$n" WAYLAND_DISPLAY=gwc-smoke
+    export DISPLAY=":$n" WAYLAND_DISPLAY=simplegit-smoke
     info "display: weston $(weston --version 2>&1 | head -n 1) headless backend, Xwayland on :$n (the app is an X11 client of Xwayland)" ;;
   *) fail "unknown --display $display_mode"; finish ;;
 esac
 
 # ---------------------------------------------------------------- 6. one bench scenario through the launcher
 mkdir -p "$work/bench"
-[ "$render" = software ] && export GWC_RENDER=software
-GWC_BENCH="$scenario" GWC_PERF_TRACE="$work/bench/trace.jsonl" GIT_WORKTREE_CLIENT_SETTINGS_PATH="$work/bench/settings.json" \
-  timeout 300 "$base/git-worktree-client" "$checkout" >"$work/bench/app.log" 2>&1 &
+[ "$render" = software ] && export SIMPLE_GIT_DESKTOP_RENDER=software
+SIMPLE_GIT_DESKTOP_BENCH="$scenario" SIMPLE_GIT_DESKTOP_PERF_TRACE="$work/bench/trace.jsonl" SIMPLE_GIT_DESKTOP_SETTINGS_PATH="$work/bench/settings.json" \
+  timeout 300 "$base/simple-git-desktop" "$checkout" >"$work/bench/app.log" 2>&1 &
 app_pid=$!
 # Which OpenGL libraries the app maps (timeout runs the app as its child; the launcher execs it).
 gl=""
@@ -211,6 +211,6 @@ else
   fail "bench $scenario: exit $code; trace events: $(grep -o '"ev":"[a-z-]*"' "$trace" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"
   tail -n 20 "$work/bench/app.log" | sed 's/^/  | /'
 fi
-info "rendering: GWC_RENDER=${GWC_RENDER:-unset}; OpenGL libraries mapped by the app: ${gl:-none (Skia software rendering)}"
+info "rendering: SIMPLE_GIT_DESKTOP_RENDER=${SIMPLE_GIT_DESKTOP_RENDER:-unset}; OpenGL libraries mapped by the app: ${gl:-none (Skia software rendering)}"
 command -v glxinfo >/dev/null 2>&1 && info "glxinfo: $(glxinfo -B 2>/dev/null | grep -E 'OpenGL renderer' | head -n 1)"
 finish

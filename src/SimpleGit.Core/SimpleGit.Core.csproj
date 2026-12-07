@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="LibGit2Sharp" Version="0.32.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Strategy switches and helper internals for the in-process benchmark and the equivalence tests. -->
+    <InternalsVisibleTo Include="simplegit-corebench" />
+    <InternalsVisibleTo Include="SimpleGit.IntegrationTests" />
+    <InternalsVisibleTo Include="SimpleGit.Core.Tests" />
+  </ItemGroup>
+</Project>

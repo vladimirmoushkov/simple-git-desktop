@@ -1,0 +1,64 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:settings="using:SimpleGit.Workspace.Settings"
+             x:Class="SimpleGit.Desktop.Views.Dialogs.AuthenticationFieldsView"
+             x:DataType="settings:AuthenticationFieldsViewModel">
+  <!-- The authentication fields of one remote (Repository settings; the clone dialog embeds this view too).
+       Access keys used here: Alt+T (Authentication), Alt+S (SSH or Plink client), Alt+P (Private key file). -->
+  <StackPanel Spacing="14">
+    <StackPanel>
+      <Label Classes="field" Content="Au_thentication" Target="{Binding #ModeBox}" />
+      <ComboBox Name="ModeBox" ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode}" HorizontalAlignment="Stretch"
+                IsEnabled="{Binding IsEnabled}" AutomationProperties.Name="Authentication">
+        <ComboBox.ItemTemplate>
+          <DataTemplate x:DataType="settings:AuthenticationMode">
+            <TextBlock Text="{Binding Name}" />
+          </DataTemplate>
+        </ComboBox.ItemTemplate>
+      </ComboBox>
+      <TextBlock Classes="hint" Text="{Binding ModeDescription}" TextWrapping="Wrap" />
+    </StackPanel>
+
+    <StackPanel IsVisible="{Binding ShowClient}">
+      <Label Classes="field" Target="{Binding #ClientBox}">
+        <AccessText Text="{Binding ClientLabel, StringFormat='_{0}'}" />
+      </Label>
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBox Name="ClientBox" Text="{Binding ClientPath}" Classes="mono" IsEnabled="{Binding IsEnabled}"
+                 AutomationProperties.Name="{Binding ClientLabel}" />
+        <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" Command="{Binding BrowseClientAsync}" IsEnabled="{Binding IsEnabled}"
+                ToolTip.Tip="Choose the client program" AutomationProperties.Name="Choose the client program">
+          <sg:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
+        </Button>
+      </Grid>
+      <TextBlock Classes="hint error" Text="{Binding ClientError}" TextWrapping="Wrap"
+                 IsVisible="{Binding ClientError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+    </StackPanel>
+
+    <StackPanel IsVisible="{Binding ShowKey}">
+      <Label Classes="field" Content="_Private key file" Target="{Binding #KeyBox}" />
+      <Grid ColumnDefinitions="*,Auto">
+        <TextBox Name="KeyBox" Text="{Binding KeyPath}" Classes="mono" IsEnabled="{Binding IsEnabled}"
+                 AutomationProperties.Name="Private key file" PlaceholderText="~/.ssh/id_ed25519" />
+        <Button Grid.Column="1" Classes="icon" Margin="4,0,0,0" Command="{Binding BrowseKeyAsync}" IsEnabled="{Binding IsEnabled}"
+                ToolTip.Tip="Choose the private key file" AutomationProperties.Name="Choose the private key file">
+          <sg:Icon Data="{StaticResource IconFolderOpen}" Size="15" />
+        </Button>
+      </Grid>
+      <TextBlock Classes="hint error" Text="{Binding KeyError}" TextWrapping="Wrap"
+                 IsVisible="{Binding KeyError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      <TextBlock Classes="hint" TextWrapping="Wrap"
+                 Text="The passphrase stays with OpenSSH: unlock the key in your SSH agent. It is never stored here." />
+    </StackPanel>
+
+    <Border Classes="detection" IsVisible="{Binding HasDetection}">
+      <Grid ColumnDefinitions="Auto,*">
+        <sg:Icon Data="{StaticResource IconSuccess}" Size="14" Classes="ok" IsVisible="{Binding DetectionOk}" VerticalAlignment="Top" Margin="0,1,8,0" />
+        <sg:Icon Data="{StaticResource IconWarning}" Size="14" Classes="problem" IsVisible="{Binding !DetectionOk}" VerticalAlignment="Top" Margin="0,1,8,0" />
+        <SelectableTextBlock Grid.Column="1" Text="{Binding DetectionText}" TextWrapping="Wrap" FontSize="12"
+                             AutomationProperties.LiveSetting="Polite" />
+      </Grid>
+    </Border>
+  </StackPanel>
+</UserControl>

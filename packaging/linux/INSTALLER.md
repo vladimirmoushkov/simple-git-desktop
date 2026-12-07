@@ -1,16 +1,16 @@
 # Linux installer packages
 
 `.deb` (Debian, Ubuntu), `.rpm` (Fedora, RHEL family, openSUSE) and an Arch Linux package, built from the portable
-package `GitWorktreeClient-<version>-linux-x64.tar.gz` with [nFPM](https://nfpm.goreleaser.com) in Docker. They
+package `SimpleGitDesktop-<version>-linux-x64.tar.gz` with [nFPM](https://nfpm.goreleaser.com) in Docker. They
 install exactly that archive's application; nothing is rebuilt.
 
 | Format | File (0.33.0) |
 | --- | --- |
-| Debian/Ubuntu | `git-worktree-client_0.33.0_amd64.deb` |
-| Fedora/RHEL/openSUSE | `git-worktree-client-0.33.0-1.x86_64.rpm` |
-| Arch Linux | `git-worktree-client-0.33.0-1-x86_64.pkg.tar.zst` |
+| Debian/Ubuntu | `simple-git-desktop_0.33.0_amd64.deb` |
+| Fedora/RHEL/openSUSE | `simple-git-desktop-0.33.0-1.x86_64.rpm` |
+| Arch Linux | `simple-git-desktop-0.33.0-1-x86_64.pkg.tar.zst` |
 
-Next to each: `<file without extension>.manifest.json` (schema `gwc-package-manifest/1`, as for the portable
+Next to each: `<file without extension>.manifest.json` (schema `simplegit-package-manifest/1`, as for the portable
 packages): format, package version, commit and commit time, the source archive's name/size/SHA-256, nFPM version,
 licence, the dependencies as read back from the package, the package's size and SHA-256, and one line per installed
 file and symlink (`path` is the install path, `size`, `sha256`, `mode`; symlinks `kind` and `target`).
@@ -18,7 +18,7 @@ file and symlink (`path` is the install path, `size`, `sha256`, `mode`; symlinks
 ## Build
 
 ```powershell
-pwsh packaging/installers/linux.ps1 -Archive artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-linux-x64.tar.gz `
+pwsh packaging/installers/linux.ps1 -Archive artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-linux-x64.tar.gz `
                                     -OutputDirectory artifacts/packages/0.33.0
 #   [-Formats deb,rpm,archlinux] [-License <SPDX>] [-LicenseFile <path>] [-MinimumGitVersion 2.36] [-KeepStage]
 ```
@@ -28,10 +28,10 @@ Needs PowerShell 7.4+ and Docker (Linux containers). The script
 1. reads version, commit, commit time and glibc floor from the archive's `.manifest.json` and checks the archive's
    size and SHA-256 against it;
 2. fills in `packaging/linux/nfpm.yaml` once per format (version, description, dependencies, and the `app/` files,
-   icons and licence files taken from the archive's file list), the man page `git-worktree-client.1`, the Debian
+   icons and licence files taken from the archive's file list), the man page `simple-git-desktop.1`, the Debian
    `copyright` file (the licence texts of `app/licenses/` in full) and the changelogs, into
    `<output>/.stage/linux-installers/` (removed afterwards unless `-KeepStage`);
-3. runs `packaging/linux/build-packages.sh` in the `gwc-nfpm:1` image without network (`--network none`). The image
+3. runs `packaging/linux/build-packages.sh` in the `simplegit-nfpm:1` image without network (`--network none`). The image
    is built on first use from `packaging/docker/nfpm.Dockerfile`: Debian 12 with nFPM **2.49.0**
    (`nfpm_2.49.0_Linux_x86_64.tar.gz`, SHA-256 `2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7`
    from the release's `checksums.txt`) plus dpkg-deb, rpm/rpm2cpio/cpio and zstd to read the packages back. Per
@@ -47,7 +47,7 @@ first). About 15 minutes on the (heavily loaded) development machine, nearly all
 rpm) and zstd -19 (Arch) compression.
 
 Every file and directory, the RPM build time and the Arch build date get the commit time, and the RPM build host is
-fixed (`gwc-nfpm`), so the same archive gives the same packages: separate builds from the same archive and
+fixed (`simplegit-nfpm`), so the same archive gives the same packages: separate builds from the same archive and
 configuration gave byte-identical packages (`.deb` three builds, `.rpm` and Arch two each).
 
 **Why nFPM**: one configuration for all three formats, a single static binary in a small image, no build system to
@@ -66,17 +66,17 @@ modes).
 
 | Path | What |
 | --- | --- |
-| `/opt/git-worktree-client/app/` | the archive's `app/`: the self-contained application (.NET runtime included) |
-| `/opt/git-worktree-client/git-worktree-client` | the archive's launcher |
-| `/usr/bin/git-worktree-client` | symlink to the launcher (absolute: it crosses top-level directories; the launcher resolves symlinks) |
-| `/usr/share/applications/git-worktree-client.desktop` | the archive's menu entry (`Exec=git-worktree-client %f`, found on PATH) |
-| `/usr/share/icons/hicolor/<16…256>/apps/git-worktree-client.png` | the archive's icons |
-| `/usr/share/man/man1/git-worktree-client.1.gz` | man page (new; RPM: marked as documentation) |
-| `/usr/share/doc/git-worktree-client/copyright`, `changelog.gz` | `.deb` only: project licence section and every `app/licenses/` text |
-| `/usr/share/licenses/git-worktree-client/` | `.rpm` (as `%license`) and Arch: the `app/licenses/` files |
+| `/opt/simple-git-desktop/app/` | the archive's `app/`: the self-contained application (.NET runtime included) |
+| `/opt/simple-git-desktop/simple-git-desktop` | the archive's launcher |
+| `/usr/bin/simple-git-desktop` | symlink to the launcher (absolute: it crosses top-level directories; the launcher resolves symlinks) |
+| `/usr/share/applications/simple-git-desktop.desktop` | the archive's menu entry (`Exec=simple-git-desktop %f`, found on PATH) |
+| `/usr/share/icons/hicolor/<16…256>/apps/simple-git-desktop.png` | the archive's icons |
+| `/usr/share/man/man1/simple-git-desktop.1.gz` | man page (new; RPM: marked as documentation) |
+| `/usr/share/doc/simple-git-desktop/copyright`, `changelog.gz` | `.deb` only: project licence section and every `app/licenses/` text |
+| `/usr/share/licenses/simple-git-desktop/` | `.rpm` (as `%license`) and Arch: the `app/licenses/` files |
 
 Not installed: the archive's `install.sh`, `uninstall.sh` (the per-user installer) and `README.txt` (describes the
-tarball). The application writes nothing under `/opt`; settings stay in `~/.config/GitWorktreeClient/` and are kept
+tarball). The application writes nothing under `/opt`; settings stay in `~/.config/SimpleGitDesktop/` and are kept
 when the package is removed.
 
 **Shared libraries in the `.deb` are 0644** (Debian policy 8.1; lintian reports 0755 libraries as errors); in the
@@ -85,7 +85,7 @@ archive, the `.rpm` and the Arch package they stay 0755 as distribution packages
 **Licence.** Apache-2.0 (`-License` changes the SPDX expression in the metadata). The app's build puts the project's
 `LICENSE` and `NOTICE` into `app/licenses/` next to the third-party texts. The Debian copyright file starts with the
 notice and the licence, then lists the third-party texts; the RPM and Arch packages install every file of
-`app/licenses/` into `/usr/share/licenses/git-worktree-client/`. `-LicenseFile` is only for an archive without
+`app/licenses/` into `/usr/share/licenses/simple-git-desktop/`. `-LicenseFile` is only for an archive without
 `app/licenses/LICENSE`. The copyright line is `<commit year> Vladimir Moushkov` (`-Copyright` changes the holder).
 
 ## Dependencies
@@ -144,13 +144,13 @@ check them against SHA256SUMS / the manifests. A repository (apt/dnf/pacman) wit
 ## Install (for users)
 
 ```sh
-sudo apt install ./git-worktree-client_0.33.0_amd64.deb             # Debian 12+, Ubuntu 24.04+
-sudo dnf install ./git-worktree-client-0.33.0-1.x86_64.rpm          # Fedora 42+, RHEL 9 family (AlmaLinux 9 tested)
-sudo zypper install --allow-unsigned-rpm ./git-worktree-client-0.33.0-1.x86_64.rpm   # openSUSE Tumbleweed
-sudo pacman -U git-worktree-client-0.33.0-1-x86_64.pkg.tar.zst      # Arch (after pacman -Syu)
+sudo apt install ./simple-git-desktop_0.33.0_amd64.deb             # Debian 12+, Ubuntu 24.04+
+sudo dnf install ./simple-git-desktop-0.33.0-1.x86_64.rpm          # Fedora 42+, RHEL 9 family (AlmaLinux 9 tested)
+sudo zypper install --allow-unsigned-rpm ./simple-git-desktop-0.33.0-1.x86_64.rpm   # openSUSE Tumbleweed
+sudo pacman -U simple-git-desktop-0.33.0-1-x86_64.pkg.tar.zst      # Arch (after pacman -Syu)
 ```
 
-Remove with `apt remove git-worktree-client`, `dnf remove …`, `zypper remove …`, `pacman -R …`.
+Remove with `apt remove simple-git-desktop`, `dnf remove …`, `zypper remove …`, `pacman -R …`.
 
 ## Test
 
@@ -169,17 +169,17 @@ AlmaLinux 9, openSUSE Tumbleweed, Arch, and Ubuntu 22.04, where the install must
    `excludedocs`, Arch's `NoExtract`); the test restores the default first, as on a desktop install.
 2. **files** (before any test tool is installed): the package manager's own check (`dpkg --verify`, `rpm -V`,
    `pacman -Qkk`); every manifest entry on disk with its size, SHA-256, mode, owner root (symlink target); the
-   package database lists exactly the manifest's files; `/opt/git-worktree-client` belongs to the package;
-   `/usr/bin/git-worktree-client` → the launcher, and what PATH finds resolves to it (Fedora 42+ and Arch find it
+   package database lists exactly the manifest's files; `/opt/simple-git-desktop` belongs to the package;
+   `/usr/bin/simple-git-desktop` → the launcher, and what PATH finds resolves to it (Fedora 42+ and Arch find it
    as `/usr/sbin/…`, merged into `/usr/bin`).
 3. **libraries**: `ldd` on every ELF file (no "not found"); the libraries loaded with `dlopen` resolve
    (`libicuuc.so.N`, OpenSSL 3 or 4, `libfontconfig.so.1`, libX11, libICE, libSM, libXext, libXi, libXrandr,
    libXcursor); every package `runtime-packages.txt` lists for the distribution was installed. Test-only tools
    (Xvfb, desktop-file-utils, groff, …) are installed after this step.
-4. **start**: one start on Xvfb through `/usr/bin/git-worktree-client` as an unprivileged user
-   (`GWC_BENCH=cold-launch` on the fixture below; the trace must reach `usable` and `end`, exit code 0), with only
+4. **start**: one start on Xvfb through `/usr/bin/simple-git-desktop` as an unprivileged user
+   (`SIMPLE_GIT_DESKTOP_BENCH=cold-launch` on the fixture below; the trace must reach `usable` and `end`, exit code 0), with only
    the fonts the system has.
-5. **self-checks** as that user through `/usr/bin/git-worktree-client` (headless, no display):
+5. **self-checks** as that user through `/usr/bin/simple-git-desktop` (headless, no display):
    `--selfcheck --area settings`, and `--selfcheck --area shell --repo <fixture>` on a disposable repository with a
    linked worktree, made with `git` and a private global configuration (one retry, reported). Where the system has
    no font at all (the Arch and openSUSE images), one is installed first: the headless checks abort without one
@@ -192,8 +192,8 @@ AlmaLinux 9, openSUSE Tumbleweed, Arch, and Ubuntu 22.04, where the install must
 8. **linter** (`lintian --pedantic --display-info --display-experimental` as a normal user, `rpmlint`,
    `namcap -i`): findings printed as `LINT` lines; judged by hand below.
 9. **remove** (`apt-get purge`, `dnf remove`, `zypper remove`, `pacman -R`): the package database no longer lists it,
-   none of its files and none of `/opt/git-worktree-client`, its doc and licence folders remain, and nothing named
-   `*git-worktree-client*` or `*GitWorktreeClient*` is left under `/opt`, `/usr`, `/etc`, `/var/lib`.
+   none of its files and none of `/opt/simple-git-desktop`, its doc and licence folders remain, and nothing named
+   `*simple-git-desktop*` or `*SimpleGit*` is left under `/opt`, `/usr`, `/etc`, `/var/lib`.
 
 ## Results
 
@@ -252,7 +252,7 @@ payload or the `/opt` layout the brief asks for.
 
 | Finding | Tool | Why it stays |
 | --- | --- | --- |
-| `dir-or-file-in-opt` (235 entries), rpmlint `dir-or-file-in-opt` / openSUSE `filelist-forbidden-opt`, `dir-or-file-outside-snapshot`; namcap "ELF files outside of a valid path" | all | `/opt/git-worktree-client` is the chosen layout (FHS: add-on software); these rules are for packages of the distributions themselves |
+| `dir-or-file-in-opt` (235 entries), rpmlint `dir-or-file-in-opt` / openSUSE `filelist-forbidden-opt`, `dir-or-file-outside-snapshot`; namcap "ELF files outside of a valid path" | all | `/opt/simple-git-desktop` is the chosen layout (FHS: add-on software); these rules are for packages of the distributions themselves |
 | `embedded-library` freetype, libjpeg, libpng (libSkiaSharp.so), zlib (libSystem.IO.Compression.Native.so, libgit2) | lintian | prebuilt native libraries of SkiaSharp, .NET and LibGit2Sharp in the self-contained app |
 | `unstripped-binary-or-object` libHarfBuzzSharp.so, libSkiaSharp.so, libgit2-5853918.so (lintian E, rpmlint W, namcap W) | all | stripping would change the archive's bytes; could be done in `build.ps1` for every package (size gain not measured) |
 | `binary-or-shlib-defines-rpath` createdump, libmscordbi.so (`RUNPATH $ORIGIN`) | rpmlint | .NET runtime binaries; `$ORIGIN` only |
@@ -260,7 +260,7 @@ payload or the `/opt` layout the brief asks for.
 | `package-contains-documentation-outside-usr-share-doc` app/licenses/* | lintian I | part of the application folder; the texts are also in the copyright file |
 | `spelling-error` "worktrees" | rpmlint | Git's own term |
 | `explicit-lib-dependency libicu` | rpmlint | ICU is loaded with dlopen and its soname is versioned, so the package name is the only portable requirement |
-| `zero-perms /usr/bin/git-worktree-client` | rpmlint | nFPM writes RPM symlinks with mode 0; Linux ignores symlink modes |
+| `zero-perms /usr/bin/simple-git-desktop` | rpmlint | nFPM writes RPM symlinks with mode 0; Linux ignores symlink modes |
 | "Dependency included, but may not be needed" (icu, openssl, the X11 libraries, git, bash, libgcc) | namcap | loaded with dlopen or used by the launcher/at run time; namcap only sees link-time needs |
 | "Referenced library 'sh' is an uninstalled dependency" | namcap | `bash` (which provides `sh`) is a dependency; namcap does not match the two |
 

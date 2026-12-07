@@ -1,33 +1,33 @@
 #requires -Version 7.4
 <#
 .SYNOPSIS
-  Builds the macOS disk image (DMG) of Git Worktree Client from the signed portable zip.
+  Builds the macOS disk image (DMG) of Simple Git Desktop from the signed portable zip.
 
 .DESCRIPTION
   Reads version, commit and commit time from the zip's .manifest.json (beside it) and checks the zip against it.
-  In the gwc-dmg Docker image (packaging/docker/dmg.Dockerfile, built on first use) it then
+  In the simplegit-dmg Docker image (packaging/docker/dmg.Dockerfile, built on first use) it then
     1. builds the image without mounting anything (packaging/macos/make-dmg.sh): an HFS+ volume
-       "Git Worktree Client" holding "Git Worktree Client.app" exactly as signed in the zip, an Applications link,
+       "Simple Git Desktop" holding "Simple Git Desktop.app" exactly as signed in the zip, an Applications link,
        the app's icon as the volume icon and a .DS_Store for the window, compressed into a read-only UDIF image
        (UDZO, zlib level 9); every date in the volume is the commit time;
     2. reads it back in a fresh container with tools that did not write it (packaging/macos/verify-dmg.sh):
        read-dmg.py, dmg2img + fsck.hfsplus, 7-Zip; compares every entry with the zip and checks the signature and
        seal of the bundle as it comes out of the image.
   Writes, into -OutputDirectory:
-    GitWorktreeClient-<version>-osx-arm64.dmg
-    GitWorktreeClient-<version>-osx-arm64.dmg.manifest.json   size, SHA-256, build facts, one line per entry
-    GitWorktreeClient-<version>-osx-arm64.dmg.verify.txt      the build and read-back report
+    SimpleGitDesktop-<version>-osx-arm64.dmg
+    SimpleGitDesktop-<version>-osx-arm64.dmg.manifest.json   size, SHA-256, build facts, one line per entry
+    SimpleGitDesktop-<version>-osx-arm64.dmg.verify.txt      the build and read-back report
   Exits non-zero on any failure; the DMG is moved into place only after it has been verified.
 
 .EXAMPLE
-  pwsh packaging/installers/macos.ps1 -Archive artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-osx-arm64.zip -OutputDirectory artifacts/packages/0.33.0
+  pwsh packaging/installers/macos.ps1 -Archive artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-osx-arm64.zip -OutputDirectory artifacts/packages/0.33.0
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Archive,
     [Parameter(Mandatory)] [string] $OutputDirectory,
-    [string] $Image = 'gwc-dmg:1',
-    [string] $VolumeName = 'Git Worktree Client'
+    [string] $Image = 'simplegit-dmg:1',
+    [string] $VolumeName = 'Simple Git Desktop'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,7 +44,7 @@ function Invoke-Docker([string[]] $Arguments) {
 $archivePath = (Resolve-Path -LiteralPath $Archive).Path
 $archiveDir = Split-Path $archivePath
 $archiveFile = Split-Path $archivePath -Leaf
-if ($archiveFile -notmatch '^GitWorktreeClient-(.+)-osx-arm64\.zip$') { throw "$archiveFile is not a GitWorktreeClient-<version>-osx-arm64.zip" }
+if ($archiveFile -notmatch '^SimpleGitDesktop-(.+)-osx-arm64\.zip$') { throw "$archiveFile is not a SimpleGitDesktop-<version>-osx-arm64.zip" }
 $fileVersion = $Matches[1]
 $sourceManifestPath = Join-Path $archiveDir ($archiveFile -replace '\.zip$', '.manifest.json')
 if (-not (Test-Path -LiteralPath $sourceManifestPath)) { throw "$sourceManifestPath is missing" }
@@ -61,7 +61,7 @@ $commitTime = if ($source.commitTimeUtc -is [datetime]) { [DateTimeOffset]::new(
               else { [DateTimeOffset]::Parse([string]$source.commitTimeUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal) }
 $epoch = $commitTime.ToUnixTimeSeconds()
 
-$name = "GitWorktreeClient-$version-osx-arm64"
+$name = "SimpleGitDesktop-$version-osx-arm64"
 $dmgFile = "$name.dmg"
 # The volume UUID is derived from the image name and commit: the same commit gives the same image bytes.
 $uuidBytes = [System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$dmgFile $commit"))
@@ -77,7 +77,7 @@ foreach ($old in "$dmgFile", "$dmgFile.manifest.json", "$dmgFile.verify.txt") {
     $path = Join-Path $out $old
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
 }
-Write-Host "Git Worktree Client $version ($($commit.Substring(0, 10))): $archiveFile -> $dmgFile"
+Write-Host "Simple Git Desktop $version ($($commit.Substring(0, 10))): $archiveFile -> $dmgFile"
 
 # ---------------------------------------------------------------- Docker image
 $script:docker = (Get-Command docker -ErrorAction SilentlyContinue)?.Source
@@ -116,8 +116,8 @@ $entries = @($listing.entries | Where-Object { $_.kind -in 'file', 'symlink' } |
 $makeReport = Get-Content -LiteralPath (Join-Path $work 'make.txt')
 $dmgPath = Join-Path $work $dmgFile
 $header = [ordered]@{
-    schema = 'gwc-package-manifest/1'
-    product = 'Git Worktree Client'
+    schema = 'simplegit-package-manifest/1'
+    product = 'Simple Git Desktop'
     version = $version
     runtime = 'osx-arm64'
     commit = $commit
@@ -130,7 +130,7 @@ $header = [ordered]@{
     volumeUuid = $listing.hfs.volumeUuid
     dmgTools = (($makeReport | Where-Object { $_ -like 'tools: *' } | Select-Object -First 1) -replace '^tools: ', '')
     sourcePackage = [ordered]@{ file = $archiveFile; size = $archiveSize; sha256 = $archiveSha }
-    executable = 'Git Worktree Client.app/Contents/MacOS/GitWorktreeClient'
+    executable = 'Simple Git Desktop.app/Contents/MacOS/SimpleGitDesktop'
     bundleIdentifier = $source.bundleIdentifier
     signature = $source.signature
     staticVerification = "$dmgFile.verify.txt"

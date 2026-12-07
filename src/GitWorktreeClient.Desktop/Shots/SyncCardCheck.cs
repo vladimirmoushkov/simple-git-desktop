@@ -64,7 +64,10 @@ internal static class SyncCardCheck
         Check("commits to push: “2 commits to push to origin/feature/redirect-cleanup”",
             push?.Header == "2 commits to push to origin/feature/redirect-cleanup");
         Check("two rows: the subject, then the 7-character ID and the age, no author", push?.Rows is { Count: 2 } rows &&
-            rows[0] is { Kind: SyncCardRowKind.Commit, Text: "Name the redirect rules", Author: null, ShortId.Length: 7, Age: "40 min" or "41 min" or "42 min" } &&
+            // The fixture dates this commit 40 minutes before it was built (a few minutes ago on a busy machine).
+            rows[0] is { Kind: SyncCardRowKind.Commit, Text: "Name the redirect rules", Author: null, ShortId.Length: 7 } first &&
+            System.Text.RegularExpressions.Regex.Match(first.Age ?? "", @"^(\d+) min$") is { Success: true } age &&
+            int.Parse(age.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) is >= 40 and <= 59 &&
             rows[1] is { Text: "Trim the redirect table", Age: "3 h" });
         var shown = content.GetVisualDescendants().OfType<TextBlock>().Where(text => text.IsEffectivelyVisible).Select(text => text.Text).ToList();
         var names = content.GetVisualDescendants().OfType<Controls.MiddleTrimmedText>().Where(text => text.IsEffectivelyVisible).ToList();

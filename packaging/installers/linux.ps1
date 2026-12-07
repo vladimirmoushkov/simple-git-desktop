@@ -30,6 +30,10 @@
   The project licence text. Installed as /usr/share/licenses/git-worktree-client/LICENSE (rpm, Arch) and put at the
   top of the Debian copyright file.
 
+.PARAMETER MinimumGitVersion
+  The oldest Git the packages accept. 2.36: the app runs "git worktree list --porcelain -z", which older Git rejects
+  (Ubuntu 22.04 has 2.34.1 and fails the shell self-check).
+
 .EXAMPLE
   pwsh packaging/installers/linux.ps1 -Archive artifacts/packages/0.33.0/GitWorktreeClient-0.33.0-linux-x64.tar.gz -OutputDirectory artifacts/packages/0.33.0
 #>
@@ -40,6 +44,7 @@ param(
     [string[]] $Formats = @('deb', 'rpm', 'archlinux'),
     [string] $License,
     [string] $LicenseFile,
+    [ValidatePattern('^\d+\.\d+(\.\d+)?$')] [string] $MinimumGitVersion = '2.36',
     [string] $Copyright = 'Vladimir Moushkov',
     [string] $Maintainer = 'Vladimir Moushkov <vladimirmoushkov@users.noreply.github.com>',
     [string] $Homepage = 'https://github.com/vladimirmoushkov/git-worktree-client',
@@ -154,6 +159,26 @@ $body = @(
 function Format-YamlBlock([string[]] $Lines) { ($Lines | ForEach-Object { if ($_) { "  $_" } else { '' } }) -join "`n" }
 function ConvertTo-YamlString([string] $Value) { $Value | ConvertTo-Json -Compress }
 
+# The application folder: every file of the archive's app/, and each directory explicitly (owned by the package).
+$appFiles = @($paths | Where-Object { $_.StartsWith("$root/app/", [StringComparison]::Ordinal) } | ForEach-Object { $_.Substring("$root/app/".Length) })
+$appDirs = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+foreach ($file in $appFiles) {
+    $parts = $file.Split('/')
+    for ($depth = 1; $depth -lt $parts.Length; $depth++) { [void]$appDirs.Add(($parts[0..($depth - 1)] -join '/')) }
+}
+function Get-AppContent([string] $Payload) {
+    foreach ($dir in @('') + @($appDirs)) {
+        "  - dst: $(ConvertTo-YamlString ("/opt/git-worktree-client/app" + $(if ($dir) { "/$dir" })))"
+        '    type: dir'
+        '    file_info: { mode: 0755 }'
+    }
+    # Modes as unpacked from the archive (and 0644 shared libraries in payload-deb), read by nFPM from the files.
+    foreach ($file in $appFiles) {
+        "  - src: $(ConvertTo-YamlString "$Payload/app/$file")"
+        "    dst: $(ConvertTo-YamlString "/opt/git-worktree-client/app/$file")"
+    }
+}
+
 # Icons: every hicolor PNG of the archive, at the same place under /usr/share/icons.
 $icons = @($paths | ForEach-Object { if ($_ -match "^$([regex]::Escape($root))/share/icons/(hicolor/\d+x\d+/apps/git-worktree-client\.png)$") { $Matches[1] } })
 if (-not $icons.Count) { throw 'The archive has no hicolor icons' }
@@ -194,9 +219,9 @@ foreach ($format in $Formats) {
     $tokens = @{
         VERSION = $target.ConfigVersion; RELEASE = $target.Release; MAINTAINER = $Maintainer; VENDOR = $Copyright
         HOMEPAGE = $Homepage; LICENSE = $License; MTIME = $commitTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
-        DESCRIPTION = $description; SUMMARY = $summary; GLIBC = $glibc; RPM_ICU = 'libicu'; PAYLOAD = $payload
+        DESCRIPTION = $description; SUMMARY = $summary; GLIBC = $glibc; GIT_MIN = $MinimumGitVersion; RPM_ICU = 'libicu'; PAYLOAD = $payload
         CHANGELOG = if ($format -eq 'rpm') { 'changelog: /work/gen/changelog-rpm.yml' } else { '' }
-        ICONS = ((Get-IconContent $payload) -join "`n"); LICENSE_FILES = ($licenceLines -join "`n")
+        APP = ((Get-AppContent $payload) -join "`n"); ICONS = ((Get-IconContent $payload) -join "`n"); LICENSE_FILES = ($licenceLines -join "`n")
     }
     Copy-TextTemplate $template (Join-Path $stage "nfpm-$format.yaml") $tokens
 }
@@ -218,7 +243,8 @@ $debianChangelog = @(
     "git-worktree-client ($debVersion) stable; urgency=medium"
     ''
     "  * $note"
-    "    Release notes: $Homepage/releases"
+    '    Release notes:'
+    "    $Homepage/releases"
     ''
     " -- $Maintainer  $debianDate"
 ) -join "`n"
@@ -228,7 +254,7 @@ $debianChangelog = @(
 $licenceSection = if ($LicenseFile) {
     "Licence: $License`n`n" + ((Get-Content -LiteralPath $LicenseFile -Raw).Replace("`r`n", "`n").TrimEnd())
 } else {
-    "Licence: not decided yet. See $Homepage for the current terms."
+    "Licence: not decided yet. See`n$Homepage for the current terms."
 }
 $thirdPartyList = ($licenceTexts.Keys | ForEach-Object { "  $_" }) -join "`n"
 $thirdPartyTexts = ($licenceTexts.Keys | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"

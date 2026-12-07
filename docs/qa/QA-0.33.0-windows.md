@@ -1,5 +1,59 @@
 # QA report: Git Worktree Client 0.33.0, Windows package
 
+Which package each section tested:
+
+| Section | Package SHA-256 | Commit |
+| --- | --- | --- |
+| Delta check (release package) | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` | `7f6acc9` |
+| Confirmation run | `245c41124ca042ec90e7d28c00149503c36800eb0c46f1404a0fa8db69eb382e` | `389c8d9` |
+| Re-check (D1–D13, regression pass) | `15cb2db5c08be48669663e3509a22cbbf7340dbeae48cbef6fd25b347b6ace9b` | `cc72c4e` |
+| First round (full matrix) | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` | `853de78` |
+
+Each result below belongs only to the package of its section.
+
+## Delta check (release package)
+
+| Item | Value |
+| --- | --- |
+| Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,496,079 bytes |
+| SHA-256 tested | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` (= `SHA256SUMS` and manifest; 234 files match; unpacked into the QA work folder `pkg4`) |
+| Built from | commit `7f6acc9` (`7f6acc9fd2aef9682e5711a95104baf82c61054a`, main) |
+| Scope | only the list below; same environment and rules as before; fresh disposable repositories `<work>\repos4`; heavy background load |
+| Evidence | `artifacts/qa/windows/r4/` |
+
+| Check | Result | Method | Details |
+| --- | --- | --- | --- |
+| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+7f6acc9…`; self-check inside 299 s; `cold-launch` usable 1,765 ms (`r4/smoke.log`) |
+| `--selfcheck --area all` × 2 | passed 2 of 2 | C | 271 s, 169 s, every area exit 0 |
+| Delete the open worktree, 10 runs (no file held) | passed 10 of 10 | A+D | each `wt-N` opened through the flyout, History and back, Delete, confirm: "Deleted worktree wt-N", the app opens `main`, not in `git worktree list --porcelain`, admin folder and folder gone, `git worktree prune --dry-run` empty (`r4/wtdel/open-delete.json`) |
+| Delete the open worktree with `.git\worktrees\<name>\HEAD` held about 1 s | **failed** in 4 of 6 runs (see N2) | A+D | first 3 runs (`hold-1..3`): my status polling made the hold about 2 s; "Deleted worktree hold-N", `main` opened, not listed, folder gone, **but `.git/worktrees/hold-N` left behind** and `prune --dry-run` reports "Removing worktrees/hold-N: gitdir file does not exist" (3 of 3). Then 3 runs with an exact 1.0 s hold (`hold-4..6`): 2 clean, 1 with the same leftover (`hold-5`). Leftovers of hold-1…3 disappeared during later deletions; hold-5's survived the next deletion (`r4/wtdel/hold-1s*.json`) |
+| Delete the open worktree with HEAD held 10 s | **differs from the expectation** (2 of 2) | A+D | no error at any time: the row read "Opening main…", then "Deleted worktree hold-long" about 3.7 s after the click while the handle was still open; the app opened `main` and stayed usable (tabs, flyout). `.git/worktrees/hold-long` stayed; after the handle closed, `git worktree prune` removed it ("gitdir file does not exist") and `prune --dry-run` was then empty (`r4/wtdel/hold-10s*.json`, `hold-long-after.png`) |
+| Delete a worktree that is not open, 2 runs | passed 2 of 2 | A+D | confirmation names the branch; "Deleted worktree other-N", `main` stays open, entry and folder gone, prune empty |
+| Locked worktree | passed | A | no Delete action, only "Unlock locked"; still locked |
+| Dirty worktree | passed | A+D | refused: "Git deletes only clean worktrees. Commit, stash or discard the 1 changed file in … first."; its edit kept |
+| Stage and unstage (Shift+Down + Space, Enter) | passed | A+D | `git status` after each |
+| Commit | passed | A+D | tree = index, parent, message, author |
+| D1: caption Close during a slow commit | passed | A+D | "Committing… · closing when done", commit lands, window closes, no Git process left |
+
+**N2. After a removal blocked by a held file, the app reports "Deleted worktree" while `.git/worktrees/<name>` is
+left behind.** Severity: cosmetic or minor (the leftover has no `gitdir` file, so Git no longer lists it, the branch can
+be checked out again in a new worktree, and `git worktree prune` removes it). Reproduced in 4 of 6 short holds and 2 of
+2 ten-second holds.
+- Steps: a disposable repository with a linked worktree `hold-N`; open it in the app; worktree flyout → "Delete hold-N";
+  just before clicking the confirmation, open `.git\worktrees\hold-N\HEAD` with
+  `[System.IO.File]::Open(path, 'Open', 'Read', 'Read')`; close it 1 s (or 10 s) later.
+- What happens: "Deleted worktree hold-N", the app opens `main`, `git worktree list` no longer shows the worktree, but
+  `.git/worktrees/hold-N` (HEAD, index, logs, refs, ORIG_HEAD; no `gitdir`) remains and `git worktree prune --dry-run`
+  says "Removing worktrees/hold-N: gitdir file does not exist". With a 10 s hold no error is shown at all.
+- Expected (per the fix description): the entry is pruned, so `prune --dry-run` has nothing to do; with a 10 s hold an
+  error in the status row.
+- Likely reason: Git deletes the `gitdir` file before it fails on the held file, so "Git no longer lists the worktree"
+  is already true when the success check runs, and the prune either never runs or stops before the handle is closed.
+- Under the heavy load I cannot tell whether the two clean exact-1 s runs went through the new path or Git simply started
+  after the handle was closed.
+
+---
+
 ## Confirmation run (final package)
 
 | Item | Value |

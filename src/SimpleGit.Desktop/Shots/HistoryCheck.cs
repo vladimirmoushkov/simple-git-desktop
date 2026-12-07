@@ -237,7 +237,8 @@ internal static class HistoryCheck
         _ = shell.Commands[HistoryCommands.UndoCommit].ExecuteAsync();
         Pump(() => shell.Dialogs.Current is UndoCommitDialog, 5_000);
         shell.Dialogs.Current!.Accept();
-        Pump(() => fixture.Head() != fixture.Commits["tip"] && !shell.Operations.IsBusy, 15_000);
+        // Busy first: the fixture's Git runs only once the app is idle (generous under load).
+        Pump(() => !shell.Operations.IsBusy && fixture.Head() != fixture.Commits["tip"], AppIdle.TimeoutMs);
         Pump(() => false, 300);
         Check("undo moves the branch to the parent", fixture.Head() == fixture.Commits["wording"]);
         Check("undo switches to Changes and restores the message", window.Controller.View == WorkspaceView.Changes &&
@@ -245,6 +246,7 @@ internal static class HistoryCheck
             shell.Status.IdleText.StartsWith("Commit undone", StringComparison.Ordinal));
 
         // Squash (disposable fixture): the three newest commits on the new tip (the newest with a body).
+        AppIdle.Wait(window, fixture.Root);
         fixture.Git("commit", "--quiet", "-am", "Bump the version to 1.4.0", "-m", "Release notes follow.", "--allow-empty");
         var before = fixture.Head();
         var tree = fixture.Git("rev-parse", "HEAD^{tree}").Trim();
@@ -263,7 +265,7 @@ internal static class HistoryCheck
             dialog.Message.IndexOf("Tidy the logging", StringComparison.Ordinal) < dialog.Message.IndexOf("Bump the version", StringComparison.Ordinal));
         dialog!.Message = "Tidy, document and version 1.4.0";
         dialog.Accept();
-        Pump(() => fixture.Head() != before && !shell.Operations.IsBusy, 15_000);
+        Pump(() => !shell.Operations.IsBusy && fixture.Head() != before, AppIdle.TimeoutMs);
         Pump(() => !history.IsLoadingCommits && history.Commits.Count > 0 && history.Commits[0].Commit.Id == fixture.Head(), 10_000);
         Check("squash replaces three commits with one and keeps the tree", history.Commits.Count == 12 &&
             fixture.Git("rev-parse", "HEAD^{tree}").Trim() == tree &&

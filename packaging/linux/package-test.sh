@@ -283,11 +283,13 @@ checkout=$(as_user 'sh ./fixture.sh' 2>"$logs/fixture.err" | tail -n 1)
 [ -d "$checkout/.git" ] || { cat "$logs/fixture.err"; fail "fixture repository"; }
 env_fx="GIT_CONFIG_GLOBAL=\$HOME/fixture/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0"
 
-fonts=$(fc-list 2>/dev/null | wc -l)
+# fc-list is in the fontconfig tools package, which Debian and Ubuntu do not pull in with libfontconfig1.
+if command -v fc-list >/dev/null 2>&1; then fonts=$(fc-list 2>/dev/null | wc -l)
+else fonts=$(find /usr/share/fonts /usr/local/share/fonts -type f \( -name '*.ttf' -o -name '*.otf' -o -name '*.ttc' -o -name '*.pcf.gz' -o -name '*.pfb' \) 2>/dev/null | wc -l); fi
 if [ -n "$display" ]; then
   # Before any font is added for the self-checks below: the app itself must start with the fonts the system has.
   step "start on Xvfb through /usr/bin/git-worktree-client"
-  info "system fonts (fc-list): $fonts"
+  info "system fonts: $fonts"
   n=91; Xvfb ":$n" -screen 0 1920x1080x24 -nolisten tcp >"$logs/xvfb.log" 2>&1 & xvfb=$!
   for i in $(seq 1 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
   as_user "rm -f \$HOME/trace.jsonl; env $env_fx DISPLAY=:$n GWC_BENCH=cold-launch GWC_PERF_TRACE=\$HOME/trace.jsonl GIT_WORKTREE_CLIENT_SETTINGS_PATH=\$HOME/bench-settings.json timeout 300 git-worktree-client '$checkout'" >"$logs/display.log" 2>&1

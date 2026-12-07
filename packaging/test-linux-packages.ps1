@@ -108,7 +108,7 @@ $results = $jobs | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
     [pscustomobject]@{
         Distro = $job.Distro; Image = $job.Image; Digest = $job.Digest; Package = $job.Package.File; Exit = $code
         Seconds = [int]$clock.Elapsed.TotalSeconds; Steps = $steps
-        Lint = if ($job.Lint) { (($lintCounts.Keys | ForEach-Object { "$_ $($lintCounts[$_])" }) -join ', ') ?? '' } else { 'not run' }
+        Lint = if ($job.Lint -and $steps.Contains('linter:')) { (($lintCounts.Keys | ForEach-Object { "$_ $($lintCounts[$_])" }) -join ', ') ?? '' } else { 'not run' }
         Log = $job.Log
     }
 }

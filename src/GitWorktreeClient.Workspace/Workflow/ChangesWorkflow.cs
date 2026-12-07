@@ -176,7 +176,8 @@ public sealed class ChangesWorkflow : ObservableObject
 
     private void ShowSelection()
     {
-        if (_owner.View != WorkspaceView.Changes)
+        // Hidden behind History or the stash pane: the comparison is revalidated when the lists show again (Reveal).
+        if (_owner.View != WorkspaceView.Changes || _owner.Stashes.IsOpen)
             return;
         if (_owner.Session is { } session && RequestFor(Selected) is { } request)
             Comparison.Show(session.Git, session.Location, request, session.Status.Head, Selected?.Conflict);

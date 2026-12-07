@@ -124,7 +124,7 @@ public static class HistoryActions
         // ---- comparison file actions
         // Comparison reads are operations too (Cancel in the status row after 150 ms).
         shell.Workspace.Changes.Comparison.Tracker ??= shell.Operations;
-        foreach (var comparison in new[] { shell.Workspace.Changes.Comparison, history.Comparison })
+        foreach (var comparison in new[] { shell.Workspace.Changes.Comparison, history.Comparison, shell.Workspace.Stashes.Comparison })
         {
             comparison.ExternalAction = request => FullPath(shell, request) is { } path
                 ? ("Open externally", new RelayCommand(() => Launch(shell, () => shell.Platform.Shell.OpenFileAsync(path))))
@@ -138,6 +138,12 @@ public static class HistoryActions
         shell.Workspace.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName is nameof(WorkspaceController.View) or nameof(WorkspaceController.Session))
+                state.Update(shell, RefreshFileCommands);
+        };
+        // The stash pane opening or closing changes which comparison the file commands act on.
+        shell.Workspace.Stashes.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(StashWorkflow.Page))
                 state.Update(shell, RefreshFileCommands);
         };
         void RefreshFileCommands()
@@ -238,8 +244,7 @@ public static class HistoryActions
 
     // ------------------------------------------------------------------ comparison files
 
-    private static ComparisonWorkflow ActiveComparison(ShellViewModel shell) =>
-        shell.Workspace.View == WorkspaceView.History ? shell.History.Comparison : shell.Workspace.Changes.Comparison;
+    private static ComparisonWorkflow ActiveComparison(ShellViewModel shell) => shell.Workspace.ActiveComparison;
 
     private static DiffRequest? ActiveRequest(ShellViewModel shell) =>
         shell.Workspace.HasSession ? ActiveComparison(shell).Request : null;

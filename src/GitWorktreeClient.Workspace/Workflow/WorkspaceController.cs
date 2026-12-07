@@ -51,6 +51,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         Comparisons = comparisons ?? new ComparisonService();
         Changes = new ChangesWorkflow(this, ui, Comparisons);
         History = new HistoryWorkflow(this, ui, Comparisons);
+        Stashes = new StashWorkflow(this, ui, Comparisons);
         Settings.Changed += OnSettingsChanged;
     }
 
@@ -75,6 +76,16 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     public ComparisonService Comparisons { get; }
     public ChangesWorkflow Changes { get; }
     public HistoryWorkflow History { get; }
+
+    /// <summary>The repository's stashes, shown inside the Changes tab.</summary>
+    public StashWorkflow Stashes { get; }
+
+    /// <summary>
+    /// The comparison the user sees: History's, the open stash's (the stash pane covers the Changes lists), or the
+    /// Changes comparison.
+    /// </summary>
+    public ComparisonWorkflow ActiveComparison =>
+        _view == WorkspaceView.History ? History.Comparison : Stashes.IsOpen ? Stashes.Comparison : Changes.Comparison;
 
     public WorkspaceSession? Session
     {
@@ -217,6 +228,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     _opening = null;
                     operation.Complete();
                     History.Reset();
+                    Stashes.Opened(session);
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: true);
                     if (_view == WorkspaceView.History)
                         History.Enter();
@@ -277,6 +289,8 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     }
                     Session = next;
                     operation.Complete();
+                    // Stashes belong to the repository: a stash made in another worktree or a terminal shows after a refresh.
+                    Stashes.Read(next);
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false);
                     if (_view == WorkspaceView.History)
                         History.Enter();
@@ -322,6 +336,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
             return;
         Interlocked.Increment(ref _generation);
         History.Reset();
+        Stashes.Reset();
         var closed = _session;
         Session = null;
         Release(closed, null);
@@ -408,12 +423,16 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         if (view == WorkspaceView.History)
         {
             Changes.Comparison.Suspend(ChangesWorkflow.ComparisonPlaceholder);
+            Stashes.Comparison.Suspend(StashWorkflow.FilePlaceholder);
             History.Enter();
         }
         else
         {
             History.Leave();
-            Changes.Reveal();
+            if (Stashes.IsOpen)
+                Stashes.Reveal();
+            else
+                Changes.Reveal();
         }
     }
 

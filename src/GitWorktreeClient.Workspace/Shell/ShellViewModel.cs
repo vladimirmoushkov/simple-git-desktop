@@ -32,6 +32,7 @@ public sealed class ShellViewModel : ObservableObject
         WorkspaceCommands.Register(Commands);
         RepositoryCommands.Register(Commands);
         ChangesCommands.Register(Commands);
+        StashCommands.Register(Commands);
         HistoryCommands.Register(Commands);
         SettingsCommands.Register(Commands);
         Dialogs = new DialogService(platform.Files);
@@ -40,6 +41,7 @@ public sealed class ShellViewModel : ObservableObject
         Title = new TitleBarViewModel(ui, Workspace, Commands, Time);
         Status = new StatusViewModel(Operations, Workspace, Commands);
         Composer = new ComposerViewModel(this);
+        StashActions = new StashActions(this);
 
         Commands.SetContext(() => Workspace.HasSession, () => Operations.IsWriting);
         Commands.Failed += (command, exception) =>
@@ -84,6 +86,12 @@ public sealed class ShellViewModel : ObservableObject
     public ComposerViewModel Composer { get; }
     public ChangesWorkflow Changes => Workspace.Changes;
     public HistoryWorkflow History => Workspace.History;
+
+    /// <summary>The repository's stashes (the row under the Changes lists, the stash list and one stash).</summary>
+    public StashWorkflow Stashes => Workspace.Stashes;
+
+    /// <summary>Stash, apply and delete (the stash commands).</summary>
+    public StashActions StashActions { get; }
 
     /// <summary>Nothing is open and nothing is opening: the welcome state replaces the sidebar and comparison.</summary>
     public bool ShowWelcome => !_starting && !Workspace.HasSession && !Workspace.IsOpening;
@@ -183,7 +191,7 @@ public sealed class ShellViewModel : ObservableObject
     /// <summary>Full path of the file in the visible comparison, or null.</summary>
     public string? ActiveFilePath()
     {
-        var comparison = Workspace.View == WorkspaceView.History ? Workspace.History.Comparison : Workspace.Changes.Comparison;
+        var comparison = Workspace.ActiveComparison;
         return comparison.Request is { } request && Workspace.HasSession
             ? Path.GetFullPath(Path.Combine(request.Directory, request.Path))
             : null;

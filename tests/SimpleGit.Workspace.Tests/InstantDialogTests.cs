@@ -227,6 +227,84 @@ public sealed class InstantDialogTests
         harness.Finish(run);
     }
 
+    /// <summary>Three commits with bodies on main, History open with the newest two selected (a squash plan).</summary>
+    private static (string Main, HeaderHarness Harness) SquashReady(string name)
+    {
+        var main = GitSandbox.Init(name);
+        foreach (var index in new[] { 1, 2, 3 })
+        {
+            File.WriteAllText(Path.Combine(main, $"f{index}.txt"), $"{index}\n");
+            Cli(main, "add", "--", $"f{index}.txt");
+            Cli(main, "commit", "--quiet", "-m", $"Subject {index}", "-m", $"Body of commit {index}.");
+        }
+        var harness = new HeaderHarness();
+        harness.Open(main);
+        harness.Shell.Workspace.SetView(Workflow.WorkspaceView.History);
+        var history = harness.Shell.History;
+        Assert.True(harness.Ui.RunUntil(() => !history.IsLoadingCommits && history.Commits.Count >= 4, 15_000));
+        var newest = history.Commits.Take(2).ToArray();
+        history.SetSelection(newest, newest[0]);
+        Assert.True(history.Squash.Allowed, history.Squash.Reason);
+        return (main, harness);
+    }
+
+    [Fact]
+    public void Squash_opens_at_once_on_the_subjects_and_the_full_messages_replace_them()
+    {
+        var (_, harness) = SquashReady("instant-squash");
+        using (harness)
+        {
+            var run = harness.Execute(HistoryCommands.SquashCommits);
+            var dialog = ShownAtOnce<Workflow.SquashDialog>(harness, run);
+            Assert.True(dialog.IsLoading);
+            Assert.Equal("Subject 2\n\nSubject 3", dialog.Message);
+            Assert.True(dialog.CanAccept);
+            Assert.False(dialog.IsEdited);
+
+            Assert.True(harness.Ui.RunUntil(() => !dialog.IsLoading, 15_000));
+            Assert.Equal("Subject 2\n\nBody of commit 2.\n\nSubject 3\n\nBody of commit 3.", dialog.Message);
+            Assert.Null(dialog.LoadingText);
+            dialog.Cancel();
+            harness.Finish(run);
+        }
+    }
+
+    [Fact]
+    public void Squash_keeps_the_users_edits_when_the_full_messages_arrive()
+    {
+        var (_, harness) = SquashReady("instant-squash-edit");
+        using (harness)
+        {
+            var run = harness.Execute(HistoryCommands.SquashCommits);
+            var dialog = ShownAtOnce<Workflow.SquashDialog>(harness, run);
+            dialog.Message = "My own message";
+            Assert.True(dialog.IsEdited);
+
+            Assert.True(harness.Ui.RunUntil(() => !dialog.IsLoading, 15_000));
+            Assert.Equal("My own message", dialog.Message);
+            Assert.Equal(Workflow.SquashDialog.EditsKept, dialog.LoadingText);
+            dialog.Cancel();
+            harness.Finish(run);
+        }
+    }
+
+    [Fact]
+    public void Confirming_a_squash_before_the_messages_arrive_uses_the_field_as_it_is()
+    {
+        var (main, harness) = SquashReady("instant-squash-early");
+        using (harness)
+        {
+            var run = harness.Execute(HistoryCommands.SquashCommits);
+            var dialog = ShownAtOnce<Workflow.SquashDialog>(harness, run);
+            Assert.True(dialog.IsLoading);
+            dialog.Accept();
+            Assert.True(dialog.IsClosed);
+            harness.Finish(run);
+            Assert.Equal("Subject 2\n\nSubject 3", Cli(main, "log", "-1", "--format=%B"));
+            Assert.Equal(["Subject 2", "Subject 1", "Initial commit"], Cli(main, "log", "--format=%s").Split('\n'));
+        }
+    }
+
     [Fact]
     public void A_choice_list_updated_in_place_keeps_its_selection()
     {

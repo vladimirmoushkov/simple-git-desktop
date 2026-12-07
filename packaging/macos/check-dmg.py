@@ -217,6 +217,8 @@ def main():
         problem(f'volume name {hfs["volumeName"]!r}')
     if hfs['createDate'] != args.epoch or hfs['modifyDate'] != args.epoch:
         problem(f'volume dates {hfs["createDate"]}, {hfs["modifyDate"]}, expected {args.epoch}')
+    if hfs['root']['dates'][:2] != [args.epoch, args.epoch]:
+        problem(f'volume root created/modified {hfs["root"]["dates"][:2]}, expected {args.epoch}')
     if hfs['root']['mode'] != '40755' or (hfs['root']['uid'], hfs['root']['gid']) != (0, 0):
         problem(f'volume root mode {hfs["root"]["mode"]}, owner {hfs["root"]["uid"]}:{hfs["root"]["gid"]}')
     if not hfs['root']['finderFlags'] & 0x0400:

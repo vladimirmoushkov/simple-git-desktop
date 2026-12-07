@@ -107,6 +107,11 @@ public sealed class HelperTests
         var location = await core.OpenAsync(repo);
         var linked = sandbox.Path("held");
         await core.AddWorktreeAsync(location, linked, "held", "main");
+        // Another worktree whose folder is unavailable (a drive that is not connected): finishing the removal must not
+        // drop it, as a repository-wide prune would.
+        var away = sandbox.Path("away");
+        await core.AddWorktreeAsync(location, away, "away", "main");
+        Directory.Move(away, away + "-unplugged");
         var worktree = (await core.ListWorktreesAsync(location)).Single(item => item.Branch == "held");
         // A reader with a file of the worktree's entry open. Windows refuses to delete the entry until it closes, so
         // Git removes the working folder and then fails; the removal is finished once the reader is done.
@@ -114,7 +119,11 @@ public sealed class HelperTests
         _ = Task.Delay(600).ContinueWith(_ => reader.Dispose(), TaskScheduler.Default);
         await core.RemoveWorktreeAsync(location, worktree);
         Assert.False(Directory.Exists(linked));
-        Assert.DoesNotContain(await core.ListWorktreesAsync(location), item => item.Branch == "held");
+        Assert.False(Directory.Exists(Path.Combine(repo, ".git", "worktrees", "held")));
+        var left = await core.ListWorktreesAsync(location);
+        Assert.DoesNotContain(left, item => item.Branch == "held");
+        Assert.Contains(left, item => item.Branch == "away");
+        Assert.True(Directory.Exists(Path.Combine(repo, ".git", "worktrees", "away")));
     }
 
     private static int CountHelpers() => HelperRegistryCount();

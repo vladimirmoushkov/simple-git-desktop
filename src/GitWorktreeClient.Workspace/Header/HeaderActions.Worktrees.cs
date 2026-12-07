@@ -146,7 +146,7 @@ public sealed partial class HeaderActions
         {
             await _dialogs.ShowMessageAsync($"{tree.Name} has uncommitted changes",
                 $"Git deletes only clean worktrees. Commit, stash or discard the {status.Changes.Count:N0} changed " +
-                $"{(status.Changes.Count == 1 ? "file" : "files")} in {tree.Path} first.").ConfigureAwait(true);
+                $"{(status.Changes.Count == 1 ? "file" : "files")} first." + Environment.NewLine + tree.Path).ConfigureAwait(true);
             return;
         }
         var isActive = PathKeys.Same(tree.Path, session.CheckoutPath);

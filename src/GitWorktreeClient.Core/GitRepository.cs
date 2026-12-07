@@ -351,41 +351,79 @@ public sealed partial class GitRepository
                                 !candidate.IsPrunable && Directory.Exists(candidate.Path))?.Path
                             ?? throw new GitException("Open another checkout before moving or removing this worktree.", -1);
             }
+            // Where Git keeps this worktree's entry (<common>/worktrees/<id>), read while the worktree still exists.
+            var entry = removes ? WorktreeEntryDirectory(repository, worktree) : null;
             try
             {
                 await RunMutationAsync(directory, args, false, false).ConfigureAwait(false);
             }
-            catch (GitException) when (removes && !Directory.Exists(worktree.Path))
+            catch (GitException) when (entry != null && !Directory.Exists(worktree.Path))
             {
                 // Git deletes the working folder first and the worktree's entry under .git/worktrees second. On
                 // Windows the second step fails ("failed to delete …: Permission denied") while a read that was
                 // running when the write began still has a file of that entry open. The folder is gone, so the
                 // removal cannot be undone: it is finished here instead of leaving a half-removed worktree.
-                if (!await FinishWorktreeRemovalAsync(repository, directory, worktree).ConfigureAwait(false))
+                if (!await FinishWorktreeRemovalAsync(repository, directory, worktree, entry).ConfigureAwait(false))
                     throw;
             }
         });
 
     /// <summary>
-    /// Finishes a removal whose working folder is already deleted: prunes the worktree's entry, again after a short
-    /// wait while a reader still holds it (at most about two seconds). True once Git no longer lists the worktree.
+    /// The folder of a linked worktree's entry in the repository, from the worktree's <c>.git</c> file
+    /// ("gitdir: …/worktrees/&lt;id&gt;"). Null unless it is a direct child of the repository's <c>worktrees</c> folder.
     /// </summary>
-    private async Task<bool> FinishWorktreeRemovalAsync(RepositoryLocation repository, string directory, Worktree worktree)
+    private static string? WorktreeEntryDirectory(RepositoryLocation repository, Worktree worktree)
     {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        try
+        {
+            var pointer = File.ReadAllText(Path.Combine(worktree.Path, ".git")).Trim();
+            if (!pointer.StartsWith("gitdir:", StringComparison.Ordinal))
+                return null;
+            var entry = Path.TrimEndingDirectorySeparator(Path.GetFullPath(pointer[7..].Trim(), worktree.Path));
+            var parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(repository.CommonDirectory, "worktrees")));
+            return string.Equals(Path.GetDirectoryName(entry), parent, PathComparison) ? entry : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static StringComparison PathComparison =>
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    /// <summary>
+    /// Finishes a removal whose working folder is already deleted, as Git's own second step would: deletes this
+    /// worktree's entry folder (and the <c>worktrees</c> folder when it is left empty), again after a short wait while
+    /// a reader still holds a file in it (about two seconds at most). Only this worktree's entry is touched: no
+    /// repository-wide prune, which would also drop worktrees whose folder is merely unavailable. True when the entry
+    /// is gone, or when it could not be deleted yet but Git no longer lists the worktree (Git prunes the rest later).
+    /// </summary>
+    private async Task<bool> FinishWorktreeRemovalAsync(RepositoryLocation repository, string directory, Worktree worktree,
+        string entry)
+    {
         for (var attempt = 0; attempt < 10; attempt++)
         {
             if (attempt > 0)
                 await Task.Delay(200).ConfigureAwait(false);
             ReleaseReaders(repository);
-            // Prune reports a folder it cannot delete on standard error and still exits 0: the list decides.
-            await _git.RunAsync(directory, ["worktree", "prune"], CancellationToken.None, readOnly: false).ConfigureAwait(false);
-            var listed = await _git.RunAsync(directory, ["worktree", "list", "--porcelain", "-z"], CancellationToken.None).ConfigureAwait(false);
-            if (listed.ExitCode == 0 && !listed.Output.Split('\0').Any(entry => entry.StartsWith("worktree ", StringComparison.Ordinal) &&
-                    string.Equals(Path.GetFullPath(entry[9..]), Path.GetFullPath(worktree.Path), comparison)))
+            try
+            {
+                if (Directory.Exists(entry))
+                    Directory.Delete(entry, recursive: true);
+                var parent = Path.GetDirectoryName(entry)!;
+                if (Directory.Exists(parent) && !Directory.EnumerateFileSystemEntries(parent).Any())
+                    Directory.Delete(parent);
                 return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Still held: wait and try again.
+            }
         }
-        return false;
+        var listed = await _git.RunAsync(directory, ["worktree", "list", "--porcelain", "-z"], CancellationToken.None).ConfigureAwait(false);
+        return listed.ExitCode == 0 && !listed.Output.Split((char)0).Any(item => item.StartsWith("worktree ", StringComparison.Ordinal) &&
+            string.Equals(Path.GetFullPath(item[9..]), Path.GetFullPath(worktree.Path), PathComparison));
     }
 
     public PagedStream<Commit> OpenHistory(RepositoryLocation repository, string tip, int pageSize = HistoryPageSize,

@@ -9,6 +9,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using SimpleGit.Desktop.Controls;
 using SimpleGit.Workspace.Commands;
+using SimpleGit.Workspace.Dialogs;
 using SimpleGit.Workspace.Header;
 using SimpleGit.Workspace.Operations;
 using SimpleGit.Workspace.Platform;
@@ -205,6 +206,8 @@ internal static class HeaderSelfCheck
 
         Measure(window, fixture);
 
+        DialogsOpenAtOnce(window, fixture);
+
         // Switching branches with uncommitted changes: stash and switch, bring changes, Git's refusal, the reminder.
         StashSelfCheck.Switching(window, Check);
 
@@ -289,6 +292,157 @@ internal static class HeaderSelfCheck
             }
         Console.WriteLine($"MEASURE worktree switch to final sync verb: best {switches.Min():0} ms / median {Median(switches):0} ms (n=6)");
     }
+
+    /// <summary>Each Git command of the slowed phase waits this long before it starts.</summary>
+    private const int SlowGitDelayMs = 600;
+
+    /// <summary>
+    /// With Git slowed down (every Git command waits <see cref="SlowGitDelayMs"/>; Shots/SlowGit.cs), the New branch,
+    /// New worktree and Delete worktree dialogs are visible within 150 ms of their command and before the read behind
+    /// them finishes; the muted loading line appears only after 150 ms; the duplicate-name validation and the delete
+    /// check follow once the fresh data arrives. An include in the repository's configuration keeps Core's in-process
+    /// inventory read off, so the branch list behind the dialogs comes from the slowed Git as well. Each dialog is opened
+    /// once first with Git at full speed (its first open builds its templates; printed as a measurement).
+    /// </summary>
+    private static void DialogsOpenAtOnce(MainWindow window, HeaderFixture fixture)
+    {
+        var shell = window.Shell;
+        var git = Core.GitRepository.FindGit();
+        var self = Environment.ProcessPath;
+        var runnable = git != null && self != null && !Path.GetFileNameWithoutExtension(self).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+        Check("the slowed Git can run (the self-check runs from the built executable)", runnable);
+        if (!runnable)
+            return;
+        var review = shell.Title.Worktrees.Items.FirstOrDefault(item => PathKeys.Same(item.Tree.Path, fixture.Review));
+        Check("the review worktree's row is cached", review != null);
+
+        // The first open of each dialog builds its templates (JIT in this build), which has nothing to do with Git: it is
+        // measured here with Git at full speed, and the timed checks below open them again.
+        var firstOpen = new List<string>();
+        foreach (var (name, command, parameter) in new (string, string, object?)[]
+                 {
+                     ("New branch", RepositoryCommands.NewBranch, null), ("New worktree", RepositoryCommands.NewWorktree, null),
+                     ("Delete worktree", RepositoryCommands.DeleteWorktree, review)
+                 })
+        {
+            var started = Stopwatch.StartNew();
+            var run = shell.Commands[command].ExecuteAsync(parameter);
+            var dialog = shell.Dialogs.Current;
+            Pump(() => dialog == null || Shown(window, dialog.Title), 5_000);
+            firstOpen.Add($"{name} {started.Elapsed.TotalMilliseconds:0} ms");
+            Pump(() => dialog is not { IsLoading: true }, 30_000);
+            dialog?.Cancel();
+            Pump(() => run.IsCompleted, 10_000);
+        }
+        Console.WriteLine($"MEASURE first open of each dialog, Git at full speed: {string.Join(", ", firstOpen)}");
+
+        fixture.Git(fixture.Main, "config", "include.path", "slowed-check-missing.inc");
+        Environment.SetEnvironmentVariable(SlowGit.Variable, $"{SlowGitDelayMs}|{git}");
+        try
+        {
+            window.Controller.UseGit(self);
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath == self && !window.Controller.IsOpening &&
+                       window.Shell.Title.Remotes != null && !shell.Operations.IsBusy, 120_000);
+            Pump(() => false, 100);
+            var session = window.Controller.Session!;
+            var clock = Stopwatch.StartNew();
+            Task.Run(() => session.Git.ListBranchesAsync(session.Location)).GetAwaiter().GetResult();
+            var slowRead = clock.Elapsed.TotalMilliseconds;
+            Check($"Git is slowed down: listing branches takes {slowRead:0} ms", session.Git.ExecutablePath == self && slowRead >= SlowGitDelayMs);
+
+            // New branch: a branch made outside the app after the cached list was read.
+            fixture.Git(fixture.Main, "branch", "late/outside");
+            var (branchDialog, branchRun, _) = Opened<NewBranchDialog>(window, "New branch", () => shell.Commands[RepositoryCommands.NewBranch].ExecuteAsync());
+            if (branchDialog != null)
+            {
+                branchDialog.Name.Text = "late/outside";
+                Check("while the branches load, validation uses the cached ones", branchDialog.IsLoading && branchDialog.CanAccept);
+                Pump(() => !branchDialog.IsLoading, 60_000);
+                Check("once they arrive, the name is refused as a duplicate", !branchDialog.CanAccept &&
+                    branchDialog.Name.ShownError == "A branch named late/outside already exists." &&
+                    Shown(window, "A branch named late/outside already exists."));
+                branchDialog.Cancel();
+            }
+            Pump(() => branchRun.IsCompleted, 10_000);
+
+            // New worktree: another branch made outside, and the remote start points, arrive behind the dialog.
+            fixture.Git(fixture.Main, "branch", "late/worktree");
+            var (treeDialog, treeRun, _) = Opened<NewWorktreeDialog>(window, "New worktree", () => shell.Commands[RepositoryCommands.NewWorktree].ExecuteAsync());
+            if (treeDialog != null)
+            {
+                treeDialog.Branch.Text = "late/worktree";
+                var before = treeDialog.Existing == null;
+                Pump(() => !treeDialog.IsLoading, 60_000);
+                Check("once the branches arrive, the typed branch is the existing one and remote start points are offered",
+                    before && treeDialog.Existing?.Name == "late/worktree" && treeDialog.StartPoint.Items.Contains("origin/main"));
+                treeDialog.Cancel();
+            }
+            Pump(() => treeRun.IsCompleted, 10_000);
+
+            // Delete worktree: the review worktree has an untracked file; the check refuses it inside the dialog.
+            var (deleteDialog, deleteRun, sinceCommand) = Opened<DeleteWorktreeDialog>(window, "Delete worktree",
+                () => shell.Commands[RepositoryCommands.DeleteWorktree].ExecuteAsync(review));
+            if (deleteDialog != null)
+            {
+                var noLineAtOnce = deleteDialog.LoadingText == null;
+                Pump(() => deleteDialog.HasLoadingText || deleteDialog.IsChecked, 10_000);
+                var lineAfter = sinceCommand.Elapsed.TotalMilliseconds;
+                Pump(() => false, 60);
+                var mutedLine = Shown(window, $"Checking {Path.GetFileName(fixture.Review)}…");
+                Check($"the muted loading line shows only after 150 ms (at {lineAfter:0} ms)",
+                    noLineAtOnce && deleteDialog.HasLoadingText && mutedLine && lineAfter >= 150);
+                Pump(() => deleteDialog.IsChecked, 60_000);
+                Pump(() => false, 60);
+                Check("the delete check refuses a worktree with changes inside the dialog and disables Delete",
+                    deleteDialog.Refusal?.Contains("uncommitted changes", StringComparison.Ordinal) == true && !deleteDialog.CanAccept &&
+                    Shown(window, deleteDialog.Refusal) && !deleteDialog.HasLoadingText);
+                deleteDialog.Cancel();
+            }
+            Pump(() => deleteRun.IsCompleted, 10_000);
+            Check("the review worktree is still there", Directory.Exists(fixture.Review));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SlowGit.Variable, null);
+            foreach (var cleanup in new[] { new[] { "config", "--unset", "include.path" }, ["branch", "-D", "late/outside"], ["branch", "-D", "late/worktree"] })
+            {
+                try { fixture.Git(fixture.Main, cleanup); }
+                catch (InvalidOperationException) { }
+            }
+            window.Controller.UseGit(null);
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath != self && !window.Controller.IsOpening &&
+                       window.Shell.Title.Remotes != null && !shell.Operations.IsBusy, 60_000);
+            Pump(() => false, 100);
+        }
+    }
+
+    /// <summary>
+    /// Runs a command and waits for its dialog to be drawn: checks it is visible within 150 ms and before the read behind
+    /// it finished. Returns the dialog (null if none appeared), the command's task and the clock started with the command.
+    /// </summary>
+    private static (T? Dialog, Task Run, Stopwatch Clock) Opened<T>(MainWindow window, string name, Func<Task> command) where T : DialogViewModel
+    {
+        var clock = Stopwatch.StartNew();
+        var run = command();
+        var dialog = window.Shell.Dialogs.Current as T;
+        var loadingWhenShown = false;
+        Pump(() =>
+        {
+            if (dialog == null || !Shown(window, dialog.Title))
+                return false;
+            loadingWhenShown = dialog.IsLoading;
+            return true;
+        }, 5_000);
+        var shownAfter = clock.Elapsed.TotalMilliseconds;
+        Check($"{name}: the dialog is visible {shownAfter:0} ms after the command (at most 150), before the read behind it finished",
+            dialog != null && shownAfter <= 150 && loadingWhenShown);
+        return (dialog, run, clock);
+    }
+
+    /// <summary>The dialog layer shows a text block with exactly this text, laid out.</summary>
+    private static bool Shown(MainWindow window, string? text) =>
+        text != null && window.DialogLayer.IsVisible && window.DialogLayer.GetVisualDescendants().OfType<TextBlock>()
+            .Any(block => block.Text == text && block.IsEffectivelyVisible && block.Bounds.Width > 0);
 
     private static double Median(List<double> values)
     {

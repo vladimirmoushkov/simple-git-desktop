@@ -218,6 +218,8 @@ internal static class HeaderShots
             Console.Error.WriteLine($"{name}: no dialog appeared");
             return 0;
         }
+        // Data read behind the open dialog (branches, the delete check, the rewrite's commits) is in the capture.
+        Pump(() => !dialog.IsLoading, 15_000);
         fill?.Invoke(dialog);
         Pump(() => false, 200);
         var count = Capture(window, directory, name);

@@ -4,7 +4,7 @@ namespace GitWorktreeClient.Workspace.Dialogs;
 /// "Delete worktree orchard-hotfix?": a message and the exact target the action applies to (path, branch, commit),
 /// shown on its own line so it cannot be misread. A destructive confirmation never defaults to its action.
 /// </summary>
-public sealed class ConfirmationDialog : DialogViewModel
+public class ConfirmationDialog : DialogViewModel
 {
     public ConfirmationDialog(string title, string message, string? target, string primaryText, bool destructive)
         : base(title)

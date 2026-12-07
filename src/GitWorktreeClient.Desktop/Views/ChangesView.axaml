@@ -6,7 +6,7 @@
              x:Class="GitWorktreeClient.Desktop.Views.ChangesView"
              x:DataType="wf:ChangesWorkflow">
   <!-- Changes lists (docs/DESIGN.md "Sidebar"). Owner: changes feature. Unstaged above Staged with a resizable split;
-       the Staged section shows only when something is staged. Each list virtualizes; rows are 26 px: file name, muted
+       the Staged section shows only when something is staged. The Unstaged menu also offers "Stash changes…". Each list virtualizes; rows are 26 px: file name, muted
        directory, the row action (on hover, keyboard focus or selection) and the colored status letter. -->
   <UserControl.Styles>
     <Style Selector="ListBox.changes ListBoxItem" x:DataType="wf:FileItem">
@@ -84,13 +84,15 @@
             <Button Classes="icon small" input:CommandBinder.Command="changes.stageAll">
               <gwc:Icon Data="{StaticResource IconPlus}" Size="14" />
             </Button>
-            <Button Name="UnstagedMenuButton" Classes="icon small" ToolTip.Tip="Selection" AutomationProperties.Name="Unstaged selection">
+            <Button Name="UnstagedMenuButton" Classes="icon small" ToolTip.Tip="More" AutomationProperties.Name="More Unstaged actions">
               <gwc:Icon Data="{StaticResource IconMore}" Size="14" />
               <Button.Flyout>
                 <MenuFlyout Placement="BottomEdgeAlignedRight">
                   <MenuItem input:CommandBinder.Command="changes.selectAll" CommandParameter="unstaged" />
                   <MenuItem input:CommandBinder.Command="changes.clearSelection" CommandParameter="unstaged" />
                   <MenuItem input:CommandBinder.Command="changes.invertSelection" CommandParameter="unstaged" />
+                  <Separator />
+                  <MenuItem input:CommandBinder.Command="changes.stash" />
                 </MenuFlyout>
               </Button.Flyout>
             </Button>

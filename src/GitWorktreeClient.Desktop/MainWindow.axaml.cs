@@ -51,8 +51,16 @@ public sealed partial class MainWindow : Window, ICommandHost
         DialogLayer.Attach(Shell.Dialogs);
         ChangesComparison.Bind(Shell.Changes.Comparison);
         HistoryComparison.Bind(Shell.History.Comparison);
+        StashComparison.Bind(Shell.Stashes.Comparison);
         ChangesComparison.OptionsChanged += () => Shell.Changes.Reveal();
         HistoryComparison.OptionsChanged += () => Shell.History.SelectFile(Shell.History.SelectedFile);
+        StashComparison.OptionsChanged += () => Shell.Stashes.SelectFile(Shell.Stashes.SelectedFile);
+        // The stash pane covers the Changes lists: its comparison takes the Changes comparison's place.
+        Shell.Stashes.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(StashWorkflow.Page))
+                ShowComparison(Shell.Workspace.View);
+        };
 
         Sidebar.ViewSelected += view =>
         {
@@ -178,7 +186,8 @@ public sealed partial class MainWindow : Window, ICommandHost
     internal ListBox UnstagedList => Sidebar.Changes.UnstagedList;
     internal ListBox CommitFiles => Sidebar.History.CommitFiles;
 
-    public ComparisonPane ActiveComparison => Shell.Workspace.View == WorkspaceView.History ? HistoryComparison : ChangesComparison;
+    public ComparisonPane ActiveComparison => Shell.Workspace.View == WorkspaceView.History ? HistoryComparison
+        : Shell.Stashes.IsOpen ? StashComparison : ChangesComparison;
 
     private static SettingsStore PreviewSettings() =>
         new(new SettingsLocation(Path.Combine(Path.GetTempPath(), "GitWorktreeClient-preview", "settings.json")));
@@ -189,10 +198,18 @@ public sealed partial class MainWindow : Window, ICommandHost
     /// <summary>Switches the visible sidebar pane and comparison at once, in the same frame as the tab.</summary>
     private void ShowView(WorkspaceView view)
     {
-        var history = view == WorkspaceView.History;
         Sidebar.ShowView(view);
-        ChangesComparison.IsVisible = !history;
+        ShowComparison(view);
+    }
+
+    /// <summary>The comparison of the visible pane: History's, the open stash's, or the Changes comparison.</summary>
+    private void ShowComparison(WorkspaceView view)
+    {
+        var history = view == WorkspaceView.History;
+        var stash = !history && Shell.Stashes.IsOpen;
+        ChangesComparison.IsVisible = !history && !stash;
         HistoryComparison.IsVisible = history;
+        StashComparison.IsVisible = stash;
         Shell.Commands[HistoryCommands.PreviousChange].Refresh();
         Shell.Commands[HistoryCommands.NextChange].Refresh();
     }
@@ -203,7 +220,7 @@ public sealed partial class MainWindow : Window, ICommandHost
         {
             case nameof(WorkspaceController.View):
                 // Ctrl+1 / Ctrl+2 change the view through the command; keep the tab and panes in step.
-                if (Sidebar.ChangesPane.IsVisible != (Shell.Workspace.View == WorkspaceView.Changes))
+                if (Sidebar.View != Shell.Workspace.View)
                     ShowView(Shell.Workspace.View);
                 break;
             case nameof(WorkspaceController.Session):
@@ -223,7 +240,7 @@ public sealed partial class MainWindow : Window, ICommandHost
             _ => ActiveComparison.Position is var (current, total) && total > 0 && current > 1);
         commands[HistoryCommands.NextChange].SetHandler(_ => ActiveComparison.NextChangeInDiff(),
             _ => ActiveComparison.Position is var (current, total) && total > 0 && current < total);
-        foreach (var pane in new[] { ChangesComparison, HistoryComparison })
+        foreach (var pane in new[] { ChangesComparison, HistoryComparison, StashComparison })
             pane.PositionChanged += () =>
             {
                 if (pane.IsVisible)

@@ -205,6 +205,9 @@ internal static class HeaderSelfCheck
 
         Measure(window, fixture);
 
+        // The sync button's commits card, on its own fixture with a bare remote (Shots/SyncCardCheck.cs).
+        _failures += SyncCardCheck.Run(window, fixture.Main);
+
         // Close while a write that must finish runs: refused now, closes itself afterwards (inconsistency 20).
         var guard = title.Actions!.CloseGuard;
         var push = shell.Operations.Start("Pushing main…", OperationOptions.UncancellableWrite);

@@ -81,11 +81,20 @@ public sealed record SyncCardRow(SyncCardRowKind Kind, string Text, string? Auth
     public override string ToString() => Kind == SyncCardRowKind.Commit ? $"{Text}, {AuthorPart}{ShortId}{AgePart}" : Text;
 }
 
-/// <summary>"To push" or "To pull": the arrow icon, the header ("2 commits to push to origin/feature/x") and the rows.</summary>
-public sealed record SyncCardSection(string Icon, string Header, IReadOnlyList<SyncCardRow> Rows, bool IsFirst)
+/// <summary>
+/// "To push" or "To pull": the arrow icon, the header ("2 commits to push to origin/feature/x") and the rows. The view
+/// shows the header as <see cref="Lead"/> and the upstream's <see cref="Name"/>, which trims in the middle like every
+/// branch name, so the header stays one line.
+/// </summary>
+public sealed record SyncCardSection(string Icon, string Header, IReadOnlyList<SyncCardRow> Rows, bool IsFirst, string? Name = null)
 {
     /// <summary>A hairline above every section but the first.</summary>
     public bool HasSeparator => !IsFirst;
+
+    /// <summary>The header before the upstream's name ("2 commits to push to"), or the whole header when it names none.</summary>
+    public string Lead => Name != null && Header.EndsWith(" " + Name, StringComparison.Ordinal) ? Header[..^(Name.Length + 1)] : Header;
+
+    public bool HasName => Name != null && Lead != Header;
 }
 
 /// <summary>
@@ -240,10 +249,10 @@ public static class SyncCardRules
         var sections = new List<SyncCardSection>(2);
         if (kind is SyncCardKind.Behind or SyncCardKind.Diverged)
             sections.Add(Section("IconArrowDown", ToPull(status.Behind, upstream), status.Behind, failed ? null : data?.Incoming,
-                withAuthor: true, showReading, failed, now, sections.Count == 0));
+                withAuthor: true, showReading, failed, now, sections.Count == 0) with { Name = upstream });
         if (kind is SyncCardKind.Ahead or SyncCardKind.Diverged)
             sections.Add(Section("IconArrowUp", ToPush(status.Ahead, upstream), status.Ahead, failed ? null : data?.Outgoing,
-                withAuthor: false, showReading, failed, now, sections.Count == 0));
+                withAuthor: false, showReading, failed, now, sections.Count == 0) with { Name = upstream });
         if (kind == SyncCardKind.Publish)
         {
             // The button shows no count without an upstream: the header counts what the read found.

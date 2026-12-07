@@ -1,0 +1,90 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:gwc="using:GitWorktreeClient.Desktop.Controls"
+             xmlns:header="using:GitWorktreeClient.Workspace.Header"
+             xmlns:shell="using:GitWorktreeClient.Workspace.Shell"
+             x:Class="GitWorktreeClient.Desktop.Views.SyncCard"
+             x:DataType="shell:SyncCardViewModel"
+             Width="358" Focusable="False">
+  <!-- The sync button's commits card (docs/DESIGN.md "Title"): what a push sends and a pull brings, or one line. It is
+       not focusable and has no interactive rows. The flyout presenter (class sync-card) draws the 360 px surface. Owner:
+       header feature. -->
+  <UserControl.Styles>
+    <!-- 28 px rows, 24 px for the "and N more" caption; rows line up with the header text after the 16 px icon -->
+    <Style Selector="Panel.row">
+      <Setter Property="Height" Value="28" />
+      <Setter Property="Margin" Value="36,0,12,0" />
+    </Style>
+    <Style Selector="Panel.row.more">
+      <Setter Property="Height" Value="24" />
+    </Style>
+    <Style Selector="Panel.row TextBlock">
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="TextBlock.meta">
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="Foreground" Value="{DynamicResource GwcTextMuted}" />
+    </Style>
+    <Style Selector="TextBlock.meta.mono">
+      <Setter Property="FontSize" Value="11" />
+    </Style>
+  </UserControl.Styles>
+
+  <StackPanel Margin="0,4">
+    <!-- One line, and for up to date the last fetch under it (its line is kept while it is read) -->
+    <StackPanel Margin="12,6,12,6" Spacing="2" IsVisible="{Binding Content.HasLine}">
+      <TextBlock Name="Line" Text="{Binding Content.Line}" TextWrapping="Wrap" />
+      <TextBlock Name="Detail" Classes="secondary" Text="{Binding Content.Detail}" MinHeight="16"
+                 IsVisible="{Binding Content.HasDetail}" />
+    </StackPanel>
+
+    <ItemsControl Name="Sections" ItemsSource="{Binding Content.Sections}" IsVisible="{Binding Content.HasSections}">
+      <ItemsControl.ItemTemplate>
+        <DataTemplate x:DataType="header:SyncCardSection">
+          <StackPanel>
+            <Rectangle Classes="hline" Margin="0,4" IsVisible="{Binding HasSeparator}" />
+            <!-- 28 px: "2 commits to push to" and the upstream, whose name trims in the middle like every branch name -->
+            <Grid Height="28" Margin="12,0" ColumnDefinitions="Auto,Auto,*">
+              <gwc:Icon IconKey="{Binding Icon}" Size="16" Foreground="{DynamicResource GwcTextMuted}" Margin="0,0,8,0"
+                        VerticalAlignment="Center" />
+              <TextBlock Grid.Column="1" Text="{Binding Lead}" FontWeight="SemiBold" VerticalAlignment="Center" />
+              <gwc:MiddleTrimmedText Grid.Column="2" Text="{Binding Name}" FontWeight="SemiBold" Margin="4,0,0,0"
+                                     VerticalAlignment="Center" IsVisible="{Binding HasName}" />
+            </Grid>
+            <!-- The captions line up in columns across the rows (author, ID, age) -->
+            <ItemsControl ItemsSource="{Binding Rows}" Grid.IsSharedSizeScope="True">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="header:SyncCardRow">
+                  <Panel Classes="row" Classes.more="{Binding IsMore}">
+                    <!-- A commit: subject, then "author · id · age" -->
+                    <Grid IsVisible="{Binding IsCommit}">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" SharedSizeGroup="Author" />
+                        <ColumnDefinition Width="Auto" SharedSizeGroup="Id" />
+                        <ColumnDefinition Width="Auto" SharedSizeGroup="Age" />
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Text="{Binding Text}" TextTrimming="CharacterEllipsis" Margin="0,0,12,0" />
+                      <TextBlock Grid.Column="1" Classes="meta" Text="{Binding AuthorPart}" IsVisible="{Binding HasAuthor}" MaxWidth="120"
+                                 TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" />
+                      <TextBlock Grid.Column="2" Classes="meta mono" Text="{Binding ShortId}" />
+                      <TextBlock Grid.Column="3" Classes="meta" Text="{Binding AgePart}" />
+                    </Grid>
+                    <TextBlock Classes="meta" Text="{Binding Text}" IsVisible="{Binding IsMore}" />
+                    <TextBlock Classes="secondary" Text="{Binding Text}" IsVisible="{Binding IsNote}" TextTrimming="CharacterEllipsis" />
+                  </Panel>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+
+    <!-- Diverged: what to do -->
+    <StackPanel IsVisible="{Binding Content.HasFooter}">
+      <Rectangle Classes="hline" Margin="0,4" />
+      <TextBlock Name="Footer" Classes="secondary" Text="{Binding Content.Footer}" TextWrapping="Wrap" Margin="12,6,12,6" />
+    </StackPanel>
+  </StackPanel>
+</UserControl>

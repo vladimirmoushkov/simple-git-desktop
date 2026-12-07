@@ -62,6 +62,8 @@ public sealed class SyncCardRulesTests
         var section = Assert.Single(content.Sections);
         Assert.Equal("IconArrowUp", section.Icon);
         Assert.Equal("10 commits to push to origin/feature/x", section.Header);
+        // Shown as the lead and the upstream's name, which trims in the middle.
+        Assert.Equal(("10 commits to push to", "origin/feature/x", true), (section.Lead, section.Name, section.HasName));
         Assert.Equal(7, section.Rows.Count);
         Assert.All(section.Rows.Take(6), row => Assert.Equal(SyncCardRowKind.Commit, row.Kind));
         Assert.Equal("Change 0", section.Rows[0].Text);
@@ -136,7 +138,9 @@ public sealed class SyncCardRulesTests
             Assert.Single(Build(status, new SyncCardData(null, null, Range(3) with { Upstream = null }, null, null)).Sections).Header);
         Assert.Equal("Every commit is on a remote",
             Assert.Single(Build(status, new SyncCardData(null, null, GitCommitRange.None, null, null)).Sections).Header);
-        Assert.Equal("Commits not on any remote", Assert.Single(Build(status).Sections).Header);
+        var before = Assert.Single(Build(status).Sections);
+        Assert.Equal("Commits not on any remote", before.Header);
+        Assert.Equal(("Commits not on any remote", false), (before.Lead, before.HasName));
     }
 
     [Fact]
@@ -351,16 +355,16 @@ public sealed class SyncCardTimingTests : IDisposable
         _card.PointerEnteredButton();
         Advance(1_000);
         Assert.False(_card.IsOpen);
-        // The menu hands focus back to the segment when it closes: no card.
+        // Where the menu's overlay held the pointer, it comes back to the segment as the menu closes: no card.
         _card.PointerExitedButton();
         _card.MenuClosed();
-        _card.KeyboardFocusEntered();
+        _card.PointerEnteredButton();
         Advance(1_000);
         Assert.False(_card.IsOpen);
         // A later visit opens it again.
-        _card.KeyboardFocusLeft();
-        _card.KeyboardFocusEntered();
-        Advance(600);
+        _card.PointerExitedButton();
+        _card.PointerEnteredButton();
+        Advance(350);
         Assert.True(_card.IsOpen);
     }
 

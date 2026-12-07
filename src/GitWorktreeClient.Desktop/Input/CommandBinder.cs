@@ -27,7 +27,7 @@ public static class CommandBinder
     public static readonly AttachedProperty<string?> CommandProperty =
         AvaloniaProperty.RegisterAttached<Control, string?>("Command", typeof(CommandBinder));
 
-    /// <summary>Set false to keep a control's own tooltip (for example the sync button's status tooltip).</summary>
+    /// <summary>Set false to keep a control's own tooltip, or none (the identity chip; the sync button shows its commits card instead).</summary>
     public static readonly AttachedProperty<bool> ToolTipProperty =
         AvaloniaProperty.RegisterAttached<Control, bool>("ToolTip", typeof(CommandBinder), true);
 
@@ -102,7 +102,9 @@ public static class CommandBinder
         ToolTip.SetShowOnDisabled(control, true);
         if (string.IsNullOrEmpty(AutomationProperties.GetName(control)))
             control.Bind(AutomationProperties.NameProperty, new Binding(nameof(AppCommand.Label)) { Source = command });
-        AutomationProperties.SetHelpText(control, command.Description);
+        // A control that binds its own help text (the sync button's summary of its commits card) keeps it.
+        if (!control.IsSet(AutomationProperties.HelpTextProperty))
+            AutomationProperties.SetHelpText(control, command.Description);
         if (command.GestureText is { } text)
             AutomationProperties.SetAcceleratorKey(control, text);
     }

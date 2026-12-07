@@ -32,8 +32,12 @@ public sealed class SyncCardViewModel : ObservableObject
     public static readonly TimeSpan CloseDelay = TimeSpan.FromMilliseconds(150);
     public static readonly TimeSpan ReadingDelay = TimeSpan.FromMilliseconds(150);
 
-    /// <summary>Focus that returns to the segment this soon after the menu closed is the menu handing it back, not a visit.</summary>
-    private static readonly TimeSpan MenuReturn = TimeSpan.FromSeconds(1);
+    /// <summary>
+    /// The pointer that arrives on the segment this soon after the menu closed was handed back by the menu (where the
+    /// menu's overlay held it), not a visit: the card opens only after it leaves and comes back. Focus the menu hands
+    /// back is not reported as keyboard focus at all (the view knows when it does that).
+    /// </summary>
+    private static readonly TimeSpan MenuReturn = TimeSpan.FromMilliseconds(250);
 
     private readonly IUiDispatcher _ui;
     private readonly TimeProvider _time;
@@ -56,7 +60,7 @@ public sealed class SyncCardViewModel : ObservableObject
     private bool _hoverSuppressed;
     private bool _focusSuppressed;
     private bool _menuOpen;
-    private long? _menuClosedAt;
+    private long? _pointerReturn;
     private bool _reading;
     private bool _showReading;
     private bool _failed;
@@ -104,6 +108,9 @@ public sealed class SyncCardViewModel : ObservableObject
     {
         _overButton = true;
         _close.Cancel();
+        // Where the menu took the pointer (an overlay), it comes back to the segment when the menu closes: not a visit.
+        if (MenuHandsBack(ref _pointerReturn))
+            _hoverSuppressed = true;
         if (!_isOpen && !_hoverSuppressed && CanShow)
             _hoverOpen.Start(HoverDelay, Show);
     }
@@ -128,17 +135,11 @@ public sealed class SyncCardViewModel : ObservableObject
         CloseLater();
     }
 
-    /// <summary>Keyboard focus (not a click) arrived on the primary segment.</summary>
+    /// <summary>Keyboard focus (not a click, and not focus the closing menu handed back) arrived on the primary segment.</summary>
     public void KeyboardFocusEntered()
     {
         _focusOnButton = true;
         _close.Cancel();
-        // The menu hands focus back to the segment when it closes: that is not a visit.
-        if (_menuClosedAt is { } closed && _time.GetElapsedTime(closed) < MenuReturn)
-        {
-            _menuClosedAt = null;
-            _focusSuppressed = true;
-        }
         if (!_isOpen && !_focusSuppressed && CanShow)
             _focusOpen.Start(FocusDelay, Show);
     }
@@ -173,10 +174,18 @@ public sealed class SyncCardViewModel : ObservableObject
         Close();
     }
 
+    /// <summary>The pointer's first arrival within <see cref="MenuReturn"/> after the menu closed (used up either way).</summary>
+    private bool MenuHandsBack(ref long? closedAt)
+    {
+        var handsBack = closedAt is { } closed && _time.GetElapsedTime(closed) < MenuReturn;
+        closedAt = null;
+        return handsBack;
+    }
+
     public void MenuClosed()
     {
         _menuOpen = false;
-        _menuClosedAt = _time.GetTimestamp();
+        _pointerReturn = _time.GetTimestamp();
         _hoverSuppressed = _overButton;
     }
 

@@ -181,11 +181,8 @@ public sealed class SettingsFeature
             entry = Settings.Current.Recent.FirstOrDefault(item => PathKeys.Same(item.CommonDirectory, session.Location.CommonDirectory))
                     ?? new RecentRepository(session.Location.CommonDirectory, session.MainPath, session.CheckoutPath);
         }
-        var path = session != null && PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory)
-            ? session.CheckoutPath
-            : await Task.Run(() => Directory.Exists(entry.CheckoutPath) ? entry.CheckoutPath : entry.MainPath).ConfigureAwait(true);
-        if (_repositoryDialog is { IsClosed: false })
-            return;
+        // The open checkout, or (for a repository that is not open) found behind the open dialog: it opens at once.
+        var path = session != null && PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory) ? session.CheckoutPath : null;
         var dialog = _repositoryDialog = new RepositorySettingsDialog(this, entry, path);
         try { await Dialogs.ShowAsync(dialog).ConfigureAwait(true); }
         finally

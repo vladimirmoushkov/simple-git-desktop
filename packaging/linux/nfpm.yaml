@@ -1,0 +1,183 @@
+# nFPM configuration for the Linux installer packages (.deb, .rpm, Arch .pkg.tar.zst), one for all three formats.
+# packaging/installers/linux.ps1 fills in the tokens in double braces once per format and runs nFPM in the gwc-nfpm
+# image (packaging/linux/build-packages.sh). Paths under /work are inside that container:
+#   /work/payload      the portable package (GitWorktreeClient-<version>-linux-x64.tar.gz) unpacked, root folder removed
+#   /work/payload-deb  the same files with the shared libraries 0644 instead of 0755 (Debian policy 8.1), for the .deb
+#   /work/gen          files linux.ps1 and build-packages.sh write: copyright, man page, changelogs
+# Every file of the portable package is installed except install.sh, uninstall.sh and README.txt (the per-user
+# installer and its notes); see packaging/linux/INSTALLER.md.
+name: git-worktree-client
+arch: amd64
+platform: linux
+# Exact per format (linux.ps1 maps a pre-release 1.2.0-rc.1 to 1.2.0~rc.1 for deb and rpm, 1.2.0rc.1 for Arch).
+version: "{{VERSION}}"
+version_schema: none
+release: "{{RELEASE}}"
+section: devel
+priority: optional
+maintainer: "{{MAINTAINER}}"
+vendor: "{{VENDOR}}"
+homepage: "{{HOMEPAGE}}"
+license: "{{LICENSE}}"
+# Every file and directory gets the commit time, so the same input gives the same package.
+mtime: "{{MTIME}}"
+description: |-
+{{DESCRIPTION}}
+# RPM: one %changelog entry for this build. Debian: linux.ps1 writes the changelog itself (nFPM would name it
+# changelog.Debian.gz, which is for packages with a Debian revision). Arch packages have none.
+{{CHANGELOG}}
+
+# Runtime dependencies. The application is self-contained (.NET runtime included); it links glibc, libstdc++,
+# libgcc_s and fontconfig, and loads ICU, OpenSSL and the X11 libraries at run time (dlopen), so no packaging tool
+# could find those; they are listed here by hand. Per distribution, as tested: packaging/linux/runtime-packages.txt.
+# Git: the oldest version the app works with ("git worktree list --porcelain -z" needs Git 2.36), from linux.ps1.
+overrides:
+  deb:
+    depends:
+      - "libc6 (>= {{GLIBC}})"
+      - libgcc-s1
+      - libstdc++6
+      # Debian and Ubuntu version Git with epoch 1; without it any packaged Git would satisfy the bound.
+      - "git (>= 1:{{GIT_MIN}})"
+      # .NET loads whichever ICU it finds; Debian and Ubuntu put the version into the package name.
+      - "libicu78 | libicu77 | libicu76 | libicu75 | libicu74 | libicu73 | libicu72 | libicu71 | libicu70"
+      - "libssl3t64 | libssl3"
+      - libfontconfig1
+      - libx11-6
+      - libice6
+      - libsm6
+      - libxext6
+      - libxi6
+      - libxrandr2
+      - libxcursor1
+    recommends:
+      - libgl1
+    suggests:
+      - fonts-noto-cjk
+      - fonts-noto-color-emoji
+  rpm:
+    # Library sonames instead of package names where the soname is stable: the same requirement resolves on Fedora,
+    # RHEL and its rebuilds, and openSUSE (which name the packages differently, e.g. libX11 / libX11-6). ICU's soname
+    # carries its version, so ICU is a package name: Fedora and RHEL call it libicu, openSUSE libicuNN.
+    depends:
+      - "libc.so.6(GLIBC_{{GLIBC}})(64bit)"
+      - "libgcc_s.so.1()(64bit)"
+      - "libstdc++.so.6()(64bit)"
+      - "git-core >= {{GIT_MIN}}"
+      - "{{RPM_ICU}}"
+      # .NET 10 loads OpenSSL 3 or 4 (libssl.so.3, libssl.so.4); a rich dependency (RPM 4.13+, dnf, zypper).
+      - "(libssl.so.3()(64bit) or libssl.so.4()(64bit))"
+      - "libfontconfig.so.1()(64bit)"
+      - "libX11.so.6()(64bit)"
+      - "libICE.so.6()(64bit)"
+      - "libSM.so.6()(64bit)"
+      - "libXext.so.6()(64bit)"
+      - "libXi.so.6()(64bit)"
+      - "libXrandr.so.2()(64bit)"
+      - "libXcursor.so.1()(64bit)"
+      # Owns the hicolor icon directories the icons go into (Fedora guideline); versioned because openSUSE treats it
+      # as a branding package (rpmlint: branding-requires-unversioned).
+      - "hicolor-icon-theme >= 0.17"
+      # The launcher is a shell script.
+      - /bin/sh
+    recommends:
+      - "libGL.so.1()(64bit)"
+    suggests:
+      - google-noto-sans-cjk-fonts
+      - google-noto-color-emoji-fonts
+  archlinux:
+    depends:
+      - "glibc>={{GLIBC}}"
+      # libgcc_s and libstdc++ (Arch split them out of gcc-libs).
+      - libgcc
+      - libstdc++
+      # The launcher is a shell script.
+      - bash
+      - "git>={{GIT_MIN}}"
+      - icu
+      - openssl
+      - fontconfig
+      - libx11
+      - libice
+      - libsm
+      - libxext
+      - libxi
+      - libxrandr
+      - libxcursor
+      # Owns the hicolor icon directories (namcap).
+      - hicolor-icon-theme
+    suggests:
+      - "libglvnd: OpenGL rendering (without it the app renders in software)"
+      - "noto-fonts-cjk: Chinese, Japanese and Korean text"
+      - "noto-fonts-emoji: emoji"
+
+rpm:
+  summary: "{{SUMMARY}}"
+  group: Development/Tools
+  packager: "{{MAINTAINER}}"
+  buildhost: gwc-nfpm
+  compression: xz
+deb:
+  compression: xz
+archlinux:
+  packager: "{{MAINTAINER}}"
+
+# Every source path below is literal (linux.ps1 lists each file of the archive's app/ folder).
+disable_globbing: true
+
+contents:
+  # The application: the portable package's app/ folder, file by file with its directories (nFPM's "tree" type
+  # writes directory modes into the Arch .MTREE that pacman -Qkk reports as wrong), and its launcher.
+  - dst: /opt/git-worktree-client
+    type: dir
+    file_info: { mode: 0755 }
+{{APP}}
+  - src: {{PAYLOAD}}/git-worktree-client
+    dst: /opt/git-worktree-client/git-worktree-client
+    file_info: { mode: 0755 }
+  # The command (the launcher follows symlinks to find app/). Absolute: it points into another top-level directory.
+  - src: /opt/git-worktree-client/git-worktree-client
+    dst: /usr/bin/git-worktree-client
+    type: symlink
+    file_info: { mode: 0777 }
+  # Menu entry (Exec=git-worktree-client %f, found on PATH) and icons.
+  - src: {{PAYLOAD}}/share/applications/git-worktree-client.desktop
+    dst: /usr/share/applications/git-worktree-client.desktop
+    file_info: { mode: 0644 }
+{{ICONS}}
+  # Man page (marked as documentation in the RPM, as rpmbuild would).
+  - src: /work/gen/git-worktree-client.1.gz
+    dst: /usr/share/man/man1/git-worktree-client.1.gz
+    file_info: { mode: 0644 }
+    packager: deb
+  - src: /work/gen/git-worktree-client.1.gz
+    dst: /usr/share/man/man1/git-worktree-client.1.gz
+    type: doc
+    file_info: { mode: 0644 }
+    packager: rpm
+  - src: /work/gen/git-worktree-client.1.gz
+    dst: /usr/share/man/man1/git-worktree-client.1.gz
+    file_info: { mode: 0644 }
+    packager: archlinux
+  # Licences. Debian: everything in /usr/share/doc/<package>/copyright. RPM and Arch: /usr/share/licenses/<package>/.
+  - dst: /usr/share/doc/git-worktree-client
+    type: dir
+    file_info: { mode: 0755 }
+    packager: deb
+  - src: /work/gen/copyright
+    dst: /usr/share/doc/git-worktree-client/copyright
+    file_info: { mode: 0644 }
+    packager: deb
+  - src: /work/gen/changelog.gz
+    dst: /usr/share/doc/git-worktree-client/changelog.gz
+    file_info: { mode: 0644 }
+    packager: deb
+  - dst: /usr/share/licenses/git-worktree-client
+    type: dir
+    file_info: { mode: 0755 }
+    packager: rpm
+  - dst: /usr/share/licenses/git-worktree-client
+    type: dir
+    file_info: { mode: 0755 }
+    packager: archlinux
+{{LICENSE_FILES}}

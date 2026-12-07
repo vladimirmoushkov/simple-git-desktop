@@ -1,0 +1,16 @@
+Git Worktree Client {{VERSION}}
+{{HOMEPAGE}}
+
+This Debian package was built by packaging/installers/linux.ps1 from the
+portable package {{ARCHIVE}}
+(commit {{COMMIT}}).
+
+Copyright: {{COPYRIGHT}}
+
+{{LICENSE_SECTION}}
+
+Third-party components bundled with the application come with their own
+licences. Their texts follow and are also installed in
+/opt/git-worktree-client/app/licenses/:
+{{THIRD_PARTY_LIST}}
+{{THIRD_PARTY_TEXTS}}

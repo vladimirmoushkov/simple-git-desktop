@@ -23,7 +23,7 @@
 
 ## Why
 
-**Simple, for engineers, and native.** Simple Git Desktop takes its cue from [GitHub Desktop](https://github.com/desktop/desktop): one window, the change in front of you, and the next sync step on a single button. On top of that it gives engineers what they reach for every day: worktrees side by side, stashes, a diff that stays readable and fast on very large files, history search, squash, and per-repository sign-in. And it is a native app built with .NET and Avalonia rather than an Electron app: there is no bundled browser, each download is 55–70 MB with the runtime included, and the diff is drawn directly with Skia.
+**Simple, for engineers, and native.** Simple Git Desktop takes its cue from [GitHub Desktop](https://github.com/desktop/desktop): one window, the change in front of you, and the next sync step on a single button. On top of that it gives engineers what they reach for every day: worktrees side by side, stashes, a diff that stays readable and fast on very large files, history search, squash, and per-repository sign-in. And it is a native app built with .NET and Avalonia rather than an Electron app: there is no bundled browser, each download is about 50–70 MB with the runtime included, and the diff is drawn directly with Skia.
 
 [Git worktrees](https://git-scm.com/docs/git-worktree) let one repository keep several branches checked out side by side: a feature in one folder, a hotfix in another, a review in a third. Simple Git Desktop is built around that. The title bar holds three selectors — **repository → worktree → branch** — so moving between checkouts is one click, and everything below them is about the change in front of you: what is modified, what is staged, and what the diff says.
 

@@ -13,6 +13,7 @@ public enum DialogDefault { Primary, Cancel }
 public abstract class DialogViewModel : ObservableObject
 {
     private readonly TaskCompletionSource<bool> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly LatestRequest _load = new();
     private CancellationTokenSource? _accepting;
     private string _title;
     private string? _subtitle;
@@ -23,6 +24,8 @@ public abstract class DialogViewModel : ObservableObject
     private bool _isBusy;
     private string? _error;
     private string? _busyText;
+    private bool _isLoading;
+    private string? _loadingText;
 
     protected DialogViewModel(string title)
     {
@@ -86,6 +89,20 @@ public abstract class DialogViewModel : ObservableObject
 
     public string? BusyText { get => _busyText; protected set => Set(ref _busyText, value); }
 
+    /// <summary>
+    /// Data the dialog needs is still being read behind it (see <see cref="LoadBehindAsync{T}"/>); the dialog opened at
+    /// once with what the app had.
+    /// </summary>
+    public bool IsLoading { get => _isLoading; private set => Set(ref _isLoading, value); }
+
+    /// <summary>
+    /// A muted footer line while that read runs ("Reading branches…"). It appears only once the read has taken
+    /// <see cref="Operations.OperationTracker.ProgressDelay"/>, so a quick read never flashes; null otherwise.
+    /// </summary>
+    public string? LoadingText { get => _loadingText; private set { if (Set(ref _loadingText, value)) Raise(nameof(HasLoadingText)); } }
+
+    public bool HasLoadingText => !string.IsNullOrEmpty(_loadingText);
+
     public Task<bool> Completion => _completion.Task;
 
     /// <summary>Raised synchronously on the thread that closed the dialog (the UI thread).</summary>
@@ -101,6 +118,68 @@ public abstract class DialogViewModel : ObservableObject
 
     /// <summary>Called once when the dialog closes, accepted or not.</summary>
     protected virtual void OnClosed(bool accepted) { }
+
+    /// <summary>
+    /// Reads data the open dialog needs behind it, so the dialog never waits for Git to open: <paramref name="read"/>
+    /// runs on a worker, and <paramref name="apply"/> (or <paramref name="failed"/>) gets the outcome on the UI thread
+    /// while the dialog is still open. A newer load replaces this one and closing the dialog cancels it. Once the read
+    /// has taken <see cref="Operations.OperationTracker.ProgressDelay"/>, <paramref name="text"/> shows as
+    /// <see cref="LoadingText"/> until it ends. Completes when the outcome was handled or dropped.
+    /// </summary>
+    public Task LoadBehindAsync<T>(string text, Func<CancellationToken, Task<T>> read, Action<T> apply, Action<Exception>? failed,
+        IUiDispatcher ui, TimeProvider time)
+    {
+        if (IsClosed)
+            return Task.CompletedTask;
+        var ticket = _load.Begin();
+        IsLoading = true;
+        LoadingText = null;
+        var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reveal = time.CreateTimer(_ => ui.Post(() =>
+        {
+            if (ticket.IsCurrent && _isLoading)
+                LoadingText = text;
+        }), null, Operations.OperationTracker.ProgressDelay, Timeout.InfiniteTimeSpan);
+        _ = Task.Run(async () =>
+        {
+            var result = default(T);
+            Exception? error = null;
+            var succeeded = false;
+            try
+            {
+                result = await read(ticket.Token).ConfigureAwait(false);
+                succeeded = true;
+            }
+            catch (OperationCanceledException) when (ticket.Token.IsCancellationRequested) { }
+            catch (Exception ex) when (Operations.OperationTracker.IsReportable(ex))
+            {
+                error = ex;
+            }
+            finally
+            {
+                await reveal.DisposeAsync().ConfigureAwait(false);
+            }
+            ui.Post(() =>
+            {
+                try
+                {
+                    if (!ticket.IsCurrent || IsClosed)
+                        return;
+                    IsLoading = false;
+                    LoadingText = null;
+                    if (succeeded)
+                        apply(result!);
+                    else if (error != null)
+                        failed?.Invoke(error);
+                }
+                finally
+                {
+                    handled.TrySetResult();
+                }
+            });
+        }, CancellationToken.None);
+        return handled.Task;
+    }
 
     public async Task AcceptAsync()
     {
@@ -160,6 +239,10 @@ public abstract class DialogViewModel : ObservableObject
     {
         if (!_completion.TrySetResult(accepted))
             return;
+        // A read behind the dialog is no longer needed.
+        _load.Cancel();
+        IsLoading = false;
+        LoadingText = null;
         OnClosed(accepted);
         Raise(nameof(IsClosed));
         ClosedOnUi?.Invoke(this);

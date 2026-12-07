@@ -187,12 +187,14 @@ public sealed class HeaderGitTests
         Assert.True(Directory.Exists(moved));
         Assert.Equal("feature/one", Cli(moved, "branch", "--show-current"));
 
-        // A dirty worktree is explained, not deleted.
+        // A dirty worktree is explained in the confirmation, which cannot delete it.
         File.WriteAllText(Path.Combine(moved, "notes.txt"), "x");
         run = harness.Execute(RepositoryCommands.DeleteWorktree, Row(moved));
-        var message = harness.Dialog<MessageDialog>();
-        Assert.Contains("uncommitted changes", message.Title, StringComparison.Ordinal);
-        message.Accept();
+        var refused = harness.Dialog<DeleteWorktreeDialog>();
+        Assert.True(harness.Ui.RunUntil(() => refused.IsChecked, 15_000));
+        Assert.Contains("uncommitted changes", refused.Error, StringComparison.Ordinal);
+        Assert.False(refused.CanAccept);
+        refused.Cancel();
         harness.Finish(run);
         Assert.True(Directory.Exists(moved));
 

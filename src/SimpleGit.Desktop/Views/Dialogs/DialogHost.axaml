@@ -102,8 +102,18 @@
         <Border DockPanel.Dock="Bottom" Classes="dialog-footer">
           <Grid ColumnDefinitions="*,Auto">
             <!-- Busy text or the error, never both. A plain panel gives the text the column's width, so a long
-                 message wraps beside the buttons instead of running under them. -->
+                 message wraps beside the buttons instead of running under them. Below both: the muted line of data
+                 still loading behind the open dialog (only after 150 ms). -->
             <Panel VerticalAlignment="Center" Margin="0,0,12,0">
+              <TextBlock Text="{Binding LoadingText}" Classes="secondary" VerticalAlignment="Center" TextWrapping="Wrap">
+                <TextBlock.IsVisible>
+                  <MultiBinding Converter="{x:Static BoolConverters.And}">
+                    <Binding Path="HasLoadingText" />
+                    <Binding Path="!IsBusy" />
+                    <Binding Path="!HasError" />
+                  </MultiBinding>
+                </TextBlock.IsVisible>
+              </TextBlock>
               <TextBlock Text="{Binding BusyText}" IsVisible="{Binding IsBusy}" Classes="secondary" VerticalAlignment="Center"
                          TextWrapping="Wrap" />
               <TextBlock Text="{Binding Error}" Classes="secondary error" TextWrapping="Wrap"

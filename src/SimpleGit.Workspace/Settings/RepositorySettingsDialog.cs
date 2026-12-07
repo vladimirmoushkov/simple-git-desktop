@@ -25,7 +25,7 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
 {
     private readonly SettingsFeature _feature;
     private readonly RecentRepository _entry;
-    private readonly string _path;
+    private string? _path;
     private readonly LatestRequest _remoteRead = new();
     private readonly LatestRequest _accountRead = new();
     private readonly CancellationTokenSource _lifetime = new();
@@ -50,14 +50,16 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
     private CancellationTokenSource? _work;
     private Operation? _workOperation;
 
-    public RepositorySettingsDialog(SettingsFeature feature, RecentRepository entry, string path) : base($"Repository settings · {entry.Caption}")
+    /// <param name="path">The checkout to read the remotes in; null for a repository that is not open, whose checkout (or
+    /// main checkout when that is gone) is found behind the open dialog.</param>
+    public RepositorySettingsDialog(SettingsFeature feature, RecentRepository entry, string? path) : base($"Repository settings · {entry.Caption}")
     {
         _feature = feature;
         _entry = entry;
         _path = path;
         Width = 580;
         PrimaryText = "Save";
-        Subtitle = path;
+        Subtitle = path ?? entry.CheckoutPath;
         _alias = entry.Alias ?? "";
         Authentication = new AuthenticationFieldsViewModel(feature.Ui, feature.Discovery, () => feature.GitPath) { Files = feature.Files };
         Authentication.Changed += OnAuthenticationChanged;
@@ -357,7 +359,15 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
                       ?? throw new InvalidOperationException("Choose Git in Settings to edit the remote.");
             var session = _feature.Workspace.Session;
             var reuse = session != null && PathKeys.Same(session.Location.CommonDirectory, _entry.CommonDirectory);
-            var location = reuse ? session!.Location : await git.OpenAsync(_path, token).ConfigureAwait(true);
+            if (!reuse && _path == null)
+            {
+                // A repository that is not open: its checkout if it still exists, else the main checkout (on a worker,
+                // so a slow or missing drive never holds the dialog back).
+                var checkout = _entry.CheckoutPath;
+                _path = await Task.Run(() => Directory.Exists(checkout) ? checkout : _entry.MainPath, token).ConfigureAwait(true);
+                Subtitle = _path;
+            }
+            var location = reuse ? session!.Location : await git.OpenAsync(_path!, token).ConfigureAwait(true);
             if (!PathKeys.Same(location.CommonDirectory, _entry.CommonDirectory))
                 throw new GitException("This path belongs to a different repository. Add that checkout to the registry to edit its remote.", 1);
             var names = await git.ListRemotesAsync(location, token).ConfigureAwait(true);
@@ -452,7 +462,14 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
         _workOperation = operation;
         IsWorking = true;
         CanCancelWork = true;
-        SetStatus(caption);
+        // A read behind the dialog (untracked) shows its spinner and caption only once it has taken 150 ms, so a quick
+        // load never flashes; a check the user started shows at once.
+        using var reveal = tracked ? null : _feature.Time.CreateTimer(_ => _feature.Ui.Post(() =>
+        {
+            if (ReferenceEquals(_work, work) && !IsClosed)
+                SetStatus(caption);
+        }), null, OperationTracker.ProgressDelay, Timeout.InfiniteTimeSpan);
+        SetStatus(tracked ? caption : null);
         var token = operation?.Token ?? work.Token;
         // The dialog's status follows the tracked operation ("Waiting for sign-in…" after 2 s).
         System.ComponentModel.PropertyChangedEventHandler follow = (_, e) =>

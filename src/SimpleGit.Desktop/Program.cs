@@ -24,6 +24,9 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // The header self-check's slowed Git (Shots/SlowGit.cs): only in Git commands that self-check starts.
+        if (SlowGit.TryRun(args, out var slowGitExit))
+            return slowGitExit;
         if (PerfTrace.Enabled)
         {
             using var process = Process.GetCurrentProcess();

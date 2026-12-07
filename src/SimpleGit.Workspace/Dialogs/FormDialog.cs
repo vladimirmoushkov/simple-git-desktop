@@ -90,6 +90,15 @@ public abstract class FormField : ObservableObject
     protected void Changed()
     {
         _touched = true;
+        Revalidate();
+    }
+
+    /// <summary>
+    /// What the validation reads changed (data that arrived behind the open dialog): the field is checked again without
+    /// counting as edited, so an untouched field still shows no error.
+    /// </summary>
+    public void Revalidate()
+    {
         Raise(nameof(ValidationError));
         Raise(nameof(IsValid));
         Raise(nameof(ShownError));
@@ -172,16 +181,45 @@ public sealed class PathField : FormField
 /// <summary>A choice from a list (optionally editable: the text must then be one of the items unless free text is allowed).</summary>
 public sealed class ChoiceField : FormField
 {
+    private readonly ObservableCollection<object> _items;
     private object? _selected;
 
     public ChoiceField(string label, IReadOnlyList<object> items, object? selected = null, bool required = true) : base(label)
     {
-        Items = items;
+        _items = new ObservableCollection<object>(items);
         _selected = selected ?? (items.Count > 0 ? items[0] : null);
         Required = required;
     }
 
-    public IReadOnlyList<object> Items { get; }
+    public IReadOnlyList<object> Items => _items;
+
+    /// <summary>
+    /// Replaces the choices in place (they arrived behind the open dialog), so an open list keeps its selection: the
+    /// chosen item stays while it is still listed, otherwise the first item is chosen.
+    /// </summary>
+    public void SetItems(IReadOnlyList<object> items)
+    {
+        for (var index = _items.Count - 1; index >= 0; index--)
+            if (!items.Contains(_items[index]))
+                _items.RemoveAt(index);
+        for (var index = 0; index < items.Count; index++)
+        {
+            var at = -1;
+            for (var probe = index; probe < _items.Count && at < 0; probe++)
+                if (Equals(_items[probe], items[index]))
+                    at = probe;
+            if (at == index)
+                continue;
+            if (at > index)
+                _items.Move(at, index);
+            else
+                _items.Insert(index, items[index]);
+        }
+        while (_items.Count > items.Count)
+            _items.RemoveAt(_items.Count - 1);
+        if (_selected == null || !_items.Contains(_selected))
+            Selected = _items.Count > 0 ? _items[0] : null;
+    }
     public bool Required { get; }
     public object? Selected { get => _selected; set { if (Set(ref _selected, value)) Changed(); } }
 

@@ -1,3 +1,4 @@
+using SimpleGit.Core;
 using SimpleGit.Workspace.Commands;
 using SimpleGit.Workspace.Operations;
 using SimpleGit.Workspace.Selectors;
@@ -61,13 +62,14 @@ public sealed partial class HeaderActions
         _title.CloseFlyouts();
         if (Session is not { } session)
             return;
-        var branches = await ReadAsync("Reading branches…", token => session.Git.ListBranchesAsync(session.Location, token))
-            .ConfigureAwait(true);
-        if (branches == null || !SameCheckout(session))
-            return;
-        var existing = branches.Select(branch => branch.Name).ToHashSet(StringComparer.Ordinal);
-        var dialog = new NewBranchDialog(session.WorktreeName, session.Status.Head, existing);
-        if (!await _dialogs.ShowAsync(dialog).ConfigureAwait(true) || !CanStillWrite(session))
+        // The dialog opens at once with the cached branch names; they are read again behind it.
+        static HashSet<string> Names(IEnumerable<BranchReference> branches) =>
+            branches.Select(branch => branch.Name).ToHashSet(StringComparer.Ordinal);
+        var dialog = new NewBranchDialog(session.WorktreeName, session.Status.Head, Names(_title.CachedInventory?.Branches ?? []));
+        var shown = _dialogs.ShowAsync(dialog);
+        LoadBehind(dialog, session, "Reading branches…", token => _title.ReadInventoryAsync(session, token),
+            inventory => dialog.UpdateExisting(Names(inventory.Branches)));
+        if (!await shown.ConfigureAwait(true) || !CanStillWrite(session))
             return;
         var name = dialog.Name.Text.Trim();
         await RunWriteAsync("Creating branch…", _ => session.Git.CreateBranchAsync(session.Location, name), $"Switched to {name}",

@@ -89,7 +89,7 @@ Left: the checkout path while idle. During work it shows a spinner, the operatio
 
 ### Dialogs
 
-In-window, centered over a scrim. The title and subtitle stay fixed while the body scrolls, and a hairline appears under them once the body has scrolled. The footer holds Cancel and one primary action at the right. A destructive action is red and never the default. A dialog may offer a second way to go on between Cancel and the primary action; it is never the default.
+In-window, centered over a scrim. A dialog opens at once with what the app already has, and the data it needs loads behind it: validation and checks update when it arrives, and only a load longer than 150 ms shows a muted line in the footer. The title and subtitle stay fixed while the body scrolls, and a hairline appears under them once the body has scrolled. The footer holds Cancel and one primary action at the right. A destructive action is red and never the default. A dialog may offer a second way to go on between Cancel and the primary action; it is never the default.
 
 - Stash changes: "3 changed files on main", an optional message ("Describe the work in progress") and Include untracked files, ticked. Primary: Stash.
 - Switching to a branch with uncommitted changes (untracked files count): "Switch to feature/x with uncommitted changes?" names the files and the current branch. Stash and switch (primary, the default) stashes everything as "Before switching to feature/x" and switches; Bring changes switches with them; Cancel. When Git refuses to bring them (files would be overwritten) its files are listed with the offer to stash and switch. A new branch keeps the changes without asking.

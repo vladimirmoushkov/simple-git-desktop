@@ -44,39 +44,47 @@ internal static class StashShots
     public static int Render(string directory)
     {
         using var fixture = StashFixture.Create(processConfig: true);
-        var settingsDirectory = Path.Combine(fixture.Root, "settings");
+        // Beside the fixture, not in it: drafts are written when a window closes, after the fixture may be gone.
+        var settingsDirectory = fixture.Root + "-settings";
         var comparisons = new ComparisonService();
         var written = 0;
-        foreach (var (variant, theme, preference) in new[]
-                 {
-                     (ThemeVariant.Light, "light", ThemePreference.Light), (ThemeVariant.Dark, "dark", ThemePreference.Dark)
-                 })
+        try
         {
-            Application.Current!.RequestedThemeVariant = variant;
-            foreach (var (width, height) in Sizes)
+            foreach (var (variant, theme, preference) in new[]
+                     {
+                         (ThemeVariant.Light, "light", ThemePreference.Light), (ThemeVariant.Dark, "dark", ThemePreference.Dark)
+                     })
             {
-                var suffix = $"{theme}-{width}x{height}";
-                var window = Open(settingsDirectory, preference, comparisons, width, height, fixture.Main);
-                if (window == null)
-                    return written;
-                written += States(window, directory, suffix);
-                window.Close();
-                Pump(() => false, 30);
+                Application.Current!.RequestedThemeVariant = variant;
+                foreach (var (width, height) in Sizes)
+                {
+                    var suffix = $"{theme}-{width}x{height}";
+                    var window = Open(settingsDirectory, preference, comparisons, width, height, fixture.Main);
+                    if (window == null)
+                        return written;
+                    written += States(window, directory, suffix);
+                    window.Close();
+                    Pump(() => false, 30);
 
-                // A clean checkout of a branch without stashes: the row stays under "No changes", without the caption.
-                var review = Open(settingsDirectory, preference, comparisons, width, height, fixture.Review);
-                if (review == null)
-                    return written;
-                review.SelectView(WorkspaceView.Changes);
-                Pump(() => review.Controller.View == WorkspaceView.Changes && review.Sidebar.StashRow.IsEffectivelyVisible, 10_000);
-                Pump(() => false, 150);
-                written += Capture(review, directory, $"stash-row-other-branch-{suffix}");
-                review.Close();
-                Pump(() => false, 30);
+                    // A clean checkout of a branch without stashes: the row stays under "No changes", without the caption.
+                    var review = Open(settingsDirectory, preference, comparisons, width, height, fixture.Review);
+                    if (review == null)
+                        return written;
+                    review.SelectView(WorkspaceView.Changes);
+                    Pump(() => review.Controller.View == WorkspaceView.Changes && review.Sidebar.StashRow.IsEffectivelyVisible, 10_000);
+                    Pump(() => false, 150);
+                    written += Capture(review, directory, $"stash-row-other-branch-{suffix}");
+                    review.Close();
+                    Pump(() => false, 30);
+                }
             }
         }
-        // The closed windows' Git helpers let go of the fixture's files before it is deleted.
-        Pump(() => false, 1_000);
+        finally
+        {
+            // The closed windows' Git helpers and draft writes finish before the folders are deleted.
+            Pump(() => false, 1_000);
+            HeaderFixture.DeleteDirectory(settingsDirectory);
+        }
         return written;
     }
 

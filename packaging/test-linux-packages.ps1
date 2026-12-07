@@ -32,19 +32,25 @@ param(
     [int] $ThrottleLimit = 3
 )
 $ErrorActionPreference = 'Stop'
+# Refuse: a dependency the distribution cannot satisfy, so the install must be refused (Ubuntu 22.04 has Git 2.34.1;
+# the packages need 2.36, see linux.ps1 -MinimumGitVersion).
 $known = [ordered]@{
     'ubuntu-24.04' = @{ Image = 'ubuntu:24.04'; Format = 'deb' }
     'debian-12' = @{ Image = 'debian:12'; Format = 'deb' }
-    'ubuntu-22.04' = @{ Image = 'ubuntu:22.04'; Format = 'deb' }
+    'ubuntu-22.04' = @{ Image = 'ubuntu:22.04'; Format = 'deb'; Refuse = 'git' }
     'ubuntu-26.04' = @{ Image = 'ubuntu:26.04'; Format = 'deb' }
     'debian-13' = @{ Image = 'debian:13'; Format = 'deb' }
     'fedora-42' = @{ Image = 'fedora:42'; Format = 'rpm' }
+    'fedora-45' = @{ Image = 'fedora:45'; Format = 'rpm' }
+    # rpmlint is in EPEL only: no linter run here by default.
+    'almalinux-9' = @{ Image = 'almalinux:9'; Format = 'rpm'; NoLint = $true }
     'opensuse-tumbleweed' = @{ Image = 'opensuse/tumbleweed:latest'; Format = 'rpm' }
     'arch' = @{ Image = 'archlinux:latest'; Format = 'archlinux' }
 }
 # Accept 'a,b' as well as @('a','b') (pwsh -File passes a comma list as one string).
 $Distros = if ($Distros) { @($Distros | ForEach-Object { $_ -split ',' } | Where-Object { $_ }) } else { @($known.Keys) }
-$Lint = if ($Lint) { @($Lint | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and $_ -ne 'none' }) } else { $Distros }
+$Lint = if ($Lint) { @($Lint | ForEach-Object { $_ -split ',' } | Where-Object { $_ -and $_ -ne 'none' }) }
+        else { @($Distros | Where-Object { $known.Contains($_) -and -not $known[$_].NoLint }) }
 foreach ($distro in $Distros) { if (-not $known.Contains($distro)) { throw "Unknown distribution $distro (known: $($known.Keys -join ', '))" } }
 
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
@@ -71,7 +77,7 @@ $jobs = foreach ($distro in $Distros) {
     $digest = (& docker image inspect --format '{{join .RepoDigests ","}}' $image).Trim()
     [pscustomobject]@{
         Distro = $distro; Image = $image; Digest = $digest; Package = $packages[$known[$distro].Format]
-        Lint = ($distro -in $Lint); Display = (-not $NoDisplay); Log = (Join-Path $Out "$distro.log")
+        Lint = ($distro -in $Lint); Display = (-not $NoDisplay); Refuse = $known[$distro].Refuse; Log = (Join-Path $Out "$distro.log")
     }
 }
 Write-Host "Testing in $($jobs.Count) containers (up to $ThrottleLimit at a time); logs in $Out"
@@ -83,6 +89,7 @@ $results = $jobs | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
         $job.Image, 'sh', '/scripts/linux/package-test.sh', $job.Distro, "/pkg/$($job.Package.File)", "/pkg/$($job.Package.Manifest)")
     if ($job.Lint) { $arguments += 'lint' }
     if ($job.Display) { $arguments += 'display' }
+    if ($job.Refuse) { $arguments += "refuse=$($job.Refuse)" }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     & docker @arguments *> $job.Log
     $code = $LASTEXITCODE
@@ -111,7 +118,7 @@ foreach ($result in $results) {
     Write-Host "[$($result.Distro)] $($result.Image) exit $($result.Exit) in $($result.Seconds) s -> $($result.Log)"
     Get-Content -LiteralPath $result.Log | Select-String '^(PASS|FAIL|===)' | ForEach-Object { "  $($_.Line)" } | Write-Host
 }
-$columns = 'refresh', 'install', 'files', 'libraries', 'self-checks', 'start', 'menu', 'reinstall', 'remove'
+$columns = 'refresh', 'install', 'files', 'libraries', 'test-only', 'self-checks', 'start', 'menu', 'reinstall', 'remove'
 $table = foreach ($result in $results) {
     $row = [ordered]@{ Distro = $result.Distro }
     foreach ($column in $columns) { $row[$column] = $result.Steps[$column] ?? '-' }

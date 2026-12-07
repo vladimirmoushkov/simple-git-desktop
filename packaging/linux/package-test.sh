@@ -1,7 +1,9 @@
 #!/bin/sh
 # Install test of a Linux installer package in a clean distribution container (started by
 # packaging/test-linux-packages.ps1):
-#   package-test.sh <distro-key> <package file> <package manifest> [lint] [display]
+#   package-test.sh <distro-key> <package file> <package manifest> [lint] [display] [refuse=<dependency>]
+# With refuse=<dependency> the distribution cannot satisfy that dependency (e.g. its Git is too old): the install
+# must fail on it and leave nothing installed, and the test ends there.
 # 1. installs the package with the distribution's package manager, which must resolve every dependency from the
 #    distribution's own repositories; lists what it pulled in;
 # 2. before any test tool is installed: the package manager's own file check (dpkg --verify, rpm -V, pacman -Qkk);
@@ -18,8 +20,8 @@
 # Prints PASS/FAIL/INFO/LINT lines; exit code 0 only when nothing failed.
 set -u
 key=$1; pkg_in=$2; manifest=$3; shift 3
-lint=""; display=""
-for option in "$@"; do case "$option" in lint) lint=1 ;; display) display=1 ;; esac; done
+lint=""; display=""; refuse=""
+for option in "$@"; do case "$option" in lint) lint=1 ;; display) display=1 ;; refuse=*) refuse=${option#refuse=} ;; esac; done
 here=$(cd "$(dirname "$0")" && pwd)
 name=git-worktree-client
 failures=0
@@ -60,6 +62,7 @@ case "$format" in
     owner_of() { dpkg -S "$1" 2>/dev/null | cut -d: -f1; }
     test_tools="desktop-file-utils hicolor-icon-theme gtk-update-icon-cache xvfb xauth passwd util-linux groff-base"
     lint_tools=lintian
+    font_tool=fonts-dejavu-core
     # Container images leave documentation out (Ubuntu's are "minimized"); a desktop system installs it.
     undo_nodocs() { for f in $(grep -l '^path-exclude' /etc/dpkg/dpkg.cfg.d/* 2>/dev/null); do mv "$f" "$logs/"; echo "$f"; done; } ;;
   dnf)
@@ -75,6 +78,7 @@ case "$format" in
     owner_of() { rpm -qf --qf '%{NAME}\n' "$1" 2>/dev/null; }
     test_tools="desktop-file-utils hicolor-icon-theme gtk-update-icon-cache xorg-x11-server-Xvfb shadow-utils util-linux groff-base findutils"
     lint_tools=rpmlint
+    font_tool=dejavu-sans-fonts
     undo_nodocs() { for f in /etc/dnf/dnf.conf /etc/dnf/libdnf5.conf.d/*.conf /usr/share/dnf5/libdnf.conf.d/*.conf; do
       [ -f "$f" ] && grep -q '^tsflags *= *nodocs' "$f" && { sed -i 's/^tsflags *= *nodocs/# &/' "$f"; echo "$f"; }; done; } ;;
   zypper)
@@ -83,13 +87,15 @@ case "$format" in
     install_package() { zypper -n install --allow-unsigned-rpm "$pkg"; }
     reinstall_package() { zypper -n install -f --allow-unsigned-rpm "$pkg"; }
     remove_package() { zypper -n remove "$name"; }
-    tools() { zypper -n -q install --no-recommends "$@" >"$logs/tools.log" 2>&1; }
+    # --force-resolution: the install may have chosen busybox-gawk for "awk", which desktop-file-utils' gawk replaces.
+    tools() { zypper -n -q install --no-recommends --force-resolution "$@" >"$logs/tools.log" 2>&1; }
     verify_package() { rpm -V "$name"; }
     owned_paths() { rpm -ql "$name"; }
     known() { rpm -q "$name" >/dev/null 2>&1; }
     owner_of() { rpm -qf --qf '%{NAME}\n' "$1" 2>/dev/null; }
     test_tools="desktop-file-utils hicolor-icon-theme gtk3-tools xorg-x11-server-Xvfb shadow util-linux groff findutils"
     lint_tools=rpmlint
+    font_tool=dejavu-fonts
     undo_nodocs() { for f in /etc/zypp/zypp.conf /etc/zypp/zypp.conf.d/*.conf /usr/etc/zypp/zypp.conf /usr/etc/zypp/zypp.conf.d/*.conf; do
       [ -f "$f" ] && grep -q '^rpm.install.excludedocs *= *yes' "$f" && { sed -i 's/^rpm.install.excludedocs/# &/' "$f"; echo "$f"; }; done; } ;;
   pacman)
@@ -105,6 +111,7 @@ case "$format" in
     owner_of() { pacman -Qqo "$1" 2>/dev/null; }
     test_tools="desktop-file-utils hicolor-icon-theme gtk-update-icon-cache xorg-server-xvfb util-linux shadow groff"
     lint_tools=namcap
+    font_tool=ttf-dejavu
     undo_nodocs() { grep -q '^NoExtract' /etc/pacman.conf && { sed -i 's/^NoExtract/# &/' /etc/pacman.conf; echo /etc/pacman.conf; }; } ;;
 esac
 changed=$(undo_nodocs | tr '\n' ' ')
@@ -124,6 +131,23 @@ fi
 installed_list >"$logs/before.txt"
 
 step "install $(basename "$pkg")"
+if [ -n "$refuse" ]; then
+  install_package >"$logs/install.log" 2>&1; code=$?
+  reason=$(grep -iE "(depends|requires|nothing provides|unresolvable|could not satisfy|conflict).*$refuse|$refuse.*(not|cannot|unable)" "$logs/install.log" | head -n 3 | tr '\n' ' ')
+  available=$(case "$format" in
+    deb) apt-cache policy "$refuse" 2>/dev/null | sed -n 's/^ *Candidate: //p' ;;
+    dnf) dnf -q repoquery --qf '%{version}' "$refuse" 2>/dev/null | tail -n 1 ;;
+    zypper) zypper -n info "$refuse" 2>/dev/null | sed -n 's/^Version *: //p' ;;
+    pacman) pacman -Si "$refuse" 2>/dev/null | sed -n 's/^Version *: //p' ;;
+  esac)
+  if [ "$code" -ne 0 ] && ! known && [ -n "$reason" ] && [ ! -e /opt/git-worktree-client ]; then
+    pass "install refused as expected ($refuse $available in the repositories): $reason"
+  else
+    tail -n 20 "$logs/install.log" | sed 's/^/  | /'; fail "expected the install to be refused for $refuse (exit $code)"
+  fi
+  echo "=== $key: $(if [ "$failures" -eq 0 ]; then echo PASSED; else echo "FAILED ($failures)"; fi)"
+  [ "$failures" -eq 0 ]; exit
+fi
 if install_package >"$logs/install.log" 2>&1 && known; then
   installed_list >"$logs/after.txt"
   pulled=$(LC_ALL=C comm -13 "$logs/before.txt" "$logs/after.txt" | grep -vx "$name" | tr '\n' ' ')
@@ -179,8 +203,14 @@ fi
 owned_dirs=$(owned_paths | while IFS= read -r p; do [ -d "$p" ] && [ ! -L "$p" ] && echo "$p"; done | grep -E '^/opt/|/git-worktree-client' | tr '\n' ' ')
 info "directories of its own: $owned_dirs"
 [ "$(owner_of /opt/git-worktree-client)" = "$name" ] && pass "/opt/git-worktree-client belongs to the package" || fail "/opt/git-worktree-client is not owned by the package"
-[ "$(command -v git-worktree-client)" = /usr/bin/git-worktree-client ] && [ "$(readlink -f /usr/bin/git-worktree-client)" = /opt/git-worktree-client/git-worktree-client ] \
-  && pass "git-worktree-client on PATH: /usr/bin/git-worktree-client -> /opt/git-worktree-client/git-worktree-client" || fail "git-worktree-client is not /usr/bin/git-worktree-client -> the launcher"
+# (Fedora 42 and Arch merged /usr/sbin into /usr/bin, so PATH may find it as /usr/sbin/git-worktree-client.)
+found=$(command -v git-worktree-client)
+if [ -L /usr/bin/git-worktree-client ] && [ "$(readlink /usr/bin/git-worktree-client)" = /opt/git-worktree-client/git-worktree-client ] &&
+   [ -n "$found" ] && [ "$(readlink -f "$found")" = /opt/git-worktree-client/git-worktree-client ]; then
+  pass "/usr/bin/git-worktree-client -> /opt/git-worktree-client/git-worktree-client; on PATH as $found"
+else
+  fail "git-worktree-client: /usr/bin/git-worktree-client -> $(readlink /usr/bin/git-worktree-client 2>&1); on PATH: ${found:-not found}"
+fi
 
 step "libraries"
 missing=0; elfs=0
@@ -191,15 +221,27 @@ for f in $(grep '^/opt/' "$logs/expected-paths.txt"); do
   echo "$out" | grep -q 'not found' && { echo "  ${f}:"; echo "$out" | grep 'not found' | sed 's/^/    /'; missing=$((missing + 1)); }
 done
 [ "$missing" -eq 0 ] && pass "ldd: $elfs ELF files, no missing libraries" || fail "ldd: $missing ELF file(s) with missing libraries"
-# Loaded with dlopen at run time, so ldd cannot see them.
+# Loaded with dlopen at run time, so ldd cannot see them: in the loader cache or a default library directory.
 cache=$(ldconfig -p 2>/dev/null)
+has_lib() {
+  echo "$cache" | grep -q "^[[:space:]]*$1 " && return 0
+  for d in /lib64 /usr/lib64 /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/lib /lib; do [ -e "$d/$1" ] && return 0; done
+  return 1
+}
 absent=""
-for soname in libssl.so.3 libcrypto.so.3 libfontconfig.so.1 libX11.so.6 libICE.so.6 libSM.so.6 libXext.so.6 libXi.so.6 libXrandr.so.2 libXcursor.so.1; do
-  echo "$cache" | grep -q "^[[:space:]]*$soname " || absent="$absent $soname"
+for soname in libfontconfig.so.1 libX11.so.6 libICE.so.6 libSM.so.6 libXext.so.6 libXi.so.6 libXrandr.so.2 libXcursor.so.1; do
+  has_lib "$soname" || absent="$absent $soname"
 done
-icu=$(echo "$cache" | sed -n 's/^[[:space:]]*\(libicuuc\.so\.[0-9][0-9]*\) .*/\1/p' | head -n 1)
+# .NET 10 loads OpenSSL 3 or 4 (its shim lists libssl.so.3 and libssl.so.4).
+openssl=""
+for v in 4 3; do has_lib "libssl.so.$v" && has_lib "libcrypto.so.$v" && { openssl="OpenSSL $v (libssl.so.$v)"; break; }; done
+[ -n "$openssl" ] || absent="$absent libssl.so.3/4"
+icu=""
+for d in /lib64 /usr/lib64 /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/lib; do
+  [ -z "$icu" ] && icu=$(ls "$d" 2>/dev/null | grep -E '^libicuuc\.so\.[0-9]+$' | head -n 1)
+done
 [ -n "$icu" ] || absent="$absent libicuuc.so.N"
-[ -z "$absent" ] && pass "libraries loaded at run time resolve: $icu, OpenSSL 3, fontconfig, X11 (libX11, libICE, libSM, libXext, libXi, libXrandr, libXcursor)" \
+[ -z "$absent" ] && pass "libraries loaded at run time resolve: $icu, $openssl, fontconfig, X11 (libX11, libICE, libSM, libXext, libXi, libXrandr, libXcursor)" \
   || fail "libraries loaded at run time are missing:$absent"
 info "git: $(git --version 2>&1)"
 runtime=$(sed -n "s/^$key: //p" "$here/runtime-packages.txt")
@@ -239,7 +281,30 @@ checkout=$(as_user 'sh ./fixture.sh' 2>"$logs/fixture.err" | tail -n 1)
 [ -d "$checkout/.git" ] || { cat "$logs/fixture.err"; fail "fixture repository"; }
 env_fx="GIT_CONFIG_GLOBAL=\$HOME/fixture/gitconfig GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0"
 
+fonts=$(fc-list 2>/dev/null | wc -l)
+if [ -n "$display" ]; then
+  # Before any font is added for the self-checks below: the app itself must start with the fonts the system has.
+  step "start on Xvfb through /usr/bin/git-worktree-client"
+  info "system fonts (fc-list): $fonts"
+  n=91; Xvfb ":$n" -screen 0 1920x1080x24 -nolisten tcp >"$logs/xvfb.log" 2>&1 & xvfb=$!
+  for i in $(seq 1 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
+  as_user "rm -f \$HOME/trace.jsonl; env $env_fx DISPLAY=:$n GWC_BENCH=cold-launch GWC_PERF_TRACE=\$HOME/trace.jsonl GIT_WORKTREE_CLIENT_SETTINGS_PATH=\$HOME/bench-settings.json timeout 300 git-worktree-client '$checkout'" >"$logs/display.log" 2>&1
+  code=$?
+  trace="$home/trace.jsonl"
+  if [ "$code" -eq 0 ] && grep -q '"ev":"usable"' "$trace" 2>/dev/null && grep -q '"ev":"end"' "$trace"; then
+    pass "window on Xvfb: GWC_BENCH=cold-launch exits 0, trace reaches usable and end"
+  else
+    tail -n 20 "$logs/display.log" | sed 's/^/  | /'; fail "start on Xvfb (exit $code; trace: $(grep -o '"ev":"[a-z-]*"' "$trace" 2>/dev/null | sort -u | tr '\n' ' '))"
+  fi
+  kill "$xvfb" 2>/dev/null; wait "$xvfb" 2>/dev/null
+fi
+
 step "self-checks through /usr/bin/git-worktree-client (headless, unprivileged user)"
+# The headless checks (not the app) need a system font: Avalonia's headless setup has no default family without one.
+# Arch and openSUSE images (and their fontconfig) come without any.
+if [ "$fonts" -eq 0 ]; then
+  if tools "$font_tool"; then info "no system font: installed $font_tool for the self-checks (test-only)"; else tail -n 10 "$logs/tools.log"; fail "installing $font_tool"; fi
+fi
 start=$(date +%s)
 if as_user "timeout 900 git-worktree-client --selfcheck --area settings" >"$logs/selfcheck-settings.log" 2>&1; then
   pass "git-worktree-client --selfcheck --area settings ($(( $(date +%s) - start )) s, $(grep -c '^PASS' "$logs/selfcheck-settings.log") checks)"
@@ -258,21 +323,6 @@ while :; do
   info "--selfcheck --area shell failed on attempt $attempt; one more attempt"
   attempt=$((attempt + 1))
 done
-
-if [ -n "$display" ]; then
-  step "start on Xvfb through /usr/bin/git-worktree-client"
-  n=91; Xvfb ":$n" -screen 0 1920x1080x24 -nolisten tcp >"$logs/xvfb.log" 2>&1 & xvfb=$!
-  for i in $(seq 1 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
-  as_user "rm -f \$HOME/trace.jsonl; env $env_fx DISPLAY=:$n GWC_BENCH=cold-launch GWC_PERF_TRACE=\$HOME/trace.jsonl GIT_WORKTREE_CLIENT_SETTINGS_PATH=\$HOME/bench-settings.json timeout 300 git-worktree-client '$checkout'" >"$logs/display.log" 2>&1
-  code=$?
-  trace="$home/trace.jsonl"
-  if [ "$code" -eq 0 ] && grep -q '"ev":"usable"' "$trace" 2>/dev/null && grep -q '"ev":"end"' "$trace"; then
-    pass "window on Xvfb: GWC_BENCH=cold-launch exits 0, trace reaches usable and end"
-  else
-    tail -n 20 "$logs/display.log" | sed 's/^/  | /'; fail "start on Xvfb (exit $code; trace: $(grep -o '"ev":"[a-z-]*"' "$trace" 2>/dev/null | sort -u | tr '\n' ' '))"
-  fi
-  kill "$xvfb" 2>/dev/null; wait "$xvfb" 2>/dev/null
-fi
 
 # ---------------------------------------------------------------- 4. menu entry and man page
 step "menu entry and man page"

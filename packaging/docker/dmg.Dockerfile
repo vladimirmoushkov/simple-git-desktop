@@ -20,9 +20,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl g++ make cmake \
       zlib1g-dev libbz2-dev liblzma-dev liblzfse-dev \
  && rm -rf /var/lib/apt/lists/*
-# Default branch ("mozilla") of mozilla/libdmg-hfsplus.
-ARG LIBDMG_COMMIT=38476dd4986910a4ad62ad3f7a605ff9d9274c4d
-ARG LIBDMG_SHA256=16a7e40a73d09d5c4885ff352d7c254a52112cafad440f2c415a2a49923015f8
+# The revision Firefox's build fetches (taskcluster/kinds/fetch/toolchains.yml, "libdmg-hfsplus"), 2026-10-14; the
+# default branch is only ahead of it by a CI workflow change.
+ARG LIBDMG_COMMIT=e18579b391950589b9ed16ee630c54ce4319bb29
+ARG LIBDMG_SHA256=f86ff29e206b1ebe68cd30bb88c2e32aeabd28eb2c0cd18aa09045c5ae3d879c
 RUN set -eu; \
     curl -fsSL -o /tmp/libdmg.tar.gz "https://github.com/mozilla/libdmg-hfsplus/archive/${LIBDMG_COMMIT}.tar.gz"; \
     echo "${LIBDMG_SHA256}  /tmp/libdmg.tar.gz" | sha256sum -c -; \

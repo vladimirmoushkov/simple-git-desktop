@@ -1,5 +1,45 @@
 # QA 0.33.0: Linux package
 
+## Release packages 24a769c (the packages that ship), 2026-12-07
+
+**Which results come from which package.**
+
+| Round | Linux package | Commit | What ran on it |
+| --- | --- | --- | --- |
+| First round | `e16acf2f…` | `853de78` | full matrix (rows 1–93) |
+| Re-check | `22746e68…` | `cc72c4e` | every first-round defect with its original steps; full regression (two runs per scenario) |
+| Confirmation | `b1f878ae…` | `389c8d9` | the confirmation list |
+| Delta | `a460d05e…` | `7f6acc9` | the delta list (worktree removal, self-check ×5, scale fit, macOS) |
+| Final check | `eaf1ea26…` | `ba0c506` | the final-check list (N5, N6, worktree removal, self-check ×5, macOS) |
+| **Release (this section)** | **`fc82f24c…`** | **`24a769c`** | **only the list below** |
+
+| | |
+| --- | --- |
+| Linux package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-linux-x64.tar.gz`, SHA-256 `fc82f24cc8bf8a76c6c509ea56fee9bf6ac1b7c53233723565d3548663331256` (matches `SHA256SUMS` and the manifest; manifest commit `24a769c8ae2ff8e636d9e304bb3b8d041965152a`, `commitDirty: false`; re-checked in every container) |
+| macOS package | `GitWorktreeClient-0.33.0-osx-arm64.zip`, SHA-256 `bb61f3311b3cf4b4109fc115343e5a73ea783fb7350c98c366dd64638a4f6fde` |
+| Change since `eaf1ea26…` | N7: flyout rows share the width left by the row actions (longest text trims first); header self-check "a long worktree name trims before the row actions" |
+| Worktree | `C:\dev\gwc-wt\qa` fast-forwarded to `main` (`24a769c`) |
+| Evidence | `artifacts/qa/linux/ship/` |
+
+| # | Check | Result | Evidence (`ship/`) |
+| --- | --- | --- | --- |
+| 1 | `pwsh packaging/test-linux.ps1` on Ubuntu 24.04, Debian 12, Fedora 42 | **passed 3/3**: every step, including `--selfcheck --area all` with all five areas (82 s, 84 s, 91 s), `--shots`, cold launch on Xvfb, Xvfb software and (Ubuntu) weston/Xwayland, install/upgrade/uninstall, `desktop-file-validate` | `test-linux/linux-*.log` |
+| 2 | `--selfcheck --area all` ×5 on Ubuntu, system frame | **4/5 passed**; run 02 failed "the context menu opens with the exact count" (N3), diagnostic line above it: `menu open False; first item _Stage selected files; selection 3 in Unstaged; label Stage 3 files; window active True; rows 9` (identical to every earlier N3 failure). "a long worktree name trims before the row actions" passed 5/5 | `selfcheck/ubuntu-24.04/` |
+| 3a | N7 original steps (`w-dirty-worktree-with-a-long-name`, hover), scale 1.0 light and dark | **passed**: the title trims ("w-dirty-worktree-with-a-long-…"), the branch label "dirty" and the path stay left of the Lock/Move/Delete buttons; nothing runs under the actions; the tooltip shows the full path | `n7/m-n7-wt.png` |
+| 3b | Same at scale 2.0, light and dark (row locked by then: "Locked" tag and Unlock action) | **passed** (title trims, tag and action clear) | `n7/m-n7-2x.png` |
+| 3c | 60-character worktree name on a 38-character branch (`feature/forty-character-branch-name-ab`; my generated name came out 38, not 40) | **passed**: title "w-sixty-character-wo…", branch "feature/forty-characte…", path middle-trimmed, actions clear, hover and keyboard highlight | `n7/m-n7-wt.png`, `m-n7-kbd.png` |
+| 3d | 70-character branch name in the branch flyout | **passed**: "release/a-seventy-character-branch…" trims before the Merge/Delete actions; the tooltip shows the full name; also trimmed at 2.0 light and dark | `n7/n7-branch70-crop.png`, `m-n7-2x.png` |
+| 3e | Keyboard highlight (Down in the flyout, pointer away) instead of hover | **passed**: the highlighted long rows show their actions with the texts trimmed | `n7/m-n7-kbd.png` |
+| 3f | Short names look as before (`w`, `w-s`, `main`, `s`, `short`) | **passed** (no trimming, same layout) | same |
+| 3g | Lock from the long-name row; Delete from the 60-character row, compared with `git worktree list` | **passed**: `w-dirty-worktree-with-a-long-name` shows `locked`; the 60-character worktree is gone from the list and its folder removed. The first Delete attempt missed because my script clicked where the button sits for a short name (the confirmation is taller when the long name wraps); the retry on the button passed | `n7/results-n7.txt`, `n7-60-delete-confirm-2.png` |
+| 4 | macOS static verification on the release zip (never started on a Mac) | **passed**: hash in `SHA256SUMS` and the manifest; seal 213 resources, 19 nested Mach-O cdhashes, 212 symlinks, 0 problems; 20 Mach-O files arm64-only; Info.plist values as before | `macos/macos-static.txt` |
+
+**Final result:** N7 **fixed**. N3 remains intermittent: 1 of 8 self-checks on this package (5 loop runs + 3 in
+`test-linux.ps1`); over the last four packages 5 of 47 self-checks (confirmation 2/23, delta 1/8, final check 1/8, release 1/8), always the same line and diagnostic. No new
+findings on this package.
+
+---
+
 ## Final check (release package ba0c506), 2026-12-07
 
 **Which results come from which package.**
@@ -37,7 +77,7 @@ stays undeletable, as stated; other worktrees' entries untouched). N3 is still i
 this package (5 loop runs + 3 in `test-linux.ps1`), same line and diagnostic as before.
 
 **New finding (cosmetic, likely pre-existing).** **N7. A long worktree name in the worktree flyout runs under the
-row actions.** Reproduced 3/3 (twice at scale 1.0, once at 2.0). Steps: `git init w`, commit; `git worktree add
+row actions.** **Release package `fc82f24c…`: fixed.** Reproduced 3/3 (twice at scale 1.0, once at 2.0). Steps: `git init w`, commit; `git worktree add
 ../w-dirty-worktree-with-a-long-name -b dirty`; launch on `w`; Ctrl+Shift+T; type `w-dirty`; hover the row. Result:
 the Lock, Move and Delete icons are drawn over the branch label ("dirty") and over the end of the path line; neither
 text trims before the actions. Expected (DESIGN "Flyout"): names trim and the row actions keep their own space.

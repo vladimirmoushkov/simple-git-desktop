@@ -4,13 +4,43 @@ Which package each section tested:
 
 | Section | Package SHA-256 | Commit |
 | --- | --- | --- |
-| Final check (release package) | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` | `ba0c506` |
+| Release package 24a769c (ships) | `d8ba9c663562ef329f95523d464613a719ed61a2cb7f366e23e8577a2f7848fe` | `24a769c` |
+| Final check (earlier release build, superseded) | `f3374fb3f944b72dbbf21022417f7d3655d2f01b5bee3101f454f0cee9c205bc` | `ba0c506` |
 | Delta check (earlier release build, superseded) | `5b61ed01076e808166e0a3eba16eea8b0e5e0c3a13e91779e274a77d354a0968` | `7f6acc9` |
 | Confirmation run | `245c41124ca042ec90e7d28c00149503c36800eb0c46f1404a0fa8db69eb382e` | `389c8d9` |
 | Re-check (D1–D13, regression pass) | `15cb2db5c08be48669663e3509a22cbbf7340dbeae48cbef6fd25b347b6ace9b` | `cc72c4e` |
 | First round (full matrix) | `f9c529a807c0024a01688338c3b5eed6f408234d6085405074d845a77c2a6174` | `853de78` |
 
 Each result below belongs only to the package of its section.
+
+## Release package 24a769c
+
+| Item | Value |
+| --- | --- |
+| Package | `C:\dev\git-worktree-client\artifacts\packages\0.33.0\GitWorktreeClient-0.33.0-win-x64.zip`, 70,498,616 bytes |
+| SHA-256 tested | `d8ba9c663562ef329f95523d464613a719ed61a2cb7f366e23e8577a2f7848fe` (= `SHA256SUMS` and manifest; 234 files match; unpacked into the QA work folder `pkg6`) |
+| Built from | commit `24a769c` (`24a769c8ae2ff8e636d9e304bb3b8d041965152a`, main); `qa/0.33.0` fast-forwarded to it |
+| Scope | only the list below (the flyout row change); same environment and rules as before; disposable repository `<work>\repos6\flyout` with worktrees `w-dirty-worktree-with-a-long-name` (branch `dirty`, one uncommitted edit), a 60-character worktree on a 40-character branch (`feature/kkk…`), `wt-a`, `wt-b`, a 70-character branch `release/long-branch-name-…`, and a 71-character repository alias |
+| Evidence | `artifacts/qa/windows/r6/` |
+
+| Check | Result | Method | Details |
+| --- | --- | --- | --- |
+| `smoke-windows.ps1` | passed | C | 6 of 6; resources `0.33.0+24a769c…`; self-check inside 203 s; `cold-launch` usable 1,549 ms (`r6/smoke.log`) |
+| `--selfcheck --area all` × 2 | passed 2 of 2 | C | 163 s, 148 s; every area exit 0; "a long worktree name trims before the row actions" passed in both |
+| Worktree flyout, highlight moved with the arrows onto each row, light, 150 % | passed | A | highlighted `w-dirty-…` row: name "w-dirty-worktree-with-a-long-…", branch "dir…", both end at or before the row actions' left edge (UIA: texts end ≤ 1496 px, actions start at 1496 px); 60-character row: "worktree-abcde…" and "feature/kkkkkkk…" end at 1292/1496 px; no text under Lock/Move/Delete; short rows (`main`, `wt-a`, `wt-b`) unchanged; second line (path) trims at the start; tooltip = full path (`r6/flyout/wt-flyout-light-*.png`) |
+| Same, dark, 150 % | passed | A | same layout (`wt-flyout-dark-*.png`) |
+| Locked long row | passed | A | name and branch trim before the "Locked" tag and the Unlock action (`locked-long-row-0.png`) |
+| Branch flyout, 70-character branch highlighted, dark, 150 % | passed | A | "release/long-branch-name-long-bra…" ends at 1640 px, actions (merge, delete) start at 1684 px; tooltip = full name; other rows' "Checked out in …" lines trim (`branch-flyout-dark-long-0.png`) |
+| Repository flyout, 71-character alias, dark, 150 % | passed | A | "A repository alias that is much lon…" ends at 894 px, "Open" tag at 957 px, actions (settings, remove) from 967 px; tooltip = full path (`repo-flyout-dark-alias-0.png`) |
+| Hover over a row | untested | A | posted pointer moves do not produce the hover state on the private desktop (`wt-flyout-light-hover-0.png` shows no hover); the highlight via the arrow keys shows the same row actions and was checked instead |
+| 100 % scale with the long names | untested | — | the private desktop is fixed at 150 %; the headless `--shots --area header` (180 PNG, exit 0) renders the flyouts at 1.0× only with the app's own short-name fixture, where the rows look as before (`r6/shots-header/header-flyout-*@1.0x.png`) |
+| Lock (with reason) on the 60-character row | passed | A+D | "Locked worktree-…"; `git worktree list --porcelain` `locked long-row lock` |
+| Unlock on that row | passed | A+D | "Unlocked …"; no `locked` line left |
+| Delete on that row | passed | A+D | "Deleted worktree …"; not listed, entry and folder gone |
+| Delete on the dirty long row | passed | A | refused: "Git deletes only clean worktrees. Commit, stash or discard the 1 changed file first." with the path on its own line |
+| Keyboard in the flyout: Down/Up, Escape, Enter | passed | A | arrows move the highlight; Escape closes the flyout; Enter on `w-dirty-…` opens that worktree (chip and status path follow) |
+
+---
 
 ## Final check (release package ba0c506)
 

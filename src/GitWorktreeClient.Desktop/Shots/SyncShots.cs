@@ -14,8 +14,8 @@ namespace GitWorktreeClient.Desktop.Shots;
 /// Renders the sync button's commits card and the Commit button's label on <see cref="SyncFixture"/>, light and dark,
 /// scale 1.0 and 1.5, for design review: the card with commits to push (two, and nine: "and 3 more"), to pull, both,
 /// up to date and for a branch without an upstream, each as the whole window and as a crop of the title's right side;
-/// the composer on a normal, a long and a detached branch at sidebar widths 258, 382 and 540 and at the minimum window
-/// (1040×608), as the whole window and as a crop of the composer. Part of <c>--shots</c> (ShotRunner); <c>--shots
+/// the composer on <c>feature/heat-wave</c>, a long branch and a detached HEAD at sidebar widths 258 and 382 (the long
+/// one also at 540) and at the minimum window (1040×608), as the whole window and as a crop of the composer. Part of <c>--shots</c> (ShotRunner); <c>--shots
 /// &lt;dir&gt; --area sync</c> renders only these.
 /// </summary>
 internal static class SyncShots
@@ -92,12 +92,12 @@ internal static class SyncShots
     private static int Composer(SyncFixture fixture, string directory, string theme, ThemePreference preference)
     {
         var count = 0;
-        foreach (var (name, path) in new[] { ("normal", fixture.Ahead), ("long", fixture.Long), ("detached", fixture.Detached) })
+        foreach (var (name, path) in new[] { ("normal", fixture.HeatWave), ("long", fixture.Long), ("detached", fixture.Detached) })
         {
             foreach (var (width, height, sidebar) in new[] { (1270, 810, 382), (1270, 810, 258), (1270, 810, 540), (1040, 608, 382) })
             {
-                // The normal and detached branches at the default sidebar and the minimum window; the long one everywhere.
-                if (name != "long" && sidebar != 382)
+                // Every branch at the default and the narrowest sidebar and at the minimum window; the long one also at 540.
+                if (name != "long" && sidebar == 540)
                     continue;
                 var window = Open(fixture, preference, width, height, path, sidebar);
                 window.Shell.Composer.Message = "Point the old blog URLs at the archive";

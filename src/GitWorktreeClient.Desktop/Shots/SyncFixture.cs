@@ -17,7 +17,8 @@ namespace GitWorktreeClient.Desktop.Shots;
 /// <item><c>plum-behind</c> on <c>feature/search-index</c>: 3 commits to pull, by Mira Okafor;</item>
 /// <item><c>plum-diverged</c> on <c>release/2.4</c>: 2 to push and 3 to pull;</item>
 /// <item><c>plum-publish</c> on <c>docs/getting-started</c>: no upstream, 3 commits on no remote;</item>
-/// <item><c>plum-long</c> on a long branch name, 1 file staged; <c>plum-detached</c> at a detached HEAD, 1 file staged.</item>
+/// <item><c>plum-heat-wave</c> on <c>feature/heat-wave</c>, 2 files staged; <c>plum-long</c> on a long branch name, 1 file
+/// staged; <c>plum-detached</c> at a detached HEAD, 1 file staged (the composer's states).</item>
 /// </list>
 /// </summary>
 internal sealed class SyncFixture : IDisposable
@@ -46,6 +47,7 @@ internal sealed class SyncFixture : IDisposable
     public string Behind => Worktree("behind");
     public string Diverged => Worktree("diverged");
     public string Publish => Worktree("publish");
+    public string HeatWave => Worktree("heat-wave");
     public string Long => Worktree("long");
     public string Detached => Worktree("detached");
 
@@ -134,7 +136,10 @@ internal sealed class SyncFixture : IDisposable
         Commit(Publish, "docs/install.md", "install\n", "Explain the installers", TimeSpan.FromHours(20));
         Commit(Publish, "docs/start.md", "start\nmore\n", "Link the guide from the README", TimeSpan.FromMinutes(5));
 
-        // Composer states: a long branch name and a detached HEAD, each with a staged file.
+        // Composer states: a short branch, a long branch name and a detached HEAD, each with staged files.
+        Git(Main, "worktree", "add", "--quiet", "-b", "feature/heat-wave", HeatWave, "main");
+        Stage(HeatWave, "docs/heat-wave.md", "heat\n");
+        Stage(HeatWave, "docs/alerts.md", "alerts\n");
         Git(Main, "worktree", "add", "--quiet", "-b", LongBranch, Long, "main");
         Stage(Long, "docs/legacy.md", "legacy\n");
         Git(Main, "worktree", "add", "--quiet", "--detach", Detached, "main");
@@ -143,7 +148,7 @@ internal sealed class SyncFixture : IDisposable
         Stage(Ahead, "docs/later.md", "later\n");
 
         // Every worktree sees the remote's commits; the last fetch was 12 minutes ago.
-        foreach (var path in new[] { Main, Ahead, Many, Behind, Diverged, Publish, Long, Detached })
+        foreach (var path in new[] { Main, Ahead, Many, Behind, Diverged, Publish, HeatWave, Long, Detached })
             Git(path, "fetch", "--quiet", "origin");
         FetchedAgo(TimeSpan.FromMinutes(12));
     }

@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Git Worktree Client, per-user MSI (WiX Toolset 5). Built by packaging/installers/windows.ps1, which passes:
+    Version        0.33.0 (major.minor.patch, no suffix)
+    ProductCode    derived from the payload and these sources, so the same inputs give the same product
+    AppIcon        GitWorktreeClient.ico
+    LicenseRtf     only when packaging/windows/installer/License.rtf exists (see below)
+  and Files.wxs, the generated list of payload files (the portable zip, one component per folder).
+
+  Per-user: no elevation, everything under the user's profile, registered for this user only. The components'
+  key paths are values under HKCU\Software\GitWorktreeClient (ICE38: per-user files need a per-user key path).
+  Settings in %LOCALAPPDATA%\GitWorktreeClient belong to the app and are never touched.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <!-- The UpgradeCode identifies the product across all versions. Never change it. -->
+  <Package Name="Git Worktree Client"
+           Manufacturer="Vladimir Moushkov"
+           Version="$(Version)"
+           ProductCode="$(ProductCode)"
+           UpgradeCode="{16DF99CD-81BB-4418-BE20-E3B7AD2C63AC}"
+           Scope="perUser"
+           Language="1033"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="Git Worktree Client $(Version) (x64)" Keywords="Installer, Git" />
+
+    <!-- Older versions are removed before this one is installed (afterInstallValidate); a rebuild of the same
+         version with other contents replaces it; a newer installed version stops this one. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed. To install this version, uninstall the newer one first in Settings &gt; Apps." />
+
+    <Launch Condition="Installed OR VersionNT &gt;= 603" Message="[ProductName] needs Windows 10 or Windows 11 (64-bit)." />
+    <!-- Per-user only. ALLUSERS=1 on the command line would put the files in the installing account's profile and
+         the shortcut in every user's Start menu; refuse it (this is also why ICE91 does not apply). -->
+    <Launch Condition="Installed OR NOT ALLUSERS" Message="[ProductName] installs for the current user only. Run the installer without ALLUSERS." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Add/Remove Programs -->
+    <Icon Id="AppIcon.ico" SourceFile="$(AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/vladimirmoushkov/git-worktree-client" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vladimirmoushkov/git-worktree-client" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/vladimirmoushkov/git-worktree-client/releases" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
+
+    <!-- The folder chosen at the first install is kept for upgrades, repairs and the uninstall. -->
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="RememberedInstallFolder" Root="HKCU" Key="Software\GitWorktreeClient" Name="InstallFolder" Type="raw" />
+    </Property>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Git Worktree Client" />
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Start menu entry directly under Programs (no folder of its own). Not advertised: it points at the exe
+         (by folder, not [#file], because the exe belongs to another component: ICE69). Icon: the exe's own. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut">
+        <Shortcut Id="AppShortcut" Name="Git Worktree Client" Description="Everyday Git work across the worktrees of a repository"
+                  Target="[INSTALLFOLDER]GitWorktreeClient.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\GitWorktreeClient" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <!-- Remembers the folder and removes the (then empty) folders on uninstall; ICE64 wants these for profile folders. -->
+    <Component Id="InstallFolderRecord" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKCU" Key="Software\GitWorktreeClient" Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
+    </Component>
+
+    <Feature Id="Main" Title="Git Worktree Client" AllowAbsent="no">
+      <ComponentGroupRef Id="Payload" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="InstallFolderRecord" />
+    </Feature>
+
+    <!-- Wizard: Welcome, (licence), folder, ready, progress, finish. Restart Manager's files-in-use page is part of WixUI. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(sys.SOURCEFILEDIR)Banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(sys.SOURCEFILEDIR)Dialog.bmp" />
+    <?ifdef LicenseRtf ?>
+    <!-- Licence page: shown because packaging/windows/installer/License.rtf exists. -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(LicenseRtf)" />
+    <?else?>
+    <!-- No licence yet: Welcome leads straight to the folder page and back. The later NewDialog event wins, so these
+         override WixUI's Welcome -> LicenseAgreementDlg and InstallDirDlg -> LicenseAgreementDlg. To add the licence
+         page, put the RTF at packaging/windows/installer/License.rtf; nothing else changes. -->
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" Order="10" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="NOT Installed" Order="10" />
+    </UI>
+    <?endif?>
+
+    <!-- Finish page: "Launch Git Worktree Client", ticked; only after a first install or an upgrade, never in silent mode. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Git Worktree Client" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#AppExe]" />
+    <CustomAction Id="LaunchApplication" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" />
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+</Wix>

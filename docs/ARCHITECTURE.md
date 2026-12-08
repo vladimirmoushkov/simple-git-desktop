@@ -55,7 +55,7 @@ The cost is memory: 276 MB working set once usable against R32's 126 MB, and up 
 - **The comparison is drawn, not composed from controls.** One control draws only the visible rows of both panes from a shared scroll position. Plain text appears first and is recolored when tokens arrive.
 - **Reads pick the faster correct route for the repository.** In-process reads avoid process starts on small repositories. On large ones the Git command line is faster: status on 100,000 paths took about 0.5 s through Git against about 7 s in-process. Long-lived Git helper processes remove process-start cost from repeated reads.
 - **Writes finish.** Network phases can be cancelled. A local write that has started runs to completion while the status row shows that it is finishing.
-- **OS-specific code stays in `Desktop/Platform`.** Git discovery, credentials and SSH agents, file watching, clipboard, opening folders and terminals, theme, and window controls each sit behind a small interface declared in Workspace.
+- **OS-specific code stays in `Desktop/Platform`.** Git discovery, credentials and SSH agents, file watching, clipboard, opening folders and terminals, theme, and window controls each sit behind a small interface declared in Workspace. Two read-only facts about the running process are plain statics in `Workspace/Platform` instead: `OsInfo.Current` (the OS family) and `PackagedApp.IsPackaged` (running as the Microsoft Store package, which the Store updates, so the app's own update check stays off there).
 
 ## What was rejected
 

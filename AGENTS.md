@@ -24,7 +24,7 @@ Licence: Apache-2.0. R32 is the earlier Windows-only WPF release, kept in `src/S
 | `tests/SimpleGit.IntegrationTests` | A console program (not a test project) with end-to-end Git checks. |
 | `tools/` | Benchmarks and QA drivers (`tools/README.md`); `tools/demo/new-demo-repository.sh` makes the README screenshot repository. |
 | `design/` | `palette.json` (colors) → `generate_palette.py`; `check_contrast.py`; `generate_icons.py` (Lucide); `icon/` (app icon masters); `lab/` (a small Avalonia mock app: `dotnet run --project design/lab -c Release -- design/lab/shots`). |
-| `packaging/` | `build.ps1` (all packages and installers), `installers/<os>.ps1`, per-OS files, Docker images, package tests. |
+| `packaging/` | `build.ps1` (all packages and installers), `installers/<os>.ps1`, per-OS files (`windows/msix/`: the Microsoft Store package), Docker images, package tests. |
 | `docs/` | `ARCHITECTURE.md` (rules), `DESIGN.md` (UI spec), `INSTALL.md`, `PACKAGING.md`, `AUTH-DESIGN.md`, `PARITY.md` (R32 behavior), `perf/` and `qa/` (historical records). |
 
 Before adding something, search for it. For example, the row view models in `Workspace/Workflow`
@@ -86,6 +86,9 @@ Which area covers what:
 | Settings, identities, repository settings | `settings` | `settings` |
 
 - `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash` or `sync`.
+- Without `--repo`, `shell` and `changes` run `Shots/New-ChangesFixture.ps1` from next to the executable; where that
+  folder is read-only (the Microsoft Store package), set `SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT` to the script's full path.
+  Every self-check prints `Package identity: <name or none>` first.
 - `--repo <path>`: `shell` reads an existing checkout with linked worktrees; `changes` writes, so it accepts only a
   checkout made by `Shots/New-ChangesFixture.ps1`. Runs with `--repo` use your Git configuration: set
   `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM=1` for them.
@@ -136,6 +139,8 @@ Architecture (details in `docs/ARCHITECTURE.md`):
 - Commands are registered in `Workspace/Commands/*Commands.cs` with a label, a tooltip and, where useful, a gesture.
   Views bind to them with `input:CommandBinder.Command`.
 - OS-specific code stays behind interfaces declared in `Workspace/Platform` and implemented in `Desktop/Platform`.
+- The Microsoft Store edition never runs the app's own update check, because the Store updates it: skip the check when
+  `PackagedApp.IsPackaged` (`Workspace/Platform`) is true.
 - Views (`.axaml`) only bind. Logic belongs in Workspace view models, which are tested in Workspace.Tests.
 
 UI and design (details in `docs/DESIGN.md`):

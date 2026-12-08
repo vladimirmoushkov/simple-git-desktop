@@ -32,6 +32,10 @@ public sealed partial class HistoryWorkflow
     private Eligibility _cherryPick = Eligibility.No("Open a repository first");
     private CherryPickPlan? _cherryPickPlan;
     private HashSet<string>? _pendingSelection;
+    // The session and the references the branch list was read for: a tab switch keeps the session, and a refresh that
+    // moved no reference and not HEAD starts no Git process for it.
+    private WorkspaceSession? _branchesSession;
+    private (long Head, long References)? _branchesStamp;
 
     /// <summary>The selector's entries: the checked-out branch first, then local and remote-tracking branches.</summary>
     public IReadOnlyList<HistoryBranch> Branches { get => _branches; private set => Set(ref _branches, value); }
@@ -140,6 +144,8 @@ public sealed partial class HistoryWorkflow
     {
         _branchesRead.Cancel();
         _missingRead.Cancel();
+        _branchesSession = null;
+        _branchesStamp = null;
         _branches = [];
         Raise(nameof(Branches));
         _shownBranch = null;
@@ -149,25 +155,44 @@ public sealed partial class HistoryWorkflow
         RaiseBranch();
     }
 
-    /// <summary>Reads the branch tips behind the page (one <c>for-each-ref</c>); a shown branch that moved is read again.</summary>
+    /// <summary>
+    /// Reads the branch tips behind the page (one <c>for-each-ref</c>), once per session (a refresh makes a new one) and
+    /// only when HEAD or a reference changed since the last read (file stamps, read on a worker). A shown branch that
+    /// moved is read again.
+    /// </summary>
     private void ReadBranches(WorkspaceSession session)
     {
+        if (ReferenceEquals(_branchesSession, session))
+            return;
+        _branchesSession = session;
+        var known = _branches.Count > 0 ? _branchesStamp : null;
         var ticket = _branchesRead.Begin();
         _ = Task.Run(async () =>
         {
             try
             {
+                var read = session.Git.ReadRepositoryStamp(session.Location);
+                var stamp = (read.Head, read.References);
+                if (stamp == known)
+                    return;
                 var tips = await session.Git.ListBranchTipsAsync(session.Location, OffUiCancellation.From(ticket.Token)).ConfigureAwait(false);
                 _ui.Post(() =>
                 {
-                    if (ticket.IsCurrent && ReferenceEquals(_owner.Session, session))
-                        ApplyBranches(session, tips);
+                    if (!ticket.IsCurrent || !ReferenceEquals(_owner.Session, session))
+                        return;
+                    _branchesStamp = stamp;
+                    ApplyBranches(session, tips);
                 });
             }
             catch (Exception ex) when (ex is OperationCanceledException or GitException or IOException or InvalidOperationException
-                                           or ObjectDisposedException)
+                                           or ObjectDisposedException or UnauthorizedAccessException)
             {
                 // The selector keeps the entries it has; the next refresh reads again.
+                _ui.Post(() =>
+                {
+                    if (ReferenceEquals(_branchesSession, session))
+                        _branchesSession = null;
+                });
             }
         }, ticket.Token);
     }

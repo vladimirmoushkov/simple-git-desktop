@@ -62,6 +62,18 @@ public sealed class AppSettings
     /// <summary>The one-time offer to speed up Git for the repositories already in the list was made (whatever the answer).</summary>
     public bool SpeedUpGitOffered { get; set; }
 
+    /// <summary>
+    /// Settings' "Check for updates": ask GitHub for the latest release at most once a day (<see cref="UpdateCheck"/>). On
+    /// unless turned off; never used by the Microsoft Store edition, which the Store updates.
+    /// </summary>
+    public bool CheckForUpdates { get; set; } = true;
+
+    /// <summary>When the update check last asked GitHub, whatever the answer: the next request waits 24 hours from it.</summary>
+    public DateTimeOffset? LastUpdateCheck { get; set; }
+
+    /// <summary>The release tag "Skip this version" was chosen for (<c>v0.35.0</c>): that release is not offered again.</summary>
+    public string? SkippedUpdate { get; set; }
+
     /// <summary>Properties written by a later version; preserved on save.</summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? Extra { get; set; }

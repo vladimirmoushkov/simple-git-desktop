@@ -84,9 +84,10 @@ Which area covers what:
 | Title bar, selectors, worktrees and the lock dialog, branches, sync and its commits card, switching with changes | `header` | `header`, `sync` |
 | Changes lists, conflicts, composer and its identity picker, Commit button, stash row, stash list and detail | `changes` (stash: `StashSelfCheck.Changes`) | `changes`, `stash`, `sync` (Commit button) |
 | History, squash, undo | `history` | `history` |
-| History of another branch, cherry-pick, its banner and the conflict tools | `history` (alone: `cherrypick`) | `cherrypick` |
+| History of another branch, cherry-pick, its banner, the conflict tools and the success notice's Show | `history` (alone: `cherrypick`) | `cherrypick` |
 | Settings, identities, repository settings | `settings` | `settings` |
 | "Speed up Git": the Clone checkbox, status-row notice buttons and the one-time offer; the Repository settings checkbox | `header`, `settings` (`SpeedUpCheck`) | `speedup` |
+| Settings' About group: Copy diagnostics, "Check for updates" and the update notice (a fake HTTP client, no network) | `settings` (`UpdatesCheck`) | `settings` (`UpdatesShots`) |
 
 - `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash`, `sync` or `speedup`;
   `--selfcheck --area cherrypick` runs only the cherry-pick checks, which `history` runs too.
@@ -147,6 +148,9 @@ Architecture (details in `docs/ARCHITECTURE.md`):
 - OS-specific code stays behind interfaces declared in `Workspace/Platform` and implemented in `Desktop/Platform`.
 - The Microsoft Store edition never runs the app's own update check, because the Store updates it: skip the check when
   `PackagedApp.IsPackaged` (`Workspace/Platform`) is true.
+- The update check (`Workspace/Settings/UpdateCheck.cs`) is the app's only network access other than Git. Its HTTP
+  client (`IHttpFetcher`) is handed over only by the desktop app's own start (`App`); tests, self-checks and renders
+  never get it and use a fake. Never add a real network call to them.
 - Views (`.axaml`) only bind. Logic belongs in Workspace view models, which are tested in Workspace.Tests.
 
 UI and design (details in `docs/DESIGN.md`):

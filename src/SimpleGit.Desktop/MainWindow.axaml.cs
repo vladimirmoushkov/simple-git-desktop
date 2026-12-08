@@ -98,7 +98,10 @@ public sealed partial class MainWindow : Window, ICommandHost
         {
             FitToScreen();
             FitAgainWhenFramed();
+            Shell.UiScale = RenderScaling;
         };
+        // The display scale, for Copy diagnostics.
+        ScalingChanged += (_, _) => Shell.UiScale = RenderScaling;
         Shell.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(ShellViewModel.ShowWelcome) && Shell.ShowWelcome)

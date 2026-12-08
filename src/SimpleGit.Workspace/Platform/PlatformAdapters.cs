@@ -53,6 +53,25 @@ public interface IClipboardService
     Task SetTextAsync(string text);
 }
 
+/// <summary>An HTTP answer: the status code and the body as text.</summary>
+public sealed record HttpTextResponse(int StatusCode, string Body);
+
+/// <summary>
+/// The app's only network access of its own (Git's traffic is Git's): one HTTPS GET of a public JSON document, for the
+/// update check (<see cref="Settings.UpdateCheck"/>). It sends the given User-Agent and Accept headers and nothing else:
+/// no cookies, no credentials, no other headers. Only the desktop app's own start hands one to the shell; tests,
+/// self-checks and renders never get one, so they never reach the network.
+/// </summary>
+public interface IHttpFetcher
+{
+    /// <summary>
+    /// GETs <paramref name="uri"/> (https only) and returns the answer, whatever its status. Throws when there is no answer
+    /// (offline, a refused connection, a TLS failure: <see cref="HttpRequestException"/>) or when
+    /// <paramref name="token"/> is cancelled, which is how the caller's time limit ends it.
+    /// </summary>
+    Task<HttpTextResponse> GetTextAsync(Uri uri, string userAgent, string accept, CancellationToken token);
+}
+
 /// <summary>A launch that could not be started (no file manager, no terminal, missing path).</summary>
 public sealed class ShellLaunchException(string message, Exception? inner = null) : Exception(message, inner);
 

@@ -2,9 +2,11 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:sg="using:SimpleGit.Desktop.Controls"
              xmlns:settings="using:SimpleGit.Workspace.Settings"
+             xmlns:input="using:SimpleGit.Desktop.Input"
              x:Class="SimpleGit.Desktop.Views.Dialogs.SettingsDialogView"
              x:DataType="settings:SettingsDialog">
-  <!-- Settings. Access keys: G Git executable, E Editor, I Default commit identity, D Edit identities, H Theme. -->
+  <!-- Settings. Access keys: G Git executable, E Editor, I Default commit identity, D Edit identities, H Theme,
+       C Copy diagnostics, U Check for updates. -->
   <StackPanel Spacing="14">
     <StackPanel>
       <Label Classes="field" Content="_Git executable" Target="{Binding #GitBox}" />
@@ -87,6 +89,31 @@
         </StackPanel>
       </Border>
       <TextBlock Classes="hint" Text="Applies at once; Cancel restores the previous theme." TextWrapping="Wrap" />
+    </StackPanel>
+
+    <!-- About: version and edition, Copy diagnostics, Check for updates (not in the Microsoft Store edition) -->
+    <StackPanel Name="AboutGroup" Spacing="8">
+      <Grid ColumnDefinitions="Auto,*">
+        <TextBlock Classes="group" Text="About" VerticalAlignment="Center" />
+        <Rectangle Grid.Column="1" Classes="hline" Margin="10,0,0,0" VerticalAlignment="Center" />
+      </Grid>
+      <StackPanel>
+        <!-- The edition trims before the version or the button do (a development build's is long). -->
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <TextBlock Name="AboutText" Text="{Binding AboutText}" VerticalAlignment="Center" />
+          <TextBlock Name="EditionText" Grid.Column="1" Classes="secondary" Margin="8,0,0,0" Text="{Binding EditionText}"
+                     VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding EditionText}" />
+          <Button Name="CopyDiagnosticsButton" Grid.Column="2" Margin="8,0,0,0" Content="_Copy diagnostics"
+                  input:CommandBinder.Command="settings.copyDiagnostics" />
+        </Grid>
+        <TextBlock Name="DiagnosticsHint" Classes="hint" Text="{Binding DiagnosticsHint}" TextWrapping="Wrap"
+                   AutomationProperties.LiveSetting="Polite" />
+      </StackPanel>
+      <StackPanel IsVisible="{Binding ShowCheckForUpdates}">
+        <CheckBox Name="CheckForUpdatesBox" Content="Check for _updates" IsChecked="{Binding CheckForUpdates}"
+                  AutomationProperties.Name="{Binding CheckForUpdatesLabel}" AutomationProperties.HelpText="{Binding CheckForUpdatesHint}" />
+        <TextBlock Name="CheckForUpdatesHint" Classes="hint check-hint" Text="{Binding CheckForUpdatesHint}" TextWrapping="Wrap" />
+      </StackPanel>
     </StackPanel>
   </StackPanel>
 </UserControl>

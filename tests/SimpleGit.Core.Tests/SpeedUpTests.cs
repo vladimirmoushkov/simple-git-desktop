@@ -22,6 +22,16 @@ public sealed class SpeedUpTests
     }
 
     [Fact]
+    public async Task The_version_line_is_the_first_line_git_version_prints()
+    {
+        var core = await TestEnvironment.CoreAsync();
+        var line = await core.ReadVersionAsync(TestContext.Current.CancellationToken);
+        Assert.Matches(@"^git version \d+\.\d+", line);
+        Assert.DoesNotContain('\n', line);
+        Assert.Equal(line, line.Trim());
+    }
+
+    [Fact]
     public async Task Read_reports_support_and_the_local_values_without_writing()
     {
         using var sandbox = new Sandbox();

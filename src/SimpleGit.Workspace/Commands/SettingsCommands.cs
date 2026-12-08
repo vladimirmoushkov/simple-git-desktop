@@ -10,6 +10,7 @@ public static class SettingsCommands
     public const string EditIdentities = "settings.identities";
     public const string GitHubAccounts = "settings.githubAccounts";
     public const string ConfigureRemote = "settings.configureRemote";
+    public const string CopyDiagnostics = "settings.copyDiagnostics";
 
     public static void Register(CommandRegistry registry)
     {
@@ -17,5 +18,7 @@ public static class SettingsCommands
         registry.Register(EditIdentities, "Edit identities…", "Edit commit identities", null, "IconUser");
         registry.Register(GitHubAccounts, "GitHub accounts…", "Sign in to GitHub accounts", null, null);
         registry.Register(ConfigureRemote, "Add remote…", "Add or edit a remote", null, null, CommandFlags.NeedsWorkspace);
+        registry.Register(CopyDiagnostics, "Copy diagnostics",
+            "Copy the app, system and Git versions for a bug report. No names, emails, repository paths or remote URLs.", null, "IconCopy");
     }
 }

@@ -62,11 +62,13 @@ public sealed class StatusViewModel : ObservableObject
     public bool IsError => _mode == StatusMode.Error;
 
     /// <summary>
-    /// Idle text: a notice ("Cancelled"); during a merge, rebase, cherry-pick or revert "{Operation}. Continue in
-    /// Terminal." (R32, PARITY §5); else the checkout path, or a prompt when nothing is open.
+    /// Idle text: a notice ("Cancelled"); during a merge, rebase or revert "{Operation}. Continue in Terminal." (R32,
+    /// PARITY §5; a cherry-pick has its banner with Continue, Skip and Abort instead); else the checkout path, or a prompt
+    /// when nothing is open.
     /// </summary>
     public string IdleText => _tracker.Notice ?? _workspace.Session switch
     {
+        { Status.Operation: Core.GitRepository.CherryPickInProgress } session => session.CheckoutPath,
         { Status.Operation: { } operation } => $"{operation}. Continue in Terminal.",
         { } session => session.CheckoutPath,
         null => "No repository is open"

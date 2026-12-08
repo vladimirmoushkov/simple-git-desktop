@@ -29,8 +29,33 @@ public sealed partial class GitRepository
         CancellationToken token = default) =>
         (await GetConfiguredAuthorAsync(repository, token).ConfigureAwait(false)).Identity;
 
+    /// <summary>
+    /// Git's configured author (<c>user.name</c>, <c>user.email</c>) with the scope each comes from. For a repository the
+    /// answer is kept while the configuration files Git reads (with their includes) and HEAD (for <c>includeIf
+    /// "onbranch:"</c>) are unchanged, when those files are known (<see cref="GitProcess.StandardAttributeFiles"/>): the
+    /// composer asks on every refresh, and the answer then costs no Git process.
+    /// </summary>
     public async Task<ConfiguredGitAuthor> GetConfiguredAuthorAsync(RepositoryLocation? repository = null,
         CancellationToken token = default)
+    {
+        GitRepositoryStamp? stamp = null;
+        if (repository != null && _git.StandardAttributeFiles() != null)
+        {
+            stamp = ReadRepositoryStamp(repository);
+            if (_authors.TryGetValue(repository.GitDirectory, out var cached) && cached.Configuration == stamp.Configuration &&
+                cached.Head == stamp.Head)
+                return cached.Author;
+        }
+        var author = await ReadConfiguredAuthorAsync(repository, token).ConfigureAwait(false);
+        if (repository != null && stamp != null)
+            _authors[repository.GitDirectory] = (stamp.Configuration, stamp.Head, author);
+        return author;
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Configuration, long Head, ConfiguredGitAuthor Author)> _authors =
+        new(StringComparer.Ordinal);
+
+    private async Task<ConfiguredGitAuthor> ReadConfiguredAuthorAsync(RepositoryLocation? repository, CancellationToken token)
     {
         string[] scope = repository == null ? ["--global"] : [];
         var result = await _git.RunAsync(repository?.CommandDirectory ?? Environment.CurrentDirectory,

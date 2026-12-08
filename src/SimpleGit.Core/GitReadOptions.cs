@@ -37,6 +37,8 @@ internal sealed class GitReadOptions
     public ReadRoute Inventory { get; set; } = ReadRoute.Auto;
     /// <summary>HEAD and its upstream for the sync ranges: in-process unless forced to <see cref="ReadRoute.Command"/>.</summary>
     public ReadRoute SyncTips { get; set; } = ReadRoute.Auto;
+    /// <summary>The stash list: in-process from the stash reflog unless forced to <see cref="ReadRoute.Command"/>.</summary>
+    public ReadRoute Stash { get; set; } = ReadRoute.Auto;
     public bool CacheUnpushed { get; set; } = true;
 
     /// <summary>

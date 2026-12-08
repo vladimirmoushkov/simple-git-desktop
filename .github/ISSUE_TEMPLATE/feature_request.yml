@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest something Simple Git Desktop should do, or do differently.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The task or the situation, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help
+      description: How you would like the app to behave. A sketch or a screenshot of another tool is welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do instead today
+      description: For example a Git command or another tool.
+  - type: input
+    id: version
+    attributes:
+      label: Version and operating system
+      placeholder: 0.33.0 on Windows 11

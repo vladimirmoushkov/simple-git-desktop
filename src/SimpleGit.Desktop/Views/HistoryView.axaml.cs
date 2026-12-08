@@ -25,6 +25,7 @@ public sealed partial class HistoryView : UserControl
     {
         Dialogs.DialogViews.Register<SquashDialog>(() => new Dialogs.SquashDialogView());
         Dialogs.DialogViews.Register<UndoCommitDialog>(() => new Dialogs.UndoCommitDialogView());
+        Dialogs.DialogViews.Register<CherryPickDialog>(() => new Dialogs.CherryPickDialogView());
     }
 
     public HistoryView()
@@ -51,6 +52,14 @@ public sealed partial class HistoryView : UserControl
 
     private void RefreshMenuHeaders(MenuFlyout menu)
     {
+        // History of another branch: the cherry-pick leads (with its separator); undo and squash, which edit the checked-out
+        // branch, leave the menu with theirs. The flyout's data context is the row, so this is set here, not bound.
+        var separators = menu.Items.OfType<Separator>().ToArray();
+        if (separators.Length >= 2)
+        {
+            separators[0].IsVisible = _workflow?.IsOtherBranch == true;
+            separators[^1].IsVisible = _workflow?.IsOtherBranch != true;
+        }
         if (Input.CommandBinder.Resolve(this) is not { } registry)
             return;
         foreach (var item in menu.Items.OfType<MenuItem>())

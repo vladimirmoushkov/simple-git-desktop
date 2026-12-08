@@ -1,0 +1,87 @@
+<Project>
+  <!--
+    Avalonia's XAML compiler rewrites the compiled assembly (with Mono.Cecil), and the debug directory it writes records
+    the PDB's full path under obj (<checkout>\src\SimpleGit.Desktop\obj\Release\net10.0\SimpleGit.Desktop.pdb),
+    although the C# compiler had mapped it to /_/src/SimpleGit.Desktop/obj/Release/net10.0/SimpleGit.Desktop.pdb. When paths are mapped (Directory.Build.props),
+    this target maps that path the way the compiler does: the first top-level SourceRoot it starts with is replaced by
+    the root's MappedPath, and backslashes become slashes.
+  -->
+  <UsingTask TaskName="SimpleGitMapPdbPath" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Assembly ParameterType="System.String" Required="true" />
+      <SourceRoots ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Text" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        byte[] image = File.ReadAllBytes(Assembly);
+        Func<int, int> I32 = at => at >= 0 && at + 4 <= image.Length ? BitConverter.ToInt32(image, at) : -1;
+        Func<int, int> U16 = at => at >= 0 && at + 2 <= image.Length ? BitConverter.ToUInt16(image, at) : -1;
+        int pe = I32(0x3C);
+        if (U16(0) != 0x5A4D || I32(pe) != 0x00004550)
+        {
+            Log.LogWarning("{0} is not a PE file; its PDB path was not mapped.", Assembly);
+            return true;
+        }
+        int sections = U16(pe + 6), optional = pe + 24, sectionTable = optional + U16(pe + 20);
+        int directories = optional + (U16(optional) == 0x20B ? 112 : 96);
+        int debugRva = I32(directories + 6 * 8), debugSize = I32(directories + 6 * 8 + 4);
+        Func<int, int> FileOffset = rva =>
+        {
+            for (int s = 0; s < sections; s++)
+            {
+                int header = sectionTable + s * 40, start = I32(header + 12), length = Math.Max(I32(header + 8), I32(header + 16));
+                if (rva >= start && rva < start + length)
+                    return rva - start + I32(header + 20);
+            }
+            return -1;
+        };
+        int table = debugRva > 0 ? FileOffset(debugRva) : -1;
+        for (int entry = table; table >= 0 && entry + 28 <= table + debugSize; entry += 28)
+        {
+            int size = I32(entry + 16), data = I32(entry + 24);
+            // A CodeView entry (type 2): "RSDS", the PDB ID (16 bytes), its age (4 bytes), then the path, NUL-terminated.
+            if (I32(entry + 12) != 2 || size < 25 || I32(data) != 0x53445352 || data + size > image.Length)
+                continue;
+            int pathStart = data + 24, room = size - 24;
+            int pathLength = Array.IndexOf(image, (byte)0, pathStart, room) - pathStart;
+            if (pathLength < 0)
+                pathLength = room;
+            string recorded = Encoding.UTF8.GetString(image, pathStart, pathLength);
+            foreach (var root in SourceRoots)
+            {
+                string from = root.ItemSpec, to = root.GetMetadata("MappedPath");
+                if (to.Length == 0 || !recorded.StartsWith(from, StringComparison.Ordinal))
+                    continue;
+                string mapped = to + recorded.Substring(from.Length);
+                if (to.IndexOf('/') >= 0 && to.IndexOf('\\') < 0)
+                    mapped = mapped.Replace('\\', '/');
+                byte[] bytes = Encoding.UTF8.GetBytes(mapped);
+                if (bytes.Length >= room)
+                {
+                    Log.LogWarning("{0}: the mapped PDB path {1} is longer than {2}; it was not mapped.", Assembly, mapped, recorded);
+                    return true;
+                }
+                Array.Clear(image, pathStart, room);
+                Buffer.BlockCopy(bytes, 0, image, pathStart, bytes.Length);
+                File.WriteAllBytes(Assembly, image);
+                Log.LogMessage(MessageImportance.Normal, "{0}: PDB path {1} mapped to {2}", Assembly, recorded, mapped);
+                return true;
+            }
+        }
+]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="SimpleGitMapPdbPath" AfterTargets="CompileAvaloniaXaml"
+          Condition="'$(DeterministicSourcePaths)' == 'true' and Exists('@(IntermediateAssembly)')">
+    <ItemGroup>
+      <_SimpleGitSourceRoot Include="@(SourceRoot)" Condition="'%(SourceRoot.NestedRoot)' == '' and '%(SourceRoot.MappedPath)' != ''" />
+    </ItemGroup>
+    <SimpleGitMapPdbPath Assembly="%(IntermediateAssembly.FullPath)" SourceRoots="@(_SimpleGitSourceRoot)"
+                         Condition="'@(_SimpleGitSourceRoot)' != ''" />
+  </Target>
+</Project>

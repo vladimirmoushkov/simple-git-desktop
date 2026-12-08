@@ -34,6 +34,13 @@ deterministic. A second win-x64 build of the same commit, an hour later, gave by
 files (executable, composite image and assemblies included); only README.txt differed, because the tree then had
 uncommitted changes and the README says so. A byte-identical archive from a clean tree is expected but was not shown.
 
+**Paths.** Every `dotnet publish` (and every build on GitHub Actions) is a `ContinuousIntegrationBuild`
+(`Directory.Build.props`), so the compiler records source and symbol paths as `/_/…` rather than the checkout's folder.
+Avalonia's XAML compiler rewrites `SimpleGit.Desktop.dll` afterwards and wrote the symbol file's full path back into its
+debug directory (0.33.0 has `C:\…\obj\SimpleGit.Desktop\release_win-x64\SimpleGit.Desktop.pdb` in it); a target in
+`Directory.Build.targets` maps that path the same way. Framework and package binaries keep the paths their own builds
+recorded (for example `D:\a\_work\1\s\…\obj\…` in the .NET runtime's native files).
+
 **Name of the executable.** The assembly stays `SimpleGit.Desktop`: XAML and C# address resources as
 `avares://SimpleGit.Desktop/...`, so renaming the assembly would change application code. Only the apphost is
 renamed, after publishing; it finds `SimpleGit.Desktop.dll` by the name embedded in it. The bench scripts in

@@ -1,0 +1,119 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:input="using:SimpleGit.Desktop.Input"
+             xmlns:wf="using:SimpleGit.Workspace.Workflow"
+             x:Class="SimpleGit.Desktop.Views.SubmoduleDetailView"
+             x:DataType="wf:SubmoduleDetail"
+             Background="{DynamicResource SgSurfaceBg}">
+  <!-- A submodule in the comparison area (docs/DESIGN.md "Submodules"): instead of Git's "Subproject commit" lines, the
+       recorded and the checked-out commit with their subjects, the commits between them, the changes inside, and the
+       actions. Owner: changes feature. -->
+  <UserControl.Styles>
+    <Style Selector="TextBlock.label">
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Foreground" Value="{DynamicResource SgTextMuted}" />
+    </Style>
+    <Style Selector="Border.commits">
+      <Setter Property="BorderBrush" Value="{DynamicResource SgLine}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="ClipToBounds" Value="True" />
+    </Style>
+    <!-- A commit others cannot fetch, or commits a checkout would leave behind: the warning's amber edge -->
+    <Style Selector="Border.warning">
+      <Setter Property="Background" Value="{DynamicResource SgWarningSoft}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource SgWarningLine}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="12,8" />
+    </Style>
+  </UserControl.Styles>
+
+  <DockPanel>
+    <!-- Header, 40 px like a comparison's: the name, its folder, "submodule", and the two commits -->
+    <Grid DockPanel.Dock="Top" Height="40" Margin="14,0,14,0" ColumnDefinitions="Auto,Auto,Auto,*">
+      <TextBlock Name="Title" Text="{Binding Name}" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+      <TextBlock Grid.Column="1" Classes="muted" Text="submodule" Margin="8,0,0,0" VerticalAlignment="Center"
+                 IsVisible="{Binding Name, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      <TextBlock Name="Range" Grid.Column="2" Text="{Binding RangeText}" IsVisible="{Binding HasRange}" Margin="14,0,0,0"
+                 FontFamily="{DynamicResource SgMonoFont}" FontSize="12" Foreground="{DynamicResource SgTextMuted}" VerticalAlignment="Center" />
+    </Grid>
+    <Rectangle DockPanel.Dock="Top" Classes="hline" />
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+      <StackPanel Name="Body" Margin="16" Spacing="12" MaxWidth="760" HorizontalAlignment="Left">
+        <TextBlock Name="Subtitle" Classes="secondary" Text="{Binding Subtitle}" TextWrapping="Wrap"
+                   IsVisible="{Binding Subtitle, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+        <TextBlock Name="Summary" Text="{Binding Summary}" TextWrapping="Wrap"
+                   IsVisible="{Binding Summary, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+        <TextBlock Name="Loading" Classes="secondary" Text="{Binding LoadingText}" IsVisible="{Binding IsLoading}" />
+
+        <!-- The two commits: label, short ID, subject, then author and age -->
+        <Grid Name="Endpoints" ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto" IsVisible="{Binding HasFrom}">
+          <TextBlock Classes="label" Text="{Binding From.Label, FallbackValue=''}" Margin="0,2,16,0" />
+          <StackPanel Grid.Column="1" Spacing="2" AutomationProperties.Name="{Binding From.AccessibleName, FallbackValue=''}">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <TextBlock Text="{Binding From.ShortId, FallbackValue=''}" FontFamily="{DynamicResource SgMonoFont}" FontSize="12" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding From.Subject, FallbackValue=''}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            </StackPanel>
+            <TextBlock Classes="caption" Text="{Binding From.Meta, FallbackValue=''}" />
+          </StackPanel>
+          <TextBlock Grid.Row="1" Classes="label" Text="{Binding To.Label, FallbackValue=''}" Margin="0,10,16,0" IsVisible="{Binding HasTo}" />
+          <StackPanel Grid.Row="1" Grid.Column="1" Spacing="2" Margin="0,8,0,0" IsVisible="{Binding HasTo}"
+                      AutomationProperties.Name="{Binding To.AccessibleName, FallbackValue=''}">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <TextBlock Text="{Binding To.ShortId, FallbackValue=''}" FontFamily="{DynamicResource SgMonoFont}" FontSize="12" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding To.Subject, FallbackValue=''}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            </StackPanel>
+            <TextBlock Classes="caption" Text="{Binding To.Meta, FallbackValue=''}" />
+          </StackPanel>
+        </Grid>
+
+        <!-- The commits between them -->
+        <StackPanel Spacing="8" IsVisible="{Binding HasDistance}">
+          <TextBlock Name="Distance" Classes="secondary" Text="{Binding DistanceText}" TextWrapping="Wrap" />
+          <Border Classes="commits" IsVisible="{Binding HasCommits}">
+            <ItemsControl Name="Commits" ItemsSource="{Binding Commits}" AutomationProperties.Name="Commits">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="wf:CommitItem">
+                  <Border BorderBrush="{DynamicResource SgLine}" BorderThickness="0,0,0,1" Padding="12,7" ToolTip.Tip="{Binding Tooltip}"
+                          AutomationProperties.Name="{Binding AccessibleName}">
+                    <StackPanel Spacing="2">
+                      <TextBlock Text="{Binding Subject}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Classes="caption" Text="{Binding Meta}" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+          <TextBlock Classes="caption" Text="{Binding MoreText}" IsVisible="{Binding HasMore}" Margin="12,0,0,0" />
+        </StackPanel>
+
+        <TextBlock Name="Inside" Text="{Binding InsideText}" IsVisible="{Binding HasInside}" TextWrapping="Wrap" />
+
+        <Border Name="Warning" Classes="warning" IsVisible="{Binding HasWarning}">
+          <Grid ColumnDefinitions="Auto,*">
+            <sg:Icon Data="{StaticResource IconWarning}" Size="14" Foreground="{DynamicResource SgWarning}" VerticalAlignment="Top" Margin="0,2,8,0" />
+            <TextBlock Grid.Column="1" Text="{Binding Warning}" TextWrapping="Wrap" />
+          </Grid>
+        </Border>
+
+        <!-- Actions: the primary one first (Stage the new pointer in Changes, Open in the list, Initialize) -->
+        <WrapPanel Name="Actions" Orientation="Horizontal" ItemSpacing="8" LineSpacing="8">
+          <Button Name="InitializeButton" Classes="primary" IsVisible="{Binding ShowInitialize}" input:CommandBinder.Command="submodules.initialize">
+            <TextBlock Text="Initialize" />
+          </Button>
+          <Button Name="StagePointerButton" Classes.primary="{Binding StagePointerIsPrimary}" IsVisible="{Binding ShowStagePointer}"
+                  input:CommandBinder.Command="submodules.stagePointer" Content="Stage the new pointer" />
+          <Button Name="OpenButton" Classes.primary="{Binding OpenIsPrimary}" IsVisible="{Binding ShowOpen}"
+                  input:CommandBinder.Command="submodules.open" Content="{Binding Name, StringFormat='Open {0}'}" />
+          <Button Name="PullLatestButton" IsVisible="{Binding ShowPullLatest}" input:CommandBinder.Command="submodules.pullLatest"
+                  Content="{Binding PullLatestText}" />
+          <Button Name="CheckOutRecordedButton" IsVisible="{Binding ShowCheckOutRecorded}" input:CommandBinder.Command="submodules.checkOutRecorded"
+                  Content="{Binding CheckOutRecordedText}" />
+        </WrapPanel>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</UserControl>

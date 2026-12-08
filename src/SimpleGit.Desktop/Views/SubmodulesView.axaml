@@ -1,0 +1,88 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:input="using:SimpleGit.Desktop.Input"
+             xmlns:wf="using:SimpleGit.Workspace.Workflow"
+             x:Class="SimpleGit.Desktop.Views.SubmodulesView"
+             x:DataType="wf:SubmodulesWorkflow">
+  <!-- The Submodules list inside the Changes tab (docs/DESIGN.md "Sidebar"): Back, the count, Update all and a menu; then
+       one 44 px row per submodule, those that need attention first. The selected row's detail fills the comparison area.
+       Esc, Backspace or Alt+Left go back to Changes; Enter opens the submodule. Owner: changes feature. -->
+  <UserControl.Styles>
+    <Style Selector="ListBox#SubmoduleList ListBoxItem" x:DataType="wf:SubmoduleItem">
+      <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+      <Setter Property="ToolTip.Tip" Value="{Binding Tooltip}" />
+    </Style>
+    <!-- The state tag: amber (the Modified letter's color) when it needs attention, the accent when not initialized -->
+    <Style Selector="Border.tag.attention">
+      <Setter Property="BorderBrush" Value="{DynamicResource SgStatusModified}" />
+    </Style>
+    <Style Selector="Border.tag.attention > TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource SgStatusModified}" />
+    </Style>
+    <Style Selector="Border.tag.uninitialized">
+      <Setter Property="BorderBrush" Value="{DynamicResource SgAccent}" />
+    </Style>
+    <Style Selector="Border.tag.uninitialized > TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource SgAccent}" />
+    </Style>
+    <!-- Initialize in an uninitialized row's caption line: a link-like quiet button in the accent -->
+    <Style Selector="Button.inline-link">
+      <Setter Property="Height" Value="18" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="Padding" Value="4,0" />
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="Foreground" Value="{DynamicResource SgAccent}" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+  </UserControl.Styles>
+
+  <UserControl.DataTemplates>
+    <!-- Row, 44 px: the name (and its folder, muted) with the state tag at the right; under it the branch or "detached",
+         the checked-out commit and the recorded one -->
+    <DataTemplate DataType="wf:SubmoduleItem">
+      <Grid Height="44" Background="Transparent" ColumnDefinitions="*,Auto">
+        <StackPanel VerticalAlignment="Center" Spacing="2">
+          <sg:PathLabel Path="{Binding Path}" />
+          <StackPanel Orientation="Horizontal" Spacing="0">
+            <TextBlock Classes="caption" Text="{Binding DetailText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+            <TextBlock Classes="caption" Text="  ·  " IsVisible="{Binding IsNotInitialized}" VerticalAlignment="Center" />
+            <Button Classes="inline-link" IsVisible="{Binding IsNotInitialized}" Content="Initialize" CommandParameter="{Binding}"
+                    input:CommandBinder.Command="submodules.initialize" VerticalAlignment="Center" />
+          </StackPanel>
+        </StackPanel>
+        <Border Grid.Column="1" Classes="tag" Classes.attention="{Binding IsAttention}" Classes.uninitialized="{Binding IsNotInitialized}"
+                Margin="8,0,2,0" VerticalAlignment="Top" HorizontalAlignment="Right" ToolTip.Tip="{Binding Tooltip}">
+          <TextBlock Text="{Binding StateText}" />
+        </Border>
+      </Grid>
+    </DataTemplate>
+  </UserControl.DataTemplates>
+
+  <DockPanel>
+    <Grid DockPanel.Dock="Top" Height="36" ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto" Margin="6,0,6,0">
+      <Button Name="BackButton" Classes="icon" VerticalAlignment="Center" Command="{Binding BackCommand}"
+              ToolTip.Tip="Back to Changes" AutomationProperties.Name="Back to Changes">
+        <sg:Icon Data="{StaticResource IconChevronLeft}" Size="15" />
+      </Button>
+      <TextBlock Grid.Column="1" Text="Submodules" FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0,0,0" />
+      <Border Grid.Column="2" Classes="badge" Margin="6,0,0,0"><TextBlock Text="{Binding Count}" /></Border>
+      <Button Name="UpdateAllButton" Grid.Column="4" VerticalAlignment="Center" Content="Update all" Margin="0,0,2,0"
+              input:CommandBinder.Command="submodules.updateAll" />
+      <Button Name="SubmoduleMenuButton" Grid.Column="5" Classes="icon" VerticalAlignment="Center" ToolTip.Tip="More submodule actions"
+              AutomationProperties.Name="More submodule actions">
+        <sg:Icon Data="{StaticResource IconMore}" Size="15" />
+        <Button.Flyout>
+          <MenuFlyout Placement="BottomEdgeAlignedRight">
+            <MenuItem input:CommandBinder.Command="submodules.initializeAll" />
+            <MenuItem input:CommandBinder.Command="submodules.syncUrl" />
+          </MenuFlyout>
+        </Button.Flyout>
+      </Button>
+    </Grid>
+    <Rectangle DockPanel.Dock="Top" Classes="hline" />
+    <ListBox Name="SubmoduleList" ItemsSource="{Binding Items}" SelectedItem="{Binding ListSelection, Mode=TwoWay}"
+             SelectionMode="Single" AutomationProperties.Name="Submodules" />
+  </DockPanel>
+</UserControl>

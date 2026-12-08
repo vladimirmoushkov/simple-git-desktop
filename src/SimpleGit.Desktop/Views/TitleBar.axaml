@@ -14,11 +14,15 @@
     <Button Name="RepositoryChip" Classes="chip" Margin="8,0,7,0" VerticalAlignment="Center" HorizontalAlignment="Stretch"
             ToolTip.Tip="{Binding RepositoryTooltip}" AutomationProperties.Name="Repository"
             AutomationProperties.HelpText="{Binding RepositoryText}" IsEnabled="{Binding CanSwitch}">
-      <Grid ColumnDefinitions="Auto,*,Auto">
+      <Grid ColumnDefinitions="Auto,Auto,*,Auto">
         <sg:Icon Data="{StaticResource IconRepository}" Foreground="{DynamicResource SgSelectorMuted}" Margin="0,0,8,0" />
-        <sg:MiddleTrimmedText Name="RepositoryName" Grid.Column="1" Text="{Binding RepositoryText}" FontWeight="SemiBold"
+        <!-- An open submodule: its superproject first, muted ("platform ›"), then its own name -->
+        <TextBlock Name="RepositoryParent" Grid.Column="1" Text="{Binding RepositoryParentText}" IsVisible="{Binding HasRepositoryParent}"
+                   Foreground="{DynamicResource SgSelectorMuted}" FontWeight="Medium" Margin="0,0,6,0" VerticalAlignment="Center"
+                   MaxWidth="160" TextTrimming="CharacterEllipsis" />
+        <sg:MiddleTrimmedText Name="RepositoryName" Grid.Column="2" Text="{Binding RepositoryText}" FontWeight="SemiBold"
                                VerticalAlignment="Center" />
-        <sg:Icon Grid.Column="2" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
+        <sg:Icon Grid.Column="3" Data="{StaticResource IconChevronDown}" Size="14" Foreground="{DynamicResource SgSelectorMuted}" Margin="6,0,0,0" />
       </Grid>
     </Button>
 

@@ -12,6 +12,13 @@
     <Style Selector="ListBox.selector ListBoxItem" x:DataType="sel:SelectorItem">
       <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
     </Style>
+    <!-- A submodule under its superproject in the repository flyout: indented one step (20 px) -->
+    <Style Selector="Grid.selector-row">
+      <Setter Property="Margin" Value="0,5,0,6" />
+    </Style>
+    <Style Selector="Grid.selector-row.nested">
+      <Setter Property="Margin" Value="20,5,0,6" />
+    </Style>
   </UserControl.Styles>
   <DockPanel>
     <TextBox Name="FilterBox" DockPanel.Dock="Top" Margin="8,8,8,6" Text="{Binding Filter}"
@@ -45,7 +52,7 @@
                ScrollViewer.HorizontalScrollBarVisibility="Disabled" Classes="selector">
         <ListBox.ItemTemplate>
           <DataTemplate x:DataType="sel:SelectorItem">
-            <Grid ColumnDefinitions="*,Auto" Margin="0,5,0,6" ToolTip.Tip="{Binding Tooltip}">
+            <Grid Classes="selector-row" ColumnDefinitions="*,Auto" ToolTip.Tip="{Binding Tooltip}" Classes.nested="{Binding IsNested}">
               <StackPanel Spacing="2">
                 <!-- Title, detail and tags share the width the row actions leave: the longest text trims first, so a
                      long name never runs under the actions when they appear on hover. -->

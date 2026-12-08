@@ -36,6 +36,8 @@
       <views:ComparisonPane Name="HistoryComparison" IsVisible="False" />
       <!-- The open stash's file (the stash pane replaces the Changes lists inside the Changes tab) -->
       <views:ComparisonPane Name="StashComparison" IsVisible="False" />
+      <!-- A submodule (a selected submodule row, or a row of the Submodules list): its commits instead of a diff -->
+      <views:SubmoduleDetailView Name="SubmoduleDetail" IsVisible="False" />
     </Panel>
 
     <views:WelcomeView Name="Welcome" Grid.Row="2" Grid.RowSpan="2" Grid.ColumnSpan="3" IsVisible="{Binding ShowWelcome}" />

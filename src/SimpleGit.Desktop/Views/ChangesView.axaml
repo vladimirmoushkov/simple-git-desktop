@@ -46,12 +46,18 @@
         <Border Grid.Column="1" Classes="tag conflict" Margin="6,0,0,0" IsVisible="{Binding IsConflict}">
           <TextBlock Text="Conflict" />
         </Border>
-        <!-- A submodule with modified or untracked files in its own checkout (read after the status). -->
-        <Border Grid.Column="1" Classes="tag" Margin="6,0,0,0" IsVisible="{Binding ChangedInside}">
-          <TextBlock Text="{x:Static wf:FileItem.ChangedInsideCaption}" />
+        <!-- A submodule: "moved" (a new commit checked out), "2 changed inside" (read after the status), or both. -->
+        <Border Grid.Column="1" Classes="tag" Margin="6,0,0,0" IsVisible="{Binding HasSubmoduleTag}">
+          <TextBlock Text="{Binding SubmoduleTag}" />
         </Border>
         <Button Grid.Column="2" Classes="icon small row-actions" Margin="4,0,0,0" Focusable="False" CommandParameter="{Binding}"
-                input:CommandBinder.Command="changes.stageFile" AutomationProperties.Name="{Binding StageActionName}">
+                IsVisible="{Binding CanStage}" input:CommandBinder.Command="changes.stageFile" AutomationProperties.Name="{Binding StageActionName}">
+          <sg:Icon Data="{StaticResource IconPlus}" Size="14" />
+        </Button>
+        <!-- A submodule changed only inside: Git has nothing to stage here, and the button says why -->
+        <Button Grid.Column="2" Classes="icon small row-actions" Margin="4,0,0,0" Focusable="False" IsEnabled="False"
+                IsVisible="{Binding !CanStage}" ToolTip.Tip="{Binding StageBlockedReason}" ToolTip.ShowOnDisabled="True"
+                AutomationProperties.Name="{Binding StageActionName}" AutomationProperties.HelpText="{Binding StageBlockedReason}">
           <sg:Icon Data="{StaticResource IconPlus}" Size="14" />
         </Button>
         <TextBlock Grid.Column="3" Text="{Binding Letter}" Classes="status" Margin="4,0,2,0"
@@ -64,7 +70,12 @@
 
     <DataTemplate x:Key="StagedRow" x:DataType="wf:FileItem">
       <Grid ColumnDefinitions="*,Auto,Auto" Height="24">
-        <sg:PathLabel Path="{Binding Path}" VerticalAlignment="Center" />
+        <Grid ColumnDefinitions="*,Auto">
+          <sg:PathLabel Path="{Binding Path}" VerticalAlignment="Center" />
+          <Border Grid.Column="1" Classes="tag" Margin="6,0,0,0" IsVisible="{Binding HasSubmoduleTag}">
+            <TextBlock Text="{Binding SubmoduleTag}" />
+          </Border>
+        </Grid>
         <Button Grid.Column="1" Classes="icon small row-actions" Margin="4,0,0,0" Focusable="False" CommandParameter="{Binding}"
                 input:CommandBinder.Command="changes.unstageFile" AutomationProperties.Name="{Binding StageActionName}">
           <sg:Icon Data="{StaticResource IconMinus}" Size="14" />

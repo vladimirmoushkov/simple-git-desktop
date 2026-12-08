@@ -118,7 +118,9 @@ Which area covers what:
     ignored and the real settings are used);
   - `GIT_CONFIG_GLOBAL` to a temporary file;
   - `GIT_CONFIG_NOSYSTEM=1`.
-- Every mode still writes `SimpleGitDesktop/git-locations-v1.json` under the local application-data folder (`%LOCALAPPDATA%` on Windows, `~/.local/share` on Linux).
+- `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` also moves the Git-locations cache (`git-locations-v1.json`) next to that settings
+  file. Without it, which includes the tests and the headless modes, the cache is `SimpleGitDesktop/git-locations-v1.json`
+  under the local application-data folder (`%LOCALAPPDATA%` on Windows, `~/.local/share` on Linux).
 - Use disposable repositories, never a real checkout, for anything that writes. Use fictional names and `example.com`
   addresses in test data: no real people, paths, remote URLs or private project names.
 - Never change the global Git config, credentials, SSH keys or known_hosts.

@@ -5,6 +5,7 @@
 ### Fixed
 
 - The packages no longer record the folder they were built in: `SimpleGit.Desktop.dll` named its debug symbols by their full path on the build machine.
+- With `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` set, the cache of where Git keeps its configuration files is kept next to that settings file instead of in the local application-data folder.
 
 ## 0.33.0 — 2026-12-07
 

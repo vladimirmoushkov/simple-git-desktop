@@ -9,6 +9,7 @@ namespace SimpleGit.Workspace.Settings;
 /// </summary>
 public sealed record SettingsLocation(string File, string? R32Import = null, string? PreReleaseImport = null)
 {
+    /// <summary>Moves the settings file; Core then keeps its Git-locations cache next to it (<c>GitLocationResolver.CachePath</c>).</summary>
     public const string OverrideVariable = "SIMPLE_GIT_DESKTOP_SETTINGS_PATH";
 
     /// <summary>The settings folder on every OS; it holds <see cref="FileName"/>.</summary>

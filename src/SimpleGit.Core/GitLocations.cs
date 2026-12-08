@@ -57,7 +57,8 @@ internal sealed record GitLocations(string? AttributesSystem, string? Attributes
 /// Resolves <see cref="GitLocations"/> without blocking reads: until the answer is known the native
 /// paths decline (Git's command line answers instead). Git for Windows' layout is known without a
 /// process and confirmed in the background; elsewhere the answer of an earlier run is reused from a
-/// small cache file keyed by the executable, HOME and XDG_CONFIG_HOME, and confirmed in the background.
+/// small cache file keyed by the executable, HOME and XDG_CONFIG_HOME, and confirmed in the background
+/// (<see cref="CachePath(Func{string, string?})"/> says where the file is).
 /// </summary>
 internal sealed class GitLocationResolver(string executable, IReadOnlyDictionary<string, string>? environment,
     Func<string, IReadOnlyList<string>, CancellationToken, Task<string?>> runGit)
@@ -142,9 +143,27 @@ internal sealed class GitLocationResolver(string executable, IReadOnlyDictionary
             Variable("HOME"), Variable("XDG_CONFIG_HOME"), Variable("PREFIX"));
     }
 
-    private static string CachePath() => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify) is { Length: > 0 } data
-            ? data : Path.GetTempPath(), "SimpleGitDesktop", "git-locations-v1.json");
+    /// <summary>The variable that moves the settings file (Workspace's <c>SettingsLocation.OverrideVariable</c>).</summary>
+    internal const string SettingsPathVariable = "SIMPLE_GIT_DESKTOP_SETTINGS_PATH";
+
+    internal const string CacheFileName = "git-locations-v1.json";
+
+    /// <summary>
+    /// Next to the settings file when <c>SIMPLE_GIT_DESKTOP_SETTINGS_PATH</c> names one (fully qualified, as for the
+    /// settings), so an isolated run writes nothing under the user's application data; otherwise
+    /// <c>SimpleGitDesktop</c> under the local application-data folder.
+    /// </summary>
+    internal static string CachePath(Func<string, string?> variable)
+    {
+        if (variable(SettingsPathVariable) is { } settings && !string.IsNullOrWhiteSpace(settings) &&
+            Path.IsPathFullyQualified(settings) && Path.GetDirectoryName(settings) is { Length: > 0 } folder)
+            return Path.Combine(folder, CacheFileName);
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify) is { Length: > 0 } data
+                ? data : Path.GetTempPath(), "SimpleGitDesktop", CacheFileName);
+    }
+
+    private string CachePath() => CachePath(Variable);
 
     private GitLocations? ReadCache()
     {

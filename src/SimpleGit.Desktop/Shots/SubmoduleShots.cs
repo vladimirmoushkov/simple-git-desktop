@@ -100,7 +100,7 @@ internal static class SubmoduleShots
         SelectRow(window, "libs/api");
         Pump(() => list.Detail.HasInside && list.Detail.HasFrom, 20_000);
         Pump(() => false, 200);
-        var button = StageButtons(window, "libs/api").FirstOrDefault(item => item.IsVisible && !item.IsEnabled);
+        var button = StageButtons(window, "libs/api").FirstOrDefault(item => item.Parent is Panel { IsVisible: true } && !item.IsEnabled);
         if (button != null)
         {
             ToolTip.SetPlacement(button, PlacementMode.BottomEdgeAlignedLeft);
@@ -280,7 +280,7 @@ internal static class SubmoduleShots
         Expect("the up-to-date submodules are not rows", !changes.Unstaged.Any(item => item.Path is "libs/infra" or "docs/handbook" or "tools/lint"));
         Expect("its stage button is disabled with the reason", api != null && !commands[ChangesCommands.StageFile].CanExecute(api) &&
             StageButtons(window, "libs/api") is var buttons && (buttons.Count == 0 ||
-                buttons.Any(button => !button.IsEnabled && button.IsVisible && ToolTip.GetTip(button) as string == api.StageBlockedReason)));
+                buttons.Any(button => !button.IsEnabled && button.Parent is Panel { IsVisible: true } && ToolTip.GetTip(button) as string == api.StageBlockedReason)));
         // Selected alone, "Stage selected" is disabled with the reason; Space says why in the status row and writes nothing.
         var reads = list.DetailReads;
         changes.Select(api);

@@ -213,6 +213,9 @@ internal static class HeaderSelfCheck
         // The sync button's commits card, on its own fixture with a bare remote (Shots/SyncCardCheck.cs).
         _failures += SyncCardCheck.Run(window, fixture.Main);
 
+        // Speed up Git: the Clone checkbox, notice buttons in the status row, the one-time offer (Shots/SpeedUpCheck.cs).
+        SpeedUpCheck.Header(window, fixture, Check);
+
         // Close while a write that must finish runs: refused now, closes itself afterwards (inconsistency 20).
         var guard = title.Actions!.CloseGuard;
         var push = shell.Operations.Start("Pushing main…", OperationOptions.UncancellableWrite);

@@ -115,6 +115,8 @@ public sealed class ShellViewModel : ObservableObject
     private async Task StartAfterSettingsAsync(bool openRecent)
     {
         await _settingsLoaded.ConfigureAwait(true);
+        // The list as loaded, before this start's open adds its checkout: what the one-time speed-up offer counts.
+        var listed = Settings.Current.Recent.ToArray();
         Platform.Theme.Preference = Settings.Current.Theme;
         if (Settings.Problem is { } problem)
             Operations.ReportError(new OperationError(problem.Message, problem.PreservedPath is { } preserved
@@ -130,6 +132,7 @@ public sealed class ShellViewModel : ObservableObject
         }
         _starting = false;
         RaiseShellState();
+        _ = SettingsFeature.SpeedUp.OfferOnceAsync(listed);
     }
 
     /// <summary>Remembers window placement and sidebar width (written atomically off the UI thread).</summary>

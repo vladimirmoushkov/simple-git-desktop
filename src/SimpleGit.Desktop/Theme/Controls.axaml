@@ -526,6 +526,10 @@
     <Setter Property="Foreground" Value="{DynamicResource SgTextSubtle}" />
     <Setter Property="Margin" Value="0,4,0,0" />
   </Style>
+  <!-- A hint under a checkbox starts where the checkbox's text starts (20 px box, 8 px gap) -->
+  <Style Selector="TextBlock.hint.check-hint">
+    <Setter Property="Margin" Value="28,0,0,0" />
+  </Style>
 
   <!-- Dialog surface and its action row -->
   <Style Selector="Border.dialog">

@@ -15,7 +15,8 @@ namespace SimpleGit.Desktop.Shots;
 /// fixtures; shell and changes use <c>--repo</c> or, without it, a disposable fixture made by
 /// <c>Shots/New-ChangesFixture.ps1</c> under %TEMP% with a private global Git configuration (removed afterwards).
 /// <c>--shots &lt;dir&gt; --area sync</c> renders only the sync button's commits card and the Commit button's label on
-/// their own fixture (<see cref="SyncFixture"/>); the shell renders include them.
+/// their own fixture (<see cref="SyncFixture"/>); the shell renders include them. <c>--shots &lt;dir&gt; --area speedup</c>
+/// renders "Speed up Git" (<see cref="SpeedUpShots"/>).
 /// Nothing is shown on the desktop.
 /// </summary>
 internal static class AreaRunner
@@ -32,6 +33,8 @@ internal static class AreaRunner
         // Shots only: the stash states on their own disposable fixture (the changes and header checks cover stashes).
         "stash" => StashShots.Run(directory),
         "sync" => SyncShots.Run(directory),
+        // Shots only: "Speed up Git" (status-row notices, the Clone checkbox, Repository settings) on the header fixture.
+        "speedup" => SpeedUpShots.Run(directory),
         var unknown => Unknown(unknown)
     };
 

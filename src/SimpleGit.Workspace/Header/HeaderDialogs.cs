@@ -1,5 +1,6 @@
 using SimpleGit.Core;
 using SimpleGit.Workspace.Dialogs;
+using SimpleGit.Workspace.Platform;
 using SimpleGit.Workspace.Settings;
 
 namespace SimpleGit.Workspace.Header;
@@ -40,7 +41,8 @@ public interface IAuthenticationChoice
 /// <summary>
 /// "Clone repository": URL, destination folder (suggested from the URL), the authentication slot, then the clone
 /// itself runs inside the dialog with its progress and Cancel (Esc or the Cancel button stop Git and remove the
-/// partly cloned folder). <see cref="Run"/> is the clone; it reports through the operation tracker as well.
+/// partly cloned folder). <see cref="Run"/> is the clone; it reports through the operation tracker as well. Last, "Speed up
+/// Git for this repository", ticked unless the user's last answer was no.
 /// </summary>
 public sealed class CloneDialog : FormDialog
 {
@@ -49,7 +51,10 @@ public sealed class CloneDialog : FormDialog
     private bool _suggesting;
 
     /// <param name="authentication">Creates the authentication fields; it receives the URL field so they can follow it.</param>
-    public CloneDialog(string? defaultParent, Func<TextField, IAuthenticationChoice>? authentication) : base("Clone repository")
+    /// <param name="speedUp">Whether "Speed up Git for this repository" starts ticked (the remembered answer).</param>
+    /// <param name="os">Names what the speed-up turns on (Linux has no file monitor).</param>
+    public CloneDialog(string? defaultParent, Func<TextField, IAuthenticationChoice>? authentication, bool speedUp = true,
+        OsFamily? os = null) : base("Clone repository")
     {
         _defaultParent = defaultParent;
         Subtitle = "Copy a remote repository into a new folder and open it.";
@@ -61,6 +66,7 @@ public sealed class CloneDialog : FormDialog
         Authentication = authentication?.Invoke(Url);
         foreach (var field in Authentication?.Fields ?? [])
             Add(field);
+        SpeedUp = Add(new CheckField(SpeedUpFeature.CheckLabel, speedUp) { Hint = SpeedUpFeature.Hint(os ?? OsInfo.Current) });
         Url.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(TextField.Text))
@@ -76,6 +82,9 @@ public sealed class CloneDialog : FormDialog
     public TextField Url { get; }
     public PathField Destination { get; }
     public IAuthenticationChoice? Authentication { get; }
+
+    /// <summary>"Speed up Git for this repository": Git's file monitor and untracked-files cache in the clone's configuration.</summary>
+    public CheckField SpeedUp { get; }
 
     /// <summary>Runs the clone (set by the caller). Returns false to keep the dialog open (the error is in <see cref="DialogViewModel.Error"/>).</summary>
     public Func<CloneDialog, CancellationToken, Task<bool>>? Run { get; set; }

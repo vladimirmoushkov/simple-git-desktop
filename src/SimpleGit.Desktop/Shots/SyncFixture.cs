@@ -168,6 +168,7 @@ internal sealed class SyncFixture : IDisposable
         settings.Update(s =>
         {
             s.Theme = theme;
+            s.SpeedUpGitOffered = true;
             s.Recent.Add(new RecentRepository(Path.Combine(Main, ".git"), Main, Main));
         });
         return settings;

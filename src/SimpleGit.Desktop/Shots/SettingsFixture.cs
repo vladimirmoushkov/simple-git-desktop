@@ -81,6 +81,7 @@ internal sealed class SettingsFixture : IDisposable
         store.Update(settings =>
         {
             settings.Theme = theme;
+            settings.SpeedUpGitOffered = true;
             settings.GitPath = Git;
             settings.Recent.Add(new RecentRepository(CommonDirectory, Repository, Repository, "orchard"));
             settings.AuthorProfiles.AddRange([Work, Home]);
@@ -108,6 +109,8 @@ internal sealed class SettingsFixture : IDisposable
 
     public void Dispose()
     {
+        // A speed-up step may have started the repository's file monitor daemon: never leave one running.
+        SpeedUpCheck.StopDaemons(Git, Repository);
         for (var attempt = 0; attempt < 5; attempt++)
         {
             try

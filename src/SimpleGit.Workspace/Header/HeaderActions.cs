@@ -34,7 +34,13 @@ public sealed partial class HeaderActions
     private readonly PlatformServices _platform;
     private readonly OperationTracker _operations;
     private readonly SettingsFeature _settings;
-    private (string Path, string Notice)? _pendingNotice;
+    private PendingOpen? _pendingOpen;
+
+    /// <summary>What happens once a checkout a registry action asked for has opened.</summary>
+    private enum SpeedUpAfterOpen { None, Silent, Chosen }
+
+    /// <param name="Known">The common directories in the list when the open was asked for (a speed-up applies only to a new one).</param>
+    private sealed record PendingOpen(string Path, string? Notice, SpeedUpAfterOpen SpeedUp, IReadOnlySet<string> Known);
 
     internal HeaderActions(TitleBarViewModel title, WorkspaceController workspace, CommandRegistry commands, DialogService dialogs,
         PlatformServices platform, SettingsFeature settings)
@@ -71,20 +77,35 @@ public sealed partial class HeaderActions
         : null;
 
     /// <summary>Opens <paramref name="path"/> and shows <paramref name="notice"/> once it is open (R32 footer after routing).</summary>
-    public void OpenWithNotice(string path, string notice)
+    public void OpenWithNotice(string path, string notice) => OpenAfterAdd(path, notice, SpeedUpAfterOpen.None);
+
+    /// <summary>
+    /// Opens <paramref name="path"/>; once it is open shows <paramref name="notice"/> and, when its repository was not in
+    /// the list yet, speeds up Git for it: <see cref="SpeedUpAfterOpen.Silent"/> (Add existing, Initialize) with the
+    /// remembered answer and Undo in the notice, <see cref="SpeedUpAfterOpen.Chosen"/> (Clone) as its checkbox said.
+    /// </summary>
+    private void OpenAfterAdd(string path, string? notice, SpeedUpAfterOpen speedUp)
     {
-        _pendingNotice = (path, notice);
+        var known = speedUp == SpeedUpAfterOpen.None ? new HashSet<string>()
+            : _workspace.Settings.Current.Recent.Select(entry => PathKeys.Normalize(entry.CommonDirectory)).ToHashSet(PathKeys.Comparer);
+        _pendingOpen = new PendingOpen(path, notice, speedUp, known);
         _workspace.Open(path);
     }
 
     private void OnOpened()
     {
-        if (_pendingNotice is { } pending && Session is { } session)
-        {
-            _pendingNotice = null;
-            if (PathKeys.Same(Path.GetFullPath(pending.Path), session.CheckoutPath))
-                _operations.ShowNotice(pending.Notice);
-        }
+        if (_pendingOpen is not { } pending || Session is not { } session)
+            return;
+        _pendingOpen = null;
+        var requested = Path.GetFullPath(pending.Path);
+        // A folder picked inside a checkout opens the checkout.
+        if (!PathKeys.Same(requested, session.CheckoutPath) &&
+            !PathKeys.Normalize(requested).StartsWith(PathKeys.Normalize(session.CheckoutPath) + Path.DirectorySeparatorChar, PathKeys.Comparison))
+            return;
+        if (pending.Notice != null)
+            _operations.ShowNotice(pending.Notice);
+        if (pending.SpeedUp != SpeedUpAfterOpen.None && !pending.Known.Contains(PathKeys.Normalize(session.Location.CommonDirectory)))
+            _ = _settings.SpeedUp.AfterAddedAsync(session, silent: pending.SpeedUp == SpeedUpAfterOpen.Silent);
     }
 
     private bool SameCheckout(WorkspaceSession before) =>

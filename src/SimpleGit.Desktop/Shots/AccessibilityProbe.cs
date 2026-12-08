@@ -16,6 +16,9 @@ internal static class AccessibilityProbe
 
     public static string? AccessKeyOf(Control control) => ControlAutomationPeer.CreatePeerForElement(control).GetAccessKey();
 
+    /// <summary>The help text a screen reader reads after the name (UIA <c>HelpText</c>, AT-SPI description).</summary>
+    public static string? HelpTextOf(Control control) => ControlAutomationPeer.CreatePeerForElement(control).GetHelpText();
+
     /// <summary>
     /// The automation names of the realized rows of every list box and combo box under <paramref name="root"/>
     /// (combo boxes are opened briefly so their rows exist; <paramref name="pump"/> runs the dispatcher until a

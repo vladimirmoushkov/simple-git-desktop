@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Stashes: a stash row's tooltip covers the whole row and gives the absolute date and time on its own line, and screen readers read that date as the row's help text.
+
 ## 0.33.0 — 2026-12-07
 
 The first cross-platform release, and the first under the name Simple Git Desktop: before this release the project was called Git Worktree Client. The Windows-only WPF client (R32) was ported to Avalonia 12, with its workflows moved into a UI-free library, and it now runs on Windows, macOS and Linux.

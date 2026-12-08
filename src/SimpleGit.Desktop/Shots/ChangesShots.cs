@@ -70,6 +70,7 @@ internal static class ChangesShots
                     Pump(() => false, 30);
                 }
                 written += ConflictStates(settingsDirectory, preference, comparisons, directory, theme);
+                written += SubmoduleStates(settingsDirectory, preference, comparisons, directory, theme);
             }
         }
         finally
@@ -204,6 +205,28 @@ internal static class ChangesShots
             Pump(() => false, 150);
             count += Capture(window, directory, $"changes-conflict-{name}-{theme}-1270x810");
         }
+        window.Close();
+        Pump(() => false, 30);
+        return count;
+    }
+
+    /// <summary>A submodule with changes inside (<see cref="SubmoduleFixture"/>): its row with the "changed inside" caption.</summary>
+    private static int SubmoduleStates(string settingsDirectory, ThemePreference preference, ComparisonService comparisons, string directory,
+        string theme)
+    {
+        using var fixture = SubmoduleFixture.Create();
+        var window = Open(settingsDirectory, preference, comparisons, 1270, 810, fixture.Super, expectPending: false);
+        if (window == null)
+            return 0;
+        var changes = window.Controller.Changes;
+        Pump(() => changes.Unstaged.Any(item => item.ChangedInside) && !window.Controller.Submodules.IsBusy, 60_000);
+        if (changes.Unstaged.FirstOrDefault(item => item.ChangedInside) is { } item)
+        {
+            changes.SetSelection(new ChangeSelection(ChangeSection.Unstaged, [item], item));
+            Pump(() => changes.Comparison.Document is { IsComplete: true } document && document.Request.Path == item.Path, 10_000);
+        }
+        Pump(() => false, 150);
+        var count = Capture(window, directory, $"changes-submodule-changed-inside-{theme}-1270x810");
         window.Close();
         Pump(() => false, 30);
         return count;

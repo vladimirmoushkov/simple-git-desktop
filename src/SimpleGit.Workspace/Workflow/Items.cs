@@ -24,6 +24,8 @@ public sealed class FileItem
         Name = slash < 0 ? path : path[(slash + 1)..];
         Directory = slash < 0 ? "" : path[..slash];
         Tooltip = oldPath != null && oldPath != path ? $"{StatusWord}: {oldPath} → {path}" : $"{StatusWord}: {path}";
+        if (ChangedInside)
+            Tooltip += "\n" + ChangedInsideTooltip;
     }
 
     public string Path { get; }
@@ -41,12 +43,22 @@ public sealed class FileItem
     public ConflictKind? Conflict { get; }
     public bool HasDirectory => Directory.Length > 0;
 
+    /// <summary>A submodule with modified or untracked files in its own checkout: the row's "changed inside" caption.</summary>
+    public bool ChangedInside => Change?.ChangedInside == true;
+
+    /// <summary>The caption's words (also read aloud with the row).</summary>
+    public const string ChangedInsideCaption = "changed inside";
+
+    /// <summary>The row's tooltip adds what the caption means.</summary>
+    public const string ChangedInsideTooltip = "The submodule has modified or untracked files in its own checkout.";
+
     /// <summary>
     /// What a screen reader says for the row: "README.md in docs, Modified, staged"; a rename names both paths
     /// ("new.md in docs, Renamed from old/old.md").
     /// </summary>
     public string AccessibleName => (HasDirectory ? $"{Name} in {Directory}, {SpokenStatus}" : $"{Name}, {SpokenStatus}") +
                                     (HasOldPath ? $" from {OldPath}" : "") +
+                                    (ChangedInside ? $", {ChangedInsideCaption}" : "") +
                                     (Change == null ? "" : Staged ? ", staged" : "");
 
     /// <summary>Automation peers fall back to the item's text; never the type name.</summary>

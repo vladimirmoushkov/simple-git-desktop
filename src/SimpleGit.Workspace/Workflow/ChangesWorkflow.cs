@@ -67,16 +67,48 @@ public sealed class ChangesWorkflow : ObservableObject
 
     public IReadOnlyList<FileItem> ListOf(ChangeSection section) => section == ChangeSection.Staged ? _staged : _unstaged;
 
-    internal static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(RepositoryStatus status) =>
-        (status.Changes.Where(change => change.IsUnstaged).Select(change => FileItem.FromChange(change, staged: false)).ToArray(),
-         status.Changes.Where(change => change.IsStaged && !change.IsUnmerged).Select(change => FileItem.FromChange(change, staged: true)).ToArray());
+    internal static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(RepositoryStatus status) => BuildLists(status.Changes);
+
+    /// <summary>
+    /// The lists with the submodules known to have changes inside (<see cref="SubmoduleScan"/>), as Git's recursive status
+    /// lists them: the submodule's row gains the caption, and one that is not a change of its own appears as Modified.
+    /// </summary>
+    internal static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(RepositoryStatus status, IReadOnlySet<string> changedInside) =>
+        BuildLists(changedInside.Count == 0 || status.SubmoduleContent ? status.Changes : WithChangedInside(status.Changes, changedInside));
+
+    private static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(IReadOnlyList<Change> changes) =>
+        (changes.Where(change => change.IsUnstaged).Select(change => FileItem.FromChange(change, staged: false)).ToArray(),
+         changes.Where(change => change.IsStaged && !change.IsUnmerged).Select(change => FileItem.FromChange(change, staged: true)).ToArray());
+
+    internal static IReadOnlyList<Change> WithChangedInside(IReadOnlyList<Change> changes, IReadOnlySet<string> changedInside)
+    {
+        var merged = new List<Change>(changes.Count + changedInside.Count);
+        var missing = new SortedSet<string>(changedInside, StringComparer.Ordinal);
+        foreach (var change in changes)
+        {
+            // Tracked entries come first in path order, untracked ones after them (porcelain v2).
+            while (missing.Count > 0 && (change.IsUntracked || string.CompareOrdinal(missing.Min, change.Path) < 0))
+            {
+                merged.Add(new Change(missing.Min!, null, '.', 'M', false, false, IsSubmodule: true, ChangedInside: true));
+                missing.Remove(missing.Min!);
+            }
+            if (change.IsSubmodule && !change.IsUntracked && missing.Remove(change.Path))
+                merged.Add(change with { ChangedInside = true, WorktreeCode = change.WorktreeCode == '.' ? 'M' : change.WorktreeCode });
+            else
+                merged.Add(change);
+        }
+        merged.AddRange(missing.Select(path => new Change(path, null, '.', 'M', false, false, IsSubmodule: true, ChangedInside: true)));
+        return merged;
+    }
 
     internal void ShowOpeningState() => ListState.ShowLoading("Reading changes…");
 
     internal void ShowWelcomeState() => ListState.ShowContent();
 
     /// <param name="replaced">A different checkout was opened: the previous selection does not carry over.</param>
-    internal void Load(FileItem[] unstaged, FileItem[] staged, bool selectFirst, bool replaced)
+    /// <param name="captionsOnly">Only submodule answers changed (<see cref="SubmoduleScan"/>): a selection a write is
+    /// waiting to make stays pending for the write's own refresh.</param>
+    internal void Load(FileItem[] unstaged, FileItem[] staged, bool selectFirst, bool replaced, bool captionsOnly = false)
     {
         var previous = replaced ? ChangeSelection.None : _selection;
         var hadChanges = _unstaged.Count + _staged.Count > 0;
@@ -105,7 +137,7 @@ public sealed class ChangesWorkflow : ObservableObject
             next = selectFirst ? first : ChangeSelection.None;
             _openedClean = selectFirst && first.IsEmpty;
         }
-        else if (_afterWrite is { } intent)
+        else if (!captionsOnly && _afterWrite is { } intent)
         {
             _afterWrite = null;
             next = intent(unstaged, staged);
@@ -194,6 +226,17 @@ public sealed class ChangesWorkflow : ObservableObject
     {
         if (!_openedClean)
             return;
+        // Submodules with changes inside arrive after the status: decide once they are known.
+        if (_owner.Submodules.IsBusy)
+        {
+            void Decide()
+            {
+                _owner.Submodules.Settled -= Decide;
+                OnOpened();
+            }
+            _owner.Submodules.Settled += Decide;
+            return;
+        }
         _openedClean = false;
         if (_owner.View == WorkspaceView.Changes && _owner.Session?.Status.Head != null && Count == 0)
             _owner.SetView(WorkspaceView.History);

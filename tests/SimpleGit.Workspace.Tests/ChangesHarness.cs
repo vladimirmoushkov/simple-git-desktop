@@ -171,7 +171,8 @@ internal sealed class ChangesHarness : IAsyncDisposable
     public ChangesWorkflow Changes => Shell.Changes;
     public ComposerViewModel Composer => Shell.Composer;
 
-    public static async Task<ChangesHarness> OpenAsync(string checkout, string settingsFile, Action<AppSettings>? configure = null)
+    public static async Task<ChangesHarness> OpenAsync(string checkout, string settingsFile, Action<AppSettings>? configure = null,
+        IFileWatcher? watcher = null)
     {
         var ui = new TestUiThread();
         var settings = new SettingsStore(new SettingsLocation(settingsFile));
@@ -180,7 +181,8 @@ internal sealed class ChangesHarness : IAsyncDisposable
         {
             if (configure != null)
                 settings.Update(configure);
-            var platform = new PlatformServices(new Discovery(), new NoShell(), new NoClipboard(), new NoFiles(), new NoTheme(), new NoChrome());
+            var platform = new PlatformServices(new Discovery(), new NoShell(), new NoClipboard(), new NoFiles(), new NoTheme(), new NoChrome(),
+                watcher);
             var created = new ShellViewModel(ui, platform, settings, Task.CompletedTask, new ComparisonService());
             created.Start(checkout);
             return created;

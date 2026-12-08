@@ -15,9 +15,11 @@ using SimpleGit.Workspace.Settings;
 namespace SimpleGit.Desktop.Bench;
 
 /// <summary>
-/// <c>--refresh-bench --repo &lt;checkout&gt; [--runs 5] [--modes activation,f5] [--out &lt;file.jsonl&gt;]</c>: opens the checkout in
-/// the real window headlessly, waits until the app is quiet, then repeats (a) the activation refresh (the window was
-/// deactivated and activated again, as after Alt+Tab) and (b) F5. For every round it records each Git process the app
+/// <c>--refresh-bench --repo &lt;checkout&gt; [--runs 5] [--modes activation,activation-edit,f5] [--out &lt;file.jsonl&gt;]</c>: opens the
+/// checkout in the real window headlessly, waits until the app is quiet, activates it once without recording (the first
+/// activation after opening always reads), then repeats (a) the activation refresh (the window
+/// was deactivated and activated again, as after Alt+Tab) on an unchanged checkout, (a') the same after writing one
+/// untracked file (<c>simplegit-refresh-bench.txt</c>, removed at the end), and (b) F5. For every round it records each Git process the app
 /// started (arguments, start offset, wall time) and the milestones: the refresh's status applied (<c>Refreshed</c>) and
 /// the app quiet again (no Git process running, no operation, nothing new for <see cref="QuietMs"/>). Activation times
 /// are measured from the end of the shell's 500 ms debounce. Reads the checkout only; settings go to a throwaway file.
@@ -39,7 +41,7 @@ internal static class RefreshBench
             return 2;
         }
         var runs = 5;
-        var modes = new[] { "activation", "f5" };
+        var modes = new[] { "activation", "activation-edit", "f5" };
         string? output = null;
         for (var index = 0; index < args.Count - 1; index++)
         {
@@ -113,6 +115,11 @@ internal static class RefreshBench
                     seen = count;
                     Touch();
                 }
+                if (window.Controller.Submodules.IsBusy)
+                {
+                    Touch();
+                    return false;
+                }
                 return Volatile.Read(ref running) == 0 && !shell.Operations.IsBusy &&
                        clock.Elapsed.TotalMilliseconds - lastActivity >= QuietMs;
             }
@@ -120,8 +127,16 @@ internal static class RefreshBench
             Console.WriteLine($"opened and quiet after {clock.Elapsed.TotalMilliseconds - opened:F0} ms; " +
                               $"{events.Count(item => item.Start)} Git processes at open");
 
+            // activation-edit writes this untracked file before each round (removed at the end).
+            var touched = Path.Combine(window.Controller.Session.CheckoutPath, "simplegit-refresh-bench.txt");
             double? refreshed = null;
             window.Controller.Refreshed += () => refreshed ??= clock.Elapsed.TotalMilliseconds;
+            // Unrecorded: the first activation after opening always reads (the open's read began before the watcher ran).
+            shell.WindowDeactivated();
+            shell.WindowActivated();
+            Pump(() => false, (int)ActivationDelayMs + 100);
+            Touch();
+            Pump(Quiet, 600_000);
             foreach (var mode in modes)
             {
                 for (var run = 1; run <= runs; run++)
@@ -132,7 +147,9 @@ internal static class RefreshBench
                     refreshed = null;
                     var started = clock.Elapsed.TotalMilliseconds;
                     Touch();
-                    if (mode == "activation")
+                    if (mode == "activation-edit")
+                        File.WriteAllText(touched, $"round {run}" + Environment.NewLine);
+                    if (mode is "activation" or "activation-edit")
                     {
                         shell.WindowDeactivated();
                         shell.WindowActivated();
@@ -158,6 +175,8 @@ internal static class RefreshBench
                     Pump(() => false, 500);
                 }
             }
+            Console.WriteLine($"activation refreshes skipped: {window.Controller.RefreshesSkipped}");
+            File.Delete(touched);
             window.Close();
             Pump(() => false, 100);
         }

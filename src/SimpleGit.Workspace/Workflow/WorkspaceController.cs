@@ -40,7 +40,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     private StartupRead? _startup;
 
     public WorkspaceController(IUiDispatcher ui, IGitDiscovery discovery, OperationTracker operations, SettingsStore settings,
-        Task? settingsLoaded = null, ComparisonService? comparisons = null, TimeProvider? time = null)
+        Task? settingsLoaded = null, ComparisonService? comparisons = null, TimeProvider? time = null, IFileWatcher? watcher = null)
     {
         _ui = ui;
         _discovery = discovery;
@@ -52,6 +52,15 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         Changes = new ChangesWorkflow(this, ui, Comparisons);
         History = new HistoryWorkflow(this, ui, Comparisons);
         Stashes = new StashWorkflow(this, ui, Comparisons);
+        Watch = new CheckoutWatch(watcher);
+        Submodules = new SubmoduleScan(ui) { ChangeSequence = Watch.SequenceUnder };
+        Submodules.Changed += OnSubmodulesChanged;
+        // Every write the app runs counts as a change, whatever the watcher has delivered yet.
+        Operations.StateChanged += () =>
+        {
+            if (Operations.IsWriting)
+                Watch.MarkChanged();
+        };
         Settings.Changed += OnSettingsChanged;
     }
 
@@ -79,6 +88,15 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
 
     /// <summary>The repository's stashes, shown inside the Changes tab.</summary>
     public StashWorkflow Stashes { get; }
+
+    /// <summary>"Changed inside" of the open checkout's submodules, read after each status (the Changes rows' captions).</summary>
+    public SubmoduleScan Submodules { get; }
+
+    /// <summary>The open checkout's file-system change signal (<see cref="RefreshIfChanged"/>).</summary>
+    public CheckoutWatch Watch { get; }
+
+    /// <summary>Activation refreshes that found nothing changed and read nothing (tests, self-checks).</summary>
+    public int RefreshesSkipped { get; private set; }
 
     /// <summary>
     /// The comparison the user sees: History's, the open stash's (the stash pane covers the Changes lists), or the
@@ -229,7 +247,13 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     operation.Complete();
                     History.Reset();
                     Stashes.Opened(session);
+                    if (Submodules.ChangedInsideFor(location) is { Count: > 0 } inside)
+                        (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside);
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: true);
+                    // The watcher first: the submodule answers record its sequence for their folders.
+                    Watch.Watch(location);
+                    _baseline = null;
+                    Submodules.Scan(session, force: true);
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Opened?.Invoke();
@@ -278,7 +302,14 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         {
             try
             {
+                // What the read starts from: an unchanged signal and stamps later mean this status is still Git's answer.
+                var sequence = Watch.Sequence;
+                var watching = Watch.IsWatching(session.Location);
+                var before = watching ? Baseline.Read(session.Git, session.Location, sequence) : null;
                 var status = await session.Git.ReadWorkspaceStatusAsync(session.Location, ticket.Token).ConfigureAwait(false);
+                // Kept only when nothing moved during the read: a stamp that changed meanwhile (another Git process, or Git
+                // rewriting the index while it read) leaves the next activation to read again.
+                var baseline = before != null && before == Baseline.Read(session.Git, session.Location, sequence) ? before : null;
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
                 var next = CreateSession(session.Git, session.Location, status, session.MainPath,
                     session.RepositoryName == Name(session.MainPath) ? null : session.RepositoryName);
@@ -290,8 +321,13 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                         return;
                     }
                     Session = next;
+                    _baseline = baseline;
                     operation.Complete();
+                    if (Submodules.ChangedInsideFor(next.Location) is { Count: > 0 } inside)
+                        (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside);
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false);
+                    // F5 reads every submodule again; an automatic refresh reads only those that may have changed.
+                    Submodules.Scan(next, force: !background);
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Refreshed?.Invoke();
@@ -310,6 +346,55 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                         operation.Complete();
                 });
             }
+        }, ticket.Token);
+    }
+
+    /// <summary>
+    /// The state a status read started from: the watcher's sequence, the repository stamp (HEAD, index, references,
+    /// configuration, worktrees, FETCH_HEAD) and the stash stamp. Record equality compares them all.
+    /// </summary>
+    private sealed record Baseline(string GitDirectory, long Sequence, GitRepositoryStamp Stamp, string Stash)
+    {
+        public static Baseline Read(GitRepository git, RepositoryLocation location, long sequence) =>
+            new(location.GitDirectory, sequence, git.ReadRepositoryStamp(location), git.ReadStashStamp(location));
+    }
+
+    private Baseline? _baseline;
+    private readonly LatestRequest _check = new();
+
+    /// <summary>
+    /// The window was activated again: refreshes as <see cref="Refresh"/> does in the background, unless nothing changed
+    /// since the last status read. Nothing changed when the checkout was watched all along, the watcher saw no event
+    /// (and lost none), the app wrote nothing, and the repository and stash stamps are the ones that read started from;
+    /// then no Git process starts. The stamps are read on a worker (file system only). F5 always reads.
+    /// </summary>
+    public void RefreshIfChanged()
+    {
+        if (_session is not { } session || _isOpening)
+            return;
+        if (_baseline is not { } baseline || !PathKeys.Same(baseline.GitDirectory, session.Location.GitDirectory) ||
+            !Watch.IsWatching(session.Location) || Watch.Sequence != baseline.Sequence)
+        {
+            Refresh(background: true);
+            return;
+        }
+        var ticket = _check.Begin();
+        var refreshes = _refresh.Generation;
+        _ = Task.Run(() =>
+        {
+            bool unchanged;
+            try { unchanged = Baseline.Read(session.Git, session.Location, baseline.Sequence) == baseline && Watch.Sequence == baseline.Sequence; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { unchanged = false; }
+            _ui.Post(() =>
+            {
+                // Something else refreshed meanwhile (F5, a write), or the checkout changed: nothing to add.
+                if (!ticket.IsCurrent || !ReferenceEquals(_session, session) || _refresh.Generation != refreshes)
+                    return;
+                if (unchanged)
+                    RefreshesSkipped++;
+                else
+                    Refresh(background: true);
+            });
         }, ticket.Token);
     }
 
@@ -339,11 +424,23 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         Interlocked.Increment(ref _generation);
         History.Reset();
         Stashes.Reset();
+        Submodules.Reset();
+        Watch.Stop();
+        _baseline = null;
         var closed = _session;
         Session = null;
         Release(closed, null);
         Changes.Load([], [], selectFirst: false, replaced: true);
         Changes.ShowWelcomeState();
+    }
+
+    /// <summary>Submodule answers arrived: the lists show them (the status itself is unchanged).</summary>
+    private void OnSubmodulesChanged()
+    {
+        if (_session is not { } session || _isOpening)
+            return;
+        var (unstaged, staged) = ChangesWorkflow.BuildLists(session.Status, Submodules.ChangedInsideFor(session.Location));
+        Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false, captionsOnly: true);
     }
 
     // ------------------------------------------------------------------ Core lifetime
@@ -406,6 +503,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         _open.Cancel();
         _refresh.Cancel();
         _warmUp.Cancel();
+        _check.Cancel();
+        Submodules.Reset();
+        Watch.Dispose();
         var instances = _retired.ToList();
         _retired.Clear();
         if (_git is { IsCompletedSuccessfully: true, Result: { } current })

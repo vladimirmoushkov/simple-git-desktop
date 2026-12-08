@@ -46,6 +46,10 @@
         <Border Grid.Column="1" Classes="tag conflict" Margin="6,0,0,0" IsVisible="{Binding IsConflict}">
           <TextBlock Text="Conflict" />
         </Border>
+        <!-- A submodule with modified or untracked files in its own checkout (read after the status). -->
+        <Border Grid.Column="1" Classes="tag" Margin="6,0,0,0" IsVisible="{Binding ChangedInside}">
+          <TextBlock Text="{x:Static wf:FileItem.ChangedInsideCaption}" />
+        </Border>
         <Button Grid.Column="2" Classes="icon small row-actions" Margin="4,0,0,0" Focusable="False" CommandParameter="{Binding}"
                 input:CommandBinder.Command="changes.stageFile" AutomationProperties.Name="{Binding StageActionName}">
           <sg:Icon Data="{StaticResource IconPlus}" Size="14" />

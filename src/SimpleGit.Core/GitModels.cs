@@ -25,10 +25,22 @@ public sealed record Worktree(
 /// <param name="IsSubmodule">The path is a submodule (a gitlink in the index or HEAD).</param>
 /// <param name="ChangedInside">A submodule whose own checkout has modified or untracked files (Git's "modified content"
 /// or "untracked content"), as opposed to a submodule whose recorded commit moved.</param>
+/// <param name="CommitMoved">A submodule whose checked-out commit differs from the one the index records (porcelain v2's
+/// "SC.."): the unstaged change Git can stage. A submodule listed only for <paramref name="ChangedInside"/> has nothing
+/// to stage in the superproject.</param>
+/// <param name="HeadObject">For a submodule: the commit HEAD records (null when HEAD has none).</param>
+/// <param name="IndexObject">For a submodule: the commit the index records (null when the index has none).</param>
 public sealed record Change(
     string Path, string? OldPath, char IndexCode, char WorktreeCode, bool IsUntracked, bool IsUnmerged,
-    bool IsSubmodule = false, bool ChangedInside = false)
+    bool IsSubmodule = false, bool ChangedInside = false, bool CommitMoved = false, string? HeadObject = null,
+    string? IndexObject = null)
 {
+    /// <summary>
+    /// The unstaged side is something <c>git add</c> records: anything but a submodule whose only change is inside its
+    /// own checkout (modified or untracked files there are committed in the submodule, not staged here).
+    /// </summary>
+    public bool CanStage => IsUntracked || IsUnmerged || !IsSubmodule || WorktreeCode != 'M' || CommitMoved;
+
     public bool IsStaged => !IsUntracked && (IndexCode != '.' || IsUnmerged);
     public bool IsUnstaged => IsUntracked || WorktreeCode != '.' || IsUnmerged;
 

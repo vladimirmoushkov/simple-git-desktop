@@ -17,6 +17,20 @@ public sealed record GitRemote(string Name, string Url, string Account)
 
 public sealed partial class GitRepository
 {
+    /// <summary>
+    /// The first line <c>git --version</c> prints ("git version 2.47.1.windows.1"), for diagnostics. Throws
+    /// <see cref="GitException"/> when Git fails or prints no version.
+    /// </summary>
+    public async Task<string> ReadVersionAsync(CancellationToken token)
+    {
+        var result = await _git.RunAsync(Environment.CurrentDirectory, ["--version"], token).ConfigureAwait(false);
+        result.EnsureSuccess();
+        var line = result.Output.Trim().Split('\n')[0].Trim();
+        return line.StartsWith("git version ", StringComparison.OrdinalIgnoreCase)
+            ? line
+            : throw new GitException("The selected program did not report a Git version.", 1);
+    }
+
     public async Task ValidateExecutableAsync(CancellationToken token)
     {
         var result = await _git.RunAsync(Environment.CurrentDirectory, ["--version"], token).ConfigureAwait(false);

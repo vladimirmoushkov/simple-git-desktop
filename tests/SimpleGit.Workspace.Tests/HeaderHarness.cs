@@ -189,7 +189,9 @@ internal sealed class TestPlatform : IGitDiscovery, IShellLauncher, IClipboardSe
     public Task OpenTerminalAsync(string directory) { Terminals.Add(directory); return Task.CompletedTask; }
     public Task OpenFileAsync(string path) => Task.CompletedTask;
     public Task OpenUriAsync(Uri uri) => Task.CompletedTask;
-    public Task SetTextAsync(string text) => Task.CompletedTask;
+    /// <summary>The last text put on the clipboard.</summary>
+    public string? Copied { get; private set; }
+    public Task SetTextAsync(string text) { Copied = text; return Task.CompletedTask; }
     public bool IsDark => false;
     public event Action? Changed { add { } remove { } }
     public ThemePreference Preference { get; set; }

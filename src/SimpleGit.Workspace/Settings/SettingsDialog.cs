@@ -18,7 +18,9 @@ public sealed record IdentityChoice(string Caption, RepositoryIdentityChoice Cho
 /// once with the saved values; tool discovery and the Git identity read fill in from the background (inconsistency 26).
 /// The theme applies live and is reverted on Cancel. Identity edits made through "Edit identities…" are kept with this
 /// dialog and written only by its Save (inconsistency 15). Save validates both paths and runs <c>git --version</c>
-/// (8 s, cancellable), then stores, switches Git if it changed, and shows "Settings saved".
+/// (8 s, cancellable), then stores, switches Git if it changed, and shows "Settings saved". The About group names the
+/// version and edition, holds "Check for updates" (saved by Save; absent in the Microsoft Store edition) and Copy
+/// diagnostics, which copies at once and says so under the button.
 /// </summary>
 public sealed class SettingsDialog : DialogViewModel
 {
@@ -38,6 +40,8 @@ public sealed class SettingsDialog : DialogViewModel
     private string? _gitError;
     private string? _editorError;
     private bool _accepted;
+    private bool _checkForUpdates;
+    private string? _diagnosticsStatus;
 
     public SettingsDialog(SettingsFeature feature) : base("Settings")
     {
@@ -52,6 +56,10 @@ public sealed class SettingsDialog : DialogViewModel
         _editorPath = settings.EditorPath ?? "";
         _originalTheme = feature.Theme.Preference;
         _theme = settings.Theme;
+        _checkForUpdates = settings.CheckForUpdates;
+        AboutText = $"Simple Git Desktop {ReleaseVersion.Running?.ToString() ?? "(version unknown)"}";
+        EditionText = DiagnosticsReport.Edition(feature.Os, feature.Updates.Packaged, ProcessName());
+        feature.DiagnosticsCopied += OnDiagnosticsCopied;
         GitHint = "Looking for Git installations…";
         EditorHint = "Looking for editors…";
         IdentityChoices = [];
@@ -138,6 +146,39 @@ public sealed class SettingsDialog : DialogViewModel
     public bool IsSystemTheme { get => _theme == ThemePreference.System; set { if (value) Theme = ThemePreference.System; } }
     public bool IsLightTheme { get => _theme == ThemePreference.Light; set { if (value) Theme = ThemePreference.Light; } }
     public bool IsDarkTheme { get => _theme == ThemePreference.Dark; set { if (value) Theme = ThemePreference.Dark; } }
+
+    /// <summary>"Simple Git Desktop 0.34.0" in the About group.</summary>
+    public string AboutText { get; }
+
+    /// <summary>The edition beside it: "Windows MSI or zip", "Microsoft Store package", "macOS", "Linux".</summary>
+    public string EditionText { get; }
+
+    /// <summary>"Check for updates" is shown: not in the Microsoft Store edition, which the Store updates.</summary>
+    public bool ShowCheckForUpdates => _feature.Updates.IsOffered;
+
+    public string CheckForUpdatesLabel => UpdateCheck.SettingLabel;
+    public string CheckForUpdatesHint => UpdateCheck.SettingHint;
+
+    /// <summary>Ask GitHub for a newer release once a day; saved with Save.</summary>
+    public bool CheckForUpdates { get => _checkForUpdates; set => Set(ref _checkForUpdates, value); }
+
+    /// <summary>The line under Copy diagnostics: what it copies, then that it was copied.</summary>
+    public string DiagnosticsHint => _diagnosticsStatus ?? DiagnosticsAbout;
+
+    public const string DiagnosticsAbout = "For a bug report: versions, system and Git, without names, emails or repository paths.";
+    public const string DiagnosticsCopiedText = "Copied to the clipboard. Paste it into your bug report.";
+
+    private void OnDiagnosticsCopied()
+    {
+        _diagnosticsStatus = DiagnosticsCopiedText;
+        Raise(nameof(DiagnosticsHint));
+    }
+
+    private static string? ProcessName()
+    {
+        try { return Path.GetFileNameWithoutExtension(Environment.ProcessPath); }
+        catch (ArgumentException) { return null; }
+    }
 
     /// <summary>Identity edits made in this dialog and not saved yet.</summary>
     public bool HasIdentityEdits => _identityEdits?.IsDirty == true;
@@ -227,11 +268,15 @@ public sealed class SettingsDialog : DialogViewModel
         var identity = _defaultIdentity.Identity;
         var edits = _identityEdits;
         var theme = _theme;
+        var checkForUpdates = _checkForUpdates;
+        var offered = ShowCheckForUpdates;
         _feature.Settings.Update(settings =>
         {
             settings.GitPath = git.Length == 0 ? null : git;
             settings.EditorPath = editor.Length == 0 ? null : editor;
             settings.Theme = theme;
+            if (offered)
+                settings.CheckForUpdates = checkForUpdates;
             if (edits != null)
                 edits.ApplyTo(settings);
             // A detected identity chosen as the default becomes a profile: the user picked it (not a silent copy).
@@ -248,6 +293,7 @@ public sealed class SettingsDialog : DialogViewModel
 
     protected override void OnClosed(bool accepted)
     {
+        _feature.DiagnosticsCopied -= OnDiagnosticsCopied;
         if (!_accepted)
             _feature.Theme.Preference = _originalTheme;
     }

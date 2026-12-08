@@ -16,14 +16,14 @@ namespace SimpleGit.Desktop.Shots;
 /// <c>--shots &lt;dir&gt; --area settings</c>: renders every settings-feature dialog and state over the real window, in
 /// light and dark, at 1270×810 and the minimum 1040×608, scale 1.0 and 1.5. Uses <see cref="SettingsFixture"/> (a
 /// disposable repository, throwaway settings, an empty Git global configuration) and a fake Git Credential Manager,
-/// so no personal data appears.
+/// so no personal data appears. Settings' About group and the update notice come from <see cref="UpdatesShots"/>.
 /// </summary>
 internal static class SettingsShots
 {
     private static readonly (int Width, int Height)[] Sizes = [(1270, 810), (1040, 608)];
     private static readonly double[] Scales = [1.0, 1.5];
 
-    private static readonly ToolCatalog Catalog = OperatingSystem.IsWindows()
+    internal static readonly ToolCatalog Catalog = OperatingSystem.IsWindows()
         ? new ToolCatalog([@"C:\Program Files\Git\cmd\git.exe", @"D:\tools\PortableGit\cmd\git.exe"],
             [new DetectedTool("Visual Studio Code", @"C:\Program Files\Microsoft VS Code\Code.exe"),
              new DetectedTool("Sublime Text", @"C:\Program Files\Sublime Text\sublime_text.exe")])
@@ -214,6 +214,8 @@ internal static class SettingsShots
         count += Shot("clone-form-authentication");
         CloseAll();
         shell.Operations.DismissError();
+        // Settings' About group and the update notice (Shots/UpdatesShots.cs).
+        count += UpdatesShots.Render(window, directory, suffix);
         return count;
     }
 

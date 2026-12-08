@@ -44,6 +44,9 @@ public sealed class SettingsFeature
     /// <summary>"Speed up Git": Git's file monitor and untracked-files cache per repository.</summary>
     public SpeedUpFeature SpeedUp { get; }
 
+    /// <summary>"Check for updates": the setting in Settings and the status-row notice (the shell owns it).</summary>
+    public UpdateCheck Updates => _shell.Updates;
+
     /// <summary>Tests and screenshots: replaces the discovery result (for example one that never completes).</summary>
     public void SetTools(Task<ToolCatalog> tools) => _tools = tools;
     public OsFamily Os => Discovery.Probe.Os;
@@ -144,6 +147,96 @@ public sealed class SettingsFeature
     public AuthenticationFormField CreateAuthenticationField(TextField? url = null) => new(CreateAuthenticationFields(), url);
 
 
+    // ------------------------------------------------------------------ Copy diagnostics
+
+    /// <summary>The status-row notice after Copy diagnostics.</summary>
+    public const string DiagnosticsCopiedNotice = "Diagnostics copied. Paste them into your bug report.";
+
+    /// <summary>Raised on the UI thread once Copy diagnostics put its text on the clipboard (the open Settings says so).</summary>
+    public event Action? DiagnosticsCopied;
+
+    /// <summary>Copies <see cref="CollectDiagnosticsAsync"/>'s text to the clipboard and says so in the status row.</summary>
+    public async Task CopyDiagnosticsAsync()
+    {
+        var text = await CollectDiagnosticsAsync().ConfigureAwait(true);
+        await _shell.Platform.Clipboard.SetTextAsync(text).ConfigureAwait(true);
+        Operations.ShowNotice(DiagnosticsCopiedNotice);
+        DiagnosticsCopied?.Invoke();
+    }
+
+    /// <summary>
+    /// The text Copy diagnostics copies (<see cref="DiagnosticsReport"/>): versions, edition, OS, runtime, Git and its path,
+    /// scale and theme, and for an open repository only counts and switches. Reads only what is loaded or cheap, each
+    /// on a worker with a 3-second limit; what could not be read says "unknown".
+    /// </summary>
+    public async Task<string> CollectDiagnosticsAsync()
+    {
+        var process = DiagnosticsReport.Process(Updates.Packaged);
+        var session = Workspace.Session;
+        var gitPath = session?.Git.ExecutablePath ?? GitPath;
+        string? gitVersion = null;
+        try
+        {
+            if (await GitAsync().ConfigureAwait(true) is { } git)
+            {
+                gitPath ??= git.ExecutablePath;
+                using var limit = new CancellationTokenSource(DiagnosticsReadLimit);
+                gitVersion = await Task.Run(() => git.ReadVersionAsync(limit.Token), limit.Token).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex) when (ex is OperationCanceledException || OperationTracker.IsReportable(ex))
+        {
+        }
+        var repository = session == null ? null : await ReadRepositoryDiagnosticsAsync(session).ConfigureAwait(true);
+        var facts = new DiagnosticsFacts(process.Version, process.Edition, process.Os, process.Runtime, process.Process,
+            process.OsArchitecture, gitVersion, gitPath, NonEmpty(Settings.Current.GitPath) != null, _shell.UiScale,
+            Theme.Preference, Theme.IsDark, session != null, repository);
+        return DiagnosticsReport.Format(facts, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName);
+    }
+
+    private static readonly TimeSpan DiagnosticsReadLimit = TimeSpan.FromSeconds(3);
+
+    /// <summary>Counts and switches of the open repository: the cached inventory, the index's submodules, the speed-up keys.</summary>
+    private async Task<RepositoryDiagnostics> ReadRepositoryDiagnosticsAsync(WorkspaceSession session)
+    {
+        using var limit = new CancellationTokenSource(DiagnosticsReadLimit);
+        int? worktrees = null, remotes = null, submodules = null;
+        string? fileMonitor = null, untrackedCache = null;
+        try
+        {
+            var inventory = await Task.Run(() => _shell.Title.ReadInventoryAsync(session, limit.Token), limit.Token).ConfigureAwait(true);
+            worktrees = inventory.Worktrees.Count;
+            remotes = inventory.Remotes.Count;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException || OperationTracker.IsReportable(ex))
+        {
+        }
+        try
+        {
+            submodules = await Task.Run(() => session.Git.ListSubmoduleCheckouts(session.Location)?.Count, limit.Token).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException || OperationTracker.IsReportable(ex))
+        {
+        }
+        if (!session.Location.IsBare)
+        {
+            try
+            {
+                var state = await Task.Run(() => session.Git.ReadSpeedUpAsync(session.Location, limit.Token), limit.Token).ConfigureAwait(true);
+                fileMonitor = state.CustomFileMonitor ? "a hook"
+                    : state.FileMonitorOn ? "on"
+                    : state.FileMonitorUnavailable is { Length: > 0 } reason ? $"off ({reason.TrimEnd('.')})"
+                    : "off";
+                untrackedCache = state.UntrackedCacheOn ? "on" : "off";
+            }
+            catch (Exception ex) when (ex is OperationCanceledException || OperationTracker.IsReportable(ex))
+            {
+            }
+        }
+        return new RepositoryDiagnostics(session.Location.IsBare, worktrees, submodules, remotes, fileMonitor, untrackedCache,
+            session.Status.Operation);
+    }
+
     // ------------------------------------------------------------------ dialogs
 
     public Task OpenSettingsAsync() => Dialogs.ShowAsync(new SettingsDialog(this));
@@ -237,6 +330,7 @@ public sealed class SettingsFeature
         commands[SettingsCommands.OpenSettings].SetHandler(_ => OpenSettingsAsync(), _ => !Dialogs.IsOpen);
         commands[SettingsCommands.EditIdentities].SetHandler(_ => EditIdentitiesAsync());
         commands[SettingsCommands.GitHubAccounts].SetHandler(_ => ShowGitHubAccountsAsync());
+        commands[SettingsCommands.CopyDiagnostics].SetHandler(_ => CopyDiagnosticsAsync());
         commands[SettingsCommands.ConfigureRemote].SetHandler(_ => OpenRepositorySettingsAsync(),
             _ => Workspace.HasSession && _repositoryDialog is not { IsClosed: false });
         commands[RepositoryCommands.RepositorySettings].SetHandler(

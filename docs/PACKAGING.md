@@ -146,8 +146,9 @@ the packages do not ship.
   terminal see the real `%LOCALAPPDATA%`. Windows Terminal starts through its own alias, in its own package.
 - *Git discovery and the file watcher* only read (PATH, `Program Files\Git`, `%LOCALAPPDATA%\Programs\Git`, Scoop;
   the opened checkouts) and work as in the MSI.
-- *Updates.* The Store updates this edition: `PackagedApp.IsPackaged` (`Workspace/Platform`) is true in it, and the
-  app's own update check must stay off there.
+- *Updates.* The Store updates this edition: `PackagedApp.IsPackaged` (`Workspace/Platform`) is true in it, so the
+  app's own update check never runs there and Settings has no "Check for updates" (the settings self-check confirms
+  both inside the package).
 
 **Test locally** (changes machine state while it runs: only with the machine owner's OK). `Test-MsixInstall.ps1`
 installs the package for the current user, runs `--selfcheck --area all` through the alias, reports which processes

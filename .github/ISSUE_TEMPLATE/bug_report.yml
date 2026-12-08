@@ -75,5 +75,11 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics
-      description: If your version of the app has **Copy diagnostics**, use it and paste the result here. Otherwise leave this empty.
+      description: |
+        In Simple Git Desktop 0.34.0 or later, open **Settings**, choose **Copy diagnostics** in the About group and paste the result here. It lists versions, the OS, Git and a few counts about the open repository, with your home folder shown as `~` and no names, emails, repository paths or remote URLs. Read it before you post. Older versions: leave this empty.
+      placeholder: |
+        Simple Git Desktop 0.34.0
+        Edition: Windows MSI or zip
+        OS: Windows 11 (10.0.26100)
+        ...
       render: text

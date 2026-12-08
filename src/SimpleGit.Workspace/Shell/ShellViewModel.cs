@@ -65,6 +65,7 @@ public sealed class ShellViewModel : ObservableObject
             }
         };
         Workspace.PropertyChanged += OnWorkspaceChanged;
+        Updates = new UpdateCheck(settings, Operations, platform.Shell, ui, Time);
         settings.WriteFailed += problem => Operations.ReportError(new OperationError(problem.Message, problem.Message, "Settings"));
         SettingsFeature = new SettingsFeature(this, git);
         AttachHandlers();
@@ -77,6 +78,15 @@ public sealed class ShellViewModel : ObservableObject
 
     /// <summary>Settings, identities, repository settings, remotes and authentication (settings feature).</summary>
     public SettingsFeature SettingsFeature { get; }
+
+    /// <summary>
+    /// "Check for updates" (settings feature). It checks only after the desktop app's own start hands it an HTTP client
+    /// (<see cref="UpdateCheck.Enable"/>); tests, self-checks and renders never do.
+    /// </summary>
+    public UpdateCheck Updates { get; }
+
+    /// <summary>The window's display scale (1.5 at 150 %), set by the window; for Copy diagnostics.</summary>
+    public double UiScale { get; set; } = 1;
 
     public IUiDispatcher Ui { get; }
     public PlatformServices Platform { get; }
@@ -144,6 +154,8 @@ public sealed class ShellViewModel : ObservableObject
         _starting = false;
         RaiseShellState();
         _ = SettingsFeature.SpeedUp.OfferOnceAsync(listed);
+        // After the startup open's reads, never in their way; nothing unless the desktop app enabled it.
+        Updates.StartAfterStartup(Workspace);
     }
 
     /// <summary>Remembers window placement and sidebar width (written atomically off the UI thread).</summary>
@@ -250,6 +262,7 @@ public sealed class ShellViewModel : ObservableObject
     public void Shutdown()
     {
         Composer.Drafts.Flush();
+        Updates.Dispose();
         SettingsFeature.Shutdown();
         Workspace.Dispose();
     }

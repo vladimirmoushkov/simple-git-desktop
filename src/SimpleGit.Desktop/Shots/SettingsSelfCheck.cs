@@ -16,7 +16,8 @@ namespace SimpleGit.Desktop.Shots;
 /// repository (<see cref="SettingsFixture"/>): Settings opens at once and keeps focus inside, access keys, live theme and
 /// its revert, nested identities (Esc closes only the inner dialog), Repository settings (one at a time, Esc closes,
 /// remotes compared with the Git CLI), a check that waits for a sign-in shows "Waiting for sign-in…" and stops on Cancel
-/// while the window keeps handling input, a successful check, adding a remote, and GitHub sign-in cancel.
+/// while the window keeps handling input, a successful check, adding a remote, and GitHub sign-in cancel. Settings'
+/// About group: Copy diagnostics and "Check for updates" with the update notice from a fake client (<see cref="UpdatesCheck"/>).
 /// Exit code 0 when every check passes.
 /// </summary>
 internal static class SettingsSelfCheck
@@ -130,6 +131,10 @@ internal static class SettingsSelfCheck
         Check("cancelled identity edits are not saved", shell.Settings.Current.AuthorProfiles.All(profile => profile.Email != "robin@example.com"));
         Press(window, Key.Escape);
         Pump(100);
+
+        // ---------------------------------------------------------------- About: Copy diagnostics, Check for updates
+        // A fake HTTP client stands in for GitHub; nothing leaves the process (Shots/UpdatesCheck.cs).
+        UpdatesCheck.Settings(window, fixture, Check);
 
         // ---------------------------------------------------------------- Repository settings
         _ = feature.OpenRepositorySettingsAsync();

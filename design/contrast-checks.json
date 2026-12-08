@@ -3,6 +3,7 @@
   ["ChromeMuted","ChromeBg",4.5,"status text"],
   ["ChromeText","ChromeHover",7.0,"title button hover"],
   ["ChromeAccent","ChromeBg",4.5,"progress text"],
+  ["ChromeAccent","ChromeHover",4.5,"status-row notice button, hovered"],
   ["ChromeDanger","ChromeBg",4.5,"error text in status"],
   ["ChromeWarning","ChromeBg",4.5,"warning in status"],
   ["SelectorText","SelectorBg",7.0,"selector value"],

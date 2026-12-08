@@ -27,6 +27,15 @@ public sealed record OperationOptions
     public static OperationOptions UncancellableWrite { get; } = new() { Exclusive = true, CanCancel = false };
 }
 
+/// <summary>
+/// A quiet text button after a notice in the status row ("Undo", "Speed up"). Running it clears the notice first. At most
+/// two per notice.
+/// </summary>
+/// <param name="Label">The button's text, also its accessible name.</param>
+/// <param name="Run">What it does (UI thread).</param>
+/// <param name="Tooltip">What it does, in a sentence (the tooltip); null for none.</param>
+public sealed record NoticeAction(string Label, Action Run, string? Tooltip = null);
+
 /// <summary>An error shown in the status row until dismissed or until the user starts another operation.</summary>
 /// <param name="Summary">The headline, shown in the status row and as the Details dialog's headline.</param>
 /// <param name="Details">Full text for the Details dialog.</param>
@@ -169,20 +178,23 @@ public sealed class Operation : ObservableObject
             Text = text;
     });
 
-    /// <summary>Ends the operation successfully; <paramref name="notice"/> replaces the idle text until the next one.</summary>
-    public void Complete(string? notice = null) => _tracker.OnUi(() =>
+    /// <summary>
+    /// Ends the operation successfully; <paramref name="notice"/> replaces the idle text until the next one, with
+    /// <paramref name="actions"/> after it (at most two).
+    /// </summary>
+    public void Complete(string? notice = null, IReadOnlyList<NoticeAction>? actions = null) => _tracker.OnUi(() =>
     {
         // Cancel was pressed but the work finished anyway: report what happened, not "Cancelled".
-        _tracker.Finish(this, OperationState.Completed, notice, null);
+        _tracker.Finish(this, OperationState.Completed, notice, null, actions);
     });
 
     /// <summary>Ends the operation with an error that stays in the status row.</summary>
     public void Fail(Exception exception) => Fail(OperationError.From(exception, _text));
 
-    public void Fail(OperationError error) => _tracker.OnUi(() => _tracker.Finish(this, OperationState.Failed, null, error));
+    public void Fail(OperationError error) => _tracker.OnUi(() => _tracker.Finish(this, OperationState.Failed, null, error, null));
 
     /// <summary>Ends the operation as cancelled (the status row reads "Cancelled").</summary>
-    public void Cancelled() => _tracker.OnUi(() => _tracker.Finish(this, OperationState.Cancelled, "Cancelled", null));
+    public void Cancelled() => _tracker.OnUi(() => _tracker.Finish(this, OperationState.Cancelled, "Cancelled", null, null));
 
     /// <summary>Requests cancellation. Acknowledged at once (text "Cancelling…", no Cancel button).</summary>
     internal bool RequestCancel()
@@ -219,6 +231,7 @@ public sealed class OperationTracker : ObservableObject
     private Operation? _current;
     private OperationError? _error;
     private string? _notice;
+    private IReadOnlyList<NoticeAction> _noticeActions = [];
     private bool _isProgressVisible;
 
     public OperationTracker(IUiDispatcher ui, TimeProvider? time = null)
@@ -265,6 +278,9 @@ public sealed class OperationTracker : ObservableObject
     /// <summary>Muted text that replaces the idle text after an operation ("Cancelled", "Settings saved").</summary>
     public string? Notice { get => _notice; private set => Set(ref _notice, value); }
 
+    /// <summary>The quiet buttons after <see cref="Notice"/> (empty for most notices); they go with it.</summary>
+    public IReadOnlyList<NoticeAction> NoticeActions { get => _noticeActions; private set => Set(ref _noticeActions, value); }
+
     /// <summary>Raised whenever busy, writing or error state changes (command enable state follows it).</summary>
     public event Action? StateChanged;
 
@@ -281,7 +297,7 @@ public sealed class OperationTracker : ObservableObject
         if (!options.Background)
         {
             Error = null;
-            Notice = null;
+            SetNotice(null, null);
         }
         _running.Add(operation);
         if (ReferenceEquals(Foremost(), operation))
@@ -338,13 +354,36 @@ public sealed class OperationTracker : ObservableObject
 
     public void ReportError(Exception exception, string? operation = null) => ReportError(OperationError.From(exception, operation));
 
-    public void ShowNotice(string? notice) => OnUi(() =>
+    public void ShowNotice(string? notice) => ShowNotice(notice, null);
+
+    /// <summary>Shows <paramref name="notice"/> with up to two quiet buttons after it (<see cref="NoticeAction"/>).</summary>
+    public void ShowNotice(string? notice, IReadOnlyList<NoticeAction>? actions) => OnUi(() =>
     {
-        Notice = notice;
+        SetNotice(notice, actions);
         RaiseState();
     });
 
-    internal void Finish(Operation operation, OperationState state, string? notice, OperationError? error)
+    /// <summary>A notice button was pressed: the notice goes, then the action runs. Ignored once the notice was replaced.</summary>
+    public void RunNoticeAction(NoticeAction action)
+    {
+        if (!_noticeActions.Contains(action))
+            return;
+        SetNotice(null, null);
+        RaiseState();
+        action.Run();
+    }
+
+    private void SetNotice(string? notice, IReadOnlyList<NoticeAction>? actions)
+    {
+        if (actions is { Count: > 2 })
+            throw new ArgumentException("A notice has at most two buttons.", nameof(actions));
+        // The buttons first: the view shows them only while the notice is shown.
+        NoticeActions = notice == null || actions == null ? [] : actions;
+        Notice = notice;
+    }
+
+    internal void Finish(Operation operation, OperationState state, string? notice, OperationError? error,
+        IReadOnlyList<NoticeAction>? actions)
     {
         if (!_running.Remove(operation))
             return;
@@ -352,7 +391,7 @@ public sealed class OperationTracker : ObservableObject
         if (error != null)
             Error = error;
         else if (notice != null && !operation.Options.Background)
-            Notice = notice;
+            SetNotice(notice, actions);
         if (ReferenceEquals(_current, operation))
         {
             var next = Foremost();

@@ -65,7 +65,10 @@ public sealed record CherryPickResult(CherryPickState? State, CherryPickStop? St
 {
     public bool Completed => State == null;
 
-    public static CherryPickResult Done(string message) => new(null, null, [], message);
+    /// <summary>The commits a completed run made, oldest first (for a continue or skip, since the sequence began).</summary>
+    public IReadOnlyList<string> Created { get; init; } = [];
+
+    public static CherryPickResult Done(string message, IReadOnlyList<string> created) => new(null, null, [], message) { Created = created };
 }
 
 /// <summary>A local or remote-tracking branch and the commit it points at (the History-of selector).</summary>
@@ -114,7 +117,7 @@ public sealed partial class GitRepository
             var head = await ResolveTipAsync(repository, CancellationToken.None).ConfigureAwait(false);
             var result = await RunLocalAsync(directory, ["cherry-pick", .. options.Arguments, .. commits], progress).ConfigureAwait(false);
             if (result.ExitCode == 0)
-                return CherryPickResult.Done(Combined(result));
+                return CherryPickResult.Done(Combined(result), await CreatedSinceAsync(directory, head).ConfigureAwait(false));
             var state = await ReadCherryPickStateAsync(repository, CancellationToken.None).ConfigureAwait(false);
             if (state is { PickHead: null, Applied.Count: 0 } && state.OriginalHead == head &&
                 await ResolveTipAsync(repository, CancellationToken.None).ConfigureAwait(false) == head)
@@ -161,7 +164,7 @@ public sealed partial class GitRepository
             var result = await RunLocalAsync(directory, ["cherry-pick", step], progress).ConfigureAwait(false);
             var state = await ReadCherryPickStateAsync(repository, CancellationToken.None).ConfigureAwait(false);
             if (result.ExitCode == 0 && state == null)
-                return CherryPickResult.Done(Combined(result));
+                return CherryPickResult.Done(Combined(result), await CreatedSinceAsync(directory, before.Head ?? head).ConfigureAwait(false));
             // Nothing moved (conflicts left, nothing to commit): Git's refusal is the answer, the stop stays as it was.
             if (state == null || result.ExitCode != 0 && state.PickHead == before.PickHead &&
                 await ResolveTipAsync(repository, CancellationToken.None).ConfigureAwait(false) == head)
@@ -195,6 +198,14 @@ public sealed partial class GitRepository
         var result = await _git.RunTrackedAsync(directory, args, new ProgressTracker(TrackedOperation.Local, progress),
             CancellationToken.None, interactive: false, environment).ConfigureAwait(false);
         return result ?? throw new OperationCanceledException();
+    }
+
+    /// <summary>The commits HEAD has that <paramref name="since"/> has not, oldest first (all of HEAD's when null).</summary>
+    private async Task<IReadOnlyList<string>> CreatedSinceAsync(string directory, string? since)
+    {
+        var result = await _git.RunAsync(directory, ["rev-list", "--reverse", since == null ? "HEAD" : $"{since}..HEAD", "--"],
+            CancellationToken.None).ConfigureAwait(false);
+        return result.ExitCode == 0 ? Lines(result.Output) : [];
     }
 
     private static string Combined(GitResult result) =>

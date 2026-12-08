@@ -65,6 +65,7 @@ public sealed class CherryPickTests
 
         Assert.True(result.Completed);
         Assert.Equal(["Add g.txt", "Add line d", "Main edits line a"], Git(repo, "log", "--format=%s", "-3").Split('\n'));
+        Assert.Equal(Git(repo, "rev-list", "--reverse", "HEAD~2..HEAD").Split('\n'), result.Created);
         Assert.EndsWith($"(cherry picked from commit {addG})", Git(repo, "log", "-1", "--format=%B"));
         Assert.EndsWith($"(cherry picked from commit {addD})", Git(repo, "log", "-1", "--format=%B", "HEAD~1"));
         Assert.Equal("", Status(repo));
@@ -131,6 +132,8 @@ public sealed class CherryPickTests
         var continued = await core.ContinueCherryPickAsync(location);
 
         Assert.True(continued.Completed, continued.Message);
+        Assert.Equal(Git(repo, "rev-list", "--reverse", $"{original}..HEAD").Split('\n'), continued.Created);
+        Assert.Equal(3, continued.Created.Count);
         Assert.Equal(["Add g.txt", "Edit line a", "Add line d", "Main edits line a"], Git(repo, "log", "--format=%s", "-4").Split('\n'));
         Assert.Equal($"Edit line a\n\n(cherry picked from commit {editA})", Git(repo, "log", "-1", "--format=%B", "HEAD~1"));
         Assert.Equal("a main and feature\n" + Lines[2..] + "z\n", File.ReadAllText(Path.Combine(repo, "f.txt")).ReplaceLineEndings("\n"));
@@ -392,6 +395,37 @@ public sealed class CherryPickTests
         Assert.Empty((await core.ListMissingCommitsAsync(location, head, head)).Missing);
         // Without a HEAD every commit of the tip is missing (the base included).
         Assert.Equal(4, (await core.ListMissingCommitsAsync(location, null, tip)).Missing.Count);
+    }
+
+    [Fact]
+    public async Task Taking_a_side_resolves_and_stages_the_path_and_a_deleted_side_stages_the_deletion()
+    {
+        using var sandbox = new Sandbox();
+        var repo = sandbox.Init();
+        var (_, editA, _) = Diverged(sandbox, repo);
+        Git(repo, "switch", "--quiet", "-c", "remover", "feature~2");
+        Git(repo, "rm", "--quiet", "f.txt");
+        var removal = sandbox.Commit(repo, "Remove f.txt");
+        Git(repo, "switch", "--quiet", "main");
+        var (core, location) = await OpenAsync(repo);
+        using var _ = core;
+
+        Assert.Equal(CherryPickStop.Conflicts, (await core.CherryPickAsync(location, [editA], CherryPickOptions.Default)).Stop);
+        await core.TakeConflictSideAsync(location, "f.txt", ConflictSide.Theirs);
+        Assert.Equal(("M  f.txt", "a feature\n" + Lines[2..] + "z\n"), (Status(repo),
+            File.ReadAllText(Path.Combine(repo, "f.txt")).ReplaceLineEndings("\n")));
+        await core.AbortCherryPickAsync(location);
+
+        // Deleted on the picked side, modified here: keeping this side keeps main's file (the commit becomes empty) and
+        // taking the picked side's version deletes it.
+        Assert.Equal(CherryPickStop.Conflicts, (await core.CherryPickAsync(location, [removal], CherryPickOptions.Default)).Stop);
+        await core.TakeConflictSideAsync(location, "f.txt", ConflictSide.Ours);
+        Assert.Equal(("", true), (Status(repo), File.Exists(Path.Combine(repo, "f.txt"))));
+        await core.AbortCherryPickAsync(location);
+        Assert.Equal(CherryPickStop.Conflicts, (await core.CherryPickAsync(location, [removal], CherryPickOptions.Default)).Stop);
+        await core.TakeConflictSideAsync(location, "f.txt", ConflictSide.Theirs);
+        Assert.Equal(("D  f.txt", false), (Status(repo), File.Exists(Path.Combine(repo, "f.txt"))));
+        await Assert.ThrowsAsync<GitException>(() => core.TakeConflictSideAsync(location, "f.txt", ConflictSide.Ours));
     }
 
     [Fact]

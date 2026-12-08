@@ -656,13 +656,17 @@ public sealed class SubmodulesWorkflow : ObservableObject
         }
         ApplyHeader(entry);
         var (from, to, staged) = Range(entry);
-        var row = TargetRow;
-        Detail.ShowStagePointer = row is { Staged: false, CanStage: true, Change.CommitMoved: true } ||
-                                  row == null && entry.IsInitialized && to != null && !string.Equals(to, from, StringComparison.OrdinalIgnoreCase);
-        Detail.ShowCheckOutRecorded = !staged && entry.IsInitialized && to != null && !string.Equals(to, from, StringComparison.OrdinalIgnoreCase);
-        Detail.ShowPullLatest = _isOpen && entry.IsInitialized;
+        // One action set for the submodule wherever it shows (a Changes row or the list): what it allows follows its state,
+        // the checked-out commit against the one the index records. Only the primary button follows the place.
+        var moved = entry is { IsInitialized: true, Head: { } head } && !string.Equals(head, entry.Recorded, StringComparison.OrdinalIgnoreCase);
+        Detail.ShowStagePointer = moved;
+        Detail.ShowCheckOutRecorded = moved;
+        Detail.ShowPullLatest = entry.IsInitialized;
         Detail.ShowInitialize = !entry.IsInitialized && entry.Directory.Length > 0;
         Detail.ShowOpen = entry.IsInitialized;
+        // The branch Pull latest follows and the URL come from .gitmodules, read once per file stamp.
+        if (entry.IsInitialized)
+            ReadDeclarations();
         Detail.CheckOutRecordedText = $"Check out the recorded {SubmoduleItem.Short(entry.Recorded)}";
         Detail.PullLatestText = DeclarationOf(entry.Path)?.Branch is { Length: > 0 } branch && branch != "." ? $"Pull latest from {branch}" : "Pull latest";
         Detail.StagePointerIsPrimary = !_isOpen && Detail.ShowStagePointer;

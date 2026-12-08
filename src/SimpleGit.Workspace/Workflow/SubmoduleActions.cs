@@ -105,6 +105,16 @@ public sealed class SubmoduleActions
 
     private string? BackBlocked() => Workspace.Session?.Superproject == null ? "This repository is not a submodule" : null;
 
+    private string? AddBlocked() => CheckoutBlocked() ?? OperationBlocked() ??
+        (Workspace.Session?.Status.Head == null ? "Commit once before adding a submodule" : null);
+
+    private string? RemoveBlocked(object? parameter) => CheckoutBlocked() ?? OperationBlocked() ?? EntryOf(parameter) switch
+    {
+        null => "Select a submodule",
+        { Directory.Length: 0 } entry => $"{entry.Name} is no longer in the index",
+        _ => null
+    };
+
     /// <summary>The unstaged Changes row that stages the submodule's new commit, if any.</summary>
     private FileItem? PointerRow(SubmoduleEntry entry) =>
         Workspace.Changes.Unstaged.FirstOrDefault(item => item.Path == entry.Path && item is { IsSubmodule: true, CanStage: true });
@@ -127,13 +137,16 @@ public sealed class SubmoduleActions
             parameter => StageBlocked(parameter) == null, parameter => StageBlocked(parameter));
         Commands[SubmoduleCommands.SyncUrl].SetHandler(parameter => SyncUrlAsync(EntryOf(parameter)), parameter => SyncBlocked(parameter) == null,
             parameter => SyncBlocked(parameter));
+        Commands[SubmoduleCommands.Add].SetHandler(_ => AddAsync(), _ => AddBlocked() == null, _ => AddBlocked());
+        Commands[SubmoduleCommands.Remove].SetHandler(parameter => RemoveAsync(EntryOf(parameter)), parameter => RemoveBlocked(parameter) == null,
+            parameter => RemoveBlocked(parameter));
     }
 
     private static readonly string[] Ids =
     [
         SubmoduleCommands.Open, SubmoduleCommands.BackToSuperproject, SubmoduleCommands.Initialize, SubmoduleCommands.InitializeAll,
         SubmoduleCommands.UpdateAll, SubmoduleCommands.CheckOutRecorded, SubmoduleCommands.PullLatest, SubmoduleCommands.StagePointer,
-        SubmoduleCommands.SyncUrl
+        SubmoduleCommands.SyncUrl, SubmoduleCommands.Add, SubmoduleCommands.Remove
     ];
 
     /// <summary>Labels name the submodule and the commit: "Open web", "Check out the recorded a1b2c3d4", "Pull latest from main".</summary>
@@ -146,6 +159,7 @@ public sealed class SubmoduleActions
         var branch = entry != null ? List.DeclarationOf(entry.Path)?.Branch : null;
         Commands[SubmoduleCommands.PullLatest].Label = branch is { Length: > 0 } && branch != "." ? $"Pull latest from {branch}" : "Pull latest";
         Commands[SubmoduleCommands.SyncUrl].Label = entry != null ? $"Sync the URL of {entry.Name}" : "Sync URL";
+        Commands[SubmoduleCommands.Remove].Label = entry != null ? $"Remove {entry.Name}…" : "Remove submodule…";
         Commands[SubmoduleCommands.BackToSuperproject].Label = Workspace.Session?.Superproject is { } superproject
             ? $"Back to {superproject.Name}" : "Back";
         foreach (var id in Ids)
@@ -283,6 +297,61 @@ public sealed class SubmoduleActions
             $"{entry.Name}'s URL now matches .gitmodules").ConfigureAwait(true);
     }
 
+    /// <summary>
+    /// "Add submodule…": the dialog (URL, folder, branch), then <c>git submodule add</c> with Git's progress and Cancel while
+    /// data moves. The list then shows it, selected; the new submodule and <c>.gitmodules</c> are staged.
+    /// </summary>
+    public async Task<bool> AddAsync()
+    {
+        if (AddBlocked() != null || Workspace.Session is not { Location.WorktreePath: { } worktree } session || Operations.IsWriting)
+            return false;
+        var dialog = new AddSubmoduleDialog(session.RepositoryName, worktree,
+            List.Entries.Select(entry => entry.Path).ToHashSet(StringComparer.Ordinal));
+        if (!await _shell.Dialogs.ShowAsync(dialog).ConfigureAwait(true) || !CanStillWrite(session))
+            return false;
+        var url = dialog.Url.Text.Trim();
+        var path = dialog.RelativePath;
+        var branch = dialog.Branch.Text.Trim();
+        var ok = await WriteAsync(session, $"Adding {path}…", $"Adding {path}", mayPrompt: true,
+            (progress, token) => session.Git.AddSubmoduleAsync(session.Location, url, path, branch.Length > 0 ? branch : null, progress, token),
+            $"Added {path} · commit to record it").ConfigureAwait(true);
+        if (ok && SameCheckout(session))
+        {
+            void Select()
+            {
+                List.ListApplied -= Select;
+                if (List.Entries.Any(entry => entry.Path == path))
+                {
+                    List.OpenList();
+                    List.SelectInList(path);
+                }
+            }
+            List.ListApplied += Select;
+        }
+        return ok;
+    }
+
+    /// <summary>
+    /// "Remove submodule…": a destructive confirmation naming the path (Cancel is the default, the changes inside it are
+    /// counted), then <c>git submodule deinit --force</c> and <c>git rm</c>; the removal is staged.
+    /// </summary>
+    public async Task<bool> RemoveAsync(SubmoduleEntry? entry)
+    {
+        if (entry == null || RemoveBlocked(entry) != null || Workspace.Session is not { } session || Operations.IsWriting)
+            return false;
+        var location = session.Location;
+        var inside = Workspace.Submodules.InsideCountsFor(location).TryGetValue(entry.Path, out var count) ? count : 0;
+        var lost = inside > 0 ? $" Its {(inside == 1 ? "change" : $"{inside:N0} changes")} inside {(inside == 1 ? "is" : "are")} discarded." : "";
+        var dialog = new ConfirmationDialog($"Remove the submodule {entry.Name}?",
+            $"Its files are deleted from this checkout and the removal is staged with .gitmodules; commit to record it.{lost} " +
+            "Git keeps its repository under .git/modules, so its commits stay.", entry.Path, "Remove", destructive: true);
+        if (!await _shell.Dialogs.ShowAsync(dialog).ConfigureAwait(true) || !CanStillWrite(session))
+            return false;
+        return await WriteAsync(session, $"Removing {entry.Path}…", $"Removing {entry.Path}", mayPrompt: false,
+            (_, _) => session.Git.RemoveSubmoduleAsync(location, entry.Path),
+            $"Removed {entry.Path} · commit to record it").ConfigureAwait(true);
+    }
+
     // ------------------------------------------------------------------ what a move would risk
 
     /// <summary>Changes inside (from the scan) and commits on no branch (when the detail read them), in words.</summary>
@@ -330,17 +399,22 @@ public sealed class SubmoduleActions
     }
 
     /// <summary>
-    /// One exclusive write with Git's progress in the status row and Cancel while data moves (Core says when the write must
-    /// finish), then a background refresh (after a failure too: a stopped update may have moved some submodules).
+    /// One exclusive write with Git's progress in the status row and, for a transfer (<paramref name="mayPrompt"/>), Cancel
+    /// while data moves (Core says when the write must finish); then a background refresh (after a failure too: a stopped
+    /// update may have moved some submodules).
     /// </summary>
     private async Task<bool> WriteAsync(WorkspaceSession session, string text, string subject, bool mayPrompt,
         Func<IProgress<GitProgress>, CancellationToken, Task> work, string notice)
     {
+        // A local write (Sync URL, Remove) has nothing to cancel once it runs; a transfer may prompt and can be cancelled.
+        var transfer = mayPrompt;
         var ok = await Operations.RunAsync(text, async operation =>
         {
+            if (!transfer)
+                operation.EnterFinishing();
             using var progress = new GitOperationProgress(operation, subject, Workspace.Time, mayPrompt);
             await Task.Run(() => work(progress, operation.Token)).ConfigureAwait(true);
-        }, OperationOptions.Write, notice).ConfigureAwait(true);
+        }, transfer ? OperationOptions.Write : OperationOptions.UncancellableWrite, notice).ConfigureAwait(true);
         if (SameCheckout(session))
             Workspace.Refresh(background: true);
         return ok;

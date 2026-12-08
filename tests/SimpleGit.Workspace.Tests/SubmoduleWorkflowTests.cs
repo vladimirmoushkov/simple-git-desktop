@@ -291,6 +291,57 @@ public sealed class SubmoduleWorkflowTests
     }
 
     [Fact]
+    public void Add_and_remove_stage_what_git_stages()
+    {
+        var fixture = Create();
+        var docs = Path.Combine(fixture.Upstreams, "docs");
+        Directory.CreateDirectory(docs);
+        GitSandbox.Run(docs, "init", "--quiet", "--initial-branch=main");
+        var tip = GitSandbox.Commit(docs, "README.md", "# docs\n", "Start docs");
+        using var harness = new HeaderHarness();
+        OpenSettled(harness, fixture.Super);
+        var list = harness.Shell.Submodules;
+
+        var run = harness.Execute(SubmoduleCommands.Add);
+        var dialog = harness.Dialog<AddSubmoduleDialog>();
+        Assert.Equal("Into platform: the submodule and .gitmodules are staged, ready to commit", dialog.Subtitle);
+        dialog.Url.Text = docs;
+        // The folder follows the URL until it is edited.
+        Assert.Equal("docs", dialog.Path.Text);
+        dialog.Path.Text = "libs/web";
+        Assert.False(dialog.CanAccept);
+        Assert.Equal("libs/web is already a submodule.", dialog.Path.ValidationError);
+        dialog.Path.Text = "../outside";
+        Assert.False(dialog.CanAccept);
+        dialog.Path.Text = "docs/manual";
+        dialog.Url.Text = docs + " ";
+        Assert.Equal("docs/manual", dialog.Path.Text);
+        harness.Accept(dialog);
+        harness.Finish(run);
+        Assert.Null(harness.Shell.Operations.Error);
+        Assert.Equal("Added docs/manual · commit to record it", harness.Shell.Operations.Notice);
+        Assert.Equal(tip, GitSandbox.Run(Path.Combine(fixture.Super, "docs", "manual"), "rev-parse", "HEAD"));
+        Assert.Contains("docs/manual", GitSandbox.Run(fixture.Super, "diff", "--cached", "--name-only").Split('\n'));
+        Assert.True(harness.Ui.RunUntil(() => list.IsOpen && list.ListSelection?.Path == "docs/manual"));
+
+        // Remove asks first (destructive, Cancel by default, the path named), then stages the removal.
+        list.SelectInList("libs/web");
+        Assert.Equal("Remove web…", harness.Shell.Commands[SubmoduleCommands.Remove].Label);
+        run = harness.Execute(SubmoduleCommands.Remove);
+        var confirm = harness.Dialog<ConfirmationDialog>();
+        Assert.Equal(("Remove the submodule web?", "libs/web", true, DialogDefault.Cancel),
+            (confirm.Title, confirm.Target, confirm.IsDestructive, confirm.Default));
+        harness.Accept(confirm);
+        harness.Finish(run);
+        Assert.Null(harness.Shell.Operations.Error);
+        Assert.Equal("", GitSandbox.Run(fixture.Super, "ls-files", "--", "libs/web"));
+        Assert.DoesNotContain("libs/web", GitSandbox.Run(fixture.Super, "show", ":.gitmodules"), StringComparison.Ordinal);
+        Assert.True(harness.Ui.RunUntil(() => list.Items.All(item => item.Path != "libs/web")));
+        Assert.Equal("web", AddSubmoduleDialog.DefaultPath("https://example.com/acme/web.git/"));
+        Assert.Equal("tool", AddSubmoduleDialog.DefaultPath("git@example.com:acme/tool.git"));
+    }
+
+    [Fact]
     public void A_detached_checkout_with_commits_on_no_branch_names_them_before_it_moves()
     {
         var fixture = Create();

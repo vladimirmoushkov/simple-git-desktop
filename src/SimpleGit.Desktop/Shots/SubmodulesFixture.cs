@@ -135,6 +135,18 @@ internal sealed class SubmodulesFixture : IDisposable
         return Git(upstream, null, "rev-parse", "HEAD");
     }
 
+    /// <summary>A new upstream with one commit (for Add submodule); returns its folder.</summary>
+    public string NewUpstream(string name)
+    {
+        var upstream = Path.Combine(Upstreams, name);
+        Directory.CreateDirectory(upstream);
+        Git(upstream, null, "init", "--quiet", "--initial-branch=main");
+        Write(upstream, "README.md", $"# {name}\n");
+        Git(upstream, null, "add", "-A");
+        Git(upstream, null, "commit", "--quiet", "-m", $"Start {name}");
+        return upstream;
+    }
+
     public void Write(string directory, string path, string text)
     {
         var full = Path.Combine(directory, path.Replace('/', Path.DirectorySeparatorChar));

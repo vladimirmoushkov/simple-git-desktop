@@ -20,13 +20,15 @@ namespace SimpleGit.Desktop.Shots;
 /// <list type="bullet">
 /// <item><c>--shots &lt;dir&gt; --area submodules</c> renders, light and dark, at 1270×810 and the minimum 1040×608, scale 1.0
 /// and 1.5: a moved submodule's row and detail in Changes, a submodule changed only inside (its disabled stage button and
-/// tooltip), the Submodules list with a moved and an uninitialized submodule's detail, the Update all confirmation, and an
+/// tooltip), the Submodules list with a moved and an uninitialized submodule's detail, the Update all confirmation, the Add
+/// submodule dialog and the Remove confirmation, and an
 /// open submodule (the title's "platform ›", "Back to platform" in the status row, the repository flyout with the
 /// submodules nested under their superproject).</item>
 /// <item><c>--selfcheck --area submodules</c> drives them: the rows and their stage buttons (Stage all, the keyboard and
 /// the context menu stage only what Git can stage), the detail's commits compared with the Git CLI, the list and its
 /// order, the Git processes of an unchanged refresh and of F5, Initialize, Open and Back, Pull latest, Stage the new
-/// pointer, Check out recorded and Sync URL, each checked with the Git CLI.</item>
+/// pointer, Check out recorded, Update all's question, Sync URL, Add submodule and Remove submodule, each checked with the
+/// Git CLI.</item>
 /// </list>
 /// </summary>
 internal static class SubmoduleShots
@@ -132,6 +134,24 @@ internal static class SubmoduleShots
         Pump(() => shell.Dialogs.Current is ConfirmationDialog, 3_000);
         Pump(() => false, 150);
         count += Capture(window, directory, $"submodules-update-all-dialog-{suffix}");
+        shell.Dialogs.Current?.Cancel();
+        Pump(() => false, 80);
+
+        // Add submodule… with a URL typed (the folder follows it), and Remove's confirmation.
+        _ = shell.Commands[SubmoduleCommands.Add].ExecuteAsync();
+        Pump(() => shell.Dialogs.Current is AddSubmoduleDialog, 3_000);
+        if (shell.Dialogs.Current is AddSubmoduleDialog add)
+            add.Url.Text = "https://example.com/acme/guide.git";
+        Pump(() => false, 150);
+        count += Capture(window, directory, $"submodules-add-dialog-{suffix}");
+        shell.Dialogs.Current?.Cancel();
+        Pump(() => false, 80);
+        list.SelectInList("libs/api");
+        Pump(() => list.Target?.Path == "libs/api", 2_000);
+        _ = shell.Commands[SubmoduleCommands.Remove].ExecuteAsync();
+        Pump(() => shell.Dialogs.Current is ConfirmationDialog, 3_000);
+        Pump(() => false, 150);
+        count += Capture(window, directory, $"submodules-remove-confirm-{suffix}");
         shell.Dialogs.Current?.Cancel();
         Pump(() => false, 80);
 
@@ -436,6 +456,35 @@ internal static class SubmoduleShots
         shell.Dialogs.Current?.Cancel();
         Pump(() => false, 100);
         Expect("cancelled, nothing moved", Git(fixture.Api, "rev-parse", "HEAD") != Git(fixture.Super, "rev-parse", ":libs/api"));
+
+        // ---------------------------------------------------------------- Add submodule…, Remove submodule…
+        var guide = fixture.NewUpstream("guide");
+        _ = commands[SubmoduleCommands.Add].ExecuteAsync();
+        Pump(() => shell.Dialogs.Current is AddSubmoduleDialog, 5_000);
+        var add = shell.Dialogs.Current as AddSubmoduleDialog;
+        if (add != null)
+        {
+            add.Url.Text = guide;
+            Expect($"Add submodule fills the folder from the URL ({add.Path.Text})", add.Path.Text == "guide");
+            add.Path.Text = "docs/guide";
+            add.Accept();
+        }
+        Pump(() => shell.Dialogs.Current == null && !shell.Operations.IsBusy && list.Items.Any(item => item.Path == "docs/guide"), 60_000);
+        AppIdle.Wait(window, fixture.Super);
+        Expect("Add submodule clones it and stages it with .gitmodules", shell.Operations.Error == null &&
+            Git(Path.Combine(fixture.Super, "docs", "guide"), "rev-parse", "HEAD") == Git(guide, "rev-parse", "HEAD") &&
+            Git(fixture.Super, "diff", "--cached", "--name-only").Split('\n').Contains("docs/guide") && list.ListSelection?.Path == "docs/guide");
+        list.SelectInList("libs/infra");
+        Pump(() => list.Target?.Path == "libs/infra", 2_000);
+        _ = commands[SubmoduleCommands.Remove].ExecuteAsync();
+        Pump(() => shell.Dialogs.Current is ConfirmationDialog, 5_000);
+        var remove = shell.Dialogs.Current as ConfirmationDialog;
+        Expect("Remove asks first, destructive, naming the path", remove is { IsDestructive: true, Target: "libs/infra", Default: DialogDefault.Cancel });
+        remove?.Accept();
+        Pump(() => shell.Dialogs.Current == null && !shell.Operations.IsBusy && list.Items.All(item => item.Path != "libs/infra"), 60_000);
+        AppIdle.Wait(window, fixture.Super);
+        Expect("Remove stages the removal as git rm does", shell.Operations.Error == null &&
+            Git(fixture.Super, "ls-files", "--", "libs/infra") == "" && list.Items.All(item => item.Path != "libs/infra"));
         list.Close();
     }
 

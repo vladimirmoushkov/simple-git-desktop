@@ -87,7 +87,7 @@ Which area covers what:
 | History of another branch, cherry-pick, its banner and the conflict tools | `history` (alone: `cherrypick`) | `cherrypick` |
 | Settings, identities, repository settings | `settings` | `settings` |
 | "Speed up Git": the Clone checkbox, status-row notice buttons and the one-time offer; the Repository settings checkbox | `header`, `settings` (`SpeedUpCheck`) | `speedup` |
-| Submodules: their Changes rows (stage button, Stage all, keyboard), a submodule's detail, the Submodules row and list, the Git processes of a refresh and F5, Initialize, Open and Back (title, status row, repository flyout), Pull latest, Stage the new pointer, Check out recorded, Update all, Sync URL | `submodules` (`SubmoduleShots.Check`; "changed inside" timing stays in `changes`) | `submodules` |
+| Submodules: their Changes rows (stage button, Stage all, keyboard), a submodule's detail, the Submodules row and list, the Git processes of a refresh and F5, Initialize, Open and Back (title, status row, repository flyout), Pull latest, Stage the new pointer, Check out recorded, Update all, Sync URL, Add and Remove submodule | `submodules` (`SubmoduleShots.Check`; "changed inside" timing stays in `changes`) | `submodules` |
 
 - `--selfcheck --area all` runs every area in child processes (`submodules` included). There is no `--selfcheck --area stash`, `sync` or `speedup`;
   `--selfcheck --area cherrypick` runs only the cherry-pick checks, which `history` runs too.

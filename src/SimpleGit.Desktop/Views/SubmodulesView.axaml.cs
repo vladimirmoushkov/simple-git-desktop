@@ -35,6 +35,16 @@ public sealed partial class SubmodulesView : UserControl
     {
         _workflow = workflow;
         DataContext = workflow;
+        // "Sync the URL of web", "Remove web…": the binder sets a menu item's header once; the labels follow the selection.
+        if (SubmoduleMenuButton.Flyout is MenuFlyout menu)
+            menu.Opening += (_, _) =>
+            {
+                if (CommandBinder.Resolve(this) is not { } commands)
+                    return;
+                foreach (var item in menu.Items.OfType<MenuItem>())
+                    if (CommandBinder.GetCommand(item) is { } id && commands.TryGet(id, out var command))
+                        item.Header = commands.AccessText(command);
+            };
     }
 
     /// <summary>Focus target for F6: the list.</summary>

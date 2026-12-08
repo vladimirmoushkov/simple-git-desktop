@@ -75,8 +75,11 @@
         <sg:Icon Data="{StaticResource IconMore}" Size="15" />
         <Button.Flyout>
           <MenuFlyout Placement="BottomEdgeAlignedRight">
+            <MenuItem input:CommandBinder.Command="submodules.add" />
             <MenuItem input:CommandBinder.Command="submodules.initializeAll" />
+            <Separator />
             <MenuItem input:CommandBinder.Command="submodules.syncUrl" />
+            <MenuItem input:CommandBinder.Command="submodules.remove" />
           </MenuFlyout>
         </Button.Flyout>
       </Button>

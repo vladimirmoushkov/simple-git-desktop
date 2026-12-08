@@ -337,6 +337,39 @@ public sealed class SubmoduleRepositoryTests
     }
 
     [Fact]
+    public async Task Add_and_remove_leave_what_git_leaves()
+    {
+        using var sandbox = new Sandbox();
+        var (super, upstreams) = Superproject(sandbox);
+        var extra = sandbox.Init(Path.Combine("upstreams", "extra"));
+        sandbox.Write(extra, "README.md", "extra\n");
+        var tip = sandbox.Commit(extra, "Start extra");
+        Sandbox.Run(extra, "branch", "stable");
+        using var core = await CoreAsync(sandbox);
+        var location = await core.OpenAsync(super);
+
+        await core.AddSubmoduleAsync(location, extra, "libs\\extra", "stable", null, CancellationToken.None);
+        Assert.Equal(tip, Head(Path.Combine(super, "libs", "extra")));
+        Assert.EndsWith("extra", Sandbox.Run(super, "config", "--file", ".gitmodules", "submodule.libs/extra.url").Trim(), StringComparison.Ordinal);
+        Assert.Equal("stable", Sandbox.Run(super, "config", "--file", ".gitmodules", "submodule.libs/extra.branch").Trim());
+        Assert.Equal([".gitmodules", "libs/extra"], Sandbox.Run(super, "diff", "--cached", "--name-only").Split('\n', StringSplitOptions.RemoveEmptyEntries).Order(StringComparer.Ordinal));
+        Assert.Contains(core.ListSubmodules(location)!, entry => entry is { Path: "libs/extra", IsInitialized: true });
+
+        await core.RemoveSubmoduleAsync(location, "libs/web");
+        Assert.False(Directory.Exists(Path.Combine(super, "libs", "web")) && Directory.EnumerateFileSystemEntries(Path.Combine(super, "libs", "web")).Any());
+        Assert.Equal("", Sandbox.Run(super, "ls-files", "--", "libs/web").Trim());
+        Assert.DoesNotContain("libs/web", Sandbox.Run(super, "show", ":.gitmodules"), StringComparison.Ordinal);
+        Assert.DoesNotContain(core.ListSubmodules(location)!, entry => entry.Path == "libs/web");
+        // Git keeps the submodule's own repository, so its commits are not lost.
+        Assert.True(Directory.Exists(Path.Combine(super, ".git", "modules", "libs", "web")));
+
+        await Assert.ThrowsAsync<ArgumentException>(() => core.AddSubmoduleAsync(location, extra, "../outside", null, null, CancellationToken.None));
+        Assert.Throws<ArgumentException>(() => GitRepository.SubmodulePath("C:/elsewhere"));
+        Assert.Equal("libs/a", GitRepository.SubmodulePath(" /libs\\a/ "));
+        _ = upstreams;
+    }
+
+    [Fact]
     public async Task Unreferenced_commits_are_counted_only_for_a_detached_checkout()
     {
         using var sandbox = new Sandbox();

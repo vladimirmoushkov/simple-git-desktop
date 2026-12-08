@@ -2,7 +2,7 @@ namespace SimpleGit.Workspace.Commands;
 
 /// <summary>
 /// Submodules as sub-repositories: open one (and go back to its superproject), initialize, check out the recorded or the
-/// latest commit, stage the new commit, and copy the URL from <c>.gitmodules</c>. Owner: changes feature (handlers in
+/// latest commit, stage the new commit, copy the URL from <c>.gitmodules</c>, and add or remove one. Owner: changes feature (handlers in
 /// <see cref="Workflow.SubmoduleActions"/>). The parameter, where one is given, is the list's
 /// <see cref="Workflow.SubmoduleItem"/>; without one a command acts on the submodule the comparison area shows.
 /// </summary>
@@ -17,6 +17,8 @@ public static class SubmoduleCommands
     public const string PullLatest = "submodules.pullLatest";
     public const string StagePointer = "submodules.stagePointer";
     public const string SyncUrl = "submodules.syncUrl";
+    public const string Add = "submodules.add";
+    public const string Remove = "submodules.remove";
 
     public static void Register(CommandRegistry registry)
     {
@@ -38,5 +40,9 @@ public static class SubmoduleCommands
             null, "IconPlus", CommandFlags.Write);
         registry.Register(SyncUrl, "Sync URL", "Copy the submodule's URL from .gitmodules into this repository's configuration", null, null,
             CommandFlags.Write);
+        registry.Register(Add, "Add submodule…", "Clone a repository into a folder of this checkout as a submodule (staged, ready to commit)",
+            null, "IconPlus", CommandFlags.Write);
+        registry.Register(Remove, "Remove submodule…", "Remove the submodule from this checkout and stage the removal (asks first)", null,
+            "IconDelete", CommandFlags.Write);
     }
 }

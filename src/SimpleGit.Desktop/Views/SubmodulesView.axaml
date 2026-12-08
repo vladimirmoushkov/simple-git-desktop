@@ -42,20 +42,22 @@
     <!-- Row, 44 px: the name (and its folder, muted) with the state tag at the right; under it the branch or "detached",
          the checked-out commit and the recorded one -->
     <DataTemplate DataType="wf:SubmoduleItem">
-      <Grid Height="44" Background="Transparent" ColumnDefinitions="*,Auto">
+      <Grid Height="44" Background="Transparent">
         <StackPanel VerticalAlignment="Center" Spacing="2">
-          <sg:PathLabel Path="{Binding Path}" />
-          <StackPanel Orientation="Horizontal" Spacing="0">
+          <Grid ColumnDefinitions="*,Auto">
+            <sg:PathLabel Path="{Binding Path}" VerticalAlignment="Center" />
+            <Border Grid.Column="1" Classes="tag" Classes.attention="{Binding IsAttention}" Classes.uninitialized="{Binding IsNotInitialized}"
+                    Margin="8,0,2,0">
+              <TextBlock Text="{Binding StateText}" />
+            </Border>
+          </Grid>
+          <StackPanel Orientation="Horizontal" Spacing="0" Height="18">
             <TextBlock Classes="caption" Text="{Binding DetailText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
             <TextBlock Classes="caption" Text="  ·  " IsVisible="{Binding IsNotInitialized}" VerticalAlignment="Center" />
             <Button Classes="inline-link" IsVisible="{Binding IsNotInitialized}" Content="Initialize" CommandParameter="{Binding}"
                     input:CommandBinder.Command="submodules.initialize" VerticalAlignment="Center" />
           </StackPanel>
         </StackPanel>
-        <Border Grid.Column="1" Classes="tag" Classes.attention="{Binding IsAttention}" Classes.uninitialized="{Binding IsNotInitialized}"
-                Margin="8,0,2,0" VerticalAlignment="Top" HorizontalAlignment="Right" ToolTip.Tip="{Binding Tooltip}">
-          <TextBlock Text="{Binding StateText}" />
-        </Border>
       </Grid>
     </DataTemplate>
   </UserControl.DataTemplates>

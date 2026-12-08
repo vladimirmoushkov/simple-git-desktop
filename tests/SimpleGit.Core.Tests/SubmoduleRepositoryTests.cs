@@ -75,7 +75,7 @@ public sealed class SubmoduleRepositoryTests
         var api = list.Single(entry => entry.Path == "libs/api");
         Assert.True(api.IsInitialized);
         Assert.Equal(Head(Path.Combine(super, "libs", "api")), api.Head);
-        Assert.Null(api.Branch); // a fresh submodule is detached at the recorded commit
+        Assert.Equal("main", api.Branch); // `git submodule add` leaves the clone on its branch
         Assert.Equal(api.Recorded, api.Head);
 
         var webEntry = list.Single(entry => entry.Path == "libs/web");
@@ -215,9 +215,14 @@ public sealed class SubmoduleRepositoryTests
         sandbox.Write(api, "build/b.txt", "b\n");
         using var core = await CoreAsync(sandbox);
         var checkout = core.ListSubmodules(await core.OpenAsync(super))!.Single(entry => entry.Path == "libs/api").Checkout!;
-        // Modified one.txt, untracked notes.txt and the untracked build/ folder (counted once), as git status lists them.
-        var git = Sandbox.Run(api, "status", "--porcelain=v2", "-z", "--no-renames").Split('\0', StringSplitOptions.RemoveEmptyEntries).Length;
-        Assert.Equal(3, git);
+        // Each entry git status lists (the modified file, the untracked file, the untracked folder).
+        // With the configuration Core's Git has (the private file, no system file: line endings decide what is modified).
+        var git = Sandbox.RunWith(new Dictionary<string, string>
+                {
+                    ["GIT_CONFIG_GLOBAL"] = Path.Combine(sandbox.Root, "private.gitconfig"), ["GIT_CONFIG_NOSYSTEM"] = "1"
+                }, api, "status", "--porcelain=v2", "-z", "--no-renames")
+            .Split('\0', StringSplitOptions.RemoveEmptyEntries).Length;
+        Assert.True(git >= 3);
         Assert.Equal(git, await core.CountChangesInsideAsync(checkout, limit: 100));
         Assert.Equal(2, await core.CountChangesInsideAsync(checkout, limit: 2));
         Assert.True(await core.HasChangesInsideAsync(checkout));
@@ -375,6 +380,7 @@ public sealed class SubmoduleRepositoryTests
         using var sandbox = new Sandbox();
         var (super, _) = Superproject(sandbox);
         var web = Path.Combine(super, "libs", "web");
+        Sandbox.Run(web, "checkout", "--quiet", "--detach");
         sandbox.Write(web, "loose.txt", "loose\n");
         sandbox.Commit(web, "On no branch");
         using var core = await CoreAsync(sandbox);

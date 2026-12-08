@@ -49,6 +49,8 @@ public sealed class SubmoduleWorkflowTests
         var fixture = new Fixture(super, upstreams);
         for (var index = 1; index <= 3; index++)
             GitSandbox.Commit(fixture.Web, $"src/new{index}.txt", $"{index}\n", $"New web commit {index}");
+        // infra detached at the recorded commit, as `git submodule update` leaves it (add leaves the clone on main).
+        GitSandbox.Run(Path.Combine(super, "libs", "infra"), "checkout", "--quiet", "--detach");
         File.WriteAllText(Path.Combine(fixture.Api, "src", "main.txt"), "edited inside\n");
         File.WriteAllText(Path.Combine(fixture.Api, "notes.txt"), "untracked inside\n");
         File.WriteAllText(Path.Combine(super, "README.md"), "# Platform\n\nEdited.\n");

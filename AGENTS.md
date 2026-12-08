@@ -84,9 +84,11 @@ Which area covers what:
 | Title bar, selectors, worktrees and the lock dialog, branches, sync and its commits card, switching with changes | `header` | `header`, `sync` |
 | Changes lists, conflicts, composer and its identity picker, Commit button, stash row, stash list and detail | `changes` (stash: `StashSelfCheck.Changes`) | `changes`, `stash`, `sync` (Commit button) |
 | History, squash, undo | `history` | `history` |
+| History of another branch, cherry-pick, its banner and the conflict tools | `history` (alone: `cherrypick`) | `cherrypick` |
 | Settings, identities, repository settings | `settings` | `settings` |
 
-- `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash` or `sync`.
+- `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash` or `sync`;
+  `--selfcheck --area cherrypick` runs only the cherry-pick checks, which `history` runs too.
 - `--repo <path>`: `shell` reads an existing checkout with linked worktrees; `changes` writes, so it accepts only a
   checkout made by `Shots/New-ChangesFixture.ps1`. Runs with `--repo` use your Git configuration: set
   `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM=1` for them.

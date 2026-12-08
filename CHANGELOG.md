@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **Cherry-pick.** History can show another branch ("History of"), marks the commits the checked-out branch lacks (a commit it already has as an earlier copy counts as there), and cherry-picks the selected ones oldest first from the menu, the selection bar or Ctrl+Shift+C. Each copy records where it came from (`-x`); turning that off is a deliberate step behind Options, with a warning, and is never remembered. The dialog shows the exact command, leaves out commits that are already there, chooses a merge commit's parent, can stage without committing, and offers to stash uncommitted changes first.
+- A stopped cherry-pick shows a banner with **Continue**, **Skip this commit** and **Abort…**, also after a restart or when it was started in a terminal. A conflicted file offers **Use <branch>'s version**, **Use <commit>'s version**, **Open in editor** and **Mark resolved and stage**.
+
 ### Changed
 
 - **Returning to the window is free when nothing changed.** A file watcher follows the open checkout and its Git directories; when nothing changed since the last read (and the repository's HEAD, index, references, configuration and stashes are as they were), switching back to the app starts no Git process. F5 always reads.

@@ -1,7 +1,9 @@
 #!/bin/sh
 # Install test of a Linux installer package in a clean distribution container (started by
 # packaging/test-linux-packages.ps1):
-#   package-test.sh <distro-key> <package file> <package manifest> [lint] [display] [refuse=<dependency>]
+#   package-test.sh <distro-key> <package file> <package manifest | -> [lint] [display] [refuse=<dependency>]
+# Without a manifest ("-", for a downloaded release, which publishes none) the package database's file list stands in
+# for it, and the files' sizes, SHA-256 and modes are not checked.
 # With refuse=<dependency> the distribution cannot satisfy that dependency (e.g. its Git is too old): the install
 # must fail on it and leave nothing installed, and the test ends there.
 # 1. installs the package with the distribution's package manager, which must resolve every dependency from the
@@ -176,31 +178,39 @@ step "files"
 if out=$(verify_package 2>&1) && [ -z "$out" ]; then pass "package manager's file check ($(case $format in deb) echo 'dpkg --verify' ;; pacman) echo 'pacman -Qkk' ;; *) echo 'rpm -V' ;; esac)): no changes"
 else echo "$out" | head -n 20 | sed 's/^/  | /'; fail "package manager's file check"; fi
 
-# Manifest lines: {"path":"/opt/...","size":N,"sha256":"...","mode":"0755"[,"kind":"symlink","target":"..."]}
-sed -n 's/^ *{"path":"\([^"]*\)","size":\([0-9]*\),"sha256":"\([0-9a-f]*\)","mode":"\([0-7]*\)"\(,"kind":"\([a-z]*\)","target":"\([^"]*\)"\)\{0,1\}}.*/\1|\2|\3|\4|\6|\7/p' "$manifest" >"$logs/expected.txt"
-expected=$(wc -l <"$logs/expected.txt")
-bad=0
-while IFS='|' read -r path size sha mode kind target; do
-  if [ "$kind" = symlink ]; then
-    [ -L "$path" ] && [ "$(readlink "$path")" = "$target" ] || { echo "  symlink wrong: $path"; bad=$((bad + 1)); }
-    continue
-  fi
-  [ -f "$path" ] && [ ! -L "$path" ] || { echo "  missing: $path"; bad=$((bad + 1)); continue; }
-  [ "$(stat -c %s "$path")" = "$size" ] || { echo "  size differs: $path"; bad=$((bad + 1)); continue; }
-  [ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ] || { echo "  SHA-256 differs: $path"; bad=$((bad + 1)); }
-  [ "$(printf '%04o' "0$(stat -c %a "$path")")" = "$mode" ] || { echo "  mode $(stat -c %a "$path") (manifest $mode): $path"; bad=$((bad + 1)); }
-  [ "$(stat -c %u:%g "$path")" = 0:0 ] || { echo "  owner $(stat -c %U:%G "$path"): $path"; bad=$((bad + 1)); }
-done <"$logs/expected.txt"
-if [ "$expected" -gt 200 ] && [ "$bad" -eq 0 ]; then pass "$expected manifest entries on disk (size, SHA-256, mode, owner root; symlink target)"
-else fail "$bad problem(s) with the $expected manifest entries"; fi
-
-# The package database lists exactly the manifest's files (directories aside).
 owned_paths | while IFS= read -r p; do [ -d "$p" ] && [ ! -L "$p" ] || echo "$p"; done | LC_ALL=C sort >"$logs/owned-files.txt"
-cut -d'|' -f1 "$logs/expected.txt" | LC_ALL=C sort >"$logs/expected-paths.txt"
-if [ "$(sha256sum <"$logs/owned-files.txt")" = "$(sha256sum <"$logs/expected-paths.txt")" ]; then pass "the package database lists exactly the manifest's $expected files"
+if [ "$manifest" = - ]; then
+  # A downloaded release publishes no manifest: the package database's file list stands in for it.
+  cp "$logs/owned-files.txt" "$logs/expected-paths.txt"
+  expected=$(wc -l <"$logs/expected-paths.txt")
+  if [ "$expected" -gt 200 ]; then info "no manifest: the $expected files the package database lists are not checked for size, SHA-256 and mode"
+  else fail "the package database lists only $expected files"; fi
 else
-  LC_ALL=C comm -3 "$logs/expected-paths.txt" "$logs/owned-files.txt" | head -n 20 | sed 's/^\t/  | database only: /; s/^\([^ ]\)/  | manifest only: \1/'
-  fail "package database and manifest differ"
+  # Manifest lines: {"path":"/opt/...","size":N,"sha256":"...","mode":"0755"[,"kind":"symlink","target":"..."]}
+  sed -n 's/^ *{"path":"\([^"]*\)","size":\([0-9]*\),"sha256":"\([0-9a-f]*\)","mode":"\([0-7]*\)"\(,"kind":"\([a-z]*\)","target":"\([^"]*\)"\)\{0,1\}}.*/\1|\2|\3|\4|\6|\7/p' "$manifest" >"$logs/expected.txt"
+  expected=$(wc -l <"$logs/expected.txt")
+  bad=0
+  while IFS='|' read -r path size sha mode kind target; do
+    if [ "$kind" = symlink ]; then
+      [ -L "$path" ] && [ "$(readlink "$path")" = "$target" ] || { echo "  symlink wrong: $path"; bad=$((bad + 1)); }
+      continue
+    fi
+    [ -f "$path" ] && [ ! -L "$path" ] || { echo "  missing: $path"; bad=$((bad + 1)); continue; }
+    [ "$(stat -c %s "$path")" = "$size" ] || { echo "  size differs: $path"; bad=$((bad + 1)); continue; }
+    [ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ] || { echo "  SHA-256 differs: $path"; bad=$((bad + 1)); }
+    [ "$(printf '%04o' "0$(stat -c %a "$path")")" = "$mode" ] || { echo "  mode $(stat -c %a "$path") (manifest $mode): $path"; bad=$((bad + 1)); }
+    [ "$(stat -c %u:%g "$path")" = 0:0 ] || { echo "  owner $(stat -c %U:%G "$path"): $path"; bad=$((bad + 1)); }
+  done <"$logs/expected.txt"
+  if [ "$expected" -gt 200 ] && [ "$bad" -eq 0 ]; then pass "$expected manifest entries on disk (size, SHA-256, mode, owner root; symlink target)"
+  else fail "$bad problem(s) with the $expected manifest entries"; fi
+
+  # The package database lists exactly the manifest's files (directories aside).
+  cut -d'|' -f1 "$logs/expected.txt" | LC_ALL=C sort >"$logs/expected-paths.txt"
+  if [ "$(sha256sum <"$logs/owned-files.txt")" = "$(sha256sum <"$logs/expected-paths.txt")" ]; then pass "the package database lists exactly the manifest's $expected files"
+  else
+    LC_ALL=C comm -3 "$logs/expected-paths.txt" "$logs/owned-files.txt" | head -n 20 | sed 's/^\t/  | database only: /; s/^\([^ ]\)/  | manifest only: \1/'
+    fail "package database and manifest differ"
+  fi
 fi
 owned_dirs=$(owned_paths | while IFS= read -r p; do [ -d "$p" ] && [ ! -L "$p" ] && echo "$p"; done | grep -E '^/opt/|/simple-git-desktop' | tr '\n' ' ')
 info "directories of its own: $owned_dirs"

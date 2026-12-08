@@ -245,11 +245,12 @@ composite image was never loaded (no Mac). If it misbehaves there, `-p:PublishRe
 ```powershell
 pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.zip
 sh   packaging/smoke-linux.sh    SimpleGitDesktop-0.33.0-linux-x64.tar.gz [--display xvfb|weston|existing] [--render software] [--quick]
+sh   packaging/smoke-macos.sh    SimpleGitDesktop-0.33.0-osx-arm64.zip    # or the .dmg; on a Mac with Apple silicon
 pwsh packaging/test-linux.ps1    artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-linux-x64.tar.gz [-Distros ...] [-Wayland ...]
 ```
 
-Both smoke tests: package SHA-256 and size against the manifest; unpack into a fresh folder; every file's size and
-SHA-256 (and mode on Linux) against the manifest, no extra files; `--selfcheck --area all` from the unpacked files; a
+The Windows and Linux smoke tests: package SHA-256 and size against the manifest; unpack into a fresh folder; every
+file's size and SHA-256 (and mode on Linux) against the manifest, no extra files; `--selfcheck --area all` from the unpacked files; a
 `--shots --area shell` render on a disposable fixture repository; one bench scenario (`cold-launch`) whose trace must
 reach `usable` and `end` with exit code 0. Windows also checks the version resources and the icon, and runs the
 bench on a private desktop (`Bench/Run-PrivateDesktop.ps1`, `SIMPLE_GIT_DESKTOP_COMPOSITION=redirection`). Linux also runs `ldd` on
@@ -259,6 +260,18 @@ The self-checks make their fixture with `Shots/New-ChangesFixture.ps1`, which is
 project does not publish it): the smoke tests copy it next to the executable after the manifest check and remove it
 afterwards, and they need `pwsh` and `git` on PATH. `test-linux.ps1` runs the Linux smoke test in clean containers
 with only the README's runtime packages plus test tools, then `install.sh`/`uninstall.sh` as an unprivileged user.
+
+`smoke-macos.sh` (zip or DMG): the package's SHA-256; for the DMG `hdiutil imageinfo` and `verify`, a read-only
+attach hidden from Finder, the `Applications` link, `.VolumeIcon.icns` (equal to the app's icon) and the root folder's
+custom-icon flag, then the app copied out; the bundle's version and architecture, `codesign --verify --deep --strict`,
+the signature, and Gatekeeper's verdict (`spctl --assess`, reported but not judged: the app is not notarized);
+`--selfcheck --area all` from the copied bundle; one `cold-launch` start on the desktop.
+
+A published release has no `.manifest.json` files, so for downloaded files the smoke tests take the release's
+`SHA256SUMS` instead (`-Sha256Sums` / `--sha256sums`): they check the package's SHA-256 against it and skip the per-file
+checks. `package-test.sh` takes `-` for the manifest and uses the package database's file list. The
+**Release smoke test** workflow (`.github/workflows/release-smoke.yml`) runs all of them on GitHub's runners for each
+published release, or by hand for any tag (CONTRIBUTING.md, "Continuous integration").
 
 ### Record
 

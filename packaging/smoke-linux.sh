@@ -3,7 +3,9 @@
 #
 #   smoke-linux.sh <SimpleGitDesktop-<version>-linux-x64.tar.gz> [options]
 #     --manifest FILE        default: <package without .tar.gz>.manifest.json
-#     --work DIR             fresh working folder (default: mktemp under /tmp); must not exist or be empty
+#     --sha256sums FILE      used when the manifest does not exist (a downloaded release): the package's SHA-256
+#                            against this SHA256SUMS instead, and no per-file check
+#     --work DIR            fresh working folder (default: mktemp under /tmp); must not exist or be empty
 #     --fixture-script FILE  New-ChangesFixture.ps1 (default: ../src/SimpleGit.Desktop/Shots/ next to this script)
 #     --display MODE         xvfb (start Xvfb), weston (start weston --backend=headless with Xwayland),
 #                            existing (use $DISPLAY). Default: existing when DISPLAY is set, else xvfb.
@@ -12,19 +14,20 @@
 #     --keep                 keep the working folder
 #     --quick                skip --selfcheck and --shots (for a second display server run)
 #
-# Steps: package SHA-256 and size against the manifest; unpack into a fresh folder; every file's size, SHA-256 and
-# mode against the manifest, no extra files; ldd on every ELF file (no "not found"); --selfcheck --area all;
+# Steps: package SHA-256 and size against the manifest (or SHA256SUMS); unpack into a fresh folder; every file's size,
+# SHA-256 and mode against the manifest, no extra files; ldd on every ELF file (no "not found"); --selfcheck --area all;
 # a --shots render; one bench scenario through the launcher on the display, with a trace that reaches "usable" and
 # "end". Needs: sh, tar, gzip, sha256sum, stat, ldd, file, git, pwsh (PowerShell 7, for the checks' fixture
 # script), and Xvfb or weston+Xwayland for the display modes that start one.
 set -eu
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
 [ $# -ge 1 ] || { usage >&2; exit 2; }
 case "$1" in -h|--help) usage; exit 0 ;; esac
 pkg=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
 here=$(cd "$(dirname "$0")" && pwd)
 manifest=${pkg%.tar.gz}.manifest.json
+sha256sums=""
 work=""
 fixture_script="$here/../src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1"
 display_mode=""
@@ -35,6 +38,7 @@ quick=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --manifest) manifest=$2; shift 2 ;;
+    --sha256sums) sha256sums=$2; shift 2 ;;
     --work) work=$2; shift 2 ;;
     --fixture-script) fixture_script=$2; shift 2 ;;
     --display) display_mode=$2; shift 2 ;;
@@ -71,14 +75,22 @@ info "system: ${PRETTY_NAME:-unknown}, kernel $(uname -r), $(uname -m)"
 info "git: $(git --version 2>/dev/null || echo 'not found')"
 info "package: $pkg"
 
-# ---------------------------------------------------------------- 1. package against the manifest
-[ -f "$manifest" ] || { fail "manifest not found: $manifest"; finish; }
-want_sha=$(awk '/"package": \{/{p=1} p&&/"sha256"/{gsub(/[",]/,"",$2); print $2; exit}' "$manifest")
-want_size=$(awk '/"package": \{/{p=1} p&&/"size"/{gsub(/[",]/,"",$2); print $2; exit}' "$manifest")
+# ---------------------------------------------------------------- 1. package against the manifest (or SHA256SUMS)
 have_sha=$(sha256sum "$pkg" | cut -d' ' -f1)
 have_size=$(stat -c %s "$pkg")
-if [ "$have_sha" = "$want_sha" ] && [ "$have_size" = "$want_size" ]; then pass "package SHA-256 $have_sha, $have_size bytes"
-else fail "package SHA-256/size $have_sha/$have_size, manifest $want_sha/$want_size"; finish; fi
+if [ -f "$manifest" ]; then
+  want_sha=$(awk '/"package": \{/{p=1} p&&/"sha256"/{gsub(/[",]/,"",$2); print $2; exit}' "$manifest")
+  want_size=$(awk '/"package": \{/{p=1} p&&/"size"/{gsub(/[",]/,"",$2); print $2; exit}' "$manifest")
+  if [ "$have_sha" = "$want_sha" ] && [ "$have_size" = "$want_size" ]; then pass "package SHA-256 $have_sha, $have_size bytes"
+  else fail "package SHA-256/size $have_sha/$have_size, manifest $want_sha/$want_size"; finish; fi
+elif [ -n "$sha256sums" ]; then
+  name=$(basename "$pkg")
+  want_sha=$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$sha256sums" 2>/dev/null || true)
+  if [ -n "$want_sha" ] && [ "$have_sha" = "$want_sha" ]; then pass "package SHA-256 $have_sha, $have_size bytes (as in SHA256SUMS; no manifest)"
+  else fail "package SHA-256 $have_sha; SHA256SUMS: ${want_sha:-no line for $name}"; finish; fi
+else
+  fail "manifest not found: $manifest"; finish
+fi
 
 # ---------------------------------------------------------------- 2. unpack and check every file
 mkdir -p "$work/pkg"
@@ -86,22 +98,26 @@ tar -xzf "$pkg" -C "$work/pkg"
 root=$(ls "$work/pkg")
 base="$work/pkg/$root"
 app="$base/app"
-sed -n 's/^ *{"path":"\([^"]*\)","size":\([0-9]*\),"sha256":"\([0-9a-f]*\)"\(,"mode":"\([0-7]*\)"\)\{0,1\}.*/\1|\2|\3|\5/p' "$manifest" >"$work/expected.txt"
-expected=$(wc -l <"$work/expected.txt")
-bad=0
-while IFS='|' read -r path size sha mode; do
-  f="$work/pkg/$path"
-  if [ ! -f "$f" ]; then echo "  missing: $path"; bad=$((bad + 1)); continue; fi
-  [ "$(stat -c %s "$f")" = "$size" ] || { echo "  size differs: $path"; bad=$((bad + 1)); continue; }
-  [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sha" ] || { echo "  SHA-256 differs: $path"; bad=$((bad + 1)); }
-  if [ -n "$mode" ] && [ "$(stat -c %a "$f")" != "${mode#0}" ]; then echo "  mode $(stat -c %a "$f") (manifest $mode): $path"; bad=$((bad + 1)); fi
-done <"$work/expected.txt"
-(cd "$work/pkg" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"$work/actual.txt"
-cut -d'|' -f1 "$work/expected.txt" | LC_ALL=C sort >"$work/expected-paths.txt"
-extra=$(comm -13 "$work/expected-paths.txt" "$work/actual.txt" | wc -l)
-[ "$extra" -eq 0 ] || { comm -13 "$work/expected-paths.txt" "$work/actual.txt" | sed 's/^/  not in manifest: /'; bad=$((bad + extra)); }
-if [ "$expected" -gt 0 ] && [ "$bad" -eq 0 ]; then pass "$expected files match the manifest (size, SHA-256, mode); no extra files"
-else fail "$bad file problem(s) against the manifest ($expected listed)"; fi
+if [ ! -f "$manifest" ]; then
+  info "no manifest: the $(cd "$work/pkg" && find . -type f | wc -l) unpacked files' sizes, SHA-256 and modes are not checked"
+else
+  sed -n 's/^ *{"path":"\([^"]*\)","size":\([0-9]*\),"sha256":"\([0-9a-f]*\)"\(,"mode":"\([0-7]*\)"\)\{0,1\}.*/\1|\2|\3|\5/p' "$manifest" >"$work/expected.txt"
+  expected=$(wc -l <"$work/expected.txt")
+  bad=0
+  while IFS='|' read -r path size sha mode; do
+    f="$work/pkg/$path"
+    if [ ! -f "$f" ]; then echo "  missing: $path"; bad=$((bad + 1)); continue; fi
+    [ "$(stat -c %s "$f")" = "$size" ] || { echo "  size differs: $path"; bad=$((bad + 1)); continue; }
+    [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sha" ] || { echo "  SHA-256 differs: $path"; bad=$((bad + 1)); }
+    if [ -n "$mode" ] && [ "$(stat -c %a "$f")" != "${mode#0}" ]; then echo "  mode $(stat -c %a "$f") (manifest $mode): $path"; bad=$((bad + 1)); fi
+  done <"$work/expected.txt"
+  (cd "$work/pkg" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"$work/actual.txt"
+  cut -d'|' -f1 "$work/expected.txt" | LC_ALL=C sort >"$work/expected-paths.txt"
+  extra=$(comm -13 "$work/expected-paths.txt" "$work/actual.txt" | wc -l)
+  [ "$extra" -eq 0 ] || { comm -13 "$work/expected-paths.txt" "$work/actual.txt" | sed 's/^/  not in manifest: /'; bad=$((bad + extra)); }
+  if [ "$expected" -gt 0 ] && [ "$bad" -eq 0 ]; then pass "$expected files match the manifest (size, SHA-256, mode); no extra files"
+  else fail "$bad file problem(s) against the manifest ($expected listed)"; fi
+fi
 [ -x "$base/simple-git-desktop" ] && [ -x "$app/SimpleGitDesktop" ] && pass "launcher and executable are executable" || fail "executable bit missing"
 
 # ---------------------------------------------------------------- 3. native dependencies

@@ -205,6 +205,10 @@ xattr -dr com.apple.quarantine "/Applications/Simple Git Desktop.app"
 
 ## QA on a Mac (first test)
 
+`sh packaging/smoke-macos.sh SimpleGitDesktop-<version>-osx-arm64.dmg` runs the scripted part of this list (checksums,
+attach, the Applications link and the volume icon, `codesign`, `spctl`, the self-checks and one start); the release
+smoke-test workflow runs it on GitHub's macOS runners. What only a person can judge stays below.
+
 On a Mac with Apple silicon, as a normal user, with the image downloaded through a browser so that it is quarantined:
 
 ```sh

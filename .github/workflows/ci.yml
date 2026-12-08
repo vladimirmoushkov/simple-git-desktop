@@ -1,0 +1,132 @@
+# Builds Simple Git Desktop and runs both test suites and every headless self-check area on Windows x64,
+# Linux x64 and macOS on Apple silicon, with the commands AGENTS.md gives contributors.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: Linux x64
+            os: ubuntu-24.04
+          - name: macOS arm64
+            os: macos-14
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET (global.json)
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: NuGet package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-${{ runner.arch }}-
+
+      # The shell and changes self-checks make their fixture repository with PowerShell 7.
+      - name: PowerShell (macOS)
+        if: runner.os == 'macOS'
+        run: command -v pwsh || brew install --cask powershell
+
+      - name: Environment
+        run: |
+          logs="$RUNNER_TEMP/ci-logs"
+          if command -v cygpath >/dev/null; then logs=$(cygpath -m "$logs"); fi
+          mkdir -p "$logs"
+          echo "LOGS=$logs" >> "$GITHUB_ENV"
+          # macOS: /var is a symbolic link to /private/var and Git reports resolved paths, so repositories under the
+          # default TMPDIR (/var/folders/...) would not compare equal to the paths the tests and checks made them at.
+          if [ "$RUNNER_OS" = macOS ]; then echo "TMPDIR=$RUNNER_TEMP/" >> "$GITHUB_ENV"; fi
+          dotnet --info | sed -n '1,12p'
+          git --version
+          pwsh --version
+
+      # SimpleGit.sln includes the Windows-only R32 project; Core.Tests is not in it.
+      - name: Build
+        id: build
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            dotnet build SimpleGit.sln -c Release 2>&1 | tee "$LOGS/build.log"
+          else
+            dotnet build src/SimpleGit.Desktop -c Release 2>&1 | tee "$LOGS/build.log"
+            dotnet build tests/SimpleGit.Workspace.Tests -c Release 2>&1 | tee -a "$LOGS/build.log"
+          fi
+          dotnet build tests/SimpleGit.Core.Tests -c Release 2>&1 | tee -a "$LOGS/build.log"
+
+      # The suites make their own repositories with a private Git configuration and identity (Sandbox.cs,
+      # TestGitConfig.cs): the runner's global Git configuration is neither needed nor changed.
+      - name: Test SimpleGit.Core
+        timeout-minutes: 40
+        run: >-
+          dotnet test tests/SimpleGit.Core.Tests -c Release --no-build
+          --logger "trx;LogFileName=core.trx" --results-directory "$LOGS/core-tests"
+          --blame-hang-timeout 20m --blame-hang-dump-type none
+
+      - name: Test SimpleGit.Workspace
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 40
+        run: >-
+          dotnet test tests/SimpleGit.Workspace.Tests -c Release --no-build
+          --logger "trx;LogFileName=workspace.trx" --results-directory "$LOGS/workspace-tests"
+          --blame-hang-timeout 20m --blame-hang-dump-type none
+
+      # Headless: the checks render the real window off-screen and need no display on any system.
+      - name: Self-check (all areas)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 40
+        run: |
+          set +e
+          dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --selfcheck --area all 2>&1 | tee "$LOGS/selfcheck.log"
+          code=${PIPESTATUS[0]}
+          {
+            echo "### Self-check on ${{ matrix.name }}: exit $code"
+            echo
+            echo '```'
+            sed -n '/^=== summary ===/,$p' "$LOGS/selfcheck.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
+
+      - name: Upload logs and test results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-logs-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-logs
+          retention-days: 7
+          if-no-files-found: ignore

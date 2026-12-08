@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Returning to the window is free when nothing changed.** A file watcher follows the open checkout and its Git directories; when nothing changed since the last read (and the repository's HEAD, index, references, configuration and stashes are as they were), switching back to the app starts no Git process. F5 always reads.
+- **Submodules no longer slow every refresh.** The status no longer runs a status inside every submodule. A submodule whose recorded commit moved is listed at once; one with modified or untracked files inside shows a moment later with a "changed inside" tag, read in the background and only again when that submodule changed (F5 reads them all). A repository that sets submodule ignore rules keeps Git's full status.
+- The stash list and the configured commit author are read without starting Git while they are unchanged, so a refresh usually starts one Git process: the status.
+- Switching branches no longer asks to stash or bring along changes when the only changes are inside a submodule, and Stash changes is disabled then: neither Git's switch nor its stash touches a submodule's own files.
+
 ## 0.33.0 — 2026-12-07
 
 The first cross-platform release, and the first under the name Simple Git Desktop: before this release the project was called Git Worktree Client. The Windows-only WPF client (R32) was ported to Avalonia 12, with its workflows moved into a UI-free library, and it now runs on Windows, macOS and Linux.

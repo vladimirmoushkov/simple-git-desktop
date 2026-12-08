@@ -226,6 +226,9 @@ public sealed class ChangesGitTests : IAsyncLifetime
     {
         var repo = TestGit.NewRepository(_root, "hook", ("a.txt", "a\n"));
         TestGit.Write(repo, ".git/hooks/pre-commit", "#!/bin/sh\necho 'lint: trailing whitespace in a.txt' >&2\nexit 1\n");
+        if (!OperatingSystem.IsWindows()) // Git runs only executable hooks there.
+            File.SetUnixFileMode(Path.Combine(repo, ".git", "hooks", "pre-commit"),
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         TestGit.Write(repo, "a.txt", "a changed\n");
         TestGit.Run(repo, "add", "a.txt");
         await using var app = await ChangesHarness.OpenAsync(repo, Settings);

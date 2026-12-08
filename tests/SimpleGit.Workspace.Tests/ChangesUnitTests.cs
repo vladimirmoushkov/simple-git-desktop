@@ -245,19 +245,21 @@ public sealed class DraftStoreTests
         var root = Path.Combine(Path.GetTempPath(), $"simplegit-drafts-{Guid.NewGuid():N}");
         var file = DraftStore.PathBeside(Path.Combine(root, "desktop-settings.json"));
         Assert.EndsWith("desktop-settings.drafts.json", file);
+        var git = TestPaths.Rooted(@"C:\dev\orchard\.git");
+        var linked = TestPaths.Rooted(@"C:\dev\orchard\.git\worktrees\feature");
         var store = new DraftStore(file);
-        store.Set(@"C:\dev\orchard\.git", "Summary\n\nBody with ünïcödé");
-        store.Set(@"C:\dev\orchard\.git\worktrees\feature", "Other draft");
+        store.Set(git, "Summary\n\nBody with ünïcödé");
+        store.Set(linked, "Other draft");
         store.Flush();
         var reloaded = new DraftStore(file);
         await reloaded.LoadAsync();
-        Assert.Equal("Summary\n\nBody with ünïcödé", reloaded.Get(@"C:\dev\orchard\.git\"));
-        Assert.Equal("Other draft", reloaded.Get(@"C:\dev\orchard\.git\worktrees\feature"));
-        reloaded.Remove(@"C:\dev\orchard\.git");
+        Assert.Equal("Summary\n\nBody with ünïcödé", reloaded.Get(git + Path.DirectorySeparatorChar));
+        Assert.Equal("Other draft", reloaded.Get(linked));
+        reloaded.Remove(git);
         reloaded.Flush();
         var third = new DraftStore(file);
         await third.LoadAsync();
-        Assert.Equal("", third.Get(@"C:\dev\orchard\.git"));
+        Assert.Equal("", third.Get(git));
         Directory.Delete(root, recursive: true);
     }
 

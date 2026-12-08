@@ -245,21 +245,31 @@ public sealed class RepositoryRegistryTests
     public void Removing_a_repository_forgets_its_entries_identity_and_authentication()
     {
         // Inconsistency 10: R32 left AuthorByRepository and RemoteAuthentications behind.
+        static string P(string path) => TestPaths.Rooted(path);
         var settings = new AppSettings();
-        settings.Recent.Add(new RecentRepository(@"C:\dev\orchard\.git", @"C:\dev\orchard", @"C:\dev\wt\hotfix", "Orchard"));
-        settings.Recent.Add(new RecentRepository(@"C:\dev\atlas\.git", @"C:\dev\atlas", @"C:\dev\atlas"));
-        settings.Recent.Add(new RecentRepository(@"c:/dev/orchard/.git/", @"C:\dev\orchard", @"C:\dev\orchard"));
-        settings.AuthorByRepository[@"C:\dev\orchard\.git"] = new GitIdentity("A", "a@example.invalid");
-        settings.AuthorByRepository[@"C:\dev\atlas\.git"] = new GitIdentity("B", "b@example.invalid");
-        settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(@"C:\dev\orchard\.git", "origin", Gcm));
-        settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(@"C:\dev\atlas\.git", "origin", Gcm));
+        settings.Recent.Add(new RecentRepository(P(@"C:\dev\orchard\.git"), P(@"C:\dev\orchard"), P(@"C:\dev\wt\hotfix"), "Orchard"));
+        settings.Recent.Add(new RecentRepository(P(@"C:\dev\atlas\.git"), P(@"C:\dev\atlas"), P(@"C:\dev\atlas")));
+        settings.Recent.Add(new RecentRepository(P("c:/dev/orchard/.git/"), P(@"C:\dev\orchard"), P(@"C:\dev\orchard")));
+        settings.AuthorByRepository[P(@"C:\dev\orchard\.git")] = new GitIdentity("A", "a@example.invalid");
+        settings.AuthorByRepository[P(@"C:\dev\atlas\.git")] = new GitIdentity("B", "b@example.invalid");
+        settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(P(@"C:\dev\orchard\.git"), "origin", Gcm));
+        settings.RemoteAuthentications.Add(new SavedRemoteAuthentication(P(@"C:\dev\atlas\.git"), "origin", Gcm));
+        // Paths compare as PathKeys does: ignoring case on Windows and macOS, with case on Linux. Every system ignores a
+        // trailing separator, and Windows also takes / for \.
+        var otherCase = P(@"C:\DEV\Orchard\.git\");
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.Null(RepositoryRegistry.RemoveEntry(settings, otherCase));
+            Assert.Equal(3, settings.Recent.Count);
+        }
+        var removed = OperatingSystem.IsLinux() ? P(@"C:\dev\orchard\.git\") : otherCase;
 
-        Assert.Equal("Orchard", RepositoryRegistry.RemoveEntry(settings, @"C:\DEV\Orchard\.git\"));
-        RepositoryPreferences.Forget(settings, @"C:\DEV\Orchard\.git\");
-        Assert.Equal([@"C:\dev\atlas\.git"], settings.Recent.Select(entry => entry.CommonDirectory));
-        Assert.Equal([@"C:\dev\atlas\.git"], settings.AuthorByRepository.Keys);
-        Assert.Equal([@"C:\dev\atlas\.git"], settings.RemoteAuthentications.Select(item => item.CommonDirectory));
-        Assert.Null(RepositoryRegistry.RemoveEntry(settings, @"C:\dev\nothing\.git"));
+        Assert.Equal("Orchard", RepositoryRegistry.RemoveEntry(settings, removed));
+        RepositoryPreferences.Forget(settings, removed);
+        Assert.Equal([P(@"C:\dev\atlas\.git")], settings.Recent.Select(entry => entry.CommonDirectory));
+        Assert.Equal([P(@"C:\dev\atlas\.git")], settings.AuthorByRepository.Keys);
+        Assert.Equal([P(@"C:\dev\atlas\.git")], settings.RemoteAuthentications.Select(item => item.CommonDirectory));
+        Assert.Null(RepositoryRegistry.RemoveEntry(settings, P(@"C:\dev\nothing\.git")));
     }
 
     [Fact]
@@ -294,8 +304,8 @@ public sealed class RepositoryRegistryTests
     [Fact]
     public void Worktree_folders_are_suggested_next_to_the_main_checkout()
     {
-        Assert.Equal(Path.Combine(@"C:\dev", "orchard-redirect-cleanup"),
-            RepositoryRegistry.SuggestWorktreeFolder(@"C:\dev\orchard", "orchard", "feature/redirect-cleanup"));
+        Assert.Equal(Path.Combine(TestPaths.Rooted(@"C:\dev"), "orchard-redirect-cleanup"),
+            RepositoryRegistry.SuggestWorktreeFolder(TestPaths.Rooted(@"C:\dev\orchard"), "orchard", "feature/redirect-cleanup"));
         Assert.Equal("a-b", RepositoryRegistry.Slug("x/a b"));
     }
 
@@ -396,12 +406,13 @@ public sealed class HeaderSelectorTests
     [Fact]
     public void Branch_rows_show_upstream_counts_and_where_they_are_checked_out()
     {
-        var item = new BranchItem(new BranchReference("feature/x", @"C:\wt\x"), false, @"C:\main", new BranchTracking("origin/feature/x", 1, 2));
+        var item = new BranchItem(new BranchReference("feature/x", TestPaths.Rooted(@"C:\wt\x")), false, TestPaths.Rooted(@"C:\main"),
+            new BranchTracking("origin/feature/x", 1, 2));
         Assert.Equal("origin ↑1 ↓2", item.Detail);
         Assert.Equal("upstream/other ↑3", new BranchItem(new BranchReference("x", null), false, null, new BranchTracking("upstream/other", 3, 0)).Detail);
         Assert.Equal("Checked out in x", item.Subtitle);
-        Assert.True(item.IsCheckedOutElsewhere(@"C:\main"));
-        Assert.False(item.IsCheckedOutElsewhere(@"C:\wt\x\"));
+        Assert.True(item.IsCheckedOutElsewhere(TestPaths.Rooted(@"C:\main")));
+        Assert.False(item.IsCheckedOutElsewhere(TestPaths.Rooted(@"C:\wt\x\")));
         var gone = new BranchItem(new BranchReference("old", null), false, @"C:\main", new BranchTracking("origin/old", null, null));
         Assert.Equal("origin/old (gone)", gone.Detail);
         Assert.Null(new BranchItem(new BranchReference("local", null), false, @"C:\main").Detail);

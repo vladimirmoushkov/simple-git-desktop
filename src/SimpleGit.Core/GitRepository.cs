@@ -532,6 +532,14 @@ public sealed partial class GitRepository
         bool literal = false, bool interactive = false, string? standardInput = null) => InWriteLockAsync(repository, () =>
         RunMutationAsync(workingTree ? RequireWorktree(repository) : repository.CommandDirectory, args, literal, interactive, standardInput));
 
+    private async Task<T> InWriteLockAsync<T>(RepositoryLocation repository, Func<Task<T>> action, CancellationToken token = default,
+        IProgress<GitProgress>? progress = null)
+    {
+        T result = default!;
+        await InWriteLockAsync(repository, async () => { result = await action().ConfigureAwait(false); }, token, progress).ConfigureAwait(false);
+        return result;
+    }
+
     private async Task InWriteLockAsync(RepositoryLocation repository, Func<Task> action, CancellationToken token = default,
         IProgress<GitProgress>? progress = null)
     {
@@ -600,10 +608,17 @@ public sealed partial class GitRepository
         if (File.Exists(Path.Combine(gitDirectory, "MERGE_HEAD")))
             return "Merge in progress";
         if (File.Exists(Path.Combine(gitDirectory, "CHERRY_PICK_HEAD")))
-            return "Cherry-pick in progress";
+            return CherryPickInProgress;
         if (File.Exists(Path.Combine(gitDirectory, "REVERT_HEAD")))
             return "Revert in progress";
-        return null;
+        // A sequence that stopped without CHERRY_PICK_HEAD (Git could not start the next commit, or the resolution was
+        // committed by hand) is still in progress: Git's own status says so and refuses a new cherry-pick.
+        return SequencerCommand(gitDirectory) switch
+        {
+            "pick" => CherryPickInProgress,
+            "revert" => "Revert in progress",
+            _ => null
+        };
     }
 
     private static string LinkedPath(Worktree worktree) =>

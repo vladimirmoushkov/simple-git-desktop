@@ -220,10 +220,14 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                         ? await git.OpenAsync(full, ticket.Token).ConfigureAwait(false)
                         : await git.ReopenWorkspaceAsync(full, remembered.CommonDirectory, ticket.Token).ConfigureAwait(false);
                     Diagnostics.PerfTrace.Phase(remembered == null ? "repository-opened" : "repository-reopened");
+                    // The watcher starts while the status is read, so the submodule answers can record its counts.
+                    Watch.Watch(location);
                     status = await git.ReadWorkspaceStatusAsync(location, ticket.Token).ConfigureAwait(false);
                     Diagnostics.PerfTrace.Phase("status-read");
                 }
+                Watch.Watch(location);
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
+                var submodules = ListSubmodules(git, location, status);
                 // Start the auto-selected file's comparison now, so it reads while the UI thread lays out the lists.
                 if (_view == WorkspaceView.Changes &&
                     ChangesWorkflow.RequestFor(unstaged.FirstOrDefault() ?? staged.FirstOrDefault(), location) is { } first)
@@ -250,10 +254,10 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     if (Submodules.ChangedInsideFor(location) is { Count: > 0 } inside)
                         (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside);
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: true);
-                    // The watcher first: the submodule answers record its sequence for their folders.
+                    // Started on the worker already; a newer open may have watched another checkout meanwhile.
                     Watch.Watch(location);
                     _baseline = null;
-                    Submodules.Scan(session, force: true);
+                    Submodules.Scan(session, force: true, submodules);
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Opened?.Invoke();
@@ -311,6 +315,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                 // rewriting the index while it read) leaves the next activation to read again.
                 var baseline = before != null && before == Baseline.Read(session.Git, session.Location, sequence) ? before : null;
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
+                var submodules = ListSubmodules(session.Git, session.Location, status);
                 var next = CreateSession(session.Git, session.Location, status, session.MainPath,
                     session.RepositoryName == Name(session.MainPath) ? null : session.RepositoryName);
                 _ui.Post(() =>
@@ -327,7 +332,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                         (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside);
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false);
                     // F5 reads every submodule again; an automatic refresh reads only those that may have changed.
-                    Submodules.Scan(next, force: !background);
+                    Submodules.Scan(next, force: !background, submodules);
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Refreshed?.Invoke();
@@ -432,6 +437,15 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         Release(closed, null);
         Changes.Load([], [], selectFirst: false, replaced: true);
         Changes.ShowWelcomeState();
+    }
+
+    /// <summary>The initialized submodules whose content the status left out (worker thread; no Git process).</summary>
+    private static IReadOnlyList<SubmoduleCheckout> ListSubmodules(GitRepository git, RepositoryLocation location, RepositoryStatus status)
+    {
+        if (status.SubmoduleContent)
+            return [];
+        try { return git.ListSubmoduleCheckouts(location) ?? []; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
     }
 
     /// <summary>Submodule answers arrived: the lists show them (the status itself is unchanged).</summary>

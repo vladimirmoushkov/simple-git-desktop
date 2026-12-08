@@ -68,8 +68,10 @@ public sealed class SubmoduleScan
     /// <summary>
     /// After a status of <paramref name="session"/> was applied: lists the submodules (no Git process) and reads those whose
     /// answer is not known for their current stamp. <paramref name="force"/> reads all of them again (F5).
+    /// <paramref name="listed"/>: the submodules as <see cref="GitRepository.ListSubmoduleCheckouts"/> listed them on the
+    /// worker that read the status, so the scan starts at once (a checkout without submodules is never busy).
     /// </summary>
-    public void Scan(WorkspaceSession session, bool force)
+    public void Scan(WorkspaceSession session, bool force, IReadOnlyList<SubmoduleCheckout>? listed = null)
     {
         if (session.Status.SubmoduleContent || session.Location.WorktreePath == null)
         {
@@ -79,6 +81,13 @@ public sealed class SubmoduleScan
         }
         if (_checkout == null || !PathKeys.Same(_checkout, session.Location.GitDirectory))
             Reset(session.Location.GitDirectory);
+        if (listed != null)
+        {
+            _list.Cancel();
+            _listing = null;
+            Reconcile(session.Git, listed, force);
+            return;
+        }
         var ticket = _list.Begin();
         _listing = ticket;
         var git = session.Git;

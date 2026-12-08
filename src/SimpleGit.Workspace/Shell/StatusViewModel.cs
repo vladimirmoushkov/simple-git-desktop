@@ -8,6 +8,16 @@ namespace SimpleGit.Workspace.Shell;
 
 public enum StatusMode { Idle, Busy, Error }
 
+/// <summary>A quiet button after the status row's notice ("Undo"): its text, tooltip and what pressing it does.</summary>
+public sealed class StatusNoticeButton(OperationTracker tracker, NoticeAction action)
+{
+    public string Label => action.Label;
+    public string? Tooltip => action.Tooltip;
+
+    /// <summary>Clears the notice, then runs the action.</summary>
+    public void Run() => tracker.RunNoticeAction(action);
+}
+
 /// <summary>
 /// The status row: the checkout path while idle; spinner, operation text, determinate progress and Cancel during
 /// work (only after 150 ms); the error with Details until dismissed or the next operation. <see cref="Announcement"/>
@@ -19,6 +29,7 @@ public sealed class StatusViewModel : ObservableObject
     private readonly WorkspaceController _workspace;
     private Operation? _observed;
     private StatusMode _mode;
+    private IReadOnlyList<StatusNoticeButton> _noticeButtons = [];
 
     public StatusViewModel(OperationTracker tracker, WorkspaceController workspace, CommandRegistry commands)
     {
@@ -54,6 +65,7 @@ public sealed class StatusViewModel : ObservableObject
             Raise(nameof(IsIdle));
             Raise(nameof(IsBusy));
             Raise(nameof(IsError));
+            Raise(nameof(HasNoticeButtons));
         }
     }
 
@@ -81,6 +93,11 @@ public sealed class StatusViewModel : ObservableObject
     public string ProgressPercent => _observed?.ProgressPercent ?? "";
     public bool CanCancel => _observed?.CanCancel == true;
 
+    /// <summary>The quiet buttons after the notice, shown only while the idle text is that notice.</summary>
+    public IReadOnlyList<StatusNoticeButton> NoticeButtons => _noticeButtons;
+
+    public bool HasNoticeButtons => _mode == StatusMode.Idle && _tracker.Notice != null && _noticeButtons.Count > 0;
+
     public string ErrorText => _tracker.Error?.Summary ?? "";
     public string ErrorTooltip => _tracker.Error?.Details ?? "";
 
@@ -89,7 +106,9 @@ public sealed class StatusViewModel : ObservableObject
     {
         StatusMode.Busy => BusyText,
         StatusMode.Error => $"Error: {ErrorText}",
-        _ => _tracker.Notice ?? ""
+        _ => _tracker.Notice is { } notice && _noticeButtons.Count > 0
+            ? $"{notice} ({string.Join(", ", _noticeButtons.Select(button => button.Label))})"
+            : _tracker.Notice ?? ""
     };
 
     private void OnTrackerChanged(object? sender, PropertyChangedEventArgs e)
@@ -103,6 +122,11 @@ public sealed class StatusViewModel : ObservableObject
                 Update();
                 break;
             case nameof(OperationTracker.Notice):
+                RaiseText();
+                break;
+            case nameof(OperationTracker.NoticeActions):
+                _noticeButtons = _tracker.NoticeActions.Select(action => new StatusNoticeButton(_tracker, action)).ToArray();
+                Raise(nameof(NoticeButtons));
                 RaiseText();
                 break;
         }
@@ -145,6 +169,7 @@ public sealed class StatusViewModel : ObservableObject
     private void RaiseText()
     {
         Raise(nameof(IdleText));
+        Raise(nameof(HasNoticeButtons));
         Raise(nameof(Announcement));
     }
 }

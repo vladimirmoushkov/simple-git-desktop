@@ -20,16 +20,19 @@ public sealed partial class HeaderActions
             _ => _operations.IsWriting ? "Wait for the running Git operation to finish" : null);
     }
 
-    /// <summary>"Add existing…": a folder picker starting in the open checkout (R32 "Open").</summary>
+    /// <summary>
+    /// "Add existing…": a folder picker starting in the open checkout (R32 "Open"). It has no confirmation step, so a
+    /// repository new to the list gets Git's speed-ups silently (when the remembered answer is yes), with Undo in the notice.
+    /// </summary>
     private async Task AddExistingAsync()
     {
         _title.CloseFlyouts();
         var folder = await _platform.Files.PickFolderAsync("Open a repository or worktree", Session?.CheckoutPath).ConfigureAwait(true);
         if (folder != null)
-            _workspace.Open(folder);
+            OpenAfterAdd(folder, null, SpeedUpAfterOpen.Silent);
     }
 
-    /// <summary>"Initialize…": a folder; one that already has <c>.git</c> is just opened (R32).</summary>
+    /// <summary>"Initialize…": a folder; one that already has <c>.git</c> is just opened (R32). Speed-ups as Add existing.</summary>
     private async Task InitializeAsync()
     {
         _title.CloseFlyouts();
@@ -41,7 +44,7 @@ public sealed partial class HeaderActions
             .ConfigureAwait(true);
         if (existing)
         {
-            _workspace.Open(path);
+            OpenAfterAdd(path, null, SpeedUpAfterOpen.Silent);
             return;
         }
         if (await _workspace.GetGitAsync().ConfigureAwait(true) is not { } git)
@@ -56,10 +59,13 @@ public sealed partial class HeaderActions
         }
         if (await _operations.RunAsync("Initializing repository…", operation => git.InitializeAsync(path, operation.Token),
                 OperationOptions.Write).ConfigureAwait(true))
-            OpenWithNotice(path, "Repository initialized");
+            OpenAfterAdd(path, "Repository initialized", SpeedUpAfterOpen.Silent);
     }
 
-    /// <summary>"Clone…": the dialog runs the clone with progress and Cancel, then the clone opens (R32 §1).</summary>
+    /// <summary>
+    /// "Clone…": the dialog runs the clone with progress and Cancel, then the clone opens (R32 §1). Its "Speed up Git for
+    /// this repository" box starts with the remembered answer; a finished clone remembers the new one.
+    /// </summary>
     private async Task CloneAsync()
     {
         _title.CloseFlyouts();
@@ -67,7 +73,8 @@ public sealed partial class HeaderActions
         // The folder of the last repository suggests where the clone goes. The dialog opens at once; whether that folder
         // still exists is checked behind it (a slow or missing drive never holds it back).
         var parent = recent == null ? null : Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(recent));
-        var dialog = new CloneDialog(parent, _title.AuthenticationChoice) { Run = RunCloneAsync };
+        var speedUp = _settings.SpeedUp;
+        var dialog = new CloneDialog(parent, _title.AuthenticationChoice, speedUp.DefaultChoice, speedUp.Os) { Run = RunCloneAsync };
         var shown = _dialogs.ShowAsync(dialog);
         if (parent != null)
             _ = dialog.LoadBehindAsync("Checking the suggested folder…", token => Task.Run(() => Directory.Exists(parent), token),
@@ -77,7 +84,10 @@ public sealed partial class HeaderActions
                         dialog.ForgetDefaultParent();
                 }, null, _workspace.Ui, _workspace.Time);
         if (await shown.ConfigureAwait(true) && dialog.ClonedPath is { } cloned)
-            OpenWithNotice(cloned, "Repository cloned");
+        {
+            speedUp.RememberChoice(dialog.SpeedUp.IsChecked);
+            OpenAfterAdd(cloned, "Repository cloned", dialog.SpeedUp.IsChecked ? SpeedUpAfterOpen.Chosen : SpeedUpAfterOpen.None);
+        }
     }
 
     private async Task<bool> RunCloneAsync(CloneDialog dialog, CancellationToken token)

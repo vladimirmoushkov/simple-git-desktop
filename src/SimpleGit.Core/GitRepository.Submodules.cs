@@ -71,7 +71,7 @@ public sealed partial class GitRepository
     /// </summary>
     public async Task<bool> HasChangesInsideAsync(SubmoduleCheckout submodule, CancellationToken token = default)
     {
-        await foreach (var record in _git.StreamAsync(submodule.Directory, ["status", "--porcelain=v2", "-z", "--no-renames"],
+        await foreach (var record in _git.StreamAsync(submodule.Directory, SubmoduleStatusArguments,
                            '\0', 4096, token: token).ConfigureAwait(false))
         {
             if (record.Length > 0)
@@ -79,6 +79,12 @@ public sealed partial class GitRepository
         }
         return false;
     }
+
+    /// <summary>
+    /// The arguments of the status read inside one submodule (<see cref="HasChangesInsideAsync"/>); the speed-up's warm-up
+    /// runs the same command in each initialized submodule, so the untracked cache it stores there is the one this read uses.
+    /// </summary>
+    internal static readonly string[] SubmoduleStatusArguments = ["status", "--porcelain=v2", "-z", "--no-renames"];
 
     /// <summary>The submodule's Git directory: its <c>.git</c> folder, or the one its <c>.git</c> file names; null when not initialized.</summary>
     internal static string? SubmoduleGitDirectory(string directory)

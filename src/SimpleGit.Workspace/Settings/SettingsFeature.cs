@@ -35,10 +35,14 @@ public sealed class SettingsFeature
         _shell = shell;
         _git = git;
         Discovery = discovery ?? ToolDiscovery.Current;
+        SpeedUp = new SpeedUpFeature(shell.Workspace, () => Discovery.Probe.Os);
         AttachCommands();
     }
 
     public ToolDiscovery Discovery { get; internal set; }
+
+    /// <summary>"Speed up Git": Git's file monitor and untracked-files cache per repository.</summary>
+    public SpeedUpFeature SpeedUp { get; }
 
     /// <summary>Tests and screenshots: replaces the discovery result (for example one that never completes).</summary>
     public void SetTools(Task<ToolCatalog> tools) => _tools = tools;

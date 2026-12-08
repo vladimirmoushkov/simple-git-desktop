@@ -107,6 +107,29 @@ shasum -a 256 --check --ignore-missing SHA256SUMS      # macOS
 (Get-FileHash .\SimpleGitDesktop-<version>-win-x64.msi -Algorithm SHA256).Hash.ToLower()
 ```
 
+## Faster on large repositories
+
+On a working tree with tens of thousands of files, `git status` spends most of its time looking at every file and folder. Git has two settings that avoid that work, and Simple Git Desktop turns them on for a repository when you add it, unless you untick **Speed up Git for this repository**:
+
+- `core.fsmonitor=true`: Git's built-in file monitor, one small background process per worktree that tells Git which files changed. Windows and macOS, Git 2.37 or later; not on a network drive, where Git refuses it.
+- `core.untrackedCache=true`: Git remembers which folders hold untracked files and reads again only the folders that changed.
+
+They are written with `git config --local`, in the repository and in each initialized submodule. Your global and system Git configuration are never changed. Other Git tools that open the repository (the command line, editors) use them too.
+
+- **Clone** has the checkbox, ticked by default; your last answer becomes the default.
+- **Add existing** and **Initialize** have no dialog: the status row says `Git speed-ups turned on for <name>` with **Undo**.
+- **Repository settings** has a **Speed up Git** checkbox to turn them on or off later. Off unsets both keys, removes the caches from the index and stops the repository's file monitor processes.
+- The first start of a version with this option offers once, in the status row, to speed up the repositories already in your list.
+
+To turn them off by hand in a repository:
+
+```sh
+git config --local --unset core.fsmonitor
+git config --local --unset core.untrackedCache
+git update-index --no-untracked-cache --no-fsmonitor
+git fsmonitor--daemon stop
+```
+
 ## Where settings live
 
 | System | File |

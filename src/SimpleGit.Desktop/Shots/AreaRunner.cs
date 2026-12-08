@@ -19,7 +19,8 @@ namespace SimpleGit.Desktop.Shots;
 /// script is looked for next to the executable; <c>SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT</c> (a full path) names it instead,
 /// for installs whose folder is read-only, such as the Microsoft Store package.
 /// <c>--shots &lt;dir&gt; --area sync</c> renders only the sync button's commits card and the Commit button's label on
-/// their own fixture (<see cref="SyncFixture"/>); the shell renders include them.
+/// their own fixture (<see cref="SyncFixture"/>); the shell renders include them. <c>--shots &lt;dir&gt; --area speedup</c>
+/// renders "Speed up Git" (<see cref="SpeedUpShots"/>).
 /// Nothing is shown on the desktop.
 /// </summary>
 internal static class AreaRunner
@@ -41,6 +42,8 @@ internal static class AreaRunner
         "sync" => SyncShots.Run(directory),
         // The cherry-pick states on their own disposable fixture.
         "cherrypick" => CherryPickShots.Run(directory),
+        // Shots only: "Speed up Git" (status-row notices, the Clone checkbox, Repository settings) on the header fixture.
+        "speedup" => SpeedUpShots.Run(directory),
         var unknown => Unknown(unknown)
     };
 

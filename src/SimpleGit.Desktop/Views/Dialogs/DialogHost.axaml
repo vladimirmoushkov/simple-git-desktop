@@ -84,8 +84,9 @@
     </DataTemplate>
     <DataTemplate DataType="dlg:CheckField">
       <StackPanel IsVisible="{Binding IsVisible}">
-        <CheckBox Content="{Binding Label}" IsChecked="{Binding IsChecked}" IsEnabled="{Binding IsEnabled}" />
-        <TextBlock Classes="hint" Text="{Binding Hint}" TextWrapping="Wrap"
+        <CheckBox Content="{Binding Label}" IsChecked="{Binding IsChecked}" IsEnabled="{Binding IsEnabled}"
+                  AutomationProperties.Name="{Binding Label}" AutomationProperties.HelpText="{Binding Hint}" />
+        <TextBlock Classes="hint check-hint" Text="{Binding Hint}" TextWrapping="Wrap"
                    IsVisible="{Binding Hint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
       </StackPanel>
     </DataTemplate>

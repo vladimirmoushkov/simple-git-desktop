@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using SimpleGit.Core;
 using SimpleGit.Workspace.Dialogs;
 using SimpleGit.Workspace.Operations;
+using SimpleGit.Workspace.Platform;
 using SimpleGit.Workspace.Threading;
 
 namespace SimpleGit.Workspace.Settings;
@@ -19,7 +20,8 @@ public sealed record RemoteChoice(string Name, bool IsNew)
 /// — inconsistency 16 —, or a profile), and the remotes: add one, edit its URL, its authentication mode and HTTPS
 /// account, check the saved connection (a tracked, cancellable operation that shows "Waiting for sign-in…"), open its
 /// website, and manage GitHub accounts. Git work runs on workers; the dialog stays usable meanwhile and a remote read
-/// for a remote the user has left is dropped.
+/// for a remote the user has left is dropped. "Speed up Git" shows the repository's speed-ups as read behind the open
+/// dialog; a change applies after Save as a tracked operation (<see cref="SpeedUpFeature"/>).
 /// </summary>
 public sealed partial class RepositorySettingsDialog : DialogViewModel
 {
@@ -49,6 +51,12 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
     private bool _canCancelWork;
     private CancellationTokenSource? _work;
     private Operation? _workOperation;
+    private SpeedUpRead? _speedUpRead;
+    private string? _speedUpProblem;
+    private bool _speedUp;
+
+    /// <summary>The speed-ups as read behind the dialog, with the Git and checkout a change applies to.</summary>
+    private sealed record SpeedUpRead(GitRepository Git, RepositoryLocation Location, GitSpeedUpState State);
 
     /// <param name="path">The checkout to read the remotes in; null for a repository that is not open, whose checkout (or
     /// main checkout when that is gone) is found behind the open dialog.</param>
@@ -76,6 +84,7 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
         IdentityChoices = [];
         _identity = RebuildIdentityChoices(CommitIdentities.ChoiceFor(feature.Settings.Current, entry.CommonDirectory));
         _ = LoadAsync();
+        LoadSpeedUp();
     }
 
     public RecentRepository Entry => _entry;
@@ -178,6 +187,93 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
     }
 
     public bool CanCancelWork { get => _canCancelWork; private set => Set(ref _canCancelWork, value); }
+
+    // ------------------------------------------------------------------ speed up Git
+
+    /// <summary>"Speed up Git"; the hint under it names what it turns on.</summary>
+    public string SpeedUpLabel => SpeedUpFeature.SettingLabel;
+
+    /// <summary>The checkbox: on when the repository's speed-ups are on (read behind the dialog). Saved with the dialog.</summary>
+    public bool SpeedUp { get => _speedUp; set => Set(ref _speedUp, value); }
+
+    /// <summary>The speed-ups were read and can be changed.</summary>
+    public bool CanChangeSpeedUp => _speedUpRead != null;
+
+    /// <summary>What the checkbox turns on, why part of it cannot run here, or why the speed-ups could not be read.</summary>
+    public string SpeedUpHint
+    {
+        get
+        {
+            if (_speedUpProblem != null)
+                return _speedUpProblem;
+            var hint = SpeedUpFeature.Hint(_feature.SpeedUp.Os);
+            if (_speedUpRead?.State is { FileMonitorSupported: false, FileMonitorUnavailable: { } reason } && _feature.SpeedUp.Os != OsFamily.Linux)
+                return $"{reason} The untracked-files cache still speeds up Git here.";
+            if (_speedUpRead?.State is { CustomFileMonitor: true })
+                return $"{hint} The file monitor configured for this repository is kept.";
+            return hint;
+        }
+    }
+
+    /// <summary>The speed-up as read when the dialog opened (null until read): Save changes it only when the box differs.</summary>
+    public bool? SpeedUpWasOn => _speedUpRead?.State.IsOn;
+
+    private void LoadSpeedUp()
+    {
+        // Captured on the UI thread; the folder checks, the open and the read run behind the dialog.
+        var gitTask = _feature.GitAsync();
+        var session = _feature.Workspace.Session;
+        var reuse = session != null && PathKeys.Same(session.Location.CommonDirectory, _entry.CommonDirectory) ? session : null;
+        var path = _path;
+        var entry = _entry;
+        _ = LoadBehindAsync("Reading Git speed-ups…", async token =>
+        {
+            var git = await gitTask.ConfigureAwait(false) ?? throw new InvalidOperationException("Choose Git in Settings to change Git speed-ups.");
+            var location = reuse?.Location;
+            if (location == null)
+            {
+                var checkout = path ?? (Directory.Exists(entry.CheckoutPath) ? entry.CheckoutPath : entry.MainPath);
+                if (!Directory.Exists(checkout))
+                    throw new IOException($"The folder {checkout} does not exist.");
+                location = await git.OpenAsync(checkout, token).ConfigureAwait(false);
+                if (!PathKeys.Same(location.CommonDirectory, entry.CommonDirectory))
+                    throw new GitException("This path belongs to a different repository.", 1);
+            }
+            var state = await _feature.SpeedUp.Git.ReadAsync(git, location, token).ConfigureAwait(false);
+            return new SpeedUpRead(reuse?.Git ?? git, location, state);
+        }, read =>
+        {
+            _speedUpRead = read;
+            _speedUpProblem = null;
+            SpeedUp = read.State.IsOn;
+            RaiseSpeedUpState();
+        }, error =>
+        {
+            _speedUpProblem = error is GitException or IOException ? OperationError.Headline(error.Message) : "Git speed-ups could not be read.";
+            RaiseSpeedUpState();
+        }, _feature.Ui, _feature.Time);
+    }
+
+    private void RaiseSpeedUpState()
+    {
+        Raise(nameof(CanChangeSpeedUp));
+        Raise(nameof(SpeedUpHint));
+        Raise(nameof(SpeedUpWasOn));
+    }
+
+    /// <summary>After Save: a changed checkbox turns the speed-ups on or off as a tracked operation.</summary>
+    private void ApplySpeedUpAfterSave()
+    {
+        if (_speedUpRead is not { } read || _speedUp == read.State.IsOn)
+            return;
+        var on = _speedUp;
+        var caption = _alias.Trim().Length > 0 ? _alias.Trim() : AliasPlaceholder;
+        var speedUp = _feature.SpeedUp;
+        // Posted: it starts once the dialog has closed, after "Repository settings saved".
+        _feature.Ui.Post(() => _ = on
+            ? speedUp.TurnOnAsync(read.Git, read.Location, caption)
+            : speedUp.TurnOffAsync(read.Git, read.Location, caption));
+    }
 
     public override bool CanAccept => base.CanAccept && (_isWorking || !_isReady || RemoteProblem() == null);
 
@@ -323,6 +419,7 @@ public sealed partial class RepositorySettingsDialog : DialogViewModel
         SavePreferences();
         _feature.Operations.ShowNotice("Repository settings saved");
         _feature.RepositorySaved(_entry.CommonDirectory);
+        ApplySpeedUpAfterSave();
         return true;
     }
 

@@ -32,7 +32,7 @@ dotnet run --project src/SimpleGit.Desktop -c Release -- --selfcheck --area all
 dotnet run --project src/SimpleGit.Desktop -c Release -- --shots artifacts/shots --area changes
 ```
 
-The areas are `shell`, `header`, `changes`, `history` and `settings`; `--shots <dir> --area sync` renders only the sync button's commits card and the Commit button on their own fixture, and `--shots <dir> --area cherrypick` the cherry-pick states. Release packages and installers are built with `pwsh packaging/build.ps1`; see [docs/PACKAGING.md](docs/PACKAGING.md).
+The areas are `shell`, `header`, `changes`, `history` and `settings`; `--shots <dir> --area sync` renders only the sync button's commits card and the Commit button on their own fixture, and `--shots <dir> --area cherrypick` the cherry-pick states. `--shots <dir> --area speedup` renders the "Speed up Git" controls: the status-row notices with their buttons, the Clone checkbox and Repository settings. Release packages and installers are built with `pwsh packaging/build.ps1`; see [docs/PACKAGING.md](docs/PACKAGING.md).
 
 `src/SimpleGit.R32` is the WPF client from R32. It builds on Windows only and is kept as a reference; new work goes into Core, Workspace and Desktop.
 

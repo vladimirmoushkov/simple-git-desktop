@@ -32,6 +32,13 @@
       <TextBlock Classes="hint" Text="{Binding Identity.Detail}" TextWrapping="Wrap" IsVisible="{Binding Identity.HasDetail}" />
     </StackPanel>
 
+    <!-- Speed up Git: read behind the dialog (disabled until then), applied after Save -->
+    <StackPanel>
+      <CheckBox Name="SpeedUpBox" Content="{Binding SpeedUpLabel}" IsChecked="{Binding SpeedUp}" IsEnabled="{Binding CanChangeSpeedUp}"
+                AutomationProperties.Name="{Binding SpeedUpLabel}" AutomationProperties.HelpText="{Binding SpeedUpHint}" />
+      <TextBlock Name="SpeedUpHint" Classes="hint check-hint" Text="{Binding SpeedUpHint}" TextWrapping="Wrap" />
+    </StackPanel>
+
     <!-- Remote -->
     <StackPanel Spacing="14">
       <StackPanel Spacing="6">

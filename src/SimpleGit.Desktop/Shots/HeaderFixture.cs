@@ -24,6 +24,9 @@ internal sealed class HeaderFixture : IDisposable
 {
     private readonly string _git;
 
+    /// <summary>The Git executable the fixture was made with.</summary>
+    public string GitExecutable => _git;
+
     private HeaderFixture(string root, string git)
     {
         Root = root;
@@ -110,8 +113,11 @@ internal sealed class HeaderFixture : IDisposable
         DeleteDirectory(other);
     }
 
-    /// <summary>Settings with the registry the repository flyout shows (orchard with an alias, atlas, a missing entry).</summary>
-    public SettingsStore Settings(ThemePreference theme, bool withRegistry = true)
+    /// <summary>
+    /// Settings with the registry the repository flyout shows (orchard with an alias, atlas, a missing entry). The one-time
+    /// speed-up offer counts as made unless <paramref name="offerSpeedUp"/>.
+    /// </summary>
+    public SettingsStore Settings(ThemePreference theme, bool withRegistry = true, bool offerSpeedUp = false)
     {
         var file = Path.Combine(Root, $"settings-{Guid.NewGuid():N}.json");
         var settings = new SettingsStore(new SettingsLocation(file));
@@ -119,6 +125,7 @@ internal sealed class HeaderFixture : IDisposable
         settings.Update(s =>
         {
             s.Theme = theme;
+            s.SpeedUpGitOffered = !offerSpeedUp;
             if (!withRegistry)
                 return;
             s.Recent.Add(new RecentRepository(Path.Combine(Main, ".git"), Main, Main));
@@ -175,7 +182,12 @@ internal sealed class HeaderFixture : IDisposable
         }
     }
 
-    public void Dispose() => DeleteDirectory(Root);
+    public void Dispose()
+    {
+        // Never leave a file monitor daemon running in the fixture (speed-up steps).
+        SpeedUpCheck.StopDaemons(_git, Main, Atlas, Redirects, Hotfix, Review);
+        DeleteDirectory(Root);
+    }
 }
 
 /// <summary>Git discovery for the Welcome view's no-Git state: finds nothing until <see cref="Path"/> is set.</summary>

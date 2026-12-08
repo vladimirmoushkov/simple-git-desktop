@@ -24,7 +24,7 @@ This is the design for the portable frontend. It keeps the R32 layout: a dark ti
 
 ## Tokens
 
-Colors live in `design/palette.json` and are generated into `src/SimpleGit.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 111 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
+Colors live in `design/palette.json` and are generated into `src/SimpleGit.Desktop/Theme/Palette.axaml` by `design/generate_palette.py`. `design/check_contrast.py` checks 112 pairs per theme: body text at 7:1, secondary text and status letters at 4.5:1, control borders and focus rings at 3:1. A palette change that fails the check does not ship.
 
 | Level | Role | Light | Dark |
 | --- | --- | --- | --- |
@@ -78,7 +78,7 @@ The headers count exactly what the button counts. The commits are read when the 
 
 ### Status, 24 px, level 1
 
-Left: the checkout path while idle. During work it shows a spinner, the operation text and a determinate bar where Git reports progress, then Cancel. Errors show in `ChromeDanger` with Details. Right: open the checkout in the file manager and in a terminal. Progress appears only after 150 ms so short reads do not flash. When several things run, the row names a running write first, then the newest operation the user started, then an automatic read; Cancel always acts on the operation the row names, so a refresh that starts during a fetch never takes Cancel away from the fetch.
+Left: the checkout path while idle. During work it shows a spinner, the operation text and a determinate bar where Git reports progress, then Cancel. Errors show in `ChromeDanger` with Details. A notice may end with at most two quiet text buttons right after its text: 20 px high, 12 px text in `ChromeAccent`, no fill until hovered (`ChromeHover`), each with a tooltip and an accessible name; when the row is narrow the text trims and the buttons stay whole. A button clears the notice and then acts. They serve `Git speed-ups turned on for orchard` with Undo, and the one-time `Speed up Git for 3 repositories in your list?` with Speed up and Not now. A write that has waited 300 ms behind a speed-up of its repository reads `Waiting for Git speed-ups on orchard…` until it can run. Right: open the checkout in the file manager and in a terminal. Progress appears only after 150 ms so short reads do not flash. When several things run, the row names a running write first, then the newest operation the user started, then an automatic read; Cancel always acts on the operation the row names, so a refresh that starts during a fetch never takes Cancel away from the fetch.
 
 ### Sidebar, level 3
 
@@ -119,6 +119,9 @@ Cherry-pick copies commits from another branch to the checked-out one, and recor
 In-window, centered over a scrim. A dialog opens at once with what the app already has, and the data it needs loads behind it: validation and checks update when it arrives, and only a load longer than 150 ms shows a muted line in the footer. The title and subtitle stay fixed while the body scrolls, and a hairline appears under them once the body has scrolled. The footer holds Cancel and one primary action at the right. A destructive action is red and never the default. A dialog may offer a second way to go on between Cancel and the primary action; it is never the default.
 
 - Stash changes: "3 changed files on main", an optional message ("Describe the work in progress") and Include untracked files, ticked. Primary: Stash.
+- Clone repository: URL, destination folder, authentication, then **Speed up Git for this repository**, ticked unless the last answer was no, with the hint "Turns on Git's file monitor and untracked-files cache. Other Git tools use them too." (on Linux: "Turns on Git's untracked-files cache. Other Git tools use it too."). A hint under a checkbox starts where the box's text starts (28 px in).
+- Repository settings: after Commit identity, the checkbox **Speed up Git** with the same hint as Clone's, which names what it turns on. It is disabled until the repository's local configuration has been read behind the dialog; the hint then says why the file monitor cannot run here (network drive, older Git), or why nothing can be changed (a bare repository). A change applies after Save as an operation in the status row.
+- Add existing and Initialize have no dialog: a repository new to the list gets the speed-ups when the last answer was yes, and the status row says `Git speed-ups turned on for orchard` with Undo. Undo turns them off and counts as a no.
 - Switching to a branch with uncommitted changes (untracked files count): "Switch to feature/x with uncommitted changes?" names the files and the current branch. Stash and switch (primary, the default) stashes everything as "Before switching to feature/x" and switches; Bring changes switches with them; Cancel. When Git refuses to bring them (files would be overwritten) its files are listed with the offer to stash and switch. A new branch keeps the changes without asking.
 
 ### Welcome

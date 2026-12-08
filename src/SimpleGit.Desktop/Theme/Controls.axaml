@@ -211,6 +211,20 @@
             <Setter Property="Height" Value="20" />
             <Setter Property="CornerRadius" Value="4" />
           </Style>
+          <!-- A quiet text button after a status-row notice ("Undo"): accent text, no fill until hovered -->
+          <Style Selector="^.notice">
+            <Setter Property="Foreground" Value="{DynamicResource SgChromeAccent}" />
+            <Setter Property="Height" Value="20" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="6,0" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Style Selector="^:pointerover">
+              <Setter Property="Background" Value="{DynamicResource SgChromeHover}" />
+              <Setter Property="Foreground" Value="{DynamicResource SgChromeAccent}" />
+            </Style>
+          </Style>
         </Style>
 
         <!-- Sync: the only light element in the title -->
@@ -511,6 +525,10 @@
     <Setter Property="FontSize" Value="11.5" />
     <Setter Property="Foreground" Value="{DynamicResource SgTextSubtle}" />
     <Setter Property="Margin" Value="0,4,0,0" />
+  </Style>
+  <!-- A hint under a checkbox starts where the checkbox's text starts (20 px box, 8 px gap) -->
+  <Style Selector="TextBlock.hint.check-hint">
+    <Setter Property="Margin" Value="28,0,0,0" />
   </Style>
 
   <!-- Dialog surface and its action row -->

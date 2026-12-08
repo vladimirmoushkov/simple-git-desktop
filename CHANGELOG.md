@@ -7,6 +7,8 @@
 - **Cherry-pick.** History can show another branch ("History of"), marks the commits the checked-out branch lacks (a commit it already has as an earlier copy counts as there), and cherry-picks the selected ones oldest first from the menu, the selection bar or Ctrl+Shift+C. Each copy records where it came from (`-x`); turning that off is a deliberate step behind Options, with a warning, and is never remembered. The dialog shows the exact command, leaves out commits that are already there, chooses a merge commit's parent, can stage without committing, and offers to stash uncommitted changes first.
 - A stopped cherry-pick shows a banner with **Continue**, **Skip this commit** and **Abort…**, also after a restart or when it was started in a terminal. A conflicted file offers **Use <branch>'s version**, **Use <commit>'s version**, **Open in editor** and **Mark resolved and stage**.
 - Windows: a **Microsoft Store** package (MSIX). The Store installs and updates it with no SmartScreen prompt. It holds the same files as the zip and the MSI, and adds a `SimpleGitDesktop` command for terminals. The MSI and the zip stay as they are.
+- **Speed up Git for this repository**: when you add a repository (Add existing, Clone or Initialize), Git's file monitor and untracked-files cache are turned on in that repository's own configuration (`core.fsmonitor` on Windows and macOS with Git 2.37 or later, `core.untrackedCache` everywhere), and in its initialized submodules. `git status` on large working trees gets much faster, in the app and in other Git tools. Clone has a checkbox, ticked by default; Add existing and Initialize show a notice with **Undo**. Repository settings has a checkbox to turn them on or off later. The global and system Git configuration are never changed. See [docs/INSTALL.md](docs/INSTALL.md#faster-on-large-repositories).
+- On the first start of this version, the status row offers once to speed up the repositories already in your list.
 
 ### Changed
 
@@ -16,6 +18,7 @@
 - Switching branches no longer asks to stash or bring along changes when the only changes are inside a submodule, and Stash changes is disabled then: neither Git's switch nor its stash touches a submodule's own files.
 - Without Git, the Welcome view says that Git is required, names the version to install and links to its download page; **Check again** finds a Git installed meanwhile without a restart. Actions that need Git say the same.
 - Stashes: a stash row's tooltip covers the whole row and gives the absolute date and time on its own line, and screen readers read that date as the row's help text.
+- Deleting or moving a worktree first stops that worktree's Git file monitor, which could otherwise keep its folder busy on Windows.
 
 ### Fixed
 

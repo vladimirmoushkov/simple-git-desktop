@@ -211,8 +211,13 @@ internal sealed class HeaderHarness : IDisposable
         var directory = GitSandbox.NewDirectory("settings");
         Settings = new SettingsStore(new SettingsLocation(Path.Combine(directory, "settings.json")));
         Settings.Load();
-        if (configure != null)
-            Settings.Update(configure);
+        // Git's speed-ups start file monitor daemons: off unless a test turns them on (SpeedUpGitTests).
+        Settings.Update(settings =>
+        {
+            settings.SpeedUpGit = false;
+            settings.SpeedUpGitOffered = true;
+            configure?.Invoke(settings);
+        });
         Platform = new TestPlatform();
         Files = new TestFiles();
         Shell = new ShellViewModel(Ui, new PlatformServices(Platform, Platform, Platform, Files, Platform, Platform), Settings,

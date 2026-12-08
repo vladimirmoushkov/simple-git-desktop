@@ -53,6 +53,15 @@ public sealed class AppSettings
     /// <summary>The comparison layout last chosen: "Unified", "Split" or "Stacked" (history feature; null = Split).</summary>
     public string? ComparisonLayout { get; set; }
 
+    /// <summary>
+    /// The last answer to "Speed up Git for this repository" when a repository was added (the Clone checkbox, or Undo
+    /// after a silent add). Null until one is given, which means yes.
+    /// </summary>
+    public bool? SpeedUpGit { get; set; }
+
+    /// <summary>The one-time offer to speed up Git for the repositories already in the list was made (whatever the answer).</summary>
+    public bool SpeedUpGitOffered { get; set; }
+
     /// <summary>Properties written by a later version; preserved on save.</summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? Extra { get; set; }

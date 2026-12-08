@@ -193,6 +193,9 @@ internal static class SettingsSelfCheck
         Pump(100);
         Check("Esc closes Repository settings", !dialogs.IsOpen);
 
+        // Speed up Git: the checkbox read behind the dialog, applied after Save and checked with Git (Shots/SpeedUpCheck.cs).
+        SpeedUpCheck.Settings(window, fixture, Check);
+
         // ---------------------------------------------------------------- GitHub accounts (fake GCM)
         _ = feature.ShowGitHubAccountsAsync(new SettingsShots.ShotAccounts(["alex-morgan"]));
         Pump(() => dialogs.Current is GitHubAccountsDialog { IsAvailable: true, IsWorking: false }, 5_000);

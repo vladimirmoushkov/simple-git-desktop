@@ -30,6 +30,9 @@ public static class GitProcessObserver
 {
     public static Action<IReadOnlyList<string>, double, int>? Completed { get; set; }
 
+    /// <summary>Optional: called with the arguments when a Git child process has started (the refresh benchmark counts them).</summary>
+    public static Action<IReadOnlyList<string>>? Started { get; set; }
+
     internal static void Report(IReadOnlyList<string> args, long started, Process process)
     {
         if (Completed is not { } observer)
@@ -434,7 +437,9 @@ internal sealed partial class GitProcess
 
         try
         {
-            return Process.Start(info) ?? throw new GitException("Git failed to start.", -1);
+            var process = Process.Start(info) ?? throw new GitException("Git failed to start.", -1);
+            GitProcessObserver.Started?.Invoke(args);
+            return process;
         }
         catch (Win32Exception ex)
         {

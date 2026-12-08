@@ -58,7 +58,7 @@ public sealed class SettingsDialog : DialogViewModel
         _theme = settings.Theme;
         _checkForUpdates = settings.CheckForUpdates;
         AboutText = $"Simple Git Desktop {ReleaseVersion.Running?.ToString() ?? "(version unknown)"}";
-        EditionText = DiagnosticsReport.Edition(feature.Os, feature.Updates.Packaged, ProcessName());
+        EditionText = DiagnosticsReport.Edition(feature.Os, feature.Updates.Packaged, DiagnosticsReport.ProcessName());
         feature.DiagnosticsCopied += OnDiagnosticsCopied;
         GitHint = "Looking for Git installations…";
         EditorHint = "Looking for editors…";
@@ -172,12 +172,6 @@ public sealed class SettingsDialog : DialogViewModel
     {
         _diagnosticsStatus = DiagnosticsCopiedText;
         Raise(nameof(DiagnosticsHint));
-    }
-
-    private static string? ProcessName()
-    {
-        try { return Path.GetFileNameWithoutExtension(Environment.ProcessPath); }
-        catch (ArgumentException) { return null; }
     }
 
     /// <summary>Identity edits made in this dialog and not saved yet.</summary>

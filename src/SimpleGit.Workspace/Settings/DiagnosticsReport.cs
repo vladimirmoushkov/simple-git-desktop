@@ -140,7 +140,8 @@ public static class DiagnosticsReport
                 break;
             var end = found + name.Length;
             var before = found == 0 ? ' ' : text[found - 1];
-            var after = end >= text.Length ? ' ' : text[end];
+            // The end of the text ends a folder name too.
+            var after = end >= text.Length ? '/' : text[end];
             if (before is '\\' or '/' && IsBoundary(after))
             {
                 result.Append(text, index, found - index).Append(replacement);
@@ -173,6 +174,13 @@ public static class DiagnosticsReport
         return string.Equals(processName, "SimpleGit.Desktop", StringComparison.OrdinalIgnoreCase) ? $"{edition}, development build" : edition;
     }
 
+    /// <summary>This executable's name without its extension (<c>SimpleGitDesktop</c> in packages), or null.</summary>
+    public static string? ProcessName()
+    {
+        try { return Path.GetFileNameWithoutExtension(Environment.ProcessPath); }
+        catch (ArgumentException) { return null; }
+    }
+
     /// <summary>"Windows 11 (10.0.26100)", "macOS 15.2.0", "Ubuntu 24.04.1 LTS (Linux 6.8.0)".</summary>
     public static string OperatingSystemName()
     {
@@ -203,10 +211,7 @@ public static class DiagnosticsReport
     /// <summary>The facts of this process that need no reads: version, edition, OS, runtime and architecture.</summary>
     internal static (string Version, string Edition, string Os, string Runtime, string Process, string OsArchitecture) Process(bool packaged)
     {
-        string? processName;
-        try { processName = Path.GetFileNameWithoutExtension(Environment.ProcessPath); }
-        catch (ArgumentException) { processName = null; }
-        return (ReleaseVersion.Running?.ToString() ?? "unknown", Edition(OsInfo.Current, packaged, processName), OperatingSystemName(),
+        return (ReleaseVersion.Running?.ToString() ?? "unknown", Edition(OsInfo.Current, packaged, ProcessName()), OperatingSystemName(),
             RuntimeInformation.FrameworkDescription, RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(),
             RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant());
     }

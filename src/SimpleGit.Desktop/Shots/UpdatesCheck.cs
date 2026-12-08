@@ -46,6 +46,11 @@ internal static class UpdatesCheck
         check("Copy diagnostics is there, named, with its tooltip and access key Alt+C", copy is { IsEffectivelyEnabled: true, IsEffectivelyVisible: true } &&
             AutomationProperties.GetName(copy) == "Copy diagnostics" && ToolTip.GetTip(copy) is string { Length: > 0 } &&
             AccessibilityProbe.AccessKeyOf(copy) == "Alt+C");
+        var edition = Find<TextBlock>(layer, "EditionText");
+        var editionRight = edition?.TranslatePoint(new Point(edition.Bounds.Width, 0), window)?.X;
+        var copyLeft = copy?.TranslatePoint(default, window)?.X;
+        check($"the edition (“{edition?.Text}”) ends before Copy diagnostics ({editionRight:0.#} / {copyLeft:0.#})",
+            edition is { IsEffectivelyVisible: true, Text.Length: > 0 } && editionRight != null && copyLeft != null && editionRight <= copyLeft + 0.5);
         if (packaged)
         {
             check("the Microsoft Store edition has no “Check for updates”", box is not { IsEffectivelyVisible: true } && dialog is { ShowCheckForUpdates: false });

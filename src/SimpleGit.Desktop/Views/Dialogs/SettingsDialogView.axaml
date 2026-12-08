@@ -98,12 +98,12 @@
         <Rectangle Grid.Column="1" Classes="hline" Margin="10,0,0,0" VerticalAlignment="Center" />
       </Grid>
       <StackPanel>
-        <Grid ColumnDefinitions="*,Auto">
-          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-            <TextBlock Name="AboutText" Text="{Binding AboutText}" VerticalAlignment="Center" />
-            <TextBlock Name="EditionText" Classes="secondary" Text="{Binding EditionText}" VerticalAlignment="Center" />
-          </StackPanel>
-          <Button Name="CopyDiagnosticsButton" Grid.Column="1" Margin="8,0,0,0" Content="_Copy diagnostics"
+        <!-- The edition trims before the version or the button do (a development build's is long). -->
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <TextBlock Name="AboutText" Text="{Binding AboutText}" VerticalAlignment="Center" />
+          <TextBlock Name="EditionText" Grid.Column="1" Classes="secondary" Margin="8,0,0,0" Text="{Binding EditionText}"
+                     VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding EditionText}" />
+          <Button Name="CopyDiagnosticsButton" Grid.Column="2" Margin="8,0,0,0" Content="_Copy diagnostics"
                   input:CommandBinder.Command="settings.copyDiagnostics" />
         </Grid>
         <TextBlock Name="DiagnosticsHint" Classes="hint" Text="{Binding DiagnosticsHint}" TextWrapping="Wrap"

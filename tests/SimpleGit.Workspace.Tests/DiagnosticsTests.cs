@@ -72,6 +72,7 @@ public sealed class DiagnosticsTests
         Assert.Equal(Under(other, "tools", "<user>", "git"), DiagnosticsReport.HidePersonal(Under(other, "tools", "mira", "git"), Home, "mira"));
         // The home folder's own name counts too: it can differ from the user name.
         Assert.Equal(Under(other, "backup", "<user>", "git"), DiagnosticsReport.HidePersonal(Under(other, "backup", "Mira Okafor", "git"), Home, "mira"));
+        Assert.Equal(Under(other, "users", "<user>"), DiagnosticsReport.HidePersonal(Under(other, "users", "mira"), Home, "mira"));
         // Only whole folder names.
         Assert.Equal(Under(other, "miranda", "git"), DiagnosticsReport.HidePersonal(Under(other, "miranda", "git"), Home, "mira"));
         if (OperatingSystem.IsWindows())

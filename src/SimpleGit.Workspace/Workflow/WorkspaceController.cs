@@ -35,6 +35,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     private WorkspaceSession? _session;
     private WorkspaceView _view = WorkspaceView.Changes;
     private bool _isOpening;
+    private bool _gitMissing;
     private int _generation;
     private Operation? _opening;
     private StartupRead? _startup;
@@ -97,6 +98,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     public WorkspaceView View { get => _view; private set => Set(ref _view, value); }
     public bool IsOpening { get => _isOpening; private set => Set(ref _isOpening, value); }
 
+    /// <summary>Discovery found no Git (the Welcome view says so and where to get it). UI thread.</summary>
+    public bool GitMissing { get => _gitMissing; private set => Set(ref _gitMissing, value); }
+
     /// <summary>Changes on every open and refresh; part of the selectors' repository stamp.</summary>
     public int Generation => Volatile.Read(ref _generation);
 
@@ -116,14 +120,22 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
             _startup = startup;
     }
 
-    /// <summary>Starts Git discovery early so it overlaps window creation.</summary>
+    /// <summary>
+    /// Starts Git discovery early so it overlaps window creation. When the last discovery found no Git, it looks again,
+    /// so a Git installed while the app runs is found by the next action (or Check again) without a restart.
+    /// </summary>
     public void Prepare()
     {
+        if (_git is { IsCompletedSuccessfully: true, Result: null })
+        {
+            _git = null;
+            _startup = null;
+        }
         if (_git != null)
             return;
         if (_startup is { } startup)
         {
-            _git = startup.Git;
+            _git = Track(startup.Git);
             // The startup read ran discovery: record its answer where Settings shows the Git in use.
             if (_discovery is SavedGitDiscovery saved)
                 _ = startup.Git.ContinueWith(task =>
@@ -133,7 +145,18 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                 }, TaskScheduler.Default);
             return;
         }
-        _git = Task.Run(() => _discovery.FindGit() is { } path ? new GitRepository(path) : null);
+        _git = Track(Task.Run(() => _discovery.FindGit() is { } path ? new GitRepository(path) : null));
+    }
+
+    /// <summary>Updates <see cref="GitMissing"/> when <paramref name="git"/> finishes and is still the current discovery.</summary>
+    private Task<GitRepository?> Track(Task<GitRepository?> git)
+    {
+        _ = git.ContinueWith(task => _ui.Post(() =>
+        {
+            if (ReferenceEquals(task, _git))
+                GitMissing = task is { IsCompletedSuccessfully: true, Result: null };
+        }), TaskScheduler.Default);
+        return git;
     }
 
     /// <summary>
@@ -149,7 +172,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                 if (task.IsCompletedSuccessfully && task.Result is { } old)
                     _ui.Post(() => Retire(old));
             }, TaskScheduler.Default);
-        _git = Task.Run(() => (path ?? _discovery.FindGit()) is { } found ? new GitRepository(found) : null);
+        _git = Track(Task.Run(() => (path ?? _discovery.FindGit()) is { } found ? new GitRepository(found) : null));
         if (_session is { } session && !_isOpening)
             Open(session.CheckoutPath);
     }
@@ -182,7 +205,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
             try
             {
                 var git = await gitTask.ConfigureAwait(false)
-                          ?? throw new GitException("Git was not found. Install Git and make sure it is on PATH.", -1);
+                          ?? throw new GitException(GitRequirement.NotFound(OsInfo.Current), -1);
                 Diagnostics.PerfTrace.Phase("git-ready");
                 var full = Path.GetFullPath(path);
                 await _settingsLoaded.ConfigureAwait(false);

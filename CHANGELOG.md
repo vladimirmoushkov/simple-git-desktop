@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Without Git, the Welcome view says that Git is required, names the version to install and links to its download page; **Check again** finds a Git installed meanwhile without a restart. Actions that need Git say the same.
 - Stashes: a stash row's tooltip covers the whole row and gives the absolute date and time on its own line, and screen readers read that date as the row's help text.
 
 ## 0.33.0 — 2026-12-07

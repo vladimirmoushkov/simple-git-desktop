@@ -9,8 +9,9 @@ public static class PlatformServicesFactory
 {
     /// <param name="top">The window that owns the clipboard and the pickers (resolved at call time).</param>
     /// <param name="theme">The saved theme choice.</param>
-    public static PlatformServices Create(Func<TopLevel?> top, ThemePreference theme = ThemePreference.System) =>
-        new(new SystemGitDiscovery(),
+    /// <param name="git">Git discovery; the system's when null (the headless checks pass their own).</param>
+    public static PlatformServices Create(Func<TopLevel?> top, ThemePreference theme = ThemePreference.System, IGitDiscovery? git = null) =>
+        new(git ?? new SystemGitDiscovery(),
             ShellLauncher.Create(),
             new AvaloniaClipboardService(top),
             new AvaloniaFilePicker(top),

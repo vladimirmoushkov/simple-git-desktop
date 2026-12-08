@@ -177,3 +177,11 @@ internal sealed class HeaderFixture : IDisposable
 
     public void Dispose() => DeleteDirectory(Root);
 }
+
+/// <summary>Git discovery for the Welcome view's no-Git state: finds nothing until <see cref="Path"/> is set.</summary>
+internal sealed class SwitchableGitDiscovery : IGitDiscovery
+{
+    public string? Path { get; set; }
+    public string? FindGit() => Path;
+    public IReadOnlyList<string> Candidates() => Path is { } path ? [path] : [];
+}

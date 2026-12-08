@@ -613,7 +613,30 @@ internal static class HeaderSelfCheck
         Pump(() => welcome.Shell.ShowWelcome && Focused(welcome) is Button, 10_000);
         Check("with nothing open focus starts on the Welcome view's first action", Focused(welcome) is Button { Name: "AddExistingButton" } button &&
             NoRing(button));
+        Check("with Git found the Welcome view shows no Git notice", !welcome.Controller.GitMissing && !welcome.Welcome.GitMissingNotice.IsVisible);
         welcome.Close();
+        Pump(() => false, 50);
+
+        // A machine without Git (a Store reviewer's): the Welcome view says Git is required and where to get it, and
+        // Check again finds a Git installed meanwhile, without a restart.
+        var discovery = new SwitchableGitDiscovery();
+        var noGit = new MainWindow(fixture.Settings(ThemePreference.Light, withRegistry: false), Task.CompletedTask, null,
+            ThemePreference.Light, git: discovery) { Width = 1040, Height = 608 };
+        noGit.Show();
+        noGit.Shell.Start(null);
+        Pump(() => noGit.Shell.ShowWelcome && noGit.Controller.GitMissing, 10_000);
+        var view = noGit.Welcome;
+        Check("with no Git the Welcome view says Git is required, with Get Git and Check again",
+            noGit.Controller.GitMissing && view.GitMissingNotice.IsEffectivelyVisible && view.GetGitButton.IsEffectivelyEnabled &&
+            view.CheckGitButton.IsEffectivelyEnabled && noGit.Shell.GitMissingNotice.Contains(GitRequirement.GitName(OsInfo.Current), StringComparison.Ordinal));
+        Check("Get Git opens the git-scm.com download page", GitRequirement.DownloadPage(OsInfo.Current).Host == "git-scm.com" &&
+            noGit.Shell.Commands[WorkspaceCommands.GetGit].Description.Contains("git-scm.com", StringComparison.Ordinal));
+        discovery.Path = new Platform.SystemGitDiscovery().FindGit();
+        view.CheckGitButton.Command?.Execute(null);
+        Pump(() => !noGit.Controller.GitMissing && !view.GitMissingNotice.IsVisible, 10_000);
+        Check("Check again finds a Git installed meanwhile and the notice goes", discovery.Path != null &&
+            !noGit.Controller.GitMissing && !view.GitMissingNotice.IsVisible);
+        noGit.Close();
         Pump(() => false, 50);
     }
 

@@ -13,6 +13,8 @@ public static class WorkspaceCommands
     public const string CancelOperation = "workspace.cancelOperation";
     public const string ShowErrorDetails = "workspace.showErrorDetails";
     public const string DismissError = "workspace.dismissError";
+    public const string GetGit = "workspace.getGit";
+    public const string CheckGit = "workspace.checkGit";
 
     public static void Register(CommandRegistry registry)
     {
@@ -28,5 +30,7 @@ public static class WorkspaceCommands
         registry.Register(CancelOperation, "Cancel", "Cancel the running operation", accessKey: 'n', accessScope: "status");
         registry.Register(ShowErrorDetails, "Details", "Show the full error", accessKey: 'D', accessScope: "status");
         registry.Register(DismissError, "Dismiss", "Dismiss the error", icon: "IconClose");
+        registry.Register(GetGit, "Get Git…", "Open the Git download page at git-scm.com in the browser");
+        registry.Register(CheckGit, "Check again", "Look for Git again, for example after installing it");
     }
 }

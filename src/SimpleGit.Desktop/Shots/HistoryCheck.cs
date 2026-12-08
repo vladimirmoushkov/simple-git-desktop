@@ -45,6 +45,9 @@ internal static class HistoryCheck
             try { Directory.Delete(settings, recursive: true); }
             catch (IOException) { }
         }
+        // History of another branch and cherry-pick (their failures count as one here; each is printed).
+        if (CherryPickCheck.Run() != 0)
+            _failures++;
         Console.WriteLine(_failures == 0 ? "All history checks passed." : $"{_failures} history check(s) failed.");
         return _failures == 0 ? 0 : 1;
     }

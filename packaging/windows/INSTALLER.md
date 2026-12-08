@@ -221,7 +221,8 @@ $fixture = Join-Path $work 'fixture'
 $checkout = pwsh -NoProfile -File $repo\src\SimpleGit.Desktop\Shots\New-ChangesFixture.ps1 -Root $fixture | Select-Object -Last 1
 $env:GIT_CONFIG_GLOBAL = "$fixture\gitconfig"; $env:GIT_CONFIG_NOSYSTEM = '1'; $env:GIT_TERMINAL_PROMPT = '0'
 $env:SIMPLE_GIT_DESKTOP_SETTINGS_PATH = "$work\settings.json"
-& "$dir\SimpleGitDesktop.exe" --selfcheck --area shell --repo $checkout | Out-Host; $LASTEXITCODE   # expect 0
+# a GUI-subsystem exe: PowerShell's & does not wait for it, Start-Process -Wait does
+(Start-Process "$dir\SimpleGitDesktop.exe" -ArgumentList '--selfcheck','--area','shell','--repo',"`"$checkout`"" -Wait -PassThru -NoNewWindow).ExitCode   # expect 0
 Remove-Item Env:GIT_CONFIG_GLOBAL, Env:GIT_CONFIG_NOSYSTEM, Env:GIT_TERMINAL_PROMPT, Env:SIMPLE_GIT_DESKTOP_SETTINGS_PATH
 
 # --- 2. the same MSI again, then a repair ---

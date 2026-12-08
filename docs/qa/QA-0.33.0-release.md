@@ -55,7 +55,7 @@ uninstall. All 91 checks passed.
 - Installed files identical to the zip after every step (238 files, none extra); Start menu "Simple Git Desktop" →
   `SimpleGitDesktop.exe`; `HKCU\Software\SimpleGitDesktop`; one product in Add/Remove Programs with publisher, version
   and links to this repository; the product icon at `%APPDATA%\Microsoft\Installer\{product code}\AppIcon.ico`.
-- A headless self-check from the installed folder passed and wrote nothing into it.
+- A headless self-check (shell area, 29 checks) from the installed folder passed. The test script's own self-check step started the app with PowerShell's `&`, which does not wait for this GUI-subsystem executable, so that step was rerun separately with `Start-Process -Wait`: exit 0 after 29 s.
 - After uninstalling: no product, folder, shortcut, registry key or cached icon; `%LOCALAPPDATA%\Programs` as before;
   the settings folders byte-identical to before the test.
 - The first round's test script expected no `HKLM\…\Uninstall` key and a `DisplayIcon` value; Windows Installer writes

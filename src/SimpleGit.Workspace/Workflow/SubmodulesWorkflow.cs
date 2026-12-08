@@ -216,12 +216,37 @@ public sealed class SubmoduleDetail : ObservableObject
     public bool ShowCheckOutRecorded { get => _showCheckOutRecorded; internal set => Set(ref _showCheckOutRecorded, value); }
     public bool ShowPullLatest { get => _showPullLatest; internal set => Set(ref _showPullLatest, value); }
     public bool ShowInitialize { get => _showInitialize; internal set => Set(ref _showInitialize, value); }
-    public bool ShowOpen { get => _showOpen; internal set => Set(ref _showOpen, value); }
+    public bool ShowOpen
+    {
+        get => _showOpen;
+        internal set
+        {
+            if (!Set(ref _showOpen, value))
+                return;
+            Raise(nameof(ShowOpenFirst));
+            Raise(nameof(ShowOpenAfterStage));
+        }
+    }
 
     /// <summary>Which shown button is the primary one: Stage the new pointer in Changes, Open in the list (or with nothing to stage).</summary>
     public bool StagePointerIsPrimary { get => _stagePrimary; internal set => Set(ref _stagePrimary, value); }
 
-    public bool OpenIsPrimary { get => _openPrimary; internal set => Set(ref _openPrimary, value); }
+    public bool OpenIsPrimary
+    {
+        get => _openPrimary;
+        internal set
+        {
+            if (!Set(ref _openPrimary, value))
+                return;
+            Raise(nameof(ShowOpenFirst));
+            Raise(nameof(ShowOpenAfterStage));
+        }
+    }
+
+    /// <summary>Open leads the actions when it is the primary one, else it follows Stage the new pointer.</summary>
+    public bool ShowOpenFirst => _showOpen && _openPrimary;
+
+    public bool ShowOpenAfterStage => _showOpen && !_openPrimary;
 
     private bool _stagePrimary;
     private bool _openPrimary;
@@ -795,9 +820,10 @@ public sealed class SubmodulesWorkflow : ObservableObject
         var now = _owner.Time.GetLocalNow();
         var fromLabel = staged ? "Last commit records" : "Recorded";
         var toLabel = staged ? "Staged" : "Checked out";
-        Detail.From = Line(fromLabel, commits.From, commits.FromMissing, now);
-        Detail.To = Line(toLabel, commits.To, commits.ToMissing, now);
         var same = commits.From != null && commits.To != null && commits.From.Id == commits.To.Id;
+        // One commit at both ends: one line says so.
+        Detail.From = Line(same ? staged ? "Recorded and staged" : "Recorded and checked out" : fromLabel, commits.From, commits.FromMissing, now);
+        Detail.To = same ? null : Line(toLabel, commits.To, commits.ToMissing, now);
         var at = commits.To is { } checkedOut ? checkedOut.ShortId : "?";
         var recorded = commits.From is { } recordedCommit ? recordedCommit.ShortId : "?";
         var name = entry.Name;

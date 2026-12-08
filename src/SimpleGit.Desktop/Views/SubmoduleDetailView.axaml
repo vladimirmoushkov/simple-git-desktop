@@ -104,9 +104,11 @@
           <Button Name="InitializeButton" Classes="primary" IsVisible="{Binding ShowInitialize}" input:CommandBinder.Command="submodules.initialize">
             <TextBlock Text="Initialize" />
           </Button>
+          <Button Name="OpenPrimaryButton" Classes="primary" IsVisible="{Binding ShowOpenFirst}"
+                  input:CommandBinder.Command="submodules.open" Content="{Binding Name, StringFormat='Open {0}'}" />
           <Button Name="StagePointerButton" Classes.primary="{Binding StagePointerIsPrimary}" IsVisible="{Binding ShowStagePointer}"
                   input:CommandBinder.Command="submodules.stagePointer" Content="Stage the new pointer" />
-          <Button Name="OpenButton" Classes.primary="{Binding OpenIsPrimary}" IsVisible="{Binding ShowOpen}"
+          <Button Name="OpenButton" IsVisible="{Binding ShowOpenAfterStage}"
                   input:CommandBinder.Command="submodules.open" Content="{Binding Name, StringFormat='Open {0}'}" />
           <Button Name="PullLatestButton" IsVisible="{Binding ShowPullLatest}" input:CommandBinder.Command="submodules.pullLatest"
                   Content="{Binding PullLatestText}" />

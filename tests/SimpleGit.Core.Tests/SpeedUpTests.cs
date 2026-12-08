@@ -153,6 +153,65 @@ public sealed class SpeedUpTests
     }
 
     [Fact]
+    public async Task After_the_warm_up_the_refresh_and_the_submodule_read_use_the_untracked_cache()
+    {
+        using var sandbox = new Sandbox();
+        var library = InitWithCommit(sandbox, "library");
+        var repo = InitWithCommit(sandbox, "orchard");
+        Sandbox.Run(repo, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", library, "vendor/library");
+        Sandbox.Run(repo, "commit", "--quiet", "-m", "Add library");
+        var submodule = Path.Combine(repo, "vendor", "library");
+        for (var index = 0; index < 12; index++)
+        {
+            sandbox.Write(repo, $"build/out{index}/result.txt", "built\n");
+            sandbox.Write(submodule, $"scratch/notes{index}/draft.txt", "draft\n");
+        }
+        // Git re-reads a folder whose time is not older than the index (racy); these were written a moment ago.
+        var past = DateTime.UtcNow.AddMinutes(-5);
+        foreach (var folder in Directory.EnumerateDirectories(repo, "*", SearchOption.AllDirectories)
+                     .Where(folder => !folder.Split(Path.DirectorySeparatorChar).Contains(".git")).Append(repo))
+            Directory.SetLastWriteTimeUtc(folder, past);
+        var core = await TestEnvironment.CoreAsync();
+        // The untracked cache alone: no file monitor daemon in this test.
+        core.SpeedUp = new SpeedUpPlatform { HasFileMonitorDaemon = false };
+        var location = await core.OpenAsync(repo);
+        // The refresh's own command in this repository (no submodule ignore rules: not recursive).
+        var refresh = GitRepository.StatusArguments(submoduleContent: !core.CanLeaveSubmoduleContent(location));
+        Assert.Contains("--ignore-submodules=dirty", refresh);
+
+        var before = DirectoryReads(sandbox, repo, refresh);
+        var beforeSubmodule = DirectoryReads(sandbox, submodule, GitRepository.SubmoduleStatusArguments);
+        Assert.True(before.Visited > 0 && before.Opendir == null, $"no untracked cache yet: {before}");
+        Assert.True(beforeSubmodule.Visited > 0 && beforeSubmodule.Opendir == null, $"no untracked cache yet: {beforeSubmodule}");
+
+        await core.ApplySpeedUpAsync(location);
+
+        // The refresh never writes the index: what the warm-up stored is what it finds, in the same untracked mode.
+        var after = DirectoryReads(sandbox, repo, refresh);
+        var afterSubmodule = DirectoryReads(sandbox, submodule, GitRepository.SubmoduleStatusArguments);
+        Assert.True(after.Opendir == 0, $"the refresh reads no folder again: {after} (before {before})");
+        Assert.True(afterSubmodule.Opendir == 0, $"the submodule read reads no folder again: {afterSubmodule} (before {beforeSubmodule})");
+        // A second refresh finds the same cache.
+        Assert.Equal(0, DirectoryReads(sandbox, repo, refresh).Opendir);
+    }
+
+    /// <summary>Git's trace2 counters of a status's untracked-files scan: folders visited, and folders opened again
+    /// (<c>opendir</c>, only reported while an untracked cache is in use). The first process's scan counts.</summary>
+    private sealed record ScanCounters(int Visited, int? Opendir);
+
+    private static ScanCounters DirectoryReads(Sandbox sandbox, string directory, IReadOnlyList<string> args)
+    {
+        var trace = sandbox.Path($"trace2-{Guid.NewGuid():N}.txt");
+        // Per process, never process-wide; GIT_OPTIONAL_LOCKS=0 as the refresh runs it (Sandbox sets it).
+        Sandbox.RunWith(new Dictionary<string, string> { ["GIT_TRACE2_PERF"] = trace }, directory, [.. args]);
+        var lines = File.ReadAllLines(trace).Where(line => line.Contains("| data ", StringComparison.Ordinal) &&
+                                                           line.Contains("read_directo", StringComparison.Ordinal)).ToArray();
+        int? Counter(string name) => lines.Select(line => System.Text.RegularExpressions.Regex.Match(line, $@"\.{name}:(\d+)\s*$"))
+            .Where(match => match.Success).Select(match => (int?)int.Parse(match.Groups[1].Value)).FirstOrDefault();
+        return new ScanCounters(Counter("directories-visited") ?? 0, Counter("opendir"));
+    }
+
+    [Fact]
     public async Task A_folder_that_is_not_a_checkout_top_or_a_bare_repository_is_refused_without_writing()
     {
         using var sandbox = new Sandbox();

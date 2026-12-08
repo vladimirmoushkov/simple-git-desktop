@@ -129,7 +129,7 @@ public sealed partial class GitRepository
                 if (directory == worktree)
                     monitorOn = values.CustomFileMonitor || fileMonitor;
             }
-            await WarmUpStatusAsync(worktree, token).ConfigureAwait(false);
+            await WarmUpStatusAsync(checkout, worktree, submodules).ConfigureAwait(false);
             applied = new GitSpeedUpResult(monitorOn, untrackedCache, submodules.Count);
         }, token, holder: SpeedUpWrite).ConfigureAwait(false);
         return applied!;
@@ -310,16 +310,25 @@ public sealed partial class GitRepository
     }
 
     /// <summary>
-    /// One status with the same arguments as <see cref="GetStatusAsync"/>, but with optional locks allowed so Git writes
-    /// the file monitor's token and the untracked cache into the index (and those of the submodules it checks). The
-    /// output is not used.
+    /// Writes the caches the app's own reads use into the indexes. The refresh never writes the index (no optional locks),
+    /// and Git keeps an untracked cache only for the untracked mode it was built with, so this runs exactly the refresh's
+    /// commands, with optional locks allowed: the checkout status (<see cref="StatusArguments"/>, recursive or not as the
+    /// refresh chooses) in the superproject, then the per-submodule read (<see cref="SubmoduleStatusArguments"/>) in each
+    /// initialized submodule, each to the end. The superproject's recursion is not relied on: Git passes <c>-c</c>
+    /// options on to the submodules and would store the wrong mode there. Not cancelled; the output is not used.
     /// </summary>
-    private async Task WarmUpStatusAsync(string worktree, CancellationToken token)
+    private async Task WarmUpStatusAsync(RepositoryLocation checkout, string worktree, IReadOnlyList<string> submodules)
+    {
+        await WarmUpAsync(worktree, StatusArguments(submoduleContent: !CanLeaveSubmoduleContent(checkout))).ConfigureAwait(false);
+        foreach (var submodule in submodules)
+            await WarmUpAsync(submodule, SubmoduleStatusArguments).ConfigureAwait(false);
+    }
+
+    private async Task WarmUpAsync(string directory, IReadOnlyList<string> args)
     {
         try
         {
-            var result = await _git.RunAsync(worktree, ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
-                token, readOnly: false).ConfigureAwait(false);
+            var result = await _git.RunAsync(directory, args, CancellationToken.None, readOnly: false).ConfigureAwait(false);
             result.EnsureSuccess();
         }
         catch (GitException ex) when (ex.ExitCode == 0)

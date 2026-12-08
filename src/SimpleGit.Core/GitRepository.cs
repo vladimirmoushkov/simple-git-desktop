@@ -137,19 +137,30 @@ public sealed partial class GitRepository
             return new RepositoryStatus(tip, null, null, 0, 0, [], null);
         }
 
-        // --ignore-submodules=dirty: a submodule whose recorded commit moved is still a change, but Git does not run a
-        // status inside each submodule (seconds per large submodule); HasChangesInsideAsync reads that afterwards.
-        // status.showUntrackedFiles=all (for this command only): Git uses the untracked cache for --untracked-files=all
-        // only when the configured mode is "all" too (dir.c, validate_untracked_cache). It is not set on the recursive
-        // read: Git passes -c options on to the status it runs inside each submodule.
-        IReadOnlyList<string> args = submoduleContent
-            ? ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
-            : ["-c", "status.showUntrackedFiles=all", "status", "--porcelain=v2", "--branch", "--untracked-files=all",
-                "--ignore-submodules=dirty", "-z"];
-        var result = await _git.RunAsync(repository.WorktreePath, args, token).ConfigureAwait(false);
+        var result = await _git.RunAsync(repository.WorktreePath, StatusArguments(submoduleContent), token).ConfigureAwait(false);
         result.EnsureSuccess();
         return ParseStatus(result.Output, Operation(repository.GitDirectory)) with { SubmoduleContent = submoduleContent };
     }
+
+    /// <summary>
+    /// The arguments of the checkout status, in one place: <see cref="GetStatusAsync(RepositoryLocation, bool, CancellationToken)"/>
+    /// reads with them, and the speed-up's warm-up (<see cref="ApplySpeedUpAsync"/>) runs exactly the same command so the
+    /// untracked cache it stores is the one these reads use.
+    /// <para>
+    /// --ignore-submodules=dirty: a submodule whose recorded commit moved is still a change, but Git does not run a
+    /// status inside each submodule (seconds per large submodule); HasChangesInsideAsync reads that afterwards.
+    /// status.showUntrackedFiles=all (for this command only): Git uses the untracked cache for --untracked-files=all
+    /// only when the configured mode is "all" too (dir.c, validate_untracked_cache). It is not set on the recursive
+    /// read: Git passes -c options on to the status it runs inside each submodule.
+    /// </para>
+    /// </summary>
+    internal static IReadOnlyList<string> StatusArguments(bool submoduleContent) =>
+        submoduleContent ? RecursiveStatusArguments : RefreshStatusArguments;
+
+    private static readonly string[] RecursiveStatusArguments = ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"];
+
+    private static readonly string[] RefreshStatusArguments =
+        ["-c", "status.showUntrackedFiles=all", "status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=dirty", "-z"];
 
     public async Task<string?> ResolveTipAsync(RepositoryLocation repository, CancellationToken token = default)
     {

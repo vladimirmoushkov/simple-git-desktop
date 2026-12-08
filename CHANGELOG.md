@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Speed up Git for this repository**: when you add a repository (Add existing, Clone or Initialize), Git's file monitor and untracked-files cache are turned on in that repository's own configuration (`core.fsmonitor` on Windows and macOS with Git 2.37 or later, `core.untrackedCache` everywhere), and in its initialized submodules. `git status` on large working trees gets much faster, in the app and in other Git tools. Clone has a checkbox, ticked by default; Add existing and Initialize show a notice with **Undo**. Repository settings has a checkbox to turn them on or off later. The global and system Git configuration are never changed. See [docs/INSTALL.md](docs/INSTALL.md#faster-on-large-repositories).
+- On the first start of this version, the status row offers once to speed up the repositories already in your list.
+
+### Changed
+
+- Deleting or moving a worktree first stops that worktree's Git file monitor, which could otherwise keep its folder busy on Windows.
+
 ## 0.33.0 — 2026-12-07
 
 The first cross-platform release, and the first under the name Simple Git Desktop: before this release the project was called Git Worktree Client. The Windows-only WPF client (R32) was ported to Avalonia 12, with its workflows moved into a UI-free library, and it now runs on Windows, macOS and Linux.

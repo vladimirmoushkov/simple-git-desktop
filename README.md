@@ -89,6 +89,8 @@ Measured on the packaged build against R32, the last Windows-only (WPF) release,
 
 The price is memory: about 276 MB once usable, against R32's 126 MB. The full method, every scenario and the remaining misses are in [docs/perf/FINAL.md](docs/perf/FINAL.md).
 
+On large repositories the app turns on Git's own file monitor and untracked-files cache for each repository you add (you can untick it): see [Faster on large repositories](docs/INSTALL.md#faster-on-large-repositories).
+
 ## Build from source
 
 You need the [.NET 10 SDK](https://dotnet.microsoft.com/download) and Git.

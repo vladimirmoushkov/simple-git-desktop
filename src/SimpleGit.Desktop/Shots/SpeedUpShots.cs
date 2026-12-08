@@ -106,7 +106,7 @@ internal static class SpeedUpShots
         }
 
         // A long repository name: the text trims, Undo stays whole beside it.
-        operations.ShowNotice("Git speed-ups turned on for orchard-platform-services-monorepo-with-a-long-folder-name-for-the-2026-migration-of-the-payments-and-ledger-services",
+        operations.ShowNotice("Git speed-ups turned on for orchard-platform-services-monorepo-with-a-long-folder-name-for-the-2026-migration-of-the-payments-ledger-settlement-and-reconciliation-services-in-every-region",
             [new NoticeAction("Undo", () => { }, "Turn Git's speed-ups off again")]);
         WaitForNotice(window, 1);
         count += Capture(window, directory, $"speedup-notice-long-{suffix}", strip: true);

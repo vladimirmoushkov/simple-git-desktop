@@ -66,6 +66,14 @@ internal sealed partial class GitProcess
 
     public string Executable => executable;
 
+    private int _started;
+
+    /// <summary>Git processes this instance started (tests).</summary>
+    internal int Started => Volatile.Read(ref _started);
+
+    /// <summary>A variable as Git will see it: this instance's environment first, then the process environment.</summary>
+    internal string? Variable(string key) => environment?.GetValueOrDefault(key) ?? Environment.GetEnvironmentVariable(key);
+
     /// <summary>The real Git binary behind Git for Windows' <c>cmd\git.exe</c> wrapper, and its Unix tools directory.</summary>
     internal (string Executable, string UnixBin)? LocalClient => _localReadClient.Value;
 
@@ -438,6 +446,7 @@ internal sealed partial class GitProcess
         try
         {
             var process = Process.Start(info) ?? throw new GitException("Git failed to start.", -1);
+            Interlocked.Increment(ref _started);
             GitProcessObserver.Started?.Invoke(args);
             return process;
         }

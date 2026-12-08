@@ -121,7 +121,15 @@ public sealed partial class GitRepository
         return worktrees;
     }
 
-    public async Task<RepositoryStatus> GetStatusAsync(RepositoryLocation repository, CancellationToken token = default)
+    /// <summary>
+    /// <c>git status</c> as Git answers it by default: a submodule with modified or untracked files inside is a change
+    /// (Git runs a status inside every initialized submodule for that). The workspace refresh uses
+    /// <see cref="ReadWorkspaceStatusAsync"/> instead, which leaves the submodules' content out.
+    /// </summary>
+    public Task<RepositoryStatus> GetStatusAsync(RepositoryLocation repository, CancellationToken token = default) =>
+        GetStatusAsync(repository, submoduleContent: true, token);
+
+    private async Task<RepositoryStatus> GetStatusAsync(RepositoryLocation repository, bool submoduleContent, CancellationToken token)
     {
         if (repository.WorktreePath == null)
         {
@@ -129,10 +137,18 @@ public sealed partial class GitRepository
             return new RepositoryStatus(tip, null, null, 0, 0, [], null);
         }
 
-        var result = await _git.RunAsync(repository.WorktreePath,
-            ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"], token).ConfigureAwait(false);
+        // --ignore-submodules=dirty: a submodule whose recorded commit moved is still a change, but Git does not run a
+        // status inside each submodule (seconds per large submodule); HasChangesInsideAsync reads that afterwards.
+        // status.showUntrackedFiles=all (for this command only): Git uses the untracked cache for --untracked-files=all
+        // only when the configured mode is "all" too (dir.c, validate_untracked_cache). It is not set on the recursive
+        // read: Git passes -c options on to the status it runs inside each submodule.
+        IReadOnlyList<string> args = submoduleContent
+            ? ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
+            : ["-c", "status.showUntrackedFiles=all", "status", "--porcelain=v2", "--branch", "--untracked-files=all",
+                "--ignore-submodules=dirty", "-z"];
+        var result = await _git.RunAsync(repository.WorktreePath, args, token).ConfigureAwait(false);
         result.EnsureSuccess();
-        return ParseStatus(result.Output, Operation(repository.GitDirectory));
+        return ParseStatus(result.Output, Operation(repository.GitDirectory)) with { SubmoduleContent = submoduleContent };
     }
 
     public async Task<string?> ResolveTipAsync(RepositoryLocation repository, CancellationToken token = default)
@@ -566,7 +582,10 @@ public sealed partial class GitRepository
                     throw new GitException("Git returned an unsupported status record.", -1);
 
                 string? oldPath = entry[0] == '2' && index + 1 < entries.Length ? entries[++index] : null;
-                changes.Add(new Change(fields[^1], oldPath, fields[1][0], fields[1][1], false, entry[0] == 'u'));
+                // <sub>: "N..." for a file; "S<c><m><u>" for a submodule (commit moved, modified, untracked content).
+                var submodule = fields[2] is ['S', _, var modified, var untracked] ? (Modified: modified, Untracked: untracked) : default;
+                changes.Add(new Change(fields[^1], oldPath, fields[1][0], fields[1][1], false, entry[0] == 'u',
+                    fields[2].StartsWith('S'), submodule.Modified == 'M' || submodule.Untracked == 'U'));
             }
         }
 

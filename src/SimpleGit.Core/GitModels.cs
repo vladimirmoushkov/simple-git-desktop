@@ -22,8 +22,12 @@ public sealed record Worktree(
     public string State => IsPrunable ? "Missing" : IsLocked ? "Locked" : IsMain ? "Main" : "Linked";
 }
 
+/// <param name="IsSubmodule">The path is a submodule (a gitlink in the index or HEAD).</param>
+/// <param name="ChangedInside">A submodule whose own checkout has modified or untracked files (Git's "modified content"
+/// or "untracked content"), as opposed to a submodule whose recorded commit moved.</param>
 public sealed record Change(
-    string Path, string? OldPath, char IndexCode, char WorktreeCode, bool IsUntracked, bool IsUnmerged)
+    string Path, string? OldPath, char IndexCode, char WorktreeCode, bool IsUntracked, bool IsUnmerged,
+    bool IsSubmodule = false, bool ChangedInside = false)
 {
     public bool IsStaged => !IsUntracked && (IndexCode != '.' || IsUnmerged);
     public bool IsUnstaged => IsUntracked || WorktreeCode != '.' || IsUnmerged;
@@ -42,9 +46,14 @@ public sealed record Change(
     };
 }
 
+/// <param name="SubmoduleContent">
+/// The read looked inside the submodules' checkouts, so a submodule with modified or untracked files is in
+/// <see cref="Changes"/> (<see cref="Change.ChangedInside"/>). False for the workspace status, which leaves that to
+/// <see cref="GitRepository.HasChangesInsideAsync"/>: a submodule is then listed only when its recorded commit moved.
+/// </param>
 public sealed record RepositoryStatus(
     string? Head, string? Branch, string? Upstream, int Ahead, int Behind,
-    IReadOnlyList<Change> Changes, string? Operation);
+    IReadOnlyList<Change> Changes, string? Operation, bool SubmoduleContent = true);
 
 public sealed record BranchReference(string Name, string? WorktreePath);
 

@@ -1,27 +1,28 @@
 # Simple Git Desktop icon
 
-The approved app icon: a Git graph with aligned commit rows. The ivory D stem is the main branch. The amber G has two
-commit dots and joins the periwinkle outer arc at the middle merge. The coral S uses mirrored turns. `preview.png` shows
-the icon at 16, 24, 32 and 48 px on light and dark backgrounds.
+The approved app icon is drawn differently per size, so each size stays legible. The D has one blue stroke from stem to
+bowl, and the G includes its own amber lower-right stroke. `preview.png` shows the three bands enlarged and at their
+native sizes on light and dark backgrounds.
 
-| File | What it is |
-| --- | --- |
-| `SimpleGitDesktop.svg` | The editable master |
-| `SimpleGitDesktop-compact.svg` | The simplified artwork used for the 16–28 px frames |
-| `SimpleGitDesktop-512.png` | A 512 px transparent PNG export for general use |
-| `preview.png` | The icon at small sizes on light and dark backgrounds |
+| Sizes | Artwork | Master |
+| --- | --- | --- |
+| 16, 20, 24 px | Vertical SGD initials beside a commit line | `SimpleGitDesktop-small.svg`; the 16 px frame has its own pixel-aligned `SimpleGitDesktop-small-16.svg` |
+| 28, 32, 40, 48 px | Compact fused Git graph with three shared commit dots | `SimpleGitDesktop-medium.svg` |
+| 64, 96, 128, 256 px and above | Full Git graph with the amber commit on the G elbow | `SimpleGitDesktop-large.svg` |
+
+`SimpleGitDesktop-512.png` is a 512 px transparent export of the full graph for general use.
 
 ## Where it is used
 
 | File | Use |
 | --- | --- |
-| `src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico` | 11 PNG frames, 16–256 px: the Windows executable (`ApplicationIcon`), the window icon, the MSI's Add/Remove Programs icon, and the Linux packages' hicolor icons (`packaging/build.ps1` writes its 16–256 px frames as `simple-git-desktop.png`) |
-| `src/SimpleGit.Desktop/Assets/SimpleGitDesktop.png` | The 256 px image; `packaging/windows/installer/make-bitmaps.ps1` draws it into the installer art |
+| `src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico` | 11 PNG frames, 16–256 px, each from its size band: the Windows executable (`ApplicationIcon`), the window icon, the MSI's Add/Remove Programs icon, the Linux packages' hicolor icons (`packaging/build.ps1` writes its 16–256 px frames as `simple-git-desktop.png`), and the installer bitmaps |
+| `src/SimpleGit.Desktop/Assets/SimpleGitDesktop.png` | The 256 px frame as a separate file |
 | `packaging/macos/SimpleGitDesktop.icns` | The macOS bundle icon (`Contents/Resources`, `CFBundleIconFile`), which the DMG also uses as its volume icon: 16–256 px and their @2x forms |
-| `packaging/windows/installer/Banner.bmp`, `Dialog.bmp` | The installer wizard art |
+| `packaging/windows/installer/Banner.bmp`, `Dialog.bmp` | The installer wizard art: the banner holds the 40 px compact graph, the dialog the 96 px full graph |
 | `docs/images/icon.png` | The icon in the README (256 px) |
 
 The `.ico`, `.icns`, Linux PNGs and installer bitmaps came with the approved artwork. The Linux PNGs are the `.ico`'s
-frames byte for byte, the `.icns` holds the same images, and `make-bitmaps.ps1` rewrites the two bitmaps from the 256 px
-PNG byte for byte. The SVGs are stored with LF line endings. The R32 reference project (`src/SimpleGit.R32`) keeps R32's
-own icon.
+frames byte for byte, and each `.icns` entry equals the `.ico` frame of the same pixel size. `make-bitmaps.ps1` draws the
+`.ico`'s 40 px and 96 px frames 1:1 and rewrites the two bitmaps byte for byte. The SVGs are stored with LF line
+endings. The R32 reference project (`src/SimpleGit.R32`) keeps R32's own icon.

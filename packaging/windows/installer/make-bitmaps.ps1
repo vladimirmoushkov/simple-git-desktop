@@ -12,8 +12,9 @@
   Both are 24-bit BMP files at 96 DPI. Windows Installer stretches them to the dialog size (2x at 200 % scaling),
   so keep them flat: solid fills, the icon, no gradients, no thin detail.
 
-  Colours come from design/palette.json (light theme), the icon from src/SimpleGit.Desktop/Assets/
-  SimpleGitDesktop.png. Change the layout values below and run the script again; it rewrites the two files next to
+  Colours come from design/palette.json (light theme). The icon comes from src/SimpleGit.Desktop/Assets/
+  SimpleGitDesktop.ico, using the frame made for each size: the 40 px compact graph in the banner and the 96 px full
+  graph in the dialog, drawn 1:1. Change the layout values below and run the script again; it rewrites the two files next to
   it, and with -Preview it also renders mock wizard pages at 100, 150 and 200 % (bitmaps stretched with nearest
   neighbour, as StretchBlt does) so the art can be checked against where WixUI puts its text.
 
@@ -30,7 +31,7 @@ Add-Type -AssemblyName System.Drawing
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $palette = (Get-Content (Join-Path $root 'design/palette.json') -Raw | ConvertFrom-Json).light
-$iconPath = Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.png'
+$iconPath = Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico'
 
 # ---------------------------------------------------------------- layout (pixels at 100 %)
 $Layout = @{
@@ -38,11 +39,11 @@ $Layout = @{
     Panel       = $palette.PanelBg     # left band of the dialog bitmap
     PanelEdge   = $palette.Line        # 1 px line between the band and the text area; $null for none
     PanelWidth  = 164                  # WixUI's text starts at 135 dialog units = 180 px
-    DialogIcon  = 96                   # icon size in the band
+    DialogIcon  = 96                   # icon size in the band: the .ico must have a frame of this size
     DialogIconTop = 48
     ProductName = $null                # e.g. 'Simple Git Desktop' to print the name under the icon
     NameColor   = $palette.Text
-    BannerIcon  = 40                   # icon size in the banner
+    BannerIcon  = 40                   # icon size in the banner: the .ico must have a frame of this size
     BannerIconRight = 12               # gap to the right edge
 }
 
@@ -73,18 +74,35 @@ function Add-Icon($graphics, $icon, [int] $x, [int] $y, [int] $size) {
     $attributes.Dispose()
 }
 
+<# The .ico's own frame of exactly this size (the icon is drawn differently per size band), as an image. #>
+function Get-IconFrame([string] $path, [int] $size) {
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    $count = [BitConverter]::ToUInt16($bytes, 4)
+    for ($i = 0; $i -lt $count; $i++) {
+        $entry = 6 + 16 * $i
+        $width = if ($bytes[$entry] -eq 0) { 256 } else { [int]$bytes[$entry] }
+        if ($width -ne $size) { continue }
+        $length = [BitConverter]::ToUInt32($bytes, $entry + 8)
+        $offset = [BitConverter]::ToUInt32($bytes, $entry + 12)
+        $stream = [System.IO.MemoryStream]::new($bytes, $offset, $length)
+        return [System.Drawing.Image]::FromStream($stream)
+    }
+    throw "$path has no $size px frame"
+}
+
 function Save-Bmp($bitmap, [string] $path) {
     $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Bmp)
     Write-Host ("{0}  {1}x{2}  {3:N0} bytes" -f $path, $bitmap.Width, $bitmap.Height, (Get-Item $path).Length)
 }
 
-$icon = [System.Drawing.Image]::FromFile($iconPath)
+$bannerIcon = Get-IconFrame $iconPath $Layout.BannerIcon
+$dialogIcon = Get-IconFrame $iconPath $Layout.DialogIcon
 try {
     # Banner
     $banner, $g = New-Canvas 493 58
     $g.Clear((ConvertTo-Color $Layout.Background))
     $size = $Layout.BannerIcon
-    Add-Icon $g $icon (493 - $Layout.BannerIconRight - $size) ([int]((58 - $size) / 2)) $size
+    Add-Icon $g $bannerIcon (493 - $Layout.BannerIconRight - $size) ([int]((58 - $size) / 2)) $size
     $g.Dispose()
     Save-Bmp $banner (Join-Path $PSScriptRoot 'Banner.bmp')
 
@@ -100,7 +118,7 @@ try {
         $brush.Dispose()
     }
     $size = $Layout.DialogIcon
-    Add-Icon $g $icon ([int](($Layout.PanelWidth - $size) / 2)) $Layout.DialogIconTop $size
+    Add-Icon $g $dialogIcon ([int](($Layout.PanelWidth - $size) / 2)) $Layout.DialogIconTop $size
     if ($Layout.ProductName) {
         $font = [System.Drawing.Font]::new('Segoe UI Semibold', 10, [System.Drawing.GraphicsUnit]::Point)
         $format = [System.Drawing.StringFormat]::new()
@@ -112,7 +130,7 @@ try {
     }
     $g.Dispose()
     Save-Bmp $dialog (Join-Path $PSScriptRoot 'Dialog.bmp')
-} finally { $icon.Dispose() }
+} finally { $bannerIcon.Dispose(); $dialogIcon.Dispose() }
 
 if (-not $Preview) { return }
 

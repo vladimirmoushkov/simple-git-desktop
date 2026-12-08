@@ -16,7 +16,7 @@ namespace SimpleGit.Desktop.Shots;
 /// <summary>
 /// Cherry-pick checks in the real window, headless, on a disposable <see cref="CherryPickFixture"/>: History of another
 /// branch and its marks, the menu and Ctrl+Shift+C, the dialog, a conflict with the banner and the conflict tools,
-/// Continue, and the banner after a restart with Abort. Part of <c>--selfcheck --area history</c>; alone with
+/// Continue and its notice's Show button, and the banner after a restart with Abort. Part of <c>--selfcheck --area history</c>; alone with
 /// <c>--selfcheck --area cherrypick</c>. Owner: cherry-pick feature.
 /// </summary>
 internal static class CherryPickCheck
@@ -137,6 +137,20 @@ internal static class CherryPickCheck
                 shell.Operations.Notice == "Cherry-picked 2 commits to feature/heat-wave", shell.Operations.Notice);
             Check("the copy ends with where it came from", fixture.Git("log", "-1", "--format=%B").TrimEnd()
                 .EndsWith($"(cherry picked from commit {fixture.Commits["retry"]})", StringComparison.Ordinal));
+
+            // The notice's quiet Show button: this branch's History with the new commits selected.
+            Pump(() => SpeedUpCheck.NoticeButtons(window).Count == 1, 5_000);
+            var show = SpeedUpCheck.NoticeButtons(window).FirstOrDefault();
+            Check("the notice offers Show, named, with its tooltip", show != null &&
+                Avalonia.Automation.AutomationProperties.GetName(show) == "Show" &&
+                ToolTip.GetTip(show) as string == "Select the 2 new commits in History", show == null ? "no button" : ToolTip.GetTip(show) as string);
+            show?.Command?.Execute(show.CommandParameter);
+            var shownHistory = window.Controller.History;
+            Pump(() => !shownHistory.IsOtherBranch && !shownHistory.IsLoadingCommits && shownHistory.SelectionCount == 2, 30_000);
+            var created = fixture.Git("rev-list", "-2", "HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Check("Show opens this branch's History with the two new commits selected", window.Controller.View == WorkspaceView.History &&
+                !shownHistory.IsOtherBranch && shownHistory.SelectedInListOrder.Select(row => row.Commit.Id).Order().SequenceEqual(created.Order()) &&
+                shell.Operations.Notice == null, $"{shownHistory.SelectionCount} selected, other branch {shownHistory.IsOtherBranch}");
         }
         finally
         {

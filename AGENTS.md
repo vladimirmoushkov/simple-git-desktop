@@ -84,7 +84,7 @@ Which area covers what:
 | Title bar, selectors, worktrees and the lock dialog, branches, sync and its commits card, switching with changes | `header` | `header`, `sync` |
 | Changes lists, conflicts, composer and its identity picker, Commit button, stash row, stash list and detail | `changes` (stash: `StashSelfCheck.Changes`) | `changes`, `stash`, `sync` (Commit button) |
 | History, squash, undo | `history` | `history` |
-| History of another branch, cherry-pick, its banner and the conflict tools | `history` (alone: `cherrypick`) | `cherrypick` |
+| History of another branch, cherry-pick, its banner, the conflict tools and the success notice's Show | `history` (alone: `cherrypick`) | `cherrypick` |
 | Settings, identities, repository settings | `settings` | `settings` |
 | "Speed up Git": the Clone checkbox, status-row notice buttons and the one-time offer; the Repository settings checkbox | `header`, `settings` (`SpeedUpCheck`) | `speedup` |
 

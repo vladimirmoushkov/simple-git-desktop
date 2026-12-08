@@ -151,10 +151,15 @@ public sealed class CherryPickGitTests
         Assert.False(harness.Shell.CherryPick.IsVisible);
         Assert.Equal("", Cli(checkout, "status", "--porcelain"));
 
-        // "Show" (the notice's button once notices have buttons) selects the new commits in this checkout's history.
-        history.ShowCommits(Cli(checkout, "rev-list", "HEAD~2..HEAD").Split('\n'));
+        // The notice's quiet Show button selects the new commits in this checkout's history (History of main is shown now).
+        var show = Assert.Single(harness.Shell.Operations.NoticeActions);
+        Assert.Equal(("Show", "Select the 2 new commits in History"), (show.Label, show.Tooltip));
+        Assert.True(history.IsOtherBranch);
+        harness.Shell.Operations.RunNoticeAction(show);
+        Assert.Null(harness.Shell.Operations.Notice);
         Assert.True(harness.Ui.RunUntil(() => !history.IsOtherBranch && history.SelectionCount == 2 && !history.IsLoadingCommits));
         Assert.Equal(["Add g.txt", "Log the sensor that timed out"], history.SelectedInListOrder.Select(row => row.Subject));
+        Assert.Equal(WorkspaceView.History, harness.Shell.Workspace.View);
     }
 
     [Fact]
@@ -232,6 +237,7 @@ public sealed class CherryPickGitTests
         harness.Finish(run);
         Assert.Equal((head, "A  g.txt\nA  log.txt"), (Id(checkout, "HEAD"), Cli(checkout, "status", "--porcelain")));
         Assert.Equal("Staged the changes to commit", harness.Shell.Operations.Notice);
+        Assert.Empty(harness.Shell.Operations.NoticeActions);   // nothing new to show in History
         Assert.False(harness.Shell.CherryPick.IsVisible);
     }
 
@@ -283,6 +289,9 @@ public sealed class CherryPickGitTests
             Subjects(checkout, 4));
         Assert.Equal($"Retry sensor reads after a timeout\n\n(cherry picked from commit {retry})", Cli(checkout, "log", "-1", "--format=%B", "HEAD~1"));
         Assert.Equal("Cherry-picked 3 commits to feature", harness.Shell.Operations.Notice);
+        // Continue counts every commit the sequence made, so Show selects all three.
+        Assert.Equal(("Show", "Select the 3 new commits in History"),
+            (harness.Shell.Operations.NoticeActions.Single().Label, harness.Shell.Operations.NoticeActions.Single().Tooltip));
         Assert.Equal("", Cli(checkout, "status", "--porcelain"));
         Assert.False(banner.OwnsCommit);
     }
@@ -306,6 +315,7 @@ public sealed class CherryPickGitTests
         Assert.True(harness.Ui.RunUntil(() => !banner.IsVisible));
         Assert.Equal(["Add g.txt", "Feature edits line a"], Subjects(checkout, 2));
         Assert.Equal("Cherry-picked 1 commit to feature", harness.Shell.Operations.Notice);
+        Assert.Equal("Select the new commit in History", harness.Shell.Operations.NoticeActions.Single().Tooltip);
 
         Cli(checkout, "reset", "--quiet", "--hard", original);
         harness.Shell.Workspace.Refresh();

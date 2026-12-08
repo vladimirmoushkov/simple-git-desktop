@@ -3,6 +3,7 @@ using SimpleGit.Workspace.Commands;
 using SimpleGit.Workspace.Dialogs;
 using SimpleGit.Workspace.Header;
 using SimpleGit.Workspace.Operations;
+using SimpleGit.Workspace.Settings;
 using SimpleGit.Workspace.Shell;
 
 namespace SimpleGit.Workspace.Workflow;
@@ -175,17 +176,31 @@ public static class CherryPickActions
         await RunAsync(shell, shell.Workspace.Session!, plan, options, stash: true).ConfigureAwait(true);
     }
 
+    /// <summary>
+    /// The success notice's quiet Show button: this checkout's History with the new commits selected. It does nothing once
+    /// another checkout is open (the commits are not in its history).
+    /// </summary>
+    internal static NoticeAction ShowAction(ShellViewModel shell, IReadOnlyList<string> created)
+    {
+        var checkout = shell.Workspace.Session?.CheckoutPath;
+        return new NoticeAction("Show", () =>
+        {
+            if (shell.Workspace.Session is { } session && PathKeys.Same(session.CheckoutPath, checkout))
+                shell.History.ShowCommits(created);
+        }, created.Count == 1 ? "Select the new commit in History" : $"Select the {created.Count} new commits in History");
+    }
+
     /// <summary>The status row after a cherry-pick write: what was done, or where it stopped (the banner has the rest).</summary>
     private static void Report(ShellViewModel shell, CherryPickResult result, string target, bool noCommit, bool stashed)
     {
         var suffix = stashed ? " · changes stashed" : "";
         if (result.Completed)
         {
-            // TODO(NoticeAction): add a quiet "Show" button to this notice that calls shell.History.ShowCommits(result.Created)
-            // (it selects the new commits in History). The notice buttons arrive with perf-accelerate's NoticeAction.
+            var created = result.Created;
             shell.Operations.ShowNotice((noCommit ? "Staged the changes to commit"
-                : result.Created.Count == 0 ? "Cherry-pick finished; nothing new was committed"
-                : $"Cherry-picked {CherryPickRules.Commits(result.Created.Count)} to {target}") + suffix);
+                : created.Count == 0 ? "Cherry-pick finished; nothing new was committed"
+                : $"Cherry-picked {CherryPickRules.Commits(created.Count)} to {target}") + suffix,
+                noCommit || created.Count == 0 ? null : [ShowAction(shell, created)]);
             return;
         }
         switch (result.Stop)

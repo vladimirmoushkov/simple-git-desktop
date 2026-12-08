@@ -1,0 +1,24 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img">
+  <title>Simple Git Desktop</title>
+  <desc>Simplified interlocking S, G and D, with a continuous blue D stem and three shared commits.</desc>
+  <defs>
+    <linearGradient id="tile" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#323F85" />
+      <stop offset="0.5" stop-color="#222D5B" />
+      <stop offset="1" stop-color="#141C37" />
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#tile)" stroke="#8297ED" stroke-opacity="0.48" stroke-width="2" />
+  <g transform="translate(2 0)">
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M120 40 H144 C189 40 221 66 221 103 V153 C221 190 190 216 144 216 H120 Z" stroke="#ABC0FF" stroke-width="17.5" />
+      <path d="M120 40 H108 Q91 40 77 51 L51 74 Q41 83 41 96 V160 Q41 176 53 187 L79 205 Q92 216 108 216 H120" stroke="#FFB56F" stroke-width="16.5" />
+      <path d="M120 128 H174 Q190 128 190 143 V162 Q190 181 174 194 L142 211 Q133 216 120 216" stroke="#FFB56F" stroke-width="16.5" />
+      <path d="M120 40 L91 68 Q80 79 80 88 V93 Q80 105 93 113 L120 128 L145 148 Q157 158 157 170 V175 Q157 190 145 199 L120 216" stroke="#FA7D96" stroke-width="16.5" />
+    </g>
+    <circle cx="120" cy="40" r="10" fill="#D1DDFF" />
+    <circle cx="120" cy="128" r="10" fill="#D1DDFF" />
+    <circle cx="120" cy="216" r="10" fill="#D1DDFF" />
+  </g>
+</svg>

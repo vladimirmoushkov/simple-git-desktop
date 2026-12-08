@@ -1,0 +1,208 @@
+# AGENTS.md
+
+Guidance for AI coding agents (and humans who like checklists) working on **Simple Git Desktop**. Humans should also read
+[CONTRIBUTING.md](CONTRIBUTING.md). When this file and the code disagree, the code wins: fix this file in the same change.
+
+## What this is
+
+A cross-platform desktop Git client (Windows x64, macOS on Apple silicon, Linux x64), built with .NET 10 and Avalonia 12,
+drawn with Skia, no Electron. It is built around Git worktrees: the title bar holds **repository → worktree → branch**
+selectors. It drives the user's installed Git (2.36 or later) and, on Windows, reads some data in-process with libgit2.
+Licence: Apache-2.0. R32 is the earlier Windows-only WPF release, kept in `src/SimpleGit.R32` as a reference.
+
+## Repository map
+
+| Path | What it is |
+| --- | --- |
+| `src/SimpleGit.Core` | Git access: process runner, reads, writes, caches. No UI. Public API is `GitRepository` (partial class, one file per topic: `GitRepository.Stash.cs`, `.SyncCommits.cs`, …). |
+| `src/SimpleGit.Workspace` | UI-free application layer: view models, workflows (`Workflow/`), commands (`Commands/`), dialogs (`Dialogs/`), the operation tracker (`Operations/`), settings (`Settings/`), formatting (`Formatting/`) and platform interfaces (`Platform/`). |
+| `src/SimpleGit.Desktop` | Avalonia app: views (`Views/*.axaml`), controls (`Controls/`, including the drawn diff), theme (`Theme/`), platform implementations (`Platform/`), headless self-checks and screenshot renders (`Shots/`), benchmarks (`Bench/`). |
+| `src/SimpleGit.R32` | Frozen WPF reference copy of R32. Windows-only. Do not add features or rename anything in it. |
+| `tests/SimpleGit.Core.Tests` | xUnit v3 tests against real Git in disposable repositories (`Sandbox.cs`). **Not in `SimpleGit.sln`.** |
+| `tests/SimpleGit.Core.Tests.Throttle` | Helper program that slows a Git transport stream for Core.Tests' fetch and push tests. |
+| `tests/SimpleGit.Workspace.Tests` | xUnit v3 tests of view models and workflows, many against real Git (`TestGitConfig.cs`, `*Harness.cs`). |
+| `tests/SimpleGit.IntegrationTests` | A console program (not a test project) with end-to-end Git checks. |
+| `tools/` | Benchmarks and QA drivers (`tools/README.md`); `tools/demo/new-demo-repository.sh` makes the README screenshot repository. |
+| `design/` | `palette.json` (colors) → `generate_palette.py`; `check_contrast.py`; `generate_icons.py` (Lucide); `icon/` (app icon masters); `lab/` (a small Avalonia mock app: `dotnet run --project design/lab -c Release -- design/lab/shots`). |
+| `packaging/` | `build.ps1` (all packages and installers), `installers/<os>.ps1`, per-OS files, Docker images, package tests. |
+| `docs/` | `ARCHITECTURE.md` (rules), `DESIGN.md` (UI spec), `INSTALL.md`, `PACKAGING.md`, `AUTH-DESIGN.md`, `PARITY.md` (R32 behavior), `perf/` and `qa/` (historical records). |
+
+Before adding something, search for it. For example, the row view models in `Workspace/Workflow`
+(`FileItem` and `CommitItem` in `Items.cs`, `StashItem` in `StashWorkflow.cs`) already carry `Tooltip` and
+`AccessibleName`. Commit and stash rows also carry `RelativeDate` and `AbsoluteDate`, formatted by
+`Workspace/Formatting/RelativeTimeFormatter`. `Controls/RelativeTime` shows a relative date with the absolute date as
+its tooltip.
+
+## Build, run, test
+
+You need the .NET 10 SDK (pinned in `global.json`) and Git 2.36+. Commands are run from the repository root.
+
+```sh
+# Windows: the whole solution (includes the Windows-only R32 project)
+dotnet build SimpleGit.sln -c Release
+# Linux/macOS: build the app project; SimpleGit.sln includes R32, which needs Windows
+dotnet build src/SimpleGit.Desktop -c Release
+
+# Run the app on a checkout (isolate it first: see "Keep the user's data out of it")
+dotnet run --project src/SimpleGit.Desktop -c Release -- path/to/checkout
+
+# Tests: run BOTH projects. `dotnet test SimpleGit.sln` does not run Core.Tests (not in the solution).
+dotnet test tests/SimpleGit.Core.Tests -c Release
+dotnet test tests/SimpleGit.Workspace.Tests -c Release
+# One class or test
+dotnet test tests/SimpleGit.Workspace.Tests -c Release --filter "FullyQualifiedName~StashGitTests"
+```
+
+- **Warnings:** the Windows solution build reports 63 warnings today: 52 xUnit analyzer warnings in Workspace.Tests,
+  9 `CS0618` for `Bitmap.Save` in `Shots/`, one `CS0109` and one `CS8604`. Core.Tests' warnings appear only in its own
+  build during `dotnet test`. Build once before you change anything, save the sorted warning lines, compare them
+  after your change, and add none.
+- **Durations:** on an idle machine a test suite takes several minutes. On a loaded machine expect 30-45 minutes per
+  suite and about 25 minutes for the `changes` self-check area. Start long runs in the background, and don't overlap them with
+  each other or with self-checks. Run focused test classes while you work and the full suites before you finish.
+- **Parallel builds:** after a build, start headless modes with `dotnet run --no-build …`. A `dotnet run` that builds
+  while `dotnet test` builds the same projects can fail on locked files.
+
+## Headless self-checks and screenshots
+
+The desktop app has modes that render the real window off-screen, drive it on throwaway fixture repositories, and exit
+with 0 (pass) or non-zero (fail). They never show a window. Use them for every UI or workflow change.
+
+```sh
+# after `dotnet build …` (or drop --no-build to build first)
+dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --selfcheck --area changes
+dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --selfcheck --area all
+dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --shots artifacts/shots --area changes
+```
+
+Which area covers what:
+
+| Feature | Self-check | Screenshots |
+| --- | --- | --- |
+| Keyboard shortcuts, F5/F6 pane focus, worktree flyout keyboard, dialog focus, Cancel, error persistence | `--selfcheck --area shell` | `--shots <dir> --area shell` (main views also at 2.0; includes the stash and sync renders) |
+| Title bar, selectors, worktrees and the lock dialog, branches, sync and its commits card, switching with changes | `header` | `header`, `sync` |
+| Changes lists, conflicts, composer and its identity picker, Commit button, stash row, stash list and detail | `changes` (stash: `StashSelfCheck.Changes`) | `changes`, `stash`, `sync` (Commit button) |
+| History, squash, undo | `history` | `history` |
+| Settings, identities, repository settings | `settings` | `settings` |
+
+- `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash` or `sync`.
+- `--repo <path>`: `shell` reads an existing checkout with linked worktrees; `changes` writes, so it accepts only a
+  checkout made by `Shots/New-ChangesFixture.ps1`. Runs with `--repo` use your Git configuration: set
+  `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM=1` for them.
+- `--large <checkout>` adds History checks against a large read-only checkout you supply.
+- Area renders are 1.0 and 1.5 at 1270×810 and 1040×608 (`sync` also crops the title bar). Only `shell`'s main views
+  also render at 2.0. To check 200 % for another surface, add 2.0 to that file's `Scales` while you check it.
+- **Windows: the executable is a GUI-subsystem program.** PowerShell's `&` returns immediately, without waiting and
+  without an exit code. Use `dotnet run …`, which waits, or
+  `(Start-Process src/SimpleGit.Desktop/bin/Release/net10.0/SimpleGit.Desktop.exe -ArgumentList '--selfcheck','--area','shell' -Wait -PassThru -NoNewWindow).ExitCode`.
+  Packaged builds name the executable `SimpleGitDesktop`.
+- **A failing check:** checks that measure time, and checks that wait for Git, can fail when the machine is busy. Run
+  self-checks with nothing else heavy running. If a check fails, rerun the area once with the machine quiet. If it fails
+  again, run the same area on an unchanged copy of HEAD before calling it a real failure, and report flaky checks
+  separately.
+- New UI needs new self-check steps and shot states. Self-check code is in `Shots/*SelfCheck.cs` and `*Check.cs`,
+  renders are in `*Shots.cs`, and areas are wired in `AreaRunner.cs`. Look at the renders yourself.
+- **Writing a self-check:** a fixture that writes with Git right after the app wrote must first call
+  `AppIdle.Wait(window, checkout)`.
+- **Rendering a tooltip or popup:** the headless pointer starts at 0,0, so `ToolTip.SetIsOpen` alone draws the tooltip
+  over the title bar. Set `ToolTip.SetPlacement(control, PlacementMode.BottomEdgeAlignedLeft)` for the shot, and clear
+  it afterwards. If you move the pointer with `window.MouseMove`, move it away again, or later renders show hover
+  states. Tooltips have a maximum width, so check long lines in the render.
+- Tests and headless modes leave `simplegit-*` folders (some hold small fixture repositories) in the temporary folder. Delete the ones your own runs created when you are done.
+
+## Keep the user's data out of it
+
+- The tests and the headless modes already use temporary settings and a private Git configuration, except runs with `--repo` (see above).
+- Running the real app on a checkout (`dotnet run … -- <checkout>`) is different. Set:
+  - `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` to an **absolute** path of a file in a temporary folder (a relative path is
+    ignored and the real settings are used);
+  - `GIT_CONFIG_GLOBAL` to a temporary file;
+  - `GIT_CONFIG_NOSYSTEM=1`.
+- Every mode still writes `SimpleGitDesktop/git-locations-v1.json` under the local application-data folder (`%LOCALAPPDATA%` on Windows, `~/.local/share` on Linux).
+- Use disposable repositories, never a real checkout, for anything that writes. Use fictional names and `example.com`
+  addresses in test data: no real people, paths, remote URLs or private project names.
+- Never change the global Git config, credentials, SSH keys or known_hosts.
+
+## Rules for changes
+
+Architecture (details in `docs/ARCHITECTURE.md`):
+- Nothing blocks the UI thread. Git, disk, diffing and tokenizing run on workers; results return through the dispatcher.
+- The latest request wins: views carry a generation and a cancellation source; stale results are dropped.
+- Caches are bounded (entries and bytes) and keyed by their inputs.
+- Writes go through the operation tracker (see `RunWriteAsync` in `Workspace/Header/HeaderActions.cs`). After any
+  dialog, re-check that the same checkout is open and nothing else is writing (`SameCheckout`, `CanStillWrite`).
+- **Dialogs open in the same frame.** Never await a Git read before showing a dialog. Open it with cached data and load
+  the rest behind it with `DialogViewModel.LoadBehindAsync`.
+- Commands are registered in `Workspace/Commands/*Commands.cs` with a label, a tooltip and, where useful, a gesture.
+  Views bind to them with `input:CommandBinder.Command`.
+- OS-specific code stays behind interfaces declared in `Workspace/Platform` and implemented in `Desktop/Platform`.
+- Views (`.axaml`) only bind. Logic belongs in Workspace view models, which are tested in Workspace.Tests.
+
+UI and design (details in `docs/DESIGN.md`):
+- Colors come only from theme resources (`{DynamicResource Sg…}`), generated from `design/palette.json` by
+  `python design/generate_palette.py`. New color pairs go in `design/contrast-checks.json`. Run
+  `python design/check_contrast.py design/palette.json design/contrast-checks.json`, which must report `failures: 0`.
+- Icons are vector paths from Lucide, via `design/generate_icons.py`. Every icon button has a tooltip and an accessible
+  name. Screen readers get extra detail through `AutomationProperties.HelpText`; `CommandBinder` sets it from the command's description, so set it yourself only on controls without a command.
+- Spacing steps are 4/8/12/16 px. Check light and dark, the minimum window (1040 × 608), 150 % and 200 % scaling (see the renders note above), and long names and paths.
+- Update `docs/DESIGN.md` when you change how something looks or behaves.
+
+Git behavior:
+- A write must leave the repository exactly as the equivalent `git` command would. Test against real Git in disposable
+  repositories.
+- Git runs with `LC_ALL=C`, so matching Git's English messages is allowed when there is no better signal. Reuse the
+  existing classifiers, for example `GitRepository.IsMissingUpstream`.
+- **Older Git answers differently.** Git 2.39 (Debian 12, Apple's Command Line Tools on macOS 14 and 15) exits 128
+  with a message where newer Git exits 1 quietly, for example `rev-parse --verify --quiet @{upstream}` on a branch
+  without an upstream. Linux and macOS read through the Git command line, so these cases matter there.
+  `pwsh packaging/test-linux.ps1 <tar.gz> -Distros debian-12` runs the self-checks against Git 2.39 in a container.
+- Reads have an in-process route and a command route (`GitReadOptions`, `ReadRoute`). A test that should cover the
+  command route sets it explicitly (see `SyncCommitsTests`).
+- Keep every index write with `git.exe`, so Git's own index extensions (the untracked cache, fsmonitor data) stay intact.
+
+Tests:
+- Never set process-wide environment variables in a test. xUnit runs classes in parallel and they leak. Pass the
+  environment to the Git process instead (`Sandbox.RunWith` in Core.Tests). The only process-wide settings are the
+  module initializers in `Sandbox.cs` and `TestGitConfig.cs`.
+
+## Names
+
+| Thing | Name |
+| --- | --- |
+| Product | Simple Git Desktop |
+| Code namespaces and projects | `SimpleGit.Core`, `SimpleGit.Workspace`, `SimpleGit.Desktop` |
+| Executable | `SimpleGit.Desktop` in a development build; `SimpleGitDesktop` in packages |
+| Environment variables | `SIMPLE_GIT_DESKTOP_*` |
+| Settings folder | `SimpleGitDesktop` |
+| Theme keys, XAML prefix | `Sg…`, `sg:` |
+
+Old names (Git Worktree Client, `GitWorktreeClient`, `git-worktree-client`, `GWC_*`) stay only in a few places. They
+are kept in the historical records (`docs/qa/`, `docs/perf/`, `docs/R32-PLAN.md`, `docs/PARITY.md`), in the R32
+project and the tools that drive it, and in the one-time settings import. Do not rename them.
+
+## Releases
+
+- Releases are described in `docs/PACKAGING.md`.
+- Do not run `packaging/build.ps1` (20-40 minutes, needs Docker) or the MSI install test in
+  `packaging/windows/INSTALLER.md` (it installs into the current user's profile) unless the machine's owner asks.
+- Release packages need a clean tree with LF line endings. On Windows, `* text=auto` checks text out with CRLF, so set
+  `git config core.eol lf` and check the files out again first.
+- The version is `<Version>` in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj`.
+
+## Commits and pull requests
+
+- One topic per commit or pull request. Subjects are short and present tense, and say what changes for the user,
+  usually with the area first: `History: a cancelled read clears the commit details`.
+- User-visible changes go under `## Unreleased` at the top of `CHANGELOG.md`, in `### Added`, `### Changed` and
+  `### Fixed`. Create the section if it is missing.
+- Commit with the identity configured for the repository. Never put personal email addresses, credentials or tokens in
+  commits, code, test data or packages. Do not rewrite published history.
+
+## Done means
+
+1. No build errors, and no new warnings in the solution build or in the Core.Tests build that `dotnet test` runs.
+2. The focused tests pass, then both full suites (`Core.Tests` and `Workspace.Tests`).
+3. For UI or workflow changes: the self-check areas that cover the feature pass (see the area table), and you looked at
+   the `--shots` renders in light and dark.
+4. `docs/DESIGN.md`, `docs/ARCHITECTURE.md`, `CHANGELOG.md` and this file are updated where the change affects them.
+5. Nothing private was added, and only disposable repositories and temporary settings were used.

@@ -37,7 +37,7 @@ public sealed class ShellViewModel : ObservableObject
         SettingsCommands.Register(Commands);
         Dialogs = new DialogService(platform.Files);
         var git = new SavedGitDiscovery(platform.Git, settings, settingsLoaded);
-        Workspace = new WorkspaceController(ui, git, Operations, settings, settingsLoaded, comparisons, Time);
+        Workspace = new WorkspaceController(ui, git, Operations, settings, settingsLoaded, comparisons, Time, platform.Watcher);
         Title = new TitleBarViewModel(ui, Workspace, Commands, Time);
         Status = new StatusViewModel(Operations, Workspace, Commands);
         Composer = new ComposerViewModel(this);
@@ -210,7 +210,8 @@ public sealed class ShellViewModel : ObservableObject
 
     /// <summary>
     /// The window was activated again: after 500 ms (so a quick Alt+Tab does not read twice) the open checkout is
-    /// re-read as background work, which never clears an error that is shown (inconsistency 2).
+    /// re-read as background work, which never clears an error that is shown (inconsistency 2), unless the file watcher
+    /// and the repository's stamps show that nothing changed since the last read (<see cref="WorkspaceController.RefreshIfChanged"/>).
     /// </summary>
     public void WindowActivated()
     {
@@ -221,7 +222,7 @@ public sealed class ShellViewModel : ObservableObject
         _activationRefresh = Time.CreateTimer(_ => Ui.Post(() =>
         {
             if (!Dialogs.IsOpen && !Operations.IsWriting && Workspace.HasSession && !Workspace.IsOpening)
-                Workspace.Refresh(background: true);
+                Workspace.RefreshIfChanged();
         }), null, TimeSpan.FromMilliseconds(500), Timeout.InfiniteTimeSpan);
     }
 

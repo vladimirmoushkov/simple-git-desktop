@@ -7,7 +7,7 @@ A per-user MSI of the portable `win-x64` package, built with WiX Toolset 5.0.2.
 | `packaging/installers/windows.ps1` | Builds, validates and checks the MSI from the portable zip |
 | `packaging/windows/installer/Package.wxs` | The package: folders, shortcut, Add/Remove Programs, upgrades, wizard |
 | `packaging/windows/installer/Banner.bmp`, `Dialog.bmp` | Wizard art (493 × 58, 493 × 312), drawn by `make-bitmaps.ps1` |
-| `packaging/windows/installer/make-bitmaps.ps1` | Draws the two bitmaps from the app icon and `design/palette.json`; `-Preview` renders mock pages |
+| `packaging/windows/installer/make-bitmaps.ps1` | Draws the two bitmaps from the app icon's 40 px and 96 px frames (`SimpleGitDesktop.ico`) and `design/palette.json`; `-Preview` renders mock pages |
 | `packaging/windows/installer/Read-MsiTables.ps1` | Prints what an MSI says about itself (read-only), for review and QA |
 | `.config/dotnet-tools.json` | Pins the `wix` .NET tool to 5.0.2 for this repository |
 

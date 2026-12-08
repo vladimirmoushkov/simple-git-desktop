@@ -372,6 +372,9 @@ internal static class ChangesSelfCheck
 
             Conflicts(window);
 
+            // Submodules: the status without their content, the caption afterwards, and an unchanged activation reads nothing.
+            SubmoduleCheck.Run(window, Check);
+
             window.Close();
             Pump(() => false, 50);
         }

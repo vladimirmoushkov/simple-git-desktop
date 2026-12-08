@@ -8,8 +8,11 @@
   <!-- Stashes inside the Changes tab (docs/DESIGN.md "Sidebar"): the list, then one stash with its actions and files. The
        tab row stays above; Esc, Backspace or Alt+Left go back one level. Owner: changes feature. -->
   <UserControl.Styles>
+    <!-- The tooltip is on the whole row (its padding too); the help text gives screen readers the absolute date -->
     <Style Selector="ListBox#StashList ListBoxItem" x:DataType="wf:StashItem">
       <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+      <Setter Property="AutomationProperties.HelpText" Value="{Binding AbsoluteDate}" />
+      <Setter Property="ToolTip.Tip" Value="{Binding Tooltip}" />
     </Style>
     <Style Selector="ListBox#StashFiles ListBoxItem" x:DataType="wf:FileItem">
       <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
@@ -31,7 +34,7 @@
   <UserControl.DataTemplates>
     <!-- Stash row, 44 px like a commit row: the message, then the branch it was made on and when -->
     <DataTemplate DataType="wf:StashItem">
-      <Grid Height="44" Background="Transparent" ToolTip.Tip="{Binding Tooltip}">
+      <Grid Height="44" Background="Transparent">
         <StackPanel VerticalAlignment="Center" Spacing="2">
           <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
           <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*">

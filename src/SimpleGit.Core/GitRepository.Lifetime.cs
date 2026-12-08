@@ -25,6 +25,7 @@ public sealed partial class GitRepository : IDisposable
 
     internal int NativeHandlesOpened => _handles.Opened;
     internal int HelpersStarted => _helpers.Started;
+    internal int ProcessesStarted => _git.Started;
 
     private void ReleaseReaders(RepositoryLocation repository)
     {

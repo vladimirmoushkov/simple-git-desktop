@@ -41,6 +41,11 @@ public sealed partial class GitRepository
         }
     }
 
+    /// <summary>
+    /// The status the workspace shows: in-process on small simple checkouts, otherwise <c>git status</c> without the
+    /// submodules' content (<see cref="RepositoryStatus.SubmoduleContent"/> false), so its time does not grow with what
+    /// lies inside them. Where a configuration sets submodule ignore rules, Git's own answer is read in full instead.
+    /// </summary>
     public async Task<RepositoryStatus> ReadWorkspaceStatusAsync(RepositoryLocation checkout, CancellationToken token = default)
     {
         var started = Stopwatch.GetTimestamp();
@@ -56,7 +61,7 @@ public sealed partial class GitRepository
             started = Stopwatch.GetTimestamp();
         }
 
-        var result = await GetStatusAsync(checkout, token).ConfigureAwait(false);
+        var result = await GetStatusAsync(checkout, submoduleContent: !CanLeaveSubmoduleContent(checkout), token).ConfigureAwait(false);
         if (checkout.WorktreePath != null)
             _statusRoutes.Record(checkout.GitDirectory, native: false, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         return result;

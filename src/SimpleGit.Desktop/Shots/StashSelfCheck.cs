@@ -75,6 +75,13 @@ internal static class StashSelfCheck
             current.Classes.Contains("current") && BranchText(view.StashList, 0) is { } other && !other.Classes.Contains("current"));
         check("stash rows are named by their text", AccessibilityProbe.NameOf(view.StashList.ContainerFromIndex(1)!)?.StartsWith(
             "Work in progress, main, this branch, ", StringComparison.Ordinal) == true);
+        // The whole row (padding included) carries the tooltip; screen readers get the absolute date as help text.
+        var absolute = listRow?.DataContext is StashItem newest
+            ? Workspace.Formatting.RelativeTimeFormatter.Absolute(newest.When, System.Globalization.CultureInfo.CurrentCulture)
+            : null;
+        check("a stash row's tooltip and help text give the absolute local date", listRow != null && absolute != null &&
+            ToolTip.GetTip(listRow) as string == $"Fix the login form validation\n{absolute}\nOn feature/login · stash@{{0}}" &&
+            AccessibilityProbe.HelpTextOf(listRow) == absolute);
         Press(window, Key.Down);
         check("Down moves to the next stash without opening it", ReferenceEquals(stashes.ListSelection, stashes.Items[1]) && stashes.IsListShown);
         Press(window, Key.Escape);

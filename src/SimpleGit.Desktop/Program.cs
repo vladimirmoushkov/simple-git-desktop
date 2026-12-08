@@ -63,6 +63,9 @@ internal static class Program
                 case "--large" when index + 1 < args.Length:
                     large = args[++index];
                     break;
+                case "--runs" or "--modes" or "--out" when index + 1 < args.Length:
+                    index++; // values of --refresh-bench
+                    break;
                 default:
                     if (!args[index].StartsWith("--", StringComparison.Ordinal))
                         repository ??= args[index];
@@ -71,6 +74,10 @@ internal static class Program
         }
         var bench = PerfTrace.BenchScenario;
         Options = new LaunchOptions(repository, bench, shots);
+
+        // Headless: Git processes and times of the activation refresh and of F5 (Bench/RefreshBench.cs).
+        if (args.Contains("--refresh-bench"))
+            return Bench.RefreshBench.Run(repository, args);
 
         // Headless renders and checks, one scheme for every area (Shots/AreaRunner.cs):
         // --shots <dir> --area <shell|header|changes|settings|history>, --selfcheck --area <name|all>, --large <checkout>.

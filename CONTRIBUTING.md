@@ -36,6 +36,12 @@ The areas are `shell`, `header`, `changes`, `history` and `settings`; `--shots <
 
 `src/SimpleGit.R32` is the WPF client from R32. It builds on Windows only and is kept as a reference; new work goes into Core, Workspace and Desktop.
 
+## Continuous integration
+
+Every push to `main` and every pull request against it runs the **CI** workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) on Windows x64, Linux x64 (Ubuntu 24.04) and macOS on Apple silicon (macOS 14): the build, both test suites and `--selfcheck --area all`, with the commands above. A failed job keeps its logs, test results and self-check output as an artifact for 7 days. A pull request should pass on all three.
+
+Each published release is smoke-tested from its downloaded files by the **Release smoke test** workflow ([`.github/workflows/release-smoke.yml`](.github/workflows/release-smoke.yml)): every file against `SHA256SUMS`; on Windows the zip (`packaging/smoke-windows.ps1`) and the MSI, installed for the runner's user, self-checked and uninstalled; on Linux the `.tar.gz` (`packaging/smoke-linux.sh`) and the `.deb`, `.rpm` and Arch packages, installed in clean Ubuntu 24.04, Fedora and Arch Linux containers (`packaging/linux/package-test.sh`); on macOS the zip and the DMG (`packaging/smoke-macos.sh`). Each job writes a table of its checks to the run's summary. To test a release by hand, open **Actions › Release smoke test › Run workflow** and enter its tag (empty means the latest release), or run `gh workflow run release-smoke.yml -f tag=v0.33.0`.
+
 ## Making a change
 
 - **Read the rules first.** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) lists the rules the code follows. The most important: nothing blocks the UI thread, the latest request wins, caches are bounded, and OS-specific code stays behind the interfaces in `Desktop/Platform`.

@@ -24,7 +24,8 @@ Licence: Apache-2.0. R32 is the earlier Windows-only WPF release, kept in `src/S
 | `tests/SimpleGit.IntegrationTests` | A console program (not a test project) with end-to-end Git checks. |
 | `tools/` | Benchmarks and QA drivers (`tools/README.md`); `tools/demo/new-demo-repository.sh` makes the README screenshot repository. |
 | `design/` | `palette.json` (colors) → `generate_palette.py`; `check_contrast.py`; `generate_icons.py` (Lucide); `icon/` (app icon masters); `lab/` (a small Avalonia mock app: `dotnet run --project design/lab -c Release -- design/lab/shots`). |
-| `packaging/` | `build.ps1` (all packages and installers), `installers/<os>.ps1`, per-OS files, Docker images, package tests. |
+| `packaging/` | `build.ps1` (all packages and installers), `installers/<os>.ps1`, per-OS files, Docker images, package tests, smoke tests. |
+| `.github/` | Workflows (`ci.yml`, `release-smoke.yml`; see "Continuous integration") and the issue forms. |
 | `docs/` | `ARCHITECTURE.md` (rules), `DESIGN.md` (UI spec), `INSTALL.md`, `PACKAGING.md`, `AUTH-DESIGN.md`, `PARITY.md` (R32 behavior), `perf/` and `qa/` (historical records). |
 
 Before adding something, search for it. For example, the row view models in `Workspace/Workflow`
@@ -182,9 +183,28 @@ Old names (Git Worktree Client, `GitWorktreeClient`, `git-worktree-client`, `GWC
 are kept in the historical records (`docs/qa/`, `docs/perf/`, `docs/R32-PLAN.md`, `docs/PARITY.md`), in the R32
 project and the tools that drive it, and in the one-time settings import. Do not rename them.
 
+## Continuous integration
+
+- `.github/workflows/ci.yml` runs on every push to `main`, every pull request against it, and by hand, on
+  `windows-latest`, `ubuntu-24.04` and `macos-14` (Apple silicon): the builds, both test suites and
+  `--selfcheck --area all`, with the commands above. The self-checks need no display on any of them. On macOS, `TMPDIR`
+  is the runner's temporary folder: the default one is under `/var`, a link to `/private/var`, and Git reports the
+  resolved paths. Builds on GitHub Actions map source paths to `/_/` (`Directory.Build.props`).
+- `.github/workflows/release-smoke.yml` tests a published release from its downloaded files on all three systems,
+  with `packaging/verify-sums.sh`, `smoke-windows.ps1`, `smoke-linux.sh`, `smoke-macos.sh` and
+  `linux/package-test.sh` (see `docs/PACKAGING.md`, "Smoke tests"). It runs when a release is published, or by hand:
+  `gh workflow run release-smoke.yml -f tag=v0.33.0`.
+- Every action is pinned to a full commit SHA with its version in a comment. When you change one, look the SHA up
+  (`gh api repos/<owner>/<action>/git/ref/tags/<tag>`, and the tag object behind it if the tag is annotated) and
+  update the comment too. Check workflow changes with [actionlint](https://github.com/rhysd/actionlint), which also
+  runs shellcheck on the scripts.
+- The workflows only read the repository (`permissions: contents: read`) and never set the runner's global Git
+  identity: the tests and self-checks bring their own configuration.
+
 ## Releases
 
 - Releases are described in `docs/PACKAGING.md`.
+- After a release is published, check the **Release smoke test** run (see "Continuous integration").
 - Do not run `packaging/build.ps1` (20-40 minutes, needs Docker) or the MSI install test in
   `packaging/windows/INSTALLER.md` (it installs into the current user's profile) unless the machine's owner asks.
 - Release packages need a clean tree with LF line endings. On Windows, `* text=auto` checks text out with CRLF, so set

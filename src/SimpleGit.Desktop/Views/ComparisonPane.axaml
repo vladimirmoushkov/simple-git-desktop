@@ -8,17 +8,21 @@
   <DockPanel>
     <!-- Header, 40 px: name, directory, counts and file state; layout segments, toggles, change navigation, overflow -->
     <Grid DockPanel.Dock="Top" Height="40" ColumnDefinitions="*,Auto" Margin="14,0,6,0">
-      <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ClipToBounds="True" Spacing="0">
+      <!-- A narrow pane trims the name and the folder (the widest first); the counts and the state tag keep their width -->
+      <sg:ShrinkPanel VerticalAlignment="Center" ClipToBounds="True" MinItemWidth="40" HorizontalAlignment="Left">
         <TextBlock Name="FileName" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         <TextBlock Name="FileDirectory" Classes="muted" Margin="8,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         <TextBlock Name="Additions" FontFamily="{DynamicResource SgMonoFont}" FontSize="12"
-                   Foreground="{DynamicResource SgDiffAddedMark}" Margin="14,0,0,0" VerticalAlignment="Center" />
+                   Foreground="{DynamicResource SgDiffAddedMark}" Margin="14,0,0,0" VerticalAlignment="Center"
+                   sg:ShrinkPanel.KeepWidth="True" />
         <TextBlock Name="Removals" FontFamily="{DynamicResource SgMonoFont}" FontSize="12"
-                   Foreground="{DynamicResource SgDiffRemovedMark}" Margin="6,0,0,0" VerticalAlignment="Center" />
-        <Border Name="StateTag" Classes="tag" Margin="10,0,0,0" VerticalAlignment="Center" IsVisible="False">
-          <TextBlock Name="StateText" />
+                   Foreground="{DynamicResource SgDiffRemovedMark}" Margin="6,0,0,0" VerticalAlignment="Center"
+                   sg:ShrinkPanel.KeepWidth="True" />
+        <Border Name="StateTag" Classes="tag" Margin="10,0,0,0" VerticalAlignment="Center" IsVisible="False"
+                sg:ShrinkPanel.KeepWidth="True">
+          <TextBlock Name="StateText" TextTrimming="CharacterEllipsis" />
         </Border>
-      </StackPanel>
+      </sg:ShrinkPanel>
       <StackPanel Name="Toolbar" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="2">
         <Border Classes="segments" Margin="0,0,6,0">
           <StackPanel Orientation="Horizontal">

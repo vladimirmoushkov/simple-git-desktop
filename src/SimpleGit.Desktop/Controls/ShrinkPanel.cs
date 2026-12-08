@@ -17,6 +17,16 @@ public sealed class ShrinkPanel : Panel
     public static readonly StyledProperty<double> MinItemWidthProperty =
         AvaloniaProperty.Register<ShrinkPanel, double>(nameof(MinItemWidth), 72);
 
+    /// <summary>
+    /// A child that keeps its natural width when the row is narrowed (a count, a state tag): the other children give up
+    /// the room instead.
+    /// </summary>
+    public static readonly AttachedProperty<bool> KeepWidthProperty =
+        AvaloniaProperty.RegisterAttached<ShrinkPanel, Control, bool>("KeepWidth");
+
+    public static bool GetKeepWidth(Control control) => control.GetValue(KeepWidthProperty);
+    public static void SetKeepWidth(Control control, bool value) => control.SetValue(KeepWidthProperty, value);
+
     private double[] _widths = [];
     private double[] _natural = [];
 
@@ -72,20 +82,34 @@ public sealed class ShrinkPanel : Panel
         return new Size(width, height);
     }
 
-    /// <summary>Water-filling: every child gets its natural width up to a common cap that makes the row fit.</summary>
+    /// <summary>
+    /// Water-filling: children marked <see cref="KeepWidthProperty"/> keep their natural width, and every other child gets
+    /// its natural width up to a common cap that makes the row fit.
+    /// </summary>
     private void Distribute(double room, int visible)
     {
-        var floor = Math.Min(MinItemWidth, room / visible);
+        var left = room;
+        var remaining = visible;
+        for (var index = 0; index < _widths.Length; index++)
+        {
+            if (Children[index] is { IsVisible: true } child && GetKeepWidth(child))
+            {
+                left -= _widths[index];
+                remaining--;
+            }
+        }
+        left = Math.Max(0, left);
+        if (remaining == 0)
+            return;
+        var floor = Math.Min(MinItemWidth, left / remaining);
         var order = new int[_widths.Length];
         for (var index = 0; index < order.Length; index++)
             order[index] = index;
         Array.Sort(order, (a, b) => _widths[a].CompareTo(_widths[b]));
 
-        var left = room;
-        var remaining = visible;
         foreach (var index in order)
         {
-            if (!Children[index].IsVisible)
+            if (!Children[index].IsVisible || GetKeepWidth(Children[index]))
                 continue;
             var share = Math.Max(floor, left / remaining);
             var width = Math.Min(_widths[index], share);

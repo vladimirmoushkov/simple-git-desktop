@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The MSIX manifest of the Microsoft Store edition. packaging/windows/msix/build-msix.ps1 replaces {{VERSION}}
+  (major.minor.patch.0: the Store reserves the fourth part) and packs it with the win-x64 zip's files.
+  Identity, Publisher and PublisherDisplayName come from Partner Center (product 9P031ZHR6D4R) and must stay exactly as
+  they are. The Application Id is part of every pinned tile and shortcut: never change it.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 desktop rescap">
+
+  <Identity
+    Name="VladimirMoushkov.SimpleGitDesktop"
+    Publisher="CN=BFF2600A-C6FB-4F41-AD04-E5641B8CC5D9"
+    Version="{{VERSION}}"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Simple Git Desktop</DisplayName>
+    <PublisherDisplayName>Vladimir Moushkov</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>A native desktop Git client built around worktrees. Requires Git for Windows.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="SimpleGitDesktop" Executable="SimpleGitDesktop.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Simple Git Desktop"
+        Description="A native desktop Git client built around worktrees. Requires Git for Windows."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- SimpleGitDesktop.exe on PATH (%LOCALAPPDATA%\Microsoft\WindowsApps), so "SimpleGitDesktop <checkout>" works from a terminal. -->
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="SimpleGitDesktop.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="SimpleGitDesktop.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

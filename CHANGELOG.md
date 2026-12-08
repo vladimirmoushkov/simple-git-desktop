@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Windows: a **Microsoft Store** package (MSIX). The Store installs and updates it with no SmartScreen prompt. It holds the same files as the zip and the MSI, and adds a `SimpleGitDesktop` command for terminals. The MSI and the zip stay as they are.
+
 ### Changed
 
 - Stashes: a stash row's tooltip covers the whole row and gives the absolute date and time on its own line, and screen readers read that date as the row's help text.

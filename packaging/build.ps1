@@ -22,6 +22,7 @@
   Then the installers, each from its portable package by packaging/installers/<os>.ps1 (skip them with -NoInstallers):
 
     win-x64    SimpleGitDesktop-<version>-win-x64.msi       per-user MSI (WiX 5; Windows only)
+               SimpleGitDesktop-<version>-win-x64.msix      Microsoft Store package (makeappx; Windows only)
     osx-arm64  SimpleGitDesktop-<version>-osx-arm64.dmg     disk image (libdmg-hfsplus in Docker)
     linux-x64  simple-git-desktop_<version>_amd64.deb, simple-git-desktop-<version>-1.x86_64.rpm,
                simple-git-desktop-<version>-1-x86_64.pkg.tar.zst   (nFPM in Docker)
@@ -293,13 +294,18 @@ if (-not $NoInstallers) {
         Write-Host "[$($item.Runtime)] installer ($installer)"
         & $pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot "installers/$installer") -Archive $item.Package -OutputDirectory $out
         if ($LASTEXITCODE -ne 0) { throw "[$($item.Runtime)] installers/$installer failed with exit code $LASTEXITCODE" }
+        if ($item.Runtime -eq 'win-x64') {
+            Write-Host '[win-x64] Microsoft Store package (windows/msix/build-msix.ps1)'
+            & $pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'windows/msix/build-msix.ps1') -Archive $item.Package -OutputDirectory $out
+            if ($LASTEXITCODE -ne 0) { throw "[win-x64] windows/msix/build-msix.ps1 failed with exit code $LASTEXITCODE" }
+        }
     }
 }
 
 # SHA256SUMS over every package and installer in the version folder (sha256sum -c compatible). Test MSIs
 # (-TestVersion, "-test.msi") are never listed.
 $sums = Get-ChildItem -LiteralPath $out -File |
-    Where-Object { $_.Name -cmatch '^SimpleGitDesktop-.*\.(zip|tar\.gz|msi|dmg)$' -or $_.Name -cmatch '^simple-git-desktop[_-].*\.(deb|rpm|pkg\.tar\.zst)$' } |
+    Where-Object { $_.Name -cmatch '^SimpleGitDesktop-.*\.(zip|tar\.gz|msi|msix|dmg)$' -or $_.Name -cmatch '^simple-git-desktop[_-].*\.(deb|rpm|pkg\.tar\.zst)$' } |
     Where-Object { $_.Name -notlike '*-test.msi' } | Sort-Object Name -CaseSensitive |
     ForEach-Object { "$(Get-Sha256 $_.FullName)  $($_.Name)" }
 [System.IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($sums -join "`n") + "`n"))

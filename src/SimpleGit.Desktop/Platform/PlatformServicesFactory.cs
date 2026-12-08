@@ -15,5 +15,6 @@ public static class PlatformServicesFactory
             new AvaloniaClipboardService(top),
             new AvaloniaFilePicker(top),
             new ThemeService(theme),
-            WindowChrome.Current);
+            WindowChrome.Current,
+            new FileSystemFileWatcher());
 }

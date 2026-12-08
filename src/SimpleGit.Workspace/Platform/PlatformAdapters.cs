@@ -33,10 +33,19 @@ public interface ICredentialEnvironment
     IReadOnlyDictionary<string, string> GitEnvironment();
 }
 
-/// <summary>Watches a checkout so the workspace can refresh after external edits.</summary>
+/// <summary>
+/// Watches folder trees so the workspace can tell whether anything changed since the last status read (an unchanged
+/// checkout is not read again when the window is activated).
+/// </summary>
 public interface IFileWatcher
 {
-    IDisposable Watch(string directory, Action<string> changed);
+    /// <summary>
+    /// Watches <paramref name="directory"/> and everything below it. <paramref name="changed"/> receives, on any thread, the
+    /// full path of each entry created, written, deleted or renamed (both names of a rename), and null when events may
+    /// have been lost (the event buffer overflowed, the watcher failed): anything may then have changed. Throws when the
+    /// folder cannot be watched. Dispose the result to stop.
+    /// </summary>
+    IDisposable Watch(string directory, Action<string?> changed);
 }
 
 public interface IClipboardService
@@ -124,11 +133,12 @@ public interface IWindowChrome
     double LeadingInset { get; }
 }
 
-/// <summary>The adapters a frontend hands to the shell.</summary>
+/// <summary>The adapters a frontend hands to the shell. Without <see cref="Watcher"/> every activation reads the status.</summary>
 public sealed record PlatformServices(
     IGitDiscovery Git,
     IShellLauncher Shell,
     IClipboardService Clipboard,
     IFilePicker Files,
     IThemeService Theme,
-    IWindowChrome Chrome);
+    IWindowChrome Chrome,
+    IFileWatcher? Watcher = null);

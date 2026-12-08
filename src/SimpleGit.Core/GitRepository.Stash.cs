@@ -76,10 +76,67 @@ public sealed partial class GitRepository
         if (!Directory.Exists(Path.Combine(repository.CommonDirectory, "reftable")) &&
             !File.Exists(Path.Combine(repository.CommonDirectory, "logs", "refs", "stash")))
             return [];
+        if (ReadOptions.Stash != ReadRoute.Command &&
+            await Task.Run(() => TryReadStashList(repository, token), token).ConfigureAwait(false) is { } native)
+            return ParseStashList(native);
         var result = await _git.RunAsync(directory,
             ["stash", "list", "-z", "--no-show-signature", "--format=%H%x00%gs%x00%ct%x00%P"], token).ConfigureAwait(false);
         result.EnsureSuccess();
         return ParseStashList(result.Output);
+    }
+
+    /// <summary>
+    /// What <c>git stash list -z --format=%H%x00%gs%x00%ct%x00%P</c> prints, read in-process: the stash reflog
+    /// (<c>logs/refs/stash</c>, newest entry last in the file, first in the list) and each entry's commit (committer time
+    /// and parents, through libgit2). Null where Git could answer differently: the reftable backend, replace references,
+    /// grafts, a shallow repository, environment variables that change what Git reads, an entry without a commit.
+    /// </summary>
+    internal string? TryReadStashList(RepositoryLocation repository, CancellationToken token)
+    {
+        try
+        {
+            var common = repository.CommonDirectory;
+            var log = Path.Combine(common, "logs", "refs", "stash");
+            if (_git.StandardAttributeFiles() == null || Directory.Exists(Path.Combine(common, "reftable")) ||
+                File.Exists(Path.Combine(common, "shallow")) || File.Exists(Path.Combine(common, "info", "grafts")) ||
+                Directory.Exists(Path.Combine(common, "refs", "replace")) && Directory.EnumerateFileSystemEntries(Path.Combine(common, "refs", "replace")).Any() ||
+                File.Exists(Path.Combine(common, "packed-refs")) && File.ReadLines(Path.Combine(common, "packed-refs")).Any(line => line.Contains(" refs/replace/", StringComparison.Ordinal)))
+                return null;
+            if (!File.Exists(log))
+                return "";
+            // Git walks the reflog of an existing refs/stash only.
+            if (!File.Exists(Path.Combine(common, "refs", "stash")) &&
+                !(File.Exists(Path.Combine(common, "packed-refs")) &&
+                  File.ReadLines(Path.Combine(common, "packed-refs")).Any(line => line.EndsWith(" refs/stash", StringComparison.Ordinal))))
+                return null;
+            var lines = new System.Text.UTF8Encoding(false, true).GetString(File.ReadAllBytes(log))
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            using var lease = _handles.Open(repository.CommandDirectory, repository);
+            var repo = lease.Repository;
+            var output = new System.Text.StringBuilder();
+            for (var index = lines.Length - 1; index >= 0; index--)
+            {
+                token.ThrowIfCancellationRequested();
+                // "<old> <new> <committer> <time> <zone>\t<message>"
+                var line = lines[index];
+                var tab = line.IndexOf('\t');
+                var id = line.Length >= 82 && line[40] == ' ' && line[81] == ' ' ? line[41..81] : null;
+                if (id == null || id.AsSpan().IndexOfAnyExcept("0123456789abcdef") >= 0 || id.All(c => c == '0') ||
+                    LibGit2Sharp.RepositoryExtensions.Lookup<LibGit2Sharp.Commit>(repo, id) is not { } commit)
+                    return null;
+                var subject = tab < 0 ? "" : line[(tab + 1)..];
+                if (output.Length > 0)
+                    output.Append('\0');
+                output.Append(id).Append('\0').Append(subject).Append('\0')
+                    .Append(commit.Committer.When.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)).Append('\0')
+                    .AppendJoin(' ', commit.Parents.Select(parent => parent.Sha));
+            }
+            return output.ToString();
+        }
+        catch (Exception ex) when (IsNativeWorkspaceReadError(ex) || ex is System.Text.DecoderFallbackException)
+        {
+            return null;
+        }
     }
 
     internal static IReadOnlyList<StashEntry> ParseStashList(string output)

@@ -120,7 +120,7 @@ internal static class StampReader
     }
 
     /// <summary>Literal <c>path =</c> values of [include] and [includeIf] sections (resolved like Git: relative to the file, "~/" to HOME).</summary>
-    private static IEnumerable<string> Includes(string file)
+    internal static IEnumerable<string> Includes(string file)
     {
         string[] lines;
         try

@@ -84,8 +84,9 @@ Which area covers what:
 | Changes lists, conflicts, composer and its identity picker, Commit button, stash row, stash list and detail | `changes` (stash: `StashSelfCheck.Changes`) | `changes`, `stash`, `sync` (Commit button) |
 | History, squash, undo | `history` | `history` |
 | Settings, identities, repository settings | `settings` | `settings` |
+| "Speed up Git": the Clone checkbox, status-row notice buttons and the one-time offer; the Repository settings checkbox | `header`, `settings` (`SpeedUpCheck`) | `speedup` |
 
-- `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash` or `sync`.
+- `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash`, `sync` or `speedup`.
 - `--repo <path>`: `shell` reads an existing checkout with linked worktrees; `changes` writes, so it accepts only a
   checkout made by `Shots/New-ChangesFixture.ps1`. Runs with `--repo` use your Git configuration: set
   `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM=1` for them.

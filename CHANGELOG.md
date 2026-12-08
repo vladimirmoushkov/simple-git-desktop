@@ -10,6 +10,11 @@
 - Switching branches no longer asks to stash or bring along changes when the only changes are inside a submodule, and Stash changes is disabled then: neither Git's switch nor its stash touches a submodule's own files.
 - Stashes: a stash row's tooltip covers the whole row and gives the absolute date and time on its own line, and screen readers read that date as the row's help text.
 
+### Fixed
+
+- The packages no longer record the folder they were built in: `SimpleGit.Desktop.dll` named its debug symbols by their full path on the build machine.
+- With `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` set, the cache of where Git keeps its configuration files is kept next to that settings file instead of in the local application-data folder.
+
 ## 0.33.0 — 2026-12-07
 
 The first cross-platform release, and the first under the name Simple Git Desktop: before this release the project was called Git Worktree Client. The Windows-only WPF client (R32) was ported to Avalonia 12, with its workflows moved into a UI-free library, and it now runs on Windows, macOS and Linux.

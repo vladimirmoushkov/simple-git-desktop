@@ -4,8 +4,9 @@
   Packaged-app smoke test for the Windows package. Exit code 0 only when every step passes.
 
 .DESCRIPTION
-  1. Package SHA-256 and size against <package>.manifest.json.
-  2. Unpacks into a fresh folder; every file's size and SHA-256 against the manifest, no extra files.
+  1. Package SHA-256 and size against <package>.manifest.json; without one (a downloaded release), the SHA-256
+     against the release's SHA256SUMS given as -Sha256Sums.
+  2. Unpacks into a fresh folder; with a manifest, every file's size and SHA-256 against it, no extra files.
   3. SimpleGitDesktop.exe: product name, version (manifest version) and icon resources.
   4. --selfcheck --area all from the unpacked folder (its fixture script, Shots\New-ChangesFixture.ps1, is a
      test-only file copied in after the manifest check and removed afterwards).
@@ -16,11 +17,13 @@
 
 .EXAMPLE
   pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.zip
+  pwsh packaging/smoke-windows.ps1 downloads/SimpleGitDesktop-0.33.0-win-x64.zip -Sha256Sums downloads/SHA256SUMS
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)] [string] $Package,
     [string] $Manifest,
+    [string] $Sha256Sums,
     [string] $WorkDir,
     [string] $FixtureScript = (Join-Path $PSScriptRoot '../src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1'),
     [string] $BenchRunner = (Join-Path $PSScriptRoot '../src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1'),
@@ -73,21 +76,39 @@ Info "system: $([System.Runtime.InteropServices.RuntimeInformation]::OSDescripti
 Info "git: $((& git --version 2>$null) ?? 'not found')"
 Info "package: $Package"
 
-# 1. Package against the manifest
-if (-not (Test-Path -LiteralPath $Manifest)) { Fail "manifest not found: $Manifest"; Finish }
-$facts = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
-$problems = Test-PackageAgainstManifest -Package $Package -ManifestPath $Manifest
-if ($problems.Count) { Fail "package: $($problems -join '; ')"; Finish }
-Pass "package SHA-256 $($facts.package.sha256), $($facts.package.size) bytes"
+# 1. Package against the manifest (or SHA256SUMS)
+$hasManifest = Test-Path -LiteralPath $Manifest
+if ($hasManifest) {
+    $facts = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
+    $problems = Test-PackageAgainstManifest -Package $Package -ManifestPath $Manifest
+    if ($problems.Count) { Fail "package: $($problems -join '; ')"; Finish }
+    Pass "package SHA-256 $($facts.package.sha256), $($facts.package.size) bytes"
+} elseif ($Sha256Sums) {
+    $name = Split-Path $Package -Leaf
+    $want = $null
+    foreach ($line in Get-Content -LiteralPath $Sha256Sums) {
+        if ($line -match '^([0-9a-fA-F]{64}) [ *](.+)$' -and $Matches[2] -eq $name) { $want = $Matches[1].ToLowerInvariant(); break }
+    }
+    $have = (Get-FileHash -Algorithm SHA256 -LiteralPath $Package).Hash.ToLowerInvariant()
+    if ($have -ne $want) { Fail "package SHA-256 $have; SHA256SUMS: $($want ?? "no line for $name")"; Finish }
+    if ($name -notmatch '^SimpleGitDesktop-(.+)-win-x64\.zip$') { Fail "no version in the package name $name"; Finish }
+    $facts = [pscustomobject]@{ version = $Matches[1] }
+    Pass "package SHA-256 $have, $((Get-Item -LiteralPath $Package).Length) bytes (as in SHA256SUMS; no manifest)"
+} else { Fail "manifest not found: $Manifest"; Finish }
 
 # 2. Unpack and check every file
 $unpacked = Join-Path $work 'pkg'
 [System.IO.Compression.ZipFile]::ExtractToDirectory($Package, $unpacked)
-$problems = Test-PackageAgainstManifest -Package $Package -ManifestPath $Manifest -ExtractedRoot $unpacked
-if ($problems.Count) { Fail "$($problems.Count) file problem(s): $(($problems | Select-Object -First 10) -join '; ')" }
-else { Pass "$($facts.files.Count) files match the manifest (size, SHA-256); no extra files" }
-$exe = Join-Path $unpacked ($facts.executable -replace '/', '\')
-if (-not (Test-Path -LiteralPath $exe)) { Fail "executable missing: $($facts.executable)"; Finish }
+if ($hasManifest) {
+    $problems = Test-PackageAgainstManifest -Package $Package -ManifestPath $Manifest -ExtractedRoot $unpacked
+    if ($problems.Count) { Fail "$($problems.Count) file problem(s): $(($problems | Select-Object -First 10) -join '; ')" }
+    else { Pass "$($facts.files.Count) files match the manifest (size, SHA-256); no extra files" }
+    $exe = Join-Path $unpacked ($facts.executable -replace '/', '\')
+} else {
+    Info "no manifest: the $(@(Get-ChildItem -LiteralPath $unpacked -Recurse -File).Count) unpacked files' sizes and SHA-256 are not checked"
+    $exe = Get-ChildItem -LiteralPath $unpacked -Recurse -File -Filter 'SimpleGitDesktop.exe' | Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { Fail 'executable SimpleGitDesktop.exe missing'; Finish }
 $appDir = Split-Path $exe
 
 # 3. Resources

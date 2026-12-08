@@ -1,0 +1,79 @@
+name: Bug report
+description: Something in Simple Git Desktop does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem. Please remove anything private (repository names, paths, remote URLs) before you post.
+        For a security problem, do not open an issue: follow [SECURITY.md](https://github.com/vladimirmoushkov/simple-git-desktop/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The version of Simple Git Desktop you use.
+      placeholder: "0.33.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: How you installed it
+      options:
+        - Windows MSI
+        - Windows zip
+        - macOS DMG
+        - macOS zip
+        - Linux .deb
+        - Linux .rpm
+        - Linux Arch package
+        - Linux tar.gz
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Name and version.
+      placeholder: Windows 11 24H2, macOS 15.2, Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: git
+    attributes:
+      label: Git version
+      description: What `git --version` prints.
+      placeholder: git version 2.47.1
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, starting from opening the app.
+      placeholder: |
+        1. Open a repository that has two worktrees.
+        2. Switch to the second worktree.
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Error messages as text. Screenshots help too. For slowness, say roughly how large the repository is (files, commits) and how long the action took.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: If your version of the app has **Copy diagnostics**, use it and paste the result here. Otherwise leave this empty.
+      render: text

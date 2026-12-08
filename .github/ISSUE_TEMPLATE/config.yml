@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Read me first
+    url: https://github.com/vladimirmoushkov/simple-git-desktop#readme
+    about: What the app does, the downloads and the install guide.
+  - name: Report a security problem privately
+    url: https://github.com/vladimirmoushkov/simple-git-desktop/security/advisories/new
+    about: Security problems go through GitHub's private reporting, not a public issue (SECURITY.md).

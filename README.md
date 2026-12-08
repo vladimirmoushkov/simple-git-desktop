@@ -5,6 +5,10 @@
 <h1 align="center">Simple Git Desktop</h1>
 
 <p align="center">
+  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/actions/workflows/ci.yml"><img src="https://github.com/vladimirmoushkov/simple-git-desktop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
+
+<p align="center">
   A desktop Git client inspired by the simplicity of GitHub Desktop, extended for engineers, and built native — no Electron, no bundled browser.<br>
   Windows · macOS · Linux
 </p>

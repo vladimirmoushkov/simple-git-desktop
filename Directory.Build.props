@@ -1,0 +1,11 @@
+<Project>
+  <!--
+    Builds on GitHub Actions and every `dotnet publish` (packaging/build.ps1 publishes the packages) are continuous
+    integration builds: deterministic, with source paths mapped to /_/ (DeterministicSourcePaths), so the assemblies and
+    their PDBs do not record the folder they were built in. Directory.Build.targets maps the one path Avalonia's XAML
+    compiler writes back unmapped. Other local builds keep real paths, so debuggers find the sources without Source Link.
+  -->
+  <PropertyGroup Condition="'$(ContinuousIntegrationBuild)' == '' and ('$(GITHUB_ACTIONS)' == 'true' or '$(_IsPublishing)' == 'true')">
+    <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+</Project>

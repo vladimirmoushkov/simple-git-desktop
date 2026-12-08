@@ -1,0 +1,386 @@
+# Smoke-tests a published release from its downloaded files on Windows x64, Linux x64 and macOS on Apple silicon:
+# every file against the release's SHA256SUMS, then the portable packages with packaging/smoke-*.{ps1,sh}, the MSI
+# installed per user, the .deb, .rpm and Arch packages in clean containers (packaging/linux/package-test.sh), and the
+# DMG attached on a Mac. Each job writes a table of its checks to the run's summary.
+name: Release smoke test
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to test, for example v0.33.0 (empty for the latest release)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-smoke-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Find the release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          tag=$REQUESTED
+          if [ -z "$tag" ]; then tag=$(gh release view --json tagName --jq .tagName); fi
+          case "$tag" in
+            '' | *[!0-9A-Za-z._-]*) echo "::error::Not a release tag: '$tag'"; exit 1 ;;
+          esac
+          gh release view "$tag" --json name,tagName,publishedAt,assets \
+            --jq '"\(.name) (\(.tagName)), published \(.publishedAt): \([.assets[].name] | join(", "))"'
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows x64
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and check against SHA256SUMS
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          dl=$(cygpath -m "$RUNNER_TEMP/release")
+          work=$(cygpath -m "$RUNNER_TEMP/smoke")
+          mkdir -p "$dl" "$work/summary"
+          { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
+          # The self-checks' fixture script as the release's source has it (it is not part of the packages).
+          src=$(cygpath -m "$RUNNER_TEMP/release-src")
+          mkdir -p "$src"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$src/New-ChangesFixture.ps1"
+          echo "FIXTURE=$src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern '*-win-x64.*'
+          sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
+
+      - name: Zip (packaging/smoke-windows.ps1)
+        id: zip
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:DL "SimpleGitDesktop-$env:VERSION-win-x64.zip"
+          pwsh -NoProfile -File packaging/smoke-windows.ps1 $zip -Sha256Sums (Join-Path $env:DL 'SHA256SUMS') -FixtureScript $env:FIXTURE `
+              -WorkDir (Join-Path $env:WORK 'zip') *>&1 |
+              Tee-Object -FilePath (Join-Path $env:WORK 'summary/02 Zip (smoke-windows.ps1).log')
+          exit $LASTEXITCODE
+
+      - name: MSI (install per user, installed self-check, uninstall)
+        id: msi
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:WORK 'summary/03 MSI.log'
+          $failed = 0
+          function Out-Result([string] $Kind, [string] $Text) {
+              Write-Host "$Kind  $Text"
+              Add-Content -LiteralPath $log -Value "$Kind  $Text"
+              if ($Kind -eq 'FAIL') { $script:failed++ }
+          }
+          function Invoke-Msi([string] $Arguments) { (Start-Process msiexec.exe -ArgumentList $Arguments -Wait -PassThru -NoNewWindow).ExitCode }
+          $msi = Join-Path $env:DL "SimpleGitDesktop-$env:VERSION-win-x64.msi"
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Simple Git Desktop'
+          $exe = Join-Path $dir 'SimpleGitDesktop.exe'
+          $key = 'HKCU:\Software\SimpleGitDesktop'
+          if (Test-Path $dir) { Out-Result FAIL "$dir exists before the install" }
+
+          $code = Invoke-Msi "/i `"$msi`" /qn /l*v `"$env:WORK\msi-install.log`""
+          if ($code -eq 0 -and (Test-Path $exe)) {
+              $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
+              Out-Result PASS "msiexec /i /qn: exit 0; $(@(Get-ChildItem -LiteralPath $dir -Recurse -File).Count) files in %LOCALAPPDATA%\Programs\Simple Git Desktop; SimpleGitDesktop.exe $version"
+          } else { Out-Result FAIL "msiexec /i /qn: exit $code; SimpleGitDesktop.exe $(if (Test-Path $exe) { 'present' } else { 'missing' })" }
+
+          if (Test-Path $exe) {
+              # The checks make their fixture with Shots\New-ChangesFixture.ps1 next to the executable (test-only, removed below).
+              $shots = Join-Path $dir 'Shots'
+              $output = Join-Path $env:WORK 'msi-selfcheck.log'
+              try {
+                  New-Item -ItemType Directory -Force $shots | Out-Null
+                  Copy-Item -LiteralPath $env:FIXTURE -Destination $shots
+                  $clock = [Diagnostics.Stopwatch]::StartNew()
+                  # A GUI-subsystem executable: Start-Process -Wait waits for it and reports its exit code; & would not.
+                  $process = Start-Process -FilePath $exe -ArgumentList '--selfcheck', '--area', 'all' -WorkingDirectory $env:WORK `
+                      -Wait -PassThru -NoNewWindow -RedirectStandardOutput $output -RedirectStandardError "$output.err"
+                  $areas = (Select-String -LiteralPath $output -Pattern '^(PASS|FAIL)  (\S+)\s+exit' |
+                      ForEach-Object { "$($_.Matches[0].Groups[2].Value) $($_.Matches[0].Groups[1].Value)" }) -join '; '
+                  if ($process.ExitCode -eq 0) { Out-Result PASS "installed SimpleGitDesktop.exe --selfcheck --area all ($([int]$clock.Elapsed.TotalSeconds) s): $areas" }
+                  else {
+                      Out-Result FAIL "installed SimpleGitDesktop.exe --selfcheck --area all: exit $($process.ExitCode): $areas"
+                      Get-Content -LiteralPath $output -Tail 40
+                  }
+              } catch { Out-Result FAIL "installed SimpleGitDesktop.exe --selfcheck --area all: $_" }
+              finally { Remove-Item -Recurse -Force -LiteralPath $shots -ErrorAction SilentlyContinue }
+          }
+
+          $code = Invoke-Msi "/x `"$msi`" /qn /l*v `"$env:WORK\msi-uninstall.log`""
+          $left = @($dir, $key | Where-Object { Test-Path $_ })
+          if ($code -eq 0 -and $left.Count -eq 0) { Out-Result PASS "msiexec /x /qn: exit 0; the install folder and HKCU\Software\SimpleGitDesktop are gone" }
+          else { Out-Result FAIL "msiexec /x /qn: exit $code; left behind: $($left -join ', ')" }
+          exit ([int]($failed -gt 0))
+
+      - name: Summary
+        if: always()
+        run: >-
+          sh packaging/smoke-summary.sh "Windows x64: $TAG" "${WORK:-$RUNNER_TEMP/smoke}/summary"
+          "Steps: download ${{ steps.download.outcome }}, zip ${{ steps.zip.outcome }}, MSI ${{ steps.msi.outcome }}"
+          >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-smoke-windows-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/smoke/**/*.log
+            ${{ runner.temp }}/smoke/**/*.err
+            ${{ runner.temp }}/smoke/**/*.jsonl
+          retention-days: 7
+          if-no-files-found: ignore
+
+  linux:
+    name: Linux x64 (tar.gz)
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and check against SHA256SUMS
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          dl=$RUNNER_TEMP/release
+          work=$RUNNER_TEMP/smoke
+          mkdir -p "$dl" "$work/summary"
+          { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
+          # The self-checks' fixture script as the release's source has it (it is not part of the packages).
+          mkdir -p "$RUNNER_TEMP/release-src"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$RUNNER_TEMP/release-src/New-ChangesFixture.ps1"
+          echo "FIXTURE=$RUNNER_TEMP/release-src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern '*-linux-x64.*'
+          sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
+
+      - name: Xvfb
+        run: command -v Xvfb || { sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; }
+
+      # The self-checks are headless and run without a display; the start through the launcher uses Xvfb.
+      - name: tar.gz (packaging/smoke-linux.sh)
+        id: tar
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 40
+        run: >-
+          sh packaging/smoke-linux.sh "$DL/SimpleGitDesktop-$VERSION-linux-x64.tar.gz" --sha256sums "$DL/SHA256SUMS"
+          --fixture-script "$FIXTURE" --work "$WORK/tar" --display xvfb 2>&1 | tee "$WORK/summary/02 tar.gz (smoke-linux.sh).log"
+
+      - name: Summary
+        if: always()
+        run: >-
+          sh packaging/smoke-summary.sh "Linux x64, tar.gz: $TAG" "${WORK:-$RUNNER_TEMP/smoke}/summary"
+          "Steps: download ${{ steps.download.outcome }}, tar.gz ${{ steps.tar.outcome }}"
+          >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-smoke-linux-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/smoke/**/*.log
+            ${{ runner.temp }}/smoke/**/*.err
+            ${{ runner.temp }}/smoke/**/*.jsonl
+          retention-days: 7
+          if-no-files-found: ignore
+
+  linux-packages:
+    name: Linux ${{ matrix.format }} (${{ matrix.image }})
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: .deb
+            image: ubuntu:24.04
+            key: ubuntu-24.04
+            pattern: "*_amd64.deb"
+          - format: .rpm
+            image: fedora:45
+            key: fedora-45
+            pattern: "*.x86_64.rpm"
+          - format: Arch
+            image: archlinux:latest
+            key: arch
+            pattern: "*-x86_64.pkg.tar.zst"
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      IMAGE: ${{ matrix.image }}
+      KEY: ${{ matrix.key }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and check against SHA256SUMS
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PATTERN: ${{ matrix.pattern }}
+        run: |
+          dl=$RUNNER_TEMP/release
+          work=$RUNNER_TEMP/smoke
+          mkdir -p "$dl" "$work/summary"
+          { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
+          gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern "$PATTERN" --pattern '*.manifest.json'
+          sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
+
+      # As packaging/test-linux-packages.ps1 runs it: install with the distribution's package manager in a clean
+      # container, file and library checks, the self-checks through /usr/bin/simple-git-desktop as an unprivileged
+      # user, one start on Xvfb, the menu entry and man page, reinstall and removal.
+      - name: Install test (packaging/linux/package-test.sh)
+        id: install
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 40
+        run: |
+          file=$(find "$DL" -maxdepth 1 -type f ! -name SHA256SUMS ! -name '*.manifest.json' -exec basename {} \; | head -n 1)
+          manifest=$(printf '%s' "$file" | sed -E 's/\.(deb|rpm|pkg\.tar\.zst)$//').manifest.json
+          if [ -f "$DL/$manifest" ]; then manifest=/pkg/$manifest; else manifest=-; fi
+          docker run --rm -v "$DL:/pkg:ro" -v "$GITHUB_WORKSPACE/packaging:/scripts:ro" "$IMAGE" \
+            sh /scripts/linux/package-test.sh "$KEY" "/pkg/$file" "$manifest" display 2>&1 |
+            tee "$WORK/summary/02 Install test in $IMAGE.log"
+
+      - name: Summary
+        if: always()
+        run: >-
+          sh packaging/smoke-summary.sh "Linux ${{ matrix.format }} in $IMAGE: $TAG" "${WORK:-$RUNNER_TEMP/smoke}/summary"
+          "Steps: download ${{ steps.download.outcome }}, install test ${{ steps.install.outcome }}"
+          >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-smoke-linux-${{ matrix.key }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke/**/*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS arm64
+    needs: release
+    runs-on: macos-14
+    timeout-minutes: 60
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The shell and changes self-checks make their fixture repository with PowerShell 7.
+      - name: PowerShell
+        run: command -v pwsh || brew install --cask powershell
+
+      - name: Download and check against SHA256SUMS
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          dl=$RUNNER_TEMP/release
+          work=$RUNNER_TEMP/smoke
+          mkdir -p "$dl" "$work/summary"
+          { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
+          # The self-checks' fixture script as the release's source has it (it is not part of the packages).
+          mkdir -p "$RUNNER_TEMP/release-src"
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$RUNNER_TEMP/release-src/New-ChangesFixture.ps1"
+          echo "FIXTURE=$RUNNER_TEMP/release-src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern '*-osx-arm64.*'
+          sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
+
+      - name: Zip (packaging/smoke-macos.sh)
+        id: zip
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 40
+        run: >-
+          sh packaging/smoke-macos.sh "$DL/SimpleGitDesktop-$VERSION-osx-arm64.zip" --sha256sums "$DL/SHA256SUMS"
+          --fixture-script "$FIXTURE" --work "$WORK/zip" 2>&1 | tee "$WORK/summary/02 Zip (smoke-macos.sh).log"
+
+      - name: DMG (packaging/smoke-macos.sh)
+        id: dmg
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 40
+        run: >-
+          sh packaging/smoke-macos.sh "$DL/SimpleGitDesktop-$VERSION-osx-arm64.dmg" --sha256sums "$DL/SHA256SUMS"
+          --fixture-script "$FIXTURE" --work "$WORK/dmg" 2>&1 | tee "$WORK/summary/03 DMG (smoke-macos.sh).log"
+
+      - name: Summary
+        if: always()
+        run: >-
+          sh packaging/smoke-summary.sh "macOS arm64: $TAG" "${WORK:-$RUNNER_TEMP/smoke}/summary"
+          "Steps: download ${{ steps.download.outcome }}, zip ${{ steps.zip.outcome }}, DMG ${{ steps.dmg.outcome }}.
+          Gatekeeper's verdict is reported, not judged: the app is ad-hoc signed and not notarized."
+          >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-smoke-macos-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/smoke/**/*.log
+            ${{ runner.temp }}/smoke/**/*.err
+            ${{ runner.temp }}/smoke/**/*.jsonl
+          retention-days: 7
+          if-no-files-found: ignore

@@ -17,6 +17,9 @@ public sealed class SubmoduleScan
     /// <summary>Submodule reads that run at the same time.</summary>
     public const int Parallel = 2;
 
+    /// <summary>Changes inside one submodule are counted up to this many ("10,000+ changed inside").</summary>
+    public const int InsideLimit = 10_000;
+
     private readonly IUiDispatcher _ui;
     private readonly LatestRequest _list = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
@@ -30,7 +33,9 @@ public sealed class SubmoduleScan
         public SubmoduleCheckout Submodule { get; } = submodule;
         public long? Sequence { get; } = sequence;
         public CancellationTokenSource Cancel { get; } = cancel;
-        public bool? ChangedInside { get; set; }
+        /// <summary>How many changes inside (0: none), up to <see cref="InsideLimit"/>; null while unknown.</summary>
+        public int? Inside { get; set; }
+        public bool? ChangedInside => Inside is { } count ? count > 0 : null;
         public bool Done { get; set; }
     }
 
@@ -63,7 +68,18 @@ public sealed class SubmoduleScan
     /// <summary>The submodule paths of the scanned checkout known to have changes inside.</summary>
     public IReadOnlySet<string> ChangedInside { get; private set; } = EmptySet;
 
+    /// <summary>How many changes each read submodule of <paramref name="checkout"/> has inside (0: none); empty for another checkout.</summary>
+    public IReadOnlyDictionary<string, int> InsideCountsFor(RepositoryLocation checkout) =>
+        _checkout != null && PathKeys.Same(_checkout, checkout.GitDirectory) ? InsideCounts : EmptyCounts;
+
+    /// <summary>How many changes each read submodule of the scanned checkout has inside (0: none).</summary>
+    public IReadOnlyDictionary<string, int> InsideCounts { get; private set; } = EmptyCounts;
+
+    /// <summary>The submodule's answer is still being read (a first read, not a re-read that keeps the previous answer).</summary>
+    public bool IsReading(string path) => _entries.TryGetValue(path, out var entry) && !entry.Done && entry.Inside == null;
+
     private static readonly IReadOnlySet<string> EmptySet = new HashSet<string>(StringComparer.Ordinal);
+    private static readonly IReadOnlyDictionary<string, int> EmptyCounts = new Dictionary<string, int>(StringComparer.Ordinal);
 
     /// <summary>
     /// After a status of <paramref name="session"/> was applied: lists the submodules (no Git process) and reads those whose
@@ -139,7 +155,7 @@ public sealed class SubmoduleScan
             // The previous answer stays shown until the new one arrives (no caption flicker on every refresh).
             var entry = new Entry(submodule, sequence, CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
             {
-                ChangedInside = replaced?.ChangedInside
+                Inside = replaced?.Inside
             };
             _entries[submodule.Path] = entry;
             Read(git, entry);
@@ -156,11 +172,11 @@ public sealed class SubmoduleScan
         var token = entry.Cancel.Token;
         _ = Task.Run(async () =>
         {
-            bool? answer = null;
+            int? answer = null;
             try
             {
                 await slots.WaitAsync(token).ConfigureAwait(false);
-                try { answer = await git.HasChangesInsideAsync(entry.Submodule, token).ConfigureAwait(false); }
+                try { answer = await git.CountChangesInsideAsync(entry.Submodule, InsideLimit, token).ConfigureAwait(false); }
                 finally { slots.Release(); }
             }
             catch (OperationCanceledException) { return; }
@@ -173,7 +189,7 @@ public sealed class SubmoduleScan
                 if (token.IsCancellationRequested || !_entries.TryGetValue(entry.Submodule.Path, out var current) ||
                     !ReferenceEquals(current, entry))
                     return;
-                entry.ChangedInside = answer;
+                entry.Inside = answer;
                 entry.Done = true;
                 Publish();
                 if (!IsBusy)
@@ -186,9 +202,13 @@ public sealed class SubmoduleScan
     {
         var next = _entries.Values.Where(entry => entry.ChangedInside == true).Select(entry => entry.Submodule.Path)
             .ToHashSet(StringComparer.Ordinal);
-        if (next.SetEquals(ChangedInside))
+        var counts = _entries.Values.Where(entry => entry.Inside != null)
+            .ToDictionary(entry => entry.Submodule.Path, entry => entry.Inside!.Value, StringComparer.Ordinal);
+        var sameCounts = counts.Count == InsideCounts.Count && counts.All(pair => InsideCounts.TryGetValue(pair.Key, out var known) && known == pair.Value);
+        if (next.SetEquals(ChangedInside) && sameCounts)
             return;
         ChangedInside = next;
+        InsideCounts = counts;
         Changed?.Invoke();
     }
 }

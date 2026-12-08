@@ -11,8 +11,8 @@ namespace SimpleGit.Workspace.Selectors;
 /// </summary>
 public sealed class RepositoryItem : SelectorItem
 {
-    public RepositoryItem(RecentRepository entry, bool isCurrent, string? openPath = null, bool isMissing = false)
-        : base(entry.CommonDirectory, entry.Caption, null, entry.MainPath)
+    public RepositoryItem(RecentRepository entry, bool isCurrent, string? openPath = null, bool isMissing = false, string? detail = null)
+        : base(entry.CommonDirectory, entry.Caption, detail, entry.MainPath)
     {
         Entry = entry;
         IsCurrent = isCurrent;
@@ -24,6 +24,23 @@ public sealed class RepositoryItem : SelectorItem
     }
 
     public RecentRepository Entry { get; }
+
+    /// <summary>A submodule of the repository above it: its path, "submodule", and its state as a tag ("moved +3").</summary>
+    public bool IsSubmodule { get; private init; }
+
+    /// <summary>
+    /// A submodule row nested under its superproject: the path as its title, "submodule" after it, the state tag; an
+    /// uninitialized one stays visible but cannot be opened.
+    /// </summary>
+    public static RepositoryItem Submodule(string path, string directory, string key, string? state, bool initialized, bool isCurrent) =>
+        new(new RecentRepository(key, directory, directory, path), isCurrent, directory, detail: "submodule")
+        {
+            IsSubmodule = true,
+            IsNested = true,
+            IsEnabled = initialized,
+            Tags = [.. state is { Length: > 0 } ? [state] : Array.Empty<string>(), .. isCurrent ? ["Open"] : Array.Empty<string>()],
+            Tooltip = initialized ? directory : $"Not initialized: {directory}{Environment.NewLine}Initialize it from the Submodules list."
+        };
 
     /// <summary>The checkout to open.</summary>
     public string OpenPath { get; }

@@ -31,6 +31,7 @@ public sealed class TitleBarViewModel : ObservableObject
     private (string CommonDirectory, IReadOnlyList<string> Names)? _remotes;
     private InventoryEntry? _inventory;
     private string _repositoryText = "Open a repository";
+    private string _repositoryParentText = "";
     private string _repositoryTooltip = "Choose a repository";
     private string _worktreeText = "";
     private string _worktreeTooltip = "";
@@ -108,6 +109,15 @@ public sealed class TitleBarViewModel : ObservableObject
             ? remotes.Names : null;
 
     public string RepositoryText { get => _repositoryText; private set => Set(ref _repositoryText, value); }
+
+    /// <summary>For an open submodule, its superproject before its name in the chip ("platform ›", muted); else empty.</summary>
+    public string RepositoryParentText
+    {
+        get => _repositoryParentText;
+        private set { if (Set(ref _repositoryParentText, value)) Raise(nameof(HasRepositoryParent)); }
+    }
+
+    public bool HasRepositoryParent => _repositoryParentText.Length > 0;
     public string RepositoryTooltip { get => _repositoryTooltip; private set => Set(ref _repositoryTooltip, value); }
     public string WorktreeText { get => _worktreeText; private set => Set(ref _worktreeText, value); }
     public string WorktreeTooltip { get => _worktreeTooltip; private set => Set(ref _worktreeTooltip, value); }
@@ -154,6 +164,7 @@ public sealed class TitleBarViewModel : ObservableObject
             Sync.Update(null, null);
             SyncCard.Update(null, Sync.State);
             RepositoryText = "Open a repository";
+            RepositoryParentText = "";
             RepositoryTooltip = $"Choose a repository ({_commands[RepositoryCommands.ShowRepositories].GestureText})";
             WorktreeText = BranchText = "";
             _cachedCommonDirectory = null;
@@ -169,7 +180,10 @@ public sealed class TitleBarViewModel : ObservableObject
         }
         _cachedCommonDirectory = session.Location.CommonDirectory;
         RepositoryText = session.RepositoryName;
-        RepositoryTooltip = $"{session.RepositoryName}\n{session.MainPath}";
+        RepositoryParentText = session.Superproject is { } parent ? $"{parent.Name} ›" : "";
+        RepositoryTooltip = session.Superproject is { } superproject
+            ? $"{session.RepositoryName}, a submodule of {superproject.Name}\n{session.MainPath}"
+            : $"{session.RepositoryName}\n{session.MainPath}";
         WorktreeText = session.WorktreeName;
         var state = session.Location.IsBare ? "bare repository" : PathKeys.Same(session.CheckoutPath, session.MainPath) ? "main worktree" : "linked worktree";
         WorktreeTooltip = $"Choose or manage a worktree ({_commands[RepositoryCommands.ShowWorktrees].GestureText})\n{session.CheckoutPath}\n{state}";
@@ -305,34 +319,76 @@ public sealed class TitleBarViewModel : ObservableObject
     private RepositoryItem[] RegistryRows(bool check)
     {
         var session = _workspace.Session;
+        var superproject = session?.Superproject;
         var entries = _workspace.Settings.Current.Recent.ToList();
-        if (session != null && !entries.Any(entry => PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory)))
+        // An open submodule is listed under its superproject (nested), not as a repository of its own.
+        if (session != null && superproject == null && !entries.Any(entry => PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory)))
             entries.Insert(0, new RecentRepository(session.Location.CommonDirectory, session.MainPath, session.CheckoutPath));
+        if (superproject != null && !entries.Any(entry => Hosts(entry, superproject.Worktree)))
+            entries.Insert(0, new RecentRepository(Path.Combine(superproject.Worktree, ".git"), superproject.Worktree, superproject.Worktree));
         var removable = _commands[RepositoryCommands.RemoveRepository];
         var settings = _commands[RepositoryCommands.RepositorySettings];
-        return entries.Select(entry =>
+        var rows = entries.Select(entry =>
         {
-            var current = session != null && PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory);
+            var current = session != null && superproject == null && PathKeys.Same(entry.CommonDirectory, session.Location.CommonDirectory);
             var item = check ? RepositoryItem.Check(entry, current) : new RepositoryItem(entry, current);
             item.SetActions(item.IsMissing ? [removable] : [settings, removable]);
             return item;
-        }).ToArray();
+        }).ToList();
+        if (session == null)
+            return rows.ToArray();
+        // The open repository's submodules (or, in a submodule, the open one) under the row of the repository that holds them.
+        var host = superproject != null
+            ? rows.FindIndex(row => Hosts(row.Entry, superproject.Worktree))
+            : rows.FindIndex(row => row.IsCurrent);
+        if (host < 0)
+            return rows.ToArray();
+        var nested = superproject != null
+            ? [RepositoryItem.Submodule(superproject.Path, session.CheckoutPath, session.Location.CommonDirectory, null, true, isCurrent: true)]
+            : _workspace.SubmoduleList.Items.OrderBy(item => item.Path, StringComparer.Ordinal).Select(item =>
+                RepositoryItem.Submodule(item.Path, item.Entry.Directory, item.Entry.GitDirectory ?? item.Entry.Directory,
+                    item.IsChecking ? null : item.StateText, item.IsInitialized, isCurrent: false)).ToList();
+        rows.InsertRange(host + 1, nested);
+        return rows.ToArray();
     }
+
+    /// <summary>The registry entry is the repository whose main checkout or remembered checkout is <paramref name="worktree"/>.</summary>
+    private static bool Hosts(RecentRepository entry, string worktree) =>
+        PathKeys.Same(entry.MainPath, worktree) || PathKeys.Same(entry.CheckoutPath, worktree);
 
     private Task<IReadOnlyList<RepositoryItem>> ReadRepositoriesAsync(CancellationToken token)
     {
         // Runs on a worker: it works on the snapshot taken on the UI thread when the flyout opened.
         var rows = _registryRows;
+        var session = _workspace.Session;
         return Task.Run<IReadOnlyList<RepositoryItem>>(() =>
         {
-            return rows.Select(row =>
+            var checkedRows = rows.Select(row =>
             {
                 token.ThrowIfCancellationRequested();
+                if (row.IsSubmodule)
+                    return row;
                 var item = RepositoryItem.Check(row.Entry, row.IsCurrent);
                 item.SetActions(row.Actions.Select(action => action.Command)
                     .Where(command => !item.IsMissing || command.Id != RepositoryCommands.RepositorySettings));
                 return item;
-            }).ToArray();
+            }).ToList();
+            // In a submodule: its sibling submodules too, read from the superproject's files.
+            if (session?.Superproject is { } superproject &&
+                checkedRows.FindIndex(row => row is { IsSubmodule: true, IsCurrent: true }) is var current and >= 0 &&
+                session.Git.ListSubmodulesOf(superproject.Worktree) is { Count: > 1 } siblings)
+            {
+                checkedRows.RemoveAt(current);
+                checkedRows.InsertRange(current, siblings.Select(entry =>
+                {
+                    var isCurrent = entry.Path == superproject.Path;
+                    var state = !entry.IsInitialized ? "not initialized"
+                        : entry.Head != null && !string.Equals(entry.Head, entry.Recorded, StringComparison.OrdinalIgnoreCase) ? "moved" : null;
+                    return RepositoryItem.Submodule(entry.Path, entry.Directory, isCurrent ? session.Location.CommonDirectory : entry.GitDirectory ?? entry.Directory,
+                        state, entry.IsInitialized, isCurrent);
+                }));
+            }
+            return checkedRows.ToArray();
         }, token);
     }
 
@@ -398,7 +454,7 @@ public sealed class TitleBarViewModel : ObservableObject
     private Task AcceptRepositoryAsync(RepositoryItem item)
     {
         // Latest request wins: Open cancels any open still running.
-        if (!item.IsCurrent && !item.IsMissing)
+        if (!item.IsCurrent && !item.IsMissing && item.IsEnabled)
             _workspace.Open(item.OpenPath);
         return Task.CompletedTask;
     }

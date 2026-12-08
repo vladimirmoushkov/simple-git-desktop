@@ -9,9 +9,10 @@ public enum FileStatusKind { Added, Modified, Deleted, Renamed, Untracked, Confl
 public sealed class FileItem
 {
     private FileItem(string path, string? oldPath, char letter, string word, FileStatusKind kind, bool staged,
-        Change? change, CommitFile? commitFile, ConflictKind? conflict = null)
+        Change? change, CommitFile? commitFile, ConflictKind? conflict = null, int? insideCount = null)
     {
         Conflict = conflict;
+        InsideCount = insideCount;
         Path = path;
         OldPath = oldPath;
         Letter = letter.ToString();
@@ -24,8 +25,9 @@ public sealed class FileItem
         Name = slash < 0 ? path : path[(slash + 1)..];
         Directory = slash < 0 ? "" : path[..slash];
         Tooltip = oldPath != null && oldPath != path ? $"{StatusWord}: {oldPath} → {path}" : $"{StatusWord}: {path}";
-        if (ChangedInside)
-            Tooltip += "\n" + ChangedInsideTooltip;
+        SubmoduleTag = DescribeSubmodule();
+        if (IsSubmodule)
+            Tooltip += "\n" + SubmoduleTooltip();
     }
 
     public string Path { get; }
@@ -46,19 +48,82 @@ public sealed class FileItem
     /// <summary>A submodule with modified or untracked files in its own checkout: the row's "changed inside" caption.</summary>
     public bool ChangedInside => Change?.ChangedInside == true;
 
+    /// <summary>The row is a submodule (a gitlink): the comparison area shows its commits instead of a diff.</summary>
+    public bool IsSubmodule => Change?.IsSubmodule == true;
+
+    /// <summary>
+    /// For a submodule whose checkout has changes: how many (status entries inside it, an untracked folder counting once),
+    /// when <see cref="SubmoduleScan"/> has read them; null when unknown (Git's recursive status says only yes or no).
+    /// </summary>
+    public int? InsideCount { get; }
+
+    /// <summary>
+    /// The row's stage button does something: false for a submodule whose only change is inside its own checkout (Git has
+    /// nothing to record in the superproject; those changes are committed in the submodule). Staged rows can always be unstaged.
+    /// </summary>
+    public bool CanStage => Staged || Change?.CanStage != false;
+
+    /// <summary>The disabled stage button's tooltip, and what Space or Enter on the row says.</summary>
+    public string StageBlockedReason => $"Nothing to stage: {Name}'s changes are inside the submodule. Open it to commit them there.";
+
+    /// <summary>The submodule's tag: "moved", "2 changed inside", "moved · changed inside", "submodule"; null for a file.</summary>
+    public string? SubmoduleTag { get; }
+
+    public bool HasSubmoduleTag => SubmoduleTag != null;
+
     /// <summary>The caption's words (also read aloud with the row).</summary>
     public const string ChangedInsideCaption = "changed inside";
+
+    /// <summary>The caption of a submodule checked out at another commit than the recorded one.</summary>
+    public const string MovedCaption = "moved";
 
     /// <summary>The row's tooltip adds what the caption means.</summary>
     public const string ChangedInsideTooltip = "The submodule has modified or untracked files in its own checkout.";
 
+    /// <summary>"changed inside", or "2 changed inside" when the count is known.</summary>
+    public static string InsideCaption(int? count) => count switch
+    {
+        null or <= 0 => ChangedInsideCaption,
+        >= SubmoduleScan.InsideLimit => $"{SubmoduleScan.InsideLimit:N0}+ {ChangedInsideCaption}",
+        _ => $"{count:N0} {ChangedInsideCaption}"
+    };
+
+    private string? DescribeSubmodule()
+    {
+        if (Change is not { IsSubmodule: true } change || change.IsUntracked || change.IsUnmerged)
+            return null;
+        var code = Staged ? change.IndexCode : change.WorktreeCode;
+        if (code != 'M')
+            return "submodule";
+        if (Staged)
+            return MovedCaption;
+        return change.CommitMoved
+            ? change.ChangedInside ? $"{MovedCaption} · {InsideCaption(InsideCount)}" : MovedCaption
+            : InsideCaption(InsideCount);
+    }
+
+    private string SubmoduleTooltip()
+    {
+        var change = Change!;
+        var code = Staged ? change.IndexCode : change.WorktreeCode;
+        if (code != 'M' || change.IsUntracked || change.IsUnmerged)
+            return "A submodule: a repository inside this one.";
+        if (Staged)
+            return "A submodule: the staged commit is not the one the last commit records. Commit to record it.";
+        var inside = !change.ChangedInside ? ""
+            : ChangedInsideTooltip + (InsideCount is > 0 and var count ? $" ({count:N0} change{(count == 1 ? "" : "s")})" : "");
+        return change.CommitMoved
+            ? "A submodule checked out at another commit than the recorded one. Stage it to record the new commit." + (inside.Length > 0 ? "\n" + inside : "")
+            : inside + "\nNothing to stage here: open it to commit them there.";
+    }
+
     /// <summary>
     /// What a screen reader says for the row: "README.md in docs, Modified, staged"; a rename names both paths
-    /// ("new.md in docs, Renamed from old/old.md").
+    /// ("new.md in docs, Renamed from old/old.md"); a submodule adds its tag ("web in libs, Modified, moved").
     /// </summary>
     public string AccessibleName => (HasDirectory ? $"{Name} in {Directory}, {SpokenStatus}" : $"{Name}, {SpokenStatus}") +
                                     (HasOldPath ? $" from {OldPath}" : "") +
-                                    (ChangedInside ? $", {ChangedInsideCaption}" : "") +
+                                    (SubmoduleTag is { } tag ? $", {(tag == "submodule" ? tag : "submodule, " + tag.Replace(" · ", ", ", StringComparison.Ordinal))}" : "") +
                                     (Change == null ? "" : Staged ? ", staged" : "");
 
     /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
@@ -78,7 +143,7 @@ public sealed class FileItem
 
     /// <summary>Same file in the same state (a refresh can keep the row object).</summary>
     public bool SameAs(FileItem other) =>
-        Staged == other.Staged && Equals(Change, other.Change) && Equals(CommitFile, other.CommitFile);
+        Staged == other.Staged && Equals(Change, other.Change) && Equals(CommitFile, other.CommitFile) && InsideCount == other.InsideCount;
 
     // Flags for style classes (status letter colors).
     public bool IsAdded => StatusKind is FileStatusKind.Added or FileStatusKind.Untracked;
@@ -87,14 +152,16 @@ public sealed class FileItem
     public bool IsRenamed => StatusKind == FileStatusKind.Renamed;
     public bool IsConflict => StatusKind == FileStatusKind.Conflict;
 
-    public static FileItem FromChange(Change change, bool staged)
+    /// <param name="insideCount">For a submodule with changes inside: how many, when known (<see cref="SubmoduleScan"/>).</param>
+    public static FileItem FromChange(Change change, bool staged, int? insideCount = null)
     {
         var code = staged ? change.IndexCode : change.WorktreeCode;
         var conflict = change.IsUnmerged ? ConflictKind.For(change.IndexCode, change.WorktreeCode) : null;
         var (letter, word, kind) = conflict != null ? ('!', conflict.Label, FileStatusKind.Conflict)
             : change.IsUntracked ? ('U', "Untracked", FileStatusKind.Untracked)
             : Describe(code);
-        return new FileItem(change.Path, change.OldPath, letter, word, kind, staged, change, null, conflict);
+        return new FileItem(change.Path, change.OldPath, letter, word, kind, staged, change, null, conflict,
+            change.ChangedInside && !staged ? insideCount : null);
     }
 
     public static FileItem FromCommitFile(CommitFile file)

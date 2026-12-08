@@ -41,6 +41,9 @@ public abstract class SelectorItem
 
     public string? Tooltip { get; init; }
 
+    /// <summary>Indented under the row above it (a submodule under its superproject in the repository flyout).</summary>
+    public bool IsNested { get; init; }
+
     public IReadOnlyList<SelectorRowAction> Actions { get; private set; } = [];
     public bool HasActions => Actions.Count > 0;
 

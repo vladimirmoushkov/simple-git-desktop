@@ -353,6 +353,8 @@ public sealed partial class GitRepository
             }
             // Where Git keeps this worktree's entry (<common>/worktrees/<id>), read while the worktree still exists.
             var entry = removes ? WorktreeEntryDirectory(repository, worktree) : null;
+            // On Windows a running file monitor daemon may keep the worktree's folder busy.
+            await StopFileMonitorAsync(worktree.Path).ConfigureAwait(false);
             try
             {
                 await RunMutationAsync(directory, args, false, false).ConfigureAwait(false);
@@ -517,18 +519,42 @@ public sealed partial class GitRepository
         RunMutationAsync(workingTree ? RequireWorktree(repository) : repository.CommandDirectory, args, literal, interactive, standardInput));
 
     private async Task InWriteLockAsync(RepositoryLocation repository, Func<Task> action, CancellationToken token = default,
-        IProgress<GitProgress>? progress = null)
+        IProgress<GitProgress>? progress = null, string? holder = null)
     {
-        var gate = _writes.GetOrAdd(repository.CommonDirectory, static _ => new SemaphoreSlim(1, 1));
+        var key = repository.CommonDirectory;
+        var gate = _writes.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
         if (progress != null && gate.CurrentCount == 0)
             progress.Report(new GitProgress(GitProgress.Waiting, null, null, null, CanCancel: true));
-        await gate.WaitAsync(token).ConfigureAwait(false);
+        _writeWaiters.AddOrUpdate(key, 1, static (_, count) => count + 1);
+        try { await gate.WaitAsync(token).ConfigureAwait(false); }
+        finally { _writeWaiters.AddOrUpdate(key, 0, static (_, count) => count - 1); }
+        if (holder != null)
+            _writeHolders[key] = holder;
         // Long-lived readers keep pack files and Git directories open; Windows cannot delete or move open
         // files, so a write (and the automatic maintenance it may start) never runs alongside them.
         ReleaseReaders(repository);
         try { await action().ConfigureAwait(false); }
-        finally { gate.Release(); }
+        finally
+        {
+            if (holder != null)
+                _writeHolders.TryRemove(key, out _);
+            gate.Release();
+        }
     }
+
+    private readonly ConcurrentDictionary<string, int> _writeWaiters =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _writeHolders =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    /// <summary>
+    /// How many writes to <paramref name="repository"/> (a commit, a stage…) wait for its write lock while a write started
+    /// as <paramref name="holder"/> (for example <see cref="SpeedUpWrite"/>) holds it; 0 when that write does not hold it.
+    /// </summary>
+    public int WritesWaitingBehind(RepositoryLocation repository, string holder) =>
+        _writeHolders.TryGetValue(repository.CommonDirectory, out var current) && current == holder
+            ? Math.Max(0, _writeWaiters.GetValueOrDefault(repository.CommonDirectory))
+            : 0;
 
     private static RepositoryStatus ParseStatus(string text, string? operation)
     {

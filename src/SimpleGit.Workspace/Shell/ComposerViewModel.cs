@@ -68,6 +68,7 @@ public sealed class ComposerViewModel : ObservableObject
             Raise(nameof(IdentityOptions));
         };
         shell.Operations.StateChanged += () => Raise(nameof(CanUndo));
+        shell.CherryPick.Changed += RaiseCommitState;
     }
 
     public AppCommand Commit { get; }
@@ -258,6 +259,8 @@ public sealed class ComposerViewModel : ObservableObject
                 return "Open a repository first";
             if (session.Location.WorktreePath == null)
                 return "A bare repository has no working tree to commit from";
+            if (_shell.CherryPick.OwnsCommit)
+                return "Continue the cherry-pick instead: it commits with the original message";
             if (_changes.HasConflicts)
                 return "Resolve the conflicts before committing";
             if (_changes.Staged.Count == 0)

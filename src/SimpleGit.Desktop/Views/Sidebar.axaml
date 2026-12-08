@@ -100,7 +100,10 @@
                       VerticalAlignment="Center" />
           </Grid>
         </Button>
-        <views:ComposerView Name="Composer" Grid.Row="4" DataContext="{Binding Composer}" />
+        <!-- Hidden while Git is stopped on a picked commit: the banner's Continue commits it with the original message -->
+        <Panel Grid.Row="4" IsVisible="{Binding !CherryPick.OwnsCommit}">
+          <views:ComposerView Name="Composer" DataContext="{Binding Composer}" />
+        </Panel>
       </Grid>
       <views:StashView Name="Stashes" IsVisible="False" />
       <views:HistoryView Name="History" IsVisible="False" />

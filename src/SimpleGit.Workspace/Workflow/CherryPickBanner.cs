@@ -144,6 +144,13 @@ public sealed class CherryPickBanner : ObservableObject
 
     public bool HasMessageNote => MessageNote != null;
 
+    /// <summary>
+    /// Git stopped on a commit that Continue commits with the original message: the composer steps aside, because a commit
+    /// from it would replace that message and drop the "(cherry picked from commit …)" line. Not for a run with
+    /// <c>--no-commit</c> or a sequence paused before a commit, where committing is the user's.
+    /// </summary>
+    public bool OwnsCommit => _state is { PickHead: not null, NoCommit: false } && _session != null;
+
     /// <summary>"Use feature/heat-wave's version" (this checkout's side of a conflict).</summary>
     public string OursLabel => $"Use {Target}'s version";
 
@@ -208,7 +215,7 @@ public sealed class CherryPickBanner : ObservableObject
                      nameof(State), nameof(IsVisible), nameof(Target), nameof(Conflicts), nameof(IsEmpty), nameof(IsPaused), nameof(CanContinue),
                      nameof(ContinueReason), nameof(SkipIsDefault), nameof(ContinueIsDefault), nameof(Headline), nameof(Steps),
                      nameof(Explanation), nameof(HasExplanation), nameof(MessageNote), nameof(HasMessageNote), nameof(OursLabel),
-                     nameof(TheirsLabel), nameof(UseOursText), nameof(UseTheirsText), nameof(AbortMessage)
+                     nameof(TheirsLabel), nameof(UseOursText), nameof(UseTheirsText), nameof(AbortMessage), nameof(OwnsCommit)
                  })
             Raise(name);
         Changed?.Invoke();

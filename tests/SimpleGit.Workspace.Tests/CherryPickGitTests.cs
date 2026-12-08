@@ -270,6 +270,11 @@ public sealed class CherryPickGitTests
         harness.Finish(harness.Execute(CherryPickCommands.UseTheirs));
         Assert.True(harness.Ui.RunUntil(() => banner.CanContinue), banner.ContinueReason);
         Assert.Equal(("Cherry-picking 2 of 3 stopped: conflicts resolved", "M  f.txt"), (banner.Headline, Cli(checkout, "status", "--porcelain")));
+        // Continue commits it: the composer steps aside, so a message typed there cannot replace the original's.
+        var composer = harness.Shell.Composer;
+        composer.Message = "My own message";
+        Assert.Equal((true, false, "Continue the cherry-pick instead: it commits with the original message"),
+            (banner.OwnsCommit, composer.CanCommit, composer.CommitBlockedReason));
         Assert.Equal("a retry\n" + Lines[2..], File.ReadAllText(Path.Combine(checkout, "f.txt")).ReplaceLineEndings("\n"));
 
         harness.Finish(harness.Execute(CherryPickCommands.Continue));
@@ -279,6 +284,7 @@ public sealed class CherryPickGitTests
         Assert.Equal($"Retry sensor reads after a timeout\n\n(cherry picked from commit {retry})", Cli(checkout, "log", "-1", "--format=%B", "HEAD~1"));
         Assert.Equal("Cherry-picked 3 commits to feature", harness.Shell.Operations.Notice);
         Assert.Equal("", Cli(checkout, "status", "--porcelain"));
+        Assert.False(banner.OwnsCommit);
     }
 
     [Fact]

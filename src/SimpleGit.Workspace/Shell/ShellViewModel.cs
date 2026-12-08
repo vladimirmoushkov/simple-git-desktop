@@ -41,9 +41,10 @@ public sealed class ShellViewModel : ObservableObject
         Workspace = new WorkspaceController(ui, git, Operations, settings, settingsLoaded, comparisons, Time, platform.Watcher);
         Title = new TitleBarViewModel(ui, Workspace, Commands, Time);
         Status = new StatusViewModel(Operations, Workspace, Commands);
+        // Before the composer: a stopped cherry-pick takes the commit over (CherryPickBanner.OwnsCommit).
+        CherryPick = new CherryPickBanner(Workspace);
         Composer = new ComposerViewModel(this);
         StashActions = new StashActions(this);
-        CherryPick = new CherryPickBanner(Workspace);
 
         Commands.SetContext(() => Workspace.HasSession, () => Operations.IsWriting);
         Commands.Failed += (command, exception) =>

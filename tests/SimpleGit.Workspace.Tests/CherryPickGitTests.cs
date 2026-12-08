@@ -96,8 +96,12 @@ public sealed class CherryPickGitTests
         Assert.EndsWith(", not on the checked-out branch", Row(harness, "Log the sensor that timed out").AccessibleName, StringComparison.Ordinal);
         Assert.StartsWith("1–5", history.Summary, StringComparison.Ordinal);
 
-        // Undo and squash need this checkout's own history; going back clears the marks.
+        // Undo and squash need this checkout's own history (and leave the menu); going back clears the marks.
         Assert.Equal("Show this checkout's history to undo a commit", history.Undo.Reason);
+        Select(harness, "Retry sensor reads after a timeout", "Log the sensor that timed out");
+        Assert.False(harness.Shell.Commands[HistoryCommands.SquashCommits].IsVisible);
+        Select(harness, "Log the sensor that timed out");
+        Assert.False(harness.Shell.Commands[HistoryCommands.UndoCommit].IsVisible);
         history.ShownBranch = history.Branches[0];
         Assert.True(harness.Ui.RunUntil(() => !history.IsLoadingCommits && history.Commits[0].Subject == "Add g.txt" && !history.IsOtherBranch));
         Assert.All(history.Commits, row => Assert.False(row.IsMissing || row.IsPresent));
@@ -412,7 +416,7 @@ public sealed class CherryPickGitTests
         var run = harness.Execute(CherryPickCommands.Start);
         var dialog = harness.Dialog<CherryPickDialog>();
         Assert.Equal(("Stash and cherry-pick 1 commit", "Keep changes", DialogDefault.Primary), (dialog.PrimaryText, dialog.SecondaryText, dialog.Default));
-        Assert.Equal("1 changed file uncommitted on feature. Stash them so the cherry-pick starts clean, or keep them if the commits don't touch them.",
+        Assert.Equal("1 changed file uncommitted on feature. Stash it so the cherry-pick starts clean, or keep it if the commits don't touch it.",
             dialog.ChangesNote);
         harness.Accept(dialog);
         harness.Finish(run);
@@ -442,7 +446,8 @@ public sealed class CherryPickGitTests
         run = harness.Execute(CherryPickCommands.Start);
         dialog = harness.Dialog<CherryPickDialog>();
         Assert.Equal((false, null), (dialog.CanKeepChanges, dialog.SecondaryText));
-        Assert.StartsWith("1 changed file uncommitted on feature, some of them staged.", dialog.ChangesNote, StringComparison.Ordinal);
+        Assert.Equal("1 changed file uncommitted on feature, staged. Git cherry-picks only over a clean index, so it is stashed first.",
+            dialog.ChangesNote);
         dialog.NoCommit = true;
         Assert.Equal((true, "Keep changes"), (dialog.CanKeepChanges, dialog.SecondaryText));
         dialog.Cancel();

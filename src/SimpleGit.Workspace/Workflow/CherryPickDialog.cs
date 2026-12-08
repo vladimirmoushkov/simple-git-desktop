@@ -151,8 +151,12 @@ public sealed class CherryPickDialog : DialogViewModel
     /// <summary>What happens to the uncommitted changes, above the command line; null for a clean checkout.</summary>
     public string? ChangesNote => !HasChanges ? null
         : CanKeepChanges
-            ? $"{FilesText} uncommitted on {Plan.Target}. Stash them so the cherry-pick starts clean, or keep them if the commits don't touch them."
-            : $"{FilesText} uncommitted on {Plan.Target}, some of them staged. Git cherry-picks only over a clean index, so they are stashed first.";
+            ? $"{FilesText} uncommitted on {Plan.Target}. Stash {Them} so the cherry-pick starts clean, or keep {Them} if the commits don't touch {Them}."
+            : ChangedFiles == 1
+                ? $"{FilesText} uncommitted on {Plan.Target}, staged. Git cherry-picks only over a clean index, so it is stashed first."
+                : $"{FilesText} uncommitted on {Plan.Target}, some of them staged. Git cherry-picks only over a clean index, so they are stashed first.";
+
+    private string Them => ChangedFiles == 1 ? "it" : "them";
 
     private string FilesText => ChangedFiles == 1 ? "1 changed file" : $"{ChangedFiles:N0} changed files";
 

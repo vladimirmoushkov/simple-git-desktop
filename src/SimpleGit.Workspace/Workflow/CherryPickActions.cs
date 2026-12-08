@@ -27,6 +27,8 @@ public static class CherryPickActions
         {
             var start = commands[CherryPickCommands.Start];
             start.Label = history.CherryPickLabel;
+            // The menu offers it on another branch's history; the shortcut works everywhere and says why it can't.
+            start.IsVisible = history.IsOtherBranch;
             start.Description = history.CherryPick.Allowed ? history.CherryPick.Reason : CherryPickRules.Description;
             start.Refresh();
         }
@@ -59,8 +61,8 @@ public static class CherryPickActions
 
         void RefreshBanner()
         {
-            commands[CherryPickCommands.UseOurs].Label = banner.IsVisible ? banner.OursLabel : "Use this checkout's version";
-            commands[CherryPickCommands.UseTheirs].Label = banner.IsVisible ? banner.TheirsLabel : "Use the other side's version";
+            commands[CherryPickCommands.UseOurs].Label = banner.UseOursText;
+            commands[CherryPickCommands.UseTheirs].Label = banner.UseTheirsText;
             foreach (var id in new[]
                      {
                          CherryPickCommands.Continue, CherryPickCommands.Skip, CherryPickCommands.Abort, CherryPickCommands.UseOurs,

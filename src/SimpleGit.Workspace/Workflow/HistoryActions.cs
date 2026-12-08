@@ -38,8 +38,9 @@ public static class HistoryActions
             commands[HistoryCommands.CopyCommitId].Label = count > 1 ? $"Copy {count:N0} commit IDs" : "Copy commit ID";
             commands[HistoryCommands.CopyCommitMessage].Label = count > 1 ? $"Copy {count:N0} commit messages" : "Copy commit message";
             commands[HistoryCommands.SquashCommits].Label = count > 1 ? $"Squash {count:N0} commits…" : "Squash commits…";
-            commands[HistoryCommands.UndoCommit].IsVisible = count <= 1;
-            commands[HistoryCommands.SquashCommits].IsVisible = count > 1;
+            // Another branch's history: undo and squash edit the checked-out branch, so they leave the menu.
+            commands[HistoryCommands.UndoCommit].IsVisible = count <= 1 && !history.IsOtherBranch;
+            commands[HistoryCommands.SquashCommits].IsVisible = count > 1 && !history.IsOtherBranch;
             commands[HistoryCommands.ShowInTerminal].IsVisible = count <= 1;
             commands[HistoryCommands.UndoCommit].Description = history.Undo.Allowed ? history.Undo.Reason : HistoryRules.UndoDescription;
             commands[HistoryCommands.SquashCommits].Description = history.Squash.Allowed ? history.Squash.Reason
@@ -51,7 +52,8 @@ public static class HistoryActions
         {
             if (e.PropertyName is nameof(HistoryWorkflow.SelectedCommits) or nameof(HistoryWorkflow.SelectedCommit)
                 or nameof(HistoryWorkflow.Undo) or nameof(HistoryWorkflow.Squash) or nameof(HistoryWorkflow.IsReadingRevisions)
-                or nameof(HistoryWorkflow.SearchText) or nameof(HistoryWorkflow.ActiveQuery) or nameof(HistoryWorkflow.Commits))
+                or nameof(HistoryWorkflow.SearchText) or nameof(HistoryWorkflow.ActiveQuery) or nameof(HistoryWorkflow.Commits)
+                or nameof(HistoryWorkflow.IsOtherBranch))
                 RefreshSelectionCommands();
         };
         history.PagingChanged += RefreshSelectionCommands;

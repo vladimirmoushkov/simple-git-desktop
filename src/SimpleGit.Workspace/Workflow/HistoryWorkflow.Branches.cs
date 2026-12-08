@@ -62,7 +62,17 @@ public sealed partial class HistoryWorkflow
         ? $"marks commits that {CherryPickRules.TargetOf(session.Status)} does not have"
         : "";
 
-    public Eligibility CherryPick { get => _cherryPick; private set { if (Set(ref _cherryPick, value)) Raise(nameof(CherryPickLabel)); } }
+    public Eligibility CherryPick
+    {
+        get => _cherryPick;
+        private set
+        {
+            if (!Set(ref _cherryPick, value))
+                return;
+            Raise(nameof(CherryPickLabel));
+            Raise(nameof(CherryPickShortLabel));
+        }
+    }
     public CherryPickPlan? CherryPickPlan => _cherryPickPlan;
 
     /// <summary>"Cherry-pick 2 commits to feature/x…": the commits it applies, or the selection while none qualify.</summary>
@@ -70,6 +80,9 @@ public sealed partial class HistoryWorkflow
         : _cherryPickPlan is { } plan ? CherryPickRules.Label(plan.OldestFirst.Count, plan.Target)
         : _selectedCommits.Count > 0 && IsOtherBranch ? CherryPickRules.Label(_selectedCommits.Count, CherryPickRules.TargetOf(session.Status))
         : $"Cherry-pick to {CherryPickRules.TargetOf(session.Status)}…";
+
+    /// <summary>The selection bar's shorter text: "Cherry-pick 2 commits…" (its tooltip names the branch).</summary>
+    public string CherryPickShortLabel => $"Cherry-pick {CherryPickRules.Commits(_cherryPickPlan?.OldestFirst.Count ?? _selectedCommits.Count)}…";
 
     /// <summary>Raised on the UI thread when the missing marks of the shown branch were applied to the rows.</summary>
     public event Action? MissingApplied;
@@ -253,6 +266,7 @@ public sealed partial class HistoryWorkflow
         CherryPick = eligibility;
         Raise(nameof(CherryPickPlan));
         Raise(nameof(CherryPickLabel));
+        Raise(nameof(CherryPickShortLabel));
     }
 
     /// <summary>

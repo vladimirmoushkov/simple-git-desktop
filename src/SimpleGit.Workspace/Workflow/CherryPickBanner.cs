@@ -150,6 +150,12 @@ public sealed class CherryPickBanner : ObservableObject
     /// <summary>"Use 7f3a9b21's version" (the picked commit's side).</summary>
     public string TheirsLabel => _state?.Current is { } current ? $"Use {current.ShortId}'s version" : "Use the other side's version";
 
+    /// <summary>The conflict tool's text: <see cref="OursLabel"/> during a cherry-pick, else "Use this checkout's version".</summary>
+    public string UseOursText => IsVisible ? OursLabel : "Use this checkout's version";
+
+    /// <summary>The conflict tool's text: <see cref="TheirsLabel"/> during a cherry-pick, else "Use the other side's version".</summary>
+    public string UseTheirsText => IsVisible ? TheirsLabel : "Use the other side's version";
+
     /// <summary>What the Abort confirmation says the branch returns to.</summary>
     public string AbortMessage => _state is { Applied.Count: > 0 } state
         ? $"This returns {Target} to where it was before the cherry-pick: the {CherryPickRules.Commits(state.Applied.Count)} it applied " +
@@ -202,7 +208,7 @@ public sealed class CherryPickBanner : ObservableObject
                      nameof(State), nameof(IsVisible), nameof(Target), nameof(Conflicts), nameof(IsEmpty), nameof(IsPaused), nameof(CanContinue),
                      nameof(ContinueReason), nameof(SkipIsDefault), nameof(ContinueIsDefault), nameof(Headline), nameof(Steps),
                      nameof(Explanation), nameof(HasExplanation), nameof(MessageNote), nameof(HasMessageNote), nameof(OursLabel),
-                     nameof(TheirsLabel), nameof(AbortMessage)
+                     nameof(TheirsLabel), nameof(UseOursText), nameof(UseTheirsText), nameof(AbortMessage)
                  })
             Raise(name);
         Changed?.Invoke();

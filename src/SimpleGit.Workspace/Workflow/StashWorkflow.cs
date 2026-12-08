@@ -32,7 +32,8 @@ public sealed class StashItem
         IsCurrentBranch = entry.Branch != null && entry.Branch == currentBranch;
         RelativeDate = Formatting.RelativeTimeFormatter.Relative(entry.Created, now);
         AbsoluteDate = Formatting.RelativeTimeFormatter.Absolute(entry.Created, CultureInfo.CurrentCulture);
-        Tooltip = $"{Title}\n{(entry.Branch is { } branch ? $"On {branch}" : "On a detached HEAD")} · {AbsoluteDate}\n{entry.Name}";
+        // The long date has its own line, like a commit row's: after "On <branch> · " it wrapped inside the tooltip's width.
+        Tooltip = $"{Title}\n{AbsoluteDate}\n{(entry.Branch is { } branch ? $"On {branch}" : "On a detached HEAD")} · {entry.Name}";
     }
 
     public StashEntry Entry { get; }
@@ -48,11 +49,14 @@ public sealed class StashItem
 
     public DateTimeOffset When => Entry.Created;
     public string RelativeDate { get; }
+
+    /// <summary>The absolute local date and time in the current culture; also the row's accessible help text.</summary>
     public string AbsoluteDate { get; }
 
     /// <summary><c>stash@{n}</c>.</summary>
     public string Name => Entry.Name;
 
+    /// <summary>The row's tooltip, three lines: the message, the absolute local date, "On main · stash@{0}".</summary>
     public string Tooltip { get; }
 
     /// <summary>What a screen reader says for the row: "Fix the login form, main, this branch, 2 hours ago".</summary>

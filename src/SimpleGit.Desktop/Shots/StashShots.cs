@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Styling;
 using SimpleGit.Core;
@@ -17,8 +18,9 @@ namespace SimpleGit.Desktop.Shots;
 /// <summary>
 /// <c>--shots &lt;dir&gt; --area stash</c> (also part of <c>--shots &lt;dir&gt;</c>): renders the stash surfaces on a
 /// disposable <see cref="StashFixture"/>, light and dark, at 1270×810 and the minimum 1040×608, scale 1.0 and 1.5: the
-/// stash row with "2 from this branch" and on a clean checkout of a branch without stashes, the list, a stash with a
-/// file's comparison, the stash dialog, the switch dialog and the delete confirmation. Nothing is written by the app.
+/// stash row with "2 from this branch" and on a clean checkout of a branch without stashes, the list and a row's tooltip,
+/// a stash with a file's comparison, the stash dialog, the switch dialog and the delete confirmation. Nothing is written
+/// by the app.
 /// </summary>
 internal static class StashShots
 {
@@ -130,6 +132,20 @@ internal static class StashShots
         Pump(() => window.Sidebar.Stashes.StashList.ItemCount == stashes.Count, 5_000);
         Pump(() => false, 150);
         count += Capture(window, directory, $"stash-list-{suffix}");
+
+        // The newest row's tooltip: the message, the absolute local date, "On feature/login · stash@{0}". The headless
+        // pointer never moved (it is at 0,0), so the tip is placed under the row instead of at the pointer, and no
+        // pointer move leaves a hover state in the later renders.
+        if (window.Sidebar.Stashes.StashList.ContainerFromIndex(0) is { } newest)
+        {
+            ToolTip.SetPlacement(newest, PlacementMode.BottomEdgeAlignedLeft);
+            ToolTip.SetIsOpen(newest, true);
+            Pump(() => false, 150);
+            count += Capture(window, directory, $"stash-list-tooltip-{suffix}");
+            ToolTip.SetIsOpen(newest, false);
+            newest.ClearValue(ToolTip.PlacementProperty);
+            Pump(() => false, 80);
+        }
 
         // One stash with its first file's comparison (a tracked change and an untracked file).
         stashes.OpenStash(stashes.Items[0]);

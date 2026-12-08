@@ -75,6 +75,25 @@ public sealed class StashGitTests
     }
 
     [Fact]
+    public void A_stash_row_shows_the_relative_time_and_its_tooltip_the_absolute_local_date()
+    {
+        var created = new DateTimeOffset(2026, 12, 7, 14, 5, 0, TimeSpan.FromHours(1));
+        var entry = new StashEntry(0, new string('a', 40), "On feature/login: Fix the login form", "Fix the login form", "feature/login",
+            false, created, [new string('b', 40)]);
+        var item = new StashItem(entry, "main", created.AddHours(2));
+        var absolute = Formatting.RelativeTimeFormatter.Absolute(created, System.Globalization.CultureInfo.CurrentCulture);
+
+        Assert.Equal(("2 hours ago", absolute), (item.RelativeDate, item.AbsoluteDate));
+        Assert.Contains("2026", absolute, StringComparison.Ordinal);
+        Assert.Equal($"Fix the login form\n{absolute}\nOn feature/login · stash@{{0}}", item.Tooltip);
+        // The screen reader's name keeps the relative time; the absolute date is the row's help text (StashView.axaml).
+        Assert.Equal("Fix the login form, feature/login, 2 hours ago", item.AccessibleName);
+
+        var detached = new StashItem(entry with { Branch = null }, "main", created.AddHours(2));
+        Assert.Equal($"Fix the login form\n{absolute}\nOn a detached HEAD · stash@{{0}}", detached.Tooltip);
+    }
+
+    [Fact]
     public void A_stash_made_elsewhere_appears_after_a_refresh_and_a_detached_one_has_no_branch()
     {
         var main = GitSandbox.Init("elsewhere");

@@ -40,10 +40,24 @@ public sealed class ChangesActions
     /// <summary>Unstages <paramref name="items"/> (staged rows; conflicts are never in the staged list).</summary>
     public Task<bool> UnstageAsync(IReadOnlyList<FileItem> items) => MoveAsync(ChangeSection.Staged, items);
 
-    /// <summary>The changes a stage or unstage passes to Git (unique, conflicts excluded from an unstage).</summary>
+    /// <summary>
+    /// The changes a stage or unstage passes to Git (unique, conflicts excluded from an unstage, and a submodule whose
+    /// only change is inside its own checkout excluded from a stage: Git has nothing to record for it here).
+    /// </summary>
     public static IReadOnlyList<Change> ChangesFor(ChangeSection from, IReadOnlyList<FileItem> items) =>
-        items.Where(item => item.Change != null && item.Staged == (from == ChangeSection.Staged) && !(from == ChangeSection.Staged && item.IsConflict))
+        items.Where(item => item.Change != null && item.Staged == (from == ChangeSection.Staged) && !(from == ChangeSection.Staged && item.IsConflict) &&
+                            (from == ChangeSection.Staged || item.CanStage))
             .Select(item => item.Change!).DistinctBy(change => change.Path).ToArray();
+
+    /// <summary>
+    /// Why the unstaged <paramref name="items"/> give Git nothing to stage, or null when some can be staged: only
+    /// submodules with changes inside them (or nothing at all, <paramref name="empty"/>).
+    /// </summary>
+    public static string? NothingToStage(IReadOnlyList<FileItem> items, string empty) =>
+        items.Count == 0 ? empty
+        : items.Any(item => !item.Staged && item.CanStage) ? null
+        : items.Count == 1 ? items[0].StageBlockedReason
+        : "Nothing to stage: these submodules' changes are inside them. Open a submodule to commit its changes there.";
 
     private async Task<bool> MoveAsync(ChangeSection from, IReadOnlyList<FileItem> items)
     {
@@ -193,15 +207,20 @@ public sealed class ChangesActions
 
     private void Attach()
     {
-        Commands[ChangesCommands.StageFile].SetHandler(parameter => parameter is FileItem { Staged: false } item ? StageAsync([item]) : Task.CompletedTask,
-            parameter => parameter is null or FileItem { Staged: false });
+        Commands[ChangesCommands.StageFile].SetHandler(parameter => parameter is FileItem { Staged: false, CanStage: true } item ? StageAsync([item]) : Task.CompletedTask,
+            parameter => parameter is null or FileItem { Staged: false, CanStage: true },
+            parameter => parameter is FileItem { Staged: false, CanStage: false } item ? item.StageBlockedReason : null);
         Commands[ChangesCommands.UnstageFile].SetHandler(parameter => parameter is FileItem { Staged: true } item ? UnstageAsync([item]) : Task.CompletedTask,
             parameter => parameter is null or FileItem { Staged: true });
         Commands[ChangesCommands.StageSelected].SetHandler(_ => StageAsync(_changes.Selection.Items),
-            _ => _changes.Selection is { Section: ChangeSection.Unstaged, IsEmpty: false }, _ => "Select unstaged files");
+            _ => _changes.Selection is { Section: ChangeSection.Unstaged, IsEmpty: false } selection &&
+                 NothingToStage(selection.Items, "") == null,
+            _ => _changes.Selection is { Section: ChangeSection.Unstaged, IsEmpty: false } selection
+                ? NothingToStage(selection.Items, "Select unstaged files") : "Select unstaged files");
         Commands[ChangesCommands.UnstageSelected].SetHandler(_ => UnstageAsync(_changes.Selection.Items),
             _ => _changes.Selection is { Section: ChangeSection.Staged, IsEmpty: false }, _ => "Select staged files");
-        Commands[ChangesCommands.StageAll].SetHandler(_ => StageAsync(_changes.Unstaged), _ => _changes.HasUnstaged, _ => "Nothing to stage");
+        Commands[ChangesCommands.StageAll].SetHandler(_ => StageAsync(_changes.Unstaged),
+            _ => NothingToStage(_changes.Unstaged, "") == null, _ => NothingToStage(_changes.Unstaged, "Nothing to stage"));
         Commands[ChangesCommands.UnstageAll].SetHandler(_ => UnstageAsync(_changes.Staged), _ => _changes.HasStaged, _ => "Nothing staged");
 
         Commands[ChangesCommands.SelectAll].SetHandler(parameter => _changes.SelectAll(SectionOf(parameter) ?? _changes.Selection.Section),
@@ -236,7 +255,7 @@ public sealed class ChangesActions
         var selection = _changes.Selection;
         var stage = Commands[ChangesCommands.StageSelected];
         var unstage = Commands[ChangesCommands.UnstageSelected];
-        var inUnstaged = selection.Section == ChangeSection.Unstaged ? selection.Count : 0;
+        var inUnstaged = selection.Section == ChangeSection.Unstaged ? ChangesFor(ChangeSection.Unstaged, selection.Items).Count : 0;
         var inStaged = selection.Section == ChangeSection.Staged ? ChangesFor(ChangeSection.Staged, selection.Items).Count : 0;
         stage.Label = ChangeSelection.CountLabel("Stage", inUnstaged);
         unstage.Label = ChangeSelection.CountLabel("Unstage", inStaged);

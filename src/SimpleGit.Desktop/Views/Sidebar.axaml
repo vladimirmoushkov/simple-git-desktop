@@ -8,8 +8,8 @@
              x:Class="SimpleGit.Desktop.Views.Sidebar"
              x:DataType="shell:ShellViewModel"
              Background="{DynamicResource SgPanelBg}">
-  <!-- Sidebar, level 3: tabs with refresh, then Changes (lists, the stash row, composer) or History. The stash list and a
-       stash replace the Changes lists inside the Changes tab. Owner: shell (frame). -->
+  <!-- Sidebar, level 3: tabs with refresh, then Changes (lists, the Submodules and stash rows, composer) or History. The
+       stash list and a stash, and the Submodules list, replace the Changes lists inside the Changes tab. Owner: shell (frame). -->
   <UserControl.Styles>
     <!-- The stash row: a quiet full-width 32 px row between the lists and the composer, a hairline above it -->
     <Style Selector="Button.stash-row">
@@ -60,7 +60,7 @@
 
     <Panel>
       <!-- Lists, the stash row, the composer: top to bottom in the tab order too -->
-      <Grid Name="ChangesPane" RowDefinitions="*,Auto,Auto,Auto,Auto">
+      <Grid Name="ChangesPane" RowDefinitions="*,Auto,Auto,Auto,Auto,Auto">
         <views:ChangesView Name="Changes" />
         <!-- The selected file has a conflict: keep one side's version, edit it, or mark it resolved (stage it). During a
              cherry-pick the sides are named: "Use feature/x's version", "Use 7f3a9b21's version". -->
@@ -86,8 +86,22 @@
                 BorderThickness="0,1,0,0" Padding="12,8">
           <TextBlock Classes="secondary" Text="{Binding CherryPick.MessageNote}" TextWrapping="Wrap" />
         </Border>
+        <!-- Shown whenever the checkout has submodules: "Submodules 4 · 1 not initialized", the list in place of the lists -->
+        <Button Name="SubmodulesRow" Grid.Row="3" Classes="stash-row" DataContext="{Binding Submodules}" x:DataType="wf:SubmodulesWorkflow"
+                IsVisible="{Binding HasSubmodules}" Command="{Binding OpenListCommand}"
+                ToolTip.Tip="{Binding RowTooltip}" AutomationProperties.Name="{Binding RowAccessibleName}">
+          <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto">
+            <sg:Icon Data="{StaticResource IconRepository}" Size="15" Foreground="{DynamicResource SgTextMuted}" VerticalAlignment="Center" />
+            <TextBlock Grid.Column="1" Text="Submodules" Margin="8,0,0,0" VerticalAlignment="Center" />
+            <Border Grid.Column="2" Classes="badge" Margin="6,0,0,0"><TextBlock Text="{Binding Count}" /></Border>
+            <TextBlock Name="SubmodulesCaption" Grid.Column="4" Classes="caption" Text="{Binding RowCaption}" IsVisible="{Binding HasRowCaption}"
+                       Foreground="{DynamicResource SgAccent}" Margin="8,0,6,0" VerticalAlignment="Center" />
+            <sg:Icon Grid.Column="5" Data="{StaticResource IconChevronRight}" Size="14" Foreground="{DynamicResource SgTextMuted}"
+                      VerticalAlignment="Center" />
+          </Grid>
+        </Button>
         <!-- Shown whenever the repository has stashes, also over a clean checkout ("No changes"): outside the lists' overlay -->
-        <Button Name="StashRow" Grid.Row="3" Classes="stash-row" DataContext="{Binding Stashes}" x:DataType="wf:StashWorkflow"
+        <Button Name="StashRow" Grid.Row="4" Classes="stash-row" DataContext="{Binding Stashes}" x:DataType="wf:StashWorkflow"
                 IsVisible="{Binding HasStashes}" Command="{Binding OpenListCommand}"
                 ToolTip.Tip="{Binding RowTooltip}" AutomationProperties.Name="{Binding RowAccessibleName}">
           <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto">
@@ -101,11 +115,12 @@
           </Grid>
         </Button>
         <!-- Hidden while Git is stopped on a picked commit: the banner's Continue commits it with the original message -->
-        <Panel Grid.Row="4" IsVisible="{Binding !CherryPick.OwnsCommit}">
+        <Panel Grid.Row="5" IsVisible="{Binding !CherryPick.OwnsCommit}">
           <views:ComposerView Name="Composer" DataContext="{Binding Composer}" />
         </Panel>
       </Grid>
       <views:StashView Name="Stashes" IsVisible="False" />
+      <views:SubmodulesView Name="SubmoduleList" IsVisible="False" />
       <views:HistoryView Name="History" IsVisible="False" />
     </Panel>
   </DockPanel>

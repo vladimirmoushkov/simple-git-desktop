@@ -44,10 +44,23 @@ public sealed class StatusViewModel : ObservableObject
         workspace.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(WorkspaceController.Session))
+            {
                 RaiseText();
+                Raise(nameof(ShowBack));
+                Raise(nameof(BackText));
+            }
         };
         Update();
     }
+
+    /// <summary>
+    /// An open submodule: "‹ Back to platform" follows the idle text (the superproject opens again). Shown with the path
+    /// or a notice, not while Git works or an error shows.
+    /// </summary>
+    public bool ShowBack => _mode == StatusMode.Idle && _workspace.Session?.Superproject != null;
+
+    /// <summary>"Back to platform".</summary>
+    public string BackText => _workspace.Session?.Superproject is { } superproject ? $"Back to {superproject.Name}" : "Back";
 
     public AppCommand Cancel { get; }
     public AppCommand Details { get; }
@@ -66,6 +79,7 @@ public sealed class StatusViewModel : ObservableObject
             Raise(nameof(IsBusy));
             Raise(nameof(IsError));
             Raise(nameof(HasNoticeButtons));
+            Raise(nameof(ShowBack));
         }
     }
 

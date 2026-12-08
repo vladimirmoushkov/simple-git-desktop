@@ -30,10 +30,10 @@ public sealed partial class GitRepository
         // Submodules are declared in .gitmodules: without it the index is not read at all.
         if (!File.Exists(Path.Combine(worktree, ".gitmodules")))
             return [];
-        if (Gitlinks(Path.Combine(checkout.GitDirectory, "index")) is not { } paths)
+        if (Gitlinks(Path.Combine(checkout.GitDirectory, "index")) is not { } links)
             return null;
         var submodules = new List<SubmoduleCheckout>();
-        foreach (var path in paths)
+        foreach (var (path, _) in links)
         {
             var directory = Path.GetFullPath(Path.Combine(worktree, path));
             if (SubmoduleGitDirectory(directory) is { } gitDirectory)
@@ -42,26 +42,26 @@ public sealed partial class GitRepository
         return submodules;
     }
 
-    /// <summary>The last index's gitlink paths, by index path, length and write time (no parsed index is kept).</summary>
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, DateTime Time, string[] Paths)> _gitlinks =
+    /// <summary>The last index's gitlinks (path and recorded commit), by index path, length and write time (no parsed index is kept).</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, DateTime Time, (string Path, string Commit)[] Links)> _gitlinks =
         new(StringComparer.Ordinal);
 
-    private string[]? Gitlinks(string indexPath)
+    private (string Path, string Commit)[]? Gitlinks(string indexPath)
     {
         var info = new FileInfo(indexPath);
         if (!info.Exists)
             return null;
         if (_gitlinks.TryGetValue(indexPath, out var known) && known.Length == info.Length && known.Time == info.LastWriteTimeUtc)
-            return known.Paths;
+            return known.Links;
         var index = GitIndexFile.Read(indexPath);
         if (index == null || index.Extensions.Contains("link"))
             return null;
-        var paths = index.Entries.Where(entry => entry.Mode == GitlinkMode && entry.Stage == 0 && !entry.SkipWorktree)
-            .Select(entry => entry.Path).ToArray();
+        var links = index.Entries.Where(entry => entry.Mode == GitlinkMode && entry.Stage == 0 && !entry.SkipWorktree)
+            .Select(entry => (entry.Path, entry.ObjectId)).ToArray();
         if (_gitlinks.Count >= 16)
             _gitlinks.Clear();
-        _gitlinks[indexPath] = (index.Length, index.WriteTimeUtc, paths);
-        return paths;
+        _gitlinks[indexPath] = (index.Length, index.WriteTimeUtc, links);
+        return links;
     }
 
     /// <summary>

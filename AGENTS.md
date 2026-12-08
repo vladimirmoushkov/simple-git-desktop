@@ -88,8 +88,9 @@ Which area covers what:
 | Settings, identities, repository settings | `settings` | `settings` |
 | "Speed up Git": the Clone checkbox, status-row notice buttons and the one-time offer; the Repository settings checkbox | `header`, `settings` (`SpeedUpCheck`) | `speedup` |
 | Settings' About group: Copy diagnostics, "Check for updates" and the update notice (a fake HTTP client, no network) | `settings` (`UpdatesCheck`) | `settings` (`UpdatesShots`) |
+| Submodules: their Changes rows (stage button, Stage all, keyboard), a submodule's detail, the Submodules row and list, the Git processes of a refresh and F5, Initialize, Open and Back (title, status row, repository flyout), Pull latest, Stage the new pointer, Check out recorded, Update all, Sync URL, Add and Remove submodule | `submodules` (`SubmoduleShots.Check`; "changed inside" timing stays in `changes`) | `submodules` |
 
-- `--selfcheck --area all` runs every area in child processes. There is no `--selfcheck --area stash`, `sync` or `speedup`;
+- `--selfcheck --area all` runs every area in child processes (`submodules` included). There is no `--selfcheck --area stash`, `sync` or `speedup`;
   `--selfcheck --area cherrypick` runs only the cherry-pick checks, which `history` runs too.
 - Without `--repo`, `shell` and `changes` run `Shots/New-ChangesFixture.ps1` from next to the executable; where that
   folder is read-only (the Microsoft Store package), set `SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT` to the script's full path.

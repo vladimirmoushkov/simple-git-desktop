@@ -184,7 +184,7 @@ internal static class StashShots
         return count;
     }
 
-    private static int Capture(MainWindow window, string directory, string name)
+    internal static int Capture(MainWindow window, string directory, string name)
     {
         var count = 0;
         foreach (var scale in Scales)

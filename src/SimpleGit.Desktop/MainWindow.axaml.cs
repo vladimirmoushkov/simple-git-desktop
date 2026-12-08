@@ -61,6 +61,13 @@ public sealed partial class MainWindow : Window, ICommandHost
             if (e.PropertyName == nameof(StashWorkflow.Page))
                 ShowComparison(Shell.Workspace.View);
         };
+        // A submodule shows its commits in the comparison's place.
+        SubmoduleDetail.Attach(Shell.Submodules.Detail);
+        Shell.Submodules.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SubmodulesWorkflow.DetailVisible))
+                ShowComparison(Shell.Workspace.View);
+        };
 
         Sidebar.ViewSelected += view =>
         {
@@ -210,9 +217,11 @@ public sealed partial class MainWindow : Window, ICommandHost
     {
         var history = view == WorkspaceView.History;
         var stash = !history && Shell.Stashes.IsOpen;
-        ChangesComparison.IsVisible = !history && !stash;
+        var submodule = !history && !stash && Shell.Submodules.DetailVisible;
+        ChangesComparison.IsVisible = !history && !stash && !submodule;
         HistoryComparison.IsVisible = history;
         StashComparison.IsVisible = stash;
+        SubmoduleDetail.IsVisible = submodule;
         Shell.Commands[HistoryCommands.PreviousChange].Refresh();
         Shell.Commands[HistoryCommands.NextChange].Refresh();
     }
@@ -257,12 +266,13 @@ public sealed partial class MainWindow : Window, ICommandHost
     /// <summary>F6 / Shift+F6: title → sidebar → comparison (or the welcome actions when nothing is open).</summary>
     private void MovePaneFocus(int direction)
     {
+        var submodule = SubmoduleDetail.IsVisible;
         Control[] panes = Shell.ShowWelcome
             ? [TitleBar.FocusTarget, Welcome.FocusTarget]
-            : [TitleBar.FocusTarget, Sidebar.FocusTarget, ActiveComparison.Diff];
+            : [TitleBar.FocusTarget, Sidebar.FocusTarget, submodule ? SubmoduleDetail.FocusTarget : ActiveComparison.Diff];
         var containers = Shell.ShowWelcome
             ? new Control[] { TitleBar, Welcome }
-            : [TitleBar, Sidebar, ActiveComparison];
+            : [TitleBar, Sidebar, submodule ? SubmoduleDetail : ActiveComparison];
         var current = Array.FindIndex(containers, pane => pane.IsKeyboardFocusWithin);
         var next = current < 0 ? (direction > 0 ? 0 : panes.Length - 1) : (current + direction + panes.Length) % panes.Length;
         for (var attempt = 0; attempt < panes.Length; attempt++)

@@ -207,6 +207,13 @@ public sealed partial class ChangesView : UserControl
         e.Handled = true;
         if (CommandBinder.Resolve(this) is not { } commands)
             return;
+        // A submodule changed only inside (alone, or a selection of only such rows): nothing to stage, and the status row says why.
+        if (!item.Staged && !item.CanStage &&
+            (!_workflow.Selection.Contains(item) || _workflow.Selection.Items.All(selected => !selected.CanStage)))
+        {
+            _workflow.ExplainNothingToStage(item);
+            return;
+        }
         _refocus = true;
         if (_workflow.Selection.Contains(item))
             _ = commands[item.Staged ? ChangesCommands.UnstageSelected : ChangesCommands.StageSelected].ExecuteAsync();

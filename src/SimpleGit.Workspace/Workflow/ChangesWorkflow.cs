@@ -77,11 +77,16 @@ public sealed class ChangesWorkflow : ObservableObject
     /// The lists with the submodules known to have changes inside (<see cref="SubmoduleScan"/>), as Git's recursive status
     /// lists them: the submodule's row gains the caption, and one that is not a change of its own appears as Modified.
     /// </summary>
-    internal static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(RepositoryStatus status, IReadOnlySet<string> changedInside) =>
-        BuildLists(changedInside.Count == 0 || status.SubmoduleContent ? status.Changes : WithChangedInside(status.Changes, changedInside));
+    /// <param name="insideCounts">How many changes each read submodule has inside (the rows say "2 changed inside").</param>
+    internal static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(RepositoryStatus status, IReadOnlySet<string> changedInside,
+        IReadOnlyDictionary<string, int>? insideCounts = null) =>
+        BuildLists(changedInside.Count == 0 || status.SubmoduleContent ? status.Changes : WithChangedInside(status.Changes, changedInside),
+            status.SubmoduleContent ? null : insideCounts);
 
-    private static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(IReadOnlyList<Change> changes) =>
-        (changes.Where(change => change.IsUnstaged).Select(change => FileItem.FromChange(change, staged: false)).ToArray(),
+    private static (FileItem[] Unstaged, FileItem[] Staged) BuildLists(IReadOnlyList<Change> changes,
+        IReadOnlyDictionary<string, int>? insideCounts = null) =>
+        (changes.Where(change => change.IsUnstaged).Select(change => FileItem.FromChange(change, staged: false,
+                change.ChangedInside && insideCounts != null && insideCounts.TryGetValue(change.Path, out var count) ? count : null)).ToArray(),
          changes.Where(change => change.IsStaged && !change.IsUnmerged).Select(change => FileItem.FromChange(change, staged: true)).ToArray());
 
     internal static IReadOnlyList<Change> WithChangedInside(IReadOnlyList<Change> changes, IReadOnlySet<string> changedInside)
@@ -196,6 +201,12 @@ public sealed class ChangesWorkflow : ObservableObject
     /// <summary>Called when the Changes view becomes visible again: revalidates the shown comparison.</summary>
     public void Reveal() => ShowSelection();
 
+    /// <summary>The user chose a place in the Changes tab: a clean checkout no longer switches to History by itself.</summary>
+    internal void KeepView() => _openedClean = false;
+
+    /// <summary>Space or Enter on a row Git cannot stage (a submodule changed only inside): the status row says why.</summary>
+    public void ExplainNothingToStage(FileItem item) => _owner.Operations.ShowNotice(item.StageBlockedReason);
+
     public DiffRequest? RequestFor(FileItem? item) => _owner.Session is { } session ? RequestFor(item, session.Location) : null;
 
     internal static DiffRequest? RequestFor(FileItem? item, RepositoryLocation location)
@@ -215,6 +226,14 @@ public sealed class ChangesWorkflow : ObservableObject
         // Hidden behind History or the stash pane: the comparison is revalidated when the lists show again (Reveal).
         if (_owner.View != WorkspaceView.Changes || _owner.Stashes.IsOpen)
             return;
+        // A submodule has no text to compare: its commits show in the comparison area instead (Git's raw
+        // "Subproject commit <id>-dirty" lines said nothing useful).
+        _owner.SubmoduleList.ShowRow(Selected);
+        if (Selected is { IsSubmodule: true })
+        {
+            Comparison.Clear(ComparisonPlaceholder);
+            return;
+        }
         if (_owner.Session is { } session && RequestFor(Selected) is { } request)
             Comparison.Show(session.Git, session.Location, request, session.Status.Head, Selected?.Conflict);
         else

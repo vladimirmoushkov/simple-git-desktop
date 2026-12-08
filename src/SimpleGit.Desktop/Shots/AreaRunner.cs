@@ -11,7 +11,7 @@ namespace SimpleGit.Desktop.Shots;
 /// <item><c>--selfcheck --area all</c>: every area's checks, each in its own process (Avalonia's headless platform is set
 /// up once per process); non-zero when any area fails.</item>
 /// </list>
-/// Areas: <c>shell</c> (the default), <c>header</c>, <c>changes</c>, <c>settings</c>, <c>history</c> (with the cherry-pick
+/// Areas: <c>shell</c> (the default), <c>header</c>, <c>changes</c>, <c>settings</c>, <c>submodules</c>, <c>history</c> (with the cherry-pick
 /// checks, also alone as <c>cherrypick</c>; <c>--large
 /// &lt;checkout&gt;</c> adds its large read-only cases), and for shots only <c>stash</c>. Header, settings and history build their own
 /// fixtures; shell and changes use <c>--repo</c> or, without it, a disposable fixture made by
@@ -25,7 +25,7 @@ namespace SimpleGit.Desktop.Shots;
 /// </summary>
 internal static class AreaRunner
 {
-    public static readonly string[] Areas = ["shell", "header", "changes", "settings", "history"];
+    public static readonly string[] Areas = ["shell", "header", "changes", "settings", "history", "submodules"];
 
     /// <summary>The fixture script's full path, for installs where it cannot be copied next to the executable.</summary>
     public const string FixtureScriptVariable = "SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT";
@@ -44,6 +44,8 @@ internal static class AreaRunner
         "cherrypick" => CherryPickShots.Run(directory),
         // Shots only: "Speed up Git" (status-row notices, the Clone checkbox, Repository settings) on the header fixture.
         "speedup" => SpeedUpShots.Run(directory),
+        // Submodules as sub-repositories on their own disposable fixture.
+        "submodules" => SubmoduleShots.Run(directory),
         var unknown => Unknown(unknown)
     };
 
@@ -64,6 +66,7 @@ internal static class AreaRunner
         "history" => HistoryShots.Run(null, large),
         // Only the cherry-pick checks (history runs them too).
         "cherrypick" => CherryPickShots.Run(null),
+        "submodules" => SubmoduleShots.Check(),
         var unknown => Unknown(unknown)
     };
 

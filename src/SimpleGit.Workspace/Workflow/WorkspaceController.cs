@@ -9,9 +9,12 @@ namespace SimpleGit.Workspace.Workflow;
 
 public enum WorkspaceView { Changes, History }
 
-/// <summary>An open checkout: the Git client, its location and the last status read.</summary>
+/// <summary>
+/// An open checkout: the Git client, its location and the last status read. <paramref name="Superproject"/>: the
+/// checkout is a submodule of that superproject (the title shows "platform › web" and the status row "Back to platform").
+/// </summary>
 public sealed record WorkspaceSession(GitRepository Git, RepositoryLocation Location, RepositoryStatus Status,
-    string RepositoryName, string WorktreeName, string BranchName, string MainPath)
+    string RepositoryName, string WorktreeName, string BranchName, string MainPath, SuperprojectLink? Superproject = null)
 {
     public string CheckoutPath => Location.CommandDirectory;
     public bool IsDetached => Status.Branch == null;
@@ -56,6 +59,13 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         Watch = new CheckoutWatch(watcher);
         Submodules = new SubmoduleScan(ui) { ChangeSequence = Watch.SequenceUnder };
         Submodules.Changed += OnSubmodulesChanged;
+        SubmoduleList = new SubmodulesWorkflow(this, ui);
+        // The stash pane and the Submodules list take the same place: the detail follows whichever shows.
+        Stashes.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(StashWorkflow.Page))
+                SubmoduleList.ViewChanged();
+        };
         // Every write the app runs counts as a change, whatever the watcher has delivered yet.
         Operations.StateChanged += () =>
         {
@@ -92,6 +102,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
 
     /// <summary>"Changed inside" of the open checkout's submodules, read after each status (the Changes rows' captions).</summary>
     public SubmoduleScan Submodules { get; }
+
+    /// <summary>The open checkout's submodules as sub-repositories: the Submodules row and list, and a submodule's detail.</summary>
+    public SubmodulesWorkflow SubmoduleList { get; }
 
     /// <summary>The open checkout's file-system change signal (<see cref="RefreshIfChanged"/>).</summary>
     public CheckoutWatch Watch { get; }
@@ -250,7 +263,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                 }
                 Watch.Watch(location);
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
-                var submodules = ListSubmodules(git, location, status);
+                var (entries, submodules) = ListSubmodules(git, location, status);
+                // A submodule's checkout names its superproject (files only), for the title and the way back.
+                var superproject = location.WorktreePath is { } tree ? git.FindSuperproject(tree) : null;
                 // Start the auto-selected file's comparison now, so it reads while the UI thread lays out the lists.
                 if (_view == WorkspaceView.Changes &&
                     ChangesWorkflow.RequestFor(unstaged.FirstOrDefault() ?? staged.FirstOrDefault(), location) is { } first)
@@ -258,9 +273,10 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                 // A linked worktree of a registered repository takes the repository's caption and main path (R32
                 // registered linked worktrees after its inventory read); otherwise the main checkout is the folder
                 // holding the common .git directory.
-                var registered = remembered ?? FindRecentByCommonDirectory(location.CommonDirectory);
-                var main = registered?.MainPath ?? MainPathOf(location);
-                var session = CreateSession(git, location, status, main, registered?.Alias);
+                var registered = superproject == null ? remembered ?? FindRecentByCommonDirectory(location.CommonDirectory) : null;
+                // A submodule's Git directory is under the superproject's .git/modules: its own folder is its main path.
+                var main = superproject != null ? location.WorktreePath! : registered?.MainPath ?? MainPathOf(location);
+                var session = CreateSession(git, location, status, main, registered?.Alias, superproject);
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent)
@@ -274,8 +290,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     operation.Complete();
                     History.Reset();
                     Stashes.Opened(session);
+                    SubmoduleList.Apply(session, entries);
                     if (Submodules.ChangedInsideFor(location) is { Count: > 0 } inside)
-                        (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside);
+                        (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside, Submodules.InsideCountsFor(location));
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: true);
                     // Started on the worker already; a newer open may have watched another checkout meanwhile.
                     Watch.Watch(location);
@@ -284,7 +301,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     if (_view == WorkspaceView.History)
                         History.Enter();
                     Opened?.Invoke();
-                    Settings.RememberRecent(location, main);
+                    // A submodule is listed under its superproject, not as a repository of its own.
+                    if (superproject == null)
+                        Settings.RememberRecent(location, main);
                     WarmUp(session);
                     // After the lists: the stash row is not on the path to the first usable frame.
                     Stashes.Read(session);
@@ -317,6 +336,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
             return;
         var ticket = _refresh.Begin();
         Interlocked.Increment(ref _generation);
+        // F5 reads what can change without a commit ID changing (a push, a new branch in a submodule) again.
+        if (!background)
+            SubmoduleList.Forget();
         var operation = Operations.Start("Refreshing changes…", background ? OperationOptions.BackgroundRead : OperationOptions.Read);
         operation.Token.Register(() => _ui.Post(() =>
         {
@@ -338,9 +360,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                 // rewriting the index while it read) leaves the next activation to read again.
                 var baseline = before != null && before == Baseline.Read(session.Git, session.Location, sequence) ? before : null;
                 var (unstaged, staged) = ChangesWorkflow.BuildLists(status);
-                var submodules = ListSubmodules(session.Git, session.Location, status);
+                var (entries, submodules) = ListSubmodules(session.Git, session.Location, status);
                 var next = CreateSession(session.Git, session.Location, status, session.MainPath,
-                    session.RepositoryName == Name(session.MainPath) ? null : session.RepositoryName);
+                    session.RepositoryName == Name(session.MainPath) ? null : session.RepositoryName, session.Superproject);
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent || !ReferenceEquals(_session, session))
@@ -351,8 +373,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
                     Session = next;
                     _baseline = baseline;
                     operation.Complete();
+                    SubmoduleList.Apply(next, entries);
                     if (Submodules.ChangedInsideFor(next.Location) is { Count: > 0 } inside)
-                        (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside);
+                        (unstaged, staged) = ChangesWorkflow.BuildLists(status, inside, Submodules.InsideCountsFor(next.Location));
                     Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false);
                     // F5 reads every submodule again; an automatic refresh reads only those that may have changed.
                     Submodules.Scan(next, force: !background, submodules);
@@ -453,6 +476,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         History.Reset();
         Stashes.Reset();
         Submodules.Reset();
+        SubmoduleList.Reset();
         Watch.Stop();
         _baseline = null;
         var closed = _session;
@@ -462,13 +486,18 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         Changes.ShowWelcomeState();
     }
 
-    /// <summary>The initialized submodules whose content the status left out (worker thread; no Git process).</summary>
-    private static IReadOnlyList<SubmoduleCheckout> ListSubmodules(GitRepository git, RepositoryLocation location, RepositoryStatus status)
+    /// <summary>
+    /// The checkout's submodules (worker thread; files only, no Git process): every one the index records, for the
+    /// Submodules row and list, and the initialized ones whose content the status left out, for the "changed inside" scan.
+    /// </summary>
+    private static (IReadOnlyList<SubmoduleEntry> Entries, IReadOnlyList<SubmoduleCheckout> Scan) ListSubmodules(GitRepository git,
+        RepositoryLocation location, RepositoryStatus status)
     {
-        if (status.SubmoduleContent)
-            return [];
-        try { return git.ListSubmoduleCheckouts(location) ?? []; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
+        IReadOnlyList<SubmoduleEntry> entries;
+        try { entries = git.ListSubmodules(location) ?? []; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { entries = []; }
+        var scan = status.SubmoduleContent ? [] : entries.Select(entry => entry.Checkout).OfType<SubmoduleCheckout>().ToArray();
+        return (entries, scan);
     }
 
     /// <summary>Submodule answers arrived: the lists show them (the status itself is unchanged).</summary>
@@ -476,7 +505,9 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     {
         if (_session is not { } session || _isOpening)
             return;
-        var (unstaged, staged) = ChangesWorkflow.BuildLists(session.Status, Submodules.ChangedInsideFor(session.Location));
+        SubmoduleList.InsideChanged();
+        var (unstaged, staged) = ChangesWorkflow.BuildLists(session.Status, Submodules.ChangedInsideFor(session.Location),
+            Submodules.InsideCountsFor(session.Location));
         Changes.Load(unstaged, staged, selectFirst: _view == WorkspaceView.Changes, replaced: false, captionsOnly: true);
     }
 
@@ -542,6 +573,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         _warmUp.Cancel();
         _check.Cancel();
         Submodules.Reset();
+        SubmoduleList.Reset();
         Watch.Dispose();
         var instances = _retired.ToList();
         _retired.Clear();
@@ -559,6 +591,7 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
         if (view == _view || view == WorkspaceView.Changes && Session is { Location.IsBare: true })
             return;
         View = view;
+        SubmoduleList.ViewChanged();
         if (view == WorkspaceView.History)
         {
             Changes.Comparison.Suspend(ChangesWorkflow.ComparisonPlaceholder);
@@ -612,12 +645,12 @@ public sealed class WorkspaceController : ObservableObject, IDisposable
     }
 
     private static WorkspaceSession CreateSession(GitRepository git, RepositoryLocation location, RepositoryStatus status,
-        string main, string? alias) =>
+        string main, string? alias, SuperprojectLink? superproject = null) =>
         new(git, location, status,
             CaptionOf(alias, main),
             Name(location.CommandDirectory),
             status.Branch ?? (status.Head is { Length: >= 8 } head ? $"Detached at {head[..8]}" : "No branch"),
-            main);
+            main, superproject);
 
     /// <summary>A repository's caption: its alias if set, else the main checkout's folder name (PARITY §1).</summary>
     private static string CaptionOf(string? alias, string main) => alias is { Length: > 0 } ? alias : Name(main);

@@ -16,6 +16,7 @@ public sealed partial class Sidebar : UserControl
     private bool _syncing;
     private WorkspaceView _view = WorkspaceView.Changes;
     private StashWorkflow? _stashes;
+    private SubmodulesWorkflow? _submodules;
 
     public Sidebar()
     {
@@ -40,7 +41,14 @@ public sealed partial class Sidebar : UserControl
         Changes.Attach(shell.Changes);
         History.Attach(shell.History);
         Stashes.Attach(shell.Stashes);
+        SubmoduleList.Attach(shell.Submodules);
         _stashes = shell.Stashes;
+        _submodules = shell.Submodules;
+        shell.Submodules.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SubmodulesWorkflow.IsOpen))
+                OnSubmodulesPageChanged();
+        };
         shell.Stashes.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(StashWorkflow.Page))
@@ -76,9 +84,40 @@ public sealed partial class Sidebar : UserControl
     {
         var history = _view == WorkspaceView.History;
         var stash = !history && _stashes?.IsOpen == true;
-        ChangesPane.IsVisible = !history && !stash;
+        var submodules = !history && !stash && _submodules?.IsOpen == true;
+        ChangesPane.IsVisible = !history && !stash && !submodules;
         Stashes.IsVisible = stash;
+        SubmoduleList.IsVisible = submodules;
         History.IsVisible = history;
+    }
+
+    /// <summary>
+    /// The Submodules list opened or closed: show it, and move keyboard focus with it when it was in the sidebar (into the
+    /// list, or back to the Submodules row).
+    /// </summary>
+    private void OnSubmodulesPageChanged()
+    {
+        if (_submodules is not { } submodules)
+            return;
+        var focused = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement();
+        var follow = focused == null || focused is Window || IsKeyboardFocusWithin;
+        UpdatePanes();
+        if (!follow || _view != WorkspaceView.Changes)
+            return;
+        var method = focused is Control { Classes: var classes } && classes.Contains(":focus-visible")
+            ? NavigationMethod.Directional : NavigationMethod.Unspecified;
+        var open = submodules.IsOpen;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (submodules.IsOpen != open)
+                return;
+            if (open)
+                SubmoduleList.FocusList(method);
+            else if (SubmodulesRow.IsEffectivelyVisible)
+                SubmodulesRow.Focus(method == NavigationMethod.Unspecified ? method : NavigationMethod.Tab);
+            else
+                FocusChanges(method);
+        }, DispatcherPriority.Loaded);
     }
 
     /// <summary>
@@ -149,5 +188,6 @@ public sealed partial class Sidebar : UserControl
     }
 
     /// <summary>Focus target for F6 in the current view.</summary>
-    public Control FocusTarget => History.IsVisible ? History.FocusTarget : Stashes.IsVisible ? Stashes.FocusTarget : Changes.FocusTarget;
+    public Control FocusTarget => History.IsVisible ? History.FocusTarget : Stashes.IsVisible ? Stashes.FocusTarget
+        : SubmoduleList.IsVisible ? SubmoduleList.FocusTarget : Changes.FocusTarget;
 }

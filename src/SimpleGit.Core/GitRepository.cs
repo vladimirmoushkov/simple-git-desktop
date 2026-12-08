@@ -628,14 +628,25 @@ public sealed partial class GitRepository
 
                 string? oldPath = entry[0] == '2' && index + 1 < entries.Length ? entries[++index] : null;
                 // <sub>: "N..." for a file; "S<c><m><u>" for a submodule (commit moved, modified, untracked content).
-                var submodule = fields[2] is ['S', _, var modified, var untracked] ? (Modified: modified, Untracked: untracked) : default;
+                var submodule = fields[2] is ['S', var moved, var modified, var untracked] ? (Moved: moved, Modified: modified, Untracked: untracked) : default;
+                var isSubmodule = fields[2].StartsWith('S');
+                // "1 XY sub mH mI mW hH hI path": the commits HEAD and the index record (all zeros when absent).
+                string? headObject = null, indexObject = null;
+                if (isSubmodule && entry[0] == '1')
+                {
+                    headObject = ObjectOrNull(fields[6]);
+                    indexObject = ObjectOrNull(fields[7]);
+                }
                 changes.Add(new Change(fields[^1], oldPath, fields[1][0], fields[1][1], false, entry[0] == 'u',
-                    fields[2].StartsWith('S'), submodule.Modified == 'M' || submodule.Untracked == 'U'));
+                    isSubmodule, submodule.Modified == 'M' || submodule.Untracked == 'U', submodule.Moved == 'C', headObject, indexObject));
             }
         }
 
         return new RepositoryStatus(head, branch, upstream, ahead, behind, changes, operation);
     }
+
+    /// <summary>An object ID from a status record, or null for Git's all-zeros "none".</summary>
+    private static string? ObjectOrNull(string id) => id.Length is 40 or 64 && id.Any(c => c != '0') ? id : null;
 
     private static string? Operation(string gitDirectory)
     {

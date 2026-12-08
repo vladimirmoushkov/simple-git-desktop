@@ -20,7 +20,7 @@
     <!-- One polite live region: assistive technology hears the busy text, errors and notices. -->
     <Panel Name="Live" AutomationProperties.LiveSetting="Polite" AutomationProperties.Name="{Binding Announcement}">
       <!-- Idle: the path or a notice; a notice may end with up to two quiet buttons ("Undo"), right after its text -->
-      <Grid Name="Idle" IsVisible="{Binding IsIdle}" ColumnDefinitions="*,Auto" HorizontalAlignment="Left" VerticalAlignment="Center">
+      <Grid Name="Idle" IsVisible="{Binding IsIdle}" ColumnDefinitions="*,Auto,Auto" HorizontalAlignment="Left" VerticalAlignment="Center">
         <TextBlock Name="IdleText" Text="{Binding IdleText}" FontSize="12"
                    Foreground="{DynamicResource SgChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                    ToolTip.Tip="{Binding IdleText}" />
@@ -36,6 +36,14 @@
             </DataTemplate>
           </ItemsControl.ItemTemplate>
         </ItemsControl>
+        <!-- An open submodule: the way back to its superproject, after the path -->
+        <Button Name="BackToSuperprojectButton" Grid.Column="2" Classes="chrome notice" Margin="6,0,0,0" VerticalAlignment="Center"
+                IsVisible="{Binding ShowBack}" input:CommandBinder.Command="submodules.back">
+          <StackPanel Orientation="Horizontal" Spacing="4">
+            <sg:Icon Data="{StaticResource IconChevronLeft}" Size="12" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding BackText}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
       </Grid>
 
       <!-- Busy: spinner, operation, determinate bar where Git reports progress, Cancel -->

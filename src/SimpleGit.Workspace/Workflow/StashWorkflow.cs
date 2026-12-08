@@ -210,6 +210,7 @@ public sealed class StashWorkflow : ObservableObject
     {
         if (!HasStashes || _owner.Session is not { Location.IsBare: false })
             return;
+        _owner.SubmoduleList.Close();
         if (_owner.View != WorkspaceView.Changes)
             _owner.SetView(WorkspaceView.Changes);
         ListSelection ??= _items[0];

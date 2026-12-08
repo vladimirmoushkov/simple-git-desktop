@@ -33,6 +33,7 @@ public sealed class ShellViewModel : ObservableObject
         RepositoryCommands.Register(Commands);
         ChangesCommands.Register(Commands);
         StashCommands.Register(Commands);
+        SubmoduleCommands.Register(Commands);
         HistoryCommands.Register(Commands);
         CherryPickCommands.Register(Commands);
         SettingsCommands.Register(Commands);
@@ -45,6 +46,7 @@ public sealed class ShellViewModel : ObservableObject
         CherryPick = new CherryPickBanner(Workspace);
         Composer = new ComposerViewModel(this);
         StashActions = new StashActions(this);
+        SubmoduleActions = new SubmoduleActions(this);
 
         Commands.SetContext(() => Workspace.HasSession, () => Operations.IsWriting);
         Commands.Failed += (command, exception) =>
@@ -107,6 +109,12 @@ public sealed class ShellViewModel : ObservableObject
 
     /// <summary>Stash, apply and delete (the stash commands).</summary>
     public StashActions StashActions { get; }
+
+    /// <summary>The open checkout's submodules: the Submodules row and list, and a submodule's detail.</summary>
+    public SubmodulesWorkflow Submodules => Workspace.SubmoduleList;
+
+    /// <summary>Open, initialize, check out, stage and sync submodules (the submodule commands).</summary>
+    public SubmoduleActions SubmoduleActions { get; }
 
     /// <summary>The banner under the header while a cherry-pick is stopped in the open checkout.</summary>
     public CherryPickBanner CherryPick { get; }

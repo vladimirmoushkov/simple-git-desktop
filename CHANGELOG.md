@@ -11,6 +11,8 @@
 - On the first start of this version, the status row offers once to speed up the repositories already in your list.
 - **Check for updates.** Once a day the app asks GitHub for its latest release. When a newer one exists, the status row says "Simple Git Desktop 0.35.0 is available" with **Download**, which opens the release page, and **Skip this version**. The request goes to `api.github.com` and carries only the app's name and version, nothing about you or your repositories; being offline or rate-limited shows nothing. Settings has a checkbox to turn it off. The Microsoft Store edition never checks: the Store updates it. See [docs/PRIVACY.md](docs/PRIVACY.md).
 - **Copy diagnostics** in Settings copies plain text for a bug report: the app's version and edition, the OS, .NET runtime and architecture, the Git version and path, the display scale and theme, and for the open repository only counts and switches (worktrees, submodules, remotes, Git's file monitor and untracked cache). Your home folder shows as `~`; repository paths, remote URLs, branch names, names and emails are left out. The bug report form asks for it.
+- **Submodules as sub-repositories.** A **Submodules** row under the Changes lists opens the checkout's submodules: those that need attention first ("moved +3", "2 changed inside"), then those up to date and those not initialized. A selected submodule, in that list or in Changes, shows the commit the superproject records and the one checked out, with their subjects, the commits between them and its changes inside, with **Stage the new pointer**, **Open**, **Check out the recorded commit**, **Pull latest from <branch>** and **Initialize**. The list adds **Update all**, **Add submodule…**, **Initialize all**, **Sync URL** and **Remove submodule…**. A checkout that would move a submodule with changes inside, or leave commits on no branch behind, asks first.
+- **Open a submodule** as a repository of its own: Changes, History, branches and sync act on it. The title shows "platform › web", the status row **Back to platform**, and the repository list nests the submodules under their superproject.
 
 ### Changed
 
@@ -24,6 +26,8 @@
 
 ### Fixed
 
+- Selecting a submodule in Changes showed Git's raw "Subproject commit <id>-dirty" lines. It now shows the submodule's commits and state.
+- The stage button of a submodule that changed only inside did nothing, because Git has nothing to stage for it in the superproject. It is disabled and its tooltip says why; Stage all, Stage selected and Space or Enter leave such a submodule out, and the status row explains.
 - The packages no longer record the folder they were built in: `SimpleGit.Desktop.dll` named its debug symbols by their full path on the build machine.
 - With `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` set, the cache of where Git keeps its configuration files is kept next to that settings file instead of in the local application-data folder.
 

@@ -91,8 +91,14 @@ internal static class SpeedUpCheck
             Press(offered, Key.Enter);
         }
         Pump(() => offered.Shell.Operations.Notice == null, 2_000);
-        check("Enter on Not now closes the question and changes nothing", offered.Shell.Operations.Notice == null &&
-            !offered.Shell.Operations.IsBusy && fixture.Git(fixture.Main, "config", "--local", "--list").Contains("untrackedcache", StringComparison.OrdinalIgnoreCase) == false);
+        // A background read may run meanwhile; what counts is that no speed-up started and nothing was written.
+        var speedingUp = offered.Shell.Operations.Running.Any(operation => operation.Text.StartsWith("Speeding up", StringComparison.Ordinal));
+        var config = fixture.Git(fixture.Main, "config", "--local", "--list");
+        var closed = offered.Shell.Operations.Notice == null && !speedingUp && !config.Contains("untrackedcache", StringComparison.OrdinalIgnoreCase);
+        if (!closed)
+            Console.WriteLine($"      notice: {offered.Shell.Operations.Notice ?? "none"}; focused: {offered.FocusManager?.GetFocusedElement()?.GetType().Name ?? "none"}; " +
+                              $"running: {string.Join(" | ", offered.Shell.Operations.Running.Select(operation => operation.Text))}");
+        check("Enter on Not now closes the question and changes nothing", closed);
         offered.Close();
         Pump(() => false, 50);
     }

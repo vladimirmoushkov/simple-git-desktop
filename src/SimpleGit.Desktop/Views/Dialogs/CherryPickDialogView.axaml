@@ -1,0 +1,96 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sg="using:SimpleGit.Desktop.Controls"
+             xmlns:wf="using:SimpleGit.Workspace.Workflow"
+             x:Class="SimpleGit.Desktop.Views.Dialogs.CherryPickDialogView"
+             x:DataType="wf:CherryPickDialog">
+  <!-- Cherry-pick (docs/DESIGN.md "Dialogs"): the commits in the order they are applied, how each copy is traced back,
+       the options behind a collapsed link (recording the source is on in every new dialog), the exact command line.
+       Owner: cherry-pick feature. -->
+  <UserControl.Styles>
+    <Style Selector="ItemsControl#CommitRows ContentPresenter" x:DataType="wf:PickedCommit">
+      <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+    </Style>
+    <Style Selector="ComboBox#ParentChoice ComboBoxItem" x:DataType="wf:MergeParentChoice">
+      <Setter Property="AutomationProperties.Name" Value="{Binding Label}" />
+    </Style>
+    <!-- An option: a check box whose content is the name and a muted line under it -->
+    <Style Selector="CheckBox.option">
+      <Setter Property="VerticalContentAlignment" Value="Top" />
+    </Style>
+  </UserControl.Styles>
+  <StackPanel>
+    <ItemsControl Name="CommitRows" ItemsSource="{Binding Commits}">
+      <ItemsControl.ItemsPanel>
+        <ItemsPanelTemplate><StackPanel Spacing="6" /></ItemsPanelTemplate>
+      </ItemsControl.ItemsPanel>
+      <ItemsControl.ItemTemplate>
+        <DataTemplate DataType="wf:PickedCommit">
+          <Border Background="{DynamicResource SgPanelBg}" CornerRadius="6" Padding="10,7">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <TextBlock Classes="muted" Text="{Binding Number}" MinWidth="12" Margin="0,0,10,0" VerticalAlignment="Center" />
+              <TextBlock Grid.Column="1" Text="{Binding Subject}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                         ToolTip.Tip="{Binding Subject}" />
+              <TextBlock Grid.Column="2" Classes="muted" Text="{Binding Meta}" FontFamily="{DynamicResource SgMonoFont}" FontSize="12"
+                         Margin="12,0,0,0" VerticalAlignment="Center" MaxWidth="220" TextTrimming="CharacterEllipsis" />
+            </Grid>
+          </Border>
+        </DataTemplate>
+      </ItemsControl.ItemTemplate>
+    </ItemsControl>
+    <TextBlock Classes="secondary" Text="{Binding AlreadyThereNote}" IsVisible="{Binding HasAlreadyThere}" TextWrapping="Wrap"
+               Margin="0,8,0,0" />
+    <TextBlock Name="TraceLine" Classes="secondary" Text="{Binding TraceText}" TextWrapping="Wrap" Margin="0,8,0,0" />
+
+    <!-- Options ▸ : the deliberate extra step; collapsed, it says when the source is not recorded -->
+    <ToggleButton Name="OptionsToggle" Classes="details" IsChecked="{Binding OptionsExpanded}" Padding="2,0" Margin="-2,10,0,0"
+                  HorizontalAlignment="Left" AutomationProperties.Name="{Binding OptionsLabel}">
+      <StackPanel Orientation="Horizontal" Spacing="6">
+        <sg:Icon Data="{StaticResource IconChevronRight}" Size="13" Classes="disclosure" />
+        <TextBlock Text="{Binding OptionsLabel}" FontWeight="SemiBold" VerticalAlignment="Center" />
+      </StackPanel>
+    </ToggleButton>
+    <Border Name="OptionsPanel" IsVisible="{Binding OptionsExpanded}" BorderBrush="{DynamicResource SgLine}" BorderThickness="1"
+            CornerRadius="6" Padding="12,10" Margin="0,6,0,0">
+      <StackPanel Spacing="10">
+        <CheckBox Name="RecordOrigin" Classes="option" IsChecked="{Binding RecordOrigin}"
+                  AutomationProperties.Name="Record where each commit came from">
+          <StackPanel Spacing="1">
+            <TextBlock Text="Record where each commit came from" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <TextBlock Classes="secondary" Text="{x:Static wf:CherryPickDialog.RecordHint}" TextWrapping="Wrap" />
+          </StackPanel>
+        </CheckBox>
+        <!-- Only while -x is off: why it matters -->
+        <Border Name="RecordWarning" IsVisible="{Binding ShowRecordWarning}" Background="{DynamicResource SgWarningSoft}"
+                BorderBrush="{DynamicResource SgWarningLine}" BorderThickness="1" CornerRadius="6" Padding="10,8">
+          <Grid ColumnDefinitions="Auto,*">
+            <sg:Icon Data="{StaticResource IconWarning}" Size="15" Foreground="{DynamicResource SgWarning}" VerticalAlignment="Top"
+                     Margin="0,1,8,0" />
+            <TextBlock Grid.Column="1" Text="{Binding RecordWarning}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+          </Grid>
+        </Border>
+        <CheckBox Name="NoCommit" Classes="option" IsChecked="{Binding NoCommit}" AutomationProperties.Name="Stage the changes, don't commit">
+          <StackPanel Spacing="1">
+            <TextBlock Text="Stage the changes, don't commit" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <TextBlock Classes="secondary" Text="{x:Static wf:CherryPickDialog.NoCommitHint}" TextWrapping="Wrap" />
+          </StackPanel>
+        </CheckBox>
+        <StackPanel Spacing="4" IsVisible="{Binding HasMerge}">
+          <TextBlock Classes="secondary" Text="{Binding ParentPrompt}" TextWrapping="Wrap" />
+          <ComboBox Name="ParentChoice" HorizontalAlignment="Stretch" ItemsSource="{Binding ParentChoices}"
+                    SelectedItem="{Binding SelectedParent}" AutomationProperties.Name="Merge commit parent" />
+          <TextBlock Classes="hint error" Text="{Binding ParentProblem}" IsVisible="{Binding HasParentProblem}" TextWrapping="Wrap" />
+        </StackPanel>
+        <TextBlock Classes="secondary" Text="{x:Static wf:CherryPickDialog.NoMergeNote}" IsVisible="{Binding !HasMerge}"
+                   TextWrapping="Wrap" />
+      </StackPanel>
+    </Border>
+
+    <TextBlock Name="ChangesNote" Classes="secondary" Text="{Binding ChangesNote}" TextWrapping="Wrap" Margin="0,12,0,0"
+               IsVisible="{Binding HasChanges}" />
+    <Border Background="{DynamicResource SgPanelBg}" CornerRadius="6" Padding="10,8" Margin="0,12,0,0">
+      <SelectableTextBlock Name="CommandLine" Text="{Binding CommandLine}" FontFamily="{DynamicResource SgMonoFont}" FontSize="12"
+                           Foreground="{DynamicResource SgTextMuted}" TextWrapping="Wrap" AutomationProperties.Name="Git command" />
+    </Border>
+  </StackPanel>
+</UserControl>

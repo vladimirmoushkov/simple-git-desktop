@@ -10,7 +10,8 @@ namespace SimpleGit.Desktop.Shots;
 /// <item><c>--selfcheck --area all</c>: every area's checks, each in its own process (Avalonia's headless platform is set
 /// up once per process); non-zero when any area fails.</item>
 /// </list>
-/// Areas: <c>shell</c> (the default), <c>header</c>, <c>changes</c>, <c>settings</c>, <c>history</c> (<c>--large
+/// Areas: <c>shell</c> (the default), <c>header</c>, <c>changes</c>, <c>settings</c>, <c>history</c> (with the cherry-pick
+/// checks, also alone as <c>cherrypick</c>; <c>--large
 /// &lt;checkout&gt;</c> adds its large read-only cases), and for shots only <c>stash</c>. Header, settings and history build their own
 /// fixtures; shell and changes use <c>--repo</c> or, without it, a disposable fixture made by
 /// <c>Shots/New-ChangesFixture.ps1</c> under %TEMP% with a private global Git configuration (removed afterwards).
@@ -32,6 +33,8 @@ internal static class AreaRunner
         // Shots only: the stash states on their own disposable fixture (the changes and header checks cover stashes).
         "stash" => StashShots.Run(directory),
         "sync" => SyncShots.Run(directory),
+        // The cherry-pick states on their own disposable fixture.
+        "cherrypick" => CherryPickShots.Run(directory),
         var unknown => Unknown(unknown)
     };
 
@@ -43,6 +46,8 @@ internal static class AreaRunner
         "changes" => WithFixture(repository, "changes", ChangesSelfCheck.Run),
         "settings" => SettingsSelfCheck.Run(),
         "history" => HistoryShots.Run(null, large),
+        // Only the cherry-pick checks (history runs them too).
+        "cherrypick" => CherryPickShots.Run(null),
         var unknown => Unknown(unknown)
     };
 

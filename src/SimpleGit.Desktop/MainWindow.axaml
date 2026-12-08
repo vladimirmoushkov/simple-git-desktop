@@ -12,7 +12,7 @@
         FontFamily="{DynamicResource SgUiFont}" FontSize="13"
         Background="{DynamicResource SgPanelBg}" Foreground="{DynamicResource SgText}">
   <!-- Thin host: every part is its own view with its own view-model (docs/DESIGN.md "Layout"). -->
-  <Grid Name="Root" RowDefinitions="44,24,*">
+  <Grid Name="Root" RowDefinitions="44,24,Auto,*">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="382" MinWidth="258" MaxWidth="540" />
       <ColumnDefinition Width="1" />
@@ -23,20 +23,22 @@
     <Border Name="ChromeBand" Grid.ColumnSpan="3" Grid.RowSpan="2" Background="{DynamicResource SgChromeBg}" />
     <views:TitleBar Name="TitleBar" Grid.ColumnSpan="3" />
     <views:StatusBar Name="StatusBar" Grid.Row="1" Grid.ColumnSpan="3" DataContext="{Binding Status}" />
+    <!-- A stopped cherry-pick: an amber band across the window, under the status row -->
+    <views:CherryPickBannerView Name="CherryPickBanner" Grid.Row="2" Grid.ColumnSpan="3" DataContext="{Binding CherryPick}" />
 
     <!-- Level 3: sidebar, seam, comparison (one pane per view so each keeps its own viewport) -->
-    <views:Sidebar Name="Sidebar" Grid.Row="2" />
-    <Rectangle Grid.Row="2" Grid.Column="1" Fill="{DynamicResource SgLine}" />
-    <GridSplitter Name="SidebarSplitter" Grid.Row="2" Grid.Column="1" Margin="-3,0" ResizeDirection="Columns"
+    <views:Sidebar Name="Sidebar" Grid.Row="3" />
+    <Rectangle Grid.Row="3" Grid.Column="1" Fill="{DynamicResource SgLine}" />
+    <GridSplitter Name="SidebarSplitter" Grid.Row="3" Grid.Column="1" Margin="-3,0" ResizeDirection="Columns"
                   Background="Transparent" AutomationProperties.Name="Resize the sidebar" />
-    <Panel Name="ComparisonHost" Grid.Row="2" Grid.Column="2">
+    <Panel Name="ComparisonHost" Grid.Row="3" Grid.Column="2">
       <views:ComparisonPane Name="ChangesComparison" />
       <views:ComparisonPane Name="HistoryComparison" IsVisible="False" />
       <!-- The open stash's file (the stash pane replaces the Changes lists inside the Changes tab) -->
       <views:ComparisonPane Name="StashComparison" IsVisible="False" />
     </Panel>
 
-    <views:WelcomeView Name="Welcome" Grid.Row="2" Grid.ColumnSpan="3" IsVisible="{Binding ShowWelcome}" />
-    <dialogs:DialogHost Name="DialogLayer" Grid.RowSpan="3" Grid.ColumnSpan="3" />
+    <views:WelcomeView Name="Welcome" Grid.Row="2" Grid.RowSpan="2" Grid.ColumnSpan="3" IsVisible="{Binding ShowWelcome}" />
+    <dialogs:DialogHost Name="DialogLayer" Grid.RowSpan="4" Grid.ColumnSpan="3" />
   </Grid>
 </Window>

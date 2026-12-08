@@ -24,7 +24,7 @@ public sealed record ParentChoice(string Id, int Number, string Label)
 /// comparison. Leaving and returning reuses the completed page, file list and comparison. Every read runs on a worker
 /// through the operation tracker and is latest-request-wins. UI thread.
 /// </summary>
-public sealed class HistoryWorkflow : ObservableObject
+public sealed partial class HistoryWorkflow : ObservableObject
 {
     /// <summary>Bounds of the caches (entries, estimated bytes).</summary>
     public const int PageCacheEntries = 32, FileListCacheEntries = 64, CountCacheEntries = 16;
@@ -192,7 +192,7 @@ public sealed class HistoryWorkflow : ObservableObject
             ClearSearch();
             return;
         }
-        if (_owner.Session is not { } session || session.Status.Head is not { } tip)
+        if (_owner.Session is not { } session || TipOf(session) is not { } tip)
             return;
         if (query == _activeQuery && !_searchCancelled && (_isSearching || _page?.Query == query))
             return;
@@ -217,7 +217,7 @@ public sealed class HistoryWorkflow : ObservableObject
         ActiveQuery = null;
         _searchCancelled = false;
         _pageNumber = 0;
-        if (_owner.Session is { } session && session.Status.Head is { } tip)
+        if (_owner.Session is { } session && TipOf(session) is { } tip)
             Read(session, tip, null, 0, selectFirst: _selectedCommit == null);
     }
 
@@ -315,10 +315,25 @@ public sealed class HistoryWorkflow : ObservableObject
             Undo = Eligibility.No("Open a repository first");
             Squash = Eligibility.No("Open a repository first");
             _squashPlan = null;
+            _cherryPickPlan = null;
+            CherryPick = Eligibility.No("Open a repository first");
             return;
         }
         var busy = _owner.Operations.IsWriting || _isReadingRevisions;
         var bare = session.Location.IsBare;
+        RefreshCherryPick(session, bare, _owner.Operations.IsWriting);
+        if (IsOtherBranch)
+        {
+            // Undo and squash edit the checked-out branch: they need its own history on screen.
+            Undo = Eligibility.No("Show this checkout's history to undo a commit");
+            Squash = Eligibility.No("Show this checkout's history to squash commits");
+            _squashPlan = null;
+            Raise(nameof(SquashPlan));
+            Raise(nameof(SquashLabel));
+            foreach (var item in _commits)
+                item.CanUndo = false;
+            return;
+        }
         var selected = _selectedCommits.Select(item => item.Commit).ToArray();
         Undo = HistoryRules.CanUndo(selected, session.Status, bare, busy);
         // The chain is built only when a squash is possible at all (two or more selected).
@@ -360,6 +375,13 @@ public sealed class HistoryWorkflow : ObservableObject
 
     private void ApplyMarks(WorkspaceSession session)
     {
+        ApplyMissingMarks(session);
+        if (IsOtherBranch)
+        {
+            foreach (var item in _commits)
+                item.IsUnpushed = false;
+            return;
+        }
         var unpushed = HistoryRules.Unpushed(LoadedChain(session), session.Status);
         var exact = _unpushed is { } known && ReferenceEquals(known.Session, session) ? known.Ids : null;
         foreach (var item in _commits)
@@ -368,6 +390,10 @@ public sealed class HistoryWorkflow : ObservableObject
 
     private void RequestUnpushed(WorkspaceSession session)
     {
+        RequestMissing(session);
+        // Another branch on screen: its rows carry the missing marks, not unpushed ones.
+        if (IsOtherBranch)
+            return;
         // Nothing ahead of an upstream (or none): there is nothing to mark and nothing to read.
         if (session.Status.Upstream == null || session.Status.Ahead <= 0 || session.Status.Head == null)
         {
@@ -520,6 +546,7 @@ public sealed class HistoryWorkflow : ObservableObject
 
     internal void Reset()
     {
+        ResetBranch();
         _unpushedRead.Cancel();
         _unpushed = null;
         _unpushedRequested = null;
@@ -563,7 +590,8 @@ public sealed class HistoryWorkflow : ObservableObject
     {
         if (_owner.Session is not { } session)
             return;
-        var tip = session.Status.Head;
+        ReadBranches(session);
+        var tip = TipOf(session);
         if (tip == null)
         {
             SetSummary("This checkout has no commits");
@@ -641,7 +669,7 @@ public sealed class HistoryWorkflow : ObservableObject
 
     public void NewerPage()
     {
-        if (!CanGoNewer || _owner.Session is not { } session || session.Status.Head is not { } tip)
+        if (!CanGoNewer || _owner.Session is not { } session || TipOf(session) is not { } tip)
             return;
         _pageNumber--;
         Read(session, tip, _activeQuery, _pageNumber, selectFirst: _activeQuery == null);
@@ -649,7 +677,7 @@ public sealed class HistoryWorkflow : ObservableObject
 
     public void OlderPage()
     {
-        if (!CanGoOlder || _owner.Session is not { } session || session.Status.Head is not { } tip)
+        if (!CanGoOlder || _owner.Session is not { } session || TipOf(session) is not { } tip)
             return;
         _pageNumber++;
         Read(session, tip, _activeQuery, _pageNumber, selectFirst: _activeQuery == null);
@@ -811,7 +839,7 @@ public sealed class HistoryWorkflow : ObservableObject
     public void RetryCommits()
     {
         _searchCancelled = false;
-        if (_owner.Session is { } session && session.Status.Head is { } tip)
+        if (_owner.Session is { } session && TipOf(session) is { } tip)
             Read(session, tip, _activeQuery, _pageNumber, selectFirst: _activeQuery == null);
     }
 
@@ -857,6 +885,8 @@ public sealed class HistoryWorkflow : ObservableObject
                 page.Query == null ? null : "Clear search", page.Query == null ? null : new RelayCommand(ClearSearch));
         else
             CommitsState.ShowContent();
+        if (TakePendingSelection(page.Commits) is { Count: > 0 } pending)
+            SetSelection(pending, pending[0]);
         if (_selectedCommits.Count == 0)
         {
             var reselect = _selectedCommit == null ? null
@@ -893,7 +923,7 @@ public sealed class HistoryWorkflow : ObservableObject
             }
             long? total = !page.HasNext ? last : _counts.TryGet((session.Location.CommonDirectory, page.Tip), out var known) ? known : null;
             var range = $"{first:N0}–{last:N0}";
-            var branch = session.Status.Branch ?? $"detached HEAD at {Short(page.Tip)}";
+            var branch = ShownBranchName(session) ?? $"detached HEAD at {Short(page.Tip)}";
             SetSummary(total is { } all ? $"{range} of {all:N0}" : range,
                 total is { } exact ? $"Commits {range} of {exact:N0} on {branch}" : $"Commits {range} on {branch} (counting the rest…)");
         }

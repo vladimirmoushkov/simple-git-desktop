@@ -85,6 +85,10 @@
       <SolidColorBrush x:Key="SgDangerSoft" Color="#FBE9E7" />
       <Color x:Key="SgWarningColor">#8A5A00</Color>
       <SolidColorBrush x:Key="SgWarning" Color="#8A5A00" />
+      <Color x:Key="SgWarningSoftColor">#FBF1DC</Color>
+      <SolidColorBrush x:Key="SgWarningSoft" Color="#FBF1DC" />
+      <Color x:Key="SgWarningLineColor">#D9B25F</Color>
+      <SolidColorBrush x:Key="SgWarningLine" Color="#D9B25F" />
       <Color x:Key="SgSuccessColor">#136629</Color>
       <SolidColorBrush x:Key="SgSuccess" Color="#136629" />
       <Color x:Key="SgStatusAddedColor">#136629</Color>
@@ -390,6 +394,10 @@
       <SolidColorBrush x:Key="SgDangerSoft" Color="#3A1E22" />
       <Color x:Key="SgWarningColor">#E5B454</Color>
       <SolidColorBrush x:Key="SgWarning" Color="#E5B454" />
+      <Color x:Key="SgWarningSoftColor">#3A2F17</Color>
+      <SolidColorBrush x:Key="SgWarningSoft" Color="#3A2F17" />
+      <Color x:Key="SgWarningLineColor">#7A6128</Color>
+      <SolidColorBrush x:Key="SgWarningLine" Color="#7A6128" />
       <Color x:Key="SgSuccessColor">#6FCF8A</Color>
       <SolidColorBrush x:Key="SgSuccess" Color="#6FCF8A" />
       <Color x:Key="SgStatusAddedColor">#6FCF8A</Color>

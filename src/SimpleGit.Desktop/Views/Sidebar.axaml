@@ -31,6 +31,12 @@
     <Style Selector="Button.stash-row:pressed">
       <Setter Property="Background" Value="{DynamicResource SgRowSelectedInactive}" />
     </Style>
+    <!-- The conflict tools: full-width, left-aligned buttons, 28 px -->
+    <Style Selector="Button.conflict-tool">
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+      <Setter Property="Padding" Value="10,0" />
+    </Style>
   </UserControl.Styles>
   <DockPanel>
     <Grid DockPanel.Dock="Top" Height="36" ColumnDefinitions="*,Auto">
@@ -54,10 +60,34 @@
 
     <Panel>
       <!-- Lists, the stash row, the composer: top to bottom in the tab order too -->
-      <Grid Name="ChangesPane" RowDefinitions="*,Auto,Auto">
+      <Grid Name="ChangesPane" RowDefinitions="*,Auto,Auto,Auto,Auto">
         <views:ChangesView Name="Changes" />
+        <!-- The selected file has a conflict: keep one side's version, edit it, or mark it resolved (stage it). During a
+             cherry-pick the sides are named: "Use feature/x's version", "Use 7f3a9b21's version". -->
+        <Border Name="ConflictTools" Grid.Row="1" IsVisible="{Binding Changes.SelectedIsConflict}" BorderBrush="{DynamicResource SgLine}"
+                BorderThickness="0,1,0,0" Padding="12,8,12,8">
+          <StackPanel Spacing="4">
+            <Button Name="UseOursButton" Classes="conflict-tool" input:CommandBinder.Command="conflict.useOurs">
+              <TextBlock Text="{Binding CherryPick.UseOursText}" TextTrimming="CharacterEllipsis" />
+            </Button>
+            <Button Name="UseTheirsButton" Classes="conflict-tool" input:CommandBinder.Command="conflict.useTheirs">
+              <TextBlock Text="{Binding CherryPick.UseTheirsText}" TextTrimming="CharacterEllipsis" />
+            </Button>
+            <Button Name="OpenInEditorButton" Classes="conflict-tool" input:CommandBinder.Command="comparison.openInEditor">
+              <TextBlock Text="Open in editor" />
+            </Button>
+            <Button Name="MarkResolvedButton" Classes="conflict-tool primary" input:CommandBinder.Command="conflict.markResolved">
+              <TextBlock Text="Mark resolved and stage" />
+            </Button>
+          </StackPanel>
+        </Border>
+        <!-- During a cherry-pick: what Continue commits -->
+        <Border Name="CherryPickNote" Grid.Row="2" IsVisible="{Binding CherryPick.HasMessageNote}" BorderBrush="{DynamicResource SgLine}"
+                BorderThickness="0,1,0,0" Padding="12,8">
+          <TextBlock Classes="secondary" Text="{Binding CherryPick.MessageNote}" TextWrapping="Wrap" />
+        </Border>
         <!-- Shown whenever the repository has stashes, also over a clean checkout ("No changes"): outside the lists' overlay -->
-        <Button Name="StashRow" Grid.Row="1" Classes="stash-row" DataContext="{Binding Stashes}" x:DataType="wf:StashWorkflow"
+        <Button Name="StashRow" Grid.Row="3" Classes="stash-row" DataContext="{Binding Stashes}" x:DataType="wf:StashWorkflow"
                 IsVisible="{Binding HasStashes}" Command="{Binding OpenListCommand}"
                 ToolTip.Tip="{Binding RowTooltip}" AutomationProperties.Name="{Binding RowAccessibleName}">
           <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto">
@@ -70,7 +100,10 @@
                       VerticalAlignment="Center" />
           </Grid>
         </Button>
-        <views:ComposerView Name="Composer" Grid.Row="2" DataContext="{Binding Composer}" />
+        <!-- Hidden while Git is stopped on a picked commit: the banner's Continue commits it with the original message -->
+        <Panel Grid.Row="4" IsVisible="{Binding !CherryPick.OwnsCommit}">
+          <views:ComposerView Name="Composer" DataContext="{Binding Composer}" />
+        </Panel>
       </Grid>
       <views:StashView Name="Stashes" IsVisible="False" />
       <views:HistoryView Name="History" IsVisible="False" />

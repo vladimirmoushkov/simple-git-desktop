@@ -34,12 +34,15 @@ public sealed class ShellViewModel : ObservableObject
         ChangesCommands.Register(Commands);
         StashCommands.Register(Commands);
         HistoryCommands.Register(Commands);
+        CherryPickCommands.Register(Commands);
         SettingsCommands.Register(Commands);
         Dialogs = new DialogService(platform.Files);
         var git = new SavedGitDiscovery(platform.Git, settings, settingsLoaded);
         Workspace = new WorkspaceController(ui, git, Operations, settings, settingsLoaded, comparisons, Time, platform.Watcher);
         Title = new TitleBarViewModel(ui, Workspace, Commands, Time);
         Status = new StatusViewModel(Operations, Workspace, Commands);
+        // Before the composer: a stopped cherry-pick takes the commit over (CherryPickBanner.OwnsCommit).
+        CherryPick = new CherryPickBanner(Workspace);
         Composer = new ComposerViewModel(this);
         StashActions = new StashActions(this);
 
@@ -67,6 +70,8 @@ public sealed class ShellViewModel : ObservableObject
         AttachHandlers();
         // History and comparison commands, including the comparison's file commands (history feature).
         HistoryActions.Attach(this);
+        // Cherry-pick from History of another branch, the stopped cherry-pick's banner and the conflict tools.
+        CherryPickActions.Attach(this);
         ConnectAreas();
     }
 
@@ -92,6 +97,9 @@ public sealed class ShellViewModel : ObservableObject
 
     /// <summary>Stash, apply and delete (the stash commands).</summary>
     public StashActions StashActions { get; }
+
+    /// <summary>The banner under the header while a cherry-pick is stopped in the open checkout.</summary>
+    public CherryPickBanner CherryPick { get; }
 
     /// <summary>Nothing is open and nothing is opening: the welcome state replaces the sidebar and comparison.</summary>
     public bool ShowWelcome => !_starting && !Workspace.HasSession && !Workspace.IsOpening;

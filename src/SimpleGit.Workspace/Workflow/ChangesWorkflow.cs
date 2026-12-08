@@ -48,11 +48,15 @@ public sealed class ChangesWorkflow : ObservableObject
             Raise();
             if (primaryChanged)
                 Raise(nameof(Selected));
+            Raise(nameof(SelectedIsConflict));
             SelectionChanged?.Invoke();
         }
     }
 
     public FileItem? Selected => _selection.Primary;
+
+    /// <summary>One file is selected and it has a conflict: the conflict tools show under the lists.</summary>
+    public bool SelectedIsConflict => _selection.Count == 1 && Selected is { IsConflict: true };
     public ComparisonWorkflow Comparison { get; }
     public int Count => _unstaged.Count + _staged.Count;
 

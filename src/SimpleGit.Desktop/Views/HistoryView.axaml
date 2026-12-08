@@ -18,6 +18,16 @@
     <Style Selector="ComboBox#ParentPicker ComboBoxItem" x:DataType="wf:ParentChoice">
       <Setter Property="AutomationProperties.Name" Value="{Binding Label}" />
     </Style>
+    <Style Selector="ComboBox#BranchPicker ComboBoxItem" x:DataType="wf:HistoryBranch">
+      <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+    </Style>
+    <!-- ●: a commit the checked-out branch lacks (History of another branch) -->
+    <Style Selector="Ellipse.missing">
+      <Setter Property="Width" Value="7" />
+      <Setter Property="Height" Value="7" />
+      <Setter Property="Fill" Value="{DynamicResource SgAccent}" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
   </UserControl.Styles>
   <UserControl.DataTemplates>
     <!-- Commit row, 44 px: subject (with the unpushed mark), then short ID, author and relative date (absolute date in
@@ -25,12 +35,15 @@
     <DataTemplate DataType="wf:CommitItem">
       <Grid ColumnDefinitions="*,Auto" Height="44" Background="Transparent" ToolTip.Tip="{Binding Tooltip}">
         <StackPanel VerticalAlignment="Center" Spacing="2">
-          <Grid ColumnDefinitions="Auto,*">
+          <Grid ColumnDefinitions="Auto,Auto,*">
             <Border Classes="unpushed" IsVisible="{Binding IsUnpushed}" Margin="0,0,6,0" VerticalAlignment="Center"
                     ToolTip.Tip="Not pushed to the upstream branch yet" AutomationProperties.Name="Not pushed">
               <sg:Icon Data="{StaticResource IconArrowUp}" Size="12" Foreground="{DynamicResource SgAccent}" />
             </Border>
-            <TextBlock Grid.Column="1" Text="{Binding Subject}" TextTrimming="CharacterEllipsis" />
+            <Ellipse Grid.Column="1" Classes="missing" IsVisible="{Binding IsMissing}" Margin="1,0,7,0"
+                     ToolTip.Tip="Not on the checked-out branch: it can be cherry-picked" />
+            <!-- A commit the checked-out branch already has (or its change) is muted -->
+            <TextBlock Grid.Column="2" Text="{Binding Subject}" TextTrimming="CharacterEllipsis" Classes.muted="{Binding IsPresent}" />
           </Grid>
           <StackPanel Orientation="Horizontal">
             <TextBlock Classes="caption" Text="{Binding ShortId}" FontFamily="{DynamicResource SgMonoFont}" />
@@ -71,24 +84,55 @@
       <RowDefinition Height="Auto" />
       <RowDefinition Height="2*" MinHeight="78" />
     </Grid.RowDefinitions>
-    <TextBox Name="SearchBox" Margin="8,8,8,6" Text="{Binding SearchText}" PlaceholderText="Search commits by ID or message"
-             AutomationProperties.Name="Search commits" MaxLength="240"
-             ToolTip.Tip="Commit ID or words from the message. Enter searches, Esc clears.">
-      <TextBox.InnerLeftContent>
-        <sg:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource SgTextSubtle}" Margin="8,0,0,0" />
-      </TextBox.InnerLeftContent>
-      <TextBox.InnerRightContent>
-        <Button Classes="icon small" Margin="0,0,2,0" IsVisible="{Binding HasSearchText}" Focusable="False"
-                input:CommandBinder.Command="history.clearSearch">
-          <sg:Icon Data="{StaticResource IconClose}" Size="12" />
-        </Button>
-      </TextBox.InnerRightContent>
-    </TextBox>
+    <StackPanel>
+      <!-- History of [branch ▾]: another branch's history, to cherry-pick from it. The checked-out branch is first. -->
+      <Grid Name="BranchRow" ColumnDefinitions="Auto,Auto,*" Margin="12,8,8,0">
+        <TextBlock Classes="secondary" Text="History of" VerticalAlignment="Center" Margin="0,0,8,0" />
+        <ComboBox Name="BranchPicker" Grid.Column="1" MaxWidth="230" ItemsSource="{Binding Branches}"
+                  SelectedItem="{Binding ShownBranch}" AutomationProperties.Name="History of"
+                  ToolTip.Tip="Show another branch's history to cherry-pick its commits to the checked-out branch">
+          <ComboBox.ItemTemplate>
+            <DataTemplate DataType="wf:HistoryBranch">
+              <DockPanel>
+                <sg:Icon DockPanel.Dock="Left" Data="{StaticResource IconBranch}" Size="13" Foreground="{DynamicResource SgTextMuted}"
+                         VerticalAlignment="Center" Margin="0,0,6,0" />
+                <TextBlock DockPanel.Dock="Right" Classes="caption" Text="{Binding Caption}" IsVisible="{Binding HasCaption}"
+                           VerticalAlignment="Center" Margin="8,0,0,0" />
+                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+              </DockPanel>
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <TextBlock Name="OtherBranchNote" Grid.Column="2" Classes="secondary" Text="{Binding OtherBranchNote}" Margin="8,0,0,0"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+      </Grid>
+      <TextBox Name="SearchBox" Margin="8,8,8,6" Text="{Binding SearchText}" PlaceholderText="Search commits by ID or message"
+               AutomationProperties.Name="Search commits" MaxLength="240"
+               ToolTip.Tip="Commit ID or words from the message. Enter searches, Esc clears.">
+        <TextBox.InnerLeftContent>
+          <sg:Icon Data="{StaticResource IconSearch}" Size="14" Foreground="{DynamicResource SgTextSubtle}" Margin="8,0,0,0" />
+        </TextBox.InnerLeftContent>
+        <TextBox.InnerRightContent>
+          <Button Classes="icon small" Margin="0,0,2,0" IsVisible="{Binding HasSearchText}" Focusable="False"
+                  input:CommandBinder.Command="history.clearSearch">
+            <sg:Icon Data="{StaticResource IconClose}" Size="12" />
+          </Button>
+        </TextBox.InnerRightContent>
+      </TextBox>
+      <!-- The legend while another branch is shown: "● marks commits that feature/x does not have" -->
+      <Grid Name="MarksLegend" ColumnDefinitions="Auto,*" Margin="13,0,8,6" IsVisible="{Binding IsOtherBranch}">
+        <Ellipse Classes="missing" Margin="0,0,7,0" />
+        <TextBlock Grid.Column="1" Classes="secondary" Text="{Binding MarksNote}" TextTrimming="CharacterEllipsis"
+                   ToolTip.Tip="Commits the checked-out branch already has, also as an earlier cherry-pick, are muted" />
+      </Grid>
+    </StackPanel>
 
     <Panel Grid.Row="1">
       <ListBox Name="CommitList" ItemsSource="{Binding Commits}" SelectionMode="Multiple" AutomationProperties.Name="Commits">
         <ListBox.ContextFlyout>
           <MenuFlyout>
+            <MenuItem Name="CherryPickItem" input:CommandBinder.Command="history.cherryPick" />
+            <Separator />
             <MenuItem input:CommandBinder.Command="history.copyCommitId" />
             <MenuItem input:CommandBinder.Command="history.copyCommitMessage" />
             <MenuItem input:CommandBinder.Command="history.showInTerminal" />
@@ -106,10 +150,19 @@
             BorderBrush="{DynamicResource SgLine}" BorderThickness="0,1,0,0" Padding="12,6,6,6">
       <Grid ColumnDefinitions="*,Auto,Auto">
         <TextBlock Classes="secondary" Text="{Binding SelectionText}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-        <Button Grid.Column="1" Name="SquashButton" Classes="primary" Padding="10,3" input:CommandBinder.Command="history.squash">
+        <Button Grid.Column="1" Name="SquashButton" Classes="primary" Padding="10,3" input:CommandBinder.Command="history.squash"
+                IsVisible="{Binding !IsOtherBranch}">
           <StackPanel Orientation="Horizontal" Spacing="6">
             <sg:Icon Data="{StaticResource IconSquash}" Size="14" />
             <TextBlock Text="{Binding SquashLabel}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+        <!-- History of another branch: the selection is cherry-picked, not squashed -->
+        <Button Grid.Column="1" Name="CherryPickButton" Classes="primary" Padding="10,3" input:CommandBinder.Command="history.cherryPick"
+                IsVisible="{Binding IsOtherBranch}">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <sg:Icon Data="{StaticResource IconCommit}" Size="14" />
+            <TextBlock Text="{Binding CherryPickShortLabel}" VerticalAlignment="Center" />
           </StackPanel>
         </Button>
         <Button Grid.Column="2" Name="ClearSelectionButton" Classes="icon small" Margin="4,0,0,0"

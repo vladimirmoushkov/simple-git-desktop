@@ -118,6 +118,8 @@ public sealed class FileItem
 public sealed class CommitItem : Threading.ObservableObject
 {
     private bool _isUnpushed;
+    private bool _isMissing;
+    private bool _isPresent;
     private bool _canUndo;
 
     public CommitItem(Commit commit, DateTimeOffset now)
@@ -161,8 +163,37 @@ public sealed class CommitItem : Threading.ObservableObject
         }
     }
 
-    /// <summary>What a screen reader says for the row: "Subject, 1f970a32, Author, 5 days ago[, not pushed]".</summary>
-    public string AccessibleName => $"{Subject}, {Commit.ShortId}, {Commit.Author}, {RelativeDate}" + (IsUnpushed ? ", not pushed" : "");
+    /// <summary>
+    /// History shows another branch and the checked-out branch lacks this commit (●): it can be cherry-picked. Commits
+    /// whose change it already has (an earlier copy) are not missing.
+    /// </summary>
+    public bool IsMissing
+    {
+        get => _isMissing;
+        set
+        {
+            if (Set(ref _isMissing, value))
+                Raise(nameof(AccessibleName));
+        }
+    }
+
+    /// <summary>History shows another branch and the checked-out branch has this commit or its change: the row is muted.</summary>
+    public bool IsPresent
+    {
+        get => _isPresent;
+        set
+        {
+            if (Set(ref _isPresent, value))
+                Raise(nameof(AccessibleName));
+        }
+    }
+
+    /// <summary>
+    /// What a screen reader says for the row: "Subject, 1f970a32, Author, 5 days ago[, not pushed]" (", not on the
+    /// checked-out branch" or ", already on the checked-out branch" while another branch is shown).
+    /// </summary>
+    public string AccessibleName => $"{Subject}, {Commit.ShortId}, {Commit.Author}, {RelativeDate}" + (IsUnpushed ? ", not pushed" : "") +
+                                    (IsMissing ? ", not on the checked-out branch" : IsPresent ? ", already on the checked-out branch" : "");
 
     /// <summary>Automation peers fall back to the item's text; never the type name.</summary>
     public override string ToString() => AccessibleName;

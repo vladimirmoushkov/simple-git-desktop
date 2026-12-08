@@ -2,10 +2,26 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:sg="using:SimpleGit.Desktop.Controls"
              xmlns:input="using:SimpleGit.Desktop.Input"
+             xmlns:shell="using:SimpleGit.Workspace.Shell"
              x:Class="SimpleGit.Desktop.Views.WelcomeView"
+             x:DataType="shell:ShellViewModel"
              Background="{DynamicResource SgPanelBg}">
   <!-- Welcome: nothing open (docs/DESIGN.md, design/lab MainMock "Welcome"). Owner: header feature. Access keys match the repository flyout footer (A, L, I). -->
   <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Width="420" Spacing="6">
+    <!-- No Git found (Workspace.GitMissing): what is missing, where to get it, and another look after installing it. -->
+    <Border Name="GitMissingNotice" Classes="detection" Padding="12" Margin="0,0,0,16" IsVisible="{Binding Workspace.GitMissing}">
+      <Grid ColumnDefinitions="Auto,*">
+        <sg:Icon Data="{StaticResource IconWarning}" Size="16" Classes="problem" VerticalAlignment="Top" Margin="0,1,8,0" />
+        <StackPanel Grid.Column="1" Spacing="4">
+          <TextBlock Classes="group" Text="Git is required" />
+          <TextBlock TextWrapping="Wrap" FontSize="12" Text="{Binding GitMissingNotice}" AutomationProperties.LiveSetting="Polite" />
+          <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+            <Button Name="GetGitButton" Content="Get Git…" input:CommandBinder.Command="workspace.getGit" />
+            <Button Name="CheckGitButton" Content="Check again" input:CommandBinder.Command="workspace.checkGit" />
+          </StackPanel>
+        </StackPanel>
+      </Grid>
+    </Border>
     <sg:Icon Data="{StaticResource IconWorktree}" Size="32" Stroke="1.5" Foreground="{DynamicResource SgAccent}" HorizontalAlignment="Left" Margin="0,0,0,8" />
     <TextBlock Classes="title" Text="Open a repository" />
     <TextBlock Classes="muted" TextWrapping="Wrap"

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using SimpleGit.Workspace.Platform;
 
 namespace SimpleGit.Desktop.Shots;
 
@@ -14,7 +15,9 @@ namespace SimpleGit.Desktop.Shots;
 /// checks, also alone as <c>cherrypick</c>; <c>--large
 /// &lt;checkout&gt;</c> adds its large read-only cases), and for shots only <c>stash</c>. Header, settings and history build their own
 /// fixtures; shell and changes use <c>--repo</c> or, without it, a disposable fixture made by
-/// <c>Shots/New-ChangesFixture.ps1</c> under %TEMP% with a private global Git configuration (removed afterwards).
+/// <c>Shots/New-ChangesFixture.ps1</c> under %TEMP% with a private global Git configuration (removed afterwards). The
+/// script is looked for next to the executable; <c>SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT</c> (a full path) names it instead,
+/// for installs whose folder is read-only, such as the Microsoft Store package.
 /// <c>--shots &lt;dir&gt; --area sync</c> renders only the sync button's commits card and the Commit button's label on
 /// their own fixture (<see cref="SyncFixture"/>); the shell renders include them.
 /// Nothing is shown on the desktop.
@@ -22,6 +25,9 @@ namespace SimpleGit.Desktop.Shots;
 internal static class AreaRunner
 {
     public static readonly string[] Areas = ["shell", "header", "changes", "settings", "history"];
+
+    /// <summary>The fixture script's full path, for installs where it cannot be copied next to the executable.</summary>
+    public const string FixtureScriptVariable = "SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT";
 
     public static int RunShots(string? area, string directory, string? repository, string? large = null) => (area ?? "shell") switch
     {
@@ -38,7 +44,14 @@ internal static class AreaRunner
         var unknown => Unknown(unknown)
     };
 
-    public static int RunSelfCheck(string? area, string? repository, string? large = null) => (area ?? "shell") switch
+    public static int RunSelfCheck(string? area, string? repository, string? large = null)
+    {
+        // The install tests read this line to see whether the checks ran inside the Microsoft Store package.
+        Console.WriteLine($"Package identity: {PackagedApp.FullName ?? "none"}");
+        return RunSelfCheckArea(area, repository, large);
+    }
+
+    private static int RunSelfCheckArea(string? area, string? repository, string? large) => (area ?? "shell") switch
     {
         "all" => SelfCheckAll(),
         "shell" => WithFixture(repository, "shell", SimpleGit.Desktop.Shots.SelfCheck.Run),
@@ -120,10 +133,15 @@ internal static class AreaRunner
         }
     }
 
-    /// <summary>Runs <c>New-ChangesFixture.ps1</c> (copied next to the executable) and returns the checkout it made.</summary>
+    /// <summary>
+    /// Runs <c>New-ChangesFixture.ps1</c> (copied next to the executable, or named by <see cref="FixtureScriptVariable"/>)
+    /// and returns the checkout it made.
+    /// </summary>
     private static string CreateChangesFixture(string root)
     {
-        var script = Path.Combine(AppContext.BaseDirectory, "Shots", "New-ChangesFixture.ps1");
+        var script = Environment.GetEnvironmentVariable(FixtureScriptVariable) is { Length: > 0 } configured && Path.IsPathFullyQualified(configured)
+            ? configured
+            : Path.Combine(AppContext.BaseDirectory, "Shots", "New-ChangesFixture.ps1");
         if (!File.Exists(script))
             throw new InvalidOperationException($"{script} is missing.");
         var start = new ProcessStartInfo("pwsh") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };

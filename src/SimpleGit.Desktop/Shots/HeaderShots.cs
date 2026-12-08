@@ -19,7 +19,7 @@ namespace SimpleGit.Desktop.Shots;
 /// light and dark, at 1040×608 (the minimum window) and 1270×810, scale 1.0 and 1.5: the three flyouts (with Locked,
 /// Missing, detached and bare-style rows), the sync menu, every sync verb, each dialog reached through its real
 /// command (clone filled and in progress, new worktree, move, lock, delete, a dirty worktree, new branch, delete
-/// branch, merge, publish, rewrite remote branch, remove from list), and the welcome state.
+/// branch, merge, publish, rewrite remote branch, remove from list), and the welcome state with and without Git.
 /// </summary>
 internal static class HeaderShots
 {
@@ -55,6 +55,12 @@ internal static class HeaderShots
                 Pump(() => welcome.Shell.ShowWelcome, 5_000);
                 written += Capture(welcome, directory, $"header-welcome-{suffix}");
                 Close(welcome);
+
+                // No Git on the machine: the Welcome view's notice.
+                var noGit = Open(fixture, preference, width, height, null, new SwitchableGitDiscovery());
+                Pump(() => noGit.Shell.ShowWelcome && noGit.Controller.GitMissing, 5_000);
+                written += Capture(noGit, directory, $"header-welcome-no-git-{suffix}");
+                Close(noGit);
             }
         }
         // A bare repository: History only, the Changes tab disabled (PARITY §1).
@@ -77,10 +83,11 @@ internal static class HeaderShots
         return 0;
     }
 
-    private static MainWindow Open(HeaderFixture fixture, ThemePreference theme, int width, int height, string? repository)
+    private static MainWindow Open(HeaderFixture fixture, ThemePreference theme, int width, int height, string? repository,
+        IGitDiscovery? git = null)
     {
         var settings = fixture.Settings(theme, withRegistry: repository != null);
-        var window = new MainWindow(settings, Task.CompletedTask, null, theme) { Width = width, Height = height };
+        var window = new MainWindow(settings, Task.CompletedTask, null, theme, git: git) { Width = width, Height = height };
         window.Show();
         window.Shell.Start(repository);
         if (repository != null)

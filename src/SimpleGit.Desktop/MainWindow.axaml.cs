@@ -34,9 +34,9 @@ public sealed partial class MainWindow : Window, ICommandHost
     public MainWindow() : this(PreviewSettings(), Task.CompletedTask, null, null) { }
 
     internal MainWindow(SettingsStore settings, Task settingsLoaded, ComparisonService? comparisons, ThemePreference? theme,
-        StartupRead? startup = null)
+        StartupRead? startup = null, IGitDiscovery? git = null)
     {
-        var platform = PlatformServicesFactory.Create(() => this, theme ?? (settingsLoaded.IsCompleted ? settings.Current.Theme : ThemePreference.System));
+        var platform = PlatformServicesFactory.Create(() => this, theme ?? (settingsLoaded.IsCompleted ? settings.Current.Theme : ThemePreference.System), git);
         Shell = new ShellViewModel(new AvaloniaUiDispatcher(), platform, settings, settingsLoaded, comparisons);
         CommandBinder.Fallback = Shell.Commands;
         InitializeComponent();

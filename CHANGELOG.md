@@ -6,6 +6,7 @@
 
 - **Cherry-pick.** History can show another branch ("History of"), marks the commits the checked-out branch lacks (a commit it already has as an earlier copy counts as there), and cherry-picks the selected ones oldest first from the menu, the selection bar or Ctrl+Shift+C. Each copy records where it came from (`-x`); turning that off is a deliberate step behind Options, with a warning, and is never remembered. The dialog shows the exact command, leaves out commits that are already there, chooses a merge commit's parent, can stage without committing, and offers to stash uncommitted changes first.
 - A stopped cherry-pick shows a banner with **Continue**, **Skip this commit** and **Abort…**, also after a restart or when it was started in a terminal. A conflicted file offers **Use <branch>'s version**, **Use <commit>'s version**, **Open in editor** and **Mark resolved and stage**.
+- Windows: a **Microsoft Store** package (MSIX). The Store installs and updates it with no SmartScreen prompt. It holds the same files as the zip and the MSI, and adds a `SimpleGitDesktop` command for terminals. The MSI and the zip stay as they are.
 
 ### Changed
 
@@ -13,6 +14,7 @@
 - **Submodules no longer slow every refresh.** The status no longer runs a status inside every submodule. A submodule whose recorded commit moved is listed at once; one with modified or untracked files inside shows a moment later with a "changed inside" tag, read in the background and only again when that submodule changed (F5 reads them all). A repository that sets submodule ignore rules keeps Git's full status.
 - The stash list and the configured commit author are read without starting Git while they are unchanged, so a refresh usually starts one Git process: the status.
 - Switching branches no longer asks to stash or bring along changes when the only changes are inside a submodule, and Stash changes is disabled then: neither Git's switch nor its stash touches a submodule's own files.
+- Without Git, the Welcome view says that Git is required, names the version to install and links to its download page; **Check again** finds a Git installed meanwhile without a restart. Actions that need Git say the same.
 - Stashes: a stash row's tooltip covers the whole row and gives the absolute date and time on its own line, and screen readers read that date as the row's help text.
 
 ### Fixed

@@ -121,6 +121,10 @@ In-window, centered over a scrim. A dialog opens at once with what the app alrea
 - Stash changes: "3 changed files on main", an optional message ("Describe the work in progress") and Include untracked files, ticked. Primary: Stash.
 - Switching to a branch with uncommitted changes (untracked files count): "Switch to feature/x with uncommitted changes?" names the files and the current branch. Stash and switch (primary, the default) stashes everything as "Before switching to feature/x" and switches; Bring changes switches with them; Cancel. When Git refuses to bring them (files would be overwritten) its files are listed with the offer to stash and switch. A new branch keeps the changes without asking.
 
+### Welcome
+
+Shown when nothing is open: the app's icon, "Open a repository", one line on what happens next, and Add existing (primary), Clone and Initialize. When no Git was found, a quiet panel above them (the `detection` panel with the warning icon) says "Git is required", names the Git to install and its minimum version (Git for Windows 2.36 or later on Windows), and offers Get Git… (the git-scm.com download page for the OS) and Check again, which looks for Git again so a Git installed meanwhile is used without a restart. Actions that need Git say the same in their error.
+
 ## Flyout for repository, worktree and branch
 
 Opens under the chip, left edges aligned, at least 320 px and at most 480 px wide, up to 420 px high. Focus starts in the filter field and the highlight on the current repository, worktree or branch, scrolled into view. Typing filters and moves the highlight to the first match, arrows move, Enter selects, Escape closes and returns focus to the chip.

@@ -137,7 +137,7 @@ Read the [architecture decision](docs/ARCHITECTURE.md) for why Avalonia and the 
 - [Packaging](docs/PACKAGING.md) and the installer notes for [Windows](packaging/windows/INSTALLER.md), [macOS](packaging/macos/INSTALLER.md) and [Linux](packaging/linux/INSTALLER.md)
 - [Parity with R32](docs/PARITY.md) — every R32 behavior and where it lives now
 - QA reports for the packaged builds: [Windows](docs/qa/QA-0.33.0-windows.md), [Linux and macOS](docs/qa/QA-0.33.0-linux.md)
-- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Privacy](docs/PRIVACY.md) — the app collects nothing and sends nothing
 
 ## Status
 

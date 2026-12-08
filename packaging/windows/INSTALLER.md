@@ -11,6 +11,9 @@ A per-user MSI of the portable `win-x64` package, built with WiX Toolset 5.0.2.
 | `packaging/windows/installer/Read-MsiTables.ps1` | Prints what an MSI says about itself (read-only), for review and QA |
 | `.config/dotnet-tools.json` | Pins the `wix` .NET tool to 5.0.2 for this repository |
 
+The Microsoft Store package (MSIX) is built from the same zip; see [Microsoft Store (MSIX)](#microsoft-store-msix) at
+the end.
+
 ## Build
 
 ```powershell
@@ -266,3 +269,27 @@ Test-Path $custom, $lnk, $key; Show-State; Get-Entries    # False False False; -
 ```
 
 Keep the logs in `$work` with the report; remove `$work` afterwards.
+
+## Microsoft Store (MSIX)
+
+| File | What it is |
+| --- | --- |
+| `packaging/windows/msix/build-msix.ps1` | Builds `SimpleGitDesktop-<version>-win-x64.msix` (unsigned) from the portable zip; `build.ps1` runs it after the MSI |
+| `packaging/windows/msix/AppxManifest.xml` | The package manifest: Partner Center identity, full trust, the `SimpleGitDesktop.exe` alias; `{{VERSION}}` becomes `<major>.<minor>.<patch>.0` |
+| `packaging/windows/msix/Assets/`, `make-assets.cs` | Start, taskbar, tile and Store images and the script that draws them from the app icon |
+| `packaging/windows/msix/MsixTools.psm1` | makeappx, makepri and signtool from the pinned `Microsoft.Windows.SDK.BuildTools` NuGet package |
+| `packaging/windows/msix/Test-MsixInstall.ps1` | Local install test: install, self-check through the alias, where the writes went, uninstall |
+
+- **Build:** `pwsh packaging/windows/msix/build-msix.ps1 -Archive <zip> -OutputDirectory <folder>` (about a minute;
+  restores the tools into the NuGet cache the first time). `makeappx pack` validates the manifest; the script then
+  unpacks the package and compares every file with the zip's and the added ones.
+- **Test locally** (installs for the current user while it runs; only with the machine owner's OK):
+  `pwsh packaging/windows/msix/Test-MsixInstall.ps1 -Package <msix>`. Default: Developer Mode registration (it must
+  already be on), no certificate. `-Method Signed` uses a throwaway certificate in TrustedPeople instead. Both remove
+  the package, its alias and the certificate at the end.
+- **Submit:** upload the `.msix` in Partner Center (product 9P031ZHR6D4R); the Store signs it. Listing text,
+  screenshots and the certification notes are in [docs/store/listing.md](../../docs/store/listing.md); the privacy
+  policy is [docs/PRIVACY.md](../../docs/PRIVACY.md). Partner Center also asks for the age-rating questionnaire and a
+  reason for `runFullTrust`; both are in [docs/PACKAGING.md](../../docs/PACKAGING.md#microsoft-store-msix).
+- **Store edition differences:** files the app creates under `%LOCALAPPDATA%` (settings, caches) may be kept in the
+  package's own folder and are removed with the app; the Store, not the app, handles updates.

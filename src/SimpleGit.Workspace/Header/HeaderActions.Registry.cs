@@ -1,6 +1,7 @@
 using SimpleGit.Core;
 using SimpleGit.Workspace.Commands;
 using SimpleGit.Workspace.Operations;
+using SimpleGit.Workspace.Platform;
 using SimpleGit.Workspace.Selectors;
 using SimpleGit.Workspace.Settings;
 
@@ -45,7 +46,7 @@ public sealed partial class HeaderActions
         }
         if (await _workspace.GetGitAsync().ConfigureAwait(true) is not { } git)
         {
-            _operations.ReportError(new GitException("Git was not found. Install Git and make sure it is on PATH.", -1));
+            _operations.ReportError(new GitException(GitRequirement.NotFound(OsInfo.Current), -1));
             return;
         }
         if (_operations.IsWriting)
@@ -88,7 +89,7 @@ public sealed partial class HeaderActions
         }
         if (await _workspace.GetGitAsync().ConfigureAwait(true) is not { } git)
         {
-            dialog.Error = "Git was not found. Install Git and make sure it is on PATH.";
+            dialog.Error = GitRequirement.NotFound(OsInfo.Current);
             return false;
         }
         var url = dialog.Url.Text.Trim();

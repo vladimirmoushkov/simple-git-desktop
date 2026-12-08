@@ -50,7 +50,7 @@ public sealed class StartupRead
             if (await target.ConfigureAwait(false) is not { } full)
                 return null;
             var instance = await git.ConfigureAwait(false)
-                           ?? throw new GitException("Git was not found. Install Git and make sure it is on PATH.", -1);
+                           ?? throw new GitException(GitRequirement.NotFound(OsInfo.Current), -1);
             Diagnostics.PerfTrace.Phase("startup-read-git");
             var remembered = WorkspaceController.FindRecent(settings, full);
             var location = remembered == null

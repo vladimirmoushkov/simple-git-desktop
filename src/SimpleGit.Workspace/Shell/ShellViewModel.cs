@@ -106,6 +106,9 @@ public sealed class ShellViewModel : ObservableObject
 
     public bool ShowWorkspace => Workspace.HasSession;
 
+    /// <summary>The Welcome view's text when no Git was found (<see cref="WorkspaceController.GitMissing"/>).</summary>
+    public string GitMissingNotice { get; } = GitRequirement.Notice(OsInfo.Current);
+
     /// <summary>
     /// Opens <paramref name="path"/>, or the last checkout in the registry that still exists (R32 startup rule),
     /// or shows the welcome state. Also applies the saved theme and reports a settings problem.
@@ -172,6 +175,9 @@ public sealed class ShellViewModel : ObservableObject
             _ => Workspace.Session is not { Location.IsBare: true },
             _ => Workspace.Session is { Location.IsBare: true } ? BareHasNoChanges : null);
         Commands[WorkspaceCommands.ShowHistory].SetHandler(_ => Workspace.SetView(WorkspaceView.History));
+        // No Git found: the Welcome view's notice (GitMissing) offers the download page and another look.
+        Commands[WorkspaceCommands.GetGit].SetHandler(_ => Platform.Shell.OpenUriAsync(GitRequirement.DownloadPage(OsInfo.Current)));
+        Commands[WorkspaceCommands.CheckGit].SetHandler(_ => Workspace.Prepare());
         Commands[WorkspaceCommands.OpenFolder].SetHandler(
             _ => Platform.Shell.OpenFolderAsync(Workspace.Session!.CheckoutPath));
         Commands[WorkspaceCommands.OpenTerminal].SetHandler(

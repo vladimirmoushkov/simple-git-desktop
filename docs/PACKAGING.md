@@ -65,6 +65,7 @@ writes a sidecar manifest. The installer holds exactly the portable package's ap
 | Installer | Script | Tool | Notes |
 | --- | --- | --- | --- |
 | `SimpleGitDesktop-<v>-win-x64.msi` | `packaging/installers/windows.ps1` | WiX Toolset 5.0.2 (repo-local .NET tool, `.config/dotnet-tools.json`) | [packaging/windows/INSTALLER.md](../packaging/windows/INSTALLER.md) |
+| `SimpleGitDesktop-<v>-win-x64.msix` | `packaging/windows/msix/build-msix.ps1` | makeappx and makepri from the `Microsoft.Windows.SDK.BuildTools` NuGet package | [Microsoft Store (MSIX)](#microsoft-store-msix) |
 | `SimpleGitDesktop-<v>-osx-arm64.dmg` | `packaging/installers/macos.ps1` | libdmg-hfsplus in the `simplegit-dmg:1` image | [packaging/macos/INSTALLER.md](../packaging/macos/INSTALLER.md) |
 | `simple-git-desktop_<v>_amd64.deb`, `simple-git-desktop-<v>-1.x86_64.rpm`, `simple-git-desktop-<v>-1-x86_64.pkg.tar.zst` | `packaging/installers/linux.ps1` | nFPM 2.49.0 in the `simplegit-nfpm:1` image | [packaging/linux/INSTALLER.md](../packaging/linux/INSTALLER.md) |
 
@@ -81,6 +82,104 @@ writes a sidecar manifest. The installer holds exactly the portable package's ap
   installs, checks, starts, reinstalls and removes each package in clean containers of ten distributions.
 
 SHA256SUMS lists every package and installer in the version folder.
+
+## Microsoft Store (MSIX)
+
+`SimpleGitDesktop-<v>-win-x64.msix` is the Microsoft Store package: the win-x64 zip's files unchanged, plus a
+package manifest, images and `resources.pri`. It is **unsigned**: Microsoft signs it after certification, so Store
+installs show no SmartScreen prompt. The MSI, zip, DMG and Linux packages do not change.
+
+**Build.** `build.ps1` builds it after the MSI, from the same zip (`-NoInstallers` skips both). On its own:
+
+```powershell
+pwsh packaging/windows/msix/build-msix.ps1 -Archive artifacts/packages/0.34.0/SimpleGitDesktop-0.34.0-win-x64.zip -OutputDirectory artifacts/packages/0.34.0
+```
+
+It writes the `.msix` and `<msix>.manifest.json` (identity, version, capabilities, aliases, source zip, every added
+file with its SHA-256, image sizes) and needs Windows, PowerShell 7.4+ and the .NET SDK; about a minute. The tools
+(makeappx, makepri, signtool) come from the `Microsoft.Windows.SDK.BuildTools` NuGet package 10.0.28000.3231, which
+the script restores into the NuGet cache on first use (`MsixTools.psm1` pins the package's SHA-512 and each tool's
+SHA-256, and checks Microsoft's signature); the Windows SDK is not needed. The script checks the zip against its
+manifest, checks each image's pixel size against its name, indexes the images into `resources.pri`, packs with
+`makeappx pack` (which validates the manifest against Windows' schemas), unpacks the package again and compares every
+file with what it staged, and reads the identity back. The package is not byte-reproducible (makeappx stores the
+build time in the zip entries); its files are.
+
+| Item | Value |
+| --- | --- |
+| Identity name, publisher | `VladimirMoushkov.SimpleGitDesktop`, `CN=BFF2600A-C6FB-4F41-AD04-E5641B8CC5D9` (Partner Center; never change) |
+| Publisher display name | Vladimir Moushkov |
+| Package family name, Store ID | `VladimirMoushkov.SimpleGitDesktop_07c5drsawp5ha`, `9P031ZHR6D4R` |
+| Version | `<major>.<minor>.<patch>.0` from the zip's version (the Store reserves the fourth part); a `-suffix` stays in the file name only |
+| Application | Id `SimpleGitDesktop` (never change: pinned tiles use it), `SimpleGitDesktop.exe`, `Windows.FullTrustApplication` |
+| Capabilities | `runFullTrust` only (restricted; Partner Center asks why: see below) |
+| Alias | `SimpleGitDesktop.exe` (`%LOCALAPPDATA%\Microsoft\WindowsApps`), so `SimpleGitDesktop <checkout>` works in a terminal; a desktop alias of the app's own name, as many Store apps have |
+| Devices | `Windows.Desktop`, MinVersion 10.0.17763.0 (1809), MaxVersionTested 10.0.26100.0; x64 |
+| Images | `packaging/windows/msix/Assets/`, drawn by `dotnet run packaging/windows/msix/make-assets.cs`: the taskbar and Start sizes (`Square44x44Logo.targetsize-16…256`, plated and unplated) are the `.ico`'s frames byte for byte; tiles and the Store logo at scale 100–400 are rendered from `design/icon/` in their size band. No splash screen (full-trust apps show none). |
+
+The Store needs no `.msixupload`: Partner Center takes the `.msix`, and an `.msixupload` would only add symbols, which
+the packages do not ship.
+
+**Running from the package.** What changes for the app, from reading the code (the install test below checks it):
+
+- *Settings and caches.* The app writes `%LOCALAPPDATA%\SimpleGitDesktop\` (settings, drafts, the Git-locations
+  cache). In a package, Windows redirects files the app creates under `%LOCALAPPDATA%` to
+  `%LOCALAPPDATA%\Packages\VladimirMoushkov.SimpleGitDesktop_07c5drsawp5ha\LocalCache\Local\…` and shows the app
+  both locations merged; it deletes the redirected files when the app is uninstalled. A user moving from the MSI
+  starts with the MSI's settings, because the packaged app reads them; settings saved afterwards (written as a new
+  file and renamed over `settings.json`) may land in the package's copy, so later changes stay with the edition that
+  made them, and uninstalling the Store edition drops its copy while the MSI's file stays. The one-time import of the
+  pre-release and R32 settings still reads its files. Turning the redirection off needs another restricted
+  capability (`unvirtualizedResources`), so the package does without it.
+- *The install folder* (`C:\Program Files\WindowsApps\…`) is read-only. The app writes nothing next to its
+  executable; only the headless self-check reads its fixture script there, and `SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT`
+  names another copy.
+- *Processes it starts* (Git, Explorer, terminals, editors): Windows' documentation says a packaged desktop app's
+  child processes run outside the package's runtime environment unless the app asks otherwise, so Git and an opened
+  terminal see the real `%LOCALAPPDATA%`. Windows Terminal starts through its own alias, in its own package.
+- *Git discovery and the file watcher* only read (PATH, `Program Files\Git`, `%LOCALAPPDATA%\Programs\Git`, Scoop;
+  the opened checkouts) and work as in the MSI.
+- *Updates.* The Store updates this edition: `PackagedApp.IsPackaged` (`Workspace/Platform`) is true in it, and the
+  app's own update check must stay off there.
+
+**Test locally** (changes machine state while it runs: only with the machine owner's OK). `Test-MsixInstall.ps1`
+installs the package for the current user, runs `--selfcheck --area all` through the alias, reports which processes
+had package identity and where the app's and its child processes' `%LOCALAPPDATA%` writes went, then removes the
+package and checks that the package, its alias and its data folder are gone:
+
+```powershell
+pwsh packaging/windows/msix/Test-MsixInstall.ps1 -Package artifacts/packages/0.34.0/SimpleGitDesktop-0.34.0-win-x64.msix
+```
+
+The default `-Method Register` needs Developer Mode to be on already (the script never turns it on) and registers the
+unpacked package: no certificate, no elevation. `-Method Signed` signs a copy with a throwaway self-signed certificate
+whose subject is the publisher and trusts it in `Cert:\LocalMachine\TrustedPeople` (the documented store; two UAC
+prompts, add and remove; `-CertificateStore CurrentUser` tries the undocumented per-user store) and installs the signed
+copy into `WindowsApps`, the Store's own path. The script refuses to run when the package or its alias already exists,
+so it never touches a real Store install.
+
+**Submit** (Partner Center, product 9P031ZHR6D4R; the owner does this):
+
+1. *Packages:* upload the `.msix`. Partner Center reads the identity and version from it; each submission needs a
+   higher version than the last.
+2. *Properties:* category Developer tools; privacy policy URL
+   `https://github.com/vladimirmoushkov/simple-git-desktop/blob/main/docs/PRIVACY.md`; website and support URLs as in
+   [docs/store/listing.md](store/listing.md); system requirements: keyboard and mouse.
+3. *Age ratings:* the IARC questionnaire. The app has no user-generated content shared with others, no chat, no
+   location, no purchases and no ads; the expected result is the lowest rating (3+ / Everyone).
+4. *Store listing:* the texts, search terms and the six screenshots in [docs/store/](store/listing.md).
+5. *Restricted capability `runFullTrust`:* "Simple Git Desktop is a Win32 (.NET) desktop app packaged as MSIX. It runs
+   as a full-trust process to start the user's own git.exe and to read and write the repositories the user opens."
+6. *Notes for certification:* the text in [docs/store/listing.md](store/listing.md) (install Git for Windows first).
+7. *Pricing:* free.
+
+The Store's Windows App Certification Kit is not available on the build machine. What the build and tests cover of
+its checks: the manifest's schema and semantics (`makeappx pack`), package integrity (block map, unpack and compare),
+image sizes and the resource index, ASCII file names, the identity against Partner Center (a Workspace test pins it),
+no extra capabilities, the app's start-up and its function (the self-checks, from the package with the install
+test), and nothing written to the install folder (code read). Not covered: the kit's binary analyses (for example
+banned APIs and debug builds of DLLs: the packages are Release builds) and its launch-and-close timing on a clean
+machine.
 
 ## Published release (0.33.0)
 

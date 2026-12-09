@@ -96,6 +96,27 @@ for f in "$app/Contents/MacOS"/* "$app/Contents/MacOS"/.[!.]*; do
 done
 log "moved $moved non-code entries to Contents/Resources/app (symlinked from Contents/MacOS)"
 
+# The .NET app host resolves the main assembly's path through its symlink (realpath), so the runtime takes
+# Contents/Resources/app as the app folder and looks there for libhostfxr, libhostpolicy, libcoreclr and every native
+# library. Without these links the app stopped at once on a Mac: "You must install .NET to run this application"
+# (found by the 0.34.0 release smoke test, the first start of the package on a Mac). Each Mach-O in MacOS except the
+# executable gets a relative symlink in Resources/app, sealed as a symlink like the ones in MacOS.
+linked=0
+while IFS= read -r f; do
+  case "$f" in "$app/Contents/MacOS/"*) ;; *) continue ;; esac
+  rel=${f#"$app/Contents/MacOS/"}
+  case "$rel" in */*) fail "Mach-O in a subfolder of Contents/MacOS: $rel" ;; esac
+  [ "$rel" = "$exe" ] && continue
+  [ ! -e "$app/Contents/Resources/app/$rel" ] && [ ! -L "$app/Contents/Resources/app/$rel" ] ||
+    fail "Contents/Resources/app/$rel already exists"
+  ln -s "../../MacOS/$rel" "$app/Contents/Resources/app/$rel"
+  linked=$((linked + 1))
+done <"$machos"
+for lib in libhostfxr.dylib libhostpolicy.dylib libcoreclr.dylib; do
+  [ -f "$app/Contents/Resources/app/$lib" ] || fail "Contents/Resources/app/$lib does not lead to the library"
+done
+log "linked $linked Mach-O files into Contents/Resources/app (the app host's app folder)"
+
 find "$app" -type d -exec chmod 0755 {} +
 find "$app" -type f -exec chmod 0644 {} +
 while IFS= read -r f; do chmod 0755 "$f"; done <"$machos"

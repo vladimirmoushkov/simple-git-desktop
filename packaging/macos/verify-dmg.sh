@@ -63,7 +63,9 @@ log "7z t: $(grep -E '^(Files|Folders|Size):' "$work/7z-test.txt" | tr '\n' ' ')
 7z l -slt "$dmg" >"$work/7z-list.txt" 2>&1 || fail "7z l"
 sed -n '/^--$/,/^----------$/{/^-*$/d;p;}' "$work/7z-list.txt" | sed 's/^/  7z l: /' | tee -a "$report"
 # 7-Zip refuses to write a link to an absolute path: extract everything else, read that link's target as data.
-7z x -snl -o"$work/7z" "$dmg" "-x!$volname/Applications" >"$work/7z-x.txt" 2>&1 || { tail -n 20 "$work/7z-x.txt" >>"$report"; fail "7z x"; }
+# -snld: 7-Zip also calls the links in Contents/Resources/app "dangerous" (../../MacOS/<library>: they climb two
+# levels, though they stay inside the bundle); check-dmg.py compares every link with the zip.
+7z x -snl -snld -o"$work/7z" "$dmg" "-x!$volname/Applications" >"$work/7z-x.txt" 2>&1 || { tail -n 20 "$work/7z-x.txt" >>"$report"; fail "7z x"; }
 applications=$(7z e -so "$dmg" "$volname/Applications" 2>/dev/null) || fail "7z e: cannot read the Applications link"
 
 # 4. compare with the zip

@@ -289,8 +289,9 @@ public sealed class HistoryGitTests
         var expected = git.Run("diff-tree", "--no-commit-id", "-r", "--name-only", link).Trim();
         Assert.Equal("vendor/lib", expected);
         Assert.Equal(["vendor/lib"], history.Files.Select(f => f.Path));
-        Assert.True(harness.Ui.Pump(() => history.Comparison.Document is { Status: not ComparisonStatus.Loading }));
-        Assert.Equal("Submodule added · aaaaaaa", history.Comparison.State.Message);
+        // The state message follows the document: on a fast machine it can still say "Reading changes…" for a moment.
+        Assert.True(harness.Ui.Pump(() => history.Comparison.Document is { Status: not ComparisonStatus.Loading } &&
+                                          history.Comparison.State.Message == "Submodule added · aaaaaaa"), history.Comparison.State.Message);
     }
 
     [Fact]

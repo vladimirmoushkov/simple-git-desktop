@@ -92,8 +92,8 @@ Which area covers what:
 
 - `--selfcheck --area all` runs every area in child processes (`submodules` included). There is no `--selfcheck --area stash`, `sync` or `speedup`;
   `--selfcheck --area cherrypick` runs only the cherry-pick checks, which `history` runs too.
-- Without `--repo`, `shell` and `changes` run `Shots/New-ChangesFixture.ps1` from next to the executable; where that
-  folder is read-only (the Microsoft Store package), set `SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT` to the script's full path.
+- Without `--repo`, `shell` and `changes` run `Shots/New-ChangesFixture.ps1` from the app's base folder (next to the
+  executable; in the macOS bundle that is `Contents/Resources/app`, see "Releases"); where that folder is read-only (the Microsoft Store package), set `SIMPLE_GIT_DESKTOP_FIXTURE_SCRIPT` to the script's full path.
   Every self-check prints `Package identity: <name or none>` first.
 - `--repo <path>`: `shell` reads an existing checkout with linked worktrees; `changes` writes, so it accepts only a
   checkout made by `Shots/New-ChangesFixture.ps1`. Runs with `--repo` use your Git configuration: set
@@ -113,6 +113,15 @@ Which area covers what:
   renders are in `*Shots.cs`, and areas are wired in `AreaRunner.cs`. Look at the renders yourself.
 - **Writing a self-check:** a fixture that writes with Git right after the app wrote must first call
   `AppIdle.Wait(window, checkout)`.
+- **Shortcuts in a self-check:** app shortcuts are "Primary" gestures, Cmd on macOS and Ctrl elsewhere, and so is the
+  commit message's Ctrl+Enter. Press them with `SelfCheckKeys.Primary` and expect tooltip text from
+  `SelfCheckKeys.Text("Primary+1")` ("Ctrl+1" or "⌘1"). Avalonia's own list and diff keys (select all, Ctrl+click,
+  the diff's Ctrl+Home) stay `RawInputModifiers.Control`. Pressing Ctrl on macOS made every shortcut miss, and the
+  checks after it failed or crashed.
+- **Timed checks:** dialogs must be visible within 150 ms of their command and before the read behind them finishes
+  (300 ms on macOS: GitHub's 3-core Mac runner starts processes slowly). The read is slowed by `Shots/SlowGit.cs`:
+  the app's own executable on Windows, a temporary shell script on macOS and Linux (starting a .NET process per Git
+  command starved the UI thread on the Mac runner).
 - **Rendering a tooltip or popup:** the headless pointer starts at 0,0, so `ToolTip.SetIsOpen` alone draws the tooltip
   over the title bar. Set `ToolTip.SetPlacement(control, PlacementMode.BottomEdgeAlignedLeft)` for the shot, and clear
   it afterwards. If you move the pointer with `window.MouseMove`, move it away again, or later renders show hover
@@ -172,6 +181,10 @@ Git behavior:
   with a message where newer Git exits 1 quietly, for example `rev-parse --verify --quiet @{upstream}` on a branch
   without an upstream. Linux and macOS read through the Git command line, so these cases matter there.
   `pwsh packaging/test-linux.ps1 <tar.gz> -Distros debian-12` runs the self-checks against Git 2.39 in a container.
+- **Newer Git answers differently too.** CI runners have the newest Git (2.56.1 in December 2026), often newer than a
+  development machine. Git 2.56 with `fetch --atomic` prints `From` and the reference lines only after the reference
+  transaction, so the fetch's cancellable phase now also ends at `remote: Total` (`ProgressTracker` in
+  `Core/GitProgress.cs`); before, a cancellation could kill Git while it held `refs/…/*.lock`.
 - Reads have an in-process route and a command route (`GitReadOptions`, `ReadRoute`). A test that should cover the
   command route sets it explicitly (see `SyncCommitsTests`).
 - Keep every index write with `git.exe`, so Git's own index extensions (the untracked cache, fsmonitor data) stay intact.
@@ -180,6 +193,12 @@ Tests:
 - Never set process-wide environment variables in a test. xUnit runs classes in parallel and they leak. Pass the
   environment to the Git process instead (`Sandbox.RunWith` in Core.Tests). The only process-wide settings are the
   module initializers in `Sandbox.cs` and `TestGitConfig.cs`.
+- Waits for work that starts on the thread pool are generous (seconds, returning as soon as the condition holds):
+  on a CI runner, parallel test classes can starve the pool for several seconds. Something that must happen at a
+  set time, such as releasing a held file, runs on a `Thread` of its own, not in `Task.Run`.
+- Core.Tests run with another Git when `SIMPLE_GIT_DESKTOP_TEST_GIT` is its full path. To reproduce CI's newer Git on
+  Windows, unpack the portable MinGit of that version into a temporary folder and point the variable at its
+  `cmd/git.exe`.
 
 ## Names
 
@@ -199,10 +218,14 @@ project and the tools that drive it, and in the one-time settings import. Do not
 ## Continuous integration
 
 - `.github/workflows/ci.yml` runs on every push to `main`, every pull request against it, and by hand, on
-  `windows-latest`, `ubuntu-24.04` and `macos-14` (Apple silicon): the builds, both test suites and
+  `windows-latest`, `ubuntu-24.04` and `macos-15` (Apple silicon): the builds, both test suites and
   `--selfcheck --area all`, with the commands above. The self-checks need no display on any of them. On macOS, `TMPDIR`
   is the runner's temporary folder: the default one is under `/var`, a link to `/private/var`, and Git reports the
   resolved paths. Builds on GitHub Actions map source paths to `/_/` (`Directory.Build.props`).
+- GitHub retires runner images. A job cancelled at once with "The configuration '…' is not supported" (macos-14 in
+  December 2026) needs a current label in both workflows.
+- CI runs the app from a build, not from the packages. Only the release smoke test starts the packaged app: that is
+  how the macOS bundle of 0.33.0 and 0.34.0, which did not start at all, reached a release.
 - `.github/workflows/release-smoke.yml` tests a published release from its downloaded files on all three systems,
   with `packaging/verify-sums.sh`, `smoke-windows.ps1`, `smoke-linux.sh`, `smoke-macos.sh` and
   `linux/package-test.sh` (see `docs/PACKAGING.md`, "Smoke tests"). It runs when a release is published, or by hand:
@@ -223,6 +246,37 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - Release packages need a clean tree with LF line endings. On Windows, `* text=auto` checks text out with CRLF, so set
   `git config core.eol lf` and check the files out again first.
 - The version is `<Version>` in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj`.
+- Publish a new release as a **pre-release** first: the release smoke test runs when a release is published, and
+  starts every package on its system (the only place the macOS package is started). Mark it the latest release when
+  the smoke test passes. If a published package turns out broken, delete that asset, put a note at the top of the
+  release notes and fix it in a patch release. Never move or reuse a tag.
+- The GitHub release carries the eight packages and a `SHA256SUMS` without the MSIX: the MSIX is unsigned until the
+  Store signs it, so it would not install from GitHub. It goes to Partner Center (`docs/store/listing.md`).
+- **macOS bundle layout:** the .NET launcher resolves the main assembly's symlink, so the app's base folder is
+  `Contents/Resources/app`. `packaging/macos/sign-and-zip.sh` keeps Mach-O files in `Contents/MacOS`, the rest in
+  `Contents/Resources/app`, and links each way, so either folder has everything. Anything the app looks up next to
+  itself (such as `Shots/`) belongs in `Contents/Resources/app`.
+
+## Recent development (December 2026)
+
+- **0.34.0** (2026-12-09, tag on `0dd4d7b`): cherry-pick with `-x`, submodules as sub-repositories, a faster refresh,
+  "Speed up Git", the update check and Copy diagnostics, the Microsoft Store package, and CI on all three systems.
+  Its macOS downloads, and those of 0.33.0, did not start and were removed from both releases.
+- **0.34.1** (2026-12-09, tag on `9436f2f`, the latest release): fixes the macOS bundle. Published as a pre-release
+  first; on GitHub's Mac it starts, is usable after about 1.9 s and passes the self-checks. The smoke test's
+  remaining failures were in the test tooling, fixed on `main` afterwards (`80f69e5`): where the fixture script goes
+  in the Mac bundle, the cold-launch bench creating an input injector macOS lacks, and the Mac dialog budget.
+- **Microsoft Store:** the 0.34.1 MSIX (product 9P031ZHR6D4R) was submitted for certification on 2026-12-09, to
+  publish when it passes. Once it is listed, add the Store to the README's download section.
+- **CI flakiness:** timing-sensitive tests and checks have each failed once on GitHub's runners and were made
+  robust as found (`SettingsStoreTests`, `SyncCardTimingTests`, the Changes F5 viewport check, the header dialog
+  budget). Expect more of the same kind; fix them the same way (see "Tests").
+- **Memory:** 0.34.1 on Windows uses about 300 MB private memory (GitHub Desktop 3.7.1: about 270 MB over four
+  processes). Reduce it only where that costs no speed: measure the start, the first History row, opening a diff,
+  a refresh and dialog openings before and after, on a generated fixture, and drop changes that slow them.
+- **Next (0.35 candidates):** the memory work above; a CI job that builds the macOS package and starts it on the Mac
+  runner; repeating the suites on CI to flush out timing-sensitive tests; Compare two commits; code signing
+  (SignPath) and Apple notarization; winget, Homebrew and AUR.
 
 ## Commits and pull requests
 

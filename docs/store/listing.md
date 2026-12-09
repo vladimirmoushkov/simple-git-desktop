@@ -101,6 +101,32 @@ caption.
 | [05-worktrees-light.png](screenshots/05-worktrees-light.png) | The worktree selector: the main checkout, a feature worktree with its actions, and a locked hotfix worktree. |
 | [06-worktrees-dark.png](screenshots/06-worktrees-dark.png) | The worktree selector in the dark theme. |
 
+## Submission options
+
+- Publishing hold: publish as soon as the submission passes certification.
+- "What's new in this version" stays blank for the first submission (0.34.1, submitted 2026-12-09); use the list
+  above from the next one.
+- Restricted capability **runFullTrust** (the package's only capability; every packaged desktop app declares it).
+  The answer to "Why do you need the runFullTrust capability, and how will it be used in your product?":
+
+> Simple Git Desktop is a Win32 desktop application (.NET 10 with the Avalonia UI framework), not a UWP app. It is
+> packaged as MSIX for the Store with the desktop bridge, and runFullTrust is the capability every packaged desktop
+> app needs in order to run. It is the only capability the package declares.
+>
+> How the app uses it:
+> - It is a Git client: to read and change repositories it starts the user's own installed Git for Windows (git.exe)
+>   as child processes. Git in turn runs the user's credential helpers (Git Credential Manager, OpenSSH, Pageant)
+>   when the user fetches, pulls or pushes.
+> - It opens repositories wherever the user keeps them on their drives (folders the user chooses), and Git reads and
+>   writes the working files and the .git folders there.
+> - At the user's request it opens a repository folder in File Explorer, a file in the user's chosen editor, or a
+>   terminal in the repository folder.
+>
+> The app runs as the signed-in user without elevation. It installs no services, drivers or startup tasks and does
+> not change system settings. It collects no data and has no account or server; the Store edition makes no network
+> requests of its own, and all network traffic is Git talking to the remotes the user configured. The source code is
+> public under the Apache License 2.0: https://github.com/vladimirmoushkov/simple-git-desktop
+
 ## Notes for certification
 
 Paste into the submission's "Notes for certification":

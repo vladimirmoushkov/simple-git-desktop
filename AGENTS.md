@@ -272,12 +272,15 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - **0.34.3** (2026-12-09, the latest release): the app icon across the title and status rows opens the GitHub page
   (`workspace.openProjectPage`; hidden on macOS, where the traffic lights take that corner), and the folder and
   terminal buttons moved to the end of the sidebar column. The status row is two parts at the sidebar seam: the
-  path, a notice and those buttons on the left; busy and errors on the right, over the comparison.
+  path, a notice and those buttons on the left; busy and errors on the right, over the comparison. Also fixes F5
+  jumping to the top of a large diff on a busy machine (`DiffView.TryRestore` waits for enough rows).
 - **Microsoft Store:** the 0.34.1 MSIX (product 9P031ZHR6D4R) was submitted for certification on 2026-12-09, to
   publish when it passes. Once it is listed, add the Store to the README's download section.
 - **CI flakiness:** timing-sensitive tests and checks have each failed once on GitHub's runners and were made
   robust as found (`SettingsStoreTests`, `SyncCardTimingTests`, the Changes F5 viewport check, the header dialog
-  budget). Expect more of the same kind; fix them the same way (see "Tests").
+  budget). Expect more of the same kind; fix them the same way (see "Tests"). But read the failure's numbers before
+  calling it timing: the F5 viewport check failed again after a longer wait, and was a real race in the product
+  (offset 300, then 0 for good), now reproduced deterministically by the Changes self-check.
 - **Memory:** 0.34.1 on Windows uses about 300 MB private memory (GitHub Desktop 3.7.1: about 270 MB over four
   processes). Reduce it only where that costs no speed: measure the start, the first History row, opening a diff,
   a refresh and dialog openings before and after, on a generated fixture, and drop changes that slow them.

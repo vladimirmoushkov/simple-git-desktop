@@ -98,7 +98,7 @@ internal static class CherryPickCheck
             Check("the selection bar offers the cherry-pick instead of a squash",
                 view.FindControl<Button>("CherryPickButton")!.IsEffectivelyVisible && !view.FindControl<Button>("SquashButton")!.IsEffectivelyVisible);
 
-            Press(window, Key.C, RawInputModifiers.Control | RawInputModifiers.Shift);
+            Press(window, Key.C, SelfCheckKeys.Primary | RawInputModifiers.Shift);
             Pump(() => shell.Dialogs.Current is CherryPickDialog, 10_000);
             var dialog = shell.Dialogs.Current as CherryPickDialog;
             Check("Ctrl+Shift+C opens the dialog in the window", dialog != null && window.DialogLayer.IsVisible);

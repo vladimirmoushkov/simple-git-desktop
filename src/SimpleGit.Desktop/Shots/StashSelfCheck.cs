@@ -123,7 +123,7 @@ internal static class StashSelfCheck
         check("the Unstaged menu offers Stash changes… and is named More", ToolTip.GetTip(sidebar.Changes.UnstagedMenuButton) as string == "More" &&
             sidebar.Changes.UnstagedMenuButton.Flyout is MenuFlyout menu && menu.Items.OfType<MenuItem>()
                 .Any(item => Input.CommandBinder.GetCommand(item) == StashCommands.Stash));
-        Press(window, Key.S, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Press(window, Key.S, SelfCheckKeys.Primary | RawInputModifiers.Shift);
         Pump(() => shell.Dialogs.Current is StashDialog && Focused(window) is TextBox, 2_000);
         var stashDialog = shell.Dialogs.Current as StashDialog;
         check("Ctrl+Shift+S opens “Stash changes” with the message field focused", stashDialog is { Title: "Stash changes", Subtitle: "2 changed files on main" } &&
@@ -342,7 +342,7 @@ internal static class StashSelfCheck
     private static void SwitchTo(MainWindow window, string branch, bool expectDialog = true)
     {
         var branches = window.Shell.Title.Branches;
-        Press(window, Key.B, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Press(window, Key.B, SelfCheckKeys.Primary | RawInputModifiers.Shift);
         Pump(() => branches.IsOpen && branches.Items.Count > 1 && !branches.IsLoading, 10_000);
         window.KeyTextInput(branch);
         Pump(() => branches.Highlighted?.Key == branch, 2_000);

@@ -44,7 +44,7 @@ internal static class SettingsSelfCheck
         feature.SetTools(never.Task);
         window.TitleBar.FocusTarget.Focus(NavigationMethod.Tab);
         var clock = Stopwatch.StartNew();
-        Press(window, Key.OemComma, RawInputModifiers.Control);
+        Press(window, Key.OemComma, SelfCheckKeys.Primary);
         var opened = clock.ElapsedMilliseconds;
         var settings = dialogs.Current as SettingsDialog;
         Check($"Ctrl+, opens Settings at once while discovery runs ({opened} ms)", settings is { IsDiscovering: true });
@@ -78,7 +78,7 @@ internal static class SettingsSelfCheck
         // Discovery that finishes after the dialog is shown rebuilds the identity list: the default stays shown (QA D10).
         var later = new TaskCompletionSource<ToolCatalog>();
         feature.SetTools(later.Task);
-        Press(window, Key.OemComma, RawInputModifiers.Control);
+        Press(window, Key.OemComma, SelfCheckKeys.Primary);
         Pump(() => dialogs.Current is SettingsDialog, 2_000);
         var discovering = dialogs.Current as SettingsDialog;
         Pump(100);
@@ -95,11 +95,11 @@ internal static class SettingsSelfCheck
         // Nested identities: Esc closes only the inner dialog; nothing is saved until Settings is.
         feature.SetTools(Task.FromResult(ToolCatalog.Empty));
         clock.Restart();
-        window.KeyPress(Key.OemComma, RawInputModifiers.Control, PhysicalKey.None, null);
+        window.KeyPress(Key.OemComma, SelfCheckKeys.Primary, PhysicalKey.None, null);
         var created = clock.Elapsed.TotalMilliseconds;
         SettingsFixture.Pump(() => window.DialogLayer.IsKeyboardFocusWithin, 2_000);
         var focused = clock.Elapsed.TotalMilliseconds;
-        window.KeyRelease(Key.OemComma, RawInputModifiers.Control, PhysicalKey.None, null);
+        window.KeyRelease(Key.OemComma, SelfCheckKeys.Primary, PhysicalKey.None, null);
         Check($"second open: dialog shown {created:0} ms after the key, focused inside {focused:0} ms", dialogs.Current is SettingsDialog && focused < 1_000);
         settings = (SettingsDialog)dialogs.Current!;
         Pump(100);

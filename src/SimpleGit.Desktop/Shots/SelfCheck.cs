@@ -58,9 +58,9 @@ internal static class SelfCheck
             var main = window.Controller.Session.CheckoutPath;
 
             // Views
-            Press(window, Key.D2, RawInputModifiers.Control);
+            Press(window, Key.D2, SelfCheckKeys.Primary);
             Check("Ctrl+2 shows History", window.Controller.View == WorkspaceView.History && window.Tabs.SelectedIndex == 1);
-            Press(window, Key.D1, RawInputModifiers.Control);
+            Press(window, Key.D1, SelfCheckKeys.Primary);
             Check("Ctrl+1 shows Changes", window.Controller.View == WorkspaceView.Changes && window.Tabs.SelectedIndex == 0);
 
             // F5
@@ -71,17 +71,17 @@ internal static class SelfCheck
 
             // F6 cycles title → sidebar → comparison; Shift+F6 goes back
             Press(window, Key.F6);
-            Check("F6 focuses the title", window.TitleBar.IsKeyboardFocusWithin);
+            Check("F6 focuses the title", window.TitleBar.IsKeyboardFocusWithin, FocusInfo(window));
             Press(window, Key.F6);
-            Check("F6 focuses the sidebar", window.Sidebar.IsKeyboardFocusWithin);
+            Check("F6 focuses the sidebar", window.Sidebar.IsKeyboardFocusWithin, FocusInfo(window));
             Press(window, Key.F6);
-            Check("F6 focuses the comparison", window.ChangesComparison.IsKeyboardFocusWithin);
+            Check("F6 focuses the comparison", window.ChangesComparison.IsKeyboardFocusWithin, FocusInfo(window));
             Press(window, Key.F6, RawInputModifiers.Shift);
-            Check("Shift+F6 goes back to the sidebar", window.Sidebar.IsKeyboardFocusWithin);
+            Check("Shift+F6 goes back to the sidebar", window.Sidebar.IsKeyboardFocusWithin, FocusInfo(window));
 
             // Worktree flyout keyboard
             var worktrees = shell.Title.Worktrees;
-            Press(window, Key.T, RawInputModifiers.Control | RawInputModifiers.Shift);
+            Press(window, Key.T, SelfCheckKeys.Primary | RawInputModifiers.Shift);
             Pump(() => worktrees.IsOpen && worktrees.Items.Count > 0, 10_000);
             Pump(() => false, 100);
             Check("Ctrl+Shift+T opens the worktree flyout", window.TitleBar.WorktreeFlyout!.IsOpen);
@@ -98,7 +98,7 @@ internal static class SelfCheck
                 Check("Escape closes the flyout", !window.TitleBar.WorktreeFlyout.IsOpen);
                 Check("focus returns to the chip", Focused(window) is Button { Name: "WorktreeChip" });
 
-                Press(window, Key.T, RawInputModifiers.Control | RawInputModifiers.Shift);
+                Press(window, Key.T, SelfCheckKeys.Primary | RawInputModifiers.Shift);
                 Pump(() => worktrees.IsOpen, 5_000);
                 Pump(() => false, 100);
                 var before = worktrees.Highlighted;
@@ -200,6 +200,22 @@ internal static class SelfCheck
         window.KeyPress(key, modifiers, PhysicalKey.None, null);
         window.KeyRelease(key, modifiers, PhysicalKey.None, null);
         Pump(() => false, 30);
+    }
+
+    private static void Check(string name, bool passed, string detail)
+    {
+        Check(name, passed);
+        if (!passed)
+            Console.WriteLine("      " + detail);
+    }
+
+    /// <summary>Where keyboard focus is, and whether the title bar's target can take it (for the F6 checks on macOS).</summary>
+    private static string FocusInfo(MainWindow window)
+    {
+        var focused = Focused(window);
+        var target = window.TitleBar.FocusTarget;
+        return $"focus={focused?.GetType().Name}#{(focused as Control)?.Name} title target={target.GetType().Name}#{target.Name} " +
+               $"focusable={target.Focusable} visible={target.IsEffectivelyVisible} enabled={target.IsEffectivelyEnabled} tabstop={KeyboardNavigation.GetIsTabStop(target)}";
     }
 
     private static void Check(string name, bool passed)

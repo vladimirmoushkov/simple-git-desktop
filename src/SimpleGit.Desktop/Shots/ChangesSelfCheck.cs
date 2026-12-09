@@ -246,8 +246,8 @@ internal static class ChangesSelfCheck
 
             // ---- drafts survive view switches and checkout switches
             composer.Message = "Draft kept across views";
-            Press(window, Key.D2, RawInputModifiers.Control);
-            Press(window, Key.D1, RawInputModifiers.Control);
+            Press(window, Key.D2, SelfCheckKeys.Primary);
+            Press(window, Key.D1, SelfCheckKeys.Primary);
             Check("the draft survives a view switch", composer.Message == "Draft kept across views");
             var main = window.Controller.Session!.CheckoutPath;
             // The fixture's linked worktree sits beside the main checkout (a .git file, not a folder).
@@ -265,7 +265,7 @@ internal static class ChangesSelfCheck
                 composer.Message = "Draft of the linked worktree";
                 window.Controller.Open(main);
                 Pump(() => PathKeys.Same(window.Controller.Session?.CheckoutPath, main), 30_000);
-                Press(window, Key.D1, RawInputModifiers.Control);
+                Press(window, Key.D1, SelfCheckKeys.Primary);
                 Pump(() => false, 100);
                 Check("the draft returns with its checkout", composer.Message == "Draft kept across views");
             }
@@ -339,7 +339,7 @@ internal static class ChangesSelfCheck
                 Console.WriteLine($"      visible={box.IsEffectivelyVisible} enabled={box.IsEffectivelyEnabled} focusable={box.Focusable} " +
                                   $"active={window.IsActive} focus={window.FocusManager?.GetFocusedElement()} dialogLayer={window.DialogLayer.IsVisible}");
             }
-            Press(window, Key.Enter, RawInputModifiers.Control);
+            Press(window, Key.Enter, SelfCheckKeys.Primary);
             WaitIdle(shell);
             Pump(() => composer.PendingCommit?.Subject == "Commit from the self-check", 10_000);
             Check("Ctrl+Enter commits and clears the draft", composer.Message == "" && changes.Staged.Count == 0);

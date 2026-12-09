@@ -53,8 +53,8 @@ internal static class HeaderSelfCheck
         StartupFocus(fixture, window);
 
         // The tabs name themselves and their shortcut once a repository is open (QA D8).
-        Check("the tabs' tooltips name the tab and its shortcut", ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)" &&
-            ToolTip.GetTip(window.HistoryTab) as string == "Show history (Ctrl+2)" && window.ChangesTab.IsEnabled && window.HistoryTab.IsEnabled);
+        Check("the tabs' tooltips name the tab and its shortcut", ToolTip.GetTip(window.ChangesTab) as string == $"Show changes ({SelfCheckKeys.Text("Primary+1")})" &&
+            ToolTip.GetTip(window.HistoryTab) as string == $"Show history ({SelfCheckKeys.Text("Primary+2")})" && window.ChangesTab.IsEnabled && window.HistoryTab.IsEnabled);
 
         // Fetch runs one fetch from the branch's remote and says which (QA D13).
         Check("Fetch names the remote it contacts", shell.Commands[RepositoryCommands.Fetch].Description == "Fetch from origin" &&
@@ -66,7 +66,7 @@ internal static class HeaderSelfCheck
             shell.Commands[RepositoryCommands.RewriteRemote].Tooltip.Contains("push instead", StringComparison.Ordinal));
 
         // Repository flyout: Ctrl+Shift+R, rows, Missing entry disabled, Escape returns focus.
-        Press(window, Key.R, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Press(window, Key.R, SelfCheckKeys.Primary | RawInputModifiers.Shift);
         Pump(() => title.Repositories.IsOpen && title.Repositories.Items.Any(item => item.IsMissing), 10_000);
         Check("Ctrl+Shift+R opens the repository flyout", window.TitleBar.RepositoryFlyout!.IsOpen);
         var legacy = title.Repositories.Items.FirstOrDefault(item => item.Title == "legacy-site");
@@ -78,7 +78,7 @@ internal static class HeaderSelfCheck
             Focused(window) is Button { Name: "RepositoryChip" });
 
         // Worktree flyout rows and their actions (R32 rules per row).
-        Press(window, Key.T, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Press(window, Key.T, SelfCheckKeys.Primary | RawInputModifiers.Shift);
         Pump(() => title.Worktrees.IsOpen && title.Worktrees.Items.Count >= 5, 10_000);
         var rows = title.Worktrees.Items;
         WorktreeItem Row(string path) => rows.First(item => PathKeys.Same(item.Tree.Path, path));
@@ -128,14 +128,14 @@ internal static class HeaderSelfCheck
         Check("the first enabled menu item has focus", Focused(window) is MenuItem);
         Press(window, Key.Escape);
         Pump(() => !window.TitleBar.SyncMenu.IsOpen, 2_000);
-        Press(window, Key.Y, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Press(window, Key.Y, SelfCheckKeys.Primary | RawInputModifiers.Shift);
         Pump(() => window.TitleBar.SyncMenu.IsOpen, 2_000);
         Check("Ctrl+Shift+Y opens the sync menu", window.TitleBar.SyncMenu.IsOpen);
         Press(window, Key.Escape);
         Pump(() => !window.TitleBar.SyncMenu.IsOpen, 2_000);
 
         // Branch routing: hotfix/redirects is checked out in orchard-hotfix.
-        Press(window, Key.B, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Press(window, Key.B, SelfCheckKeys.Primary | RawInputModifiers.Shift);
         Pump(() => title.Branches.IsOpen && title.Branches.Items.Count > 3, 10_000);
         var hotfix = title.Branches.Items.FirstOrDefault(item => item.Branch.Name == "hotfix/redirects");
         Check("a branch checked out elsewhere says where", hotfix?.Subtitle == "Checked out in orchard-hotfix" && hotfix.Actions.All(action =>
@@ -189,7 +189,7 @@ internal static class HeaderSelfCheck
         Check("its Changes tab is disabled and says a bare repository has no working files", !window.ChangesTab.IsEnabled &&
             ToolTip.GetTip(window.ChangesTab) as string == Workspace.Shell.ShellViewModel.BareHasNoChanges &&
             window.HistoryTab.IsEnabled);
-        Press(window, Key.D1, RawInputModifiers.Control);
+        Press(window, Key.D1, SelfCheckKeys.Primary);
         Check("Ctrl+1 does nothing there", window.Controller.View == Workspace.Workflow.WorkspaceView.History &&
             window.Sidebar.History.IsVisible && !window.Sidebar.ChangesPane.IsVisible);
         Click(window, window.ChangesTab);
@@ -198,7 +198,7 @@ internal static class HeaderSelfCheck
         window.Controller.Open(fixture.Main);
         Wait(window, fixture.Main);
         Check("back in a checkout the Changes tab is enabled again", window.ChangesTab.IsEnabled &&
-            ToolTip.GetTip(window.ChangesTab) as string == "Show changes (Ctrl+1)");
+            ToolTip.GetTip(window.ChangesTab) as string == $"Show changes ({SelfCheckKeys.Text("Primary+1")})");
 
         LongNamesTrimBeforeRowActions(fixture, window);
 
@@ -466,7 +466,7 @@ internal static class HeaderSelfCheck
         fixture.Git(fixture.Main, "worktree", "add", "--quiet", "-b", branch, path);
         var flyout = window.TitleBar.WorktreeFlyout!;
         var selector = window.Shell.Title.Worktrees;
-        Press(window, Key.T, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Press(window, Key.T, SelfCheckKeys.Primary | RawInputModifiers.Shift);
         Pump(() => flyout.IsOpen && selector.VisibleItems.Any(candidate => candidate.Title == Path.GetFileName(path)), 10_000);
         var item = selector.VisibleItems.FirstOrDefault(candidate => candidate.Title == Path.GetFileName(path));
         var rows = flyout.Panel.FindControl<ListBox>("Rows");
@@ -559,7 +559,7 @@ internal static class HeaderSelfCheck
                      ("branch", Key.B, window.TitleBar.BranchFlyout!, title.Branches)
                  })
         {
-            Press(window, key, RawInputModifiers.Control | RawInputModifiers.Shift);
+            Press(window, key, SelfCheckKeys.Primary | RawInputModifiers.Shift);
             Pump(() => selector.IsOpen && selector.VisibleItems.Count > 1 && !selector.IsLoading, 10_000);
             Pump(() => false, 100);
             var rows = flyout.Panel.FindControl<ListBox>("Rows");
@@ -662,7 +662,7 @@ internal static class HeaderSelfCheck
         Check("the sync button, Settings and the window controls stay inside the window",
             Inside(title.FindControl<Button>("SyncButton")) && Inside(title.FindControl<Button>("SettingsButton")) &&
             (!captionShown || Inside(title.CloseButton) && Inside(title.MinimizeButton)));
-        Press(window, Key.D1, RawInputModifiers.Control);
+        Press(window, Key.D1, SelfCheckKeys.Primary);
         Pump(() => window.Sidebar.Changes.IsEffectivelyVisible, 2_000);
         Pump(() => Inside(window.Sidebar.Composer.FindControl<Button>("CommitButton")), 2_000);
         Check("Commit stays inside the window", Inside(window.Sidebar.Composer.FindControl<Button>("CommitButton")));

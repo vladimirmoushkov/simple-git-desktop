@@ -66,7 +66,7 @@ internal static class HistoryCheck
             fixture.Git("ls-tree", "HEAD", "--", "tools/build.sh").StartsWith("100755", StringComparison.Ordinal));
 
         // Entering History selects the newest commit and its first file.
-        Press(window, Key.D2, RawInputModifiers.Control);
+        Press(window, Key.D2, SelfCheckKeys.Primary);
         WaitHistory(window);
         Check("History shows the commits", history.Commits.Count == 14 && history.Summary == "1–14 of 14");
         Check("the newest commit is selected", history.SelectedCommit?.Commit.Id == fixture.Commits["tip"] &&
@@ -89,8 +89,8 @@ internal static class HistoryCheck
         var rows = history.Commits;
         var document = comparison.Document;
         var selected = history.SelectedCommit;
-        Press(window, Key.D1, RawInputModifiers.Control);
-        Press(window, Key.D2, RawInputModifiers.Control);
+        Press(window, Key.D1, SelfCheckKeys.Primary);
+        Press(window, Key.D2, SelfCheckKeys.Primary);
         Check("returning keeps the rows, selection and comparison", ReferenceEquals(rows, history.Commits) &&
             ReferenceEquals(selected, history.SelectedCommit) && ReferenceEquals(document, comparison.Document));
 
@@ -255,7 +255,7 @@ internal static class HistoryCheck
         var tree = fixture.Git("rev-parse", "HEAD^{tree}").Trim();
         window.Controller.Refresh();
         Pump(() => window.Controller.Session?.Status.Head == before && !shell.Operations.IsBusy, 10_000);
-        Press(window, Key.D2, RawInputModifiers.Control);
+        Press(window, Key.D2, SelfCheckKeys.Primary);
         WaitHistory(window);
         SquashOpensAtOnce(window);
         var top = history.Commits.Take(3).ToArray();
@@ -395,7 +395,7 @@ internal static class HistoryCheck
         var window = Open(settingsDirectory, ThemePreference.Light, 1270, 810, large);
         var shell = window.Shell;
         var history = window.Controller.History;
-        Press(window, Key.D2, RawInputModifiers.Control);
+        Press(window, Key.D2, SelfCheckKeys.Primary);
         WaitHistory(window);
         Pump(() => history.Summary.Contains(" of ", StringComparison.Ordinal), 30_000);
         Check("the range shows the total", history.Summary.StartsWith("1–200 of ", StringComparison.Ordinal) && history.PageSize == 200);
@@ -424,9 +424,9 @@ internal static class HistoryCheck
         // Switching away cancels a running search; returning resumes it.
         history.Search();
         Pump(() => history.IsSearching, 5_000);
-        Press(window, Key.D1, RawInputModifiers.Control);
+        Press(window, Key.D1, SelfCheckKeys.Primary);
         Check("switching away stops the search", !history.IsSearching && !history.IsLoadingCommits);
-        Press(window, Key.D2, RawInputModifiers.Control);
+        Press(window, Key.D2, SelfCheckKeys.Primary);
         Check("returning resumes the search", history.IsSearching);
         history.ClearSearch();
         Pump(() => !history.IsLoadingCommits, 10_000);

@@ -34,7 +34,12 @@ https://git-scm.com/downloads/win. Without it, the app says so on its first scre
 The app collects no data and has no account or server: it reaches the network only through the Git commands you run.
 It is open source under the Apache License 2.0.
 
-## What's new in this version (0.34.1)
+## What's new in this version (0.34.2)
+
+- A new app icon: four commits on a main line and a branch that splits off and merges back.
+- Rows in the repository, worktree and branch lists keep their height when their actions appear.
+
+From 0.34.1, the first Store version:
 
 - Now in the Microsoft Store, which installs and updates it.
 - Cherry-pick commits from another branch's history; each copy records where it came from.

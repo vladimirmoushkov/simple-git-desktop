@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.34.2 — 2026-12-09
+
+A new app icon, and steady rows in the selector lists.
+
+### Changed
+
+- **New app icon**: four commits on a pale blue main line and a coral branch that splits off and merges back, on a dark navy tile. It replaces the SGD-initials icon everywhere: the executable and window, the installer and its wizard art, the macOS app and disk image, the Linux packages and the Microsoft Store package. The wordmarks are in `design/logo/`.
+
+### Fixed
+
+- In the worktree and branch lists (and the repository list), a one-line row grew when its actions appeared on hover or highlight, so the rows below it jumped. One-line rows now keep the height of their actions.
+
 ## 0.34.1 — 2026-12-09
 
 Fixes the macOS app, which did not start. Windows and Linux are unchanged apart from the version number.

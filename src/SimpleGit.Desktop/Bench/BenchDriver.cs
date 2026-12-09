@@ -72,10 +72,11 @@ internal sealed partial class BenchDriver
         var exit = 0;
         try
         {
-            _input = InputInjector.Create(_window);
+            // The cold launch injects no input, so it runs where no injection path exists (macOS: the release smoke test).
+            _input = _scenario == "cold-first-diff" ? null : InputInjector.Create(_window);
             PerfTrace.Write("bench", w =>
             {
-                w.WriteString("input", _input.Kind);
+                w.WriteString("input", _input?.Kind ?? "none");
                 w.WriteString("name", _scenario);
                 w.WriteNumber("scaling", _window.RenderScaling);
             });

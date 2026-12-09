@@ -168,8 +168,10 @@ info "Gatekeeper (spctl --assess --type execute, exit $code; expected to reject 
 # ---------------------------------------------------------------- 4. headless checks
 if ! command -v pwsh >/dev/null 2>&1; then fail "pwsh not found: the checks' fixture script needs PowerShell 7"; finish; fi
 [ -f "$fixture_script" ] || { fail "fixture script not found: $fixture_script"; finish; }
-mkdir -p "$app/Contents/MacOS/Shots" "$work/tmp"
-cp "$fixture_script" "$app/Contents/MacOS/Shots/New-ChangesFixture.ps1"
+# The app looks for Shots/ in its base folder, Contents/Resources/app: the .NET launcher resolves the main assembly's
+# symlink, so that is the app folder (packaging/macos/sign-and-zip.sh).
+mkdir -p "$app/Contents/Resources/app/Shots" "$work/tmp"
+cp "$fixture_script" "$app/Contents/Resources/app/Shots/New-ChangesFixture.ps1"
 started=$(date +%s)
 if (cd "$work" && TMPDIR="$work/tmp/" "$exe" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
   pass "--selfcheck --area all ($(( $(date +%s) - started )) s): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s; ", $2, $1}')"
@@ -181,7 +183,7 @@ else
   done
   grep -q '^=== summary ===' "$work/selfcheck.log" || tail -n 40 "$work/selfcheck.log" | indent
 fi
-rm -rf "$app/Contents/MacOS/Shots"
+rm -rf "$app/Contents/Resources/app/Shots"
 
 # ---------------------------------------------------------------- 5. one start on the desktop
 if [ "$start_app" -eq 0 ]; then info "--no-start: the start on the desktop was skipped"; finish; fi

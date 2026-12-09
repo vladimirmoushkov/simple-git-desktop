@@ -262,10 +262,17 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - **0.34.0** (2026-12-09, tag on `0dd4d7b`): cherry-pick with `-x`, submodules as sub-repositories, a faster refresh,
   "Speed up Git", the update check and Copy diagnostics, the Microsoft Store package, and CI on all three systems.
   Its macOS downloads, and those of 0.33.0, did not start and were removed from both releases.
-- **0.34.1** (2026-12-09, tag on `9436f2f`, the latest release): fixes the macOS bundle. Published as a pre-release
+- **0.34.1** (2026-12-09, tag on `9436f2f`): fixes the macOS bundle. Published as a pre-release
   first; on GitHub's Mac it starts, is usable after about 1.9 s and passes the self-checks. The smoke test's
   remaining failures were in the test tooling, fixed on `main` afterwards (`80f69e5`): where the fixture script goes
   in the Mac bundle, the cold-launch bench creating an input injector macOS lacks, and the Mac dialog budget.
+- **0.34.2** (2026-12-09, tag on `7cd826f`): the brand kit's split-and-merge icon everywhere (`design/icon/README.md`
+  says how each file is made), and selector rows that keep their height when their actions appear. The first
+  release whose smoke test passed on all three systems, the Mac start included.
+- **0.34.3** (2026-12-09, the latest release): the app icon across the title and status rows opens the GitHub page
+  (`workspace.openProjectPage`; hidden on macOS, where the traffic lights take that corner), and the folder and
+  terminal buttons moved to the end of the sidebar column. The status row is two parts at the sidebar seam: the
+  path, a notice and those buttons on the left; busy and errors on the right, over the comparison.
 - **Microsoft Store:** the 0.34.1 MSIX (product 9P031ZHR6D4R) was submitted for certification on 2026-12-09, to
   publish when it passes. Once it is listed, add the Store to the README's download section.
 - **CI flakiness:** timing-sensitive tests and checks have each failed once on GitHub's runners and were made

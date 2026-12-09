@@ -8,7 +8,7 @@
     <RootNamespace>SimpleGit.Desktop</RootNamespace>
     <Product>Simple Git Desktop</Product>
     <!-- Release version (R32 was the last WPF release); packaging/build.ps1 -Version overrides it. -->
-    <Version>0.34.2</Version>
+    <Version>0.34.3</Version>
     <!-- Windows shows AssemblyTitle as the file description (Task Manager, Explorer properties). -->
     <AssemblyTitle>Simple Git Desktop</AssemblyTitle>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>

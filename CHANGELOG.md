@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.34.0 — 2026-12-09
+
+Cherry-pick with the commit's origin recorded by default, submodules as sub-repositories, a much faster refresh on large repositories with submodules, a "Speed up Git" switch for Git's own file monitor and untracked cache, an update check, and a Microsoft Store package for Windows.
 
 ### Added
 
@@ -30,6 +32,20 @@
 - The stage button of a submodule that changed only inside did nothing, because Git has nothing to stage for it in the superproject. It is disabled and its tooltip says why; Stage all, Stage selected and Space or Enter leave such a submodule out, and the status row explains.
 - The packages no longer record the folder they were built in: `SimpleGit.Desktop.dll` named its debug symbols by their full path on the build machine.
 - With `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` set, the cache of where Git keeps its configuration files is kept next to that settings file instead of in the local application-data folder.
+- In a narrow window the comparison header cut off a file's state tag ("Conflict · both modified") under its toolbar. The file name and folder now shorten first, and the counts and the tag stay whole.
+
+### Known issues
+
+- macOS runs only on GitHub's macOS runners (continuous integration and the release smoke test), not yet by a person on a Mac.
+- Cherry-pick and submodules were tested with Git 2.46 on Windows and Git 2.43 on Linux. Everything they use exists in Git 2.39, the oldest Git that Debian 12 ships, but it was not run there.
+- The MSI, zip, DMG and Linux packages are not code-signed or notarized: SmartScreen and Gatekeeper ask before the first start (see [docs/INSTALL.md](docs/INSTALL.md)). The Microsoft Store edition does not ask.
+- If you use both the MSI and the Microsoft Store edition, they start from the same settings, but later changes may stay with the edition that made them; uninstalling the Store edition removes its copy.
+- Real HTTPS, SSH and security-key sign-in were tested only with simulated helpers.
+- Memory use is higher than R32: about 276 MB once usable, and up to about 433 MB with the largest diffs open (R32: 126 MB).
+- A slow fetch that needs no sign-in can briefly show "Waiting for sign-in…".
+- If another program holds a file inside a worktree's Git entry for more than about two seconds while that worktree is deleted, the deletion reports success and leaves the entry behind. `git worktree prune` removes it.
+- On Linux the app is an X11 client; under Wayland it runs through Xwayland.
+- Git 2.36 or later is required: the app lists worktrees with `git worktree list --porcelain -z`. Ubuntu 22.04 ships Git 2.34, so the `.deb` does not install there without a newer Git.
 
 ## 0.33.0 — 2026-12-07
 

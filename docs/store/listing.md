@@ -36,13 +36,12 @@ It is open source under the Apache License 2.0.
 
 ## What's new in this version (0.34.0)
 
-Update from `CHANGELOG.md` when the release is built. Draft:
-
 - Now in the Microsoft Store, which installs and updates it.
-- Returning to the window is instant when nothing changed, and submodules no longer slow every refresh.
-- Without Git, the first screen says Git is required and links to the download; Check again finds Git once it is
-  installed.
-- A stash row's tooltip gives the stash's date and time, and screen readers read it.
+- Cherry-pick commits from another branch's history; each copy records where it came from.
+- Submodules as sub-repositories: see what moved and what changed inside, open a submodule, and add, update or remove submodules.
+- Much faster refresh on large repositories with submodules, and an optional "Speed up Git" that turns on Git's own file monitor and untracked-files cache.
+- Copy diagnostics in Settings, for bug reports without names, emails or repository paths.
+- Without Git, the first screen says Git is required and links to the download.
 
 ## Product features
 

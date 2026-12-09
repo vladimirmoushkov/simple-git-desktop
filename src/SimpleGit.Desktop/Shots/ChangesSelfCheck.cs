@@ -183,10 +183,15 @@ internal static class ChangesSelfCheck
                 Press(window, Key.F5);
                 WaitIdle(shell);
                 Pump(() => changes.Comparison.Document is { IsComplete: true } reread && !ReferenceEquals(reread, shown), 10_000);
-                Pump(() => false, 100);
-                Check("F5 after an edit re-reads the file and keeps its viewport", scrolled > 0 &&
-                    !ReferenceEquals(shown, changes.Comparison.Document) && Math.Abs(diff.VerticalOffset - scrolled) < 1 &&
-                    changes.Selected?.Path == large.Path);
+                // The viewport is restored a layout pass after the new document arrives: wait for it (a fixed 100 ms was
+                // not always enough on the Linux runner).
+                Pump(() => Math.Abs(diff.VerticalOffset - scrolled) < 1, 2_000);
+                var kept = scrolled > 0 && !ReferenceEquals(shown, changes.Comparison.Document) && Math.Abs(diff.VerticalOffset - scrolled) < 1 &&
+                           changes.Selected?.Path == large.Path;
+                Check("F5 after an edit re-reads the file and keeps its viewport", kept);
+                if (!kept)
+                    Console.WriteLine($"      scrolled={scrolled} now={diff.VerticalOffset} reread={!ReferenceEquals(shown, changes.Comparison.Document)} " +
+                                      $"selected={changes.Selected?.Path}");
             }
             else
                 Check("the fixture has src/app/Large.cs", false);

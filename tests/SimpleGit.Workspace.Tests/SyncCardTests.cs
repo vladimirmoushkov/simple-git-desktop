@@ -251,7 +251,9 @@ public sealed class SyncCardTimingTests : IDisposable
     /// <summary>The read starts on a worker: waits until <paramref name="count"/> reads have begun (and no more after a moment).</summary>
     private void WaitReads(int count)
     {
-        Assert.True(_ui.RunUntil(() => Reads >= count, 5_000), $"{Reads} reads");
+        // 30 s, not 5: the read starts on a pool thread, which a busy thread pool on a CI runner delayed past 5 s once
+        // (Windows, 62e2d57). A pass returns as soon as the read begins.
+        Assert.True(_ui.RunUntil(() => Reads >= count, 30_000), $"{Reads} reads");
         _ui.Drain(20);
         Assert.Equal(count, Reads);
     }

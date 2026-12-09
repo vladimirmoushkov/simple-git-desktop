@@ -21,9 +21,9 @@ namespace SimpleGit.Desktop.Shots;
 /// <item><c>--shots &lt;dir&gt; --area submodules</c> renders, light and dark, at 1270×810 and the minimum 1040×608, scale 1.0
 /// and 1.5: a moved submodule's row and detail in Changes, a submodule changed only inside (its disabled stage button and
 /// tooltip), the Submodules list with a moved and an uninitialized submodule's detail, the Update all confirmation, the Add
-/// submodule dialog and the Remove confirmation, and an
-/// open submodule (the title's "platform ›", "Back to platform" in the status row, the repository flyout with the
-/// submodules nested under their superproject).</item>
+/// submodule dialog and the Remove confirmation, and an open submodule (the title's "platform ›" and "‹ Back to platform"
+/// in the status row, in History and in Changes, and the repository flyout with the submodules nested under their
+/// superproject).</item>
 /// <item><c>--selfcheck --area submodules</c> drives them: the rows and their stage buttons (Stage all, the keyboard and
 /// the context menu stage only what Git can stage), the detail's commits compared with the Git CLI, the list and its
 /// order, the Git processes of an unchanged refresh and of F5, Initialize, Open and Back, Pull latest, Stage the new
@@ -164,7 +164,13 @@ internal static class SubmoduleShots
         Pump(() => window.Controller.Changes.Comparison.Document is { Status: not ComparisonStatus.Loading } ||
                    window.Controller.View == WorkspaceView.History, 10_000);
         Pump(() => false, 300);
+        // A clean submodule opens in History (the app's rule for a clean checkout): its commits, three to push.
         count += Capture(window, directory, $"submodule-open-{suffix}");
+        // Its Changes tab: nothing to commit, the title "platform › web" and "‹ Back to platform" in the status row.
+        window.SelectView(WorkspaceView.Changes);
+        Pump(() => window.Controller.View == WorkspaceView.Changes, 5_000);
+        Pump(() => false, 300);
+        count += Capture(window, directory, $"submodule-open-changes-{suffix}");
 
         // The repository flyout: the submodules nested under their superproject, the open one current.
         var flyout = window.TitleBar.RepositoryFlyout!;
@@ -418,7 +424,7 @@ internal static class SubmoduleShots
         // ---------------------------------------------------------------- Pull latest, then Stage the new pointer
         var latest = fixture.AdvanceHandbookUpstream();
         list.SelectInList("docs/handbook");
-        Pump(() => list.Target?.Path == "docs/handbook" && list.Detail.ShowPullLatest, 5_000);
+        Pump(() => list.Target?.Path == "docs/handbook" && list.Detail.PullLatestText == "Pull latest from main", 10_000);
         Expect($"Pull latest names the branch .gitmodules gives ({list.Detail.PullLatestText})", list.Detail.PullLatestText == "Pull latest from main");
         _ = commands[SubmoduleCommands.PullLatest].ExecuteAsync();
         Pump(() => !shell.Operations.IsBusy && shell.Dialogs.Current == null, 60_000);

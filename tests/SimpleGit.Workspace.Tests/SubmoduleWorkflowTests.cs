@@ -132,8 +132,10 @@ public sealed class SubmoduleWorkflowTests
         Assert.Equal("No changes inside.", list.Detail.InsideText);
         // Never pushed: others could not check it out.
         Assert.Contains("on no remote branch", list.Detail.Warning, StringComparison.Ordinal);
-        Assert.True(list.Detail is { ShowStagePointer: true, StagePointerIsPrimary: true, ShowOpen: true, ShowCheckOutRecorded: true, ShowPullLatest: false });
+        Assert.True(list.Detail is { ShowStagePointer: true, StagePointerIsPrimary: true, ShowOpen: true, OpenIsPrimary: false, ShowCheckOutRecorded: true, ShowPullLatest: true });
         Assert.Equal("Check out the recorded " + recorded[..8], list.Detail.CheckOutRecordedText);
+        // The branch Pull latest follows comes from .gitmodules, read when a submodule's detail shows.
+        Assert.True(harness.Ui.RunUntil(() => list.Detail.PullLatestText == "Pull latest from main"));
         Assert.Null(harness.Shell.Workspace.Changes.Comparison.Request);
 
         // The same pair of commits again reads nothing; an unchanged refresh neither.
@@ -184,7 +186,7 @@ public sealed class SubmoduleWorkflowTests
         list.SelectInList("libs/web");
         Assert.True(harness.Ui.RunUntil(() => list.Detail.HasCommits && list.Detail.PullLatestText == "Pull latest from main"));
         Assert.Contains(fixture.Upstreams, list.Detail.Subtitle, StringComparison.OrdinalIgnoreCase);
-        Assert.True(list.Detail is { OpenIsPrimary: true, ShowPullLatest: true });
+        Assert.True(list.Detail is { OpenIsPrimary: true, StagePointerIsPrimary: false, ShowPullLatest: true, ShowStagePointer: true, ShowCheckOutRecorded: true, ShowOpen: true });
 
         // An unchanged refresh with the list open counts nothing again.
         var distances = list.DistanceReads;

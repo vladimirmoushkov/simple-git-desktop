@@ -132,7 +132,10 @@ public sealed class DiffView : Control
         {
             var previous = change.OldValue as ComparisonDocument;
             var next = change.NewValue as ComparisonDocument;
-            _restore = previous != null && next != null && SameFile(previous.Request, next.Request) ? Capture(previous) : null;
+            // A restore still waiting for its line carries over to the next read of the same file (F5 pressed again).
+            _restore = previous != null && next != null && SameFile(previous.Request, next.Request)
+                ? _restore is { } pending ? pending with { Scanned = 0 } : Capture(previous)
+                : null;
             if (_restore == null)
             {
                 _offsetY = _offsetX = 0;
@@ -224,7 +227,7 @@ public sealed class DiffView : Control
         var document = Document;
         _rowCount = document == null ? 0 : LayoutMode == ComparisonLayout.Unified ? document.Unified.Count : document.Before.Count;
         _extentColumns = document?.MaxColumns ?? 0;
-        ClampOffsets();
+        ClampOffsetsKeepingRestore();
     }
 
     // ----- viewport preservation (refresh of the same file) -----
@@ -277,8 +280,17 @@ public sealed class DiffView : Control
             var reached = restore.NewLine > 0 ? row.NewLine >= restore.NewLine : row.OldLine >= restore.OldLine;
             if (row.NewLine <= 0 && row.OldLine <= 0 || !reached)
                 continue;
+            var target = Math.Max(0, (index - restore.RowsBelowTop) * LineHeight + restore.Fraction);
+            if (target > MaxOffsetY && document.Status == ComparisonStatus.Loading)
+            {
+                // The line has arrived but not yet the rows below it that let the view scroll that far (the first rows
+                // are shown after 30 ms however few there are, so on a slow machine this happens): wait for more rows
+                // instead of settling at the clamped offset, the top.
+                restore.Scanned = index;
+                return;
+            }
             _restore = null;
-            _offsetY = Math.Max(0, (index - restore.RowsBelowTop) * LineHeight + restore.Fraction);
+            _offsetY = target;
             _offsetX = restore.OffsetX;
             ClampOffsets();
             RestoreSelection(document, restore);
@@ -394,6 +406,19 @@ public sealed class DiffView : Control
 
     private double MaxOffsetY => Math.Max(0, _rowCount * LineHeight - PaneHeight(ContentBounds));
     private double MaxOffsetX => Math.Max(0, ExtentWidth - CodeViewportWidth(ContentBounds));
+
+    /// <summary>
+    /// Clamps the offsets, except the vertical one while a refreshed comparison waits for its old top line and the rows
+    /// below it (<see cref="TryRestore"/>): the view keeps its place, blank below the rows read so far, rather than
+    /// showing the top of the file first.
+    /// </summary>
+    private void ClampOffsetsKeepingRestore()
+    {
+        if (_restore == null)
+            ClampOffsets();
+        else
+            _offsetX = Math.Clamp(_offsetX, 0, MaxOffsetX);
+    }
 
     private void ClampOffsets()
     {
@@ -1042,7 +1067,7 @@ public sealed class DiffView : Control
         if (extent <= paneHeight)
             return (0, 0);
         var height = Math.Max(24, track.Height * paneHeight / extent);
-        var top = (track.Height - height) * (_offsetY / Math.Max(1, MaxOffsetY));
+        var top = (track.Height - height) * Math.Clamp(_offsetY / Math.Max(1, MaxOffsetY), 0, 1);
         return (track.Y + top, height);
     }
 
@@ -1396,7 +1421,7 @@ public sealed class DiffView : Control
     {
         var size = base.ArrangeOverride(finalSize);
         _rulerKey = null;
-        ClampOffsets();
+        ClampOffsetsKeepingRestore();
         return size;
     }
 

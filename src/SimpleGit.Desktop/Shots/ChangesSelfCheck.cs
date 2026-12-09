@@ -196,6 +196,9 @@ internal static class ChangesSelfCheck
             else
                 Check("the fixture has src/app/Large.cs", false);
 
+            // ---- the same on a slow machine, made deterministic: the re-read's first rows stop short of the viewport
+            SlowRereadKeepsViewport();
+
             // ---- render-pass safety: refresh a scrolled document 200 times while its viewport restore is pending
             // (packaging saw "Visual was invalidated during the render pass" when the render pass raised ViewportChanged).
             if (changes.Selected?.Path == "src/app/Large.cs")
@@ -520,4 +523,60 @@ internal static class ChangesSelfCheck
     }
 
     private static void Pump(Func<bool> done, int timeoutMs) => ChangesShots.Pump(done, timeoutMs);
+
+    /// <summary>
+    /// A re-read of the shown file publishes its first rows after 30 ms however few there are. On a slow machine those
+    /// can hold the line that was at the top but not the rows below it that let the view scroll there: the view must
+    /// wait for more rows rather than settle at the top (CI's Linux runner saw F5 lose the viewport this way).
+    /// </summary>
+    private static void SlowRereadKeepsViewport()
+    {
+        var request = new DiffRequest(".", "slow.cs", null, DiffKind.Worktree);
+        static PatchLine Line(int n) => new($" line {n}", PatchLineKind.Context, n, n);
+        static IEnumerable<PatchLine> Patch(int count) =>
+            [new("diff --git a/slow.cs b/slow.cs", PatchLineKind.Header), new($"@@ -1,{count} +1,{count} @@", PatchLineKind.Hunk),
+             .. Enumerable.Range(1, count).Select(Line)];
+        var view = new DiffView();
+        var host = new Window { Width = 900, Height = 500, Content = view };
+        host.Show();
+        var gate = new TaskCompletionSource();
+        try
+        {
+            view.Document = ComparisonBuilder.Build(Patch(400), request: request);
+            Pump(() => false, 50);
+            view.ScrollTo(300);
+            var scrolled = view.VerticalOffset;
+
+            var reread = new ComparisonDocument(new ComparisonKey("slow", DiffKind.Worktree, "slow.cs", null, null, null, false, false, null), request);
+            var published = 0;
+            reread.Changed += _ => Dispatcher.UIThread.Post(() => { published++; view.Refresh(); });
+            async IAsyncEnumerable<PatchLine> Stream()
+            {
+                foreach (var line in Patch(401).Take(2 + 25))
+                    yield return line;
+                await Task.Delay(40).ConfigureAwait(false); // past 30 ms: the next row publishes the first 26
+                yield return Line(26);
+                await gate.Task.ConfigureAwait(false);
+                foreach (var line in Enumerable.Range(27, 401 - 26).Select(Line))
+                    yield return line;
+            }
+            view.Document = reread;
+            var build = Task.Run(() => ComparisonBuilder.BuildAsync(Stream(), reread, CancellationToken.None));
+            Pump(() => published > 0 && reread.Before.Count >= 26, 5_000);
+            Pump(() => false, 50);
+            var waiting = view.VerticalOffset;
+            gate.TrySetResult();
+            Pump(() => build.IsCompleted && reread.IsComplete, 10_000);
+            Pump(() => false, 50);
+            var restored = view.VerticalOffset;
+            Check($"a re-read whose first rows stop short of the viewport waits for more rows, then keeps the viewport (scrolled {scrolled:0}, " +
+                  $"with 26 rows {waiting:0}, complete {restored:0})",
+                scrolled > 0 && published > 0 && Math.Abs(waiting - scrolled) < 1 && Math.Abs(restored - scrolled) < 1);
+        }
+        finally
+        {
+            gate.TrySetResult();
+            host.Close();
+        }
+    }
 }

@@ -9,6 +9,10 @@ The app icon in the window, and the checkout's folder and terminal next to the r
 - **The app icon in the top-left corner**, across the title and status rows; the repository button and the path start after it. Clicking it opens the Simple Git Desktop page on GitHub. Not on macOS, where the window buttons take that corner.
 - **Open the checkout's folder and terminal** sit at the end of the sidebar column, under the repository button, instead of at the far right of the window. The path keeps its place while an operation runs: the progress, Cancel and errors now show right of the sidebar, over the comparison.
 
+### Fixed
+
+- Refreshing (F5, or returning to the window) while scrolled down in a large file's diff could jump to the top of the file on a busy machine. The diff now keeps its place until the lines it showed have been read again.
+
 ## 0.34.2 — 2026-12-09
 
 A new app icon, and steady rows in the selector lists.

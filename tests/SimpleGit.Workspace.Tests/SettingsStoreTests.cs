@@ -367,14 +367,17 @@ public sealed class SettingsStoreTests : IDisposable
         await store.FlushAsync();
 
         var holder = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
-        var release = Task.Run(async () =>
+        // A thread of its own: with the thread pool busy (tests run in parallel and the save sleeps between retries) a
+        // pool task could release the file after the save's 2 s of retries, as on a 4-core CI runner.
+        var release = new Thread(() =>
         {
-            await Task.Delay(600);
-            await holder.DisposeAsync();
-        }, TestContext.Current.CancellationToken);
+            Thread.Sleep(600);
+            holder.Dispose();
+        }) { IsBackground = true };
+        release.Start();
         store.Update(s => s.GitPath = "after");
         await store.FlushAsync();
-        await release;
+        release.Join();
 
         Assert.Null(store.Problem);
         Assert.Equal("after", new SettingsStore(new SettingsLocation(file)).Load().GitPath);

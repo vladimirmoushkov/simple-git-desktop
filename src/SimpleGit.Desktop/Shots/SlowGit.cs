@@ -3,15 +3,40 @@ using System.Diagnostics;
 namespace SimpleGit.Desktop.Shots;
 
 /// <summary>
-/// A slowed-down Git for the header self-check (<c>--selfcheck --area header</c>), with no extra files: the self-check
-/// sets <see cref="Variable"/> to "&lt;delay ms&gt;|&lt;real Git&gt;" in its own environment and points the app's Git at
-/// this executable. Each Git command Core starts then runs this executable, which waits for the delay and runs the real
-/// Git with the same arguments, relaying its standard streams and exit code. Started only by the self-check's own Git
+/// A slowed-down Git for the header and history self-checks: the self-check sets <see cref="Variable"/> to
+/// "&lt;delay ms&gt;|&lt;real Git&gt;" in its own environment and points the app's Git at <see cref="Executable"/>. On
+/// Windows that is this executable: each Git command Core starts then runs it, and it waits for the delay and runs the
+/// real Git with the same arguments, relaying its standard streams and exit code. On macOS and Linux it is a temporary
+/// shell script that does the same. Started only by the self-check's own Git
 /// commands (children inherit the variable); it never shows a window.
 /// </summary>
 internal static class SlowGit
 {
     public const string Variable = "SIMPLE_GIT_DESKTOP_SELFCHECK_SLOW_GIT";
+
+    /// <summary>
+    /// What the self-check points the app's Git at (with <see cref="Variable"/> set): this executable on Windows; on macOS
+    /// and Linux a shell script that sleeps and then runs the real Git. Starting this .NET executable for every Git command
+    /// cost a few hundred milliseconds of CPU each on the 3-core macOS runner, which starved the UI thread whose timing the
+    /// checks measure (a dialog shown after 249 ms); a sleeping shell costs nothing.
+    /// </summary>
+    public static string Executable(string self, string git, int delayMs)
+    {
+        if (OperatingSystem.IsWindows())
+            return self;
+        var script = Path.Combine(Path.GetTempPath(), $"simplegit-slowed-git-{Environment.ProcessId}.sh");
+        var seconds = (delayMs / 1000.0).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+        File.WriteAllText(script, $"#!/bin/sh\nsleep {seconds}\nexec '{git.Replace("'", "'\\''")}' \"$@\"\n");
+        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return script;
+    }
+
+    /// <summary>Deletes the script <see cref="Executable"/> wrote (nothing on Windows).</summary>
+    public static void Remove(string executable)
+    {
+        if (!OperatingSystem.IsWindows() && executable.EndsWith(".sh", StringComparison.Ordinal))
+            File.Delete(executable);
+    }
 
     /// <summary>Runs as the slowed Git when the self-check started this process for it; false otherwise.</summary>
     public static bool TryRun(string[] args, out int exitCode)

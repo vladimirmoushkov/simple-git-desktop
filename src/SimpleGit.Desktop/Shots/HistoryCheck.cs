@@ -302,11 +302,12 @@ internal static class HistoryCheck
         shell.Dialogs.Current?.Cancel();
         Pump(() => warm.IsCompleted, 10_000);
 
+        var slow = SlowGit.Executable(self!, git!, 600);
         Environment.SetEnvironmentVariable(SlowGit.Variable, $"600|{git}");
         try
         {
-            window.Controller.UseGit(self);
-            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath == self && !window.Controller.IsOpening &&
+            window.Controller.UseGit(slow);
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath == slow && !window.Controller.IsOpening &&
                        !shell.Operations.IsBusy, 120_000);
             WaitHistory(window);
             SelectTop(window);
@@ -367,9 +368,10 @@ internal static class HistoryCheck
         {
             Environment.SetEnvironmentVariable(SlowGit.Variable, null);
             window.Controller.UseGit(null);
-            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath != self && !window.Controller.IsOpening &&
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath != slow && !window.Controller.IsOpening &&
                        !shell.Operations.IsBusy, 60_000);
             WaitHistory(window);
+            SlowGit.Remove(slow);
         }
 
         static void SelectTop(MainWindow window)

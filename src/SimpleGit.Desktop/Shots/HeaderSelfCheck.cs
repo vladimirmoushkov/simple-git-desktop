@@ -342,18 +342,19 @@ internal static class HeaderSelfCheck
         Console.WriteLine($"MEASURE first open of each dialog, Git at full speed: {string.Join(", ", firstOpen)}");
 
         fixture.Git(fixture.Main, "config", "include.path", "slowed-check-missing.inc");
+        var slow = SlowGit.Executable(self!, git!, SlowGitDelayMs);
         Environment.SetEnvironmentVariable(SlowGit.Variable, $"{SlowGitDelayMs}|{git}");
         try
         {
-            window.Controller.UseGit(self);
-            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath == self && !window.Controller.IsOpening &&
+            window.Controller.UseGit(slow);
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath == slow && !window.Controller.IsOpening &&
                        window.Shell.Title.Remotes != null && !shell.Operations.IsBusy, 120_000);
             Pump(() => false, 100);
             var session = window.Controller.Session!;
             var clock = Stopwatch.StartNew();
             Task.Run(() => session.Git.ListBranchesAsync(session.Location)).GetAwaiter().GetResult();
             var slowRead = clock.Elapsed.TotalMilliseconds;
-            Check($"Git is slowed down: listing branches takes {slowRead:0} ms", session.Git.ExecutablePath == self && slowRead >= SlowGitDelayMs);
+            Check($"Git is slowed down: listing branches takes {slowRead:0} ms", session.Git.ExecutablePath == slow && slowRead >= SlowGitDelayMs);
 
             // New branch: a branch made outside the app after the cached list was read.
             fixture.Git(fixture.Main, "branch", "late/outside");
@@ -415,9 +416,10 @@ internal static class HeaderSelfCheck
                 catch (InvalidOperationException) { }
             }
             window.Controller.UseGit(null);
-            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath != self && !window.Controller.IsOpening &&
+            Pump(() => window.Controller.Session is { } open && open.Git.ExecutablePath != slow && !window.Controller.IsOpening &&
                        window.Shell.Title.Remotes != null && !shell.Operations.IsBusy, 60_000);
             Pump(() => false, 100);
+            SlowGit.Remove(slow);
         }
     }
 

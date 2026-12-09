@@ -211,6 +211,14 @@
             <Setter Property="Height" Value="20" />
             <Setter Property="CornerRadius" Value="4" />
           </Style>
+          <!-- The app icon across the title and status rows: 56 px picture, 2 px of hover surface around it -->
+          <Style Selector="^.appIcon">
+            <Setter Property="Padding" Value="2" />
+            <Setter Property="Width" Value="60" />
+            <Setter Property="Height" Value="60" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="CornerRadius" Value="8" />
+          </Style>
           <!-- A quiet text button after a status-row notice ("Undo"): accent text, no fill until hovered -->
           <Style Selector="^.notice">
             <Setter Property="Foreground" Value="{DynamicResource SgChromeAccent}" />

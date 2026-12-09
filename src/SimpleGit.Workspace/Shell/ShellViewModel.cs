@@ -201,6 +201,8 @@ public sealed class ShellViewModel : ObservableObject
         // No Git found: the Welcome view's notice (GitMissing) offers the download page and another look.
         Commands[WorkspaceCommands.GetGit].SetHandler(_ => Platform.Shell.OpenUriAsync(GitRequirement.DownloadPage(OsInfo.Current)));
         Commands[WorkspaceCommands.CheckGit].SetHandler(_ => Workspace.Prepare());
+        // The app icon in the window's top-left corner: the project's page on GitHub.
+        Commands[WorkspaceCommands.OpenProjectPage].SetHandler(_ => Platform.Shell.OpenUriAsync(UpdateCheck.ProjectPage));
         Commands[WorkspaceCommands.OpenFolder].SetHandler(
             _ => Platform.Shell.OpenFolderAsync(Workspace.Session!.CheckoutPath));
         Commands[WorkspaceCommands.OpenTerminal].SetHandler(

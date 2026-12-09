@@ -15,6 +15,7 @@ public static class WorkspaceCommands
     public const string DismissError = "workspace.dismissError";
     public const string GetGit = "workspace.getGit";
     public const string CheckGit = "workspace.checkGit";
+    public const string OpenProjectPage = "workspace.openProjectPage";
 
     public static void Register(CommandRegistry registry)
     {
@@ -32,5 +33,6 @@ public static class WorkspaceCommands
         registry.Register(DismissError, "Dismiss", "Dismiss the error", icon: "IconClose");
         registry.Register(GetGit, "Get Git…", "Open the Git download page at git-scm.com in the browser");
         registry.Register(CheckGit, "Check again", "Look for Git again, for example after installing it");
+        registry.Register(OpenProjectPage, "Simple Git Desktop on GitHub", "Open the Simple Git Desktop page on GitHub in the browser");
     }
 }

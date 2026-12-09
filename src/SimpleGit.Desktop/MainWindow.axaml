@@ -3,6 +3,7 @@
         xmlns:views="using:SimpleGit.Desktop.Views"
         xmlns:dialogs="using:SimpleGit.Desktop.Views.Dialogs"
         xmlns:shell="using:SimpleGit.Workspace.Shell"
+        xmlns:input="using:SimpleGit.Desktop.Input"
         x:Class="SimpleGit.Desktop.MainWindow"
         x:DataType="shell:ShellViewModel"
         Title="Simple Git Desktop"
@@ -23,6 +24,14 @@
     <Border Name="ChromeBand" Grid.ColumnSpan="3" Grid.RowSpan="2" Background="{DynamicResource SgChromeBg}" />
     <views:TitleBar Name="TitleBar" Grid.ColumnSpan="3" />
     <views:StatusBar Name="StatusBar" Grid.Row="1" Grid.ColumnSpan="3" DataContext="{Binding Status}" />
+    <!-- The app icon across the title and status rows (68 px), left of the repository chip and the path, which start
+         after it. A quiet chrome button: it opens the project's page on GitHub. Hidden on macOS, whose traffic lights
+         take that corner (WindowChromeAdapter). -->
+    <Button Name="AppIconButton" Grid.RowSpan="2" Classes="chrome appIcon" Margin="6,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center"
+            input:CommandBinder.Command="workspace.openProjectPage">
+      <Image Width="56" Height="56" Source="avares://SimpleGit.Desktop/Assets/SimpleGitDesktop.png"
+             RenderOptions.BitmapInterpolationMode="HighQuality" />
+    </Button>
     <!-- A stopped cherry-pick: an amber band across the window, under the status row -->
     <views:CherryPickBannerView Name="CherryPickBanner" Grid.Row="2" Grid.ColumnSpan="3" DataContext="{Binding CherryPick}" />
 

@@ -79,12 +79,12 @@ public sealed partial class MainWindow : Window, ICommandHost
         Shell.Workspace.PropertyChanged += OnWorkspaceChanged;
         KeyboardShortcuts.Attach(this, Shell.Commands, Shell.Dialogs);
         AttachDesktopCommands();
-        WindowChromeAdapter.Apply(this, TitleBar.ChromeParts(ChromeBand));
+        WindowChromeAdapter.Apply(this, TitleBar.ChromeParts(ChromeBand) with { AppIcon = AppIconButton, StatusLeading = StatusBar.Location });
         RestoreLayout(settingsLoaded.IsCompleted ? settings.Current : null);
         Root.ColumnDefinitions[0].PropertyChanged += (_, e) =>
         {
             if (e.Property == ColumnDefinition.WidthProperty)
-                TitleBar.SidebarWidth = Root.ColumnDefinitions[0].Width.Value;
+                TitleBar.SidebarWidth = StatusBar.SidebarWidth = Root.ColumnDefinitions[0].Width.Value;
         };
         PropertyChanged += (_, e) =>
         {
@@ -303,7 +303,7 @@ public sealed partial class MainWindow : Window, ICommandHost
         {
             var clamped = Math.Clamp(width, 258, 540);
             Root.ColumnDefinitions[0].Width = new GridLength(clamped);
-            TitleBar.SidebarWidth = clamped;
+            TitleBar.SidebarWidth = StatusBar.SidebarWidth = clamped;
         }
         if (settings?.Window is not { } placement || placement.Width < MinWidth || placement.Height < MinHeight)
             return;

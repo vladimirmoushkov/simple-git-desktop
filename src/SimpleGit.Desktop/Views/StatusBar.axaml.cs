@@ -10,4 +10,12 @@ public sealed partial class StatusBar : UserControl
     {
         InitializeComponent();
     }
+
+    /// <summary>Width of the location column (the path, the folder and the terminal): follows the sidebar, like the
+    /// repository chip above it.</summary>
+    public double SidebarWidth
+    {
+        get => Live.ColumnDefinitions[0].Width.Value;
+        set => Live.ColumnDefinitions[0].Width = new GridLength(value);
+    }
 }

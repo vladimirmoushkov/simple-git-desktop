@@ -6,21 +6,23 @@
              x:Class="SimpleGit.Desktop.Views.StatusBar"
              x:DataType="shell:StatusViewModel"
              Height="24">
-  <!-- Status, 24 px, level 1: idle path, busy (after 150 ms) or error until dismissed. Owner: shell. -->
-  <DockPanel Margin="12,0,6,4">
-    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
-      <Button Name="OpenFolderButton" Classes="chrome icon status" input:CommandBinder.Command="workspace.openFolder">
-        <sg:Icon Data="{StaticResource IconFolderOpen}" Size="14" />
-      </Button>
-      <Button Name="OpenTerminalButton" Classes="chrome icon status" input:CommandBinder.Command="workspace.openTerminal">
-        <sg:Icon Data="{StaticResource IconTerminal}" Size="14" />
-      </Button>
-    </StackPanel>
+  <!-- Status, 24 px, level 1. Owner: shell. One polite live region: assistive technology hears the busy text, errors
+       and notices. Column 0 follows the sidebar (SidebarWidth): the location, the path or a notice, with the checkout's
+       folder and terminal at its end under the repository chip. Column 1, over the comparison: the activity, busy
+       (after 150 ms) or an error until dismissed. -->
+  <Grid Name="Live" ColumnDefinitions="382,*" AutomationProperties.LiveSetting="Polite" AutomationProperties.Name="{Binding Announcement}">
+    <DockPanel Name="Location" Margin="76,0,7,4">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" Margin="8,0,0,0">
+        <Button Name="OpenFolderButton" Classes="chrome icon status" input:CommandBinder.Command="workspace.openFolder">
+          <sg:Icon Data="{StaticResource IconFolderOpen}" Size="14" />
+        </Button>
+        <Button Name="OpenTerminalButton" Classes="chrome icon status" input:CommandBinder.Command="workspace.openTerminal">
+          <sg:Icon Data="{StaticResource IconTerminal}" Size="14" />
+        </Button>
+      </StackPanel>
 
-    <!-- One polite live region: assistive technology hears the busy text, errors and notices. -->
-    <Panel Name="Live" AutomationProperties.LiveSetting="Polite" AutomationProperties.Name="{Binding Announcement}">
-      <!-- Idle: the path or a notice; a notice may end with up to two quiet buttons ("Undo"), right after its text -->
-      <Grid Name="Idle" IsVisible="{Binding IsIdle}" ColumnDefinitions="*,Auto,Auto" HorizontalAlignment="Left" VerticalAlignment="Center">
+      <!-- The path or a notice, also while busy or showing an error; a notice may end with up to two quiet buttons ("Undo"), right after its text -->
+      <Grid Name="Idle" ColumnDefinitions="*,Auto,Auto" HorizontalAlignment="Left" VerticalAlignment="Center">
         <TextBlock Name="IdleText" Text="{Binding IdleText}" FontSize="12"
                    Foreground="{DynamicResource SgChromeMuted}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                    ToolTip.Tip="{Binding IdleText}" />
@@ -45,7 +47,9 @@
           </StackPanel>
         </Button>
       </Grid>
+    </DockPanel>
 
+    <Panel Grid.Column="1" Margin="12,0,6,4">
       <!-- Busy: spinner, operation, determinate bar where Git reports progress, Cancel -->
       <StackPanel Name="Busy" IsVisible="{Binding IsBusy}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <Arc Classes="spinner" sg:Spinner.IsSpinning="{Binding IsBusy}" Width="12" Height="12" StartAngle="0" SweepAngle="270" Stroke="{DynamicResource SgChromeAccent}"
@@ -74,5 +78,5 @@
         </Button>
       </StackPanel>
     </Panel>
-  </DockPanel>
+  </Grid>
 </UserControl>

@@ -52,6 +52,9 @@ public sealed class UpdateCheck : IDisposable
 {
     public const string ProjectSlug = "vladimirmoushkov/simple-git-desktop";
 
+    /// <summary>The project's home on GitHub: the app icon in the window's top-left corner opens it.</summary>
+    public static readonly Uri ProjectPage = new($"https://github.com/{ProjectSlug}");
+
     /// <summary>GitHub's latest published release (drafts and pre-releases are never "latest").</summary>
     public static readonly Uri LatestRelease = new($"https://api.github.com/repos/{ProjectSlug}/releases/latest");
 

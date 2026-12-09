@@ -11,7 +11,7 @@
     <Border Name="DragRegion" Grid.ColumnSpan="3" Background="Transparent" />
 
     <!-- Repository chip spans the sidebar -->
-    <Button Name="RepositoryChip" Classes="chip" Margin="8,0,7,0" VerticalAlignment="Center" HorizontalAlignment="Stretch"
+    <Button Name="RepositoryChip" Classes="chip" Margin="72,0,7,0" VerticalAlignment="Center" HorizontalAlignment="Stretch"
             ToolTip.Tip="{Binding RepositoryTooltip}" AutomationProperties.Name="Repository"
             AutomationProperties.HelpText="{Binding RepositoryText}" IsEnabled="{Binding CanSwitch}">
       <Grid ColumnDefinitions="Auto,Auto,*,Auto">

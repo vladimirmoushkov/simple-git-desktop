@@ -14,8 +14,10 @@ namespace SimpleGit.Desktop.Platform;
 /// <param name="DragRegion">The empty area between the branch chip and the sync button; never narrower than 32 px.</param>
 /// <param name="CaptionButtons">The panel holding minimize, maximize and close (hidden where the OS draws them).</param>
 /// <param name="LeadingElement">The first title element (the repository chip); inset after the macOS traffic lights.</param>
+/// <param name="AppIcon">The app icon across the title and status rows; hidden where the traffic lights take its corner.</param>
+/// <param name="StatusLeading">The status row's first element (the path); without the app icon it starts under the chip.</param>
 public sealed record ChromeParts(Control TitleBar, Control DragRegion, Control? CaptionButtons, Button? Minimize, Button? Maximize,
-    Button? Close, Control LeadingElement);
+    Button? Close, Control LeadingElement, Control? AppIcon = null, Control? StatusLeading = null);
 
 /// <summary>
 /// Window chrome per OS (docs/DESIGN.md, "Title"):
@@ -56,6 +58,13 @@ public static class WindowChromeAdapter
                 parts.CaptionButtons.IsVisible = false;
             var margin = parts.LeadingElement.Margin;
             parts.LeadingElement.Margin = new Thickness(chrome.LeadingInset, margin.Top, margin.Right, margin.Bottom);
+            // The traffic lights sit where the app icon would (a Mac window shows no app icon; the Dock does), so the
+            // icon goes and the path keeps its place under the repository chip.
+            if (parts.AppIcon != null)
+                parts.AppIcon.IsVisible = false;
+            if (parts.StatusLeading is { } status)
+                status.Margin = new Thickness(chrome.LeadingInset + status.Margin.Left - margin.Left, status.Margin.Top,
+                    status.Margin.Right, status.Margin.Bottom);
             MarkTitleBar(parts);
             // Unverified (no Mac available): whether the title-bar role already gives the system double-click (zoom or
             // minimize per the user's Dock setting). This handler covers the common "zoom" setting if it does not.

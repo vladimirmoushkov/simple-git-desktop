@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
@@ -651,6 +652,16 @@ internal static class HeaderSelfCheck
         Check("with nothing open focus starts on the Welcome view's first action", Focused(welcome) is Button { Name: "AddExistingButton" } button &&
             NoRing(button));
         Check("with Git found the Welcome view shows no Git notice", !welcome.Controller.GitMissing && !welcome.Welcome.GitMissingNotice.IsVisible);
+        // The app icon opens the project's page; it sits left of the repository chip and the path (hidden on macOS,
+        // where the traffic lights take that corner).
+        var icon = welcome.AppIconButton;
+        var iconRight = icon.TranslatePoint(new Point(icon.Bounds.Width, 0), welcome)?.X ?? double.MaxValue;
+        var chipLeft = welcome.TitleBar.RepositoryChip.TranslatePoint(default, welcome)?.X ?? 0;
+        var pathLeft = welcome.StatusBar.IdleText.TranslatePoint(default, welcome)?.X ?? 0;
+        Check($"the app icon opens the project's page on GitHub, left of the repository chip and the path (icon ends at {iconRight:0}, chip {chipLeft:0}, path {pathLeft:0})",
+            UpdateCheck.ProjectPage.AbsoluteUri == $"https://github.com/{UpdateCheck.ProjectSlug}" &&
+            AutomationProperties.GetName(icon) == welcome.Shell.Commands[WorkspaceCommands.OpenProjectPage].Label && icon.Command != null &&
+            (OperatingSystem.IsMacOS() ? !icon.IsVisible : icon.IsEffectivelyVisible && icon.IsEffectivelyEnabled && iconRight <= chipLeft && iconRight <= pathLeft));
         welcome.Close();
         Pump(() => false, 50);
 

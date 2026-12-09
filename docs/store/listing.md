@@ -34,7 +34,7 @@ https://git-scm.com/downloads/win. Without it, the app says so on its first scre
 The app collects no data and has no account or server: it reaches the network only through the Git commands you run.
 It is open source under the Apache License 2.0.
 
-## What's new in this version (0.34.0)
+## What's new in this version (0.34.1)
 
 - Now in the Microsoft Store, which installs and updates it.
 - Cherry-pick commits from another branch's history; each copy records where it came from.

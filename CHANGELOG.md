@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.34.1 — 2026-12-09
+
+Fixes the macOS app, which did not start. Windows and Linux are unchanged apart from the version number.
+
+### Fixed
+
+- macOS: the app stopped at once with "You must install .NET to run this application" (0.33.0 and 0.34.0; their Mac downloads were removed). The .NET launcher looked for its runtime libraries in `Contents/Resources/app`, where the bundle keeps the program's files; they are now linked there from `Contents/MacOS`. Found by the release smoke test, the first start of the packaged app on a Mac.
+
+### Known issues
+
+As for 0.34.0 (below).
+
 ## 0.34.0 — 2026-12-09
 
 Cherry-pick with the commit's origin recorded by default, submodules as sub-repositories, a much faster refresh on large repositories with submodules, a "Speed up Git" switch for Git's own file monitor and untracked cache, an update check, and a Microsoft Store package for Windows.

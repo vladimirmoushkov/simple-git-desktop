@@ -189,6 +189,36 @@ test), and nothing written to the install folder (code read). Not covered: the k
 banned APIs and debug builds of DLLs: the packages are Release builds) and its launch-and-close timing on a clean
 machine.
 
+## Published release (0.34.0)
+
+The files on the GitHub release `v0.34.0`, built by `packaging/build.ps1` from commit `0dd4d7b` (the tag) on Windows 11
+with Docker. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun composite. The Files column counts the files and links each package holds or installs.
+
+| File | Size | Files | SHA-256 |
+| --- | ---: | ---: | --- |
+| `SimpleGitDesktop-0.34.0-win-x64.msi` | 55.2 MB | 238 | `b8197dc996a46b7a86d69090287f46924caa5dcc59e9948b418dc78bf8677500` |
+| `SimpleGitDesktop-0.34.0-win-x64.zip` | 68.4 MB | 238 | `e219fef05eb84e3c747ff9699770ea2d8701e28015b5271620552eac52e662f0` |
+| `SimpleGitDesktop-0.34.0-osx-arm64.dmg` | 60.8 MB | 455 | `85b1bfca0c79e88b28d71dd060133f62ac28b44911f372fd4fe041f9d362a11b` |
+| `SimpleGitDesktop-0.34.0-osx-arm64.zip` | 60.5 MB | 453 | `933a954208ac4e15df37688e6a062deb7703a68260264f1249e075741daefd28` |
+| `SimpleGitDesktop-0.34.0-linux-x64.tar.gz` | 66.6 MB | 248 | `b4542a60de90bd18a307ca470f77645b86025f7d295b5019f3c9eb2e54bfeffd` |
+| `simple-git-desktop_0.34.0_amd64.deb` | 58.2 MB | 249 | `6a79bdd230173c56f9f9e3279be08587a3b07d05e0e12410911a40b074ef67e7` |
+| `simple-git-desktop-0.34.0-1.x86_64.rpm` | 58.3 MB | 252 | `06b03ef45d8b1879ed5ec7b1ab0ace614719a00062c0bab1fb62e1e2236347d9` |
+| `simple-git-desktop-0.34.0-1-x86_64.pkg.tar.zst` | 51.6 MB | 252 | `15c379197fa5c241be3185e148eab087144565922521f6124f618d50430916bd` |
+
+The Microsoft Store package `SimpleGitDesktop-0.34.0-win-x64.msix` (70.9 MB: the zip's 238 files and 40 Store
+files; SHA-256 `2148e3552259c2319726c266dd85c86b22da2fc306854f9bde8bdf16f1a5ce2a`) was built in the same run for
+Partner Center. It is not on the GitHub release: it is unsigned until the Store signs it, so it would not install from
+there.
+
+Before the release, CI passed on Windows x64, Linux x64 and macOS on Apple silicon (macOS 15) with Git 2.56.1 (run
+48249620122 on `0dd4d7b`): the build, both test suites and `--selfcheck --area all`. It was the first run of the app on
+a Mac.
+
+The release smoke test then started the packaged app on a Mac for the first time: the macOS zip and DMG stopped at
+once ("You must install .NET to run this application"), as those of 0.33.0 had. Both were removed from the release
+and from `v0.33.0`; 0.34.1 fixes the bundle (`packaging/macos/sign-and-zip.sh`). Windows and all four Linux packages
+passed the smoke test.
+
 ## Published release (0.33.0)
 
 The files on the GitHub release `v0.33.0`, built by `packaging/build.ps1` from commit `2b3718e` (the tag) on Windows 11

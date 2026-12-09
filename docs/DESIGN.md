@@ -151,6 +151,10 @@ Opens under the chip, left edges aligned, at least 320 px and at most 480 px wid
 
 Destructive actions are never the default and always confirm with the exact target named.
 
+Row actions appear on hover, on the highlighted row and with keyboard focus, and they never change a row's height: a
+row's text is at least as tall as the 22 px action buttons, so one-line rows are 35 px and two-line rows 46 px whether
+their actions show or not. The header self-check walks the highlight through each flyout and checks every row's height.
+
 ## Reference renders
 
 `design/lab` renders a static mock of the main window with the real theme files, in light and dark, for Changes, History, an open selector flyout, the busy and error status rows with the sync menu, the welcome state, a dialog and the expanded commit editor. `MainMock.axaml` is the reference for spacing and for which style class each element uses. Run `dotnet run --project design/lab -c Release -- design/lab/shots`.

@@ -53,7 +53,9 @@
         <ListBox.ItemTemplate>
           <DataTemplate x:DataType="sel:SelectorItem">
             <Grid Classes="selector-row" ColumnDefinitions="*,Auto" ToolTip.Tip="{Binding Tooltip}" Classes.nested="{Binding IsNested}">
-              <StackPanel Spacing="2">
+              <!-- At least as tall as the row actions (22 px buttons), which appear on hover and highlight: a one-line row
+                   then keeps its height when they appear, and the rows below it stay where they are. -->
+              <StackPanel Spacing="2" MinHeight="22" VerticalAlignment="Center">
                 <!-- Title, detail and tags share the width the row actions leave: the longest text trims first, so a
                      long name never runs under the actions when they appear on hover. -->
                 <sg:ShrinkPanel Spacing="8" MinItemWidth="48" HorizontalAlignment="Left">

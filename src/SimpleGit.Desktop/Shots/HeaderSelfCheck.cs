@@ -574,6 +574,34 @@ internal static class HeaderSelfCheck
             Check($"the {name} flyout opens on the current item{(firstIsCurrent ? " (the first row)" : "")}",
                 highlighted is { IsCurrent: true } && rows != null && ReferenceEquals(rows.SelectedItem, highlighted) &&
                 rows.ContainerFromItem(highlighted) is Control { IsEffectivelyVisible: true });
+
+            // Rows keep their height while the highlight moves. The highlighted row shows its actions (22 px buttons),
+            // which made a one-line row taller than at rest, so the rows below it jumped as the highlight passed.
+            var heights = new Dictionary<object, SortedSet<double>>(ReferenceEqualityComparer.Instance);
+            void Measure()
+            {
+                foreach (var container in rows?.GetRealizedContainers().OfType<ListBoxItem>() ?? [])
+                {
+                    if (container.DataContext is not { } item)
+                        continue;
+                    if (!heights.TryGetValue(item, out var seen))
+                        heights[item] = seen = [];
+                    seen.Add(Math.Round(container.Bounds.Height, 1));
+                }
+            }
+            Measure();
+            Console.WriteLine($"MEASURE {name} rows at rest: " + string.Join(", ", heights.Select(pair =>
+                $"{(pair.Key as SelectorItem)?.Title}{((pair.Key as SelectorItem)?.HasTags == true ? " [" + string.Join("|", ((SelectorItem)pair.Key).Tags) + "]" : "")}{((pair.Key as SelectorItem)?.HasSubtitle == true ? " +line2" : "")} {pair.Value.Min}")));
+            for (var step = 0; step < Math.Min(selector.VisibleItems.Count, 8); step++)
+            {
+                Press(window, Key.Down);
+                Pump(() => false, 60);
+                Measure();
+            }
+            var changed = heights.Where(pair => pair.Value.Count > 1)
+                .Select(pair => $"{(pair.Key as SelectorItem)?.Title} {string.Join("/", pair.Value)} px").ToList();
+            Check($"the {name} flyout's rows keep their height while the highlight moves ({heights.Count} rows" +
+                  $"{(changed.Count > 0 ? "; changed: " + string.Join(", ", changed) : "")})", rows != null && heights.Count > 1 && changed.Count == 0);
             Press(window, Key.Escape);
             Pump(() => !selector.IsOpen, 2_000);
         }

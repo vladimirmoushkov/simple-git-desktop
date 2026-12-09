@@ -5,8 +5,8 @@
 //
 // - Square44x44Logo.targetsize-N.png and its _altform-unplated twin: the N px frame of
 //   src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico, byte for byte, so the taskbar and Start show the exe's icon.
-// - Every other asset is rendered from the SVG master of the size band its icon falls in (initials up to 24 px,
-//   compact graph up to 55 px, full graph from 56 px) on a transparent canvas. The bands of design/icon/README.md
+// - Every other asset is rendered from the SVG master of the size band its icon falls in (small up to 24 px,
+//   medium up to 55 px, large from 56 px) on a transparent canvas. The bands of design/icon/README.md
 //   leave 25-27 and 49-63 px open; no asset here is in the first gap, and the second is split at its middle.
 // - Tiles (Square150x150Logo, Wide310x150Logo) hold the icon at two thirds of the tile height, centred; the tile's
 //   own background stays transparent (the manifest's BackgroundColor), because the icon brings its own.
@@ -79,7 +79,6 @@ static int Round(double value) => (int)Math.Round(value, MidpointRounding.AwayFr
 // The master for an icon drawn at `size` px (design/icon/README.md).
 string Master(int size) => Path.Combine(icon, size switch
 {
-    <= 16 => "SimpleGitDesktop-small-16.svg",
     <= 24 => "SimpleGitDesktop-small.svg",
     <= 55 => "SimpleGitDesktop-medium.svg",
     _ => "SimpleGitDesktop-large.svg",

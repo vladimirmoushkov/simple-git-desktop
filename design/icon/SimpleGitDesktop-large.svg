@@ -1,47 +1,25 @@
 <?xml version='1.0' encoding='utf-8'?>
-<svg viewBox="0 0 256 256" role="img" xmlns="http://www.w3.org/2000/svg">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img">
   <title>Simple Git Desktop</title>
-  <desc>A coral S, a complete amber G and a blue D built into a Git graph. The D stem is the main branch.</desc>
+  <desc>Four commits on a pale blue main line and a coral branch that splits and merges.</desc>
   <defs>
     <linearGradient id="tile" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0" stop-color="#323F85" />
-      <stop offset="0.5" stop-color="#222D5B" />
-      <stop offset="1" stop-color="#141C37" />
+      <stop offset="0" stop-color="#253550" />
+      <stop offset="0.54" stop-color="#1B2940" />
+      <stop offset="1" stop-color="#111C2E" />
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#tile)" stroke="#8297ED" stroke-opacity="0.48" stroke-width="2" />
-  <g transform="translate(2 0)">
-    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M118 36 H142 C181 36 218 52 218 80 V176 C218 202 181 220 142 220 H118 Z" stroke="#ABC0FF" stroke-width="14.5" />
-      <path d="M118 36 H100 Q84 36 73 46 L49 68 Q39 77 39 84 V172 Q39 182 49 191 L73 212 Q84 220 100 220 H118" stroke="#FFB56F" stroke-width="14.5" />
-      <path d="M118 128 H180 Q192 128 192 140 V172 Q192 188 175 197 L145 213 Q133 220 118 220" stroke="#FFB56F" stroke-width="14.5" />
-      <path d="M118 36 L91 61 Q77 73 77 84 V93 Q77 103 88 113 L102 124 Q110 128 118 128 Q126 128 134 132 L148 143 Q159 153 159 163 V172 Q159 183 145 195 L118 220" stroke="#FA7D96" stroke-width="13.5" />
-    </g>
-    <circle cx="118" cy="36" r="10" fill="#D1DDFF" />
-    <circle cx="118" cy="36" r="2.8" fill="#4E4475" />
-    <circle cx="118" cy="84" r="8" fill="#D1DDFF" />
-    <circle cx="118" cy="84" r="2.3" fill="#4E4475" />
-    <circle cx="118" cy="128" r="10" fill="#D1DDFF" />
-    <circle cx="118" cy="128" r="2.8" fill="#4E4475" />
-    <circle cx="118" cy="172" r="8" fill="#D1DDFF" />
-    <circle cx="118" cy="172" r="2.3" fill="#4E4475" />
-    <circle cx="118" cy="220" r="10" fill="#D1DDFF" />
-    <circle cx="118" cy="220" r="2.8" fill="#4E4475" />
-    <circle cx="39" cy="84" r="8" fill="#FFD6AE" />
-    <circle cx="39" cy="84" r="2.3" fill="#4E4475" />
-    <circle cx="39" cy="172" r="8" fill="#FFD6AE" />
-    <circle cx="39" cy="172" r="2.3" fill="#4E4475" />
-    <circle cx="192" cy="172" r="8" fill="#FFD6AE" />
-    <circle cx="192" cy="172" r="2.3" fill="#4E4475" />
-    <circle cx="77" cy="84" r="8" fill="#FFABC0" />
-    <circle cx="77" cy="84" r="2.3" fill="#4E4475" />
-    <circle cx="159" cy="172" r="8" fill="#FFABC0" />
-    <circle cx="159" cy="172" r="2.3" fill="#4E4475" />
-    <circle cx="218" cy="84" r="8" fill="#D1DDFF" />
-    <circle cx="218" cy="84" r="2.3" fill="#4E4475" />
-    <circle cx="218" cy="172" r="8" fill="#D1DDFF" />
-    <circle cx="218" cy="172" r="2.3" fill="#4E4475" />
-    <circle cx="189" cy="131" r="8.1" fill="#FFD6AE" />
-    <circle cx="189" cy="131" r="2.5" fill="#4E4475" />
+  <rect x="8" y="8" width="240" height="240" rx="53" fill="url(#tile)" stroke="#627CA8" stroke-width="2" stroke-opacity=".53" />
+  <g fill="none" stroke-width="17.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M82 56 H107 Q118 56 126 64 L165 103 Q174 112 174 123 V133 Q174 144 165 153 L126 192 Q118 200 107 200 H82" stroke="#ECA5A1" />
+    <path d="M82 56 V200" stroke="#A8C6F1" />
   </g>
+  <circle cx="82" cy="56" r="13.2" fill="#D3E5FF" />
+  <circle cx="82" cy="56" r="4.15" fill="#26364F" />
+  <circle cx="82" cy="128" r="13.2" fill="#D3E5FF" />
+  <circle cx="82" cy="128" r="4.15" fill="#26364F" />
+  <circle cx="174" cy="128" r="13.2" fill="#FFCDC2" />
+  <circle cx="174" cy="128" r="4.15" fill="#26364F" />
+  <circle cx="82" cy="200" r="13.2" fill="#D3E5FF" />
+  <circle cx="82" cy="200" r="4.15" fill="#26364F" />
 </svg>

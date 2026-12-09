@@ -13,8 +13,8 @@
   so keep them flat: solid fills, the icon, no gradients, no thin detail.
 
   Colours come from design/palette.json (light theme). The icon comes from src/SimpleGit.Desktop/Assets/
-  SimpleGitDesktop.ico, using the frame made for each size: the 40 px compact graph in the banner and the 96 px full
-  graph in the dialog, drawn 1:1. Change the layout values below and run the script again; it rewrites the two files next to
+  SimpleGitDesktop.ico, using the frame made for each size: the 40 px frame in the banner and the 96 px frame in the
+  dialog, drawn 1:1. Change the layout values below and run the script again; it rewrites the two files next to
   it, and with -Preview it also renders mock wizard pages at 100, 150 and 200 % (bitmaps stretched with nearest
   neighbour, as StretchBlt does) so the art can be checked against where WixUI puts its text.
 

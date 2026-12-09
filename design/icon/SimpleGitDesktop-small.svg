@@ -1,56 +1,21 @@
 <?xml version='1.0' encoding='utf-8'?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img">
   <title>Simple Git Desktop</title>
-  <desc>S, G and D initials stacked beside a vertical commit line.</desc>
-  <rect x="0.3125" y="0.3125" width="19.375" height="19.375" rx="4.375" fill="#212B56" stroke="#5868A2" stroke-width="0.4375" />
-  <g shape-rendering="crispEdges">
-    <rect x="5" y="3" width="1" height="13" fill="#7182B6" />
-    <rect x="6" y="3" width="3" height="1" fill="#586CA4" />
-    <rect x="5" y="3" width="1" height="1" fill="#FA7D96" />
-    <rect x="10" y="2" width="1" height="1" fill="#FA7D96" />
-    <rect x="11" y="2" width="1" height="1" fill="#FA7D96" />
-    <rect x="12" y="2" width="1" height="1" fill="#FA7D96" />
-    <rect x="13" y="2" width="1" height="1" fill="#FA7D96" />
-    <rect x="9" y="3" width="1" height="1" fill="#FA7D96" />
-    <rect x="10" y="4" width="1" height="1" fill="#FA7D96" />
-    <rect x="11" y="4" width="1" height="1" fill="#FA7D96" />
-    <rect x="12" y="4" width="1" height="1" fill="#FA7D96" />
-    <rect x="13" y="5" width="1" height="1" fill="#FA7D96" />
-    <rect x="9" y="6" width="1" height="1" fill="#FA7D96" />
-    <rect x="10" y="6" width="1" height="1" fill="#FA7D96" />
-    <rect x="11" y="6" width="1" height="1" fill="#FA7D96" />
-    <rect x="12" y="6" width="1" height="1" fill="#FA7D96" />
-    <rect x="6" y="9" width="3" height="1" fill="#586CA4" />
-    <rect x="5" y="9" width="1" height="1" fill="#FFB56F" />
-    <rect x="10" y="8" width="1" height="1" fill="#FFB56F" />
-    <rect x="11" y="8" width="1" height="1" fill="#FFB56F" />
-    <rect x="12" y="8" width="1" height="1" fill="#FFB56F" />
-    <rect x="13" y="8" width="1" height="1" fill="#FFB56F" />
-    <rect x="9" y="9" width="1" height="1" fill="#FFB56F" />
-    <rect x="9" y="10" width="1" height="1" fill="#FFB56F" />
-    <rect x="12" y="10" width="1" height="1" fill="#FFB56F" />
-    <rect x="13" y="10" width="1" height="1" fill="#FFB56F" />
-    <rect x="9" y="11" width="1" height="1" fill="#FFB56F" />
-    <rect x="13" y="11" width="1" height="1" fill="#FFB56F" />
-    <rect x="10" y="12" width="1" height="1" fill="#FFB56F" />
-    <rect x="11" y="12" width="1" height="1" fill="#FFB56F" />
-    <rect x="12" y="12" width="1" height="1" fill="#FFB56F" />
-    <rect x="13" y="12" width="1" height="1" fill="#FFB56F" />
-    <rect x="6" y="15" width="3" height="1" fill="#586CA4" />
-    <rect x="5" y="15" width="1" height="1" fill="#ABC0FF" />
-    <rect x="9" y="14" width="1" height="1" fill="#ABC0FF" />
-    <rect x="10" y="14" width="1" height="1" fill="#ABC0FF" />
-    <rect x="11" y="14" width="1" height="1" fill="#ABC0FF" />
-    <rect x="12" y="14" width="1" height="1" fill="#ABC0FF" />
-    <rect x="9" y="15" width="1" height="1" fill="#ABC0FF" />
-    <rect x="13" y="15" width="1" height="1" fill="#ABC0FF" />
-    <rect x="9" y="16" width="1" height="1" fill="#ABC0FF" />
-    <rect x="13" y="16" width="1" height="1" fill="#ABC0FF" />
-    <rect x="9" y="17" width="1" height="1" fill="#ABC0FF" />
-    <rect x="13" y="17" width="1" height="1" fill="#ABC0FF" />
-    <rect x="9" y="18" width="1" height="1" fill="#ABC0FF" />
-    <rect x="10" y="18" width="1" height="1" fill="#ABC0FF" />
-    <rect x="11" y="18" width="1" height="1" fill="#ABC0FF" />
-    <rect x="12" y="18" width="1" height="1" fill="#ABC0FF" />
+  <desc>Four commits on a pale blue main line and a coral branch that splits and merges.</desc>
+  <defs>
+    <linearGradient id="tile" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0" stop-color="#253550" />
+      <stop offset="0.54" stop-color="#1B2940" />
+      <stop offset="1" stop-color="#111C2E" />
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="53" fill="url(#tile)" stroke="#627CA8" stroke-width="2" stroke-opacity=".53" />
+  <g fill="none" stroke-width="18.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M82 56 H107 Q118 56 126 64 L165 103 Q174 112 174 123 V133 Q174 144 165 153 L126 192 Q118 200 107 200 H82" stroke="#ECA5A1" />
+    <path d="M82 56 V200" stroke="#A8C6F1" />
   </g>
+  <circle cx="82" cy="56" r="15.0" fill="#D3E5FF" />
+  <circle cx="82" cy="128" r="15.0" fill="#D3E5FF" />
+  <circle cx="174" cy="128" r="15.0" fill="#FFCDC2" />
+  <circle cx="82" cy="200" r="15.0" fill="#D3E5FF" />
 </svg>

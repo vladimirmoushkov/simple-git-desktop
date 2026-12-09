@@ -467,6 +467,7 @@ public sealed class SubmodulesWorkflow : ObservableObject
         _counting.Clear();
         _detailRead.Cancel();
         _declarationsRead.Cancel();
+        _declarationsReading = null;
         _checkout = null;
         _entries = [];
         _row = null;
@@ -581,6 +582,10 @@ public sealed class SubmodulesWorkflow : ObservableObject
     {
         if (_owner.Session is not { Location.WorktreePath: { } worktree } session)
             return;
+        // One read at a time for the checkout: every detail shown asks, the first read answers them all.
+        if (_declarationsReading is { } reading && PathKeys.Same(reading, worktree))
+            return;
+        _declarationsReading = worktree;
         var ticket = _declarationsRead.Begin();
         var known = _declarations;
         _ = Task.Run(async () =>
@@ -591,12 +596,20 @@ public sealed class SubmodulesWorkflow : ObservableObject
                 var info = new FileInfo(file);
                 var stamp = info.Exists ? $"{info.Length}:{info.LastWriteTimeUtc.Ticks}" : "-";
                 if (known is { } cached && PathKeys.Same(cached.Path, file) && cached.Stamp == stamp)
+                {
+                    _ui.Post(() =>
+                    {
+                        if (ticket.IsCurrent)
+                            _declarationsReading = null;
+                    });
                     return;
+                }
                 var declarations = await session.Git.ReadSubmoduleDeclarationsAsync(session.Location, ticket.Token).ConfigureAwait(false);
                 _ui.Post(() =>
                 {
                     if (!ticket.IsCurrent)
                         return;
+                    _declarationsReading = null;
                     _declarations = (file, stamp, declarations);
                     if (DetailVisible && Target != null)
                     {
@@ -608,9 +621,19 @@ public sealed class SubmodulesWorkflow : ObservableObject
                 });
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex) when (OperationTracker.IsReportable(ex)) { }
+            catch (Exception ex) when (OperationTracker.IsReportable(ex))
+            {
+                _ui.Post(() =>
+                {
+                    if (ticket.IsCurrent)
+                        _declarationsReading = null;
+                });
+            }
         }, ticket.Token);
     }
+
+    /// <summary>The checkout whose <c>.gitmodules</c> is being read, or null.</summary>
+    private string? _declarationsReading;
 
     /// <summary>What <c>.gitmodules</c> declares for <paramref name="path"/>, when read.</summary>
     public SubmoduleDeclaration? DeclarationOf(string path) =>

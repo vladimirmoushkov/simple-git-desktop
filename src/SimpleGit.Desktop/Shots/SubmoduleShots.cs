@@ -424,7 +424,7 @@ internal static class SubmoduleShots
         // ---------------------------------------------------------------- Pull latest, then Stage the new pointer
         var latest = fixture.AdvanceHandbookUpstream();
         list.SelectInList("docs/handbook");
-        Pump(() => list.Target?.Path == "docs/handbook" && list.Detail.ShowPullLatest, 5_000);
+        Pump(() => list.Target?.Path == "docs/handbook" && list.Detail.PullLatestText == "Pull latest from main", 10_000);
         Expect($"Pull latest names the branch .gitmodules gives ({list.Detail.PullLatestText})", list.Detail.PullLatestText == "Pull latest from main");
         _ = commands[SubmoduleCommands.PullLatest].ExecuteAsync();
         Pump(() => !shell.Operations.IsBusy && shell.Dialogs.Current == null, 60_000);

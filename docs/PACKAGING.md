@@ -189,6 +189,36 @@ test), and nothing written to the install folder (code read). Not covered: the k
 banned APIs and debug builds of DLLs: the packages are Release builds) and its launch-and-close timing on a clean
 machine.
 
+## Published release (0.34.1)
+
+The files on the GitHub release `v0.34.1` (the latest release), built by `packaging/build.ps1` from commit `9436f2f`
+(the tag) on Windows 11 with Docker. All: .NET runtime 10.0.15 (self-contained), Avalonia 12.2.1, ReadyToRun
+composite. The Files column counts the files and links each package holds or installs; the macOS bundle has 19 more
+links than in 0.34.0 (the native libraries, linked into `Contents/Resources/app`).
+
+| File | Size | Files | SHA-256 |
+| --- | ---: | ---: | --- |
+| `SimpleGitDesktop-0.34.1-win-x64.msi` | 55.2 MB | 238 | `cca192fa53fcbe0377a7e2277795fa6c750b072f541770c7db7480f1b9f2b82a` |
+| `SimpleGitDesktop-0.34.1-win-x64.zip` | 68.4 MB | 238 | `0211e60e63f06434138155350194fba40b535b3693610a27d79e24d105702d30` |
+| `SimpleGitDesktop-0.34.1-osx-arm64.dmg` | 60.8 MB | 474 | `1ba6c7fda79b2bb56ec588f85b9f95fa7ecd0afefe5f8922f162b8644e03f090` |
+| `SimpleGitDesktop-0.34.1-osx-arm64.zip` | 60.5 MB | 472 | `5d496385885c90de83620cafbc2d2a7879a33fa771bc25a7313413b69a3ca518` |
+| `SimpleGitDesktop-0.34.1-linux-x64.tar.gz` | 66.6 MB | 248 | `4587b982d87c1f3b8cbbbb00d6077f75b061248964752c848ff3f7a39a26266a` |
+| `simple-git-desktop_0.34.1_amd64.deb` | 58.2 MB | 249 | `124371aa8d05c4e35eb1e7ad12fadb944615d9ec46d9f949991c8caa245b7922` |
+| `simple-git-desktop-0.34.1-1.x86_64.rpm` | 58.3 MB | 252 | `ae2bad6505a0d45fc5ddecca9631e76dcc5cba639f21de0a7b75f3da3c2c544c` |
+| `simple-git-desktop-0.34.1-1-x86_64.pkg.tar.zst` | 51.6 MB | 252 | `0238c7e831f558d28f13ac50e21d315050529f60c1dd9cb6b3be494b1274b19d` |
+
+The Microsoft Store package `SimpleGitDesktop-0.34.1-win-x64.msix` (70.9 MB; SHA-256
+`c20f4f9bd5ef9cc2866baaad8193828c32eb33139b1a112aef5e335d57beb889`) was built in the same run for Partner Center and is not on the
+GitHub release.
+
+0.34.1 was published as a pre-release first, so the release smoke test could start the packaged app on a Mac before it
+became the latest release. Its runs (48268353110, and 48271646870 with the corrected `packaging/smoke-macos.sh` from
+`80f69e5`): Windows and all four Linux packages passed. On macOS the zip and the DMG start, are usable after about 1.9 s,
+and the DMG passed all six self-check areas. What still failed was the test tooling, fixed on `main` after the tag
+(`80f69e5`): the smoke script put the self-check's fixture where the app does not look, the cold-launch run created an
+input injector macOS does not have (exit 1 after the window was usable), and two dialogs of the header check came at
+153 and 188 ms on the macOS runner against the 150 ms then required. CI passed on all three systems on `9436f2f`.
+
 ## Published release (0.34.0)
 
 The files on the GitHub release `v0.34.0`, built by `packaging/build.ps1` from commit `0dd4d7b` (the tag) on Windows 11

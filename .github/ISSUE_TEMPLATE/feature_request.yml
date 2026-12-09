@@ -25,4 +25,4 @@ body:
     id: version
     attributes:
       label: Version and operating system
-      placeholder: 0.33.0 on Windows 11
+      placeholder: 0.34.0 on Windows 11

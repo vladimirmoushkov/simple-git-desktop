@@ -22,7 +22,7 @@ public sealed record GitProgress(string Phase, int? Percent, long? Completed, lo
 /// <summary>The long operations whose cancellation rules differ.</summary>
 internal enum TrackedOperation
 {
-    /// <summary>fetch: cancellable until the received pack is complete or ref updates are reported.</summary>
+    /// <summary>fetch: cancellable until the remote has sent the whole pack, the received pack is complete or ref updates are reported.</summary>
     Fetch,
     /// <summary>pull: fetch rules, then the merge or checkout runs to completion.</summary>
     Pull,
@@ -117,8 +117,12 @@ internal sealed class ProgressTracker(TrackedOperation operation, IProgress<GitP
                 return parsed is { Phase: "Writing objects", Remote: false } written && (written.Done || written.Percent == 100) ||
                        line.StartsWith("To ", StringComparison.Ordinal) || line.StartsWith("Total ", StringComparison.Ordinal);
             default:
-                // The pack is complete (only local work remains) or reference updates are being reported.
-                return parsed is { Remote: false } local && (local.Phase is "Receiving objects" or "Unpacking objects" && (local.Done || local.Percent == 100) ||
+                // The pack is complete (only local work remains) or reference updates are being reported. "remote: Total"
+                // comes after the remote's last pack byte; Git 2.56 with --atomic prints "From" and the reference lines only
+                // after the reference transaction, so for a small pack (no delayed local progress) it is the last line
+                // before Git locks the references.
+                return line.StartsWith("remote: Total ", StringComparison.Ordinal) ||
+                       parsed is { Remote: false } local && (local.Phase is "Receiving objects" or "Unpacking objects" && (local.Done || local.Percent == 100) ||
                                                              local.Phase is "Resolving deltas" or "Checking connectivity" or "Updating files" or "Checking out files") ||
                        line.StartsWith("From ", StringComparison.Ordinal) || line.StartsWith("Auto packing", StringComparison.Ordinal) ||
                        line.StartsWith("Updating ", StringComparison.Ordinal) || line.StartsWith("Fast-forward", StringComparison.Ordinal) ||

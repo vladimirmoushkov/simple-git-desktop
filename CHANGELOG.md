@@ -33,6 +33,7 @@ Cherry-pick with the commit's origin recorded by default, submodules as sub-repo
 - The packages no longer record the folder they were built in: `SimpleGit.Desktop.dll` named its debug symbols by their full path on the build machine.
 - With `SIMPLE_GIT_DESKTOP_SETTINGS_PATH` set, the cache of where Git keeps its configuration files is kept next to that settings file instead of in the local application-data folder.
 - In a narrow window the comparison header cut off a file's state tag ("Conflict · both modified") under its toolbar. The file name and folder now shorten first, and the counts and the tag stay whole.
+- With Git 2.56 or later, cancelling a fetch or pull just after the download could stop Git while it was updating the branches and leave a lock file behind (the app named it). Cancel is now ignored from the moment the remote has sent everything, as it already was with older Git.
 
 ### Known issues
 

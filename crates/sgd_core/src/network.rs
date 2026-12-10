@@ -420,7 +420,7 @@ fn is_host_name(name: &str) -> bool {
 
 /// Removes what a cancelled clone left (C#: `RemoveClone`): the new directory, or only what is in a folder that
 /// existed before.
-fn remove_clone(path: &Path, existed: bool) {
+pub(crate) fn remove_clone(path: &Path, existed: bool) {
     for _ in 0..10 {
         if !path.exists() {
             return;

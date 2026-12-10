@@ -143,6 +143,38 @@ Which area covers what:
   addresses in test data: no real people, paths, remote URLs or private project names.
 - Never change the global Git config, credentials, SSH keys or known_hosts.
 
+## Working on someone else's machine
+
+Agents often run on the maintainer's own workstation, next to their other work. On top of the section above:
+
+- **Nothing on the screen.** Never show an app window on the interactive desktop or capture the screen. Use the
+  headless modes and the bench runner's private desktop, unless the machine's owner asks otherwise.
+- **Processes:** stop only processes you started, by their process ID, never by name. Never close the owner's own
+  running copy of the app; an MSI upgrade needs it closed, so ask.
+- **Other repositories are read-only.** Write only to this checkout and to disposable repositories, and never copy
+  another repository to test or measure: its ignored folders (dependencies, build output) can be far larger than the
+  tracked files, and such a copy once filled the disk. Use generated fixtures (`tools/README.md`, "Fixtures") shaped
+  like the case at hand, a few GB at most, and check free space before writing large data. Read-only timings on a
+  real repository (with `GIT_OPTIONAL_LOCKS=0`) are for the lead agent, not for sub-agents.
+- **Installs:** installing a package on the machine (the MSI, or the MSIX test install) needs the owner's OK each time.
+- **Accounts:** never create accounts, pass identity checks or submit anything in Partner Center, SignPath or any
+  other service for the owner. They do that themselves.
+- **Authentication:** report simulated authentication tests separately from checks against real HTTPS, SSH or
+  hardware keys.
+
+## Working with sub-agents
+
+- The lead agent delegates implementation, porting and QA, each in its own worktree and branch. It reads every
+  agent's decisions and diffs, looks at the renders itself (light and dark, the minimum window, long names and paths)
+  and fixes visual flaws itself instead of handing them back.
+- Every brief repeats "Keep the user's data out of it" and "Working on someone else's machine". A brief that writes
+  large data states a size limit and a free-space check.
+- On a busy machine run two or three agents at most, and their test suites and self-checks one at a time: run
+  together, both suites and `--selfcheck --area all` once gave 14 false failures (all timeouts) that passed alone.
+  Compare timings only from interleaved baseline and new runs, because the load drifts.
+- An agent that goes idle without its final report may simply be done. Look at its worktree (`git log`, `git status`)
+  and its processes at once, and take over the review, merge and checks instead of waiting.
+
 ## Rules for changes
 
 Architecture (details in `docs/ARCHITECTURE.md`):
@@ -164,6 +196,8 @@ Architecture (details in `docs/ARCHITECTURE.md`):
 - Views (`.axaml`) only bind. Logic belongs in Workspace view models, which are tested in Workspace.Tests.
 
 UI and design (details in `docs/DESIGN.md`):
+- Keep the compact layout and its simplicity: refine it, don't redesign it. Clipped or overlapping text is a defect to
+  fix, not a note.
 - Colors come only from theme resources (`{DynamicResource Sg…}`), generated from `design/palette.json` by
   `python design/generate_palette.py`. New color pairs go in `design/contrast-checks.json`. Run
   `python design/check_contrast.py design/palette.json design/contrast-checks.json`, which must report `failures: 0`.
@@ -252,6 +286,11 @@ project and the tools that drive it, and in the one-time settings import. Do not
   release notes and fix it in a patch release. Never move or reuse a tag.
 - The GitHub release carries the eight packages and a `SHA256SUMS` without the MSIX: the MSIX is unsigned until the
   Store signs it, so it would not install from GitHub. It goes to Partner Center (`docs/store/listing.md`).
+- **Code signing:** only the Store's MSIX is signed (by Microsoft), so SmartScreen warns on the MSI and the zip. The
+  Store takes no unsigned MSI or EXE (those need a trusted-root certificate), which is why it gets the MSIX. The
+  planned route for the MSI and the zip is SignPath Foundation's free certificate for open-source projects, waiting on
+  the owner's application. No certificate silences SmartScreen at once: reputation builds over weeks. Sign only our
+  own files (`SimpleGit*.dll`, the executable, the MSI), never third-party DLLs.
 - **macOS bundle layout:** the .NET launcher resolves the main assembly's symlink, so the app's base folder is
   `Contents/Resources/app`. `packaging/macos/sign-and-zip.sh` keeps Mach-O files in `Contents/MacOS`, the rest in
   `Contents/Resources/app`, and links each way, so either folder has everything. Anything the app looks up next to
@@ -275,7 +314,8 @@ project and the tools that drive it, and in the one-time settings import. Do not
   path, a notice and those buttons on the left; busy and errors on the right, over the comparison. Also fixes F5
   jumping to the top of a large diff on a busy machine (`DiffView.TryRestore` waits for enough rows).
 - **Microsoft Store:** the 0.34.1 MSIX (product 9P031ZHR6D4R) was submitted for certification on 2026-12-09, to
-  publish when it passes. Once it is listed, add the Store to the README's download section.
+  publish when it passes. Once it is listed, add the Store to the README's download section. 0.34.3's MSIX is built
+  for the next submission (each submission needs a higher version).
 - **CI flakiness:** timing-sensitive tests and checks have each failed once on GitHub's runners and were made
   robust as found (`SettingsStoreTests`, `SyncCardTimingTests`, the Changes F5 viewport check, the header dialog
   budget). Expect more of the same kind; fix them the same way (see "Tests"). But read the failure's numbers before
@@ -300,6 +340,19 @@ project and the tools that drive it, and in the one-time settings import. Do not
   `### Fixed`. Create the section if it is missing.
 - Commit with the identity configured for the repository. Never put personal email addresses, credentials or tokens in
   commits, code, test data or packages. Do not rewrite published history.
+
+## Pushing to GitHub
+
+- Push only `main` and release tags to `origin`, the project's GitHub repository, and only when the owner asks.
+- Before a push, search the outgoing commits (`git log -p origin/main..main`), and before a release the packages too,
+  for personal email addresses, private project or company names, local user folders and tokens. Look at every hit:
+  short names also match inside identifiers in binaries.
+- Sign in without touching the machine's credential store: the GitHub CLI with its own `GH_CONFIG_DIR` in a temporary
+  folder, `gh auth login --hostname github.com --git-protocol https --web --scopes workflow` (the owner enters the
+  one-time code, which expires after about 15 minutes; `workflow` is needed for changes under `.github/workflows`),
+  then `git -c credential.helper= -c "credential.helper=!<path to gh> auth git-credential" push origin main`.
+- Afterwards run `gh auth logout`, delete that folder, and check that no GitHub entry is left in the credential store
+  (`cmdkey /list` on Windows).
 
 ## Done means
 

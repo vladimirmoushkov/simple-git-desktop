@@ -83,6 +83,7 @@ impl Workspace {
                 .text_color(if selected { palette.text } else { palette.text_muted })
                 .hover(move |s| s.text_color(hover_fg))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_tab(which, cx)))
+                .child(kit::probe(if which == Tab::Changes { "tab:changes" } else { "tab:history" }))
                 .child(label)
                 .children(count.map(|n| badge(n.to_string(), &palette)))
                 .when(selected, |d| {
@@ -551,6 +552,7 @@ impl Workspace {
                 .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_commit_ix(view_index, cx)))
                 .tooltip(tip(row.tooltip.clone()))
+                .child(kit::probe(format!("commit:{view_index}")))
                 .child(
                     div()
                         .relative()
@@ -618,6 +620,7 @@ fn file_row(section: Section, ix: usize, row: &FileRow, selected: bool, palette:
         .cursor_pointer()
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_file(section, ix, cx)))
         .tooltip(tip(row.tooltip.clone()))
+        .child(kit::probe(format!("{}:{ix}", if section == Section::Unstaged { "unstaged" } else { "staged" })))
         .child(
             div()
                 .relative()
@@ -681,6 +684,7 @@ fn commit_file_row(view_index: usize, row: &FileRow, selected: bool, palette: &P
         .cursor_pointer()
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_commit_file(view_index, cx)))
         .tooltip(tip(row.tooltip.clone()))
+        .child(kit::probe(format!("file:{view_index}")))
         .child(
             div()
                 .relative()

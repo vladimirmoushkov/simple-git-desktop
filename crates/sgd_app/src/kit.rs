@@ -137,6 +137,54 @@ pub fn icon_button(
         .child(icon(path, icon_px, fg).group_hover("ib", move |s| s.text_color(hover_fg)))
 }
 
+/// Window bounds of the things the bench clicks, keyed by id (`tab:changes`, `tab:history`, `unstaged:<i>`,
+/// `staged:<i>`, `commit:<i>`, `file:<i>`; the index is the row's place in its list). `Workspace::render` clears the
+/// map and every probe in the frame it draws writes its entry again, so only what the latest frame drew is in it.
+/// Bounds are in logical pixels of the window's client area, cut to the visible part of their container.
+#[derive(Clone, Default)]
+pub struct UiBounds(std::rc::Rc<std::cell::RefCell<std::collections::HashMap<SharedString, Bounds<Pixels>>>>);
+
+impl gpui::Global for UiBounds {}
+
+impl UiBounds {
+    /// The shared map (created on first use).
+    pub fn of(cx: &mut App) -> UiBounds {
+        cx.default_global::<UiBounds>().clone()
+    }
+
+    pub fn get(&self, id: &str) -> Option<Bounds<Pixels>> {
+        self.0.borrow().get(id).copied()
+    }
+
+    /// All entries whose id starts with `prefix`, ordered by the index after the colon.
+    pub fn with_prefix(&self, prefix: &str) -> Vec<(SharedString, Bounds<Pixels>)> {
+        let mut found: Vec<_> =
+            self.0.borrow().iter().filter(|(id, _)| id.starts_with(prefix)).map(|(id, b)| (id.clone(), *b)).collect();
+        found.sort_by_key(|(id, _)| id.rsplit(':').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(usize::MAX));
+        found
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
+/// An invisible child that records its parent's window bounds under `id` while the frame is prepainted.
+pub fn probe(id: impl Into<SharedString>) -> impl IntoElement {
+    let id: SharedString = id.into();
+    gpui::canvas(
+        move |bounds, window, cx| {
+            let visible = bounds.intersect(&window.content_mask().bounds);
+            if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                UiBounds::of(cx).0.borrow_mut().insert(id, visible);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
 /// A thin overlay scrollbar thumb for a `uniform_list` (not draggable); `None` while the content fits.
 pub fn scrollbar(handle: &gpui::UniformListScrollHandle, palette: &Palette) -> Option<gpui::Div> {
     let base = handle.0.borrow().base_handle.clone();

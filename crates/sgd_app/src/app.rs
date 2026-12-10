@@ -64,9 +64,40 @@ pub fn run() {
                     window.refresh();
                 })
                 .detach();
-            cx.new(|cx| Workspace::new(repository, window, cx))
+            let workspace = cx.new(|cx| Workspace::new(repository, window, cx));
+            if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {
+                log_events(&workspace, std::path::PathBuf::from(log), cx);
+            }
+            workspace
         })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+/// `SGD_EVENT_LOG=<file>`: appends every `ShellEvent` with its time since the window opened and the bounds the bench
+/// would click, to check the timing hooks without the bench.
+fn log_events(workspace: &gpui::Entity<Workspace>, path: std::path::PathBuf, cx: &mut App) {
+    use std::io::Write;
+    let start = std::time::Instant::now();
+    cx.subscribe(workspace, move |workspace, event: &crate::workspace::ShellEvent, cx| {
+        let bounds = crate::kit::UiBounds::of(cx);
+        let rect = |id: &str| bounds.get(id).map(|b| format!("{b:?}")).unwrap_or_else(|| "-".into());
+        let (tab, idle) = {
+            let workspace = workspace.read(cx);
+            (workspace.current_tab(), workspace.is_idle())
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(
+                file,
+                "{:>7.1} ms {event:?} tab={tab:?} idle={idle} tab:history={} unstaged:0={} commit:0={} file:0={}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                rect("tab:history"),
+                rect("unstaged:0"),
+                rect("commit:0"),
+                rect("file:0"),
+            );
+        }
+    })
+    .detach();
 }

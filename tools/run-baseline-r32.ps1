@@ -14,13 +14,14 @@
 param(
     [string[]] $Only,
     [int] $Runs = 0,
-    [string] $Fixtures = 'C:\dev\gwc-fixtures',
+    [string] $Fixtures,
     [string] $Ref = 'C:\dev\reference-repo',
     [string] $Out
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Out) { $Out = Join-Path $root 'artifacts\perf\baseline-r32' }
+if (-not $Fixtures) { $Fixtures = Join-Path $root 'artifacts\fixtures' }
 $package = Join-Path $root 'artifacts\qa-fix-review\win-x64-r32'
 $exe = Join-Path $package 'GitWorktreeClient.exe'
 $bench = Join-Path $root 'artifacts\build\bench\bin\SimpleGit.Bench\release\simplegit-bench.exe'

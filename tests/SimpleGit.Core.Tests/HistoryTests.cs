@@ -74,10 +74,11 @@ public sealed class HistoryTests
     }
 
     [Theory]
-    [InlineData("C:\\dev\\gwc-fixtures\\medium\\repo")]
-    [InlineData("C:\\dev\\gwc-fixtures\\large\\repo")]
-    public async Task Fixture_first_pages_match_git_log(string fixture)
+    [InlineData("medium")]
+    [InlineData("large")]
+    public async Task Fixture_first_pages_match_git_log(string tier)
     {
+        var fixture = ScaleFixtures.Repository(tier);
         if (!Directory.Exists(fixture))
             Assert.Skip($"fixture {fixture} is not present");
         using var core = await TestEnvironment.CoreAsync();

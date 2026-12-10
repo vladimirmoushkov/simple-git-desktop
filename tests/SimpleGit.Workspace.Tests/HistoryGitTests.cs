@@ -388,7 +388,7 @@ public sealed class HistoryGitTests
     [Fact]
     public void Medium_fixture_history_matches_the_command_line()
     {
-        const string fixture = @"C:\dev\gwc-fixtures\medium\repo";
+        var fixture = ScaleFixtures.Repository("medium");
         if (!Directory.Exists(fixture))
         {
             Assert.Skip("The medium fixture is not on this machine.");

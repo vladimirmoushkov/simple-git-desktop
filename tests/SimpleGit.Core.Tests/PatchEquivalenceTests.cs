@@ -174,10 +174,11 @@ public sealed class PatchEquivalenceTests
     }
 
     [Theory]
-    [InlineData("C:\\dev\\gwc-fixtures\\medium\\repo", 40)]
-    [InlineData("C:\\dev\\gwc-fixtures\\large\\repo", 16)]
-    public async Task Fixture_history_patches_match_git(string fixture, int commits)
+    [InlineData("medium", 40)]
+    [InlineData("large", 16)]
+    public async Task Fixture_history_patches_match_git(string tier, int commits)
     {
+        var fixture = ScaleFixtures.Repository(tier);
         if (!Directory.Exists(fixture))
             Assert.Skip($"fixture {fixture} is not present");
         using var core = await TestEnvironment.CoreAsync(options => options.NativePatchByteLimit = 4 * 1024 * 1024);

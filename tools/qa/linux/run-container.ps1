@@ -15,7 +15,7 @@ param(
     [string] $Geometry = '1920x1080',
     [int] $Dpi = 96,
     [string[]] $ExtraArgs = @(),
-    [string] $Mount = ''      # one extra -v mount, e.g. 'C:\dev\gwc-fixtures\large\repo\.git:/fixtures/large.git:ro'
+    [string] $Mount = ''      # one extra -v mount, e.g. "$PWD\artifacts\fixtures\large\repo\.git:/fixtures/large.git:ro"
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path

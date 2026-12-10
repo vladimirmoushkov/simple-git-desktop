@@ -23,8 +23,8 @@ The runner finds the probe at `artifacts/build/bench/bin/SimpleGit.WpfProbe/rele
 ```powershell
 dotnet build tools/SimpleGit.CoreBench -c Release --artifacts-path artifacts/build/core
 $core = "artifacts/build/core/bin/SimpleGit.CoreBench/release/simplegit-corebench.exe"
-& $core core --n 20 --repo ref=C:\dev\reference-repo --repo large=C:\dev\gwc-fixtures\large\repo [--ops status,files,...] --out r.json --md r.md
-& $core synth C:\dev\gwc-fixtures\synth\s8000 8000        # synthetic checkout with N tracked files (status crossover)
+& $core core --n 20 --repo ref=C:\dev\reference-repo --repo large=artifacts\fixtures\large\repo [--ops status,files,...] --out r.json --md r.md
+& $core synth artifacts\fixtures\synth\s8000 8000         # synthetic checkout with N tracked files (status crossover)
 & $core patch-probe <repo> <commits>                      # libgit2 patch text vs `git diff`, read-only
 ```
 
@@ -33,11 +33,17 @@ Operations: `open`, `reopen`, `status`, `history`, `files`, `patch-small`, `patc
 ## Fixtures
 
 ```powershell
-& $bench fixture --tier medium --out C:\dev\gwc-fixtures\medium     # ~1.5 min
-& $bench fixture --tier large  --out C:\dev\gwc-fixtures\large      # ~14 min
+& $bench fixture --tier medium --out artifacts\fixtures\medium      # ~1.5 min
+& $bench fixture --tier large  --out artifacts\fixtures\large       # ~14 min
 & $bench fixture --tier large  --hash-only                          # stream SHA-256 only, no Git needed
-& $bench fixture --disposable  --out C:\dev\gwc-fixtures\disposable # ~5-15 s
+& $bench fixture --disposable  --out artifacts\fixtures\disposable  # ~5-15 s
 ```
+
+Fixtures live in `artifacts\fixtures` of the checkout, which Git ignores. The tests that compare the app with Git on the
+`medium` and `large` tiers (`HistoryTests`, `PatchEquivalenceTests`, `HistoryGitTests`) find them there, or under
+`SIMPLE_GIT_DESKTOP_SCALE_FIXTURES` (from a worktree, point it at the main checkout's folder), and skip a tier that is not
+there. Fixture repositories are only read; a fixture moved to another folder needs `git worktree repair` in its `repo` (and
+in the disposable `work`). Earlier performance and QA records name `C:\dev\gwc-fixtures`, where the fixtures were then.
 
 Scale fixtures are a pure function of the tier and the generator version (`gwc-bench-fixture/1`). The generator writes a `git fast-import` stream from a SplitMix64 PRNG with fixed seeds, a fixed author (`Bench Author <bench@example.invalid>`), fixed dates (2020-09-13T12:26:40Z + 60 s per commit), UTF-8 text with explicit `\n` (CRLF only inside `eol/crlf.txt`) and culture-invariant formatting. The same stream therefore produces the same object IDs on Windows, macOS and Linux. `manifest.json` records the stream SHA-256, every ref's tip, counts, special commit IDs, sizes and generation timings; compare `stream.sha256` or `refs` across platforms. Each fixture sets `core.autocrlf=false`, `gc.auto=0` and `maintenance.auto=false` locally and gets `commit-graph write --reachable` and `pack-refs --all` after the import (no full repack).
 

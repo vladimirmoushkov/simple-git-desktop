@@ -14,6 +14,10 @@
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="SimpleGit.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../ScaleFixtures.cs" Link="ScaleFixtures.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/SimpleGit.Workspace/SimpleGit.Workspace.csproj" />

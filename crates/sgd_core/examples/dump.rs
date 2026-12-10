@@ -5,6 +5,8 @@
 //! Options (anywhere after the checkout): `--route command|native|auto` forces the route of status, history and
 //! commit files; `--times N` repeats the read N times (every time is printed, the last result is the one shown);
 //! `--page-size N` (History, default 200).
+//! `patch-compare [--commits N]` compares the in-process patch with the command route's, byte for byte, for every change
+//! of the status and every file of the first N commits (default 50).
 
 use sgd_core::*;
 use std::path::PathBuf;
@@ -33,6 +35,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(value) = take(&mut args, "--page-size") {
         page_size = value.parse()?;
     }
+    let commits_wanted: usize = take(&mut args, "--commits").and_then(|v| v.parse().ok()).unwrap_or(50);
     if args.len() < 2 {
         eprintln!("usage: dump <checkout> status|worktrees|branches|history [page]|files <commit>|patch <path> [--staged|--commit <id>|--untracked]|stashes|identity [--route command|native|auto] [--times N]");
         std::process::exit(2);
@@ -62,7 +65,7 @@ fn main() -> anyhow::Result<()> {
     let started = Instant::now();
     let git = Git::find()?;
     eprintln!("# find: {:.1} ms ({})", ms(started), git.executable.display());
-    git.set_read_options(ReadOptions { status: route, history: route, commit_files: route, ..Default::default() });
+    git.set_read_options(ReadOptions { status: route, history: route, commit_files: route, patch: if route == ReadRoute::Command { ReadRoute::Command } else { ReadRoute::Auto }, ..Default::default() });
     let started = Instant::now();
     let location = git.open(&checkout)?;
     eprintln!("# open: {:.1} ms ({})", ms(started), git.last_route("open").unwrap_or("?"));
@@ -139,6 +142,9 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            "patch-compare" => {
+                patch_compare(&git, &location, commits_wanted)?;
+            }
             "patch" => {
                 let path = rest.first().cloned().expect("patch <path>");
                 let mut kind = DiffKind::Worktree;
@@ -167,8 +173,9 @@ fn main() -> anyhow::Result<()> {
                     ignore_whitespace: false,
                     full_context: false,
                 };
+                let started = Instant::now();
                 let lines = git.patch(&location, &request)?;
-                eprintln!("# patch: {:.1} ms ({} lines)", ms(started), lines.len());
+                eprintln!("# patch: {:.1} ms ({} lines, {})", ms(started), lines.len(), git.last_route("patch").unwrap_or("?"));
                 if print {
                     for line in &lines {
                         println!("{}", line.text);
@@ -241,4 +248,119 @@ fn ms(started: Instant) -> f64 {
 
 fn command_is(args: &[String], name: &str) -> bool {
     args.get(1).is_some_and(|a| a == name)
+}
+
+fn render(lines: &[PatchLine]) -> String {
+    lines.iter().map(|l| format!("{:?}|{:?}|{:?}|{}
+", l.kind, l.old_line, l.new_line, l.text)).collect()
+}
+
+#[derive(Default)]
+struct Counts {
+    native: usize,
+    fell_back: usize,
+    mismatched: usize,
+    native_ms: Vec<f64>,
+    command_ms: Vec<f64>,
+}
+
+fn compare_one(git: &Git, location: &RepositoryLocation, request: &DiffRequest, label: &str, counts: &mut Counts) {
+    let base = git.read_options();
+    git.set_read_options(ReadOptions { patch: ReadRoute::Command, ..base });
+    let started = Instant::now();
+    let command = git.patch(location, request);
+    let command_ms = ms(started);
+    git.set_read_options(ReadOptions { patch: ReadRoute::Auto, ..base });
+    let started = Instant::now();
+    let native = git.patch(location, request);
+    let native_ms = ms(started);
+    let used_native = git.last_route("patch") == Some("native");
+    match (command, native) {
+        (Ok(c), Ok(n)) => {
+            if used_native {
+                counts.native += 1;
+                counts.native_ms.push(native_ms);
+                counts.command_ms.push(command_ms);
+            } else {
+                counts.fell_back += 1;
+            }
+            let (c, n) = (render(&c), render(&n));
+            if c != n {
+                counts.mismatched += 1;
+                if counts.mismatched <= 5 {
+                    println!("MISMATCH {label}");
+                    let (c_lines, n_lines): (Vec<&str>, Vec<&str>) = (c.lines().collect(), n.lines().collect());
+                    let at = (0..c_lines.len().max(n_lines.len())).find(|i| c_lines.get(*i) != n_lines.get(*i)).unwrap_or(0);
+                    for i in at.saturating_sub(1)..(at + 3) {
+                        println!("  command[{i}]: {:?}", c_lines.get(i));
+                        println!("  native [{i}]: {:?}", n_lines.get(i));
+                    }
+                }
+            }
+        }
+        (c, n) => {
+            counts.fell_back += 1;
+            if c.is_ok() != n.is_ok() {
+                counts.mismatched += 1;
+                println!("MISMATCH {label}: command ok={} native ok={}", c.is_ok(), n.is_ok());
+            }
+        }
+    }
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    values.get(values.len() / 2).copied().unwrap_or(0.0)
+}
+
+fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize) -> anyhow::Result<()> {
+    let directory = location.command_directory().clone();
+    let request = |path: &str, kind: DiffKind, commit: Option<String>, parent: Option<String>| DiffRequest {
+        directory: directory.clone(),
+        path: path.to_string(),
+        old_path: None,
+        kind,
+        commit,
+        parent,
+        ignore_whitespace: false,
+        full_context: false,
+    };
+    let mut working = Counts::default();
+    let status = git.status(location)?;
+    for change in &status.changes {
+        if change.is_unmerged || change.is_submodule || change.is_untracked || change.worktree_code == '.' || change.worktree_code == ' ' {
+            continue;
+        }
+        let r = request(&change.path, DiffKind::Worktree, None, None);
+        compare_one(git, location, &r, &format!("worktree {}", change.path), &mut working);
+    }
+    let mut commit_counts = Counts::default();
+    let history = git.history_page(location, &status.head.clone().unwrap_or_else(|| "HEAD".into()), 0, commits)?;
+    let mut files = 0;
+    for commit in &history.items {
+        for file in git.commit_files(location, &commit.id, None)? {
+            if file.old_path.is_some() {
+                continue;
+            }
+            files += 1;
+            let r = request(&file.path, DiffKind::Commit, Some(commit.id.clone()), None);
+            compare_one(git, location, &r, &format!("commit {} {}", &commit.id[..8], file.path), &mut commit_counts);
+            if let Some(parent) = commit.parents.first() {
+                let r = request(&file.path, DiffKind::Commit, Some(commit.id.clone()), Some(parent.clone()));
+                compare_one(git, location, &r, &format!("commit {} {} (parent given)", &commit.id[..8], file.path), &mut commit_counts);
+            }
+        }
+    }
+    for (name, counts) in [("worktree", &mut working), ("commit", &mut commit_counts)] {
+        println!(
+            "{name}: in-process {} / fell back {} / mismatched {}; median ms native {:.2}, command {:.2} (over the in-process reads)",
+            counts.native,
+            counts.fell_back,
+            counts.mismatched,
+            median(&mut counts.native_ms),
+            median(&mut counts.command_ms)
+        );
+    }
+    println!("commits {}, files {}", history.items.len(), files);
+    Ok(())
 }

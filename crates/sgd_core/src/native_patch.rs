@@ -346,13 +346,18 @@ pub(crate) fn try_blob_side(
         } else {
             revision.to_string()
         };
-        repo.revparse_single(&format!("{target}:{path}")).ok()?.id()
+        // The commit must resolve here; a path it does not hold is answered like `cat-file` answers it (no text),
+        // without a process. So is an entry that is not a file (a folder, a submodule's commit).
+        let tree = repo.revparse_single(&target).ok()?.peel_to_commit().ok()?.tree().ok()?;
+        let Ok(entry) = tree.get_path(Path::new(path)) else { return Some(None) };
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return Some(None);
+        }
+        entry.id()
     };
     let blob = repo.find_blob(oid).ok()?;
-    if blob.size() as u64 > SYNTAX_SOURCE_LIMIT || blob.content().contains(&0) {
+    if blob.size() as u64 > SYNTAX_SOURCE_LIMIT {
         return Some(None);
     }
-    let bytes = blob.content();
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    Some(Some(String::from_utf8_lossy(bytes).into_owned()))
+    Some(crate::source_text::syntax_source(blob.content()))
 }

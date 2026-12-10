@@ -32,6 +32,7 @@ mod progress;
 mod repository;
 mod revisions;
 mod settings;
+mod source_text;
 mod stamp;
 mod startup;
 mod stash;
@@ -688,16 +689,17 @@ impl Git {
         if size.exit_code != 0 || bytes > SYNTAX_SOURCE_LIMIT {
             return Ok(None);
         }
-        let body = self.run_with(
+        let (exit_code, body, _) = self.inner.process.run_bytes(
             &request.directory,
             &["cat-file".to_string(), "blob".to_string(), spec],
             &RunOptions { output_limit: Some(SYNTAX_SOURCE_LIMIT as usize + 1), ..Default::default() },
         )?;
-        Ok(if body.exit_code == 0 && !body.output.contains('\0') { Some(body.output) } else { None })
+        Ok(if exit_code == 0 { source_text::syntax_source(&body) } else { None })
     }
 }
 
-/// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, UTF-8 (byte order mark honoured), no NUL.
+/// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, decoded like a `StreamReader` (byte order
+/// marks honoured, see `source_text`), no NUL.
 fn read_working_file(path: &Path, limit: u64) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > limit {
@@ -707,9 +709,7 @@ fn read_working_file(path: &Path, limit: u64) -> Option<String> {
     if bytes.len() as u64 > limit {
         return None;
     }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    if text.contains('\0') { None } else { Some(text) }
+    source_text::syntax_source(&bytes)
 }
 
 /// C#: `PatchArguments`.

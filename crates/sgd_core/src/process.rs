@@ -213,6 +213,22 @@ impl GitProcess {
     }
 
     pub fn run_owned(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<GitResult> {
+        let (exit_code, out, err) = self.run_bytes(directory, args, options)?;
+        Ok(GitResult {
+            exit_code,
+            output: String::from_utf8_lossy(&out).into_owned(),
+            error: String::from_utf8_lossy(&err).into_owned(),
+        })
+    }
+
+    /// `run_owned` with the output as Git wrote it (for blob contents, which are decoded like a .NET
+    /// `StreamReader` would): the exit code, standard output and standard error.
+    pub(crate) fn run_bytes(
+        &self,
+        directory: &Path,
+        args: &[String],
+        options: &RunOptions,
+    ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
         if let Some(cancel) = &options.cancel {
             cancel.check()?;
         }
@@ -261,11 +277,7 @@ impl GitProcess {
         if truncated {
             return Err(git_error("Git returned more data than this view can display.", exit_code));
         }
-        Ok(GitResult {
-            exit_code,
-            output: String::from_utf8_lossy(&out).into_owned(),
-            error: String::from_utf8_lossy(&err).into_owned(),
-        })
+        Ok((exit_code, out, err))
     }
 
     /// Reads Git's output as records ended by `delimiter` (a byte), handing each to `on_record`, which returns false

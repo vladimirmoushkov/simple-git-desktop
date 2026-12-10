@@ -117,12 +117,14 @@ fn stamp_notices_each_kind_of_change_and_inventory_is_reused_otherwise() {
     let linked = sandbox.path(&["linked"]);
     let linked_text = linked.to_string_lossy().into_owned();
     assert!(
-        step(&|| drop(run(&repo, &["worktree", "add", "--quiet", &linked_text, "new"]))).has(RepositoryChanges::WORKTREES)
+        step(&|| drop(run(&repo, &["worktree", "add", "--quiet", &linked_text, "new"])))
+            .has(RepositoryChanges::WORKTREES)
     );
     assert!(step(&|| drop(run(&repo, &["worktree", "lock", &linked_text]))).has(RepositoryChanges::WORKTREES));
     assert!(step(&|| drop(run(&repo, &["checkout", "--quiet", "--detach"]))).has(RepositoryChanges::HEAD));
     assert!(
-        step(&|| std::fs::write(repo.join(".git").join("FETCH_HEAD"), "x\n").unwrap()).has(RepositoryChanges::FETCH_HEAD)
+        step(&|| std::fs::write(repo.join(".git").join("FETCH_HEAD"), "x\n").unwrap())
+            .has(RepositoryChanges::FETCH_HEAD)
     );
     let linked_head = step(&|| drop(run(&linked, &["commit", "--quiet", "--allow-empty", "-m", "in linked"])));
     assert!(linked_head.has(RepositoryChanges::REFERENCES));

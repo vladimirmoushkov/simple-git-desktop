@@ -142,9 +142,7 @@ fn the_missing_upstream_messages_are_recognised() {
     assert!(Git::is_missing_upstream("fatal: no upstream configured for branch 'main'\n"));
     assert!(Git::is_missing_upstream("fatal: HEAD does not point to a branch"));
     assert!(Git::is_missing_upstream("fatal: no such branch: 'x'"));
-    assert!(Git::is_missing_upstream(
-        "fatal: upstream branch 'refs/heads/x' not stored as a remote-tracking branch"
-    ));
+    assert!(Git::is_missing_upstream("fatal: upstream branch 'refs/heads/x' not stored as a remote-tracking branch"));
     assert!(Git::is_missing_upstream("fatal: bad revision '@{upstream}..HEAD'"));
     assert!(!Git::is_missing_upstream("fatal: not a git repository"));
 }

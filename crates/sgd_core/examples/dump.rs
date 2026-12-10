@@ -173,8 +173,9 @@ fn main() -> anyhow::Result<()> {
                     ignore_whitespace: false,
                     full_context: false,
                 };
+                let started = Instant::now();
                 let lines = git.patch(&location, &request)?;
-                eprintln!("# patch: {:.1} ms ({} lines)", ms(started), lines.len());
+                eprintln!("# patch: {:.1} ms ({} lines, {})", ms(started), lines.len(), git.last_route("patch").unwrap_or("?"));
                 if print {
                     for line in &lines {
                         println!("{}", line.text);

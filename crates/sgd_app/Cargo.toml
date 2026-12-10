@@ -1,0 +1,25 @@
+[package]
+name = "sgd_app"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "simple-git-desktop"
+path = "src/main.rs"
+
+[dependencies]
+sgd_core.workspace = true
+sgd_model.workspace = true
+sgd_trace.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+ui.workspace = true
+theme.workspace = true
+icons.workspace = true
+menu.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+log.workspace = true

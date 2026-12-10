@@ -52,7 +52,8 @@ impl DetectedIdentity {
 }
 
 /// The author Git is configured with, and the scopes ("local", "global", ...) the values come from.
-/// C#: `ConfiguredGitAuthor` (in `GitRepository.Settings.cs`; sgd_core has not ported it).
+/// C#: `ConfiguredGitAuthor`. sgd_core reads it as `ConfiguredAuthor`; this is the same value over the settings'
+/// `GitIdentity`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredGitAuthor {
     pub identity: GitIdentity,
@@ -66,6 +67,16 @@ impl ConfiguredGitAuthor {
             identity,
             email_scope: email_scope.map(String::from),
             name_scope: name_scope.map(String::from),
+        }
+    }
+}
+
+impl From<sgd_core::ConfiguredAuthor> for ConfiguredGitAuthor {
+    fn from(author: sgd_core::ConfiguredAuthor) -> Self {
+        ConfiguredGitAuthor {
+            identity: author.identity.into(),
+            email_scope: author.email_scope,
+            name_scope: author.name_scope,
         }
     }
 }

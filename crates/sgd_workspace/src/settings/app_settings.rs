@@ -22,7 +22,8 @@ use super::json::{self, Json, OrderedMap};
 use super::path_keys::PathKeys;
 use crate::platform::ThemePreference;
 
-/// A commit identity (C#: `GitIdentity` in `GitRepository.Settings.cs`, which sgd_core has not ported with `serde`).
+/// A commit identity as the settings file stores it (C#: `GitIdentity`). sgd_core's `Identity` is the same value without
+/// the JSON shape; `From` converts both ways.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 #[derive(Default)]
@@ -129,6 +130,43 @@ pub struct GitAuthentication {
     pub client_path: Option<String>,
     #[serde(default)]
     pub key_path: Option<String>,
+}
+
+impl GitAuthentication {
+    /// The profile Git runs with. A kind this version does not know is refused as the C# refuses it when it builds
+    /// the SSH command.
+    pub fn to_core(&self) -> anyhow::Result<sgd_core::GitAuthentication> {
+        use sgd_core::GitAuthenticationKind as Core;
+        let kind = match self.kind {
+            GitAuthenticationKind::GitDefaults => Core::GitDefaults,
+            GitAuthenticationKind::HttpsGcm => Core::HttpsGcm,
+            GitAuthenticationKind::OpenSshKey => Core::OpenSshKey,
+            GitAuthenticationKind::OpenSshAgent => Core::OpenSshAgent,
+            GitAuthenticationKind::Pageant => Core::Pageant,
+            GitAuthenticationKind::Unknown(_) => {
+                return Err(anyhow::Error::new(sgd_core::InvalidArgument(
+                    "Choose a supported authentication method.".into(),
+                )));
+            }
+        };
+        Ok(sgd_core::GitAuthentication { kind, client_path: self.client_path.clone(), key_path: self.key_path.clone() })
+    }
+
+    pub fn from_core(authentication: &sgd_core::GitAuthentication) -> Self {
+        use sgd_core::GitAuthenticationKind as Core;
+        let kind = match authentication.kind {
+            Core::GitDefaults => GitAuthenticationKind::GitDefaults,
+            Core::HttpsGcm => GitAuthenticationKind::HttpsGcm,
+            Core::OpenSshKey => GitAuthenticationKind::OpenSshKey,
+            Core::OpenSshAgent => GitAuthenticationKind::OpenSshAgent,
+            Core::Pageant => GitAuthenticationKind::Pageant,
+        };
+        GitAuthentication {
+            kind,
+            client_path: authentication.client_path.clone(),
+            key_path: authentication.key_path.clone(),
+        }
+    }
 }
 
 /// Saved authentication for one remote of one repository (keyed by common directory and remote name).
@@ -537,6 +575,22 @@ mod tests {
             Some("kept")
         );
         assert!(settings.check_for_updates);
+    }
+
+    #[test]
+    fn stored_authentication_converts_to_the_profile_git_runs_with() {
+        let stored = GitAuthentication {
+            kind: GitAuthenticationKind::OpenSshKey,
+            client_path: Some("C:/Tools/ssh.exe".into()),
+            key_path: Some("C:/Keys/id_ed25519".into()),
+        };
+        let core = stored.to_core().unwrap();
+        assert_eq!(core.kind, sgd_core::GitAuthenticationKind::OpenSshKey);
+        assert_eq!(GitAuthentication::from_core(&core), stored);
+        let unknown = GitAuthentication { kind: GitAuthenticationKind::Unknown(9), client_path: None, key_path: None };
+        let error = unknown.to_core().unwrap_err();
+        assert!(error.is::<sgd_core::InvalidArgument>());
+        assert_eq!(error.to_string(), "Choose a supported authentication method.");
     }
 
     #[test]

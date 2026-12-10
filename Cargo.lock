@@ -4747,6 +4747,7 @@ dependencies = [
  "tree-sitter-typescript",
  "tree-sitter-xml",
  "ui",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -1,13 +1,22 @@
-//! Application start: Zed `ui` set-up and the main window.
+//! Application start: assets and fonts, colours, the main window.
+//!
+//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
 
-use gpui::{App, Bounds, Font, Pixels, WindowBounds, WindowOptions, font, px, size};
+use std::path::PathBuf;
+
+use gpui::{
+    App, AppContext as _, Bounds, Font, Pixels, TaskExt as _, TitlebarOptions, WindowAppearance, WindowBounds,
+    WindowOptions, font, px, size,
+};
 use gpui_platform::application;
 use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
-use ui::prelude::*;
 
+use crate::assets::{self, Assets};
 use crate::palette::Palette;
+use crate::workspace::Workspace;
 
-/// Fonts and sizes for Zed's `ui` components (its typography asks the theme for them).
+/// Fonts and sizes for Zed's `ui` components (their typography asks the theme for them); the shell itself does not
+/// use `ui`, but a pane or later work that does would panic without this.
 struct AppFonts {
     ui: Font,
     buffer: Font,
@@ -31,38 +40,98 @@ impl ThemeSettingsProvider for AppFonts {
     }
 }
 
-struct Shell {
-    traced: std::rc::Rc<std::cell::Cell<bool>>,
-}
+const MIN_SIZE: (f32, f32) = (1040., 608.);
 
-impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::bench::first_frame(window, cx, self.traced.clone());
-        v_flex()
-            .size_full()
-            .bg(Palette::get(cx).surface_bg)
-            .p_4()
-            .gap_2()
-            .child(Label::new("Simple Git Desktop (GPUI)"))
-            .child(Button::new("hello", "Hello from Zed's ui"))
+fn palette_for(cx: &App) -> Palette {
+    match std::env::var("SGD_THEME").ok().as_deref() {
+        Some("dark") => Palette::dark(),
+        Some("light") => Palette::light(),
+        _ => match cx.window_appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Palette::dark(),
+            _ => Palette::light(),
+        },
     }
 }
 
+fn window_size() -> (f32, f32) {
+    std::env::var("SGD_WINDOW")
+        .ok()
+        .and_then(|value| {
+            let (w, h) = value.split_once(['x', 'X'])?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .unwrap_or((1270., 810.))
+}
+
+/// Starts the app. `repository` is the checkout to open (the first command-line argument).
 pub fn run() {
-    application().run(|cx: &mut App| {
+    let repository = std::env::args_os().nth(1).map(PathBuf::from);
+    application().with_assets(Assets).run(move |cx: &mut App| {
         crate::bench::init(cx);
+        assets::register_fonts(cx);
         theme::init(LoadThemes::JustBase, cx);
-        cx.set_global(Palette::light());
         theme::set_theme_settings_provider(
-            Box::new(AppFonts { ui: font("Segoe UI"), buffer: font("Cascadia Mono") }),
+            Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
             cx,
         );
-        let bounds = Bounds::centered(None, size(px(1270.), px(810.)), cx);
-        cx.open_window(
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-            |_, cx| cx.new(|_| Shell { traced: Default::default() }),
-        )
+        cx.set_global(palette_for(cx));
+        crate::text_input::bind_keys(cx);
+        crate::selector::bind_keys(cx);
+        crate::workspace::bind_keys(cx);
+
+        let (width, height) = window_size();
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Simple Git Desktop".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            window
+                .observe_window_appearance(|window, cx| {
+                    cx.set_global(palette_for(cx));
+                    window.refresh();
+                })
+                .detach();
+            let workspace = cx.new(|cx| Workspace::new(repository, window, cx));
+            if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {
+                log_events(&workspace, std::path::PathBuf::from(log), cx);
+            }
+            workspace
+        })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+/// `SGD_EVENT_LOG=<file>`: appends every `ShellEvent` with its time since the window opened and the bounds the bench
+/// would click, to check the timing hooks without the bench.
+fn log_events(workspace: &gpui::Entity<Workspace>, path: std::path::PathBuf, cx: &mut App) {
+    use std::io::Write;
+    let start = std::time::Instant::now();
+    cx.subscribe(workspace, move |workspace, event: &crate::workspace::ShellEvent, cx| {
+        let bounds = crate::kit::UiBounds::of(cx);
+        let rect = |id: &str| bounds.get(id).map(|b| format!("{b:?}")).unwrap_or_else(|| "-".into());
+        let (tab, idle) = {
+            let workspace = workspace.read(cx);
+            (workspace.current_tab(), workspace.is_idle())
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(
+                file,
+                "{:>7.1} ms {event:?} tab={tab:?} idle={idle} tab:history={} unstaged:0={} commit:0={} file:0={}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                rect("tab:history"),
+                rect("unstaged:0"),
+                rect("commit:0"),
+                rect("file:0"),
+            );
+        }
+    })
+    .detach();
 }

@@ -509,30 +509,101 @@ fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocatio
             }
         }
     }
-    for relative in &directories {
-        let directory = if relative.is_empty() { worktree.clone() } else { worktree.join(relative) };
-        if directory.is_dir() && is_reparse_point(&directory) {
+    // The directory checks are independent file-system queries (a few per directory, about 0.1 ms each on Windows),
+    // so they run on several threads; the rare attribute blob of a missing working file is read afterwards, here.
+    let directories: Vec<&String> = directories.iter().collect();
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let chunk = directories.len().div_ceil(threads).max(32);
+    let missing: Vec<&IndexEntry> = std::thread::scope(|scope| {
+        let workers: Vec<_> = directories
+            .chunks(chunk)
+            .map(|part| {
+                let (failed, attribute_entries) = (&failed, &attribute_entries);
+                scope.spawn(move || {
+                    let mut missing = Vec::new();
+                    for relative in part {
+                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        match check_attribute_directory(worktree, relative, attribute_entries) {
+                            Some(Some(entry)) => missing.push(entry),
+                            Some(None) => {}
+                            None => failed.store(true, std::sync::atomic::Ordering::Relaxed),
+                        }
+                    }
+                    missing
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
+    });
+    if failed.into_inner() {
+        return false;
+    }
+    for entry in missing {
+        let Ok(oid) = Oid::from_bytes(&entry.id) else { return false };
+        let Ok(blob) = repo.find_blob(oid) else { return false };
+        if blob.size() as u64 > SMALL_WORKING_FILE_LIMIT || blob.is_binary() {
             return false;
         }
-        let path = directory.join(".gitattributes");
-        let index_path = if relative.is_empty() { ".gitattributes".to_string() } else { format!("{relative}/.gitattributes") };
-        if !has_simple_attribute_file(&path, None) {
-            return false;
+        match std::str::from_utf8(blob.content()) {
+            Ok(text) if has_simple_attribute_text(text, None) => {}
+            _ => return false,
         }
-        if !path.exists()
-            && let Some(entry) = attribute_entries.get(index_path.as_str()) {
-                let Ok(oid) = Oid::from_bytes(&entry.id) else { return false };
-                let Ok(blob) = repo.find_blob(oid) else { return false };
-                if blob.size() as u64 > SMALL_WORKING_FILE_LIMIT || blob.is_binary() {
-                    return false;
-                }
-                match std::str::from_utf8(blob.content()) {
-                    Ok(text) if has_simple_attribute_text(text, None) => {}
-                    _ => return false,
-                }
-            }
     }
     true
+}
+
+/// One directory of `supports_workspace_attributes`: None when it rules the in-process route out (a linked
+/// directory, a working attribute file that is not simple); Some(Some(entry)) when its attribute file is tracked but
+/// missing on disk, so the tracked blob must be checked.
+fn check_attribute_directory<'a>(worktree: &Path, relative: &str, attribute_entries: &HashMap<&str, &'a IndexEntry>) -> Option<Option<&'a IndexEntry>> {
+    let directory = if relative.is_empty() { worktree.to_path_buf() } else { worktree.join(relative) };
+    let index_path = || if relative.is_empty() { ".gitattributes".to_string() } else { format!("{relative}/.gitattributes") };
+    // Windows: one attribute query per path instead of opening handles (std's metadata opens each file, about four
+    // times per directory). Anything unusual (a link on the way) takes the full checks below.
+    #[cfg(windows)]
+    {
+        const DIRECTORY: u32 = 0x10;
+        const REPARSE_POINT: u32 = 0x400;
+        let directory_attributes = file_attributes(&directory);
+        if directory_attributes.is_none_or(|a| a & DIRECTORY != 0 && a & REPARSE_POINT == 0) {
+            match file_attributes(&directory.join(".gitattributes")) {
+                None => return Some(attribute_entries.get(index_path().as_str()).copied()),
+                Some(a) if a & (DIRECTORY | REPARSE_POINT) == DIRECTORY => return Some(None),
+                Some(a) if a & REPARSE_POINT == 0 => {
+                    return has_simple_attribute_file(&directory.join(".gitattributes"), None).then_some(None);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if directory.is_dir() && is_reparse_point(&directory) {
+        return None;
+    }
+    let path = directory.join(".gitattributes");
+    if !has_simple_attribute_file(&path, None) {
+        return None;
+    }
+    if path.exists() {
+        return Some(None);
+    }
+    Some(attribute_entries.get(index_path().as_str()).copied())
+}
+
+/// `GetFileAttributesW`: None when the path does not exist (or cannot be queried).
+#[cfg(windows)]
+fn file_attributes(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated wide string that outlives the call.
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    (attributes != u32::MAX).then_some(attributes)
 }
 
 /// Distance in first-parent steps (at most 12) from `from` to `to`, or None (C#: `TryCountLinearTracking`).
@@ -568,7 +639,6 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
     if index.version != 2 || index.has_extension("link") || index.has_extension("sdir") || index_stamp(&index_path)? != stamp {
         return None;
     }
-
     let lease = git.native().open(git, directory, location)?;
     let repo = lease.repository();
     if repo.is_bare() || repo.is_shallow() || repo.workdir().is_none_or(|w| !same_path(w, directory)) || !same_path(repo.path(), git_directory) {
@@ -578,7 +648,6 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
     if !supports_workspace_status(&config) || !supports_workspace_attributes(repo, location, &index, &system_files) {
         return None;
     }
-
     // HEAD must exist (an unborn branch is Git's), and a detached HEAD has no branch.
     let head = repo.head().ok()?;
     let tip = head.peel_to_commit().ok()?.id();
@@ -606,7 +675,6 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
             }
         }
     }
-
     let mut options = StatusOptions::new();
     options.include_untracked(true).recurse_untracked_dirs(true).include_ignored(false).renames_head_to_index(true).renames_index_to_workdir(false);
     let statuses = repo.statuses(Some(&mut options)).ok()?;

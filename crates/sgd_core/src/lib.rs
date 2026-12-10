@@ -125,12 +125,11 @@ impl Git {
     /// The checkout's own folder with a `.git` directory is answered in-process (no `rev-parse` process), under the
     /// same conditions as the C# `TryReopenWorkspace`; anything else asks Git.
     pub fn open(&self, path: &Path) -> Result<RepositoryLocation> {
-        if self.read_options().status != ReadRoute::Command {
-            if let Some(location) = native::try_open(self, path) {
+        if self.read_options().status != ReadRoute::Command
+            && let Some(location) = native::try_open(self, path) {
                 self.used("open", true);
                 return Ok(location);
             }
-        }
         self.used("open", false);
         let path = full_path(path);
         let info = self.run(
@@ -245,13 +244,11 @@ impl Git {
         let options = self.read_options();
 
         let mut commits: Option<Vec<Commit>> = None;
-        if options.history != ReadRoute::Command && tip.len() == 40 && skip + wanted <= native::RECENT_HISTORY_LIMIT {
-            if let Some(recent) = native::try_read_recent_history(self, location, &tip) {
-                if recent.commits.len() >= skip + wanted || recent.complete {
+        if options.history != ReadRoute::Command && tip.len() == 40 && skip + wanted <= native::RECENT_HISTORY_LIMIT
+            && let Some(recent) = native::try_read_recent_history(self, location, &tip)
+                && (recent.commits.len() >= skip + wanted || recent.complete) {
                     commits = Some(recent.commits.into_iter().skip(skip).take(wanted).collect());
                 }
-            }
-        }
         self.used("history", commits.is_some());
         let mut commits = match commits {
             Some(commits) => commits,
@@ -307,12 +304,11 @@ impl Git {
                     && native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
             }
         };
-        if use_native && commit.len() == 40 {
-            if let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
+        if use_native && commit.len() == 40
+            && let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
                 self.used("commit_files", true);
                 return Ok(files);
             }
-        }
         self.used("commit_files", false);
         self.commit_files_command(location, &commit, parent.as_deref())
     }

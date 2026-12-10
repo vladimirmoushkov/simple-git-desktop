@@ -171,7 +171,7 @@ pub(crate) fn operation(git_directory: &Path) -> Option<String> {
 pub(crate) fn parse_history(output: &str) -> Vec<Commit> {
     let fields: Vec<&str> = output.split('\0').collect();
     fields
-        .chunks_exact(5)
+        .as_chunks::<5>().0.iter()
         .map(|record| Commit {
             id: limit_field(record[0], 8192),
             parents: record[1].split(' ').filter(|p| !p.is_empty()).map(str::to_string).collect(),

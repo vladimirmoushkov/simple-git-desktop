@@ -112,7 +112,7 @@ impl RouteSelector {
         }
         let Some(command) = timings.command else { return false };
         let prefer_native = native <= command;
-        if read % PROBE_INTERVAL == 0 { !prefer_native } else { prefer_native }
+        if read.is_multiple_of(PROBE_INTERVAL) { !prefer_native } else { prefer_native }
     }
 
     pub fn record(&self, key: &str, native: bool, milliseconds: f64) {
@@ -307,22 +307,20 @@ impl Git {
                 }
             }
         }
-        if let Some(program_data) = env("ProgramData") {
-            if Path::new(&program_data).join("Git").join("config").exists() {
+        if let Some(program_data) = env("ProgramData")
+            && Path::new(&program_data).join("Git").join("config").exists() {
                 return None; // Read by one implementation and not necessarily the other.
             }
-        }
         let locations = predicted_locations(&self.executable)?;
         if !self.native().align_search_paths(&locations) {
             return None;
         }
         let mut files = vec![locations.attributes_system.clone(), locations.attributes_global.clone()];
         // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
-        if let Some(client) = self.local_client_path() {
-            if let Some(mingw) = client.parent().and_then(|bin| bin.parent()) {
+        if let Some(client) = self.local_client_path()
+            && let Some(mingw) = client.parent().and_then(|bin| bin.parent()) {
                 files.push(full_path(mingw.join("etc").join("gitattributes")));
             }
-        }
         Some(files)
     }
 
@@ -595,8 +593,8 @@ fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocatio
         if !has_simple_attribute_file(&path) {
             return false;
         }
-        if !path.exists() {
-            if let Some(entry) = attribute_entries.get(index_path.as_str()) {
+        if !path.exists()
+            && let Some(entry) = attribute_entries.get(index_path.as_str()) {
                 let Ok(oid) = Oid::from_bytes(&entry.id) else { return false };
                 let Ok(blob) = repo.find_blob(oid) else { return false };
                 if blob.size() as u64 > SMALL_WORKING_FILE_LIMIT || blob.is_binary() {
@@ -607,7 +605,6 @@ fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocatio
                     _ => return false,
                 }
             }
-        }
     }
     true
 }
@@ -671,10 +668,9 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
                 upstream_name = Some(tracked.name().ok()??.to_string());
                 if let Some(distance) = linear_distance(repo, tip, upstream_tip) {
                     ahead = distance;
-                } else if let Some(distance) = linear_distance(repo, upstream_tip, tip) {
-                    behind = distance;
                 } else {
-                    return None;
+                    let distance = linear_distance(repo, upstream_tip, tip)?;
+                    behind = distance;
                 }
             }
             Err(_) => {

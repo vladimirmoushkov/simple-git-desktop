@@ -175,6 +175,44 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            "side" => {
+                // side <path> [--staged|--untracked|--conflict|--commit <id>] [--old]: the text a diff side would be coloured from
+                let path = rest.first().cloned().expect("side <path>");
+                let mut kind = DiffKind::Worktree;
+                let (mut commit, mut parent) = (None, None);
+                if rest.iter().any(|a| a == "--staged") {
+                    kind = DiffKind::Index;
+                }
+                if rest.iter().any(|a| a == "--untracked") {
+                    kind = DiffKind::Untracked;
+                }
+                if rest.iter().any(|a| a == "--conflict") {
+                    kind = DiffKind::Conflict;
+                }
+                if let Some(index) = rest.iter().position(|a| a == "--commit") {
+                    kind = DiffKind::Commit;
+                    let page = git.history_page(&location, &rest[index + 1], 0, 1)?;
+                    commit = Some(page.items[0].id.clone());
+                    parent = page.items[0].parents.first().cloned();
+                }
+                let request = DiffRequest {
+                    directory: location.command_directory().clone(),
+                    path,
+                    old_path: None,
+                    kind,
+                    commit,
+                    parent,
+                    ignore_whitespace: false,
+                    full_context: false,
+                };
+                let started = Instant::now();
+                let text = git.side_text(&location, &request, !rest.iter().any(|a| a == "--old"))?;
+                eprintln!("# side: {:.1} ms ({})", ms(started), text.as_ref().map(|t| format!("{} bytes", t.len())).unwrap_or("none".into()));
+                if print
+                    && let Some(text) = text {
+                        print!("{text}");
+                    }
+            }
             "stashes" => {
                 let stashes = git.stashes(&location)?;
                 eprintln!("# stashes: {:.1} ms ({})", ms(started), stashes.len());

@@ -22,7 +22,7 @@ pub struct StartupResult {
 
 enum State {
     Running,
-    Ready(Result<StartupResult>),
+    Ready(Box<Result<StartupResult>>),
     Taken,
 }
 
@@ -44,7 +44,7 @@ pub fn start_read(path: PathBuf) -> StartupRead {
         .name("sgd-startup-read".into())
         .spawn(move || {
             let result = read(path);
-            *worker.0.lock().unwrap() = State::Ready(result);
+            *worker.0.lock().unwrap() = State::Ready(Box::new(result));
             worker.1.notify_all();
         })
         .expect("start the startup read");
@@ -84,7 +84,7 @@ impl StartupRead {
 
     fn take(state: &mut State) -> Option<Result<StartupResult>> {
         match std::mem::replace(state, State::Taken) {
-            State::Ready(result) => Some(result),
+            State::Ready(result) => Some(*result),
             State::Running => {
                 *state = State::Running;
                 None

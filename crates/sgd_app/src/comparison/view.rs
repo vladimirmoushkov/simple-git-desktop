@@ -21,8 +21,8 @@ use gpui::{
 };
 use sgd_model::{Document, FILLER, Layout, Row, RowKind};
 
-use super::syntax::{Class, SharedTokens, TokenSpan};
 use crate::palette::Palette;
+use sgd_workspace::syntax::{Class, SharedTokens, TokenSpan};
 
 const LINE_HEIGHT: f32 = 20.0;
 const MARKER_WIDTH: f32 = 16.0;
@@ -756,7 +756,7 @@ impl DiffView {
         cx: &mut App,
         palette: &Palette,
         doc: &Document,
-        tokens: Option<&super::syntax::Tokens>,
+        tokens: Option<&sgd_workspace::syntax::Tokens>,
         rows: &[u32],
         pane: PaneRect,
         origin: Point<Pixels>,
@@ -982,7 +982,7 @@ impl DiffView {
         cx: &mut App,
         palette: &Palette,
         doc: &Document,
-        tokens: Option<&super::syntax::Tokens>,
+        tokens: Option<&sgd_workspace::syntax::Tokens>,
         row: &Row<'_>,
         x: f32,
         top: f32,

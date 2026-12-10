@@ -1,18 +1,26 @@
-//! Application start: assets and fonts, colours, the main window.
+//! Application start: assets and fonts, colours, the main window. Port of `Desktop/Program.cs` and `App.axaml.cs`:
+//! the start-up read begins before GPUI, the settings load on the main thread meanwhile, and the window hosts the
+//! shell (`sgd_workspace::shell::ShellViewModel`).
 //!
 //! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{
     App, AppContext as _, Bounds, Font, Pixels, TaskExt as _, TitlebarOptions, WindowAppearance, WindowBounds,
     WindowOptions, font, px, size,
 };
 use gpui_platform::application;
+use sgd_workspace::platform::{CoreGitDiscovery, OsInfo};
+use sgd_workspace::settings::{SettingsLocation, SettingsStore};
+use sgd_workspace::shell::{ShellOptions, ShellViewModel};
+use sgd_workspace::workflow::StartupRead;
 use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
 
 use crate::assets::{self, Assets};
 use crate::palette::Palette;
+use crate::platform::PlatformFileWatcher;
 use crate::workspace::Workspace;
 
 /// Fonts and sizes for Zed's `ui` components (their typography asks the theme for them); the shell itself does not
@@ -94,7 +102,10 @@ pub fn run() {
     }
     let repository = std::env::args_os().nth(1).map(PathBuf::from);
     // The first status read starts before GPUI and the window (C#: `StartupRead`).
-    let startup = repository.clone().map(sgd_core::start_read);
+    let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path)));
+    // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
+    let mut settings = SettingsStore::new(SettingsLocation::resolve());
+    settings.load();
     application().with_assets(Assets).run(move |cx: &mut App| {
         crate::bench::init(cx);
         assets::register_fonts(cx);
@@ -127,7 +138,23 @@ pub fn run() {
                     window.refresh();
                 })
                 .detach();
-            let workspace = cx.new(|cx| Workspace::new(repository, startup, window, cx));
+            let shell = cx.new(|cx| {
+                let mut shell = ShellViewModel::new(
+                    ShellOptions {
+                        discovery: Arc::new(CoreGitDiscovery),
+                        watcher: Some(Arc::new(PlatformFileWatcher)),
+                        settings,
+                        comparisons: None,
+                        os: OsInfo::current(),
+                    },
+                    cx,
+                );
+                if let Some(startup) = startup {
+                    shell.use_startup_read(startup, cx);
+                }
+                shell
+            });
+            let workspace = cx.new(|cx| Workspace::new(shell, repository, window, cx));
             sgd_workspace::latency::set_main_window(window);
             crate::bench::start(&workspace, window, cx);
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {
@@ -150,7 +177,7 @@ fn log_events(workspace: &gpui::Entity<Workspace>, path: std::path::PathBuf, cx:
         let rect = |id: &str| bounds.get(id).map(|b| format!("{b:?}")).unwrap_or_else(|| "-".into());
         let (tab, idle) = {
             let workspace = workspace.read(cx);
-            (workspace.current_tab(), workspace.is_idle())
+            (workspace.current_tab(cx), workspace.is_idle(cx))
         };
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(

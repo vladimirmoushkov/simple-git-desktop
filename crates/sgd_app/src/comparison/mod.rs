@@ -1,26 +1,25 @@
-//! The comparison pane: header (file name, folder, +/- counts), toolbar and the drawn diff (Split and Unified).
-//! Ports `Desktop/Views/ComparisonPane.axaml`, `Desktop/Controls/DiffView.cs` and `Workspace/Comparison/*`.
+//! The comparison pane: header (file name, folder, +/- counts), toolbar and the drawn diff (Split and Unified). Ports
+//! `Desktop/Views/ComparisonPane.axaml` and `Desktop/Controls/DiffView.cs`; it draws a `ComparisonWorkflow`
+//! (`sgd_workspace`), which reads, caches and colours the comparison.
 //!
-//! Owner: the diff agent. The shell only calls the public API below (`init`, `new`, `show`, `clear`, `set_layout`,
-//! `focus`, `next_change`, `previous_change`) and subscribes to `ComparisonEvent`; keep those signatures stable.
+//! The pane binds: the workflow's events set the drawn document and its colours, and its `ViewState` gives the centered
+//! message. The layout (Unified, Split, Stacked) is the view's own setting, as in C#.
 
 #![allow(clippy::too_many_arguments)]
 
 mod icons;
-mod load;
-mod syntax;
 mod view;
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use gpui::{
     App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, Render, SharedString,
-    Subscription, Task, Window, canvas, div, prelude::*, px,
+    Subscription, Window, canvas, div, prelude::*, px,
 };
-use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
-use sgd_model::{Document, Status};
+use sgd_core::DiffRequest;
+use sgd_model::Status;
+use sgd_workspace::workflow::{ComparisonEvent as WorkflowEvent, ComparisonWorkflow};
 use ui::Tooltip;
 
 pub use self::view::ViewProbe;
@@ -28,6 +27,7 @@ use self::view::{DiffEvent, DiffView};
 use crate::palette::Palette;
 
 pub use sgd_model::Layout;
+pub use sgd_workspace::workflow::Timings;
 
 /// Emitted when a requested diff is on screen, for the timing trace.
 #[derive(Debug, Clone)]
@@ -45,17 +45,6 @@ pub enum ComparisonEvent {
     Failed { request: DiffRequest, message: String },
 }
 
-/// How long the last comparison took, for the bench and the demo's log.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Timings {
-    /// Git (and the cache) until the patch lines were in memory, in milliseconds.
-    pub read_ms: f64,
-    /// Building the rows from the patch.
-    pub build_ms: f64,
-    pub from_cache: bool,
-    pub rows: usize,
-}
-
 const CODE_FONT: &[u8] = include_bytes!("../../../../src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-Regular.ttf");
 const CODE_FONT_BOLD: &[u8] = include_bytes!("../../../../src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-Bold.ttf");
 
@@ -69,33 +58,14 @@ pub fn init(cx: &mut App) {
 /// What the body shows.
 enum Body {
     Rows,
-    Message(String, Option<&'static str>),
+    Message(SharedString, Option<(SharedString, sgd_workspace::Handler)>),
 }
 
 pub struct ComparisonPane {
-    git: Git,
+    workflow: Entity<ComparisonWorkflow>,
     diff: Entity<DiffView>,
-    /// The request as the shell gave it (without the toolbar's options) and its checkout.
-    last: Option<(RepositoryLocation, DiffRequest)>,
-    /// The request being shown or read (with the toolbar's options).
-    request: Option<DiffRequest>,
-    /// The document on screen and the request it answers.
-    document: Option<(Arc<Document>, DiffRequest)>,
-    loading: bool,
-    /// Loading for more than 150 ms: say so instead of showing the old rows.
-    show_loading: bool,
-    error: Option<String>,
     layout: Layout,
-    ignore_whitespace: bool,
-    full_context: bool,
-    generation: u64,
-    cache: Arc<Mutex<load::Cache>>,
-    task: Option<Task<()>>,
-    syntax_task: Option<Task<()>>,
-    /// Colours are being read or parsed.
-    syntax_busy: bool,
-    timings: Timings,
-    /// A notice or message state that must report `Shown` once it is on screen.
+    /// A notice, an error or a reused comparison that must report `Shown` once it is on screen.
     pending_shown: Option<(DiffRequest, usize)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -105,8 +75,12 @@ impl EventEmitter<ComparisonEvent> for ComparisonPane {}
 /// See `ComparisonPane::probe`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PaneProbe {
+    /// The shown document's identity (0 for none).
     pub document: usize,
+    /// A read is running (a new document, or the shown one revalidated by a refresh).
     pub loading: bool,
+    /// A new document is being read (not a revalidation of the shown one).
+    pub replacing: bool,
     pub rows: Option<usize>,
     pub view: ViewProbe,
 }
@@ -118,59 +92,116 @@ impl Focusable for ComparisonPane {
 }
 
 impl ComparisonPane {
-    pub fn new(git: Git, cx: &mut Context<Self>) -> Self {
+    pub fn new(workflow: Entity<ComparisonWorkflow>, cx: &mut Context<Self>) -> Self {
         let diff = cx.new(DiffView::new);
-        let subscription = cx.subscribe(&diff, |this, _diff, event: &DiffEvent, cx| match event {
-            DiffEvent::Viewport => cx.notify(),
-            DiffEvent::FirstRows { rows } => {
-                if let Some((_, request)) = &this.document {
-                    cx.emit(ComparisonEvent::Shown { request: request.clone(), rows: *rows });
+        let subscriptions = vec![
+            cx.subscribe(&diff, |this, _diff, event: &DiffEvent, cx| match event {
+                DiffEvent::Viewport => cx.notify(),
+                DiffEvent::FirstRows { rows } => {
+                    if let Some(request) = this.shown_request(cx) {
+                        cx.emit(ComparisonEvent::Shown { request, rows: *rows });
+                    }
                 }
-            }
-            DiffEvent::Complete => {
-                if let Some((_, request)) = &this.document {
-                    cx.emit(ComparisonEvent::Complete { request: request.clone() });
+                DiffEvent::Complete => {
+                    if let Some(request) = this.shown_request(cx) {
+                        cx.emit(ComparisonEvent::Complete { request });
+                    }
                 }
-            }
-            DiffEvent::ViewportChanged => cx.emit(ComparisonEvent::ViewportChanged),
-        });
-        ComparisonPane {
-            git,
+                DiffEvent::ViewportChanged => cx.emit(ComparisonEvent::ViewportChanged),
+            }),
+            cx.subscribe(&workflow, |this, _workflow, event: &WorkflowEvent, cx| this.on_workflow(event, cx)),
+            cx.observe(&workflow, |_, _, cx| cx.notify()),
+        ];
+        let mut this = ComparisonPane {
+            workflow,
             diff,
-            last: None,
-            request: None,
-            document: None,
-            loading: false,
-            show_loading: false,
-            error: None,
             layout: Layout::Split,
-            ignore_whitespace: false,
-            full_context: false,
-            generation: 0,
-            cache: Arc::new(Mutex::new(load::Cache::default())),
-            task: None,
-            syntax_task: None,
-            syntax_busy: false,
-            timings: Timings::default(),
             pending_shown: None,
-            _subscriptions: vec![subscription],
+            _subscriptions: subscriptions,
+        };
+        this.sync_document(false, cx);
+        this
+    }
+
+    pub fn workflow(&self) -> &Entity<ComparisonWorkflow> {
+        &self.workflow
+    }
+
+    fn shown_request(&self, cx: &App) -> Option<DiffRequest> {
+        self.workflow.read(cx).document().map(|shown| shown.request.clone())
+    }
+
+    fn on_workflow(&mut self, event: &WorkflowEvent, cx: &mut Context<Self>) {
+        match event {
+            WorkflowEvent::DocumentChanged { same_file } => self.sync_document(*same_file, cx),
+            WorkflowEvent::TokensChanged => {
+                let workflow = self.workflow.read(cx);
+                let tokens = workflow.tokens().cloned();
+                let document = workflow.document().map(|shown| shown.document.clone());
+                self.diff.update(cx, |diff, cx| match (document, tokens) {
+                    (Some(document), Some(tokens)) => diff.set_tokens(&document, tokens, cx),
+                    _ => diff.set_colours_pending(false, cx),
+                });
+            }
+            WorkflowEvent::ColoursPending => self.diff.update(cx, |diff, cx| diff.set_colours_pending(true, cx)),
+            WorkflowEvent::Reused { request } => {
+                let rows = self.document_rows(cx).unwrap_or(0);
+                self.pending_shown = Some((request.clone(), rows));
+                cx.notify();
+            }
+            WorkflowEvent::Presented => {}
+            WorkflowEvent::Failed { request, message } => {
+                cx.emit(ComparisonEvent::Failed { request: request.clone(), message: message.clone() });
+            }
         }
+    }
+
+    /// Hands the workflow's document to the drawn diff (rows), or reports the notice once it is on screen.
+    fn sync_document(&mut self, same_file: bool, cx: &mut Context<Self>) {
+        let workflow = self.workflow.read(cx);
+        let shown = workflow.document().cloned();
+        let tokens = workflow.tokens().cloned();
+        let failed = workflow.state().read(cx).is_error();
+        let layout = self.layout;
+        match shown {
+            Some(shown) if shown.has_rows() => {
+                let document = shown.document.clone();
+                self.diff.update(cx, |diff, cx| {
+                    diff.set_document(Some(document.clone()), same_file, cx);
+                    if let Some(tokens) = tokens {
+                        diff.set_tokens(&document, tokens, cx);
+                    }
+                    diff.set_layout(layout, cx);
+                });
+            }
+            Some(shown) => {
+                self.diff.update(cx, |diff, cx| diff.set_document(None, false, cx));
+                if !failed {
+                    self.pending_shown = Some((shown.request, 0));
+                }
+            }
+            None => self.diff.update(cx, |diff, cx| diff.set_document(None, false, cx)),
+        }
+        cx.notify();
     }
 
     /// For the bench (read-only): the shown document's identity (0 for none), whether a read is running, and the
     /// view's geometry.
     pub fn probe(&self, cx: &App) -> PaneProbe {
+        let workflow = self.workflow.read(cx);
         PaneProbe {
-            document: self.document.as_ref().map_or(0, |(doc, _)| Arc::as_ptr(doc) as usize),
-            loading: self.loading,
-            rows: self.document_rows(),
+            document: workflow.document().map_or(0, |shown| Arc::as_ptr(&shown.document) as usize),
+            loading: workflow.is_reading(),
+            replacing: workflow.is_loading(),
+            rows: self.document_rows(cx),
             view: self.diff.read(cx).probe(),
         }
     }
 
     /// The bench's `document` event fields (C#: `BenchDriver.WriteDocument`).
-    pub fn document_info(&self) -> Option<serde_json::Value> {
-        let (doc, request) = self.document.as_ref()?;
+    pub fn document_info(&self, cx: &App) -> Option<serde_json::Value> {
+        let shown = self.workflow.read(cx).document()?;
+        let (doc, request) = (&shown.document, &shown.request);
         Some(serde_json::json!({
             "path": request.path,
             "rows": doc.row_count(Layout::Split),
@@ -190,40 +221,20 @@ impl ComparisonPane {
     }
 
     /// Nothing is being read, built or coloured.
-    pub fn is_idle(&self) -> bool {
-        !self.loading && !self.syntax_busy
+    pub fn is_idle(&self, cx: &App) -> bool {
+        self.workflow.read(cx).is_idle()
     }
 
     /// The row count of the rows on screen (None while there are no rows, e.g. a notice).
-    pub fn document_rows(&self) -> Option<usize> {
-        if self.error.is_some() {
+    pub fn document_rows(&self, cx: &App) -> Option<usize> {
+        let workflow = self.workflow.read(cx);
+        if workflow.state().read(cx).is_error() {
             return None;
         }
-        let (doc, _) = self.document.as_ref()?;
+        let shown = workflow.document()?;
+        let doc = &shown.document;
         (doc.status() == Status::Complete && doc.notice().is_none() && doc.row_count(self.layout) > 0)
             .then(|| doc.row_count(self.layout))
-    }
-
-    /// Shows the diff for `request`. Reads run in the background; the latest call wins.
-    pub fn show(&mut self, location: RepositoryLocation, request: DiffRequest, cx: &mut Context<Self>) {
-        self.last = Some((location, request));
-        self.load(cx);
-    }
-
-    /// Nothing selected: the empty state.
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
-        self.last = None;
-        self.request = None;
-        self.document = None;
-        self.loading = false;
-        self.show_loading = false;
-        self.error = None;
-        self.task = None;
-        self.syntax_task = None;
-        self.syntax_busy = false;
-        self.diff.update(cx, |diff, cx| diff.set_document(None, false, cx));
-        cx.notify();
     }
 
     /// The layout (Unified, Split, Stacked), shared with the settings by the shell.
@@ -237,8 +248,8 @@ impl ComparisonPane {
         self.layout
     }
 
-    pub fn last_timings(&self) -> Timings {
-        self.timings
+    pub fn last_timings(&self, cx: &App) -> Timings {
+        self.workflow.read(cx).last_timings()
     }
 
     /// Moves keyboard focus to the diff (F6 pane focus).
@@ -254,230 +265,18 @@ impl ComparisonPane {
         self.diff.update(cx, |diff, cx| diff.previous_change(cx));
     }
 
-    fn with_options(&self, mut request: DiffRequest) -> DiffRequest {
-        request.ignore_whitespace = self.ignore_whitespace;
-        request.full_context = self.full_context;
-        request
-    }
-
-    /// Reads the comparison of the last request with the current options (latest request wins).
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let Some((location, request)) = self.last.clone() else { return };
-        let request = self.with_options(request);
-        // The same request again (a refresh revalidating the shown file) keeps its colouring going.
-        let same_request = self.request.as_ref() == Some(&request);
-        self.generation += 1;
-        let generation = self.generation;
-        self.request = Some(request.clone());
-        self.error = None;
-
-        // Returning to an unchanged commit comparison reuses it without reading or redrawing.
-        if let Some((_, shown)) = &self.document
-            && shown == &request
-            && request.kind == DiffKind::Commit
-        {
-            self.loading = false;
-            self.show_loading = false;
-            self.task = None;
-            let rows = self.document.as_ref().map_or(0, |(doc, _)| doc.row_count(self.layout));
-            self.pending_shown = Some((request, rows));
-            cx.notify();
-            return;
-        }
-
-        self.loading = true;
-        self.show_loading = false;
-        if !same_request {
-            self.syntax_task = None;
-            self.syntax_busy = false;
-        }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(150)).await;
-            this.update(cx, |this, cx| {
-                if this.generation == generation && this.loading {
-                    this.show_loading = true;
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-
-        let git = self.git.clone();
-        let cache = self.cache.clone();
-        let read_request = request.clone();
-        self.task = Some(cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { load::read(&git, &location, &read_request, &cache) }).await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| this.finish(generation, request, result, cx)).ok();
-        }));
-        cx.notify();
-    }
-
-    fn finish(
-        &mut self,
-        generation: u64,
-        request: DiffRequest,
-        result: anyhow::Result<load::Loaded>,
-        cx: &mut Context<Self>,
-    ) {
-        if generation != self.generation {
-            return;
-        }
-        self.loading = false;
-        self.show_loading = false;
-        match result {
-            Err(error) => {
-                let message = error.to_string();
-                self.error = Some(message.clone());
-                self.document = None;
-                self.diff.update(cx, |diff, cx| diff.set_document(None, false, cx));
-                cx.emit(ComparisonEvent::Failed { request, message });
-            }
-            Ok(loaded) => {
-                let doc = loaded.doc;
-                // Revalidated unchanged (C#: the shown document is kept and `Presented` raised): nothing is redrawn.
-                if self.error.is_none()
-                    && let Some((shown, shown_request)) = &self.document
-                    && Arc::ptr_eq(shown, &doc)
-                    && shown_request == &request
-                {
-                    self.timings.from_cache = loaded.from_cache;
-                    cx.notify();
-                    return;
-                }
-                self.timings = Timings {
-                    read_ms: loaded.read_ms,
-                    build_ms: doc.build_ms,
-                    from_cache: loaded.from_cache,
-                    rows: doc.row_count(self.layout),
-                };
-                if doc.status() == Status::Failed {
-                    let message = doc.error.clone().unwrap_or_default();
-                    self.error = Some(message.clone());
-                    cx.emit(ComparisonEvent::Failed { request: request.clone(), message });
-                }
-                let same_file = self.document.as_ref().is_some_and(|(_, shown)| same_file(shown, &request));
-                let has_rows =
-                    doc.status() == Status::Complete && doc.row_count(self.layout) > 0 && doc.notice().is_none();
-                self.document = Some((doc.clone(), request.clone()));
-                if has_rows {
-                    self.diff.update(cx, |diff, cx| diff.set_document(Some(doc.clone()), same_file, cx));
-                    if let Some(tokens) = loaded.tokens {
-                        self.diff.update(cx, |diff, cx| diff.set_tokens(&doc, tokens, cx));
-                    }
-                    self.diff.update(cx, |diff, cx| diff.set_layout(self.layout, cx));
-                    self.start_syntax(doc, request, cx);
-                } else {
-                    self.diff.update(cx, |diff, cx| diff.set_document(None, false, cx));
-                    if self.error.is_none() {
-                        self.pending_shown = Some((request, 0));
-                    }
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    /// Colours for the rows, a moment after the plain text is shown (the full sides are read and parsed in the
-    /// background; a selection that moves on before then reads nothing).
-    fn start_syntax(&mut self, doc: Arc<Document>, request: DiffRequest, cx: &mut Context<Self>) {
-        self.syntax_task = None;
-        self.syntax_busy = false;
-        if !syntax::supports(&request.path) && !request.old_path.as_deref().is_some_and(syntax::supports) {
-            return;
-        }
-        let Some((location, _)) = self.last.clone() else { return };
-        self.syntax_busy = true;
-        self.diff.update(cx, |diff, cx| diff.set_colours_pending(true, cx));
-        let git = self.git.clone();
-        self.syntax_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            let parsed = doc.clone();
-            let tokens = cx
-                .background_spawn(async move {
-                    // Both sides at once, as the C# app reads them.
-                    let (old, new) = std::thread::scope(|scope| {
-                        let old = (request.kind != DiffKind::Untracked)
-                            .then(|| scope.spawn(|| git.side_text(&location, &request, false).ok().flatten()));
-                        let new = git.side_text(&location, &request, true).ok().flatten();
-                        (old.and_then(|h| h.join().ok().flatten()), new)
-                    });
-                    syntax::colour(&parsed, &request.path, request.old_path.as_deref(), old.as_deref(), new.as_deref())
-                })
-                .await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| {
-                this.syntax_busy = false;
-                this.diff.update(cx, |diff, cx| match tokens {
-                    Some(tokens) => diff.set_tokens(&doc, Arc::new(tokens), cx),
-                    None => diff.set_colours_pending(false, cx),
-                });
-            })
-            .ok();
-        }));
-    }
-
     fn body(&self, cx: &App) -> Body {
-        let request = self.request.as_ref();
-        if request.is_none() {
-            return Body::Message("Select a file to see its changes".into(), None);
+        let state = self.workflow.read(cx).state().read(cx);
+        if state.is_visible() {
+            let action = match (state.action_label(), state.action()) {
+                (Some(label), Some(action)) => Some((label.clone(), action.clone())),
+                _ => None,
+            };
+            return Body::Message(state.message().clone(), action);
         }
-        if self.show_loading {
-            return Body::Message("Reading changes…".into(), None);
-        }
-        if let Some(error) = &self.error {
-            return Body::Message(format!("Unable to load this comparison. {}", summarize(error)), Some("Try again"));
-        }
-        let Some((doc, shown)) = &self.document else {
-            // Still reading the first comparison: nothing to say yet.
-            return Body::Message(String::new(), None);
-        };
-        let request = request.unwrap();
-        if shown != request {
-            // The old rows stay until the new ones arrive (a re-read, or a selection that is still loading).
-            return if self.diff.read(cx).has_rows() { Body::Rows } else { Body::Message(String::new(), None) };
-        }
-        match doc.status() {
-            Status::TooLarge => Body::Message(
-                format!(
-                    "This comparison is too large to show here (more than {} lines).",
-                    group(sgd_model::MAX_SOURCE_ROWS as u32)
-                ),
-                None,
-            ),
-            Status::Failed => Body::Message(
-                format!("Unable to load this comparison. {}", summarize(doc.error.as_deref().unwrap_or(""))),
-                Some("Try again"),
-            ),
-            Status::Complete => {
-                if let Some(notice) = doc.notice() {
-                    Body::Message(notice, None)
-                } else if doc.row_count(self.layout) == 0 {
-                    Body::Message(
-                        if request.ignore_whitespace {
-                            "No changes with whitespace ignored"
-                        } else {
-                            "No textual changes"
-                        }
-                        .into(),
-                        None,
-                    )
-                } else {
-                    Body::Rows
-                }
-            }
-        }
+        // The old rows stay until the new ones arrive (a re-read, or a selection that is still loading).
+        if self.diff.read(cx).has_rows() { Body::Rows } else { Body::Message(SharedString::default(), None) }
     }
-}
-
-fn same_file(a: &DiffRequest, b: &DiffRequest) -> bool {
-    a.kind == b.kind && a.path == b.path && a.directory == b.directory && a.commit == b.commit && a.parent == b.parent
-}
-
-/// The first line of Git's message, trimmed.
-fn summarize(error: &str) -> String {
-    error.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("").to_string()
 }
 
 fn group(value: u32) -> String {
@@ -536,7 +335,7 @@ impl Render for ComparisonPane {
                     .items_center()
                     .gap(px(10.0))
                     .child(div().text_size(px(13.0)).text_color(palette.text_muted).child(text));
-                if let Some(label) = action {
+                if let Some((label, action)) = action {
                     column = column.child(
                         div()
                             .id("retry")
@@ -552,7 +351,7 @@ impl Render for ComparisonPane {
                             .cursor_pointer()
                             .hover(|style| style.bg(palette.row_hover))
                             .child(label)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.load(cx))),
+                            .on_click(move |_: &ClickEvent, window, cx| action(window, cx)),
                     );
                 }
                 div()
@@ -582,12 +381,13 @@ impl Render for ComparisonPane {
 impl ComparisonPane {
     fn render_header(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let palette = *palette;
-        let request = self.request.clone();
-        let document = self
-            .document
-            .as_ref()
-            .filter(|(_, shown)| Some(shown) == request.as_ref() || request.is_none())
-            .map(|(doc, _)| doc.clone());
+        let workflow = self.workflow.read(cx);
+        let request = workflow.request().cloned();
+        let (ignore_whitespace, full_context) = (workflow.ignore_whitespace(), workflow.full_context());
+        let document = workflow
+            .document()
+            .filter(|shown| Some(&shown.request) == request.as_ref() || request.is_none())
+            .map(|shown| shown.document.clone());
         let counted = document.as_ref().filter(|doc| doc.status() != Status::TooLarge);
 
         let mut left = div().flex().items_center().min_w_0().overflow_hidden().gap(px(0.0));
@@ -755,18 +555,14 @@ impl ComparisonPane {
                     ))
                     .child(segment("stacked", icons::STACKED, Layout::Stacked, "Stacked: before above, after below")),
             )
-            .child(
-                toggle("whitespace", icons::WHITESPACE, self.ignore_whitespace, "Ignore whitespace changes").on_click(
-                    cx.listener(|this, _: &ClickEvent, _window, cx| {
-                        this.ignore_whitespace = !this.ignore_whitespace;
-                        this.load(cx);
-                    }),
-                ),
-            )
-            .child(toggle("fullcontext", icons::FULL_CONTEXT, self.full_context, "Show the whole file").on_click(
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.full_context = !this.full_context;
-                    this.load(cx);
+            .child(toggle("whitespace", icons::WHITESPACE, ignore_whitespace, "Ignore whitespace changes").on_click(
+                cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.workflow.update(cx, |workflow, cx| workflow.set_ignore_whitespace(!ignore_whitespace, cx));
+                }),
+            ))
+            .child(toggle("fullcontext", icons::FULL_CONTEXT, full_context, "Show the whole file").on_click(
+                cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.workflow.update(cx, |workflow, cx| workflow.set_full_context(!full_context, cx));
                 }),
             ))
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(6.0)).bg(palette.line))

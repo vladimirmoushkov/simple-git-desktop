@@ -1,57 +1,63 @@
-//! The application shell: state, data flow and the window's root view. The views are in `title_bar.rs` and
-//! `sidebar.rs` (more `impl Workspace`).
+//! The window's root view. Port of `Desktop/Views/MainWindow.axaml(.cs)`: it hosts the shell's view models
+//! (`sgd_workspace::shell::ShellViewModel` and the entities it owns) and only binds and draws. The views are in
+//! `title_bar.rs` and `sidebar.rs` (more `impl Workspace`); the comparison column is `comparison::ComparisonPane`.
 //!
-//! Data flow (docs/ARCHITECTURE.md): every `sgd_core` call runs in `cx.background_spawn`; each kind of request keeps
-//! its `Task` in a field, so a newer request drops the older one (the latest wins); results are applied on the UI
-//! thread. F5 re-reads the status, worktrees, branches, stashes and the current History page and keeps the selections
-//! whose items still exist.
+//! Data flow (docs/ARCHITECTURE.md): the workflows read Git on workers and apply the results on the UI thread; this
+//! view reads their state while it renders, so GPUI redraws the window when one of them notifies. The window keeps
+//! only view state here: flyouts, scroll positions, focus and the bench's frame milestones. Keys go through the
+//! command registry (`CommandRegistry::dispatch_keystroke`); up and down move the selection of the shown list.
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::Utc;
 use gpui::{
-    Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render, SharedString, Subscription, Task,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, Subscription,
     UniformListScrollHandle, Window, actions, div, prelude::*, px,
 };
-use sgd_core::{
-    BranchReference, Commit, Git, Identity, RepositoryLocation, RepositoryStatus, StashEntry, StreamPage, Worktree,
+use sgd_core::Commit;
+use sgd_workspace::commands::{
+    CommandHandler, CommandRegistry, history_commands, repository_commands, workspace_commands,
+};
+use sgd_workspace::shell::{ShellViewModel, StatusViewModel, TitleBarViewModel};
+use sgd_workspace::workflow::{
+    ChangeSection, ChangeSelection, ChangesWorkflow, HistoryEvent, HistoryWorkflow, WorkspaceController,
+    WorkspaceEvent, WorkspaceView,
 };
 
 use crate::comparison::ComparisonPane;
-use crate::items::{CommitRow, FileRow};
 use crate::kit::UiBounds;
 use crate::palette::Palette;
 use crate::selector::{SelItem, Selector, SelectorEvent};
 use crate::text_input::{TextInput, TextInputEvent};
 
-actions!(sg_workspace, [Refresh, ShowChanges, ShowHistory, SelectNextRow, SelectPrevRow]);
+actions!(sg_workspace, [SelectNextRow, SelectPrevRow]);
 
-pub fn bind_keys(cx: &mut gpui::App) {
+/// Up and down move the selection of the shown list (the lists' own keys in C#). Every other shortcut is a command
+/// (`sgd_workspace::commands`), dispatched by the root's key handler.
+pub fn bind_keys(cx: &mut App) {
     use gpui::KeyBinding;
     cx.bind_keys([
-        KeyBinding::new("f5", Refresh, Some("SgWorkspace")),
-        KeyBinding::new("ctrl-r", Refresh, Some("SgWorkspace")),
-        KeyBinding::new("ctrl-1", ShowChanges, Some("SgWorkspace")),
-        KeyBinding::new("ctrl-2", ShowHistory, Some("SgWorkspace")),
-        KeyBinding::new("cmd-1", ShowChanges, Some("SgWorkspace")),
-        KeyBinding::new("cmd-2", ShowHistory, Some("SgWorkspace")),
         KeyBinding::new("down", SelectNextRow, Some("SgWorkspace")),
         KeyBinding::new("up", SelectPrevRow, Some("SgWorkspace")),
     ]);
 }
 
+/// The sidebar's tab (C#: `WorkspaceView`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Changes,
     History,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section {
-    Unstaged,
-    Staged,
+impl From<WorkspaceView> for Tab {
+    fn from(view: WorkspaceView) -> Tab {
+        match view {
+            WorkspaceView::Changes => Tab::Changes,
+            WorkspaceView::History => Tab::History,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,7 +87,7 @@ pub enum ShellEvent {
     Refreshed { changed: bool },
     /// The first frame that draws a selection the user changed (a change, a commit or a commit's file).
     SelectionShown,
-    /// The first frame after an F5 started (it shows the busy state).
+    /// The first frame after an F5 started.
     RefreshShown,
     /// Opening a repository failed (message).
     OpenFailed(String),
@@ -100,23 +106,6 @@ struct Milestones {
     refresh_started: bool,
 }
 
-/// What an F5 still waits for; `changed` records whether any part brought something different.
-#[derive(Default)]
-struct RefreshTrack {
-    changed: bool,
-    status: bool,
-    page: bool,
-    files: bool,
-    secondary: bool,
-}
-
-#[derive(Clone, Copy)]
-enum RefreshPart {
-    Page,
-    Files,
-    Secondary,
-}
-
 pub struct Flyout {
     pub kind: FlyoutKind,
     pub view: Entity<Selector>,
@@ -124,43 +113,20 @@ pub struct Flyout {
 }
 
 pub struct Workspace {
-    pub(crate) git: Option<Git>,
-    /// The start-up read, until the first open takes it.
-    startup: Option<sgd_core::StartupRead>,
-    pub(crate) location: Option<RepositoryLocation>,
-    pub(crate) status: RepositoryStatus,
-    pub(crate) worktrees: Vec<Worktree>,
-    pub(crate) branches: Vec<BranchReference>,
-    pub(crate) stashes: Vec<StashEntry>,
-    pub(crate) identity: Option<Identity>,
-    pub(crate) loaded: bool,
-    pub(crate) message: Option<SharedString>,
-    pub(crate) error: Option<SharedString>,
-    pub(crate) busy: Option<SharedString>,
-
-    pub(crate) tab: Tab,
-    pub(crate) unstaged: Rc<Vec<FileRow>>,
-    pub(crate) staged: Rc<Vec<FileRow>>,
-    pub(crate) selection: Option<(Section, String)>,
-
-    pub(crate) commits: Rc<Vec<CommitRow>>,
-    pub(crate) commit_view: Rc<Vec<usize>>,
-    pub(crate) page: usize,
-    pub(crate) has_next: bool,
-    pub(crate) history_loaded: bool,
-    pub(crate) history_busy: bool,
-    pub(crate) selected_commit: Option<String>,
-    pub(crate) commit_files: Rc<Vec<FileRow>>,
-    pub(crate) file_view: Rc<Vec<usize>>,
-    pub(crate) selected_file: Option<String>,
-    pub(crate) files_busy: bool,
+    pub(crate) shell: Entity<ShellViewModel>,
+    pub(crate) controller: Entity<WorkspaceController>,
+    pub(crate) changes: Entity<ChangesWorkflow>,
+    pub(crate) history: Entity<HistoryWorkflow>,
+    pub(crate) title: Entity<TitleBarViewModel>,
+    pub(crate) status: Entity<StatusViewModel>,
+    pub(crate) commands: Entity<CommandRegistry>,
     pub(crate) search: Entity<TextInput>,
     pub(crate) file_filter: Entity<TextInput>,
 
     /// One pane per tab, like the C# window's `ChangesComparison` and `HistoryComparison`: each keeps its document
     /// while the other tab is shown, so switching back draws it in the same frame.
-    pub(crate) changes_comparison: Option<Entity<ComparisonPane>>,
-    pub(crate) history_comparison: Option<Entity<ComparisonPane>>,
+    pub(crate) changes_comparison: Entity<ComparisonPane>,
+    pub(crate) history_comparison: Entity<ComparisonPane>,
     pub(crate) flyout: Option<Flyout>,
     pub(crate) sync_menu: bool,
     last_dismiss: Option<(FlyoutKind, Instant)>,
@@ -171,15 +137,10 @@ pub struct Workspace {
     pub(crate) files_scroll: UniformListScrollHandle,
     pub(crate) focus: FocusHandle,
 
-    open_task: Task<()>,
-    refresh_task: Task<()>,
-    secondary_task: Task<()>,
-    page_task: Task<()>,
-    files_task: Task<()>,
-    /// Starts the History helper after an open (C#: `WarmUp`); a newer open drops it.
-    warm_up_task: Task<()>,
-    secondary_busy: bool,
-    refresh_track: Option<RefreshTrack>,
+    /// An F5 runs (between `RefreshStarted` and `Refreshed`).
+    refresh_pending: bool,
+    /// The last open failed (the comparison column says so; the error is in the status row).
+    pub(crate) open_failed: bool,
     milestones: Milestones,
     /// Events of the frame being rendered; the root's painted marker sends them after the frame is presented.
     frame_events: Rc<std::cell::RefCell<Vec<ShellEvent>>>,
@@ -187,82 +148,110 @@ pub struct Workspace {
 }
 
 impl Focusable for Workspace {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 
-pub const PAGE_SIZE: usize = 200;
-
-/// Everything the first read of a checkout returns.
-struct Opened {
-    git: Git,
-    location: RepositoryLocation,
-    status: RepositoryStatus,
-}
-
 impl Workspace {
-    /// `startup`: the read `app::run` started for `repository` before the window (C#: `StartupRead`); the first open
-    /// takes its result instead of reading again.
+    /// The window over `shell`; opens `repository` (C#: `ShellViewModel.Start`).
     pub fn new(
+        shell: Entity<ShellViewModel>,
         repository: Option<PathBuf>,
-        startup: Option<sgd_core::StartupRead>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (controller, title, status, commands) = {
+            let shell = shell.read(cx);
+            (shell.workspace().clone(), shell.title().clone(), shell.status().clone(), shell.commands().clone())
+        };
+        let (changes, history) = {
+            let controller = controller.read(cx);
+            (controller.changes().clone(), controller.history().clone())
+        };
+        let changes_workflow = changes.read(cx).comparison().clone();
+        let history_workflow = history.read(cx).comparison().clone();
+        let changes_comparison = cx.new(|cx| ComparisonPane::new(changes_workflow, cx));
+        let history_comparison = cx.new(|cx| ComparisonPane::new(history_workflow, cx));
         let search = cx.new(|cx| TextInput::new("Search commits by ID or message", cx));
         let file_filter = cx.new(|cx| TextInput::new("Filter changed files", cx));
         let subscriptions = vec![
-            cx.subscribe(&search, |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed => this.refilter_commits(cx),
+            cx.subscribe(&controller, |this, _, event: &WorkspaceEvent, cx| this.on_workspace_event(event, cx)),
+            cx.subscribe(&history, |this, _, event: &HistoryEvent, cx| match event {
+                HistoryEvent::CommitsApplied | HistoryEvent::SearchResultsApplied => {
+                    this.milestones.history_rows = true;
+                    cx.notify();
+                }
+                HistoryEvent::FilesApplied => {
+                    this.milestones.history_files = true;
+                    cx.notify();
+                }
+                HistoryEvent::UnpushedApplied | HistoryEvent::PagingChanged => {}
+            }),
+            cx.subscribe(&search, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    this.history.update(cx, |history, cx| history.set_search_text(&text, cx));
+                }
+                TextInputEvent::Confirm => {
+                    let text = input.read(cx).text().to_string();
+                    this.history.update(cx, |history, cx| {
+                        history.set_search_text(&text, cx);
+                        history.search(cx);
+                    });
+                }
                 TextInputEvent::Cancel => {
+                    input.update(cx, |input, cx| input.set_text("", cx));
+                    this.history.update(cx, |history, cx| history.clear_search(cx));
+                }
+            }),
+            cx.subscribe(&file_filter, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    this.history.update(cx, |history, cx| history.set_file_filter(&text, cx));
+                }
+                TextInputEvent::Cancel => input.update(cx, |input, cx| input.set_text("", cx)),
+                TextInputEvent::Confirm => {}
+            }),
+            // The search box follows the workflow when it clears the search itself (Esc, Clear search, a new
+            // checkout).
+            cx.observe(&history, |this, history, cx| {
+                if history.read(cx).search_text().is_empty() && !this.search.read(cx).is_empty() {
                     this.search.update(cx, |input, cx| input.set_text("", cx));
                 }
-                TextInputEvent::Confirm => {}
-            }),
-            cx.subscribe(&file_filter, |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed => this.refilter_files(cx),
-                TextInputEvent::Cancel => {
-                    this.file_filter.update(cx, |input, cx| input.set_text("", cx));
-                }
-                TextInputEvent::Confirm => {}
             }),
         ];
+        // C#: `MainWindow.OnActivated`/`OnDeactivated` (the activation refresh).
+        let activation = {
+            let shell = shell.clone();
+            cx.observe_window_activation(window, move |_, window, cx| {
+                let active = window.is_window_active();
+                shell.update(cx, |shell, cx| {
+                    if active {
+                        shell.window_activated(cx);
+                    } else {
+                        shell.window_deactivated();
+                    }
+                });
+            })
+        };
+        let mut subscriptions = subscriptions;
+        subscriptions.push(activation);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         cx.set_global(UiBounds::default());
-        let mut this = Workspace {
-            git: None,
-            startup,
-            location: None,
-            status: RepositoryStatus::default(),
-            worktrees: Vec::new(),
-            branches: Vec::new(),
-            stashes: Vec::new(),
-            identity: None,
-            loaded: false,
-            message: None,
-            error: None,
-            busy: None,
-            tab: Tab::Changes,
-            unstaged: Rc::default(),
-            staged: Rc::default(),
-            selection: None,
-            commits: Rc::default(),
-            commit_view: Rc::default(),
-            page: 0,
-            has_next: false,
-            history_loaded: false,
-            history_busy: false,
-            selected_commit: None,
-            commit_files: Rc::default(),
-            file_view: Rc::default(),
-            selected_file: None,
-            files_busy: false,
+        let this = Workspace {
+            shell: shell.clone(),
+            controller,
+            changes,
+            history,
+            title,
+            status,
+            commands,
             search,
             file_filter,
-            changes_comparison: None,
-            history_comparison: None,
+            changes_comparison,
+            history_comparison,
             flyout: None,
             sync_menu: false,
             last_dismiss: None,
@@ -271,680 +260,233 @@ impl Workspace {
             commits_scroll: UniformListScrollHandle::new(),
             files_scroll: UniformListScrollHandle::new(),
             focus,
-            open_task: Task::ready(()),
-            refresh_task: Task::ready(()),
-            secondary_task: Task::ready(()),
-            page_task: Task::ready(()),
-            files_task: Task::ready(()),
-            warm_up_task: Task::ready(()),
-            secondary_busy: false,
-            refresh_track: None,
+            refresh_pending: false,
+            open_failed: false,
             milestones: Milestones::default(),
             frame_events: Rc::default(),
             _subscriptions: subscriptions,
         };
-        match repository {
-            Some(path) => this.open(path, cx),
-            None => this.message = Some("Open a repository: start the app with the checkout's path.".into()),
-        }
+        this.attach_view_commands(cx);
+        shell.update(cx, |shell, cx| shell.start(repository.as_deref(), cx));
         this
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Opening
-
-    /// Opens (or switches to) the checkout at `path`: finds Git, reads the location and the status in the
-    /// background, shows them, then reads the worktrees, branches, stashes and identity.
-    pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.busy = Some("Reading changes…".into());
-        self.error = None;
-        self.message = None;
-        let known_git = self.git.clone();
-        let startup = self.startup.take();
-        // The latest request wins: whatever the previous checkout still had in flight is dropped.
-        self.refresh_task = Task::ready(());
-        self.secondary_task = Task::ready(());
-        self.page_task = Task::ready(());
-        self.files_task = Task::ready(());
-        self.refresh_track = None;
-        self.open_task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    if let Some(result) = startup.and_then(|read| read.wait()) {
-                        let read = result?;
-                        return anyhow::Ok(Opened { git: read.git, location: read.location, status: read.status });
-                    }
-                    let git = match known_git {
-                        Some(git) => git,
-                        None => Git::find()?,
-                    };
-                    let location = git.open(&path)?;
-                    let status = git.status(&location)?;
-                    anyhow::Ok(Opened { git, location, status })
-                })
-                .await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| match result {
-                Ok(opened) => this.apply_opened(opened, cx),
-                Err(error) => {
-                    this.busy = None;
-                    this.error = Some(format!("{error:#}").into());
-                    this.message = Some("This folder could not be opened as a Git checkout.".into());
-                    cx.emit(ShellEvent::OpenFailed(format!("{error:#}")));
+    fn on_workspace_event(&mut self, event: &WorkspaceEvent, cx: &mut Context<Self>) {
+        match event {
+            WorkspaceEvent::Opened => {
+                self.open_failed = false;
+                self.milestones.usable = true;
+                cx.notify();
+            }
+            WorkspaceEvent::OpenFailed(message) => {
+                self.open_failed = true;
+                cx.emit(ShellEvent::OpenFailed(message.clone()));
+                cx.notify();
+            }
+            WorkspaceEvent::RefreshStarted { background } => {
+                if !background {
+                    self.refresh_pending = true;
+                    self.milestones.refresh_started = true;
                     cx.notify();
                 }
-            })
-            .ok();
-        });
-        cx.notify();
-    }
-
-    fn apply_opened(&mut self, opened: Opened, cx: &mut Context<Self>) {
-        let Opened { git, location, status } = opened;
-        if self.changes_comparison.is_none() {
-            let pane_git = git.clone();
-            self.changes_comparison = Some(cx.new(|cx| ComparisonPane::new(pane_git, cx)));
-            let pane_git = git.clone();
-            self.history_comparison = Some(cx.new(|cx| ComparisonPane::new(pane_git, cx)));
-        } else {
-            // A different checkout: nothing of the old one stays on screen.
-            self.clear_comparison(cx);
-        }
-        self.git = Some(git);
-        self.location = Some(location.clone());
-        // A different checkout: nothing carries over.
-        self.worktrees.clear();
-        self.branches.clear();
-        self.stashes.clear();
-        self.identity = None;
-        self.commits = Rc::default();
-        self.commit_view = Rc::default();
-        self.commit_files = Rc::default();
-        self.file_view = Rc::default();
-        self.selected_commit = None;
-        self.selected_file = None;
-        self.history_loaded = false;
-        self.page = 0;
-        self.has_next = false;
-        self.selection = None;
-        self.busy = None;
-        self.milestones.usable = true;
-        let clean = status.changes.is_empty() && status.head.is_some();
-        self.apply_status(status, true, cx);
-        if clean {
-            // A clean checkout opens in History (R32): the tip commit and its first file.
-            self.tab = Tab::History;
-        }
-        if self.tab == Tab::History {
-            self.read_page(0, false, cx);
-        }
-        self.read_secondary(cx);
-        // C#: `WarmUp`: 1.5 s after a checkout opens, Core starts the History helper, so the first commit's file
-        // list does not wait for a process start (which can take seconds on a machine with on-access scanning).
-        let (git, location) = (self.git.clone(), self.location.clone());
-        self.warm_up_task = cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-            if let (Some(git), Some(location)) = (git, location) {
-                cx.background_spawn(async move { git.warm_up(&location) }).await;
             }
-        });
-        cx.notify();
-    }
-
-    /// Worktrees, branches, stashes and the identity, each in its own background task; they fill their parts of the
-    /// window as they arrive.
-    fn read_secondary(&mut self, cx: &mut Context<Self>) {
-        let (Some(git), Some(location)) = (self.git.clone(), self.location.clone()) else { return };
-        let (g1, l1) = (git.clone(), location.clone());
-        let worktrees = cx.background_spawn(async move { g1.worktrees(&l1) });
-        let (g2, l2) = (git.clone(), location.clone());
-        let branches = cx.background_spawn(async move { g2.branches(&l2) });
-        let (g3, l3) = (git.clone(), location.clone());
-        let stashes = cx.background_spawn(async move { g3.stashes(&l3) });
-        let (g4, l4) = (git, location);
-        let identity = cx.background_spawn(async move { g4.identity(&l4) });
-        self.secondary_busy = true;
-        self.secondary_task = cx.spawn(async move |this, cx| {
-            let worktrees = worktrees.await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| {
-                match worktrees {
-                    Ok(list) => {
-                        if list != this.worktrees {
-                            this.note_changed();
-                        }
-                        this.worktrees = list;
-                    }
-                    Err(error) => this.note_error("worktrees", &error),
+            WorkspaceEvent::Refreshed { changed } => {
+                if !std::mem::take(&mut self.refresh_pending) {
+                    return;
                 }
-                cx.notify();
-            })
-            .ok();
-            let branches = branches.await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| {
-                match branches {
-                    Ok(list) => {
-                        if list != this.branches {
-                            this.note_changed();
-                        }
-                        this.branches = list;
-                    }
-                    Err(error) => this.note_error("branches", &error),
-                }
-                cx.notify();
-            })
-            .ok();
-            let stashes = stashes.await;
-            let identity = identity.await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| {
-                match stashes {
-                    Ok(list) => {
-                        if list != this.stashes {
-                            this.note_changed();
-                        }
-                        this.stashes = list;
-                    }
-                    Err(error) => this.note_error("stashes", &error),
-                }
-                match identity {
-                    Ok(identity) => {
-                        if identity != this.identity {
-                            this.note_changed();
-                        }
-                        this.identity = identity;
-                    }
-                    Err(error) => this.note_error("identity", &error),
-                }
-                this.secondary_busy = false;
-                this.refresh_done(RefreshPart::Secondary, false, cx);
-                cx.notify();
-            })
-            .ok();
-        });
-    }
-
-    fn note_error(&mut self, what: &str, error: &anyhow::Error) {
-        log::warn!("reading {what} failed: {error:#}");
-        self.error = Some(format!("Could not read {what}: {error:#}").into());
-    }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Refresh (F5)
-
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (Some(git), Some(location)) = (self.git.clone(), self.location.clone()) else { return };
-        self.busy = Some("Refreshing…".into());
-        self.refresh_track = Some(RefreshTrack { status: true, ..RefreshTrack::default() });
-        self.milestones.refresh_started = true;
-        let status = cx.background_spawn({
-            let (git, location) = (git.clone(), location.clone());
-            async move { git.status(&location) }
-        });
-        self.refresh_task = cx.spawn(async move |this, cx| {
-            let status = status.await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| {
-                match status {
-                    Ok(status) => {
-                        let changed = this.status != status;
-                        this.apply_status(status, false, cx);
-                        this.busy = None;
-                        // Everything the refresh still waits for is registered before any read starts.
-                        let history = this.history_loaded;
-                        if let Some(track) = this.refresh_track.as_mut() {
-                            track.status = false;
-                            track.changed |= changed;
-                            track.page = history;
-                            // C#'s F5 raises `Refreshed` once the status is applied (and History re-entered); the stashes
-                            // and the identity are read after it, so they are not part of the refresh.
-                            track.secondary = false;
-                        }
-                        if history {
-                            this.read_page(this.page, true, cx);
-                        }
-                        this.read_secondary(cx);
-                        this.refresh_check(cx);
-                    }
-                    Err(error) => {
-                        this.busy = None;
-                        this.error = Some(format!("{error:#}").into());
-                        this.refresh_track = None;
-                        cx.emit(ShellEvent::Refreshed { changed: false });
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        cx.notify();
-    }
-
-    fn note_changed(&mut self) {
-        if let Some(track) = self.refresh_track.as_mut() {
-            track.changed = true;
-        }
-    }
-
-    /// One part of an F5 finished (`changed`: it brought something different). When all parts are in, the
-    /// `Refreshed` event goes out: after the next frame when something changed, at once when not.
-    fn refresh_done(&mut self, part: RefreshPart, changed: bool, cx: &mut Context<Self>) {
-        let Some(track) = self.refresh_track.as_mut() else { return };
-        match part {
-            RefreshPart::Page => track.page = false,
-            RefreshPart::Files => track.files = false,
-            RefreshPart::Secondary => track.secondary = false,
-        }
-        track.changed |= changed;
-        self.refresh_check(cx);
-    }
-
-    /// Sends `Refreshed` when no part of the F5 is outstanding.
-    fn refresh_check(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.refresh_track.as_ref() else { return };
-        if track.status || track.page || track.files || track.secondary {
-            return;
-        }
-        let changed = track.changed;
-        self.refresh_track = None;
-        if changed {
-            self.milestones.refreshed = true;
-            cx.notify();
-        } else {
-            cx.emit(ShellEvent::Refreshed { changed: false });
-        }
-    }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Changes
-
-    fn apply_status(&mut self, status: RepositoryStatus, replaced: bool, cx: &mut Context<Self>) {
-        if !replaced && self.loaded && self.status == status {
-            // Unchanged (C#: `Changes.Load` keeps its lists): the lists and the selection stay, and the shown
-            // comparison is only revalidated.
-            self.show_selection(cx);
-            return;
-        }
-        let unstaged: Vec<FileRow> =
-            status.changes.iter().filter(|c| c.is_unstaged()).map(|c| FileRow::from_change(c, false)).collect();
-        let staged: Vec<FileRow> = status
-            .changes
-            .iter()
-            .filter(|c| c.is_staged() && !c.is_unmerged)
-            .map(|c| FileRow::from_change(c, true))
-            .collect();
-        let first = unstaged
-            .first()
-            .map(|row| (Section::Unstaged, row.path.clone()))
-            .or_else(|| staged.first().map(|row| (Section::Staged, row.path.clone())));
-        let next = if replaced {
-            first
-        } else {
-            match self.selection.clone() {
-                Some((section, path)) => {
-                    let (this_list, other_list) =
-                        if section == Section::Unstaged { (&unstaged, &staged) } else { (&staged, &unstaged) };
-                    let other = if section == Section::Unstaged { Section::Staged } else { Section::Unstaged };
-                    if this_list.iter().any(|r| r.path == path) {
-                        Some((section, path))
-                    } else if other_list.iter().any(|r| r.path == path) {
-                        Some((other, path))
-                    } else {
-                        first
-                    }
-                }
-                // A selection the user cleared stays cleared; changes appearing in a clean checkout select the first.
-                None => {
-                    if self.unstaged.is_empty() && self.staged.is_empty() {
-                        first
-                    } else {
-                        None
-                    }
+                if *changed {
+                    self.milestones.refreshed = true;
+                    cx.notify();
+                } else {
+                    cx.emit(ShellEvent::Refreshed { changed: false });
                 }
             }
+            WorkspaceEvent::ViewChanged(view) => {
+                let tab = Tab::from(*view);
+                self.milestones.tab_shown = Some(tab);
+                if tab == Tab::History {
+                    // Rows and files that are already read are drawn with the tab.
+                    let history = self.history.read(cx);
+                    self.milestones.history_rows = !history.commits().is_empty();
+                    self.milestones.history_files = !history.visible_files().is_empty();
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// The commands whose work is the window's own (C#: the window's handlers): panes, the comparison's changes,
+    /// the search box and the selectors.
+    fn attach_view_commands(&self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let view = |f: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            let this = this.clone();
+            CommandHandler::new(move |window, cx| {
+                this.update(cx, |workspace, cx| f(workspace, window, cx)).ok();
+            })
         };
-        self.status = status;
-        self.unstaged = Rc::new(unstaged);
-        self.staged = Rc::new(staged);
-        self.selection = next;
-        self.loaded = true;
-        self.show_selection(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn selected_row(&self) -> Option<&FileRow> {
-        let (section, path) = self.selection.as_ref()?;
-        let list = if *section == Section::Unstaged { &self.unstaged } else { &self.staged };
-        list.iter().find(|row| row.path == *path)
-    }
-
-    /// Shows the selected change in the comparison, or its empty state.
-    fn show_selection(&mut self, cx: &mut Context<Self>) {
-        let (Some(pane), Some(location)) = (self.changes_comparison.clone(), self.location.clone()) else { return };
-        let request = self.selected_row().and_then(|row| row.request(&location));
-        pane.update(cx, |pane, cx| match request {
-            Some(request) => pane.show(location, request, cx),
-            None => pane.clear(cx),
+        let handlers = [
+            (workspace_commands::NEXT_PANE, view(|this, window, cx| this.move_pane_focus(window, cx))),
+            (workspace_commands::PREVIOUS_PANE, view(|this, window, cx| this.move_pane_focus(window, cx))),
+            (
+                history_commands::NEXT_CHANGE,
+                view(|this, _, cx| this.active_pane(cx).update(cx, |pane, cx| pane.next_change(cx))),
+            ),
+            (
+                history_commands::PREVIOUS_CHANGE,
+                view(|this, _, cx| this.active_pane(cx).update(cx, |pane, cx| pane.previous_change(cx))),
+            ),
+            (history_commands::SEARCH, view(|this, window, cx| this.focus_search(window, cx))),
+            (
+                repository_commands::SHOW_REPOSITORIES,
+                view(|this, window, cx| this.toggle_flyout(FlyoutKind::Repository, window, cx)),
+            ),
+            (
+                repository_commands::SHOW_WORKTREES,
+                view(|this, window, cx| this.toggle_flyout(FlyoutKind::Worktree, window, cx)),
+            ),
+            (
+                repository_commands::SHOW_BRANCHES,
+                view(|this, window, cx| this.toggle_flyout(FlyoutKind::Branch, window, cx)),
+            ),
+            (
+                repository_commands::SHOW_SYNC_MENU,
+                view(|this, _, cx| {
+                    this.sync_menu = !this.sync_menu;
+                    cx.notify();
+                }),
+            ),
+        ];
+        self.commands.update(cx, |commands, cx| {
+            for (id, handler) in handlers {
+                commands.set_handler(id, handler, cx);
+            }
         });
     }
 
-    pub(crate) fn select_file(&mut self, section: Section, index: usize, cx: &mut Context<Self>) {
-        let list = if section == Section::Unstaged { &self.unstaged } else { &self.staged };
-        let Some(row) = list.get(index) else { return };
-        let next = Some((section, row.path.clone()));
-        if self.selection != next {
-            self.selection = next;
-            self.milestones.selection = true;
-            self.show_selection(cx);
-            cx.notify();
+    pub(crate) fn view(&self, cx: &App) -> WorkspaceView {
+        self.controller.read(cx).view()
+    }
+
+    pub(crate) fn tab(&self, cx: &App) -> Tab {
+        Tab::from(self.view(cx))
+    }
+
+    fn active_pane(&self, cx: &App) -> Entity<ComparisonPane> {
+        match self.view(cx) {
+            WorkspaceView::Changes => self.changes_comparison.clone(),
+            WorkspaceView::History => self.history_comparison.clone(),
         }
+    }
+
+    /// F6 and Shift+F6: between the lists and the comparison.
+    fn move_pane_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.active_pane(cx);
+        if pane.read(cx).focus_handle(cx).contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        } else {
+            let handle = pane.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+    }
+
+    /// Primary+F: History's search box.
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::History, cx));
+        let handle = self.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    pub(crate) fn run_command(&self, id: &str, window: &mut Window, cx: &mut App) {
+        CommandRegistry::execute(&self.commands, id, window, cx);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Selections (the lists' clicks and keys)
+
+    pub(crate) fn select_file(&mut self, section: ChangeSection, index: usize, cx: &mut Context<Self>) {
+        let changes = self.changes.read(cx);
+        let Some(item) = changes.list_of(section).get(index).cloned() else { return };
+        if changes.selected().is_some_and(|selected| Arc::ptr_eq(selected, &item)) && changes.selection().count() == 1 {
+            return;
+        }
+        self.milestones.selection = true;
+        self.changes.update(cx, |changes, cx| changes.set_selection(ChangeSelection::single(Some(&item)), cx));
     }
 
     fn move_change_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let total = self.unstaged.len() + self.staged.len();
+        let changes = self.changes.read(cx);
+        let (unstaged, staged) = (changes.unstaged().clone(), changes.staged().clone());
+        let total = unstaged.len() + staged.len();
         if total == 0 {
             return;
         }
-        let current = self.selection.as_ref().and_then(|(section, path)| {
-            let (list, base) =
-                if *section == Section::Unstaged { (&self.unstaged, 0) } else { (&self.staged, self.unstaged.len()) };
-            list.iter().position(|row| row.path == *path).map(|i| base + i)
+        let current = changes.selected().and_then(|selected| match changes.selection().section() {
+            ChangeSection::Unstaged => unstaged.iter().position(|item| Arc::ptr_eq(item, selected)),
+            ChangeSection::Staged => {
+                staged.iter().position(|item| Arc::ptr_eq(item, selected)).map(|i| unstaged.len() + i)
+            }
         });
         let next = match current {
             Some(i) => (i as isize + delta).clamp(0, total as isize - 1) as usize,
             None => 0,
         };
-        let (section, index) = if next < self.unstaged.len() {
-            (Section::Unstaged, next)
+        let (section, index) = if next < unstaged.len() {
+            (ChangeSection::Unstaged, next)
         } else {
-            (Section::Staged, next - self.unstaged.len())
+            (ChangeSection::Staged, next - unstaged.len())
         };
         self.select_file(section, index, cx);
         match section {
-            Section::Unstaged => self.unstaged_scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest),
-            Section::Staged => self.staged_scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest),
+            ChangeSection::Unstaged => self.unstaged_scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest),
+            ChangeSection::Staged => self.staged_scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest),
         }
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // Tabs
-
-    pub(crate) fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        if self.tab == tab {
+    pub(crate) fn select_commit_ix(&mut self, index: usize, cx: &mut Context<Self>) {
+        let history = self.history.read(cx);
+        let Some(item) = history.commits().get(index).cloned() else { return };
+        if history.selected_commit().is_some_and(|selected| Arc::ptr_eq(selected, &item))
+            && history.selection_count() == 1
+        {
             return;
         }
-        self.tab = tab;
-        self.milestones.tab_shown = Some(tab);
-        // Each tab's pane keeps its document, so a switch shows the retained diff without a new request.
-        if tab == Tab::History {
-            if !self.history_loaded && !self.history_busy {
-                self.read_page(0, false, cx);
-            } else {
-                // Rows and files that are already read are drawn with the tab.
-                self.milestones.history_rows = !self.commit_view.is_empty();
-                self.milestones.history_files = !self.file_view.is_empty();
-            }
-        }
-        cx.notify();
+        self.milestones.selection = true;
+        self.history.update(cx, |history, cx| history.set_selection(vec![item.clone()], Some(item), cx));
     }
 
-    // ---------------------------------------------------------------------------------------------------------
-    // History
-
-    fn tip(&self) -> Option<String> {
-        self.status.head.clone()
-    }
-
-    /// Reads `page` of the history from the checked-out tip. `keep`: a refresh, which keeps the selected commit and
-    /// file when they are still there.
-    pub(crate) fn read_page(&mut self, page: usize, keep: bool, cx: &mut Context<Self>) {
-        if !keep {
-            // A page the user asked for supersedes the one a refresh was reading.
-            self.refresh_done(RefreshPart::Page, false, cx);
-        }
-        let (Some(git), Some(location), Some(tip)) = (self.git.clone(), self.location.clone(), self.tip()) else {
-            self.history_loaded = true;
-            self.commits = Rc::default();
-            self.commit_view = Rc::default();
-            self.refresh_done(RefreshPart::Page, false, cx);
-            cx.notify();
+    pub(crate) fn select_commit_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let history = self.history.read(cx);
+        let Some(file) = history.visible_files().get(index).cloned() else { return };
+        if history.selected_file().is_some_and(|selected| Arc::ptr_eq(selected, &file)) {
             return;
-        };
-        self.history_busy = true;
-        self.page_task = cx.spawn(async move |this, cx| {
-            let tip_for_read = tip.clone();
-            let result =
-                cx.background_spawn(async move { git.history_page(&location, &tip_for_read, page, PAGE_SIZE) }).await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| {
-                this.history_busy = false;
-                match result {
-                    Ok(page) => this.apply_page(page, keep, cx),
-                    Err(error) => {
-                        this.error = Some(format!("Could not read the history: {error:#}").into());
-                        this.history_loaded = true;
-                        this.refresh_done(RefreshPart::Page, false, cx);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        cx.notify();
-    }
-
-    fn apply_page(&mut self, page: StreamPage<Commit>, keep: bool, cx: &mut Context<Self>) {
-        let now = Utc::now();
-        let rows: Vec<CommitRow> = page.items.into_iter().map(|commit| CommitRow::new(commit, now)).collect();
-        let page_changed = keep
-            && (self.page != page.number
-                || self.commits.len() != rows.len()
-                || self.commits.iter().zip(&rows).any(|(a, b)| a.commit.id != b.commit.id || a.relative != b.relative));
-        self.page = page.number;
-        self.has_next = page.has_next;
-        self.commits = Rc::new(rows);
-        self.history_loaded = true;
-        // A refresh that reads the same page again shows no new rows; reading or entering a page does.
-        self.milestones.history_rows = !keep && !self.commits.is_empty();
-        self.refilter_commits(cx);
-        let still_there =
-            keep && self.selected_commit.as_ref().is_some_and(|id| self.commits.iter().any(|row| row.commit.id == *id));
-        if !still_there {
-            self.selected_commit = None;
-            self.commit_files = Rc::default();
-            self.file_view = Rc::default();
-            self.selected_file = None;
-            if let Some(first) = self.commits.first() {
-                let id = first.commit.id.clone();
-                self.select_commit_id(id, false, cx);
-            } else {
-                self.clear_comparison(cx);
-            }
-        } else if let Some(id) = self.selected_commit.clone() {
-            self.select_commit_id(id, true, cx);
         }
-        if keep {
-            // The files of the (kept or new) selected commit are re-read too: the refresh waits for them.
-            let files_follow = self.files_busy;
-            if let Some(track) = self.refresh_track.as_mut() {
-                track.files = files_follow;
-            }
-            self.refresh_done(RefreshPart::Page, page_changed, cx);
-        }
-    }
-
-    fn clear_comparison(&mut self, cx: &mut Context<Self>) {
-        if let Some(pane) = self.history_comparison.clone() {
-            pane.update(cx, |pane, cx| pane.clear(cx));
-        }
-    }
-
-    pub(crate) fn refilter_commits(&mut self, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).text().trim().to_lowercase();
-        let view: Vec<usize> = self
-            .commits
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| query.is_empty() || row.search_key.contains(&query))
-            .map(|(i, _)| i)
-            .collect();
-        self.commit_view = Rc::new(view);
-        cx.notify();
-    }
-
-    pub(crate) fn refilter_files(&mut self, cx: &mut Context<Self>) {
-        let query = self.file_filter.read(cx).text().trim().to_lowercase();
-        let view: Vec<usize> = self
-            .commit_files
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| query.is_empty() || row.path.to_lowercase().contains(&query))
-            .map(|(i, _)| i)
-            .collect();
-        self.file_view = Rc::new(view);
-        let shown = self.selected_file.as_ref().is_some_and(|path| {
-            self.file_view.iter().any(|&i| self.commit_files.get(i).is_some_and(|row| row.path == *path))
-        });
-        if !shown && self.selected_file.is_some() {
-            self.selected_file = None;
-            self.clear_comparison(cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn select_commit_ix(&mut self, view_index: usize, cx: &mut Context<Self>) {
-        let Some(&i) = self.commit_view.get(view_index) else { return };
-        let id = self.commits[i].commit.id.clone();
-        if self.selected_commit.as_deref() != Some(&id) {
-            self.milestones.selection = true;
-            self.select_commit_id(id, false, cx);
-        }
-    }
-
-    /// Selects a commit and reads its files; the first file is selected (or, on a refresh, the one that was).
-    fn select_commit_id(&mut self, id: String, keep_file: bool, cx: &mut Context<Self>) {
-        let (Some(git), Some(location)) = (self.git.clone(), self.location.clone()) else { return };
-        let parent =
-            self.commits.iter().find(|row| row.commit.id == id).and_then(|row| row.commit.parents.first().cloned());
-        self.selected_commit = Some(id.clone());
-        if !keep_file {
-            self.refresh_done(RefreshPart::Files, false, cx);
-            self.selected_file = None;
-            self.commit_files = Rc::default();
-            self.file_view = Rc::default();
-        }
-        self.files_busy = true;
-        cx.notify();
-        self.files_task = cx.spawn(async move |this, cx| {
-            let commit = id.clone();
-            let result =
-                cx.background_spawn(async move { git.commit_files(&location, &commit, parent.as_deref()) }).await;
-            sgd_workspace::latency::draw_main_soon();
-            this.update(cx, |this, cx| {
-                this.files_busy = false;
-                if this.selected_commit.as_deref() != Some(&id) {
-                    this.refresh_done(RefreshPart::Files, false, cx);
-                    return;
-                }
-                let mut files_changed = false;
-                match result {
-                    Ok(files) => {
-                        let rows: Vec<FileRow> = files.iter().map(FileRow::from_commit_file).collect();
-                        files_changed = this.commit_files.len() != rows.len()
-                            || this
-                                .commit_files
-                                .iter()
-                                .zip(&rows)
-                                .any(|(a, b)| a.path != b.path || a.letter != b.letter);
-                        // Files that were read again by a refresh are not new to the frame.
-                        this.milestones.history_files = !keep_file;
-                        this.commit_files = Rc::new(rows);
-                        this.refilter_files(cx);
-                        let keep = keep_file
-                            && this
-                                .selected_file
-                                .as_ref()
-                                .is_some_and(|path| this.commit_files.iter().any(|r| r.path == *path));
-                        if !keep {
-                            this.selected_file =
-                                this.file_view.first().and_then(|&i| this.commit_files.get(i)).map(|r| r.path.clone());
-                        }
-                        this.show_history_file(cx);
-                    }
-                    Err(error) => this.error = Some(format!("Could not read the commit's files: {error:#}").into()),
-                }
-                this.refresh_done(RefreshPart::Files, files_changed, cx);
-                cx.notify();
-            })
-            .ok();
-        });
-    }
-
-    pub(crate) fn select_commit_file(&mut self, view_index: usize, cx: &mut Context<Self>) {
-        let Some(&i) = self.file_view.get(view_index) else { return };
-        let path = self.commit_files[i].path.clone();
-        if self.selected_file.as_ref() != Some(&path) {
-            self.selected_file = Some(path);
-            self.milestones.selection = true;
-            self.show_history_file(cx);
-            cx.notify();
-        }
-    }
-
-    fn show_history_file(&mut self, cx: &mut Context<Self>) {
-        let (Some(pane), Some(location)) = (self.history_comparison.clone(), self.location.clone()) else { return };
-        let request = match (&self.selected_commit, &self.selected_file) {
-            (Some(commit), Some(path)) => {
-                let parent = self
-                    .commits
-                    .iter()
-                    .find(|row| row.commit.id == *commit)
-                    .and_then(|row| row.commit.parents.first().cloned());
-                self.commit_files
-                    .iter()
-                    .find(|row| row.path == *path)
-                    .map(|row| row.commit_request(&location, commit, parent.as_deref()))
-            }
-            _ => None,
-        };
-        pane.update(cx, |pane, cx| match request {
-            Some(request) => pane.show(location, request, cx),
-            None => pane.clear(cx),
-        });
+        self.milestones.selection = true;
+        self.history.update(cx, |history, cx| history.select_file(Some(file), cx));
     }
 
     fn move_history_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.commit_view.is_empty() {
+        let history = self.history.read(cx);
+        let commits = history.commits().clone();
+        if commits.is_empty() {
             return;
         }
-        let current = self
-            .selected_commit
-            .as_ref()
-            .and_then(|id| self.commit_view.iter().position(|&i| self.commits[i].commit.id == *id));
+        let current =
+            history.selected_commit().and_then(|selected| commits.iter().position(|item| Arc::ptr_eq(item, selected)));
         let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, self.commit_view.len() as isize - 1) as usize,
+            Some(i) => (i as isize + delta).clamp(0, commits.len() as isize - 1) as usize,
             None => 0,
         };
         self.select_commit_ix(next, cx);
         self.commits_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
     }
 
-    pub(crate) fn newer_page(&mut self, cx: &mut Context<Self>) {
-        if self.page > 0 && !self.history_busy {
-            self.read_page(self.page - 1, false, cx);
-        }
-    }
-
-    pub(crate) fn older_page(&mut self, cx: &mut Context<Self>) {
-        if self.has_next && !self.history_busy {
-            self.read_page(self.page + 1, false, cx);
-        }
-    }
-
-    /// The first `ahead` commits of the newest page are not on the upstream branch yet.
-    pub(crate) fn is_unpushed(&self, commit_index: usize) -> bool {
-        self.page == 0 && commit_index < self.status.ahead as usize
+    pub(crate) fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let id = match tab {
+            Tab::Changes => workspace_commands::SHOW_CHANGES,
+            Tab::History => workspace_commands::SHOW_HISTORY,
+        };
+        self.run_command(id, window, cx);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -966,7 +508,7 @@ impl Workspace {
     }
 
     fn open_flyout(&mut self, kind: FlyoutKind, window: &mut Window, cx: &mut Context<Self>) {
-        let (placeholder, items, footer, empty, width) = self.flyout_content(kind);
+        let (placeholder, items, footer, empty, width) = self.flyout_content(kind, cx);
         let view = cx.new(|cx| Selector::new(placeholder, items, footer, empty, width, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&view, window, |this, _view, event: &SelectorEvent, window, cx| match event {
@@ -990,16 +532,18 @@ impl Workspace {
 
     fn flyout_chosen(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.flyout.as_ref().map(|f| f.kind);
-        if kind == Some(FlyoutKind::Worktree)
-            && let Some(worktree) = self.worktrees.get(index)
-            && Some(&worktree.path) != self.location.as_ref().and_then(|l| l.worktree_path.as_ref())
-        {
-            let path = worktree.path.clone();
-            self.close_flyout(window, cx);
-            self.open(path, cx);
-            return;
+        if kind == Some(FlyoutKind::Worktree) {
+            let current = self.controller.read(cx).session().and_then(|session| session.location.worktree_path.clone());
+            let chosen = self.title.read(cx).worktrees().get(index).map(|worktree| worktree.path.clone());
+            if let Some(path) = chosen
+                && Some(&path) != current.as_ref()
+            {
+                self.close_flyout(window, cx);
+                self.controller.update(cx, |controller, cx| controller.open(&path, cx));
+                return;
+            }
         }
-        // Repository, branch and the sync menu are inert in this proof of concept.
+        // Repository, branch and the sync menu wait for the header actions (`HeaderActions`).
         self.close_flyout(window, cx);
     }
 
@@ -1007,13 +551,16 @@ impl Workspace {
     fn flyout_content(
         &self,
         kind: FlyoutKind,
+        cx: &App,
     ) -> (&'static str, Vec<SelItem>, Vec<(&'static str, &'static str)>, &'static str, f32) {
         use crate::kit::ic;
-        let current_worktree = self.location.as_ref().and_then(|l| l.worktree_path.clone());
+        let session = self.controller.read(cx).session().cloned();
+        let current_worktree = session.as_ref().and_then(|session| session.location.worktree_path.clone());
+        let title = self.title.read(cx);
         match kind {
             FlyoutKind::Worktree => {
-                let items = self
-                    .worktrees
+                let items = title
+                    .worktrees()
                     .iter()
                     .map(|worktree| {
                         let mut tags = Vec::new();
@@ -1039,7 +586,7 @@ impl Workspace {
                                     })
                                     .into(),
                             )
-                            .filter(|d: &SharedString| !d.is_empty()),
+                            .filter(|d: &gpui::SharedString| !d.is_empty()),
                             subtitle: Some(worktree.path.display().to_string().into()),
                             tags,
                             current: current_worktree.as_ref() == Some(&worktree.path),
@@ -1050,38 +597,39 @@ impl Workspace {
                 ("Find a worktree", items, vec![(ic::PLUS, "New worktree…")], "No worktree matches", 456.)
             }
             FlyoutKind::Branch => {
-                let items = self
-                    .branches
+                let branch = session.as_ref().and_then(|session| session.status.branch.clone());
+                let items = title
+                    .branches()
                     .iter()
-                    .map(|branch| SelItem {
-                        title: branch.name.clone().into(),
-                        detail: branch
+                    .map(|reference| SelItem {
+                        title: reference.name.clone().into(),
+                        detail: reference
                             .worktree_path
                             .as_ref()
                             .filter(|p| Some(*p) != current_worktree.as_ref())
                             .and_then(|p| {
-                                p.file_name().map(|n| SharedString::from(format!("in {}", n.to_string_lossy())))
+                                p.file_name().map(|n| gpui::SharedString::from(format!("in {}", n.to_string_lossy())))
                             }),
                         subtitle: None,
                         tags: Vec::new(),
-                        current: self.status.branch.as_deref() == Some(branch.name.as_str()),
+                        current: branch.as_deref() == Some(reference.name.as_str()),
                         actions: Vec::new(),
                     })
                     .collect();
                 ("Find a branch", items, vec![(ic::PLUS, "New branch…")], "No branch matches", 380.)
             }
             FlyoutKind::Repository => {
-                let name = self.repository_name();
-                let items = vec![SelItem {
-                    title: name.into(),
-                    detail: None,
-                    subtitle: self.location.as_ref().map(|l| {
-                        l.common_directory.parent().unwrap_or(&l.common_directory).display().to_string().into()
-                    }),
-                    tags: Vec::new(),
-                    current: true,
-                    actions: Vec::new(),
-                }];
+                let items = session
+                    .iter()
+                    .map(|session| SelItem {
+                        title: session.repository_name.clone().into(),
+                        detail: None,
+                        subtitle: Some(session.main_path.clone().into()),
+                        tags: Vec::new(),
+                        current: true,
+                        actions: Vec::new(),
+                    })
+                    .collect();
                 ("Find a repository", items, vec![(ic::FOLDER_OPEN, "Open repository…")], "No repository matches", 456.)
             }
             FlyoutKind::Sync => ("", Vec::new(), Vec::new(), "", 0.),
@@ -1089,79 +637,37 @@ impl Workspace {
     }
 
     // ---------------------------------------------------------------------------------------------------------
-    // Names
-
-    /// The repository's name: the main worktree's folder name (the common directory's parent), as the C# title shows it.
-    pub(crate) fn repository_name(&self) -> String {
-        let Some(location) = &self.location else { return String::new() };
-        let common = &location.common_directory;
-        let folder =
-            if common.file_name().is_some_and(|n| n == ".git") { common.parent() } else { Some(common.as_path()) };
-        folder
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().trim_end_matches(".git").to_string())
-            .unwrap_or_else(|| common.display().to_string())
-    }
-
-    pub(crate) fn worktree_name(&self) -> String {
-        let Some(location) = &self.location else { return String::new() };
-        match &location.worktree_path {
-            Some(path) => {
-                path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
-            }
-            None => "(bare)".to_string(),
-        }
-    }
-
-    pub(crate) fn branch_text(&self) -> String {
-        match (&self.status.branch, &self.status.head) {
-            (Some(branch), _) => branch.clone(),
-            (None, Some(head)) => format!("detached at {}", &head[..head.len().min(8)]),
-            (None, None) => "no commits yet".to_string(),
-        }
-    }
-
-    pub(crate) fn path_text(&self) -> String {
-        self.location
-            .as_ref()
-            .and_then(|l| l.worktree_path.clone().or_else(|| Some(l.git_directory.clone())))
-            .map(|p| p.display().to_string().trim_start_matches(r"\\?\").to_string())
-            .unwrap_or_default()
-    }
-
-    // ---------------------------------------------------------------------------------------------------------
-    // Actions
-
-    fn on_refresh(&mut self, _: &Refresh, _window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh(cx);
-    }
-
-    fn on_show_changes(&mut self, _: &ShowChanges, _window: &mut Window, cx: &mut Context<Self>) {
-        self.set_tab(Tab::Changes, cx);
-    }
-
-    fn on_show_history(&mut self, _: &ShowHistory, _window: &mut Window, cx: &mut Context<Self>) {
-        self.set_tab(Tab::History, cx);
-    }
+    // Keys
 
     fn on_next_row(&mut self, _: &SelectNextRow, _window: &mut Window, cx: &mut Context<Self>) {
-        match self.tab {
+        match self.tab(cx) {
             Tab::Changes => self.move_change_selection(1, cx),
             Tab::History => self.move_history_selection(1, cx),
         }
     }
 
     fn on_prev_row(&mut self, _: &SelectPrevRow, _window: &mut Window, cx: &mut Context<Self>) {
-        match self.tab {
+        match self.tab(cx) {
             Tab::Changes => self.move_change_selection(-1, cx),
             Tab::History => self.move_history_selection(-1, cx),
         }
     }
 
+    /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`).
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        if CommandRegistry::dispatch_keystroke(&commands, &event.keystroke, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Frame milestones (the bench)
+
     /// Collects the events of the milestones whose content is in the frame being rendered. They are sent by
     /// `frame_marker`, which paints last: it defers them to the end of the app update, which on Windows is right
     /// after that frame's `Present`.
-    fn collect_milestones(&mut self) {
+    fn collect_milestones(&mut self, cx: &App) {
         let mut events = Vec::new();
         if std::mem::take(&mut self.milestones.usable) {
             events.push(ShellEvent::Usable);
@@ -1169,7 +675,7 @@ impl Workspace {
         if let Some(tab) = self.milestones.tab_shown.take() {
             events.push(ShellEvent::TabShown(tab));
         }
-        if self.tab == Tab::History {
+        if self.tab(cx) == Tab::History {
             if std::mem::take(&mut self.milestones.history_rows) {
                 events.push(ShellEvent::HistoryRows);
             }
@@ -1225,42 +731,42 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------------------------
     // For the bench (read-only)
 
-    /// The Changes tab's comparison pane (created once the repository is found).
+    /// The Changes tab's comparison pane.
     pub fn changes_comparison(&self) -> Option<&Entity<ComparisonPane>> {
-        self.changes_comparison.as_ref()
+        Some(&self.changes_comparison)
     }
 
     /// The History tab's comparison pane.
     pub fn history_comparison(&self) -> Option<&Entity<ComparisonPane>> {
-        self.history_comparison.as_ref()
+        Some(&self.history_comparison)
     }
 
-    pub fn current_tab(&self) -> Tab {
-        self.tab
+    pub fn current_tab(&self, cx: &App) -> Tab {
+        self.tab(cx)
     }
 
     /// Paths of the unstaged rows in list order.
-    pub fn unstaged_paths(&self) -> Vec<String> {
-        self.unstaged.iter().map(|row| row.path.clone()).collect()
+    pub fn unstaged_paths(&self, cx: &App) -> Vec<String> {
+        self.changes.read(cx).unstaged().iter().map(|item| item.path.clone()).collect()
     }
 
     /// Paths of the staged rows in list order.
-    pub fn staged_paths(&self) -> Vec<String> {
-        self.staged.iter().map(|row| row.path.clone()).collect()
+    pub fn staged_paths(&self, cx: &App) -> Vec<String> {
+        self.changes.read(cx).staged().iter().map(|item| item.path.clone()).collect()
     }
 
-    /// The commits of the History page as shown (the search filter applied), newest first.
-    pub fn history_commits(&self) -> Vec<&Commit> {
-        self.commit_view.iter().filter_map(|&i| self.commits.get(i)).map(|row| &row.commit).collect()
+    /// The commits of the History page as shown, newest first.
+    pub fn history_commits(&self, cx: &App) -> Vec<Commit> {
+        self.history.read(cx).commits().iter().map(|item| item.commit.clone()).collect()
     }
 
-    pub fn selected_commit_id(&self) -> Option<&str> {
-        self.selected_commit.as_deref()
+    pub fn selected_commit_id(&self, cx: &App) -> Option<String> {
+        self.history.read(cx).selected_commit().map(|item| item.commit.id.clone())
     }
 
     /// Paths of the selected commit's files as shown (the file filter applied).
-    pub fn commit_file_paths(&self) -> Vec<String> {
-        self.file_view.iter().filter_map(|&i| self.commit_files.get(i)).map(|row| row.path.clone()).collect()
+    pub fn commit_file_paths(&self, cx: &App) -> Vec<String> {
+        self.history.read(cx).visible_files().iter().map(|item| item.path.clone()).collect()
     }
 
     /// Scrolls a list so its row `index` is drawn (C#: `ListBox.ScrollIntoView`); `list` is `unstaged`, `staged`,
@@ -1277,26 +783,28 @@ impl Workspace {
     }
 
     /// Identity of the two Changes lists (the refresh bench's `listsKept`).
-    pub fn lists_identity(&self) -> (usize, usize) {
-        (Rc::as_ptr(&self.unstaged) as *const () as usize, Rc::as_ptr(&self.staged) as *const () as usize)
+    pub fn lists_identity(&self, cx: &App) -> (usize, usize) {
+        let changes = self.changes.read(cx);
+        (Arc::as_ptr(changes.unstaged()) as *const () as usize, Arc::as_ptr(changes.staged()) as *const () as usize)
     }
 
     /// The Changes selection as section and path.
-    pub fn selection_key(&self) -> Option<String> {
-        self.selection.as_ref().map(|(section, path)| format!("{section:?}:{path}"))
+    pub fn selection_key(&self, cx: &App) -> Option<String> {
+        let changes = self.changes.read(cx);
+        let section = changes.selection().section();
+        changes.selected().map(|item| format!("{section:?}:{}", item.path))
     }
 
-    /// No read of the shell is in flight (the comparison pane's own reads are not counted).
-    pub fn is_idle(&self) -> bool {
-        self.busy.is_none()
-            && !self.history_busy
-            && !self.files_busy
-            && !self.secondary_busy
-            && self.refresh_track.is_none()
+    /// No read of the shell is in flight (the comparison panes' own reads are not counted).
+    pub fn is_idle(&self, cx: &App) -> bool {
+        !self.controller.read(cx).is_opening()
+            && !self.refresh_pending
+            && self.history.read(cx).is_idle()
+            && !self.title.read(cx).is_reading()
     }
 
     /// Window bounds of the clickable things (see `kit::UiBounds`).
-    pub fn bounds(&self, cx: &mut gpui::App) -> UiBounds {
+    pub fn bounds(&self, cx: &mut App) -> UiBounds {
         UiBounds::of(cx)
     }
 }
@@ -1304,17 +812,15 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         UiBounds::of(cx).clear();
-        self.collect_milestones();
+        self.collect_milestones(cx);
         let palette = *Palette::get(cx);
         div()
             .id("workspace")
             .key_context("SgWorkspace")
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::on_refresh))
-            .on_action(cx.listener(Self::on_show_changes))
-            .on_action(cx.listener(Self::on_show_history))
             .on_action(cx.listener(Self::on_next_row))
             .on_action(cx.listener(Self::on_prev_row))
+            .on_key_down(cx.listener(Self::on_key_down))
             .capture_any_mouse_down(|_, window, _| sgd_workspace::latency::draw_soon(window))
             .capture_any_mouse_up(|_, window, _| sgd_workspace::latency::draw_soon(window))
             .capture_key_down(|_, window, _| sgd_workspace::latency::draw_soon(window))

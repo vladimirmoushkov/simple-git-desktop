@@ -4,6 +4,7 @@
 mod common;
 
 use common::{Sandbox, run};
+use sgd_core::Cancel;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -84,7 +85,7 @@ fn hooks_see_the_same_environment_as_through_the_wrapper() {
     let status = git.status(&location).unwrap();
     assert_eq!(status.changes.len(), 1);
     git.stage(&location, &status.changes).unwrap();
-    git.commit(&location, "library", None).unwrap();
+    git.commit(&location, "library", None, &Cancel::new()).unwrap();
 
     assert_eq!(read(&sandbox.path(&["env-1.txt"])), read(&sandbox.path(&["env-2.txt"])));
     assert_eq!(run(&repo, &["log", "--format=%s"]).lines().collect::<Vec<_>>(), ["library", "wrapper"]);

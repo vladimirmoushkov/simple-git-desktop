@@ -423,3 +423,38 @@ impl SuperprojectLink {
         }
     }
 }
+
+/// Git's speed-ups for large working trees, as one checkout's local configuration has them: the built-in file monitor
+/// (`core.fsmonitor=true`, a daemon per worktree; Windows and macOS, Git 2.37 or later, not on a network drive) and
+/// the untracked cache (`core.untrackedCache=true`). C#: `GitSpeedUpState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitSpeedUpState {
+    /// Git's file monitor can run for this working tree.
+    pub file_monitor_supported: bool,
+    /// Why it cannot (`None` when it can).
+    pub file_monitor_unavailable: Option<String>,
+    /// `core.fsmonitor` is true in the local configuration.
+    pub file_monitor_on: bool,
+    /// `core.fsmonitor` names a hook (for example Watchman): left as it is.
+    pub custom_file_monitor: bool,
+    /// `core.untrackedCache` is true in the local configuration.
+    pub untracked_cache_on: bool,
+}
+
+impl GitSpeedUpState {
+    /// Everything the speed-up controls is on: the untracked cache, and a file monitor where one can run.
+    pub fn is_on(&self) -> bool {
+        self.untracked_cache_on && (self.file_monitor_on || self.custom_file_monitor || !self.file_monitor_supported)
+    }
+}
+
+/// What `apply_speed_up` turned on. C#: `GitSpeedUpResult`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitSpeedUpResult {
+    /// The file monitor is on (set now, already set, or a hook the user configured).
+    pub file_monitor: bool,
+    /// The untracked cache is on.
+    pub untracked_cache: bool,
+    /// Initialized submodules that got the same settings.
+    pub submodules: usize,
+}

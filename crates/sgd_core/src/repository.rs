@@ -271,18 +271,6 @@ impl Git {
         })
     }
 
-    /// Stops the file monitor daemon of the worktree at `worktree`, if one runs ("not running" is ignored). Before a
-    /// worktree is deleted or moved: on Windows a daemon may hold its folder. C#: `StopFileMonitorAsync` (in
-    /// `GitRepository.SpeedUp.cs`; the speed-up port owns it, this is the part the worktree writes need).
-    pub(crate) fn stop_file_monitor(&self, worktree: &Path) {
-        // C#: SpeedUp.HasFileMonitorDaemon: Windows and macOS.
-        if !(cfg!(windows) || cfg!(target_os = "macos")) || !worktree.is_dir() {
-            return;
-        }
-        // TODO(cancel): C# gives up after 15 seconds.
-        let _ = self.run(worktree, &["fsmonitor--daemon", "stop"]);
-    }
-
     /// Finishes a removal whose working folder is already deleted, as Git's own second step would: deletes this
     /// worktree's entry folder (and the `worktrees` folder when it is left empty), again after a short wait while a
     /// reader still holds a file in it (about two seconds at most). Only this worktree's entry is touched: no

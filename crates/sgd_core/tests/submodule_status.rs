@@ -181,6 +181,67 @@ fn without_a_rule_the_status_leaves_the_content_out() {
     assert!(git.can_leave_submodule_content(&open(&git, &bare)));
 }
 
+fn a_private_global_configuration_is_the_one_checked_for_ignore_rules(ignore_rule: bool) {
+    let sandbox =
+        Sandbox::new(&format!("a_private_global_configuration_is_the_one_checked_for_ignore_rules_{ignore_rule}"));
+    let sup = superproject(&sandbox);
+    sandbox.write(
+        &sup,
+        "libs/lib-a/src/one.txt",
+        "edited inside
+",
+    );
+    let global = sandbox.write(
+        &sandbox.root,
+        "private.gitconfig",
+        &format!(
+            "[user]
+	name = Core Tests
+	email = core-tests@example.invalid
+{}",
+            if ignore_rule {
+                "[diff]
+	ignoreSubmodules = all
+"
+            } else {
+                ""
+            }
+        ),
+    );
+    // As the self-checks run: a private global file, no system file. Git's own location report then names no system
+    // file, so the variables alone must say which files Git reads.
+    let git = Git::with_environment(
+        common::git_executable(),
+        vec![
+            ("GIT_CONFIG_GLOBAL".to_string(), global.to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        ],
+    );
+    let mut options = git.read_options();
+    options.status = sgd_core::ReadRoute::Command;
+    git.set_read_options(options);
+    git.locations().confirmed();
+    let location = open(&git, &sup);
+    assert_eq!(!git.can_leave_submodule_content(&location), ignore_rule);
+    // Git's recursive status agrees: with the rule the submodule's edit is not reported.
+    let recursive = run_with_global(&sup, &global, &["status", "--porcelain=v2", "--untracked-files=all", "-z"]);
+    assert_eq!(recursive.contains("libs/lib-a"), !ignore_rule);
+}
+
+fn run_with_global(directory: &Path, global: &Path, args: &[&str]) -> String {
+    common::run_with(&[("GIT_CONFIG_GLOBAL", global.to_str().unwrap()), ("GIT_CONFIG_NOSYSTEM", "1")], directory, args)
+}
+
+#[test]
+fn a_private_global_configuration_without_a_rule_leaves_the_content_out() {
+    a_private_global_configuration_is_the_one_checked_for_ignore_rules(false);
+}
+
+#[test]
+fn a_private_global_configuration_with_a_rule_reads_gits_own_answer() {
+    a_private_global_configuration_is_the_one_checked_for_ignore_rules(true);
+}
+
 #[test]
 fn a_checkout_without_submodules_lists_none() {
     let sandbox = Sandbox::new("a_checkout_without_submodules_lists_none");

@@ -107,7 +107,7 @@ impl Git {
     /// locks allowed writes the caches into the index (and starts the file monitor). The global and system
     /// configuration are never touched. Runs under the repository's write lock. C#: `ApplySpeedUpAsync`.
     pub fn apply_speed_up(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<GitSpeedUpResult> {
-        self.in_write_lock(checkout, Some(SPEED_UP_WRITE), || {
+        self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let worktree = self.require_top_level(checkout, cancel)?;
             let platform = self.speed_up_platform();
@@ -139,7 +139,7 @@ impl Git {
     /// there), and stops the file monitor daemons of the repository's worktrees and those submodules.
     /// C#: `RemoveSpeedUpAsync`.
     pub fn remove_speed_up(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<()> {
-        self.in_write_lock(checkout, Some(SPEED_UP_WRITE), || {
+        self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let worktree = self.require_top_level(checkout, cancel)?;
             let submodules = self.populated_submodules(&worktree, cancel, 0)?;

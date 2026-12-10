@@ -10,44 +10,59 @@
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
 mod cancel;
+mod cherry_pick;
 mod conflicts;
+mod credentials;
 mod helper;
 mod index;
 mod inventory;
 pub mod layout;
 pub mod locations;
 mod model;
+mod mutation;
 mod native;
 mod native_patch;
+mod network;
 pub mod operations;
 mod parse;
 mod patchformat;
 mod process;
+mod process_tree;
+mod progress;
 mod repository;
 mod revisions;
 mod settings;
 mod speed_up;
 mod stamp;
 mod startup;
+mod stash;
 mod state;
 mod submodule_details;
 mod submodule_update;
 mod submodules;
+mod sync_commits;
+mod tracked;
+mod transport;
 mod unpushed;
 
 #[cfg(test)]
 mod route_selector_tests;
 
-pub use cancel::{Cancel, Cancelled, Linked, Registration, is_cancelled};
+pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
+pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
-pub use process::GitError;
+pub use process::{GitError, GitResult, RunOptions, observer};
+pub use progress::Progress;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
 pub use settings::looks_like_commit_id;
 pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
 pub use startup::{StartupRead, StartupResult, start_read};
+pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
 pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
+pub use sync_commits::SYNC_COMMIT_LIMIT;
+pub use transport::{AuthenticationProfiles, GitAuthentication, GitAuthenticationKind};
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;
@@ -132,7 +147,15 @@ impl Git {
 
     /// Git at a known path (C#: `new GitRepository(executable)`).
     pub fn with_executable(executable: PathBuf) -> Git {
-        let process = GitProcess::new(executable.clone());
+        Git::with_environment(executable, [])
+    }
+
+    /// Git at a known path with variables every command of this instance gets, before the command's own and after
+    /// the process's (C#: `new GitRepository(executable, environment)`). The in-process routes honour them like the
+    /// command line does: a variable that changes what Git reads (`GIT_CONFIG_GLOBAL`, `HOME`, ...) is looked up here
+    /// first, and the routes that cannot follow it are left to Git.
+    pub fn with_environment(executable: PathBuf, variables: impl IntoIterator<Item = (String, String)>) -> Git {
+        let process = GitProcess::new(executable.clone(), variables.into_iter().collect());
         Git {
             executable: Arc::new(executable),
             inner: Arc::new(Inner {
@@ -200,14 +223,36 @@ impl Git {
         self.inner.helpers.started()
     }
 
+    /// A variable as Git will see it: this instance's environment first, then the process's (C#: `Variable`).
+    pub(crate) fn variable(&self, key: &str) -> Option<String> {
+        self.inner.process.variable(key)
+    }
+
+    /// Git processes this instance started (tests; C#: `ProcessesStarted`).
+    pub fn processes_started(&self) -> usize {
+        self.inner.process.started()
+    }
+
+    pub(crate) fn process(&self) -> &GitProcess {
+        &self.inner.process
+    }
+
+    /// Runs Git once with this instance's environment and returns its output. `options` carries standard input
+    /// (`input`), a cancellation token (`cancel`: Git and its descendants are stopped, the error is `Cancelled`) and the
+    /// other switches of `RunOptions`. Does not fail on a non-zero exit: see `GitResult::ensure_success`.
+    pub fn run_git(&self, directory: &Path, args: &[&str], options: &RunOptions) -> Result<GitResult> {
+        self.inner.process.run(directory, args, options)
+    }
+
     /// Where this Git reads its configuration (the answer of `git var -l`; see `locations`). The resolver starts its
     /// background confirmation on the first `current()` or `confirmed()` call.
     pub fn locations(&self) -> &locations::GitLocationResolver {
         self.inner.locations.get_or_init(|| {
-            let process = GitProcess::new(self.executable.as_ref().clone());
+            let environment = self.inner.process.environment().to_vec();
+            let process = GitProcess::new(self.executable.as_ref().clone(), environment.clone());
             locations::GitLocationResolver::new(
                 self.executable.as_ref().clone(),
-                Default::default(),
+                environment.into_iter().collect(),
                 move |directory, args| {
                     let result = process.run(directory, args, &RunOptions::default()).ok()?;
                     (result.exit_code == 0).then_some(result.output)
@@ -218,6 +263,17 @@ impl Git {
 
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {
         self.inner.process.run(directory, args, &RunOptions::default())
+    }
+
+    /// A read that stops when `cancel` is cancelled (C#: `RunAsync(directory, args, token)`).
+    pub(crate) fn run_cancellable(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        cancel: Option<&Cancel>,
+    ) -> Result<GitResult> {
+        let options = RunOptions { cancel: cancel.cloned(), ..Default::default() };
+        self.inner.process.run(directory, args, &options)
     }
 
     pub(crate) fn run_with(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<GitResult> {
@@ -578,23 +634,6 @@ impl Git {
         result.ensure_success(if request.kind == DiffKind::Untracked { &[1] } else { &[] })?;
         // PatchReadOptions.Complete: lines up to 1 MiB of characters, carriage returns kept.
         Ok(parse_patch(&split_patch_lines(&result.output, 1024 * 1024)))
-    }
-
-    /// Stash entries, newest first, for the Stashes row. C#: the read part of `GitRepository.Stash.cs`. `date` is the
-    /// stash commit's committer date in ISO 8601 (`%cI`), `message` the text after "On <branch>: ".
-    pub fn stashes(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
-        let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
-        // Git lists the stash from its reflog; with the files backend and no reflog there is nothing to list, so no
-        // process is needed (the common case of a repository that never stashed).
-        if !location.common_directory.join("reftable").is_dir()
-            && !location.common_directory.join("logs").join("refs").join("stash").is_file()
-        {
-            return Ok(vec![]);
-        }
-        let result =
-            self.run(directory, &["stash", "list", "-z", "--no-show-signature", "--format=%H%x00%gs%x00%cI%x00%P"])?;
-        result.ensure_success(&[])?;
-        Ok(parse_stash_list(&result.output))
     }
 
     /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity). None when

@@ -5,6 +5,7 @@
 //! Clone, fetch, pull, push and the remote queries belong to the transport module.
 
 use crate::Git;
+use crate::cancel::Cancel;
 use crate::model::*;
 use crate::parse::ensure_object_id;
 use crate::process::{GitError, GitResult, RunOptions, full_path, git_error};
@@ -100,7 +101,20 @@ impl Git {
         literal: bool,
         standard_input: Option<&str>,
     ) -> Result<()> {
-        self.in_write_lock(location, None, || {
+        self.mutate_cancellable(location, &Cancel::new(), args, working_tree, literal, standard_input)
+    }
+
+    /// As `mutate`; `cancel` ends only the wait for the write lock.
+    pub(crate) fn mutate_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        args: &[String],
+        working_tree: bool,
+        literal: bool,
+        standard_input: Option<&str>,
+    ) -> Result<()> {
+        self.in_write_lock(location, cancel, None, || {
             let directory =
                 if working_tree { require_worktree(location)? } else { location.command_directory().clone() };
             self.run_mutation(&directory, args, literal, standard_input)
@@ -131,7 +145,7 @@ impl Git {
     /// `git restore --staged` for the files, or `git rm --cached` before the first commit. C#: `UnstageAsync`.
     pub fn unstage(&self, location: &RepositoryLocation, files: &[Change]) -> Result<()> {
         let selection = file_pathspec(files, true)?;
-        self.in_write_lock(location, None, || {
+        self.in_write_lock(location, &Cancel::new(), None, || {
             let tip = self.resolve_tip(location)?;
             let args = if tip.is_none() {
                 strings(&["rm", "--cached", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])
@@ -145,13 +159,14 @@ impl Git {
     /// `git commit --message`, with `default_identity` as `user.name` and `user.email` when it is complete.
     /// C#: `CommitAsync`.
     ///
-    /// TODO(progress): C# `GitRepository.Operations.cs` also reports progress; the token applies only while waiting
-    /// for another write.
+    /// `cancel` applies only while waiting for another write to the repository.
+    /// TODO(progress): C# `GitRepository.Operations.cs` also reports progress.
     pub fn commit(
         &self,
         location: &RepositoryLocation,
         message: &str,
         default_identity: Option<&Identity>,
+        cancel: &Cancel,
     ) -> Result<()> {
         if message.trim().is_empty() {
             anyhow::bail!("A commit message is required.");
@@ -162,12 +177,13 @@ impl Git {
             args.extend(["-c".to_string(), format!("user.email={}", identity.email)]);
         }
         args.extend(["commit".to_string(), "--message".to_string(), message.to_string()]);
-        self.mutate(location, &args, true, false, None)
+        self.mutate_cancellable(location, cancel, &args, true, false, None)
     }
 
-    /// `git switch -- <branch>`. C#: `SwitchAsync`. TODO(progress): "Updating files" progress.
-    pub fn switch(&self, location: &RepositoryLocation, branch: &str) -> Result<()> {
-        self.mutate(location, &strings(&["switch", "--", branch]), true, false, None)
+    /// `git switch -- <branch>`. C#: `SwitchAsync`; `cancel` applies only while waiting for another write.
+    /// TODO(progress): "Updating files" progress.
+    pub fn switch(&self, location: &RepositoryLocation, branch: &str, cancel: &Cancel) -> Result<()> {
+        self.mutate_cancellable(location, cancel, &strings(&["switch", "--", branch]), true, false, None)
     }
 
     /// `git switch --create <name>`. C#: `CreateBranchAsync`.
@@ -180,20 +196,22 @@ impl Git {
         self.mutate(location, &strings(&["branch", "--delete", "--", name]), false, false, None)
     }
 
-    /// `git worktree add`: a new branch from `start_point`, or an existing `branch`. C#: `AddWorktreeAsync`.
+    /// `git worktree add`: a new branch from `start_point`, or an existing `branch`. C#: `AddWorktreeAsync`;
+    /// `cancel` applies only while waiting for another write.
     pub fn add_worktree(
         &self,
         location: &RepositoryLocation,
         path: &Path,
         branch: &str,
         start_point: Option<&str>,
+        cancel: &Cancel,
     ) -> Result<()> {
         let path = text(&full_path(path));
         let args = match start_point {
             Some(start) => strings(&["worktree", "add", "-b", branch, "--", &path, start]),
             None => strings(&["worktree", "add", "--", &path, branch]),
         };
-        self.mutate(location, &args, false, false, None)
+        self.mutate_cancellable(location, cancel, &args, false, false, None)
     }
 
     /// `git worktree move`. C#: `MoveWorktreeAsync`.
@@ -238,7 +256,7 @@ impl Git {
         args: &[String],
         removes: bool,
     ) -> Result<()> {
-        self.in_write_lock(location, None, || {
+        self.in_write_lock(location, &Cancel::new(), None, || {
             let mut directory = location.command_directory().clone();
             if same_text(&text(&directory), &text(&worktree.path)) {
                 let candidates = self.worktrees(location)?;
@@ -321,8 +339,11 @@ impl Git {
         location: &RepositoryLocation,
         tip: &str,
         local_only: bool,
+        cancel: &Cancel,
     ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
+        cancel.check()?;
+        // TODO(cancel): the token also kills the running Git; that arrives with the process runner's cancellation.
         let mut args = strings(&[
             "log",
             "--max-count=1",
@@ -337,6 +358,7 @@ impl Git {
         }
         args.push("--".into());
         let result = self.run_with(location.command_directory(), &args, &RunOptions::default())?;
+        cancel.check()?;
         result.ensure_success(&[])?;
         let fields: Vec<&str> = result.output.split('\0').collect();
         Ok((fields.len() >= 5).then(|| Commit {

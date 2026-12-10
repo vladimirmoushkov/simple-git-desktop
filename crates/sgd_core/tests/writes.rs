@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Sandbox, run};
-use sgd_core::{Change, ConflictSide, Git, GitError, Identity, Remote, RepositoryLocation};
+use sgd_core::{Cancel, Change, ConflictSide, Git, GitError, Identity, Remote, RepositoryLocation};
 use std::path::Path;
 
 fn open(git: &Git, path: &Path) -> RepositoryLocation {
@@ -138,7 +138,7 @@ fn a_bare_repository_has_no_working_checkout_to_write_in() {
     };
     let error = git.stage(&location, &[file]).unwrap_err();
     assert_eq!(error.downcast_ref::<GitError>().unwrap().message, "Select a working checkout.");
-    assert!(git.switch(&location, "main").is_err());
+    assert!(git.switch(&location, "main", &Cancel::new()).is_err());
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn commit_with_and_without_a_default_identity() {
     let location = open(&git, &repo);
     sandbox.write(&repo, "a.txt", "a\n");
     git.stage(&location, &[change(&git, &location, "a.txt")]).unwrap();
-    git.commit(&location, "Initial commit\n\nBody line", None).unwrap();
+    git.commit(&location, "Initial commit\n\nBody line", None, &Cancel::new()).unwrap();
     assert_eq!(
         run(&repo, &["log", "-1", "--format=%an <%ae>%n%B"]).trim_end(),
         "Core Tests <core-tests@example.invalid>\nInitial commit\n\nBody line"
@@ -158,17 +158,17 @@ fn commit_with_and_without_a_default_identity() {
     sandbox.write(&repo, "b.txt", "b\n");
     git.stage(&location, &[change(&git, &location, "b.txt")]).unwrap();
     let identity = Identity { name: "Selected Author".into(), email: "selected@example.invalid".into() };
-    git.commit(&location, "Second", Some(&identity)).unwrap();
+    git.commit(&location, "Second", Some(&identity), &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["log", "-1", "--format=%an <%ae>"]).trim(), "Selected Author <selected@example.invalid>");
 
     // An incomplete identity is ignored, a blank message refused, and nothing staged is Git's own error.
     let incomplete = Identity { name: "Only A Name".into(), email: " ".into() };
     sandbox.write(&repo, "c.txt", "c\n");
     git.stage(&location, &[change(&git, &location, "c.txt")]).unwrap();
-    git.commit(&location, "Third", Some(&incomplete)).unwrap();
+    git.commit(&location, "Third", Some(&incomplete), &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["log", "-1", "--format=%an"]).trim(), "Core Tests");
-    assert!(git.commit(&location, "  ", None).is_err());
-    assert!(is_git_failure(git.commit(&location, "Nothing staged", None)));
+    assert!(git.commit(&location, "  ", None, &Cancel::new()).is_err());
+    assert!(is_git_failure(git.commit(&location, "Nothing staged", None, &Cancel::new())));
     assert_eq!(git.count_commits(&location, &git.resolve_tip(&location).unwrap().unwrap()).unwrap(), 3);
 }
 
@@ -182,14 +182,14 @@ fn switch_create_and_delete_branches() {
 
     git.create_branch(&location, "feature/new").unwrap();
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "feature/new");
-    git.switch(&location, "main").unwrap();
+    git.switch(&location, "main", &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "main");
     assert!(git.branches(&location).unwrap().iter().any(|b| b.name == "feature/new"));
 
     git.delete_branch(&location, "feature/new").unwrap();
     assert!(!git.branches(&location).unwrap().iter().any(|b| b.name == "feature/new"));
     assert!(is_git_failure(git.delete_branch(&location, "main")), "a checked-out branch is protected from deletion");
-    assert!(is_git_failure(git.switch(&location, "missing")));
+    assert!(is_git_failure(git.switch(&location, "missing", &Cancel::new())));
 }
 
 #[test]
@@ -200,13 +200,16 @@ fn worktrees_add_lock_move_and_remove() {
     add_and_commit(&sandbox, &main, "a.txt", "one");
     let location = open(&git, &main);
     let linked = sandbox.path(&["linked"]);
-    git.add_worktree(&location, &linked, "feature", Some("main")).unwrap();
+    git.add_worktree(&location, &linked, "feature", Some("main"), &Cancel::new()).unwrap();
     let linked_location = open(&git, &linked);
 
     let branches = git.branches(&location).unwrap();
     let occupied = branches.iter().find(|b| b.name == "main").unwrap().worktree_path.clone().unwrap();
     assert!(same_path(&occupied, &main));
-    assert!(is_git_failure(git.switch(&linked_location, "main")), "Git prevents a duplicate branch checkout");
+    assert!(
+        is_git_failure(git.switch(&linked_location, "main", &Cancel::new())),
+        "Git prevents a duplicate branch checkout"
+    );
 
     let feature =
         || git.worktrees(&location).unwrap().into_iter().find(|w| w.branch.as_deref() == Some("feature")).unwrap();
@@ -254,7 +257,7 @@ fn add_worktree_for_an_existing_branch() {
     add_and_commit(&sandbox, &main, "a.txt", "one");
     run(&main, &["branch", "existing"]);
     let location = open(&git, &main);
-    git.add_worktree(&location, &sandbox.path(&["checkout"]), "existing", None).unwrap();
+    git.add_worktree(&location, &sandbox.path(&["checkout"]), "existing", None, &Cancel::new()).unwrap();
     assert_eq!(run(&sandbox.path(&["checkout"]), &["branch", "--show-current"]).trim(), "existing");
 }
 
@@ -272,13 +275,16 @@ fn read_pending_tip_and_count_commits() {
     let local = add_and_commit(&sandbox, &repo, "b.txt", "local only");
     let location = open(&git, &repo);
 
-    let tip = git.read_pending_tip(&location, &local, false).unwrap().unwrap();
+    let tip = git.read_pending_tip(&location, &local, false, &Cancel::new()).unwrap().unwrap();
     assert_eq!((tip.id.as_str(), tip.subject.as_str()), (local.as_str(), "local only"));
     assert_eq!(tip.parents, std::slice::from_ref(&pushed));
     assert_eq!(tip.author, "Core Tests");
-    assert_eq!(git.read_pending_tip(&location, &local, true).unwrap().unwrap().id, local);
-    assert!(git.read_pending_tip(&location, &pushed, true).unwrap().is_none(), "a published commit is not pending");
-    assert!(git.read_pending_tip(&location, "main", false).is_err(), "a full object ID is required");
+    assert_eq!(git.read_pending_tip(&location, &local, true, &Cancel::new()).unwrap().unwrap().id, local);
+    assert!(
+        git.read_pending_tip(&location, &pushed, true, &Cancel::new()).unwrap().is_none(),
+        "a published commit is not pending"
+    );
+    assert!(git.read_pending_tip(&location, "main", false, &Cancel::new()).is_err(), "a full object ID is required");
     assert_eq!(git.count_commits(&location, &local).unwrap(), 2);
     assert_eq!(git.count_commits(&location, &pushed).unwrap(), 1);
 }
@@ -294,7 +300,7 @@ fn undo_of_the_first_commit_returns_its_files_to_unstaged() {
     run(&repo, &["commit", "--quiet", "-m", root]);
     let location = open(&git, &repo);
     let initial = git.resolve_tip(&location).unwrap().unwrap();
-    assert_eq!(git.read_messages(&location, std::slice::from_ref(&initial)).unwrap(), [root]);
+    assert_eq!(git.read_messages(&location, std::slice::from_ref(&initial), &Cancel::new()).unwrap(), [root]);
 
     let undone = git.undo_commit_with_placement(&location, "main", &initial).unwrap();
     assert_eq!((undone.message.as_str(), undone.staged), (root, false));
@@ -385,7 +391,7 @@ fn squash_combines_consecutive_commits_and_replays_the_later_ones() {
         Some(later.as_str()),
         "a rejected squash leaves the branch"
     );
-    let messages = git.read_messages(&location, &[three.clone(), two.clone(), one.clone()]).unwrap();
+    let messages = git.read_messages(&location, &[three.clone(), two.clone(), one.clone()], &Cancel::new()).unwrap();
     assert_eq!(messages, ["Third to combine", "Second to combine", "First to combine"]);
 
     sandbox.write(&repo, "preserve.txt", "already staged\n");
@@ -457,10 +463,13 @@ fn merge_a_branch_fast_forward_into_the_checked_out_one() {
     run(&repo, &["checkout", "--quiet", "main"]);
     let location = open(&git, &repo);
     let head = git.resolve_tip(&location).unwrap().unwrap();
-    assert!(git.merge_branch(&location, "other", &head, "feature").is_err(), "the branch must be the checked-out one");
-    git.merge_branch(&location, "main", &head, "feature").unwrap();
+    assert!(
+        git.merge_branch(&location, "other", &head, "feature", &Cancel::new()).is_err(),
+        "the branch must be the checked-out one"
+    );
+    git.merge_branch(&location, "main", &head, "feature", &Cancel::new()).unwrap();
     assert_eq!(git.resolve_tip(&location).unwrap().as_deref(), Some(feature.as_str()));
-    assert!(git.merge_branch(&location, "main", &head, "feature").is_err(), "a stale head is refused");
+    assert!(git.merge_branch(&location, "main", &head, "feature", &Cancel::new()).is_err(), "a stale head is refused");
 }
 
 #[test]
@@ -479,7 +488,7 @@ fn prepare_remote_rewrite_records_the_lease_and_limits_the_difference() {
     let rewritten = add_and_commit(&sandbox, &repo, "b.txt", "rewritten");
     let location = open(&git, &repo);
 
-    let lease = git.prepare_remote_rewrite(&location, "main", &rewritten).unwrap();
+    let lease = git.prepare_remote_rewrite(&location, "main", &rewritten, &Cancel::new()).unwrap();
     assert_eq!(lease.branch, "main");
     assert_eq!((lease.remote.as_str(), lease.remote_ref.as_str()), ("origin", "refs/heads/main"));
     assert_eq!(lease.expected_remote_commit, published);
@@ -488,17 +497,17 @@ fn prepare_remote_rewrite_records_the_lease_and_limits_the_difference() {
 
     // No upstream, no fetched tracking branch, and too large a difference are each refused.
     run(&repo, &["checkout", "--quiet", "-b", "untracked"]);
-    assert!(git.prepare_remote_rewrite(&location, "untracked", &rewritten).is_err());
+    assert!(git.prepare_remote_rewrite(&location, "untracked", &rewritten, &Cancel::new()).is_err());
     run(&repo, &["checkout", "--quiet", "main"]);
     run(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
-    let unfetched = git.prepare_remote_rewrite(&location, "main", &rewritten).unwrap_err();
+    let unfetched = git.prepare_remote_rewrite(&location, "main", &rewritten, &Cancel::new()).unwrap_err();
     assert_eq!(unfetched.to_string(), "Fetch the remote branch before preparing a rewrite.");
     run(&repo, &["update-ref", "refs/remotes/origin/main", &published]);
     for index in 0..6 {
         add_and_commit(&sandbox, &repo, &format!("more{index}.txt"), &format!("more {index}"));
     }
     let head = run(&repo, &["rev-parse", "HEAD"]).trim().to_string();
-    let far = git.prepare_remote_rewrite(&location, "main", &head).unwrap_err();
+    let far = git.prepare_remote_rewrite(&location, "main", &head, &Cancel::new()).unwrap_err();
     assert!(far.to_string().starts_with("Remote rewrite is available for differences of up to 5 commits"), "{far}");
     assert!(sgd_core::is_small_remote_rewrite(5, 0) && !sgd_core::is_small_remote_rewrite(6, 0));
 }
@@ -531,20 +540,20 @@ fn take_conflict_side_resolves_with_ours_theirs_or_the_deletion() {
     let location = open(&git, &repo);
     assert_eq!(git.status(&location).unwrap().changes.iter().filter(|c| c.is_unmerged).count(), 3);
 
-    git.take_conflict_side(&location, "both.txt", ConflictSide::Theirs).unwrap();
+    git.take_conflict_side(&location, "both.txt", ConflictSide::Theirs, &Cancel::new()).unwrap();
     assert_eq!(std::fs::read_to_string(repo.join("both.txt")).unwrap().replace("\r\n", "\n"), "theirs\n");
-    git.take_conflict_side(&location, "ours-deleted.txt", ConflictSide::Ours).unwrap(); // ours deleted it
+    git.take_conflict_side(&location, "ours-deleted.txt", ConflictSide::Ours, &Cancel::new()).unwrap(); // ours deleted it
     assert!(!repo.join("ours-deleted.txt").exists());
-    git.take_conflict_side(&location, "theirs-deleted.txt", ConflictSide::Theirs).unwrap(); // theirs deleted it
+    git.take_conflict_side(&location, "theirs-deleted.txt", ConflictSide::Theirs, &Cancel::new()).unwrap(); // theirs deleted it
     assert!(!repo.join("theirs-deleted.txt").exists());
 
     let status = git.status(&location).unwrap();
     assert!(status.changes.iter().all(|c| !c.is_unmerged), "every conflict is resolved and staged");
     assert_eq!(run(&repo, &["ls-files", "--unmerged"]), "");
     assert_eq!(run(&repo, &["ls-files"]).lines().collect::<Vec<_>>(), ["both.txt"]);
-    let error = git.take_conflict_side(&location, "both.txt", ConflictSide::Ours).unwrap_err();
+    let error = git.take_conflict_side(&location, "both.txt", ConflictSide::Ours, &Cancel::new()).unwrap_err();
     assert_eq!(error.to_string(), "both.txt has no conflict to resolve.");
-    assert!(git.take_conflict_side(&location, "", ConflictSide::Ours).is_err());
+    assert!(git.take_conflict_side(&location, "", ConflictSide::Ours, &Cancel::new()).is_err());
 }
 
 #[test]
@@ -645,4 +654,26 @@ fn layout_locates_plain_checkouts_and_linked_worktrees_without_git() {
     assert!(sgd_core::layout::locate(&sandbox.path(&["nothing here"])).is_none());
     sandbox.write(&repo, "plain/.git", "gitdir: nowhere\n");
     assert!(sgd_core::layout::locate(&repo.join("plain")).is_none());
+}
+
+#[test]
+fn a_cancelled_token_stops_a_write_before_it_starts() {
+    let sandbox = Sandbox::new("a_cancelled_token_stops_a_write_before_it_starts");
+    let git = common::git();
+    let repo = sandbox.init("repo");
+    add_and_commit(&sandbox, &repo, "a.txt", "one");
+    run(&repo, &["branch", "other"]);
+    let location = open(&git, &repo);
+
+    // Cancelled before it starts: nothing runs, and the error is the cancellation.
+    let cancelled = Cancel::new();
+    cancelled.cancel();
+    let error = git.switch(&location, "other", &cancelled).unwrap_err();
+    assert!(sgd_core::is_cancelled(&error), "{error}");
+    assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "main");
+    assert!(sgd_core::is_cancelled(&git.read_pending_tip(&location, &"0".repeat(40), false, &cancelled).unwrap_err()));
+    assert!(sgd_core::is_cancelled(&git.read_messages(&location, &["0".repeat(40)], &cancelled).unwrap_err()));
+
+    git.switch(&location, "other", &Cancel::new()).unwrap();
+    assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "other");
 }

@@ -47,7 +47,7 @@ pub fn submodule_path(path: &str) -> Result<String> {
         || relative.contains(':')
         || relative.split('/').any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
     {
-        anyhow::bail!("Choose a folder inside this checkout, such as libs/web.");
+        return Err(crate::cancel::invalid_argument("Choose a folder inside this checkout, such as libs/web."));
     }
     Ok(relative)
 }
@@ -58,13 +58,6 @@ pub(crate) fn trim_separator(path: &Path) -> PathBuf {
         (Some(parent), Some(name)) => parent.join(name),
         _ => path.to_path_buf(),
     }
-}
-
-/// The environment variable `key` as Git will see it.
-// TODO(env): C# `GitProcess.Variable` looks at the instance's own environment first; core-sync adds a per-instance
-// environment to the runner, and this reads it from there then.
-pub(crate) fn variable(key: &str) -> Option<String> {
-    std::env::var(key).ok()
 }
 
 impl Git {
@@ -143,7 +136,7 @@ impl Git {
     /// C#: `CanLeaveSubmoduleContent`.
     pub fn can_leave_submodule_content(&self, checkout: &RepositoryLocation) -> bool {
         let Some(worktree) = &checkout.worktree_path else { return true };
-        let set = |key: &str| variable(key).is_some_and(|value| !value.is_empty());
+        let set = |key: &str| self.variable(key).is_some_and(|value| !value.is_empty());
         if set("GIT_CONFIG_PARAMETERS") || set("GIT_CONFIG_COUNT") || set("GIT_CONFIG") {
             return false;
         }
@@ -154,7 +147,7 @@ impl Git {
         ];
         let locations = self.locations().current();
         // Global: GIT_CONFIG_GLOBAL replaces the usual files.
-        match variable("GIT_CONFIG_GLOBAL").filter(|value| !value.is_empty()) {
+        match self.variable("GIT_CONFIG_GLOBAL").filter(|value| !value.is_empty()) {
             Some(global) => files.push(PathBuf::from(global)),
             None => match &locations {
                 Some(locations) => files.extend(locations.config_global.iter().cloned()),
@@ -163,8 +156,8 @@ impl Git {
         }
         // System: none with GIT_CONFIG_NOSYSTEM; GIT_CONFIG_SYSTEM replaces the installation's file. Git for Windows
         // also reads %ProgramData%\Git\config.
-        if !is_true(variable("GIT_CONFIG_NOSYSTEM").as_deref()) {
-            match variable("GIT_CONFIG_SYSTEM").filter(|value| !value.is_empty()) {
+        if !is_true(self.variable("GIT_CONFIG_NOSYSTEM").as_deref()) {
+            match self.variable("GIT_CONFIG_SYSTEM").filter(|value| !value.is_empty()) {
                 Some(system) => files.push(PathBuf::from(system)),
                 None => match locations.as_ref().and_then(|locations| locations.config_system.clone()) {
                     Some(installed) => files.push(installed),
@@ -172,7 +165,7 @@ impl Git {
                 },
             }
             if cfg!(windows)
-                && let Some(program_data) = variable("ProgramData").filter(|value| !value.is_empty())
+                && let Some(program_data) = self.variable("ProgramData").filter(|value| !value.is_empty())
             {
                 files.push(Path::new(&program_data).join("Git").join("config"));
             }

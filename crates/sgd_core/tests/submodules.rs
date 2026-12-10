@@ -4,10 +4,8 @@
 //! sync the URL, add, remove), each compared with what Git itself reports. Port of `SubmoduleRepositoryTests.cs`.
 //!
 //! The submodules' remotes are local folders, so the commands that clone from them need `protocol.file.allow=always`.
-//! The tests give it to their own Git commands with `-c`. The writes under test run the library's Git, which has no
-//! per-instance configuration yet: those tests are ignored until core-sync's per-instance environment arrives (they
-//! pass with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always` in the shell that runs
-//! them with `--ignored`).
+//! The tests give it to their own Git commands with `-c`; the library's Git gets a private global file that allows it
+//! (`GIT_CONFIG_GLOBAL` in its own environment), as the C# tests' `CoreAsync` does.
 
 mod common;
 
@@ -15,10 +13,9 @@ use common::{Sandbox, run};
 use sgd_core::{Cancel, Git, RepositoryLocation, SubmoduleDeclaration, parse_declarations, submodule_path};
 use std::path::{Path, PathBuf};
 
-const FILE_PROTOCOL: [&str; 2] = ["-c", "protocol.file.allow=always"];
-const NEEDS_ENVIRONMENT: &str =
-    "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)";
-
+/// Local clones allowed, and no line-ending conversion in the clones: the library's Git runs without the system
+/// configuration, so a checkout converted by the system's `core.autocrlf` would look modified to it.
+const FILE_PROTOCOL: [&str; 4] = ["-c", "protocol.file.allow=always", "-c", "core.autocrlf=false"];
 /// A superproject with three submodules cloned by `git submodule add` from local repositories (their Git directories
 /// under `.git/modules`): `libs/web`, `libs/api` and `tools/lint`; `tools/lint` is deinitialized afterwards. Each
 /// upstream has two commits on main.
@@ -45,10 +42,34 @@ fn superproject(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
     (sup, upstreams)
 }
 
-/// The library's Git (C#: `CoreAsync`, which also gives it a private global file that allows local clones).
-fn core() -> Git {
-    // TODO(env): with core-sync's per-instance environment this gets the file protocol allowed.
-    common::git()
+/// The library's Git with a private global file that allows local clones (C#: `CoreAsync`).
+fn core(sandbox: &Sandbox) -> Git {
+    let global = sandbox.write(
+        &sandbox.root,
+        "private.gitconfig",
+        "[user]
+	name = Core Tests
+	email = core-tests@example.invalid
+[init]
+	defaultBranch = main
+         [advice]
+	detachedHead = false
+[protocol \"file\"]
+	allow = always
+",
+    );
+    let git = Git::with_environment(
+        common::git_executable(),
+        vec![
+            ("GIT_CONFIG_GLOBAL".to_string(), global.to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        ],
+    );
+    let mut options = git.read_options();
+    options.status = sgd_core::ReadRoute::Command;
+    git.set_read_options(options);
+    git.locations().confirmed();
+    git
 }
 
 fn head(directory: &Path) -> String {
@@ -81,7 +102,7 @@ fn the_list_comes_from_files_and_matches_git() {
     // packed-refs only: the branch is read from packed-refs.
     run(&sup.join("libs").join("api"), &["pack-refs", "--all"]);
 
-    let git = core();
+    let git = core(&sandbox);
     let location = open(&git, &sup);
     let list = git.list_submodules(&location).unwrap();
     assert_eq!(
@@ -128,7 +149,7 @@ fn a_branch_in_packed_refs_is_read_from_there() {
     let api = sup.join("libs").join("api");
     run(&api, &["switch", "--quiet", "-c", "packed"]);
     run(&api, &["pack-refs", "--all"]);
-    let git = core();
+    let git = core(&sandbox);
     let list = git.list_submodules(&open(&git, &sup)).unwrap();
     let entry = list.iter().find(|item| item.path == "libs/api").unwrap();
     assert_eq!(entry.branch.as_deref(), Some("packed"));
@@ -146,7 +167,7 @@ fn compare_counts_and_lists_the_commits_between_recorded_and_checked_out() {
         sandbox.write(&web, &format!("src/new{index}.txt"), &format!("{index}\n"));
         added.push(sandbox.commit(&web, &format!("New {index}")));
     }
-    let git = core();
+    let git = core(&sandbox);
     let cancel = Cancel::new();
     let newest = added[2].clone();
 
@@ -203,7 +224,7 @@ fn compare_names_a_commit_the_submodule_does_not_have() {
     let web = sup.join("libs").join("web");
     let current = head(&web);
     let unknown = "0123456789abcdef0123456789abcdef01234567";
-    let git = core();
+    let git = core(&sandbox);
     let result = git.compare_submodule_commits(&web, unknown, &current, 5, &Cancel::new()).unwrap();
     assert!(!result.is_comparable());
     assert!(result.from_missing);
@@ -227,7 +248,7 @@ fn changes_inside_are_counted_up_to_the_limit() {
     sandbox.write(&api, "notes.txt", "new\n");
     sandbox.write(&api, "build/a.txt", "a\n");
     sandbox.write(&api, "build/b.txt", "b\n");
-    let git = core();
+    let git = core(&sandbox);
     let cancel = Cancel::new();
     let checkout = git
         .list_submodules(&open(&git, &sup))
@@ -237,8 +258,14 @@ fn changes_inside_are_counted_up_to_the_limit() {
         .unwrap()
         .checkout()
         .unwrap();
-    // Each entry git status lists (the modified file, the untracked file, the untracked folder).
-    let listed = run(&api, &["status", "--porcelain=v2", "-z", "--no-renames"]);
+    // Each entry git status lists (the modified file, the untracked file, the untracked folder), with the
+    // configuration the library's Git has (the private file, no system file: line endings decide what is modified).
+    let global = sandbox.path(&["private.gitconfig"]);
+    let listed = common::run_with(
+        &[("GIT_CONFIG_GLOBAL", global.to_str().unwrap()), ("GIT_CONFIG_NOSYSTEM", "1")],
+        &api,
+        &["status", "--porcelain=v2", "-z", "--no-renames"],
+    );
     let expected = listed.split('\0').filter(|record| !record.is_empty()).count();
     assert!(expected >= 3);
     assert_eq!(git.count_changes_inside(&checkout, 100, &cancel).unwrap(), expected);
@@ -251,7 +278,7 @@ fn declarations_come_from_gitmodules() {
     let sandbox = Sandbox::new("declarations_come_from_gitmodules");
     let (sup, _) = superproject(&sandbox);
     run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/web.branch", "main"]);
-    let git = core();
+    let git = core(&sandbox);
     let declarations = git.read_submodule_declarations(&open(&git, &sup), &Cancel::new()).unwrap();
     assert_eq!(
         declarations.iter().map(|item| item.path.as_str()).collect::<Vec<_>>(),
@@ -289,7 +316,7 @@ fn declarations_come_from_gitmodules() {
 fn a_submodule_checkout_names_its_superproject() {
     let sandbox = Sandbox::new("a_submodule_checkout_names_its_superproject");
     let (sup, _) = superproject(&sandbox);
-    let git = core();
+    let git = core(&sandbox);
     let web = sup.join("libs").join("web");
     let link = git.find_superproject(&web).expect("web is a submodule");
     assert!(same_path(&sup, &link.worktree));
@@ -316,7 +343,7 @@ fn unreferenced_commits_are_counted_only_for_a_detached_checkout() {
     run(&web, &["checkout", "--quiet", "--detach"]);
     sandbox.write(&web, "loose.txt", "loose\n");
     sandbox.commit(&web, "On no branch");
-    let git = core();
+    let git = core(&sandbox);
     let cancel = Cancel::new();
     let location = open(&git, &sup);
     let find =
@@ -343,7 +370,7 @@ fn a_submodule_path_stays_inside_the_checkout() {
 fn a_cancelled_read_stops_before_git_starts() {
     let sandbox = Sandbox::new("a_cancelled_read_stops_before_git_starts");
     let (sup, _) = superproject(&sandbox);
-    let git = core();
+    let git = core(&sandbox);
     let location = open(&git, &sup);
     let cancel = Cancel::new();
     cancel.cancel();
@@ -357,15 +384,12 @@ fn a_cancelled_read_stops_before_git_starts() {
 // ---------------------------------------------------------------------------------------------------- the writes
 
 #[test]
-#[ignore = "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)"]
 fn initialize_clones_and_checks_out_the_recorded_commit() {
-    let _ = NEEDS_ENVIRONMENT;
     let sandbox = Sandbox::new("initialize_clones_and_checks_out_the_recorded_commit");
     let (sup, _) = superproject(&sandbox);
-    let git = core();
+    let git = core(&sandbox);
     let location = open(&git, &sup);
-    // TODO(progress): the C# test also collects the progress reports.
-    git.initialize_submodules(&location, &texts(&["tools/lint"]), &Cancel::new()).unwrap();
+    git.initialize_submodules(&location, &texts(&["tools/lint"]), None, &Cancel::new()).unwrap();
 
     let lint = git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "tools/lint").unwrap();
     assert!(lint.is_initialized());
@@ -376,11 +400,10 @@ fn initialize_clones_and_checks_out_the_recorded_commit() {
     );
     assert!(git.status(&location).unwrap().changes.is_empty());
 
-    assert!(git.initialize_submodules(&location, &[], &Cancel::new()).is_err());
+    assert!(git.initialize_submodules(&location, &[], None, &Cancel::new()).is_err());
 }
 
 #[test]
-#[ignore = "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)"]
 fn check_out_recorded_and_latest_move_the_submodule_as_git_does() {
     let sandbox = Sandbox::new("check_out_recorded_and_latest_move_the_submodule_as_git_does");
     let (sup, upstreams) = superproject(&sandbox);
@@ -394,21 +417,21 @@ fn check_out_recorded_and_latest_move_the_submodule_as_git_does() {
     sandbox.write(&upstream, "src/three.txt", "three\n");
     let latest = sandbox.commit(&upstream, "Three upstream");
 
-    let git = core();
+    let git = core(&sandbox);
     let cancel = Cancel::new();
     let location = open(&git, &sup);
-    git.check_out_recorded_submodules(&location, &texts(&["libs/web"]), &cancel).unwrap();
+    git.check_out_recorded_submodules(&location, &texts(&["libs/web"]), None, &cancel).unwrap();
     assert_eq!(head(&web), recorded);
     assert!(git.status(&location).unwrap().changes.is_empty());
 
-    git.check_out_latest_submodule(&location, "libs/web", &cancel).unwrap();
+    git.check_out_latest_submodule(&location, "libs/web", None, &cancel).unwrap();
     assert_eq!(head(&web), latest);
     let changes = git.status(&location).unwrap().changes;
     assert_eq!(changes.len(), 1);
     assert!(changes[0].path == "libs/web" && changes[0].is_submodule && changes[0].worktree_code == 'M');
 
     // Every initialized submodule back to its recorded commit (an empty list means all of them).
-    git.check_out_recorded_submodules(&location, &[], &cancel).unwrap();
+    git.check_out_recorded_submodules(&location, &[], None, &cancel).unwrap();
     assert_eq!(head(&web), recorded);
     let lint = git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "tools/lint").unwrap();
     assert!(!lint.is_initialized());
@@ -422,7 +445,7 @@ fn sync_copies_the_url_from_gitmodules() {
     std::fs::rename(upstreams.join("web"), &moved).unwrap();
     let moved_text = moved.to_str().unwrap();
     run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/web.url", moved_text]);
-    let git = core();
+    let git = core(&sandbox);
     let location = open(&git, &sup);
     git.sync_submodule_url(&location, "libs/web").unwrap();
     assert_eq!(run(&sup, &["config", "submodule.libs/web.url"]).trim(), moved_text);
@@ -430,7 +453,6 @@ fn sync_copies_the_url_from_gitmodules() {
 }
 
 #[test]
-#[ignore = "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)"]
 fn add_and_remove_leave_what_git_leaves() {
     let sandbox = Sandbox::new("add_and_remove_leave_what_git_leaves");
     let (sup, _) = superproject(&sandbox);
@@ -438,11 +460,11 @@ fn add_and_remove_leave_what_git_leaves() {
     sandbox.write(&extra, "README.md", "extra\n");
     let tip = sandbox.commit(&extra, "Start extra");
     run(&extra, &["branch", "stable"]);
-    let git = core();
+    let git = core(&sandbox);
     let cancel = Cancel::new();
     let location = open(&git, &sup);
 
-    git.add_submodule(&location, extra.to_str().unwrap(), "libs\\extra", Some("stable"), &cancel).unwrap();
+    git.add_submodule(&location, extra.to_str().unwrap(), "libs\\extra", Some("stable"), None, &cancel).unwrap();
     assert_eq!(head(&sup.join("libs").join("extra")), tip);
     assert!(run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/extra.url"]).trim().ends_with("extra"));
     assert_eq!(run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/extra.branch"]).trim(), "stable");
@@ -465,6 +487,6 @@ fn add_and_remove_leave_what_git_leaves() {
     // Git keeps the submodule's own repository, so its commits are not lost.
     assert!(sup.join(".git").join("modules").join("libs").join("web").is_dir());
 
-    assert!(git.add_submodule(&location, extra.to_str().unwrap(), "../outside", None, &cancel).is_err());
-    assert!(git.add_submodule(&location, "  ", "libs/blank", None, &cancel).is_err());
+    assert!(git.add_submodule(&location, extra.to_str().unwrap(), "../outside", None, None, &cancel).is_err());
+    assert!(git.add_submodule(&location, "  ", "libs/blank", None, None, &cancel).is_err());
 }

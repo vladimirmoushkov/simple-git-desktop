@@ -4,9 +4,10 @@
 //! rules); once Git checks out files the write runs to completion. Port of `GitRepository.SubmoduleUpdate.cs`.
 
 use crate::Git;
-use crate::cancel::{Cancel, is_cancelled};
+use crate::cancel::{Cancel, invalid_argument, is_cancelled};
 use crate::model::RepositoryLocation;
-use crate::process::{RunOptions, full_path};
+use crate::process::full_path;
+use crate::progress::{Progress, TrackedOperation};
 use crate::repository::require_worktree;
 use crate::submodules::submodule_path;
 use anyhow::Result;
@@ -19,46 +20,54 @@ fn strings(items: &[&str]) -> Vec<String> {
 impl Git {
     /// `git submodule update --init --recursive -- <paths>`: registers the submodules, clones them and checks out the
     /// commits the superproject records (and their own submodules). C#: `InitializeSubmodulesAsync`.
-    ///
-    /// TODO(progress): C# reports Git's progress (`TrackedOperation.Fetch`).
     pub fn initialize_submodules(
         &self,
         checkout: &RepositoryLocation,
         paths: &[String],
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
         if paths.is_empty() {
-            anyhow::bail!("Choose a submodule to initialize.");
+            return Err(invalid_argument("Choose a submodule to initialize."));
         }
         let mut args = strings(&["submodule", "update", "--init", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
-        self.in_write_lock(checkout, None, || self.run_tracked(&require_worktree(checkout)?, &args, cancel))
+        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
+        })
     }
 
     /// `git submodule update --recursive -- <paths>`: checks out the commit the superproject records in each
     /// initialized submodule (every one when `paths` is empty), detached, as after a clone. Git fetches in a submodule
     /// that lacks the commit. Uninitialized submodules are left alone. C#: `CheckOutRecordedSubmodulesAsync`.
-    ///
-    /// TODO(progress): C# reports Git's progress (`TrackedOperation.Fetch`).
     pub fn check_out_recorded_submodules(
         &self,
         checkout: &RepositoryLocation,
         paths: &[String],
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
         let mut args = strings(&["submodule", "update", "--recursive", "--progress", "--"]);
         args.extend(paths.iter().cloned());
-        self.in_write_lock(checkout, None, || self.run_tracked(&require_worktree(checkout)?, &args, cancel))
+        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
+        })
     }
 
     /// `git submodule update --remote -- <path>`: fetches the submodule and checks out the tip of the branch
     /// `.gitmodules` names for it (the remote's HEAD without one), detached. The superproject then shows the submodule
     /// as moved, ready to stage. C#: `CheckOutLatestSubmoduleAsync`.
-    ///
-    /// TODO(progress): C# reports Git's progress (`TrackedOperation.Fetch`).
-    pub fn check_out_latest_submodule(&self, checkout: &RepositoryLocation, path: &str, cancel: &Cancel) -> Result<()> {
+    pub fn check_out_latest_submodule(
+        &self,
+        checkout: &RepositoryLocation,
+        path: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let args = strings(&["submodule", "update", "--remote", "--progress", "--", path]);
-        self.in_write_lock(checkout, None, || self.run_tracked(&require_worktree(checkout)?, &args, cancel))
+        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            self.run_tracked(checkout, &require_worktree(checkout)?, &args, progress, cancel)
+        })
     }
 
     /// `git submodule sync --recursive -- <path>`: the URL in `.gitmodules` replaces the configured one.
@@ -71,22 +80,23 @@ impl Git {
     /// '/'), records it in `.gitmodules` and stages both. Cancel works while data moves; Git writes `.gitmodules` and
     /// the index only after the clone, so a stopped add removes the folder and the submodule's Git directory it had
     /// made and leaves nothing staged. C#: `AddSubmoduleAsync`.
-    ///
-    /// TODO(progress): C# reports Git's progress (`TrackedOperation.Fetch`). Stopping Git while it clones comes with
-    /// the tracked run (core-sync); the cleanup below runs for any error that is a cancellation.
+    /// The cleanup runs for any error that is a cancellation.
     pub fn add_submodule(
         &self,
         checkout: &RepositoryLocation,
         url: &str,
         path: &str,
         branch: Option<&str>,
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
         if url.trim().is_empty() {
-            anyhow::bail!("The value cannot be an empty string or composed entirely of whitespace. (Parameter 'url')");
+            return Err(invalid_argument(
+                "The value cannot be an empty string or composed entirely of whitespace. (Parameter 'url')",
+            ));
         }
         let relative = submodule_path(path)?;
-        self.in_write_lock(checkout, None, || {
+        self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
             let worktree = require_worktree(checkout)?;
             let folder = full_path(worktree.join(&relative));
             let git_path = format!("modules/{relative}");
@@ -100,7 +110,7 @@ impl Git {
                 args.extend(strings(&["-b", branch]));
             }
             args.extend(strings(&["--", url, &relative]));
-            match self.run_tracked(&worktree, &args, cancel) {
+            match self.run_tracked(checkout, &worktree, &args, progress, cancel) {
                 Err(error) if is_cancelled(&error) => {
                     if !modules_existed {
                         remove_clone(&modules);
@@ -120,22 +130,24 @@ impl Git {
     /// submodule's own repository under `.git/modules`, so its commits stay. C#: `RemoveSubmoduleAsync`.
     pub fn remove_submodule(&self, checkout: &RepositoryLocation, path: &str) -> Result<()> {
         let relative = submodule_path(path)?;
-        self.in_write_lock(checkout, None, || {
+        self.in_write_lock(checkout, &Cancel::new(), None, || {
             let worktree = require_worktree(checkout)?;
             self.run_mutation(&worktree, &strings(&["submodule", "deinit", "--force", "--", &relative]), true, None)?;
             self.run_mutation(&worktree, &strings(&["rm", "--quiet", "--", &relative]), true, None)
         })
     }
 
-    /// C#: `RunTrackedAsync` for a fetch-like operation, as far as the plain runner goes: a write that Git may take
-    /// optional locks for. `cancel` is checked before Git starts and when it ends.
-    ///
-    /// TODO(progress): progress, the phase-aware kill on cancel and `lock_residue` after a stopped Git arrive with
-    /// core-sync's tracked run; this is the one place to switch.
-    fn run_tracked(&self, directory: &Path, args: &[String], cancel: &Cancel) -> Result<()> {
-        cancel.check()?;
-        let result = self.run_write(directory, args, &RunOptions::default())?;
-        result.ensure_success(&[])
+    /// C#: `RunTrackedAsync` for a fetch-like operation: progress, and a cancellation that stops Git while data moves
+    /// (the tracked run decides phase by phase).
+    fn run_tracked(
+        &self,
+        location: &RepositoryLocation,
+        directory: &Path,
+        args: &[String],
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        self.run_tracked_command(location, directory, args, TrackedOperation::Fetch, progress, Some(cancel), None)
     }
 }
 

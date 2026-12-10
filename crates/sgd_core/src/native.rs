@@ -1022,6 +1022,41 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
     (!commits.is_empty()).then_some(RecentHistory { commits, complete })
 }
 
+/// The History search for a commit ID, in-process: what `git rev-parse --verify --quiet <search>^{commit}` followed by
+/// `git log --max-count=1 <id>` returns, without starting either process (C#: `TryReadCommitById`). libgit2's
+/// revparse resolves refs before abbreviated object names, as Git does. None (the caller uses Git) when the native
+/// read is not provably the same (the guards of `try_read_recent_history`), when the name is ambiguous or when
+/// nothing matches (Git then searches the messages).
+pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, search: &str) -> Option<Commit> {
+    git.standard_attribute_files()?;
+    let version = git.version()?;
+    let zulu = if version >= (2, 46, 0) {
+        Some(true)
+    } else if version < (2, 44, 0) {
+        Some(false)
+    } else {
+        None
+    };
+    let lease = git.native().open(git, &object_directory(location), location)?;
+    let repo = lease.repository();
+    if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
+        return None;
+    }
+    let commit = repo.revparse_single(&format!("{search}^{{commit}}")).ok()?.peel_to_commit().ok()?;
+    let author = commit.author();
+    let when = author.when();
+    if !is_utf8_encoding(&commit) || (zulu.is_none() && when.offset_minutes() == 0) {
+        return None;
+    }
+    Some(Commit {
+        id: commit.id().to_string(),
+        parents: commit.parent_ids().map(|id| id.to_string()).collect(),
+        author: author.name()?.to_string(),
+        date: iso_date(when.seconds(), when.offset_minutes(), zulu == Some(true)),
+        subject: git_subject(commit.message()?),
+    })
+}
+
 /// Files changed by a commit, by a tree comparison without rename detection (C#: `TryListPlainCommitFiles`).
 /// None where Git supplies rename pairing, type changes or submodule metadata.
 pub(crate) fn try_list_commit_files(
@@ -1103,4 +1138,33 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
         worktree_path: Some(directory),
         is_bare: false,
     })
+}
+
+#[cfg(test)]
+mod format_tests {
+    //! `Dates_follow_strict_iso_8601` and `Subjects_follow_format_subject` of `HistoryTests.cs`.
+    use super::{git_subject, iso_date};
+
+    #[test]
+    fn dates_follow_strict_iso_8601() {
+        let moment = 1_600_000_000; // 2020-09-13T12:26:40Z
+        assert_eq!(iso_date(moment, 0, true), "2020-09-13T12:26:40Z");
+        assert_eq!(iso_date(moment, 0, false), "2020-09-13T12:26:40+00:00");
+        // The same wall-clock time at other offsets, as C# builds them: UTC moment minus the offset.
+        assert_eq!(iso_date(moment - 330 * 60, 330, true), "2020-09-13T12:26:40+05:30");
+        assert_eq!(iso_date(moment + 7 * 3600, -420, true), "2020-09-13T12:26:40-07:00");
+    }
+
+    #[test]
+    fn subjects_follow_format_subject() {
+        for (message, subject) in [
+            ("subject", "subject"),
+            ("\n \t\nfirst\nsecond  \n\nbody", "first second"),
+            ("a\r\nb\r\n\r\nc", "a b"),
+            ("  indented\n", "  indented"),
+            ("", ""),
+        ] {
+            assert_eq!(git_subject(message), subject, "{message:?}");
+        }
+    }
 }

@@ -137,6 +137,21 @@ pub fn icon_button(
         .child(icon(path, icon_px, fg).group_hover("ib", move |s| s.text_color(hover_fg)))
 }
 
+/// A thin overlay scrollbar thumb for a `uniform_list` (not draggable); `None` while the content fits.
+pub fn scrollbar(handle: &gpui::UniformListScrollHandle, palette: &Palette) -> Option<gpui::Div> {
+    let base = handle.0.borrow().base_handle.clone();
+    let max = base.max_offset().y;
+    let viewport = base.bounds().size.height;
+    if max <= px(1.) || viewport <= px(0.) {
+        return None;
+    }
+    let content = viewport + max;
+    let thumb = (viewport * (viewport / content)).max(px(28.));
+    let travel = (viewport - thumb).max(px(0.));
+    let top = travel * ((-base.offset().y) / max).clamp(0., 1.);
+    Some(div().absolute().right(px(2.)).top(top).w(px(6.)).h(thumb).rounded(px(3.)).bg(palette.scroll_thumb))
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Text elements that fit themselves into the width they are given.
 
@@ -151,7 +166,7 @@ fn shape(window: &Window, text: &str, font_size: Pixels, font: &gpui::Font, colo
 }
 
 /// `text` cut in the middle ("long-na…me.rs") so that it fits `width`.
-fn middle_trim(window: &Window, text: &str, width: Pixels, font_size: Pixels, font: &gpui::Font, color: Hsla) -> ShapedLine {
+fn middle_trim(window: &Window, text: &str, width: Pixels, font_size: Pixels, font: &gpui::Font, color: Hsla, start: bool) -> ShapedLine {
     let full = shape(window, text, font_size, font, color);
     if full.width <= width {
         return full;
@@ -159,6 +174,11 @@ fn middle_trim(window: &Window, text: &str, width: Pixels, font_size: Pixels, fo
     let chars: Vec<char> = text.chars().collect();
     // Keep `keep` characters, split between both ends (the end gets the extra one: extensions stay visible).
     let build = |keep: usize| -> String {
+        if start {
+            let mut s = String::from("…");
+            s.extend(chars[chars.len() - keep..].iter());
+            return s;
+        }
         let tail = keep.div_ceil(2);
         let head = keep - tail;
         let mut s: String = chars[..head].iter().collect();
@@ -185,13 +205,19 @@ pub struct MiddleText {
     color: Hsla,
     font_size: f32,
     weight: gpui::FontWeight,
+    start: bool,
 }
 
 pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
-    MiddleText { text: text.into(), color, font_size: 13., weight: gpui::FontWeight::NORMAL }
+    MiddleText { text: text.into(), color, font_size: 13., weight: gpui::FontWeight::NORMAL, start: false }
 }
 
 impl MiddleText {
+    /// Trim at the start instead of the middle ("…\dev\orchard"), for paths.
+    pub fn trim_start(mut self) -> Self {
+        self.start = true;
+        self
+    }
     pub fn size(mut self, px_size: f32) -> Self {
         self.font_size = px_size;
         self
@@ -223,7 +249,7 @@ impl Element for MiddleText {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> (LayoutId, ()) {
         let font = self.font();
         let font_size = px(self.font_size);
@@ -258,7 +284,7 @@ impl Element for MiddleText {
         cx: &mut App,
     ) {
         let font = self.font();
-        let line = middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color);
+        let line = middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.start);
         let line_height = px((self.font_size * 1.3).round());
         let _ = line.paint(bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
     }
@@ -298,7 +324,6 @@ impl Element for PathText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        let _ = cx;
         let mut style = Style::default();
         style.flex_grow = 1.;
         style.flex_shrink = 1.;
@@ -331,7 +356,7 @@ impl Element for PathText {
         let name_line = if name_full.width <= width {
             name_full
         } else {
-            middle_trim(window, &self.name, width, name_size, &font, self.color)
+            middle_trim(window, &self.name, width, name_size, &font, self.color, false)
         };
         let name_width = name_line.width;
         let _ = name_line.paint(point(bounds.origin.x, y_name), line_height, gpui::TextAlign::Left, None, window, cx);

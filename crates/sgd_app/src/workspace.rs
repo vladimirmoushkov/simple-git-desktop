@@ -242,8 +242,11 @@ impl Workspace {
         self.error = None;
         self.message = None;
         let known_git = self.git.clone();
+        // The latest request wins: whatever the previous checkout still had in flight is dropped.
         self.refresh_task = Task::ready(());
         self.secondary_task = Task::ready(());
+        self.page_task = Task::ready(());
+        self.files_task = Task::ready(());
         self.open_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -300,7 +303,10 @@ impl Workspace {
         self.apply_status(status, true, cx);
         if clean {
             // A clean checkout opens in History (R32): the tip commit and its first file.
-            self.set_tab(Tab::History, cx);
+            self.tab = Tab::History;
+        }
+        if self.tab == Tab::History {
+            self.read_page(0, false, cx);
         }
         self.read_secondary(false, cx);
         cx.notify();

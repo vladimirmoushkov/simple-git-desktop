@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use gpui::{
-    Context, Div, IntoElement, ListSizingBehavior, ParentElement, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+    Context, Div, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, div, prelude::*, px,
     uniform_list,
 };
 
@@ -238,9 +238,15 @@ impl Workspace {
                     .collect::<Vec<_>>()
             }),
         )
-        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .size_full()
         .track_scroll(&handle);
-        let mut container = div().flex().flex_col().min_h(px(0.)).child(header).child(div().min_h(px(0.)).overflow_hidden().child(list));
+        let bar = kit::scrollbar(&handle, &palette);
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .min_h(px(0.))
+            .child(header)
+            .child(div().relative().flex_1().min_h(px(0.)).overflow_hidden().child(list).children(bar));
         container.style().flex_basis = Some(gpui::relative(0.).into());
         container.style().flex_grow = Some(1.);
         // A section is only as tall as its rows (plus the header) until both sections compete for the space.
@@ -461,6 +467,8 @@ impl Workspace {
         .track_scroll(&self.files_scroll)
         .size_full();
 
+        let commits_bar = kit::scrollbar(&self.commits_scroll, &palette);
+        let files_bar = kit::scrollbar(&self.files_scroll, &palette);
         div()
             .flex_1()
             .min_h(px(0.))
@@ -468,7 +476,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(div().flex_none().mx(px(8.)).mt(px(8.)).mb(px(6.)).child(search))
-            .child(grow(div().min_h(px(132.)).overflow_hidden(), 3.).child(commit_list))
+            .child(grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.).child(commit_list).children(commits_bar))
             .child(
                 div()
                     .flex_none()
@@ -514,15 +522,16 @@ impl Workspace {
                                             .text_size(px(11.))
                                             .text_color(palette.text_muted)
                                             .child(div().font_family(MONO_FONT).child(short_id))
-                                            .child(div().whitespace_nowrap().child("  ·  "))
-                                            .child(div().truncate().child(files_summary)),
+                                            .when(!files_summary.is_empty(), |d| {
+                                                d.child(div().whitespace_nowrap().child("  ·  ")).child(div().truncate().child(files_summary))
+                                            }),
                                     ),
                             )
-                            .child(icon_button("copy-id", ic::COPY, 14., 22., palette.text_muted, palette.row_hover, palette.text, 4.).tooltip(tip("Copy the commit ID"))),
+                            .child(icon_button("copy-id", ic::COPY, 14., 22., palette.text_muted, palette.row_hover, palette.text, 4.).ml(px(4.)).tooltip(tip("Copy the commit ID"))),
                     )
                     .child(filter),
             )
-            .child(grow(div().min_h(px(78.)).overflow_hidden(), 2.).child(files_list))
+            .child(grow(div().relative().min_h(px(78.)).overflow_hidden(), 2.).child(files_list).children(files_bar))
     }
 
     fn render_commit_row(&self, view_index: usize, palette: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {

@@ -178,7 +178,7 @@ impl Workspace {
             .child(icon(leading, 16., muted).mr(px(8.)))
             .child(middle_text(text, fg).weight(gpui::FontWeight::SEMIBOLD))
             .child(icon(ic::CHEVRON_DOWN, 14., muted).ml(px(6.)))
-            .tooltip(tip(tooltip))
+            .when(!open, |d| d.tooltip(tip(tooltip)))
             .when(enabled, |d| {
                 d.on_click(cx.listener(move |this, _, window, cx| this.toggle_flyout(kind, window, cx)))
             });

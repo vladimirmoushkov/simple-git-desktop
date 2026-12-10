@@ -9,6 +9,7 @@ use crate::cancel::Cancel;
 use crate::model::*;
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{RunOptions, git_error};
+use crate::progress::Progress;
 use crate::repository::require_worktree;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -383,21 +384,26 @@ impl Git {
         Ok(created.output.trim().to_string())
     }
 
-    /// `git merge --ff --no-edit -- refs/heads/<source>` into the checked-out `branch`. C#: `MergeBranchAsync`.
-    /// `cancel` applies only while waiting for another write to the repository (the progress variant of
-    /// `GitRepository.Operations.cs`; TODO(progress): the "Updating files" reports).
+    /// `git merge --ff --no-edit -- refs/heads/<source>` into the checked-out `branch`. C#: `MergeBranchAsync`, both
+    /// variants. `cancel` applies only while waiting for another write to the repository. With `progress` Git runs
+    /// with `--progress` and reports "Updating files" (a local write: the reports say that it cannot be cancelled).
     pub fn merge_branch(
         &self,
         location: &RepositoryLocation,
         branch: &str,
         expected_head: &str,
         source: &str,
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
-        self.in_write_lock(location, cancel, None, || {
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
-            let args = strings(&["merge", "--ff", "--no-edit", "--", &format!("refs/heads/{source}")]);
-            self.run_mutation(&directory, &args, false, None)
+            let mut args = strings(&["merge"]);
+            if progress.is_some() {
+                args.push("--progress".into());
+            }
+            args.extend(strings(&["--ff", "--no-edit", "--", &format!("refs/heads/{source}")]));
+            self.run_local_write(location, &directory, &args, progress)
         })
     }
 

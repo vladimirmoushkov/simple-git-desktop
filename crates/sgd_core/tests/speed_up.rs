@@ -622,7 +622,7 @@ fn a_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends() {
                 is_submodule: false,
             };
             git.stage(&location, &[change]).unwrap();
-            git.commit(&location, "Change a", None, &Cancel::new()).unwrap();
+            git.commit(&location, "Change a", None, None, &Cancel::new()).unwrap();
         });
         let clock = Instant::now();
         while git.writes_waiting_behind(&location, SPEED_UP_WRITE) == 0 && clock.elapsed() < Duration::from_secs(30) {

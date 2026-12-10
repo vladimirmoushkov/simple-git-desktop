@@ -72,7 +72,12 @@ fn environment() -> &'static Environment {
 fn remove_stale_roots(temp: &Path) {
     let Ok(entries) = std::fs::read_dir(temp) else { return };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("simplegit-workspace-tests-") {
+        // Only this binary's roots (`simplegit-workspace-tests-<process id>` folders), not the C# tests' config files.
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = name
+            .strip_prefix("simplegit-workspace-tests-")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+        if !ours || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());

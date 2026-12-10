@@ -1,5 +1,5 @@
-//! Parsers for Git's output (ports of the parsing in `GitRepository.cs`, `GitRepository.Diff.cs` and
-//! `GitRepository.Stash.cs`). No process and no libgit2 here.
+//! Parsers for Git's output (ports of the parsing in `GitRepository.cs` and `GitRepository.Diff.cs`). No process and
+//! no libgit2 here.
 
 use crate::model::*;
 use crate::process::{full_path, git_error};
@@ -315,44 +315,6 @@ pub(crate) fn split_patch_lines(output: &str, limit: usize) -> Vec<String> {
         lines.pop();
     }
     lines
-}
-
-/// C#: `GitRepository.ParseStashSubject`. Returns (branch, message, work in progress).
-pub(crate) fn parse_stash_subject(subject: &str) -> (Option<String>, String, bool) {
-    for (prefix, automatic) in [("WIP on ", true), ("On ", false)] {
-        let Some(rest) = subject.strip_prefix(prefix) else { continue };
-        let Some(colon) = rest.find(": ") else { break };
-        let branch = &rest[..colon];
-        return (
-            if branch == "(no branch)" || branch.is_empty() { None } else { Some(branch.to_string()) },
-            rest[colon + 2..].to_string(),
-            automatic,
-        );
-    }
-    (None, subject.to_string(), false)
-}
-
-/// C#: `ParseStashList` over `%H%x00%gs%x00%cI%x00%P` records.
-pub(crate) fn parse_stash_list(output: &str) -> Vec<StashEntry> {
-    let fields: Vec<&str> = output.split('\0').collect();
-    let mut stashes = Vec::new();
-    let mut index = 0;
-    while index + 3 < fields.len() {
-        let id = fields[index].trim_matches(['\n', '\r']);
-        if id.is_empty() {
-            break;
-        }
-        let subject = fields[index + 1];
-        let date = fields[index + 2].to_string();
-        let parents = fields[index + 3].split(' ').filter(|p| !p.is_empty()).count();
-        index += 4;
-        if parents < 2 {
-            continue; // not a stash commit
-        }
-        let (branch, message, _) = parse_stash_subject(subject);
-        stashes.push(StashEntry { index: stashes.len(), id: id.to_string(), message, branch, date });
-    }
-    stashes
 }
 
 /// C#: a full 40 or 64 hex digit object ID (`EnsureObjectId`).

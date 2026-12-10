@@ -281,7 +281,7 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("# stashes: {:.1} ms ({})", ms(started), stashes.len());
                 if print {
                     for s in &stashes {
-                        println!("stash@{{{}}} {} {:?} {} {}", s.index, s.id, s.branch, s.date, s.message);
+                        println!("stash@{{{}}} {} {:?} {} {}", s.index, s.id, s.branch, s.created, s.message);
                     }
                 }
             }

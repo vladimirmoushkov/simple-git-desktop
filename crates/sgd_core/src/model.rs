@@ -158,14 +158,235 @@ pub struct StreamPage<T> {
     pub has_next: bool,
 }
 
-/// One `stash@{n}` entry. `branch` is the branch it was made on, when Git's message names one.
+/// One entry of the repository's stash (`refs/stash`), newest first as `git stash list` prints it (C#: `StashEntry`).
+/// Stashes belong to the repository: every worktree sees the same list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StashEntry {
+    /// n in `stash@{n}`.
     pub index: usize,
+    /// The stash commit (its tree is the working tree's tracked files).
     pub id: String,
+    /// The reflog subject as Git wrote it ("On main: message", "WIP on main: 1a2b3c4 subject").
+    pub subject: String,
+    /// The message after "On <branch>: ", or after "WIP on <branch>: " for an automatic one.
     pub message: String,
+    /// The branch the stash was made on; None on a detached HEAD or when the subject does not say.
     pub branch: Option<String>,
-    pub date: String,
+    /// Git's automatic message ("WIP on <branch>: <commit> <subject>"): no message was given.
+    pub is_work_in_progress: bool,
+    /// When the stash was made: the stash commit's committer time in Unix seconds (C#: `DateTimeOffset`;
+    /// `i64::MIN` where the time did not parse, C#'s `MinValue`).
+    pub created: i64,
+    /// The base commit, the index commit and, for a stash with untracked files, the untracked-files commit.
+    pub parents: Vec<String>,
+}
+
+impl StashEntry {
+    /// The reflog name, `stash@{n}`.
+    pub fn name(&self) -> String {
+        format!("stash@{{{}}}", self.index)
+    }
+
+    /// The commit HEAD was at when the stash was made.
+    pub fn base_id(&self) -> &str {
+        &self.parents[0]
+    }
+
+    /// The commit holding the untracked files (`stash^3`), or None when the stash has none.
+    pub fn untracked_id(&self) -> Option<&str> {
+        self.parents.get(2).map(String::as_str)
+    }
+}
+
+/// A file of a stash: a tracked change (`stash^1` to `stash`) or an untracked file (from `stash^3`, Added).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub code: char,
+    pub is_untracked: bool,
+}
+
+/// The result of `Git::stash`: `created` is false when there was nothing to stash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashPushResult {
+    pub created: bool,
+    pub id: Option<String>,
+}
+
+/// The result of `Git::apply_stash`. `index_restored` is false when the stash had staged changes that could not be
+/// staged again (Git applied the changes unstaged, or stopped with conflicts). `conflicts` lists the paths Git left
+/// unmerged; the stash is then kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashApplyResult {
+    pub index_restored: bool,
+    pub conflicts: Vec<String>,
+    pub dropped: bool,
+}
+
+impl StashApplyResult {
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+}
+
+/// How `Git::cherry_pick` applies commits: `-x` (`record_origin`, on by default), `-m <parent>` for merge commits
+/// (`mainline`) and `--no-commit` (C#: `CherryPickOptions`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CherryPickOptions {
+    pub record_origin: bool,
+    pub no_commit: bool,
+    pub mainline: Option<u32>,
+}
+
+impl Default for CherryPickOptions {
+    fn default() -> Self {
+        CherryPickOptions { record_origin: true, no_commit: false, mainline: None }
+    }
+}
+
+impl CherryPickOptions {
+    /// The options as Git's arguments, in the order the app shows them: `-x -m 1 --no-commit`.
+    pub fn arguments(&self) -> Vec<String> {
+        let mut arguments = Vec::new();
+        if self.record_origin {
+            arguments.push("-x".to_string());
+        }
+        if let Some(parent) = self.mainline {
+            arguments.push("-m".to_string());
+            arguments.push(parent.to_string());
+        }
+        if self.no_commit {
+            arguments.push("--no-commit".to_string());
+        }
+        arguments
+    }
+}
+
+/// One line of `sequencer/todo`: the commit as Git wrote it (usually abbreviated) and its subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequencerStep {
+    pub id: String,
+    pub subject: String,
+}
+
+/// Why a cherry-pick stopped before it finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CherryPickStop {
+    /// Stopped on a commit whose changes conflict (`CherryPickResult::conflicted_paths`).
+    Conflicts,
+    /// Stopped on a commit that became empty: its change is already on the branch. Git suggests `--skip`.
+    Empty,
+    /// Stopped for another reason (Git could not start the next commit, a hook refused the commit).
+    Other,
+}
+
+/// A cherry-pick in progress, read from Git's state files (`CHERRY_PICK_HEAD`, `sequencer/todo`, `sequencer/head`,
+/// `sequencer/opts`, `MERGE_MSG`) and, for the commits, from Git (C#: `CherryPickState`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CherryPickState {
+    /// The commit Git stopped on (`CHERRY_PICK_HEAD`); None when a sequence stopped without one (Git could not start
+    /// the next commit, or the resolution was committed by hand).
+    pub pick_head: Option<String>,
+    /// The commit being picked: `CHERRY_PICK_HEAD`'s, else the first line of the todo list.
+    pub current: Option<Commit>,
+    /// The commits after `current` still to pick (todo order).
+    pub remaining: Vec<SequencerStep>,
+    /// The commits made since the sequence started (`sequencer/head..HEAD`), oldest first.
+    pub applied: Vec<Commit>,
+    /// Where the branch was before the sequence (`sequencer/head`): `--abort` returns there. None for a single
+    /// commit, which Git picks without a sequencer.
+    pub original_head: Option<String>,
+    /// The message will end with "(cherry picked from commit ...)" (`-x`).
+    pub record_origin: bool,
+    pub mainline: Option<u32>,
+    pub no_commit: bool,
+}
+
+impl CherryPickState {
+    /// A sequence of several commits (Git keeps `.git/sequencer`).
+    pub fn is_sequence(&self) -> bool {
+        self.original_head.is_some()
+    }
+
+    /// The position of `current`, counting the commits applied so far (skipped ones are not counted).
+    pub fn position(&self) -> usize {
+        self.applied.len() + 1
+    }
+
+    pub fn total(&self) -> usize {
+        self.applied.len() + 1 + self.remaining.len()
+    }
+}
+
+/// The outcome of a cherry-pick write. `completed()`: every commit was applied and nothing is in progress. Otherwise
+/// Git stopped and left `state`; `message` is what Git said (C#: `CherryPickResult`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CherryPickResult {
+    pub state: Option<CherryPickState>,
+    pub stop: Option<CherryPickStop>,
+    pub conflicted_paths: Vec<String>,
+    pub message: String,
+    /// The commits a completed run made, oldest first (for a continue or skip, since the sequence began).
+    pub created: Vec<String>,
+}
+
+impl CherryPickResult {
+    pub fn completed(&self) -> bool {
+        self.state.is_none()
+    }
+
+    pub(crate) fn done(message: String, created: Vec<String>) -> CherryPickResult {
+        CherryPickResult { state: None, stop: None, conflicted_paths: Vec::new(), message, created }
+    }
+}
+
+/// A local or remote-tracking branch and the commit it points at (the History-of selector; C#: `BranchTip`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchTip {
+    pub name: String,
+    pub reference: String,
+    pub tip: String,
+    pub is_remote: bool,
+    pub worktree_path: Option<PathBuf>,
+}
+
+/// Commits of a tip that HEAD lacks (C#: `MissingCommits`). `complete` is false when the list stopped at its limit:
+/// commits not in `missing` are then unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingCommits {
+    pub head: String,
+    pub tip: String,
+    pub missing: std::collections::HashSet<String>,
+    pub complete: bool,
+}
+
+/// The two commits a sync compares: the checkout's HEAD and its upstream (`@{upstream}`). Either is None when it does
+/// not resolve: an unborn HEAD, a detached HEAD or a branch without an upstream, an upstream ref that is gone
+/// (C#: `GitSyncTips`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitSyncTips {
+    pub head: Option<String>,
+    pub upstream: Option<String>,
+}
+
+/// One side of a sync: the commits a push sends or a pull brings, newest first (Git's default order), with subject,
+/// author and date. `commits` holds at most the requested limit and `count` is the number of commits in the whole
+/// range. `head` and `upstream` are the commit IDs the range was read between (the upstream is None for
+/// `Git::list_unpublished_commits`, which compares HEAD with every remote-tracking branch). C#: `GitCommitRange`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GitCommitRange {
+    pub head: Option<String>,
+    pub upstream: Option<String>,
+    pub commits: Vec<Commit>,
+    pub count: usize,
+}
+
+impl GitCommitRange {
+    /// More commits exist than `commits` holds.
+    pub fn truncated(&self) -> bool {
+        self.count > self.commits.len()
+    }
 }
 
 /// The configured author identity.

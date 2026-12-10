@@ -33,6 +33,10 @@ pub struct ReadOptions {
     pub commit_files: ReadRoute,
     /// Patches and blob sides (C#: `Patch`; Command skips the in-process attempt).
     pub patch: ReadRoute,
+    /// HEAD and its upstream for the sync ranges: in-process unless forced to Command (C#: `SyncTips`).
+    pub sync_tips: ReadRoute,
+    /// The stash list: in-process from the stash reflog unless forced to Command (C#: `Stash`).
+    pub stash: ReadRoute,
     /// Largest index (entry count) for which the workspace status may be read in-process (C#: 12,000). Above it
     /// Git's own status was faster on every measured repository.
     pub native_status_entry_limit: usize,
@@ -45,6 +49,8 @@ impl Default for ReadOptions {
             history: ReadRoute::Auto,
             commit_files: ReadRoute::Auto,
             patch: ReadRoute::Auto,
+            sync_tips: ReadRoute::Auto,
+            stash: ReadRoute::Auto,
             native_status_entry_limit: 12_000,
         }
     }
@@ -182,10 +188,12 @@ fn env(key: &str) -> Option<String> {
 
 /// Git for Windows' layout without a process (C#: `GitLocationResolver.Predicted`). Other systems read the
 /// locations from `git var -l` in C#; this port leaves the in-process route to Windows.
-fn predicted_locations(executable: &Path) -> Option<Locations> {
-    let root = windows_root(executable)?;
-    let home = env("HOME").map(PathBuf::from).or_else(|| env("USERPROFILE").map(PathBuf::from))?;
-    let xdg = env("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+fn predicted_locations(git: &Git) -> Option<Locations> {
+    let root = windows_root(&git.executable)?;
+    // The instance's variables first (C#: `GitLocationResolver.Variable`).
+    let variable = |key: &str| git.variable(key).filter(|v| !v.is_empty());
+    let home = variable("HOME").map(PathBuf::from).or_else(|| env("USERPROFILE").map(PathBuf::from))?;
+    let xdg = variable("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
     Some(Locations {
         attributes_system: root.join("etc").join("gitattributes"),
         attributes_global: xdg.join("git").join("attributes"),
@@ -217,15 +225,17 @@ impl Git {
             "GIT_SHALLOW_FILE",
             "GIT_GRAFT_FILE",
         ];
-        if CHANGING.iter().any(|key| env(key).is_some()) {
+        // C#: `Variable`: this instance's environment first, then the process's.
+        let variable = |key: &str| self.variable(key).filter(|v| !v.is_empty());
+        if CHANGING.iter().any(|key| variable(key).is_some()) {
             return None;
         }
-        if let Some(count) = env("GIT_CONFIG_COUNT").and_then(|c| c.parse::<i32>().ok()) {
+        if let Some(count) = variable("GIT_CONFIG_COUNT").and_then(|c| c.parse::<i32>().ok()) {
             if !(0..=64).contains(&count) {
                 return None;
             }
             for index in 0..count {
-                let key = env(&format!("GIT_CONFIG_KEY_{index}"))?.to_ascii_lowercase();
+                let key = variable(&format!("GIT_CONFIG_KEY_{index}"))?.to_ascii_lowercase();
                 let allowed = matches!(key.as_str(), "core.fsmonitor" | "core.hookspath" | "core.untrackedcache")
                     || ["protocol.", "maintenance.", "gc.", "credential."].iter().any(|prefix| key.starts_with(prefix));
                 if !allowed {
@@ -238,7 +248,7 @@ impl Git {
         {
             return None; // Read by one implementation and not necessarily the other.
         }
-        let locations = predicted_locations(&self.executable)?;
+        let locations = predicted_locations(self)?;
         if !self.native().align_search_paths(&locations) {
             return None;
         }
@@ -253,7 +263,7 @@ impl Git {
     }
 
     pub(crate) fn shared_config_files(&self) -> Vec<PathBuf> {
-        match predicted_locations(&self.executable) {
+        match predicted_locations(self) {
             Some(locations) => {
                 let mut files = locations.config_global.clone();
                 files.push(locations.config_system.clone());

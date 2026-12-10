@@ -580,7 +580,7 @@ impl Workspace {
             self.commit_files = Rc::default();
             self.file_view = Rc::default();
             self.selected_file = None;
-            if let Some(first) = self.commit_view.first().and_then(|&i| self.commits.get(i)) {
+            if let Some(first) = self.commits.first() {
                 let id = first.commit.id.clone();
                 self.select_commit_id(id, false, cx);
             } else if self.tab == Tab::History {

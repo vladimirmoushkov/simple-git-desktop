@@ -1,6 +1,7 @@
 //! Application logic without rendering: settings, commands, rules, formatting, the operation tracker, dialogs'
 //! models, workflows and view models as GPUI entities. Port of `src/SimpleGit.Workspace` (see docs/RUST.md).
 
+pub mod dialogs;
 pub mod latency;
 pub mod operations;
 

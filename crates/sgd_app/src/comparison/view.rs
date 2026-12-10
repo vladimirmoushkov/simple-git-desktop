@@ -1,0 +1,1173 @@
+//! The drawn diff: Split (side by side), Stacked and Unified layouts over one `sgd_model::Document`.
+//! Ports `Desktop/Controls/DiffView.cs`: gutters with line numbers and +/- marks, added/removed backgrounds, inline
+//! word highlights, hatched filler, collapsed-context bands, change marks beside the scrollbar, scrollbars you can
+//! drag and click, wheel and keyboard scrolling, and long lines that scroll horizontally in both panes together.
+//!
+//! Only the visible rows are shaped: text is shaped in 256-character chunks cached per (row, chunk), so a
+//! 20,000-character line costs the chunks that are on screen. Nothing here lays out the whole document.
+//!
+//! The element structure (a custom `Element` that paints into the window and registers mouse listeners during
+//! paint) follows Zed's `crates/editor/src/element.rs` at 1ca4abb (GPL-3.0-or-later).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::{
+    App, BorderStyle, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, Window, div, fill, font, pattern_slash, point,
+    prelude::*, px, quad, relative, size,
+};
+use sgd_model::{Document, FILLER, Layout, Row, RowKind};
+
+use super::syntax::{Class, SharedTokens, TokenSpan};
+use crate::palette::Palette;
+
+const LINE_HEIGHT: f32 = 20.0;
+const MARKER_WIDTH: f32 = 16.0;
+const CODE_PADDING: f32 = 8.0;
+const VBAR_WIDTH: f32 = 12.0;
+const HBAR_HEIGHT: f32 = 10.0;
+const RULER_WIDTH: f32 = 4.0;
+const RULER_OPACITY: f32 = 0.5;
+const CODE_SIZE: f32 = 12.5;
+/// Characters per shaped chunk.
+const CHUNK: usize = 256;
+const MAX_CACHED_LINES: usize = 4000;
+
+/// Events of the drawn diff, for the pane around it.
+#[derive(Debug, Clone)]
+pub enum DiffEvent {
+    /// The scroll position changed (the change readout follows).
+    Viewport,
+    /// The first rows of the current document were painted (and presented).
+    FirstRows { rows: usize },
+    /// A painted frame where the document is complete and its colours are applied (or it gets none).
+    Complete,
+    /// The scroll position of a painted frame differs from the one before it (emitted after that frame).
+    ViewportChanged,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    None,
+    Vertical { origin: f32, start: f32 },
+    Horizontal { origin: f32, start: f32 },
+}
+
+/// Where the reader was in the previous comparison of the same file (a refresh keeps the viewport).
+#[derive(Clone, Copy)]
+struct Restore {
+    old_line: u32,
+    new_line: u32,
+    rows_below_top: usize,
+    fraction: f32,
+    offset_x: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PaneRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+struct Ruler {
+    key: (u32, usize, u64, Layout),
+    marks: Vec<(f32, f32, u8)>,
+}
+
+pub struct DiffView {
+    focus: FocusHandle,
+    doc: Option<Arc<Document>>,
+    doc_id: u64,
+    tokens: Option<SharedTokens>,
+    /// Colours are expected but have not arrived yet.
+    colours_pending: bool,
+    signalled_complete: bool,
+    painted_offset: (f32, f32),
+    layout: Layout,
+    offset_x: f32,
+    offset_y: f32,
+    /// Size of the element at the last paint (before the first paint: a plausible default).
+    size: (f32, f32),
+    cw: f32,
+    code_font: Option<Font>,
+    lines: HashMap<(u32, u32, bool), ShapedLine>,
+    numbers: HashMap<u32, ShapedLine>,
+    bands: HashMap<String, ShapedLine>,
+    tags: HashMap<String, ShapedLine>,
+    cached_dark: Option<bool>,
+    ruler: Option<Ruler>,
+    drag: Drag,
+    hover_v: bool,
+    hover_h: bool,
+    jump: Option<(usize, f32)>,
+    restore: Option<Restore>,
+    signalled_first: bool,
+}
+
+impl EventEmitter<DiffEvent> for DiffView {}
+
+impl Focusable for DiffView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl DiffView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        DiffView {
+            focus: cx.focus_handle(),
+            doc: None,
+            doc_id: 0,
+            tokens: None,
+            colours_pending: false,
+            signalled_complete: false,
+            painted_offset: (0.0, 0.0),
+            layout: Layout::Split,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            size: (900.0, 600.0),
+            cw: 7.5,
+            code_font: None,
+            lines: HashMap::new(),
+            numbers: HashMap::new(),
+            bands: HashMap::new(),
+            tags: HashMap::new(),
+            cached_dark: None,
+            ruler: None,
+            drag: Drag::None,
+            hover_v: false,
+            hover_h: false,
+            jump: None,
+            restore: None,
+            signalled_first: false,
+        }
+    }
+
+    /// Whether a document with rows is loaded.
+    pub fn has_rows(&self) -> bool {
+        self.row_count() > 0
+    }
+
+    /// Replaces the document. `same_file`: it is a re-read of the file on screen, so the viewport stays on the line
+    /// that was at the top.
+    pub fn set_document(&mut self, doc: Option<Arc<Document>>, same_file: bool, cx: &mut Context<Self>) {
+        let restore = if same_file { self.restore.take().or_else(|| self.capture()) } else { None };
+        self.doc_id += 1;
+        self.doc = doc;
+        self.tokens = None;
+        self.lines.clear();
+        self.ruler = None;
+        self.jump = None;
+        self.signalled_first = false;
+        self.signalled_complete = false;
+        self.colours_pending = false;
+        self.restore = None;
+        match (restore, self.doc.is_some()) {
+            (Some(restore), true) => {
+                self.apply_restore(restore);
+            }
+            _ => {
+                self.offset_x = 0.0;
+                self.offset_y = 0.0;
+            }
+        }
+        self.clamp();
+        cx.emit(DiffEvent::Viewport);
+        cx.notify();
+    }
+
+    /// Syntax colours for the document `doc_id` (ignored when the document has moved on).
+    pub fn set_tokens(&mut self, doc: &Arc<Document>, tokens: SharedTokens, cx: &mut Context<Self>) {
+        if self.doc.as_ref().is_some_and(|current| Arc::ptr_eq(current, doc)) {
+            self.tokens = Some(tokens);
+            self.colours_pending = false;
+            self.lines.clear();
+            cx.notify();
+        }
+    }
+
+    /// Whether colours for the current document are still being prepared (`Complete` waits for them).
+    pub fn set_colours_pending(&mut self, pending: bool, cx: &mut Context<Self>) {
+        if self.colours_pending != pending {
+            self.colours_pending = pending;
+            cx.notify();
+        }
+    }
+
+    pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        if layout == self.layout {
+            return;
+        }
+        // Keep the same source line at the top when switching between unified and split.
+        let anchor = self.top_source(self.layout);
+        self.layout = layout;
+        self.jump = None;
+        self.ruler = None;
+        if let (Some(anchor), Some(doc)) = (anchor, self.doc.clone()) {
+            let rows = doc.pane_rows(layout, 0);
+            if let Some(index) = rows.iter().position(|&id| id != FILLER && id >= anchor) {
+                self.offset_y = ((index as f32 - 1.0) * LINE_HEIGHT).max(0.0);
+            }
+        }
+        self.clamp();
+        cx.emit(DiffEvent::Viewport);
+        cx.notify();
+    }
+
+    fn top_source(&self, layout: Layout) -> Option<u32> {
+        let doc = self.doc.as_ref()?;
+        let rows = doc.pane_rows(layout, 0);
+        let start = (self.offset_y / LINE_HEIGHT) as usize + 1;
+        rows.iter().skip(start).copied().find(|&id| id != FILLER && !doc.row(id).is_note())
+    }
+
+    // ----- viewport preservation (a re-read of the same file) -----
+
+    fn capture(&self) -> Option<Restore> {
+        let doc = self.doc.as_ref()?;
+        let rows = doc.pane_rows(self.layout, 0);
+        let top = (self.offset_y / LINE_HEIGHT) as usize;
+        for (index, &id) in rows.iter().enumerate().take(top + 200).skip(top) {
+            if id == FILLER {
+                continue;
+            }
+            let row = doc.row(id);
+            if row.old_line() == 0 && row.new_line() == 0 {
+                continue;
+            }
+            return Some(Restore {
+                old_line: row.old_line(),
+                new_line: row.new_line(),
+                rows_below_top: index - top,
+                fraction: self.offset_y - top as f32 * LINE_HEIGHT,
+                offset_x: self.offset_x,
+            });
+        }
+        None
+    }
+
+    fn apply_restore(&mut self, restore: Restore) {
+        let Some(doc) = self.doc.clone() else { return };
+        let rows = doc.pane_rows(self.layout, 0);
+        for (index, &id) in rows.iter().enumerate() {
+            if id == FILLER {
+                continue;
+            }
+            let row = doc.row(id);
+            if row.new_line() == 0 && row.old_line() == 0 {
+                continue;
+            }
+            let reached = if restore.new_line > 0 { row.new_line() >= restore.new_line } else { row.old_line() >= restore.old_line };
+            if !reached {
+                continue;
+            }
+            self.offset_y = ((index as f32 - restore.rows_below_top as f32) * LINE_HEIGHT + restore.fraction).max(0.0);
+            self.offset_x = restore.offset_x;
+            return;
+        }
+        // The line is gone: stay where we were, clamped.
+        self.offset_x = restore.offset_x;
+        self.offset_y = (restore.rows_below_top as f32).max(0.0);
+    }
+
+    // ----- geometry -----
+
+    fn row_count(&self) -> usize {
+        self.doc.as_ref().map_or(0, |doc| doc.row_count(self.layout))
+    }
+
+    fn number_width(&self, doc: &Document) -> f32 {
+        let digits = doc.max_line_number.to_string().len().max(3);
+        (digits as f32 * self.cw + 16.0).ceil()
+    }
+
+    fn gutter_width(&self, doc: &Document) -> f32 {
+        self.number_width(doc) * if self.layout == Layout::Unified { 2.0 } else { 1.0 } + MARKER_WIDTH
+    }
+
+    fn extent_width(&self, doc: &Document) -> f32 {
+        doc.max_columns as f32 * self.cw + 2.0 * CODE_PADDING
+    }
+
+    fn needs_hbar(&self, width: f32) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        let pane_w = if self.layout == Layout::Split { ((width - VBAR_WIDTH) / 2.0).floor() } else { width - VBAR_WIDTH };
+        self.extent_width(doc) > pane_w - self.gutter_width(doc) - CODE_PADDING
+    }
+
+    /// The area of the panes: the element minus the scrollbars.
+    fn content(&self) -> (f32, f32) {
+        let (w, h) = self.size;
+        let hbar = if self.needs_hbar(w) { HBAR_HEIGHT } else { 0.0 };
+        ((w - VBAR_WIDTH).max(0.0), (h - hbar).max(0.0))
+    }
+
+    fn pane_height(&self, content_h: f32) -> f32 {
+        if self.layout == Layout::Stacked { (content_h / 2.0).floor() } else { content_h }
+    }
+
+    fn pane_rects(&self) -> Vec<PaneRect> {
+        let (w, h) = self.content();
+        match self.layout {
+            Layout::Unified => vec![PaneRect { x: 0.0, y: 0.0, w, h }],
+            Layout::Stacked => {
+                let half = (h / 2.0).floor();
+                vec![PaneRect { x: 0.0, y: 0.0, w, h: half }, PaneRect { x: 0.0, y: half + 1.0, w, h: h - half - 1.0 }]
+            }
+            Layout::Split => {
+                let half = (w / 2.0).floor();
+                vec![PaneRect { x: 0.0, y: 0.0, w: half, h }, PaneRect { x: half + 1.0, y: 0.0, w: w - half - 1.0, h }]
+            }
+        }
+    }
+
+    fn code_viewport_width(&self) -> f32 {
+        let Some(doc) = &self.doc else { return 0.0 };
+        let (w, _) = self.content();
+        let pane_w = if self.layout == Layout::Split { (w / 2.0).floor() } else { w };
+        (pane_w - self.gutter_width(doc) - CODE_PADDING).max(0.0)
+    }
+
+    fn max_y(&self) -> f32 {
+        (self.row_count() as f32 * LINE_HEIGHT - self.pane_height(self.content().1)).max(0.0)
+    }
+
+    fn max_x(&self) -> f32 {
+        let Some(doc) = &self.doc else { return 0.0 };
+        (self.extent_width(doc) - self.code_viewport_width()).max(0.0)
+    }
+
+    fn clamp(&mut self) {
+        self.offset_y = self.offset_y.clamp(0.0, self.max_y());
+        self.offset_x = self.offset_x.clamp(0.0, self.max_x());
+    }
+
+    pub fn scroll_to(&mut self, y: f32, x: Option<f32>, cx: &mut Context<Self>) {
+        let (old_y, old_x) = (self.offset_y, self.offset_x);
+        self.offset_y = y.round();
+        if let Some(x) = x {
+            self.offset_x = x.round();
+        }
+        self.clamp();
+        if old_y != self.offset_y || old_x != self.offset_x {
+            self.restore = None;
+            cx.emit(DiffEvent::Viewport);
+            cx.notify();
+        }
+    }
+
+    // ----- change navigation -----
+
+    /// The change block the reader is at (1-based; 0 above the first) and the block count.
+    pub fn change_position(&self) -> (usize, usize) {
+        let Some(doc) = &self.doc else { return (0, 0) };
+        let blocks = doc.blocks(self.layout);
+        if blocks.is_empty() {
+            return (0, 0);
+        }
+        if let Some((block, offset)) = self.jump
+            && (offset - self.offset_y).abs() < 0.5 && block <= blocks.len() {
+                return (block, blocks.len());
+            }
+        // A change jumped to sits two rows below the top; a hunk's first change is three rows below its start.
+        let mut anchor = (self.offset_y / LINE_HEIGHT) as i64 + 3;
+        let at_bottom = self.max_y() > 0.0 && self.offset_y >= self.max_y() - 0.5;
+        if at_bottom {
+            anchor = ((self.offset_y + self.pane_height(self.content().1)) / LINE_HEIGHT) as i64 - 1;
+        }
+        let count = blocks.partition_point(|&block| i64::from(block) <= anchor);
+        (count, blocks.len())
+    }
+
+    pub fn can_go_next(&self) -> bool {
+        let (current, total) = self.change_position();
+        current < total
+    }
+
+    pub fn can_go_previous(&self) -> bool {
+        self.change_position().0 > 1
+    }
+
+    pub fn next_change(&mut self, cx: &mut Context<Self>) {
+        let (current, total) = self.change_position();
+        if current < total {
+            self.go_to_block(current + 1, cx);
+        }
+    }
+
+    pub fn previous_change(&mut self, cx: &mut Context<Self>) {
+        let (current, _) = self.change_position();
+        if current > 1 {
+            self.go_to_block(current - 1, cx);
+        }
+    }
+
+    fn go_to_block(&mut self, block: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else { return };
+        let blocks = doc.blocks(self.layout);
+        self.scroll_to((blocks[block - 1] as f32 - 2.0) * LINE_HEIGHT, None, cx);
+        self.jump = Some((block, self.offset_y));
+        cx.emit(DiffEvent::Viewport);
+        cx.notify();
+    }
+
+    // ----- input -----
+
+    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let page = (self.pane_height(self.content().1) - LINE_HEIGHT).max(LINE_HEIGHT);
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let (y, x) = (self.offset_y, self.offset_x);
+        match event.keystroke.key.as_str() {
+            "down" => self.scroll_to(y + LINE_HEIGHT, None, cx),
+            "up" => self.scroll_to(y - LINE_HEIGHT, None, cx),
+            "pagedown" => self.scroll_to(y + page, None, cx),
+            "pageup" => self.scroll_to(y - page, None, cx),
+            "home" => self.scroll_to(if ctrl { 0.0 } else { y }, Some(0.0), cx),
+            "end" => {
+                let max_x = self.max_x();
+                self.scroll_to(if ctrl { self.max_y() } else { y }, Some(if ctrl { x } else { max_x }), cx)
+            }
+            "right" => self.scroll_to(y, Some(x + 4.0 * self.cw), cx),
+            "left" => self.scroll_to(y, Some(x - 4.0 * self.cw), cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(px(LINE_HEIGHT));
+        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+        self.scroll_to(self.offset_y - dy, Some(self.offset_x - dx), cx);
+        cx.stop_propagation();
+    }
+
+    fn vertical_track(&self) -> PaneRect {
+        let (w, _) = self.size;
+        PaneRect { x: w - VBAR_WIDTH, y: 0.0, w: VBAR_WIDTH, h: self.content().1 }
+    }
+
+    fn horizontal_track(&self) -> PaneRect {
+        let (w, h) = self.size;
+        PaneRect { x: 0.0, y: h - HBAR_HEIGHT, w: w - VBAR_WIDTH, h: HBAR_HEIGHT }
+    }
+
+    fn vertical_thumb(&self, track: &PaneRect) -> (f32, f32) {
+        let pane_h = self.pane_height(self.content().1);
+        let extent = (self.row_count() as f32 * LINE_HEIGHT).max(1.0);
+        if extent <= pane_h {
+            return (0.0, 0.0);
+        }
+        let height = (track.h * pane_h / extent).max(24.0);
+        let top = (track.h - height) * (self.offset_y / self.max_y().max(1.0)).clamp(0.0, 1.0);
+        (track.y + top, height)
+    }
+
+    fn horizontal_thumb(&self, track: &PaneRect) -> (f32, f32) {
+        let Some(doc) = &self.doc else { return (0.0, 0.0) };
+        let viewport = self.code_viewport_width();
+        let extent = self.extent_width(doc).max(1.0);
+        if extent <= viewport {
+            return (0.0, 0.0);
+        }
+        let width = (track.w * viewport / extent).max(24.0);
+        let left = (track.w - width) * (self.offset_x / self.max_x().max(1.0));
+        (track.x + left, width)
+    }
+
+    fn mouse_down(&mut self, position: (f32, f32), window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.doc.is_none() {
+            return;
+        }
+        let (px_, py) = position;
+        let v = self.vertical_track();
+        if px_ >= v.x && px_ <= v.x + v.w && py >= v.y && py <= v.y + v.h {
+            let (thumb_top, thumb_h) = self.vertical_thumb(&v);
+            if thumb_h <= 0.0 {
+                return;
+            }
+            if py < thumb_top || py > thumb_top + thumb_h {
+                // Jump: center the thumb on the pointer.
+                let fraction = (py - v.y - thumb_h / 2.0) / (v.h - thumb_h).max(1.0);
+                self.scroll_to(fraction.clamp(0.0, 1.0) * self.max_y(), None, cx);
+            }
+            self.drag = Drag::Vertical { origin: py, start: self.offset_y };
+            cx.notify();
+            return;
+        }
+        if self.needs_hbar(self.size.0) {
+            let h = self.horizontal_track();
+            if px_ >= h.x && px_ <= h.x + h.w && py >= h.y && py <= h.y + h.h {
+                let (left, width) = self.horizontal_thumb(&h);
+                if width <= 0.0 {
+                    return;
+                }
+                if px_ < left || px_ > left + width {
+                    let fraction = (px_ - h.x - width / 2.0) / (h.w - width).max(1.0);
+                    self.scroll_to(self.offset_y, Some(fraction.clamp(0.0, 1.0) * self.max_x()), cx);
+                }
+                self.drag = Drag::Horizontal { origin: px_, start: self.offset_x };
+                cx.notify();
+            }
+        }
+    }
+
+    fn mouse_move(&mut self, position: (f32, f32), left_down: bool, cx: &mut Context<Self>) {
+        let (x, y) = position;
+        match self.drag {
+            Drag::Vertical { origin, start } if left_down => {
+                let track = self.vertical_track();
+                let (_, height) = self.vertical_thumb(&track);
+                let per_pixel = self.max_y() / (track.h - height).max(1.0);
+                self.scroll_to(start + (y - origin) * per_pixel, None, cx);
+                return;
+            }
+            Drag::Horizontal { origin, start } if left_down => {
+                let track = self.horizontal_track();
+                let (_, width) = self.horizontal_thumb(&track);
+                let per_pixel = self.max_x() / (track.w - width).max(1.0);
+                self.scroll_to(self.offset_y, Some(start + (x - origin) * per_pixel), cx);
+                return;
+            }
+            Drag::None => {}
+            _ => {
+                self.drag = Drag::None;
+                cx.notify();
+            }
+        }
+        let v = self.vertical_track();
+        let hover_v = x >= v.x && x <= v.x + v.w && y >= v.y && y <= v.y + v.h;
+        let hover_h = self.needs_hbar(self.size.0) && {
+            let h = self.horizontal_track();
+            x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h
+        };
+        if hover_v != self.hover_v || hover_h != self.hover_h {
+            self.hover_v = hover_v;
+            self.hover_h = hover_h;
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if self.drag != Drag::None {
+            self.drag = Drag::None;
+            cx.notify();
+        }
+    }
+
+    // ----- painting -----
+
+    fn ensure_metrics(&mut self, cx: &App) {
+        if self.code_font.is_some() {
+            return;
+        }
+        let mut font = font("JetBrains Mono");
+        font.features = gpui::FontFeatures::disable_ligatures();
+        let system = cx.text_system();
+        let id = system.resolve_font(&font);
+        if let Ok(advance) = system.advance(id, px(CODE_SIZE), '0') {
+            self.cw = f32::from(advance.width);
+        }
+        self.code_font = Some(font);
+    }
+
+    fn shape(&self, window: &Window, text: &str, size: f32, font: &Font, color: Hsla, force: Option<f32>) -> ShapedLine {
+        let run = TextRun { len: text.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
+        window.text_system().shape_line(SharedString::from(text.to_string()), px(size), &[run], force.map(px))
+    }
+
+    pub(super) fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let started = std::time::Instant::now();
+        self.paint_core(bounds, window, cx);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if ms > 8.0 {
+            if sgd_trace::enabled() {
+                sgd_trace::write("slow-paint", serde_json::json!({ "ms": (ms * 10.0).round() / 10.0, "offset_y": self.offset_y, "cached_lines": self.lines.len() }));
+            }
+            if std::env::var_os("SGD_DIFF_PAINT_LOG").is_some() {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open("diff_paint.log") {
+                    let _ = writeln!(file, "paint {ms:.1} ms at offset {} (cached lines {})", self.offset_y, self.lines.len());
+                }
+            }
+        }
+    }
+
+    fn paint_core(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_metrics(cx);
+        let palette = *Palette::get(cx);
+        if self.cached_dark != Some(palette.is_dark) {
+            self.cached_dark = Some(palette.is_dark);
+            self.lines.clear();
+            self.numbers.clear();
+            self.bands.clear();
+            self.tags.clear();
+        }
+        self.size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.clamp();
+        let origin = bounds.origin;
+        window.paint_quad(fill(bounds, palette.surface_bg));
+        self.register_listeners(bounds, window, cx);
+
+        let Some(doc) = self.doc.clone() else { return };
+        if doc.row_count(self.layout) == 0 {
+            return;
+        }
+        let tokens = self.tokens.clone();
+        let panes = self.pane_rects();
+        let unified = self.layout == Layout::Unified;
+        let number_w = self.number_width(&doc);
+        let gutter = self.gutter_width(&doc);
+        let rel = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
+
+        for (index, pane) in panes.iter().enumerate() {
+            let mask = ContentMask { bounds: rel(pane.x, pane.y, pane.w, pane.h) };
+            let rows = doc.pane_rows(self.layout, index);
+            window.with_content_mask(Some(mask), |window| {
+                self.paint_pane(window, cx, &palette, &doc, tokens.as_deref(), rows, *pane, origin, number_w, gutter, unified, index == 0);
+            });
+        }
+
+        // Pane separator.
+        if panes.len() == 2 {
+            let second = panes[1];
+            let (content_w, content_h) = self.content();
+            let line = if self.layout == Layout::Split {
+                rel(second.x - 1.0, 0.0, 1.0, content_h)
+            } else {
+                rel(0.0, second.y - 1.0, content_w, 1.0)
+            };
+            window.paint_quad(fill(line, palette.line));
+        }
+
+        self.paint_vertical_bar(window, &palette, &doc, origin);
+        if self.needs_hbar(self.size.0) {
+            self.paint_horizontal_bar(window, &palette, origin);
+        }
+
+        // Deferred: it runs after this frame was drawn and presented.
+        let was_first = !self.signalled_first;
+        let rows = doc.row_count(self.layout);
+        if was_first {
+            self.signalled_first = true;
+            self.painted_offset = (self.offset_x, self.offset_y);
+            let entity = cx.entity();
+            cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::FirstRows { rows })));
+        }
+        if !self.signalled_complete && !self.colours_pending {
+            self.signalled_complete = true;
+            let entity = cx.entity();
+            cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::Complete)));
+        }
+        let now = (self.offset_x, self.offset_y);
+        if !was_first && now != self.painted_offset {
+            self.painted_offset = now;
+            let entity = cx.entity();
+            cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::ViewportChanged)));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        palette: &Palette,
+        doc: &Document,
+        tokens: Option<&super::syntax::Tokens>,
+        rows: &[u32],
+        pane: PaneRect,
+        origin: Point<Pixels>,
+        number_w: f32,
+        gutter: f32,
+        unified: bool,
+        is_before: bool,
+    ) {
+        let rel = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
+        let count = rows.len();
+        if count == 0 || pane.w <= 0.0 || pane.h <= 0.0 {
+            return;
+        }
+        let first = (self.offset_y / LINE_HEIGHT).floor() as usize;
+        let visible = (pane.h / LINE_HEIGHT).ceil() as usize + 1;
+        let last = (first + visible).min(count - 1);
+        let code_left = pane.x + gutter;
+        let code_w = (pane.w - gutter).max(0.0);
+
+        window.paint_quad(fill(rel(pane.x, pane.y, gutter, pane.h), palette.diff_gutter_bg));
+
+        let mut filler_start: Option<usize> = None;
+        let mut index = first;
+        while index <= last + 1 {
+            let id = if index <= last { rows[index] } else { FILLER - 1 };
+            let is_filler = index <= last && id == FILLER;
+            if is_filler {
+                filler_start.get_or_insert(index);
+                index += 1;
+                continue;
+            }
+            if let Some(start) = filler_start.take() {
+                self.paint_filler(window, palette, pane, origin, start, index - 1);
+            }
+            if index > last {
+                break;
+            }
+            let top = pane.y + index as f32 * LINE_HEIGHT - self.offset_y;
+            let row = doc.row(id);
+            if row.is_note() {
+                // Collapsed context: a band across gutter and code with a centered count.
+                window.paint_quad(fill(rel(pane.x, top, pane.w, LINE_HEIGHT), palette.diff_hunk_bg));
+                self.paint_band(window, cx, palette, &row, pane, origin, top);
+                index += 1;
+                continue;
+            }
+
+            let (background, gutter_tint, mark, inline) = match row.kind() {
+                RowKind::Added => (Some(palette.diff_added_bg), palette.diff_added_gutter, palette.diff_added_mark, Some(palette.diff_added_inline)),
+                RowKind::Removed => (Some(palette.diff_removed_bg), palette.diff_removed_gutter, palette.diff_removed_mark, Some(palette.diff_removed_inline)),
+                _ => (None, palette.diff_gutter_bg, palette.diff_line_number, None),
+            };
+            if let Some(background) = background {
+                window.paint_quad(fill(rel(code_left, top, code_w, LINE_HEIGHT), background));
+                window.paint_quad(fill(rel(pane.x, top, gutter, LINE_HEIGHT), gutter_tint));
+            }
+
+            // Line numbers and marker.
+            if unified {
+                self.paint_number(window, cx, palette, row.old_line(), pane.x + number_w - 8.0, top, origin);
+                self.paint_number(window, cx, palette, row.new_line(), pane.x + 2.0 * number_w - 8.0, top, origin);
+            } else {
+                let number = if is_before { row.old_line() } else { row.new_line() };
+                self.paint_number(window, cx, palette, number, pane.x + number_w - 8.0, top, origin);
+            }
+            if background.is_some() {
+                let sign = if row.is_added() { "+" } else { "−" };
+                let font = self.code_font.clone().unwrap();
+                let line = self.shape(window, sign, CODE_SIZE, &font, mark, Some(self.cw));
+                let x = pane.x + gutter - MARKER_WIDTH + (MARKER_WIDTH - self.cw) / 2.0;
+                let _ = line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+            }
+
+            // Code, clipped to the code area.
+            let code_mask = ContentMask { bounds: rel(code_left, pane.y, code_w, pane.h) };
+            let x = code_left + CODE_PADDING - self.offset_x;
+            window.with_content_mask(Some(code_mask), |window| {
+                self.paint_code(window, cx, palette, doc, tokens, &row, x, top, code_left, code_left + code_w, inline, origin);
+            });
+            index += 1;
+        }
+        if let Some(start) = filler_start.take() {
+            self.paint_filler(window, palette, pane, origin, start, last);
+        }
+
+        // The change reached with Previous/Next: an accent bar along its rows at the gutter edge.
+        if let Some((block, offset)) = self.jump {
+            let blocks = doc.blocks(self.layout);
+            if (offset - self.offset_y).abs() < 0.5 && block <= blocks.len() {
+                let start = blocks[block - 1] as usize;
+                let mut end = start;
+                while end + 1 < count && (rows[end + 1] == FILLER || doc.row(rows[end + 1]).is_change()) {
+                    end += 1;
+                }
+                let bar_top = pane.y + start as f32 * LINE_HEIGHT - self.offset_y;
+                window.paint_quad(fill(rel(pane.x, bar_top, 3.0, (end - start + 1) as f32 * LINE_HEIGHT), palette.accent));
+            }
+        }
+    }
+
+    /// A run of filler rows: hatched, the hatch anchored to content coordinates so it scrolls with the rows.
+    fn paint_filler(&mut self, window: &mut Window, palette: &Palette, pane: PaneRect, origin: Point<Pixels>, first: usize, last: usize) {
+        let top = pane.y + first as f32 * LINE_HEIGHT - self.offset_y;
+        let height = (last - first + 1) as f32 * LINE_HEIGHT;
+        // Only the visible part, with its top on the 8 px lattice of the run, so the stripes do not move when it is cut.
+        let visible_top = top.max(pane.y);
+        let cut = ((visible_top - top) / 8.0).floor() * 8.0;
+        let draw_top = top + cut;
+        let draw_bottom = (top + height).min(pane.y + pane.h);
+        if draw_bottom <= draw_top {
+            return;
+        }
+        let rect = Bounds::new(
+            point(origin.x + px(pane.x), origin.y + px(draw_top)),
+            size(px(pane.w), px(draw_bottom - draw_top)),
+        );
+        window.paint_quad(fill(rect, palette.diff_filler_bg));
+        window.paint_quad(fill(rect, pattern_slash(palette.diff_filler_hatch, 1.4, 6.6)));
+    }
+
+    fn paint_band(&mut self, window: &mut Window, cx: &mut App, palette: &Palette, row: &Row<'_>, pane: PaneRect, origin: Point<Pixels>, top: f32) {
+        let text = if row.hidden_lines() > 0 { format!("⋯  {}", row.text()) } else { "⋯".to_string() };
+        if !self.bands.contains_key(&text) {
+            if self.bands.len() > 256 {
+                self.bands.clear();
+            }
+            let ui = window.text_style().font();
+            let line = self.shape(window, &text, 11.5, &ui, palette.diff_hunk_text, None);
+            self.bands.insert(text.clone(), line);
+        }
+        let line = &self.bands[&text];
+        let width = f32::from(line.width);
+        let x = (pane.x + (pane.w - width) / 2.0).round();
+        let _ = line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+    }
+
+    fn paint_number(&mut self, window: &mut Window, cx: &mut App, palette: &Palette, number: u32, right: f32, top: f32, origin: Point<Pixels>) {
+        if number == 0 {
+            return;
+        }
+        if !self.numbers.contains_key(&number) {
+            if self.numbers.len() > MAX_CACHED_LINES {
+                self.numbers.clear();
+            }
+            let font = self.code_font.clone().unwrap();
+            let line = self.shape(window, &number.to_string(), CODE_SIZE, &font, palette.diff_line_number, Some(self.cw));
+            self.numbers.insert(number, line);
+        }
+        let line = &self.numbers[&number];
+        let x = right - f32::from(line.width);
+        let _ = line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+    }
+
+    /// One row's code: inline highlights, then the shaped chunks that intersect `[clip_left, clip_right]`, then the
+    /// invisible-change tag.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_code(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        palette: &Palette,
+        doc: &Document,
+        tokens: Option<&super::syntax::Tokens>,
+        row: &Row<'_>,
+        x: f32,
+        top: f32,
+        clip_left: f32,
+        clip_right: f32,
+        inline: Option<Hsla>,
+        origin: Point<Pixels>,
+    ) {
+        let text = row.text();
+        let cw = self.cw;
+        let ascii = row.is_ascii();
+        let char_index = |byte: usize| if ascii { byte } else { text[..byte.min(text.len())].chars().count() };
+        let rel_rect = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
+        if let Some(inline) = inline {
+            for span in row.spans() {
+                let from = char_index(span.start as usize);
+                let to = char_index((span.start + span.len) as usize);
+                let left = x + from as f32 * cw;
+                let width = (to - from) as f32 * cw;
+                if left + width >= clip_left && left <= clip_right {
+                    window.paint_quad(fill(rel_rect(left, top + 2.0, width.max(2.0), LINE_HEIGHT - 4.0), inline));
+                }
+            }
+        }
+        let char_len = if ascii { text.len() } else { text.chars().count() };
+        if !text.is_empty() {
+            let first_char = (((clip_left - x) / cw).floor().max(0.0)) as usize;
+            let last_char = (((clip_right - x) / cw).ceil().max(0.0) as usize).min(char_len.saturating_sub(1));
+            if last_char >= first_char {
+                let src = row.id();
+                let spans = tokens.map(|t| t.spans(src)).unwrap_or(&[]);
+                let colored = tokens.is_some();
+                for chunk in first_char / CHUNK..=last_char / CHUNK {
+                    let key = (src, chunk as u32, colored);
+                    if !self.lines.contains_key(&key) {
+                        if self.lines.len() > MAX_CACHED_LINES {
+                            self.lines.clear();
+                        }
+                        if let Some(line) = self.build_chunk(window, palette, text, ascii, chunk, spans) {
+                            self.lines.insert(key, line);
+                        } else {
+                            continue;
+                        }
+                    }
+                    let left = x + (chunk * CHUNK) as f32 * cw;
+                    let line = &self.lines[&key];
+                    let _ = line.paint(point(origin.x + px(left), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+                }
+            }
+        }
+        if let Some(note) = row.invisible_change() {
+            // What the text does not show: the line ending or tabs versus spaces when the shown text is identical on
+            // both sides, or "No newline at end of file" on a changed last line without a terminator.
+            if !self.tags.contains_key(note) {
+                let ui = window.text_style().font();
+                let line = self.shape(window, note, 10.0, &ui, palette.diff_hunk_text, None);
+                self.tags.insert(note.to_string(), line);
+            }
+            let line = &self.tags[note];
+            let end = x + char_len as f32 * cw + 6.0;
+            if let Some(inline) = inline {
+                window.paint_quad(fill(rel_rect(end - 3.0, top + 3.0, f32::from(line.width) + 6.0, LINE_HEIGHT - 6.0), inline));
+            }
+            let _ = line.paint(point(origin.x + px(end), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+        }
+        let _ = doc;
+    }
+
+    /// Shapes characters `[chunk * 256, chunk * 256 + 256)` of a row, coloured by `spans`.
+    fn build_chunk(&self, window: &Window, palette: &Palette, text: &str, ascii: bool, chunk: usize, spans: &[TokenSpan]) -> Option<ShapedLine> {
+        let (start, end) = if ascii {
+            (chunk * CHUNK, ((chunk + 1) * CHUNK).min(text.len()))
+        } else {
+            let start = text.char_indices().nth(chunk * CHUNK)?.0;
+            let end = text[start..].char_indices().nth(CHUNK).map_or(text.len(), |(i, _)| start + i);
+            (start, end)
+        };
+        if start >= end {
+            return None;
+        }
+        let font = self.code_font.clone()?;
+        let color_of = |class: Class| match class {
+            Class::Plain => palette.code_text,
+            Class::Comment => palette.code_comment,
+            Class::String => palette.code_string,
+            Class::Keyword => palette.code_keyword,
+            Class::Number => palette.code_number,
+            Class::Type => palette.code_type,
+            Class::Function => palette.code_function,
+            Class::Tag => palette.code_tag,
+        };
+        let mut runs: Vec<TextRun> = Vec::new();
+        let mut push = |len: usize, color: Hsla| {
+            if len == 0 {
+                return;
+            }
+            match runs.last_mut() {
+                Some(last) if last.color == color => last.len += len,
+                _ => runs.push(TextRun { len, font: font.clone(), color, background_color: None, underline: None, strikethrough: None }),
+            }
+        };
+        let mut position = start;
+        for span in spans {
+            let span_start = span.start as usize;
+            let span_end = span_start + span.len as usize;
+            if span_end <= start {
+                continue;
+            }
+            if span_start >= end {
+                break;
+            }
+            let from = span_start.max(position).max(start);
+            let to = span_end.min(end);
+            if to <= from {
+                continue;
+            }
+            push(from - position, palette.code_text);
+            push(to - from, color_of(span.class));
+            position = to;
+        }
+        push(end - position, palette.code_text);
+        let shown = SharedString::from(text[start..end].to_string());
+        Some(window.text_system().shape_line(shown, px(CODE_SIZE), &runs, Some(px(self.cw))))
+    }
+
+    fn paint_vertical_bar(&mut self, window: &mut Window, palette: &Palette, doc: &Arc<Document>, origin: Point<Pixels>) {
+        // Transparent track: a thin neutral thumb, with the overview ruler's change marks in a 4 px lane beside it.
+        let track = self.vertical_track();
+        let lane = track.x + track.w - RULER_WIDTH;
+        let marks = self.ruler(doc, track.h, palette);
+        for (y, height, kind) in marks {
+            let color = match kind {
+                1 => palette.diff_added_mark.opacity(RULER_OPACITY),
+                2 => palette.diff_removed_mark.opacity(RULER_OPACITY),
+                _ => palette.line_strong,
+            };
+            let rect = Bounds::new(point(origin.x + px(lane), origin.y + px(track.y + y)), size(px(RULER_WIDTH), px(height)));
+            window.paint_quad(fill(rect, color));
+        }
+        let (thumb_top, thumb_h) = self.vertical_thumb(&track);
+        if thumb_h > 0.0 {
+            let active = self.hover_v || matches!(self.drag, Drag::Vertical { .. });
+            let width = if active { 8.0 } else { 6.0 };
+            let left = if active { track.x } else { track.x + 1.0 };
+            let rect = Bounds::new(point(origin.x + px(left), origin.y + px(thumb_top)), size(px(width), px(thumb_h)));
+            let color = if active { palette.scroll_thumb_hover } else { palette.scroll_thumb };
+            window.paint_quad(quad(rect, px(width / 2.0), color, 0.0, Hsla::transparent_black(), BorderStyle::default()));
+        }
+    }
+
+    fn paint_horizontal_bar(&mut self, window: &mut Window, palette: &Palette, origin: Point<Pixels>) {
+        let track = self.horizontal_track();
+        let (left, width) = self.horizontal_thumb(&track);
+        if width <= 0.0 {
+            return;
+        }
+        let active = self.hover_h || matches!(self.drag, Drag::Horizontal { .. });
+        let height = if active { 8.0 } else { 6.0 };
+        let rect = Bounds::new(
+            point(origin.x + px(left), origin.y + px(track.y + (track.h - height) / 2.0 + 0.5)),
+            size(px(width), px(height)),
+        );
+        let color = if active { palette.scroll_thumb_hover } else { palette.scroll_thumb };
+        window.paint_quad(quad(rect, px(height / 2.0), color, 0.0, Hsla::transparent_black(), BorderStyle::default()));
+    }
+
+    /// The change marks beside the scrollbar: `(y, height, kind)` with kind 1 added, 2 removed, 3 both.
+    fn ruler(&mut self, doc: &Arc<Document>, track_h: f32, _palette: &Palette) -> Vec<(f32, f32, u8)> {
+        let rows = doc.row_count(self.layout);
+        let key = (track_h as u32, rows, self.doc_id, self.layout);
+        if let Some(ruler) = &self.ruler
+            && ruler.key == key {
+                return ruler.marks.clone();
+            }
+        let mut list = Vec::new();
+        let pixels = track_h as usize;
+        if rows > 0 && pixels > 0 {
+            // A row never claims more of the lane than its own height, so in a file shorter than the view each mark
+            // sits beside its rows instead of stretching down the lane.
+            let per_row = (pixels as f32 / rows as f32).min(LINE_HEIGHT);
+            let mut marks = vec![0u8; pixels];
+            let before = doc.pane_rows(self.layout, 0);
+            let after = doc.pane_rows(self.layout, 1);
+            for index in 0..rows {
+                let mut kind = row_kind(doc, before[index]);
+                if self.layout != Layout::Unified && !matches!(kind, Some(RowKind::Added | RowKind::Removed)) {
+                    kind = row_kind(doc, after[index]);
+                }
+                let bit = match kind {
+                    Some(RowKind::Added) => 1u8,
+                    Some(RowKind::Removed) => 2u8,
+                    _ => continue,
+                };
+                let from = (index as f32 * per_row) as usize;
+                let to = (from + 1).max(((index + 1) as f32 * per_row) as usize);
+                for mark in marks.iter_mut().take(to.min(pixels)).skip(from) {
+                    *mark |= bit;
+                }
+            }
+            let mut pixel = 0;
+            while pixel < pixels {
+                let value = marks[pixel];
+                if value == 0 {
+                    pixel += 1;
+                    continue;
+                }
+                let start = pixel;
+                while pixel < pixels && marks[pixel] == value {
+                    pixel += 1;
+                }
+                list.push((start as f32, ((pixel - start) as f32).max(2.0), value));
+            }
+        }
+        self.ruler = Some(Ruler { key, marks: list.clone() });
+        list
+    }
+
+    fn register_listeners(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        window.on_mouse_event({
+            let view = view.clone();
+            move |event: &ScrollEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble || !bounds.contains(&event.position) {
+                    return;
+                }
+                view.update(cx, |view, cx| view.wheel(event, cx));
+            }
+        });
+        window.on_mouse_event({
+            let view = view.clone();
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !bounds.contains(&event.position) {
+                    return;
+                }
+                let local = event.position - bounds.origin;
+                view.update(cx, |view, cx| view.mouse_down((f32::from(local.x), f32::from(local.y)), window, cx));
+            }
+        });
+        window.on_mouse_event({
+            let view = view.clone();
+            move |event: &MouseMoveEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let local = event.position - bounds.origin;
+                let left_down = event.pressed_button == Some(MouseButton::Left);
+                view.update(cx, |view, cx| view.mouse_move((f32::from(local.x), f32::from(local.y)), left_down, cx));
+            }
+        });
+        window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            view.update(cx, |view, cx| view.mouse_up(cx));
+        });
+    }
+}
+
+fn row_kind(doc: &Document, id: u32) -> Option<RowKind> {
+    (id != FILLER).then(|| doc.row(id).kind())
+}
+
+impl Render for DiffView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("diff")
+            .size_full()
+            .key_context("DiffView")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| this.key_down(event, cx)))
+            .child(DiffElement { view: cx.entity() })
+    }
+}
+
+/// The element that paints the diff into its bounds.
+pub struct DiffElement {
+    view: Entity<DiffView>,
+}
+
+impl Element for DiffElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.view.update(cx, |view, cx| view.paint(bounds, window, cx));
+    }
+}

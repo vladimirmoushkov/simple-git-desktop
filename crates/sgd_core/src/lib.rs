@@ -391,20 +391,30 @@ impl Git {
         }
     }
 
-    /// `git status` on the command route. C#: `GetStatusAsync(repository, submoduleContent, token)`.
+    /// The workspace status on the command route: `git status` without the submodules' content
+    /// (`RepositoryStatus::submodule_content` false) unless a configuration sets a submodule ignore rule, where Git's
+    /// own answer is read in full (see `can_leave_submodule_content`). C#: the command route of
+    /// `ReadWorkspaceStatusAsync`.
     pub fn status_command(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        self.read_status_command(location, !self.can_leave_submodule_content(location))
+    }
+
+    /// `git status` as Git reports it, looking inside every submodule (`RepositoryStatus::submodule_content` true).
+    /// C#: `GetStatusAsync(repository, token)`.
+    pub fn status_recursive(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        self.read_status_command(location, true)
+    }
+
+    /// C#: `GetStatusAsync(repository, submoduleContent, token)`.
+    fn read_status_command(&self, location: &RepositoryLocation, submodule_content: bool) -> Result<RepositoryStatus> {
         let Some(worktree) = &location.worktree_path else {
             let tip = self.resolve_tip(location)?;
             return Ok(RepositoryStatus { head: tip, ..Default::default() });
         };
-        // The workspace status leaves the submodules' content out (`--ignore-submodules=dirty`), so its time does
-        // not grow with what lies inside them. Without `.gitmodules` there is nothing to leave out; with it, Git's
-        // own answer is read in full (C#: CanLeaveSubmoduleContent also looks at the configuration).
-        let leave_content = !worktree.join(".gitmodules").exists();
-        let args = status_arguments(!leave_content);
-        let result = self.run(worktree, args)?;
+        let result = self.run(worktree, status_arguments(submodule_content))?;
         result.ensure_success(&[])?;
-        parse_status(&result.output, operation(&location.git_directory))
+        let status = parse_status(&result.output, operation(&location.git_directory))?;
+        Ok(RepositoryStatus { submodule_content, ..status })
     }
 
     /// C#: `ResolveTipAsync`.

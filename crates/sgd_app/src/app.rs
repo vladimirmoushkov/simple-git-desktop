@@ -64,7 +64,30 @@ fn window_size() -> (f32, f32) {
 }
 
 /// Starts the app. `repository` is the checkout to open (the first command-line argument).
+/// Diagnostics: with `SGD_LOG` set to a folder, GPUI's and the app's log (debug and above) goes to
+/// `gpui-<process id>.log` there. Off otherwise.
+struct FileLog(std::sync::Mutex<std::fs::File>);
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Debug
+    }
+    fn log(&self, r: &log::Record) {
+        use std::io::Write;
+        if self.enabled(r.metadata()) {
+            let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+            let _ = writeln!(self.0.lock().unwrap(), "{utc:.1} {} {} {}", r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 pub fn run() {
+    if let Some(dir) = std::env::var_os("SGD_LOG")
+        && let Ok(file) = std::fs::File::create(std::path::Path::new(&dir).join(format!("gpui-{}.log", std::process::id())))
+    {
+        let _ = log::set_boxed_logger(Box::new(FileLog(std::sync::Mutex::new(file))));
+        log::set_max_level(log::LevelFilter::Debug);
+    }
     let repository = std::env::args_os().nth(1).map(PathBuf::from);
     // The first status read starts before GPUI and the window (C#: `StartupRead`).
     let startup = repository.clone().map(sgd_core::start_read);
@@ -101,6 +124,7 @@ pub fn run() {
                 })
                 .detach();
             let workspace = cx.new(|cx| Workspace::new(repository, startup, window, cx));
+            crate::latency::set_main_window(window);
             crate::bench::start(&workspace, window, cx);
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {
                 log_events(&workspace, std::path::PathBuf::from(log), cx);

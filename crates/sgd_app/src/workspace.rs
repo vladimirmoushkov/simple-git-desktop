@@ -176,6 +176,8 @@ pub struct Workspace {
     secondary_task: Task<()>,
     page_task: Task<()>,
     files_task: Task<()>,
+    /// Starts the History helper after an open (C#: `WarmUp`); a newer open drops it.
+    warm_up_task: Task<()>,
     secondary_busy: bool,
     refresh_track: Option<RefreshTrack>,
     milestones: Milestones,
@@ -274,6 +276,7 @@ impl Workspace {
             secondary_task: Task::ready(()),
             page_task: Task::ready(()),
             files_task: Task::ready(()),
+            warm_up_task: Task::ready(()),
             secondary_busy: false,
             refresh_track: None,
             milestones: Milestones::default(),
@@ -320,6 +323,7 @@ impl Workspace {
                     anyhow::Ok(Opened { git, location, status })
                 })
                 .await;
+            crate::latency::draw_main_soon();
             this.update(cx, |this, cx| match result {
                 Ok(opened) => this.apply_opened(opened, cx),
                 Err(error) => {
@@ -375,6 +379,15 @@ impl Workspace {
             self.read_page(0, false, cx);
         }
         self.read_secondary(cx);
+        // C#: `WarmUp`: 1.5 s after a checkout opens, Core starts the History helper, so the first commit's file
+        // list does not wait for a process start (which can take seconds on a machine with on-access scanning).
+        let (git, location) = (self.git.clone(), self.location.clone());
+        self.warm_up_task = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+            if let (Some(git), Some(location)) = (git, location) {
+                cx.background_spawn(async move { git.warm_up(&location) }).await;
+            }
+        });
         cx.notify();
     }
 
@@ -393,6 +406,7 @@ impl Workspace {
         self.secondary_busy = true;
         self.secondary_task = cx.spawn(async move |this, cx| {
             let worktrees = worktrees.await;
+            crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match worktrees {
                     Ok(list) => {
@@ -407,6 +421,7 @@ impl Workspace {
             })
             .ok();
             let branches = branches.await;
+            crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match branches {
                     Ok(list) => {
@@ -422,6 +437,7 @@ impl Workspace {
             .ok();
             let stashes = stashes.await;
             let identity = identity.await;
+            crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match stashes {
                     Ok(list) => {
@@ -468,6 +484,7 @@ impl Workspace {
         });
         self.refresh_task = cx.spawn(async move |this, cx| {
             let status = status.await;
+            crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match status {
                     Ok(status) => {
@@ -693,6 +710,7 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move { git.history_page(&location, &tip_for_read, page, PAGE_SIZE) })
                 .await;
+            crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.history_busy = false;
                 match result {
@@ -819,6 +837,7 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move { git.commit_files(&location, &commit, parent.as_deref()) })
                 .await;
+            crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.files_busy = false;
                 if this.selected_commit.as_deref() != Some(&id) {
@@ -1158,6 +1177,11 @@ impl Workspace {
         gpui::canvas(
             |_, _, _| {},
             move |_, _, window, cx| {
+                window.on_mouse_event(|_: &gpui::ScrollEvent, phase, window, _| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        crate::latency::draw_soon_paced(window);
+                    }
+                });
                 crate::bench::frame_painted(window, cx);
                 let due: Vec<ShellEvent> = std::mem::take(&mut *events.borrow_mut());
                 if due.is_empty() {

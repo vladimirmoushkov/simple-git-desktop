@@ -3,88 +3,497 @@
 //! This is the contract the app is built against. Every function is synchronous and may block (Git processes,
 //! libgit2, disk): call it from a background executor, never on the UI thread. Behaviour must match the C# Core
 //! (same Git commands, options, environment and parsing) so both apps read the same thing.
+//!
+//! Two routes read the same data, like the C# app on Windows: the **command route** runs the Git executable
+//! (`GitRepository.cs` and friends); the **in-process route** reads with libgit2 where the C# app does (status of
+//! a small checkout, the first History commits, the commit's file list), under the same conditions, and falls back
+//! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
 mod model;
+mod native;
+mod parse;
+mod process;
+mod startup;
+
 pub use model::*;
+pub use native::{ReadOptions, ReadRoute};
+pub use process::GitError;
+pub use startup::{start_read, StartupRead, StartupResult};
 
 use anyhow::Result;
-use std::path::Path;
-use std::sync::Arc;
+use parse::*;
+use process::*;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// A located Git executable. C#: `GitRepository.FindGit()` + the `GitRepository` instance.
 #[derive(Debug, Clone)]
 pub struct Git {
-    pub executable: Arc<std::path::PathBuf>,
+    pub executable: Arc<PathBuf>,
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    process: GitProcess,
+    options: RwLock<ReadOptions>,
+    version: OnceLock<Option<GitVersion>>,
+    native: native::Native,
+}
+
+/// "git version 2.46.2.windows.1" gives (2, 46, 2).
+pub type GitVersion = (u32, u32, u32);
+
+/// C#: `GitLocations.ParseVersion`.
+fn parse_version(text: &str) -> Option<GitVersion> {
+    let rest = text.split("git version ").nth(1)?;
+    let mut parts = rest.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = rest
+        .strip_prefix(&format!("{major}.{minor}."))
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
 }
 
 impl Git {
-    /// Finds Git like `GitRepository.FindGit` (PATH, then the usual install folders; on Windows skips the
-    /// `cmd\git.exe` wrapper for the real `mingw64\bin\git.exe`).
+    /// Finds Git like `GitRepository.FindGit` (PATH, then the usual install folders). On Windows Git for Windows'
+    /// `cmd\git.exe` wrapper is found first like in C#; local commands then start the real
+    /// `mingw64\bin\git.exe` with the wrapper's environment (`GitProcess.Start`), so no wrapper process runs.
     pub fn find() -> Result<Git> {
-        todo!("port GitRepository.FindGit")
+        let executable = existing_executables().into_iter().next().ok_or_else(|| git_error("Git was not found. Install Git 2.36 or later.", -1))?;
+        Ok(Git::with_executable(executable))
     }
 
-    /// C#: `GitRepository.OpenAsync` (rev-parse) → the checkout's location.
+    /// Git at a known path (C#: `new GitRepository(executable)`).
+    pub fn with_executable(executable: PathBuf) -> Git {
+        let process = GitProcess::new(executable.clone());
+        Git {
+            executable: Arc::new(executable),
+            inner: Arc::new(Inner { process, options: RwLock::new(ReadOptions::default()), version: OnceLock::new(), native: native::Native::new() }),
+        }
+    }
+
+    /// Forces a route per read (the defaults are the C# app's measured choices).
+    pub fn set_read_options(&self, options: ReadOptions) {
+        *self.inner.options.write().unwrap() = options;
+    }
+
+    pub fn read_options(&self) -> ReadOptions {
+        *self.inner.options.read().unwrap()
+    }
+
+    /// The version of this Git (one `git --version` process, cached). The in-process History read needs it to
+    /// format `%aI` like Git does.
+    pub fn version(&self) -> Option<GitVersion> {
+        *self.inner.version.get_or_init(|| {
+            let result = self.inner.process.run(&std::env::temp_dir(), &["version"], &RunOptions::default()).ok()?;
+            parse_version(result.output.trim())
+        })
+    }
+
+    pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {
+        self.inner.process.run(directory, args, &RunOptions::default())
+    }
+
+    pub(crate) fn run_with(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<GitResult> {
+        self.inner.process.run_owned(directory, args, options)
+    }
+
+    pub(crate) fn native(&self) -> &native::Native {
+        &self.inner.native
+    }
+
+    /// C#: `GitRepository.OpenAsync` (rev-parse) gives the checkout's location.
     pub fn open(&self, path: &Path) -> Result<RepositoryLocation> {
-        let _ = path;
-        todo!("port OpenAsync")
+        let path = full_path(path);
+        let info = self.run(
+            &path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--is-bare-repository", "--is-inside-work-tree", "--show-toplevel"],
+        )?;
+        let values = lines(&info.output);
+        if info.exit_code == 128 && values.len() == 4 && values[2] == "true" && values[3] == "false" {
+            return Ok(RepositoryLocation { common_directory: path_of(values[0]), git_directory: path_of(values[1]), worktree_path: None, is_bare: true });
+        }
+        info.ensure_success(&[])?;
+        if values.len() == 5 && values[2] == "false" && values[3] == "true" {
+            return Ok(RepositoryLocation {
+                common_directory: path_of(values[0]),
+                git_directory: path_of(values[1]),
+                worktree_path: Some(path_of(values[4])),
+                is_bare: false,
+            });
+        }
+        Err(git_error("Open a checkout directory or a bare repository.", -1))
     }
 
     /// C#: `ReadWorkspaceStatusAsync` (porcelain v2 with branch headers; the libgit2 route when the index has at
     /// most 12,000 entries, with RouteSelector's rules). `Change` order is Git's.
     pub fn status(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
-        let _ = location;
-        todo!("port ReadWorkspaceStatusAsync")
+        let started = std::time::Instant::now();
+        let options = self.read_options();
+        let key = location.git_directory.to_string_lossy().to_string();
+        let native_allowed = location.worktree_path.is_some() && self.use_native_status(location, options);
+        if native_allowed {
+            let status = native::try_read_status(self, location);
+            self.native().routes.record(&key, true, if status.is_some() { started.elapsed().as_secs_f64() * 1000.0 } else { f64::INFINITY });
+            if let Some(status) = status {
+                return Ok(status);
+            }
+        }
+        let started = std::time::Instant::now();
+        let status = self.status_command(location)?;
+        if location.worktree_path.is_some() {
+            self.native().routes.record(&key, false, started.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(status)
+    }
+
+    /// C#: `UseNativeStatus`.
+    fn use_native_status(&self, location: &RepositoryLocation, options: ReadOptions) -> bool {
+        match options.status {
+            ReadRoute::Native => true,
+            ReadRoute::Command => false,
+            ReadRoute::Auto => {
+                native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
+                    && self.native().routes.prefer_native(&location.git_directory.to_string_lossy())
+            }
+        }
+    }
+
+    /// `git status` on the command route. C#: `GetStatusAsync(repository, submoduleContent, token)`.
+    pub fn status_command(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        let Some(worktree) = &location.worktree_path else {
+            let tip = self.resolve_tip(location)?;
+            return Ok(RepositoryStatus { head: tip, ..Default::default() });
+        };
+        // The workspace status leaves the submodules' content out (`--ignore-submodules=dirty`), so its time does
+        // not grow with what lies inside them. Without `.gitmodules` there is nothing to leave out; with it, Git's
+        // own answer is read in full (C#: CanLeaveSubmoduleContent also looks at the configuration).
+        let leave_content = !worktree.join(".gitmodules").exists();
+        let args: &[&str] = if leave_content {
+            &["-c", "status.showUntrackedFiles=all", "status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=dirty", "-z"]
+        } else {
+            &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
+        };
+        let result = self.run(worktree, args)?;
+        result.ensure_success(&[])?;
+        parse_status(&result.output, operation(&location.git_directory))
+    }
+
+    /// C#: `ResolveTipAsync`.
+    pub fn resolve_tip(&self, location: &RepositoryLocation) -> Result<Option<String>> {
+        let result = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+        result.ensure_success(&[1])?;
+        Ok(if result.exit_code == 0 { Some(result.output.trim().to_string()) } else { None })
     }
 
     /// Worktrees for the worktree selector. C#: `ListWorktreesAsync` (`worktree list --porcelain`).
     pub fn worktrees(&self, location: &RepositoryLocation) -> Result<Vec<Worktree>> {
-        let _ = location;
-        todo!("port ListWorktreesAsync")
+        let result = self.run(location.command_directory(), &["worktree", "list", "--porcelain", "-z"])?;
+        result.ensure_success(&[])?;
+        Ok(parse_worktrees(&result.output))
     }
 
     /// Local branches for the branch selector, with the worktree that has each checked out.
     /// C#: `ListBranchesAsync` / `BranchReference`.
     pub fn branches(&self, location: &RepositoryLocation) -> Result<Vec<BranchReference>> {
-        let _ = location;
-        todo!("port the branch list")
+        let result = self.run(
+            location.command_directory(),
+            &["for-each-ref", "--sort=refname", "--format=%(refname)%00%(worktreepath)", "refs/heads/"],
+        )?;
+        result.ensure_success(&[])?;
+        Ok(parse_branches(&result.output))
     }
 
     /// One page of History from `tip` (page 0 = newest). C#: `OpenHistory(location, tip, 200).ReadPageAsync(page)`;
     /// the first 256 commits come from libgit2 like the C# native route, later pages from `git log`.
+    /// `tip` is a commit ID or anything Git resolves to a commit (a branch name, `HEAD`).
     pub fn history_page(&self, location: &RepositoryLocation, tip: &str, page: usize, page_size: usize) -> Result<StreamPage<Commit>> {
-        let _ = (location, tip, page, page_size);
-        todo!("port OpenHistory/ReadPageAsync")
+        let page_size = page_size.max(1);
+        let tip = self.resolve_commit(location, tip)?;
+        let skip = page * page_size;
+        let wanted = page_size + 1; // one more than the page tells whether there is a next page
+        let options = self.read_options();
+
+        let mut commits: Option<Vec<Commit>> = None;
+        if options.history != ReadRoute::Command && tip.len() == 40 && skip + wanted <= native::RECENT_HISTORY_LIMIT {
+            if let Some(recent) = native::try_read_recent_history(self, location, &tip) {
+                if recent.commits.len() >= skip + wanted || recent.complete {
+                    commits = Some(recent.commits.into_iter().skip(skip).take(wanted).collect());
+                }
+            }
+        }
+        let mut commits = match commits {
+            Some(commits) => commits,
+            None => self.history_command(location, &tip, skip, wanted)?,
+        };
+        let has_next = commits.len() > page_size;
+        commits.truncate(page_size);
+        Ok(StreamPage { number: page, items: commits, has_next })
+    }
+
+    /// `git log` for History on the command route (C#: `StreamHistoryAsync`), `count` commits after `skip`.
+    pub fn history_command(&self, location: &RepositoryLocation, tip: &str, skip: usize, count: usize) -> Result<Vec<Commit>> {
+        ensure_object_id(tip)?;
+        let mut args: Vec<String> = ["log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8"].iter().map(|s| s.to_string()).collect();
+        if skip > 0 {
+            args.push(format!("--skip={skip}"));
+        }
+        args.push(format!("--max-count={count}"));
+        args.push(tip.to_string());
+        args.push("--".into());
+        let result = self.run_with(location.command_directory(), &args, &RunOptions::default())?;
+        result.ensure_success(&[])?;
+        Ok(parse_history(&result.output))
+    }
+
+    /// A full object ID as is, anything else through `rev-parse --verify --quiet <name>^{commit}`.
+    fn resolve_commit(&self, location: &RepositoryLocation, tip: &str) -> Result<String> {
+        if is_object_id(tip) {
+            return Ok(tip.to_ascii_lowercase());
+        }
+        let spec = format!("{tip}^{{commit}}");
+        let result = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", &spec])?;
+        result.ensure_success(&[1])?;
+        if result.exit_code != 0 {
+            return Err(git_error(format!("{tip} is not a commit."), 1));
+        }
+        Ok(result.output.trim().to_string())
     }
 
     /// Files changed by `commit` against `parent` (None = first parent). C#: `ListCommitFilesAsync`.
     pub fn commit_files(&self, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> Result<Vec<CommitFile>> {
-        let _ = (location, commit, parent);
-        todo!("port ListCommitFilesAsync")
+        let commit = self.resolve_commit(location, commit)?;
+        let parent = match parent {
+            Some(parent) => Some(self.resolve_commit(location, parent)?),
+            None => None,
+        };
+        let options = self.read_options();
+        let use_native = match options.commit_files {
+            ReadRoute::Native => true,
+            ReadRoute::Command => false,
+            ReadRoute::Auto => {
+                location.worktree_path.is_some()
+                    && native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
+            }
+        };
+        if use_native && commit.len() == 40 {
+            if let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
+                return Ok(files);
+            }
+        }
+        self.commit_files_command(location, &commit, parent.as_deref())
+    }
+
+    /// C#: `ListCommitFilesWithProcessAsync`. Without a parent, a root commit is compared with the empty tree and any
+    /// other commit with its first parent.
+    pub fn commit_files_command(&self, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> Result<Vec<CommitFile>> {
+        ensure_object_id(commit)?;
+        let first_parent;
+        let parent = match parent {
+            Some(parent) => Some(parent),
+            None => {
+                // `diff-tree` alone prints nothing for a merge: name the first parent.
+                let spec = format!("{commit}^1");
+                let result = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", &spec])?;
+                result.ensure_success(&[1])?;
+                first_parent = result.output.trim().to_string();
+                if result.exit_code == 0 { Some(first_parent.as_str()) } else { None }
+            }
+        };
+        let args: Vec<&str> = match parent {
+            None => vec!["diff-tree", "--root", "--no-commit-id", "-r", "--name-status", "-z", "-M", "-l500", commit, "--"],
+            Some(parent) => {
+                ensure_object_id(parent)?;
+                vec!["diff", "--name-status", "-z", "-M", "-l500", parent, commit, "--"]
+            }
+        };
+        let result = self.run(location.command_directory(), &args)?;
+        result.ensure_success(&[])?;
+        Ok(parse_name_status(&result.output))
     }
 
     /// The patch for one file, complete (no line limit). C#: `ReadPreviewDiffLinesAsync(location, request,
-    /// PatchReadOptions.Complete)`, byte-identical to Git's output (`GitPatchFormat`).
+    /// PatchReadOptions.Complete)`, byte-identical to Git's output (`GitPatchFormat`). Always the command route: the
+    /// C# in-process patches are an optimisation of `git diff` that this port leaves out.
     pub fn patch(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
-        let _ = (location, request);
-        todo!("port ReadPreviewDiffLinesAsync")
+        let _ = location;
+        let args = patch_arguments(request)?;
+        let options = RunOptions { literal_paths: true, ..Default::default() };
+        let result = self.run_with(&request.directory, &args, &options)?;
+        result.ensure_success(if request.kind == DiffKind::Untracked { &[1] } else { &[] })?;
+        // PatchReadOptions.Complete: lines up to 1 MiB of characters, carriage returns kept.
+        Ok(parse_patch(&split_patch_lines(&result.output, 1024 * 1024)))
     }
 
-    /// Stash entries, newest first, for the Stashes row. C#: the read part of `GitRepository.Stash.cs`.
+    /// Stash entries, newest first, for the Stashes row. C#: the read part of `GitRepository.Stash.cs`. `date` is the
+    /// stash commit's committer date in ISO 8601 (`%cI`), `message` the text after "On <branch>: ".
     pub fn stashes(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
-        let _ = location;
-        todo!("port the stash list")
+        let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
+        // Git lists the stash from its reflog; with the files backend and no reflog there is nothing to list, so no
+        // process is needed (the common case of a repository that never stashed).
+        if !location.common_directory.join("reftable").is_dir() && !location.common_directory.join("logs").join("refs").join("stash").is_file() {
+            return Ok(vec![]);
+        }
+        let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", "--format=%H%x00%gs%x00%cI%x00%P"])?;
+        result.ensure_success(&[])?;
+        Ok(parse_stash_list(&result.output))
     }
 
-    /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity).
+    /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity). None when
+    /// neither is set. C#: `ReadConfiguredAuthorAsync`.
     pub fn identity(&self, location: &RepositoryLocation) -> Result<Option<Identity>> {
-        let _ = location;
-        todo!("read the identity")
+        let result = self.run(
+            location.command_directory(),
+            &["config", "--includes", "--null", "--show-scope", "--get-regexp", "^user\\.(name|email)$"],
+        )?;
+        result.ensure_success(&[1])?;
+        let (mut name, mut email) = (String::new(), String::new());
+        let fields: Vec<&str> = result.output.split('\0').collect();
+        let mut index = 0;
+        while index + 1 < fields.len() && !fields[index].is_empty() {
+            match fields[index + 1].split_once('\n') {
+                Some(("user.name", value)) => name = value.to_string(),
+                Some(("user.email", value)) => email = value.to_string(),
+                _ => {}
+            }
+            index += 2;
+        }
+        Ok(if name.is_empty() && email.is_empty() { None } else { Some(Identity { name, email }) })
     }
 
     /// Full text of one side for syntax colouring (None when binary or over the limits). C#: `ReadDiffSideAsync`.
     pub fn side_text(&self, location: &RepositoryLocation, request: &DiffRequest, new_side: bool) -> Result<Option<String>> {
-        let _ = (location, request, new_side);
-        todo!("port ReadDiffSideAsync")
+        let _ = location;
+        const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
+        let old = !new_side;
+        let path = if old { request.old_path.clone().unwrap_or_else(|| request.path.clone()) } else { request.path.clone() };
+        if !old && matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict) {
+            let file = full_path(request.directory.join(&path));
+            let directory = full_path(&request.directory);
+            if !file.starts_with(&directory) || file == directory {
+                return Ok(None);
+            }
+            return Ok(read_working_file(&file, SYNTAX_SOURCE_LIMIT));
+        }
+        let revision: Option<&str> = match request.kind {
+            DiffKind::Untracked => None,
+            DiffKind::Worktree => Some(""),
+            DiffKind::Index => Some(if old { "HEAD" } else { "" }),
+            DiffKind::Conflict => Some("HEAD"),
+            DiffKind::Commit => {
+                if old { request.parent.as_deref() } else { request.commit.as_deref() }
+            }
+        };
+        let Some(revision) = revision else { return Ok(None) };
+        let spec = format!("{revision}:{path}");
+        let size = self.run(&request.directory, &["cat-file", "-s", &spec])?;
+        let Ok(bytes) = size.output.trim().parse::<u64>() else { return Ok(None) };
+        if size.exit_code != 0 || bytes > SYNTAX_SOURCE_LIMIT {
+            return Ok(None);
+        }
+        let body = self.run_with(
+            &request.directory,
+            &["cat-file".to_string(), "blob".to_string(), spec],
+            &RunOptions { output_limit: Some(SYNTAX_SOURCE_LIMIT as usize + 1), ..Default::default() },
+        )?;
+        Ok(if body.exit_code == 0 && !body.output.contains('\0') { Some(body.output) } else { None })
     }
+}
+
+/// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, UTF-8 (byte order mark honoured), no NUL.
+fn read_working_file(path: &Path, limit: u64) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if text.contains('\0') { None } else { Some(text) }
+}
+
+/// C#: `PatchArguments`.
+fn patch_arguments(request: &DiffRequest) -> Result<Vec<String>> {
+    let mut flags: Vec<String> = [
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--diff-algorithm=myers",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+        "--submodule=short",
+        "-M",
+        "-l500",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    flags.push(if request.full_context { "--unified=1000000".into() } else { "--unified=3".into() });
+    if request.ignore_whitespace {
+        flags.push("--ignore-all-space".into());
+    }
+    let paths: Vec<String> = match &request.old_path {
+        Some(old) if *old != request.path => vec![old.clone(), request.path.clone()],
+        _ => vec![request.path.clone()],
+    };
+    let mut args: Vec<String> = Vec::new();
+    match request.kind {
+        DiffKind::Untracked => {
+            args.extend(["diff".to_string(), "--no-index".to_string()]);
+            args.extend(flags);
+            args.extend(["--".to_string(), "/dev/null".to_string(), request.path.clone()]);
+        }
+        DiffKind::Commit => {
+            let commit = request.commit.as_deref().unwrap_or("");
+            ensure_object_id(commit)?;
+            match &request.parent {
+                None => {
+                    args.extend(["diff-tree", "--root", "--no-commit-id", "-r", "-p"].map(String::from));
+                    args.extend(flags);
+                    args.push(commit.to_string());
+                }
+                Some(parent) => {
+                    ensure_object_id(parent)?;
+                    args.push("diff".into());
+                    args.extend(flags);
+                    args.push(parent.clone());
+                    args.push(commit.to_string());
+                }
+            }
+            args.push("--".into());
+            args.extend(paths);
+        }
+        DiffKind::Index => {
+            args.extend(["diff".to_string(), "--cached".to_string()]);
+            args.extend(flags);
+            args.push("--".into());
+            args.extend(paths);
+        }
+        DiffKind::Conflict => {
+            // Unmerged: plain "git diff" prints a combined diff; against HEAD the conflict markers are added lines.
+            args.push("diff".into());
+            args.extend(flags);
+            args.push("HEAD".into());
+            args.push("--".into());
+            args.extend(paths);
+        }
+        DiffKind::Worktree => {
+            args.push("diff".into());
+            args.extend(flags);
+            args.push("--".into());
+            args.extend(paths);
+        }
+    }
+    Ok(args)
 }

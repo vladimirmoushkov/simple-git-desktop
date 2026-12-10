@@ -4,30 +4,11 @@
 //! the target already has them (the same commit, or the same change by patch ID), where they come from, the branch they
 //! go to and the HEAD it expects.
 
-use std::collections::HashSet;
-
 use sgd_core::{Commit, RepositoryStatus};
 
 use super::history_rules::Eligibility;
 
-/// Commits of a tip that HEAD lacks (C#: `MissingCommits` in `GitRepository.CherryPick.cs`).
-///
-/// Defined here until sgd_core ports `list_missing_commits`; then this type is replaced by sgd_core's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingCommits {
-    pub head: String,
-    pub tip: String,
-    /// Object ids, lowercase (C# keeps them in a case-insensitive set).
-    pub missing: HashSet<String>,
-    /// False when the list stopped at its limit: commits not in `missing` are then unknown.
-    pub complete: bool,
-}
-
-impl MissingCommits {
-    pub fn contains(&self, id: &str) -> bool {
-        self.missing.contains(&id.to_lowercase())
-    }
-}
+pub use sgd_core::MissingCommits;
 
 /// C#: `CherryPickPlan`.
 #[derive(Debug, Clone, PartialEq, Eq)]

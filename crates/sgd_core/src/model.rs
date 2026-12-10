@@ -361,6 +361,13 @@ pub struct MissingCommits {
     pub complete: bool,
 }
 
+impl MissingCommits {
+    /// Whether `id` (any case) is among the missing commits; the set holds lowercase ids.
+    pub fn contains(&self, id: &str) -> bool {
+        self.missing.contains(&id.to_lowercase())
+    }
+}
+
 /// The two commits a sync compares: the checkout's HEAD and its upstream (`@{upstream}`). Either is None when it does
 /// not resolve: an unborn HEAD, a detached HEAD or a branch without an upstream, an upstream ref that is gone
 /// (C#: `GitSyncTips`).

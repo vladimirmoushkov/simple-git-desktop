@@ -10,6 +10,7 @@ use crate::process::{full_path, windows_root};
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,8 @@ pub(crate) struct Native {
     search: OnceLock<bool>,
     pub indexes: crate::index::IndexCache,
     pub abbreviations: crate::patchformat::AbbreviationCache,
+    /// libgit2 handles opened so far (tests; C#: `NativeHandlesOpened`).
+    pub opened: AtomicUsize,
 }
 
 impl std::fmt::Debug for Native {
@@ -99,6 +102,7 @@ impl Native {
             search: OnceLock::new(),
             indexes: Default::default(),
             abbreviations: Default::default(),
+            opened: AtomicUsize::new(0),
         }
     }
 }
@@ -388,6 +392,7 @@ impl Native {
                 handles.clear();
             }
         }
+        self.opened.fetch_add(1, Ordering::Relaxed);
         let repository = Repository::open(&key).ok()?;
         // A handle on a linked worktree must see the repository's own configuration; otherwise config-dependent
         // reads cannot be trusted (C#: libgit2 0.32 did not load it).
@@ -1077,6 +1082,7 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
     {
         return None;
     }
+    git.native().opened.fetch_add(1, Ordering::Relaxed);
     let repo = Repository::open(&directory).ok()?;
     if repo.is_bare()
         || repo.workdir().is_none_or(|w| !same_path(w, &directory))

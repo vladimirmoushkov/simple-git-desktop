@@ -252,3 +252,103 @@ fn a_message_drops_details_that_repeat_it(cx: &mut TestAppContext) {
         assert_eq!(m.dialog().default_button(), DialogDefault::Primary);
     });
 }
+
+/// C#'s `NameDialog` in `DialogServiceTests`: one required text field.
+struct BranchForm {
+    state: DialogState,
+    form: Form,
+    name: FieldId,
+}
+
+impl BranchForm {
+    fn new() -> Self {
+        let mut state = DialogState::new("New branch");
+        state.primary_text = "Create branch".into();
+        let mut form = Form::new();
+        let name = form.add(TextField::new("Branch name").required());
+        Self { state, form, name }
+    }
+}
+
+impl EventEmitter<DialogEvent> for BranchForm {}
+
+impl DialogModel for BranchForm {
+    fn dialog(&self) -> &DialogState {
+        &self.state
+    }
+
+    fn dialog_mut(&mut self) -> &mut DialogState {
+        &mut self.state
+    }
+
+    fn can_accept(&self, cx: &App) -> bool {
+        self.form_can_accept(cx)
+    }
+}
+
+impl FormModel for BranchForm {
+    fn form(&self) -> &Form {
+        &self.form
+    }
+
+    fn form_mut(&mut self) -> &mut Form {
+        &mut self.form
+    }
+}
+
+#[gpui::test]
+async fn form_fields_validate_before_accepting(cx: &mut TestAppContext) {
+    let dialogs = service(cx);
+    let dialog = cx.new(|_| BranchForm::new());
+    let shown = dialogs.update(cx, |d, cx| d.show(dialog.clone(), cx));
+    let name = dialog.read_with(cx, |d, _| d.name);
+    assert!(!cx.update(|cx| dialog.read(cx).can_accept(cx)));
+    assert_eq!(dialog.read_with(cx, |d, _| d.form.field(name).shown_error()), None);
+    dialog.update(cx, |d, cx| form::edit(d, cx, |f| f.set_text(name, "  ")));
+    assert_eq!(dialog.read_with(cx, |d, _| d.form.field(name).shown_error()), Some("Enter branch name.".into()));
+    dialog.update(cx, |d, cx| form::edit(d, cx, |f| f.set_text(name, "feature/x")));
+    assert!(cx.update(|cx| dialog.read(cx).can_accept(cx)));
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().default_button()), DialogDefault::Primary);
+    cx.update(|cx| dialog.activate_default(cx));
+    assert!(shown.await);
+}
+
+#[test]
+fn a_choice_list_updated_in_place_keeps_its_selection() {
+    let items = |names: &[&str]| names.iter().map(|n| ChoiceItem::text(n.to_string())).collect::<Vec<_>>();
+    let keys = |form: &Form, id: FieldId| match form.field(id).kind() {
+        FieldKind::Choice(choice) => choice.items().iter().map(|i| i.key.to_string()).collect::<Vec<_>>(),
+        _ => unreachable!(),
+    };
+    let mut form = Form::new();
+    let start = form.add(ChoiceField::new("Start from", items(&["main", "a", "c"])).selected_key("c"));
+    form.set_items(start, items(&["main", "a", "b", "c", "origin/main"]));
+    assert_eq!(keys(&form, start), ["main", "a", "b", "c", "origin/main"]);
+    assert_eq!(form.selected(start).map(|i| i.key.to_string()), Some("c".into()));
+    form.set_items(start, items(&["main", "origin/main", "a"]));
+    assert_eq!(keys(&form, start), ["main", "origin/main", "a"]);
+    assert_eq!(form.selected(start).map(|i| i.key.to_string()), Some("main".into()));
+    form.set_items(start, Vec::new());
+    assert!(keys(&form, start).is_empty());
+    assert!(form.selected(start).is_none());
+    // Required and nothing to choose: the field is invalid, and says so once it changed.
+    assert_eq!(form.field(start).shown_error(), Some("Choose start from.".into()));
+}
+
+#[test]
+fn hidden_or_disabled_fields_do_not_block_and_notes_never_do() {
+    let mut form = Form::new();
+    let path = form.add(PathField::new("Folder", PathPickMode::Folder).required());
+    form.add(FormField::note("The folder is created. It must not exist yet."));
+    let check = form.add(CheckField::new("Lock it", false));
+    assert!(!form.all_valid());
+    assert_eq!(form.field(path).hint_or_error(), None);
+    form.field_mut(path).visible = false;
+    assert!(form.all_valid());
+    form.field_mut(path).visible = true;
+    form.field_mut(path).enabled = false;
+    assert!(form.all_valid());
+    assert!(form.set_checked(check, true));
+    assert!(!form.set_checked(check, true));
+    assert!(form.is_checked(check));
+}

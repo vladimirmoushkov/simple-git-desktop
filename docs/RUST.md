@@ -76,6 +76,10 @@ cargo fmt --all --check                         # rustfmt.toml: 120 columns
 
 A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one heavy build or test run at a time.
 
+`.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--workspace
+--locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
+a dependency change commits the lock file with it.
+
 ## Commits
 
 One topic per commit, subject in the AGENTS.md style with the area first (`Core: stash list and apply`). Agents end

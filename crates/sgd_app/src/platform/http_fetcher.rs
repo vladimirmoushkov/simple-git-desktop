@@ -1,15 +1,19 @@
 //! Port of `Desktop/Platform/HttpFetcher.cs`.
 //!
-//! `HttpFetcher` over `ureq` 3 with rustls (the `ring` provider, chosen explicitly because ureq's default `aws-lc-rs` needs cmake; the bundled
-//! Mozilla roots): HTTPS only, no cookies, no credentials,
-//! no headers but the caller's User-Agent and Accept (plus what HTTP itself needs, such as Host), at most 1 MB of
-//! answer, a short connect time limit, and at most three redirects, followed only to HTTPS. The app's only network
-//! access of its own; only the app's start creates it, for the update check, and no test calls `get_text` with an
-//! address that would reach the network.
+//! `HttpFetcher` over `ureq` 3 with rustls: HTTPS only, no cookies, no credentials, no headers but the caller's
+//! User-Agent and Accept (plus what HTTP itself needs, such as Host), at most 1 MB of answer, a short connect time
+//! limit, and at most three redirects, followed only to HTTPS. The app's only network access of its own; only the
+//! app's start creates it, for the update check, and no test calls `get_text` with an address that would reach the
+//! network.
+//!
+//! Trust: certificates are checked by the operating system's verifier (`RootCerts::PlatformVerifier`, ureq's
+//! `platform-verifier` feature, i.e. `rustls-platform-verifier`: Windows CryptoAPI, macOS Security framework, the
+//! system certificate store on Linux), as the C# `HttpClient` does. A TLS-inspecting corporate proxy whose root is in
+//! the OS store therefore works. The crypto provider is `ring`, set explicitly because ureq's default `aws-lc-rs`
+//! needs cmake to build; the verifier takes the provider ureq's config hands it, so the two combine.
 //!
 //! Why `ureq`: a small blocking client (the app calls it from a background thread, one request a day), no async
-//! runtime, no OpenSSL on Linux. Differences from the C# client: the roots are Mozilla's bundled list, not the OS
-//! store (a TLS-intercepting corporate proxy fails the check silently); there is no `Accept-Encoding` (the answer is
+//! runtime, no OpenSSL on Linux. Other differences from the C# client: there is no `Accept-Encoding` (the answer is
 //! a few KB); the proxy comes from the usual environment variables (`HTTPS_PROXY`) rather than the system settings.
 
 use std::sync::Arc;
@@ -17,7 +21,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
 use sgd_workspace::platform::{HttpFetcher, HttpTextResponse};
-use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 /// C#: `HttpFetcher`.
 pub struct UreqFetcher;
@@ -46,6 +50,7 @@ impl UreqFetcher {
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
+                    .root_certs(RootCerts::PlatformVerifier)
                     .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
                     .build(),
             )
@@ -101,6 +106,7 @@ mod tests {
         let agent = UreqFetcher::agent("SimpleGitDesktop/0.34.0", Duration::from_secs(10));
         let config = agent.config();
         assert!(config.https_only());
+        assert!(matches!(config.tls_config().root_certs(), RootCerts::PlatformVerifier));
         assert_eq!(config.max_redirects(), UreqFetcher::MAX_REDIRECTS);
         assert_eq!(config.timeouts().global, Some(Duration::from_secs(10)));
         assert_eq!(config.timeouts().connect, Some(UreqFetcher::CONNECT_TIMEOUT));

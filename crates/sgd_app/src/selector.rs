@@ -138,7 +138,6 @@ impl Render for Selector {
         let rows = self.visible.iter().enumerate().map(|(position, &index)| {
             let item = &self.items[index];
             let selected = position == cursor;
-            let two_line = item.subtitle.is_some();
             let actions = item.actions.clone();
             div()
                 .id(("selector-row", index))
@@ -176,7 +175,7 @@ impl Render for Selector {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .py(px(if two_line { 5. } else { 5. }))
+                        .py(px(5.))
                         .min_h(px(22.))
                         .justify_center()
                         .child(

@@ -93,7 +93,7 @@ impl Workspace {
                     d.child(div().absolute().left(px(10.)).right(px(10.)).bottom(px(0.)).h(px(2.)).rounded(px(1.)).bg(palette.accent))
                 })
         };
-        let changes_count = self.loaded.then(|| self.status.changes.len());
+        let changes_count = self.loaded.then_some(self.status.changes.len());
         div()
             .relative()
             .flex_none()

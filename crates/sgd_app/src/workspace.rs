@@ -929,6 +929,7 @@ impl Workspace {
         self.close_flyout(window, cx);
     }
 
+    #[allow(clippy::type_complexity)]
     fn flyout_content(
         &self,
         kind: FlyoutKind,

@@ -113,6 +113,7 @@ pub fn tag(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
 }
 
 /// A square quiet icon button (`Button.icon`): `box_px` square, hover surface, optional tooltip.
+#[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     id: impl Into<ElementId>,
     path: &'static str,
@@ -304,8 +305,7 @@ impl Element for MiddleText {
         let text = self.text.clone();
         let color = self.color;
         let line_height = px((self.font_size * 1.3).round());
-        let mut style = Style::default();
-        style.flex_shrink = 1.;
+        let mut style = Style { flex_shrink: 1., ..Style::default() };
         style.min_size.width = px(0.).into();
         let id = window.request_measured_layout(style, move |known, available, window, _cx| {
             let full = shape(window, &text, font_size, &font, color).width;
@@ -372,9 +372,7 @@ impl Element for PathText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        style.flex_grow = 1.;
-        style.flex_shrink = 1.;
+        let mut style = Style { flex_grow: 1., flex_shrink: 1., ..Style::default() };
         style.min_size.width = px(0.).into();
         style.size.width = gpui::relative(1.).into();
         style.size.height = px(18.).into();

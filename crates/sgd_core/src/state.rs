@@ -129,3 +129,83 @@ impl Git {
         self.close_repository(location);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn location(name: &str) -> RepositoryLocation {
+        let folder = std::env::temp_dir().join(format!("simplegit-no-such-repository-{name}"));
+        RepositoryLocation {
+            common_directory: folder.join(".git"),
+            git_directory: folder.join(".git"),
+            worktree_path: Some(folder),
+            is_bare: false,
+        }
+    }
+
+    fn git() -> Git {
+        // Never started: the write lock starts no process.
+        Git::with_executable(PathBuf::from("git"))
+    }
+
+    #[test]
+    fn writes_to_one_repository_run_one_at_a_time_in_turn() {
+        let git = git();
+        let place = location("serial");
+        let (started, first_started) = mpsc::channel();
+        let (release, first_release) = mpsc::channel::<()>();
+        let first_release = Mutex::new(first_release);
+        let order = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                git.in_write_lock(&place, Some("holder"), || {
+                    started.send(()).unwrap();
+                    first_release.lock().unwrap().recv().unwrap();
+                    order.lock().unwrap().push("first");
+                    Ok(())
+                })
+                .unwrap();
+            });
+            first_started.recv().unwrap();
+            assert!(git.write_in_progress(&place));
+            let second = scope.spawn(|| {
+                git.in_write_lock(&place, None, || {
+                    order.lock().unwrap().push("second");
+                    Ok(())
+                })
+                .unwrap();
+            });
+            // The second write is counted as waiting only behind the write that holds the lock under that name.
+            let started = std::time::Instant::now();
+            while git.writes_waiting_behind(&place, "holder") != 1 {
+                assert!(started.elapsed() < Duration::from_secs(10), "the second write never queued");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(git.writes_waiting_behind(&place, "someone else"), 0);
+            assert!(order.lock().unwrap().is_empty());
+            release.send(()).unwrap();
+            second.join().unwrap();
+        });
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+        assert!(!git.write_in_progress(&place));
+        assert_eq!(git.writes_waiting_behind(&place, "holder"), 0);
+    }
+
+    #[test]
+    fn another_repository_is_not_held_up_and_a_failed_write_releases_the_lock() {
+        let git = git();
+        let (one, two) = (location("one"), location("two"));
+        let failed: Result<()> = git.in_write_lock(&one, Some("holder"), || {
+            // A different repository's write runs inside this one.
+            git.in_write_lock(&two, None, || Ok(()))?;
+            Err(anyhow::anyhow!("failed"))
+        });
+        assert!(failed.is_err());
+        assert!(!git.write_in_progress(&one));
+        assert_eq!(git.in_write_lock(&one, None, || Ok(7)).unwrap(), 7);
+    }
+}

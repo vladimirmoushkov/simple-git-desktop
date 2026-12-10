@@ -18,6 +18,7 @@ pub mod locations;
 mod model;
 mod native;
 mod native_patch;
+pub mod operations;
 mod parse;
 mod patchformat;
 mod process;

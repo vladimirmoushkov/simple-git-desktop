@@ -196,6 +196,11 @@ impl Git {
         self.inner.process.variable(key)
     }
 
+    /// libgit2 handles this instance opened (tests; C#: `NativeHandlesOpened`).
+    pub fn native_handles_opened(&self) -> usize {
+        self.native().opened.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Git processes this instance started (tests; C#: `ProcessesStarted`).
     pub fn processes_started(&self) -> usize {
         self.inner.process.started()

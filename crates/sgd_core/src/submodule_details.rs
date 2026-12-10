@@ -1,0 +1,429 @@
+//! The submodules as sub-repositories: the list (from the index and the files of each submodule, no Git process),
+//! what `.gitmodules` declares, the commits between what the superproject records and what is checked out, and how
+//! many changes a submodule has inside. Every Git read here runs on demand (the user opens the list or a submodule).
+//! Port of `GitRepository.SubmoduleDetails.cs`.
+
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::*;
+use crate::parse::{ensure_object_id, is_object_id, lines};
+use crate::process::{RunOptions, full_path};
+use crate::submodules::{
+    SUBMODULE_STATUS_ARGUMENTS, read_trimmed, submodule_git_directory, submodule_stamp, trim_separator,
+};
+use anyhow::Result;
+use std::collections::HashMap;
+use std::path::Path;
+
+impl Git {
+    /// Every submodule of the checkout, initialized or not, in path order: the index's gitlinks with their recorded
+    /// commits, and each initialized one's HEAD read from its files. No Git process. Empty without `.gitmodules` or
+    /// for a bare repository; `None` when the index cannot be read here (missing, split, an unknown format).
+    /// C#: `ListSubmodules`.
+    pub fn list_submodules(&self, checkout: &RepositoryLocation) -> Option<Vec<SubmoduleEntry>> {
+        let Some(worktree) = &checkout.worktree_path else { return Some(Vec::new()) };
+        if !worktree.join(".gitmodules").is_file() {
+            return Some(Vec::new());
+        }
+        let links = self.gitlinks(&checkout.git_directory.join("index"))?;
+        let mut ordered: Vec<&(String, String)> = links.iter().collect();
+        ordered.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut entries = Vec::with_capacity(ordered.len());
+        for (path, recorded) in ordered {
+            let directory = full_path(worktree.join(path));
+            entries.push(match submodule_git_directory(&directory) {
+                Some(git_directory) => {
+                    let (head, branch) = read_submodule_head(&git_directory);
+                    let stamp = Some(submodule_stamp(&git_directory));
+                    SubmoduleEntry {
+                        path: path.clone(),
+                        recorded: recorded.clone(),
+                        directory,
+                        git_directory: Some(git_directory),
+                        head,
+                        branch,
+                        stamp,
+                    }
+                }
+                None => SubmoduleEntry {
+                    path: path.clone(),
+                    recorded: recorded.clone(),
+                    directory,
+                    git_directory: None,
+                    head: None,
+                    branch: None,
+                    stamp: None,
+                },
+            });
+        }
+        Some(entries)
+    }
+
+    /// `list_submodules` for the checkout at `worktree` (a superproject the app has not opened, such as the one of an
+    /// open submodule). Files only; `None` when its Git directory or index cannot be read. C#: `ListSubmodulesOf`.
+    pub fn list_submodules_of(&self, worktree: &Path) -> Option<Vec<SubmoduleEntry>> {
+        let full = full_path(worktree);
+        let git_directory = submodule_git_directory(&full)?;
+        self.list_submodules(&RepositoryLocation {
+            common_directory: git_directory.clone(),
+            git_directory,
+            worktree_path: Some(full),
+            is_bare: false,
+        })
+    }
+
+    /// What `.gitmodules` in the checkout declares (`git config --file .gitmodules`): name, path, URL and branch of
+    /// each submodule. Empty without the file. C#: `ReadSubmoduleDeclarationsAsync`.
+    pub fn read_submodule_declarations(
+        &self,
+        checkout: &RepositoryLocation,
+        cancel: &Cancel,
+    ) -> Result<Vec<SubmoduleDeclaration>> {
+        let Some(worktree) = &checkout.worktree_path else { return Ok(Vec::new()) };
+        if !worktree.join(".gitmodules").is_file() {
+            return Ok(Vec::new());
+        }
+        cancel.check()?;
+        let result =
+            self.run(worktree, &["config", "--file", ".gitmodules", "--null", "--get-regexp", r"^submodule\."])?;
+        cancel.check()?;
+        result.ensure_success(&[1])?;
+        Ok(parse_declarations(&result.output))
+    }
+
+    /// How many changes the submodule's checkout has (`SUBMODULE_STATUS_ARGUMENTS`: modified, staged, deleted and
+    /// untracked entries, an untracked folder counting once), up to `limit`. Git collects the whole status before it
+    /// prints any of it, so counting costs what the yes-or-no answer costs. C#: `CountChangesInsideAsync`.
+    ///
+    /// TODO(stream): C# streams the output and stops Git once `limit` entries arrived; this runs Git to the end.
+    pub fn count_changes_inside(&self, submodule: &SubmoduleCheckout, limit: usize, cancel: &Cancel) -> Result<usize> {
+        cancel.check()?;
+        let result = self.run(&submodule.directory, &SUBMODULE_STATUS_ARGUMENTS)?;
+        cancel.check()?;
+        let mut count = 0;
+        for record in result.output.split('\0') {
+            if !record.is_empty() {
+                count += 1;
+                if count >= limit {
+                    return Ok(count);
+                }
+            }
+        }
+        result.ensure_success(&[])?;
+        Ok(count)
+    }
+
+    /// Compares two commits of the submodule at `directory`: their subjects, how many commits each has that the other
+    /// lacks (`git rev-list --left-right --count`), up to `limit` of each, and whether a remote-tracking branch has
+    /// `to`. A commit the submodule does not have is reported as missing. C#: `CompareSubmoduleCommitsAsync`.
+    pub fn compare_submodule_commits(
+        &self,
+        directory: &Path,
+        from: &str,
+        to: &str,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Result<SubmoduleCommits> {
+        ensure_object_id(from)?;
+        ensure_object_id(to)?;
+        cancel.check()?;
+        let empty = |from: Option<Commit>, to: Option<Commit>, from_missing, to_missing| SubmoduleCommits {
+            from,
+            to,
+            ahead: 0,
+            behind: 0,
+            ahead_commits: Vec::new(),
+            behind_commits: Vec::new(),
+            from_missing,
+            to_missing,
+            to_on_remote: None,
+        };
+        if from.eq_ignore_ascii_case(to) {
+            // At the recorded commit: its subject is all there is to read.
+            let same = self.read_commits(directory, &["--no-walk", to])?;
+            return Ok(match same.and_then(|commits| commits.into_iter().next()) {
+                Some(commit) => empty(Some(commit.clone()), Some(commit), false, false),
+                None => empty(None, None, true, true),
+            });
+        }
+        let range = format!("{from}...{to}");
+        // The two reads are independent: they run side by side, as in C#.
+        let (found, counted) = std::thread::scope(|scope| {
+            let endpoints = scope.spawn(|| self.read_commits(directory, &["--no-walk=unsorted", from, to]));
+            let counts = self.run(directory, &["rev-list", "--left-right", "--count", &range, "--"]);
+            (endpoints.join().expect("the read does not panic"), counts)
+        });
+        let found = found?;
+        let counted = counted?;
+        cancel.check()?;
+        let Some(found) = found.filter(|_| counted.exit_code == 0) else {
+            // One of them is not in the submodule's repository (not fetched there): say which.
+            let check = self.run_with(
+                directory,
+                &["cat-file".to_string(), "--batch-check=%(objectname) %(objecttype)".to_string()],
+                &RunOptions { input: Some(format!("{from}\n{to}\n").into_bytes()), ..Default::default() },
+            )?;
+            check.ensure_success(&[])?;
+            let present: Vec<String> = lines(&check.output)
+                .into_iter()
+                .filter(|line| line.ends_with(" commit"))
+                .filter_map(|line| line.find(' ').map(|space| line[..space].to_ascii_lowercase()))
+                .collect();
+            let has = |id: &str| present.contains(&id.to_ascii_lowercase());
+            let mut existing: Vec<&str> = Vec::new();
+            for id in [from, to] {
+                if has(id) && !existing.iter().any(|known| known.eq_ignore_ascii_case(id)) {
+                    existing.push(id);
+                }
+            }
+            let known = if existing.is_empty() {
+                Vec::new()
+            } else {
+                let mut range = vec!["--no-walk=unsorted"];
+                range.extend(existing);
+                self.read_commits(directory, &range)?.unwrap_or_default()
+            };
+            return Ok(empty(find_commit(&known, from), find_commit(&known, to), !has(from), !has(to)));
+        };
+        let parts: Vec<&str> = counted.output.trim().split(['\t', ' ']).collect();
+        let count = |index: usize| if parts.len() == 2 { parts[index].parse::<usize>().unwrap_or(0) } else { 0 };
+        let (behind, ahead) = (count(0), count(1));
+        let maximum = format!("--max-count={limit}");
+        // "rev-list -n 1 <to> --not --remotes" prints <to> when no remote-tracking branch contains it (asked only when
+        // <to> has commits of its own: otherwise the recorded commit's history holds it).
+        let (ahead_commits, behind_commits, remote) = std::thread::scope(|scope| {
+            let ahead_read =
+                (ahead > 0).then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, to, "--not", from])));
+            let behind_read =
+                (behind > 0).then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, from, "--not", to])));
+            let remote = (ahead > 0)
+                .then(|| self.run(directory, &["rev-list", "--max-count=1", to, "--not", "--remotes", "--"]));
+            let join = |handle: Option<std::thread::ScopedJoinHandle<'_, Result<Option<Vec<Commit>>>>>| {
+                handle.map(|handle| handle.join().expect("the read does not panic"))
+            };
+            (join(ahead_read), join(behind_read), remote)
+        });
+        let ahead_commits = ahead_commits.transpose()?.flatten().unwrap_or_default();
+        let behind_commits = behind_commits.transpose()?.flatten().unwrap_or_default();
+        let remote = remote.transpose()?;
+        cancel.check()?;
+        Ok(SubmoduleCommits {
+            from: find_commit(&found, from),
+            to: find_commit(&found, to),
+            ahead,
+            behind,
+            ahead_commits,
+            behind_commits,
+            from_missing: false,
+            to_missing: false,
+            to_on_remote: remote.filter(|result| result.exit_code == 0).map(|result| result.output.trim().is_empty()),
+        })
+    }
+
+    /// How far apart two commits of the submodule at `directory` are: the commits only `to` has (ahead) and those only
+    /// `from` has (behind), one `git rev-list --left-right --count`. `None` when the submodule lacks one of them.
+    /// C#: `CountSubmoduleDistanceAsync`; returns `(ahead, behind)`.
+    pub fn count_submodule_distance(
+        &self,
+        directory: &Path,
+        from: &str,
+        to: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<(usize, usize)>> {
+        ensure_object_id(from)?;
+        ensure_object_id(to)?;
+        cancel.check()?;
+        let counted = self.run(directory, &["rev-list", "--left-right", "--count", &format!("{from}...{to}"), "--"])?;
+        cancel.check()?;
+        if counted.exit_code != 0 {
+            return Ok(None);
+        }
+        let parts: Vec<&str> = counted.output.trim().split(['\t', ' ']).collect();
+        Ok(match parts.as_slice() {
+            [behind, ahead] => match (behind.parse::<usize>(), ahead.parse::<usize>()) {
+                (Ok(behind), Ok(ahead)) => Some((ahead, behind)),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// One `git log` in `directory`; `None` when Git refuses (an unknown commit). C#: `ReadCommitsAsync`.
+    fn read_commits(&self, directory: &Path, range: &[&str]) -> Result<Option<Vec<Commit>>> {
+        let mut args: Vec<String> =
+            ["log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8"]
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect();
+        args.extend(range.iter().map(|argument| argument.to_string()));
+        args.push("--".to_string());
+        let result = self.run_with(directory, &args, &RunOptions::default())?;
+        if result.exit_code != 0 {
+            return Ok(None);
+        }
+        let fields: Vec<&str> = result.output.split('\0').collect();
+        let mut commits = Vec::new();
+        let mut index = 0;
+        while index + 4 < fields.len() {
+            commits.push(Commit {
+                id: fields[index].trim_matches('\n').to_string(),
+                parents: fields[index + 1].split(' ').filter(|parent| !parent.is_empty()).map(str::to_string).collect(),
+                author: fields[index + 2].to_string(),
+                date: fields[index + 3].to_string(),
+                subject: fields[index + 4].to_string(),
+            });
+            index += 5;
+        }
+        Ok(Some(commits))
+    }
+
+    /// The commits a detached submodule checkout would leave behind if it moved: those reachable from its HEAD and
+    /// from no branch, tag or remote-tracking branch. 0 on a branch (the branch keeps them) and without a commit.
+    /// C#: `CountUnreferencedCommitsAsync`.
+    pub fn count_unreferenced_commits(&self, submodule: &SubmoduleEntry, cancel: &Cancel) -> Result<usize> {
+        if !submodule.is_initialized() || submodule.branch.is_some() {
+            return Ok(0);
+        }
+        cancel.check()?;
+        let result = self.run(
+            &submodule.directory,
+            &["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes", "--"],
+        )?;
+        cancel.check()?;
+        if result.exit_code != 0 {
+            return Ok(0);
+        }
+        Ok(result.output.trim().parse::<usize>().unwrap_or(0))
+    }
+
+    /// The superproject whose index records `worktree` as a submodule, from files only: the nearest folder above it
+    /// with a `.git`, whose `.gitmodules` names the path and whose index has a gitlink there. `None` for a checkout
+    /// that is not a submodule (or whose superproject cannot be read here). C#: `FindSuperproject`.
+    pub fn find_superproject(&self, worktree: &Path) -> Option<SuperprojectLink> {
+        let full = trim_separator(&full_path(worktree));
+        let mut parent = full.parent();
+        while let Some(folder) = parent {
+            let dot_git = folder.join(".git");
+            if !dot_git.is_dir() && !dot_git.is_file() {
+                parent = folder.parent();
+                continue;
+            }
+            let relative: Vec<String> = full
+                .strip_prefix(folder)
+                .ok()?
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let relative = relative.join("/");
+            let gitmodules = folder.join(".gitmodules");
+            let metadata = std::fs::metadata(&gitmodules).ok().filter(|metadata| metadata.is_file());
+            let declared = match &metadata {
+                Some(metadata) if metadata.len() <= 1 << 20 => {
+                    String::from_utf8_lossy(&std::fs::read(&gitmodules).ok()?).contains(&relative)
+                }
+                _ => false,
+            };
+            if !declared {
+                return None;
+            }
+            let git_directory = submodule_git_directory(folder)?;
+            let links = self.gitlinks(&git_directory.join("index"))?;
+            if !links.iter().any(|(path, _)| *path == relative) {
+                return None;
+            }
+            return Some(SuperprojectLink { worktree: folder.to_path_buf(), path: relative });
+        }
+        None
+    }
+}
+
+fn find_commit(commits: &[Commit], id: &str) -> Option<Commit> {
+    commits.iter().find(|commit| commit.id.eq_ignore_ascii_case(id)).cloned()
+}
+
+/// The commit a submodule's HEAD names, and its branch, from its files: HEAD, then a loose reference or
+/// `packed-refs` in its common directory. `(None, branch)` for an unborn branch; `(None, None)` when the files do not
+/// say (the reftable format, an unexpected HEAD). C#: `ReadSubmoduleHead`.
+pub(crate) fn read_submodule_head(git_directory: &Path) -> (Option<String>, Option<String>) {
+    read_head(git_directory).unwrap_or((None, None))
+}
+
+/// `None` on an I/O error (C#: the `catch` of `ReadSubmoduleHead`).
+fn read_head(git_directory: &Path) -> Option<(Option<String>, Option<String>)> {
+    let head = String::from_utf8_lossy(&std::fs::read(git_directory.join("HEAD")).ok()?).trim().to_string();
+    if is_object_id(&head) {
+        return Some((Some(head.to_lowercase()), None));
+    }
+    let Some(name) = head.strip_prefix("ref: ") else { return Some((None, None)) };
+    let name = name.trim();
+    // The reftable format keeps a placeholder HEAD file; its references are not files.
+    let Some(branch) = name.strip_prefix("refs/heads/") else { return Some((None, None)) };
+    if name == "refs/heads/.invalid" {
+        return Some((None, None));
+    }
+    let branch = branch.to_string();
+    let mut common = git_directory.to_path_buf();
+    let common_file = git_directory.join("commondir");
+    if common_file.is_file() {
+        common = full_path(git_directory.join(read_trimmed(&common_file)?));
+    }
+    let loose = name.split('/').fold(common.clone(), |path, part| path.join(part));
+    if loose.is_file() {
+        let value = read_trimmed(&loose)?;
+        return Some(if is_object_id(&value) {
+            (Some(value.to_lowercase()), Some(branch))
+        } else {
+            (None, Some(branch))
+        });
+    }
+    let packed = common.join("packed-refs");
+    if packed.is_file() {
+        let text = String::from_utf8_lossy(&std::fs::read(&packed).ok()?).into_owned();
+        for line in text.lines() {
+            if line.len() > 41
+                && !line.starts_with('#')
+                && !line.starts_with('^')
+                && let Some(space) = line.find(' ')
+                && (space == 40 || space == 64)
+                && &line[space + 1..] == name
+            {
+                return Some((Some(line[..space].to_lowercase()), Some(branch)));
+            }
+        }
+    }
+    Some((None, Some(branch)))
+}
+
+/// "submodule.<name>.<key>\nvalue\0" records; a name may hold dots, the key is after the last one.
+/// C#: `ParseDeclarations`.
+pub fn parse_declarations(output: &str) -> Vec<SubmoduleDeclaration> {
+    const PREFIX: &str = "submodule.";
+    let mut values: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for record in output.split('\0').filter(|record| !record.is_empty()) {
+        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+        let Some(dot) = key.rfind('.') else { continue };
+        if !key.get(..PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(PREFIX)) || dot <= PREFIX.len() {
+            continue;
+        }
+        let name = &key[PREFIX.len()..dot];
+        let fields = values.entry(name.to_string()).or_insert_with(|| {
+            order.push(name.to_string());
+            HashMap::new()
+        });
+        fields.insert(key[dot + 1..].to_ascii_lowercase(), value.to_string());
+    }
+    order
+        .into_iter()
+        .filter(|name| values[name].contains_key("path"))
+        .map(|name| {
+            let fields = &values[&name];
+            SubmoduleDeclaration {
+                path: fields["path"].replace('\\', "/").trim_matches('/').to_string(),
+                url: fields.get("url").cloned(),
+                branch: fields.get("branch").cloned(),
+                name,
+            }
+        })
+        .collect()
+}

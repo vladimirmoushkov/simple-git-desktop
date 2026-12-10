@@ -29,6 +29,9 @@ mod settings;
 mod stamp;
 mod startup;
 mod state;
+mod submodule_details;
+mod submodule_update;
+mod submodules;
 mod unpushed;
 
 #[cfg(test)]
@@ -41,6 +44,8 @@ pub use process::GitError;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
 pub use settings::looks_like_commit_id;
 pub use startup::{StartupRead, StartupResult, start_read};
+pub use submodule_details::parse_declarations;
+pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;
@@ -67,6 +72,31 @@ struct Inner {
     /// Write locks and the caches of the write side (`state.rs`).
     state: state::State,
     locations: OnceLock<locations::GitLocationResolver>,
+}
+
+/// The arguments of the checkout status, in one place: `status_command` reads with them, and the speed-up's warm-up
+/// runs exactly the same command so the untracked cache it stores is the one these reads use. C#: `StatusArguments`.
+///
+/// `--ignore-submodules=dirty`: a submodule whose recorded commit moved is still a change, but Git does not run a
+/// status inside each submodule (seconds per large submodule); `has_changes_inside` reads that afterwards.
+/// `status.showUntrackedFiles=all` (for this command only): Git uses the untracked cache for `--untracked-files=all`
+/// only when the configured mode is "all" too (dir.c, validate_untracked_cache). It is not set on the recursive read:
+/// Git passes `-c` options on to the status it runs inside each submodule.
+pub fn status_arguments(submodule_content: bool) -> &'static [&'static str] {
+    if submodule_content {
+        &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
+    } else {
+        &[
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+            "-z",
+        ]
+    }
 }
 
 /// "git version 2.46.2.windows.1" gives (2, 46, 2).
@@ -296,20 +326,7 @@ impl Git {
         // not grow with what lies inside them. Without `.gitmodules` there is nothing to leave out; with it, Git's
         // own answer is read in full (C#: CanLeaveSubmoduleContent also looks at the configuration).
         let leave_content = !worktree.join(".gitmodules").exists();
-        let args: &[&str] = if leave_content {
-            &[
-                "-c",
-                "status.showUntrackedFiles=all",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--untracked-files=all",
-                "--ignore-submodules=dirty",
-                "-z",
-            ]
-        } else {
-            &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
-        };
+        let args = status_arguments(!leave_content);
         let result = self.run(worktree, args)?;
         result.ensure_success(&[])?;
         parse_status(&result.output, operation(&location.git_directory))

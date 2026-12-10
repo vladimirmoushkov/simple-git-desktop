@@ -1,0 +1,470 @@
+//! Submodules as sub-repositories: the list from files (recorded commit, initialized or not, HEAD and branch), what
+//! `.gitmodules` declares, the commits between the recorded and the checked-out commit, the count of changes inside,
+//! the superproject of a submodule checkout, and the writes (initialize, check out the recorded or the latest commit,
+//! sync the URL, add, remove), each compared with what Git itself reports. Port of `SubmoduleRepositoryTests.cs`.
+//!
+//! The submodules' remotes are local folders, so the commands that clone from them need `protocol.file.allow=always`.
+//! The tests give it to their own Git commands with `-c`. The writes under test run the library's Git, which has no
+//! per-instance configuration yet: those tests are ignored until core-sync's per-instance environment arrives (they
+//! pass with `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always` in the shell that runs
+//! them with `--ignored`).
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::{Cancel, Git, RepositoryLocation, SubmoduleDeclaration, parse_declarations, submodule_path};
+use std::path::{Path, PathBuf};
+
+const FILE_PROTOCOL: [&str; 2] = ["-c", "protocol.file.allow=always"];
+const NEEDS_ENVIRONMENT: &str =
+    "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)";
+
+/// A superproject with three submodules cloned by `git submodule add` from local repositories (their Git directories
+/// under `.git/modules`): `libs/web`, `libs/api` and `tools/lint`; `tools/lint` is deinitialized afterwards. Each
+/// upstream has two commits on main.
+fn superproject(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+    let upstreams = sandbox.path(&["upstreams"]);
+    for name in ["web", "api", "lint"] {
+        let upstream = sandbox.init(&format!("upstreams/{name}"));
+        sandbox.write(&upstream, "README.md", &format!("{name}\n"));
+        sandbox.commit(&upstream, &format!("Start {name}"));
+        sandbox.write(&upstream, "src/one.txt", &format!("{name} one\n"));
+        sandbox.commit(&upstream, &format!("Add one to {name}"));
+    }
+    let sup = sandbox.init("super");
+    sandbox.write(&sup, "README.md", "super\n");
+    sandbox.commit(&sup, "Start");
+    for (name, path) in [("web", "libs/web"), ("api", "libs/api"), ("lint", "tools/lint")] {
+        let upstream = upstreams.join(name);
+        let mut args = FILE_PROTOCOL.to_vec();
+        args.extend(["submodule", "add", "--quiet", upstream.to_str().unwrap(), path]);
+        run(&sup, &args);
+    }
+    sandbox.commit(&sup, "Add the submodules");
+    run(&sup, &["submodule", "deinit", "--quiet", "--", "tools/lint"]);
+    (sup, upstreams)
+}
+
+/// The library's Git (C#: `CoreAsync`, which also gives it a private global file that allows local clones).
+fn core() -> Git {
+    // TODO(env): with core-sync's per-instance environment this gets the file protocol allowed.
+    common::git()
+}
+
+fn head(directory: &Path) -> String {
+    run(directory, &["rev-parse", "HEAD"]).trim().to_string()
+}
+
+fn open(git: &Git, path: &Path) -> RepositoryLocation {
+    git.open(path).unwrap()
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => left == right,
+    }
+}
+
+fn texts(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn the_list_comes_from_files_and_matches_git() {
+    let sandbox = Sandbox::new("the_list_comes_from_files_and_matches_git");
+    let (sup, _) = superproject(&sandbox);
+    let web = sup.join("libs").join("web");
+    run(&web, &["switch", "--quiet", "-c", "feature"]);
+    sandbox.write(&web, "src/two.txt", "two\n");
+    let moved = sandbox.commit(&web, "Two");
+    // packed-refs only: the branch is read from packed-refs.
+    run(&sup.join("libs").join("api"), &["pack-refs", "--all"]);
+
+    let git = core();
+    let location = open(&git, &sup);
+    let list = git.list_submodules(&location).unwrap();
+    assert_eq!(
+        list.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+        ["libs/api", "libs/web", "tools/lint"]
+    );
+
+    let staged = run(&sup, &["ls-files", "--stage", "--", "libs/web", "libs/api", "tools/lint"]);
+    for line in staged.lines() {
+        let fields: Vec<&str> = line.split([' ', '\t']).collect();
+        let entry = list.iter().find(|entry| entry.path == fields[3]).unwrap();
+        assert_eq!(entry.recorded, fields[1]);
+    }
+
+    let api = list.iter().find(|entry| entry.path == "libs/api").unwrap();
+    assert!(api.is_initialized());
+    assert_eq!(api.head.as_deref(), Some(head(&sup.join("libs").join("api")).as_str()));
+    // `git submodule add` leaves the clone on its branch.
+    assert_eq!(api.branch.as_deref(), Some("main"));
+    assert_eq!(Some(&api.recorded), api.head.as_ref());
+    assert_eq!(api.name(), "api");
+
+    let web_entry = list.iter().find(|entry| entry.path == "libs/web").unwrap();
+    assert_eq!(web_entry.head.as_deref(), Some(moved.as_str()));
+    assert_eq!(web_entry.branch.as_deref(), Some("feature"));
+    assert_ne!(Some(&web_entry.recorded), web_entry.head.as_ref());
+
+    let lint = list.iter().find(|entry| entry.path == "tools/lint").unwrap();
+    assert!(!lint.is_initialized());
+    assert_eq!(lint.head, None);
+    assert_eq!(lint.checkout(), None);
+
+    // The initialized ones are what the "changed inside" scan reads.
+    let mut checkouts: Vec<String> =
+        git.list_submodule_checkouts(&location).unwrap().into_iter().map(|item| item.path).collect();
+    checkouts.sort();
+    assert_eq!(checkouts, ["libs/api", "libs/web"]);
+}
+
+#[test]
+fn a_branch_in_packed_refs_is_read_from_there() {
+    let sandbox = Sandbox::new("a_branch_in_packed_refs_is_read_from_there");
+    let (sup, _) = superproject(&sandbox);
+    let api = sup.join("libs").join("api");
+    run(&api, &["switch", "--quiet", "-c", "packed"]);
+    run(&api, &["pack-refs", "--all"]);
+    let git = core();
+    let list = git.list_submodules(&open(&git, &sup)).unwrap();
+    let entry = list.iter().find(|item| item.path == "libs/api").unwrap();
+    assert_eq!(entry.branch.as_deref(), Some("packed"));
+    assert_eq!(entry.head.as_deref(), Some(head(&api).as_str()));
+}
+
+#[test]
+fn compare_counts_and_lists_the_commits_between_recorded_and_checked_out() {
+    let sandbox = Sandbox::new("compare_counts_and_lists_the_commits_between_recorded_and_checked_out");
+    let (sup, _) = superproject(&sandbox);
+    let web = sup.join("libs").join("web");
+    let recorded = head(&web);
+    let mut added = Vec::new();
+    for index in 1..=3 {
+        sandbox.write(&web, &format!("src/new{index}.txt"), &format!("{index}\n"));
+        added.push(sandbox.commit(&web, &format!("New {index}")));
+    }
+    let git = core();
+    let cancel = Cancel::new();
+    let newest = added[2].clone();
+
+    let ahead = git.compare_submodule_commits(&web, &recorded, &newest, 2, &cancel).unwrap();
+    assert!(ahead.is_comparable());
+    assert_eq!((ahead.ahead, ahead.behind), (3, 0));
+    assert_eq!(
+        ahead.ahead_commits.iter().map(|commit| commit.id.clone()).collect::<Vec<_>>(),
+        [added[2].clone(), added[1].clone()]
+    );
+    assert_eq!(ahead.from.as_ref().unwrap().subject, "Add one to web");
+    assert_eq!(ahead.to.as_ref().unwrap().subject, "New 3");
+    // The new commits were made in the submodule and never pushed: no remote-tracking branch has them.
+    assert_eq!(ahead.to_on_remote, Some(false));
+
+    let back = git.compare_submodule_commits(&web, &newest, &recorded, 10, &cancel).unwrap();
+    assert_eq!((back.ahead, back.behind), (0, 3));
+    assert_eq!(back.behind_commits.len(), 3);
+    // Nothing of its own: whether a remote has it is not asked (the recorded commit's history holds it).
+    assert_eq!(back.to_on_remote, None);
+
+    // The same commit: its subject, no distance.
+    let same = git.compare_submodule_commits(&web, &recorded, &recorded, 10, &cancel).unwrap();
+    assert!(same.is_comparable());
+    assert_eq!((same.ahead, same.behind), (0, 0));
+    assert_eq!(same.to.as_ref().unwrap().subject, "Add one to web");
+    assert_eq!(same.from, same.to);
+
+    // A commit others can fetch: the recorded one checked out on top of an upstream commit.
+    run(&web, &["fetch", "--quiet", "origin"]);
+    let parent = run(&web, &["rev-parse", "origin/main~1"]).trim().to_string();
+    let pushed = git.compare_submodule_commits(&web, &parent, &recorded, 10, &cancel).unwrap();
+    assert_eq!((pushed.ahead, pushed.behind), (1, 0));
+    assert_eq!(pushed.to_on_remote, Some(true));
+
+    let counted = run(&web, &["rev-list", "--left-right", "--count", &format!("{recorded}...{newest}")]);
+    let expected: Vec<&str> = counted.trim().split('\t').collect();
+    assert_eq!(expected[0], ahead.behind.to_string());
+    assert_eq!(expected[1], ahead.ahead.to_string());
+
+    // The distance alone: (ahead, behind).
+    assert_eq!(git.count_submodule_distance(&web, &recorded, &newest, &cancel).unwrap(), Some((3, 0)));
+    assert_eq!(git.count_submodule_distance(&web, &newest, &recorded, &cancel).unwrap(), Some((0, 3)));
+    assert_eq!(
+        git.count_submodule_distance(&web, "0123456789abcdef0123456789abcdef01234567", &newest, &cancel).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn compare_names_a_commit_the_submodule_does_not_have() {
+    let sandbox = Sandbox::new("compare_names_a_commit_the_submodule_does_not_have");
+    let (sup, _) = superproject(&sandbox);
+    let web = sup.join("libs").join("web");
+    let current = head(&web);
+    let unknown = "0123456789abcdef0123456789abcdef01234567";
+    let git = core();
+    let result = git.compare_submodule_commits(&web, unknown, &current, 5, &Cancel::new()).unwrap();
+    assert!(!result.is_comparable());
+    assert!(result.from_missing);
+    assert!(!result.to_missing);
+    assert_eq!(result.from, None);
+    assert_eq!(result.to.as_ref().unwrap().id, current);
+
+    // Both missing.
+    let neither = git
+        .compare_submodule_commits(&web, unknown, "fedcba9876543210fedcba9876543210fedcba98", 5, &Cancel::new())
+        .unwrap();
+    assert!(neither.from_missing && neither.to_missing);
+}
+
+#[test]
+fn changes_inside_are_counted_up_to_the_limit() {
+    let sandbox = Sandbox::new("changes_inside_are_counted_up_to_the_limit");
+    let (sup, _) = superproject(&sandbox);
+    let api = sup.join("libs").join("api");
+    sandbox.write(&api, "src/one.txt", "edited\n");
+    sandbox.write(&api, "notes.txt", "new\n");
+    sandbox.write(&api, "build/a.txt", "a\n");
+    sandbox.write(&api, "build/b.txt", "b\n");
+    let git = core();
+    let cancel = Cancel::new();
+    let checkout = git
+        .list_submodules(&open(&git, &sup))
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.path == "libs/api")
+        .unwrap()
+        .checkout()
+        .unwrap();
+    // Each entry git status lists (the modified file, the untracked file, the untracked folder).
+    let listed = run(&api, &["status", "--porcelain=v2", "-z", "--no-renames"]);
+    let expected = listed.split('\0').filter(|record| !record.is_empty()).count();
+    assert!(expected >= 3);
+    assert_eq!(git.count_changes_inside(&checkout, 100, &cancel).unwrap(), expected);
+    assert_eq!(git.count_changes_inside(&checkout, 2, &cancel).unwrap(), 2);
+    assert!(git.has_changes_inside(&checkout, &cancel).unwrap());
+}
+
+#[test]
+fn declarations_come_from_gitmodules() {
+    let sandbox = Sandbox::new("declarations_come_from_gitmodules");
+    let (sup, _) = superproject(&sandbox);
+    run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/web.branch", "main"]);
+    let git = core();
+    let declarations = git.read_submodule_declarations(&open(&git, &sup), &Cancel::new()).unwrap();
+    assert_eq!(
+        declarations.iter().map(|item| item.path.as_str()).collect::<Vec<_>>(),
+        ["libs/web", "libs/api", "tools/lint"]
+    );
+    let web = declarations.iter().find(|item| item.path == "libs/web").unwrap();
+    assert_eq!(web.name, "libs/web");
+    assert_eq!(web.branch.as_deref(), Some("main"));
+    assert!(web.url.as_deref().unwrap().ends_with("web"));
+    assert_eq!(declarations.iter().find(|item| item.path == "libs/api").unwrap().branch, None);
+
+    // A name may hold dots; the key is after the last one.
+    let parsed = parse_declarations("submodule.v1.2.path\nlib\0submodule.v1.2.url\nhttps://example.com/lib.git\0");
+    assert_eq!(
+        parsed,
+        [SubmoduleDeclaration {
+            name: "v1.2".into(),
+            path: "lib".into(),
+            url: Some("https://example.com/lib.git".into()),
+            branch: None
+        }]
+    );
+    // A section without a path is not a submodule; keys in any case; backslashes and edge slashes in a path.
+    let parsed = parse_declarations(
+        "submodule.a.url\nx\0submodule.b.PATH\n\\libs\\b/\0submodule.b.Branch\nmain\0other.c.path\nz\0",
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(
+        (parsed[0].name.as_str(), parsed[0].path.as_str(), parsed[0].branch.as_deref()),
+        ("b", "libs/b", Some("main"))
+    );
+}
+
+#[test]
+fn a_submodule_checkout_names_its_superproject() {
+    let sandbox = Sandbox::new("a_submodule_checkout_names_its_superproject");
+    let (sup, _) = superproject(&sandbox);
+    let git = core();
+    let web = sup.join("libs").join("web");
+    let link = git.find_superproject(&web).expect("web is a submodule");
+    assert!(same_path(&sup, &link.worktree));
+    assert_eq!(link.path, "libs/web");
+    assert_eq!(link.name(), "super");
+    // Git agrees.
+    assert!(same_path(&sup, Path::new(run(&web, &["rev-parse", "--show-superproject-working-tree"]).trim())));
+
+    assert_eq!(git.find_superproject(&sup), None);
+    // A folder inside the superproject that is not a submodule, and a repository nested without being a submodule.
+    std::fs::create_dir_all(sup.join("docs")).unwrap();
+    assert_eq!(git.find_superproject(&sup.join("docs")), None);
+    let nested = sup.join("scratch");
+    std::fs::create_dir_all(&nested).unwrap();
+    run(&nested, &["init", "--quiet"]);
+    assert_eq!(git.find_superproject(&nested), None);
+}
+
+#[test]
+fn unreferenced_commits_are_counted_only_for_a_detached_checkout() {
+    let sandbox = Sandbox::new("unreferenced_commits_are_counted_only_for_a_detached_checkout");
+    let (sup, _) = superproject(&sandbox);
+    let web = sup.join("libs").join("web");
+    run(&web, &["checkout", "--quiet", "--detach"]);
+    sandbox.write(&web, "loose.txt", "loose\n");
+    sandbox.commit(&web, "On no branch");
+    let git = core();
+    let cancel = Cancel::new();
+    let location = open(&git, &sup);
+    let find =
+        |git: &Git| git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "libs/web").unwrap();
+    let detached = find(&git);
+    assert_eq!(detached.branch, None);
+    assert_eq!(git.count_unreferenced_commits(&detached, &cancel).unwrap(), 1);
+    run(&web, &["switch", "--quiet", "-c", "keep"]);
+    let on_branch = find(&git);
+    assert_eq!(git.count_unreferenced_commits(&on_branch, &cancel).unwrap(), 0);
+    // An uninitialized submodule has nothing to count.
+    let lint = git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "tools/lint").unwrap();
+    assert_eq!(git.count_unreferenced_commits(&lint, &cancel).unwrap(), 0);
+}
+
+#[test]
+fn a_submodule_path_stays_inside_the_checkout() {
+    assert!(submodule_path("C:/elsewhere").is_err());
+    assert!(submodule_path("../outside").is_err());
+    assert_eq!(submodule_path(" /libs\\a/ ").unwrap(), "libs/a");
+}
+
+#[test]
+fn a_cancelled_read_stops_before_git_starts() {
+    let sandbox = Sandbox::new("a_cancelled_read_stops_before_git_starts");
+    let (sup, _) = superproject(&sandbox);
+    let git = core();
+    let location = open(&git, &sup);
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let error = git.read_submodule_declarations(&location, &cancel).unwrap_err();
+    assert!(sgd_core::is_cancelled(&error));
+    let web = sup.join("libs").join("web");
+    let error = git.compare_submodule_commits(&web, &head(&web), &head(&web), 1, &cancel).unwrap_err();
+    assert!(sgd_core::is_cancelled(&error));
+}
+
+// ---------------------------------------------------------------------------------------------------- the writes
+
+#[test]
+#[ignore = "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)"]
+fn initialize_clones_and_checks_out_the_recorded_commit() {
+    let _ = NEEDS_ENVIRONMENT;
+    let sandbox = Sandbox::new("initialize_clones_and_checks_out_the_recorded_commit");
+    let (sup, _) = superproject(&sandbox);
+    let git = core();
+    let location = open(&git, &sup);
+    // TODO(progress): the C# test also collects the progress reports.
+    git.initialize_submodules(&location, &texts(&["tools/lint"]), &Cancel::new()).unwrap();
+
+    let lint = git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "tools/lint").unwrap();
+    assert!(lint.is_initialized());
+    assert_eq!(lint.head.as_ref(), Some(&lint.recorded));
+    assert_eq!(lint.recorded, head(&sup.join("tools").join("lint")));
+    assert!(
+        run(&sup, &["config", "--name-only", "--get-regexp", "^submodule\\."]).contains("submodule.tools/lint.url")
+    );
+    assert!(git.status(&location).unwrap().changes.is_empty());
+
+    assert!(git.initialize_submodules(&location, &[], &Cancel::new()).is_err());
+}
+
+#[test]
+#[ignore = "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)"]
+fn check_out_recorded_and_latest_move_the_submodule_as_git_does() {
+    let sandbox = Sandbox::new("check_out_recorded_and_latest_move_the_submodule_as_git_does");
+    let (sup, upstreams) = superproject(&sandbox);
+    let web = sup.join("libs").join("web");
+    let recorded = head(&web);
+    // A local commit in the submodule moves it away from the recorded commit.
+    sandbox.write(&web, "local.txt", "local\n");
+    sandbox.commit(&web, "Local");
+    // The upstream moves on.
+    let upstream = upstreams.join("web");
+    sandbox.write(&upstream, "src/three.txt", "three\n");
+    let latest = sandbox.commit(&upstream, "Three upstream");
+
+    let git = core();
+    let cancel = Cancel::new();
+    let location = open(&git, &sup);
+    git.check_out_recorded_submodules(&location, &texts(&["libs/web"]), &cancel).unwrap();
+    assert_eq!(head(&web), recorded);
+    assert!(git.status(&location).unwrap().changes.is_empty());
+
+    git.check_out_latest_submodule(&location, "libs/web", &cancel).unwrap();
+    assert_eq!(head(&web), latest);
+    let changes = git.status(&location).unwrap().changes;
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].path == "libs/web" && changes[0].is_submodule && changes[0].worktree_code == 'M');
+
+    // Every initialized submodule back to its recorded commit (an empty list means all of them).
+    git.check_out_recorded_submodules(&location, &[], &cancel).unwrap();
+    assert_eq!(head(&web), recorded);
+    let lint = git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "tools/lint").unwrap();
+    assert!(!lint.is_initialized());
+}
+
+#[test]
+fn sync_copies_the_url_from_gitmodules() {
+    let sandbox = Sandbox::new("sync_copies_the_url_from_gitmodules");
+    let (sup, upstreams) = superproject(&sandbox);
+    let moved = upstreams.join("web-moved");
+    std::fs::rename(upstreams.join("web"), &moved).unwrap();
+    let moved_text = moved.to_str().unwrap();
+    run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/web.url", moved_text]);
+    let git = core();
+    let location = open(&git, &sup);
+    git.sync_submodule_url(&location, "libs/web").unwrap();
+    assert_eq!(run(&sup, &["config", "submodule.libs/web.url"]).trim(), moved_text);
+    assert_eq!(run(&sup.join("libs").join("web"), &["config", "remote.origin.url"]).trim(), moved_text);
+}
+
+#[test]
+#[ignore = "needs core-sync's per-instance environment (protocol.file.allow=always for the library's own Git)"]
+fn add_and_remove_leave_what_git_leaves() {
+    let sandbox = Sandbox::new("add_and_remove_leave_what_git_leaves");
+    let (sup, _) = superproject(&sandbox);
+    let extra = sandbox.init("upstreams/extra");
+    sandbox.write(&extra, "README.md", "extra\n");
+    let tip = sandbox.commit(&extra, "Start extra");
+    run(&extra, &["branch", "stable"]);
+    let git = core();
+    let cancel = Cancel::new();
+    let location = open(&git, &sup);
+
+    git.add_submodule(&location, extra.to_str().unwrap(), "libs\\extra", Some("stable"), &cancel).unwrap();
+    assert_eq!(head(&sup.join("libs").join("extra")), tip);
+    assert!(run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/extra.url"]).trim().ends_with("extra"));
+    assert_eq!(run(&sup, &["config", "--file", ".gitmodules", "submodule.libs/extra.branch"]).trim(), "stable");
+    let mut staged: Vec<String> = run(&sup, &["diff", "--cached", "--name-only"]).lines().map(str::to_string).collect();
+    staged.sort();
+    assert_eq!(staged, [".gitmodules", "libs/extra"]);
+    assert!(
+        git.list_submodules(&location)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.path == "libs/extra" && entry.is_initialized())
+    );
+
+    git.remove_submodule(&location, "libs/web").unwrap();
+    let web = sup.join("libs").join("web");
+    assert!(!(web.is_dir() && std::fs::read_dir(&web).unwrap().next().is_some()));
+    assert_eq!(run(&sup, &["ls-files", "--", "libs/web"]).trim(), "");
+    assert!(!run(&sup, &["show", ":.gitmodules"]).contains("libs/web"));
+    assert!(git.list_submodules(&location).unwrap().iter().all(|entry| entry.path != "libs/web"));
+    // Git keeps the submodule's own repository, so its commits are not lost.
+    assert!(sup.join(".git").join("modules").join("libs").join("web").is_dir());
+
+    assert!(git.add_submodule(&location, extra.to_str().unwrap(), "../outside", None, &cancel).is_err());
+    assert!(git.add_submodule(&location, "  ", "libs/blank", None, &cancel).is_err());
+}

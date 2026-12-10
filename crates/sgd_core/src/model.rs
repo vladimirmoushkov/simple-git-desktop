@@ -320,3 +320,106 @@ pub struct RepositoryInventory {
     pub remotes: std::sync::Arc<Vec<String>>,
     pub stamp: RepositoryStamp,
 }
+
+/// An initialized submodule of a checkout: its path in the superproject (with '/'), its folder, its own Git
+/// directory, and a stamp of the files a commit, a stage or a branch switch inside it changes (its index, HEAD and
+/// references). Edits to its working files do not change the stamp. C#: `SubmoduleCheckout`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmoduleCheckout {
+    pub path: String,
+    pub directory: PathBuf,
+    pub git_directory: PathBuf,
+    pub stamp: String,
+}
+
+/// A submodule of a checkout as its index records it (a gitlink), and what its own checkout holds, read from files.
+/// `recorded` is the commit the superproject's index records; `git_directory` is `None` while it is not initialized
+/// (its folder has no `.git`); `head` is the commit its HEAD names and `branch` its branch (`None` when detached),
+/// both `None` when HEAD cannot be read from files (an unborn branch, the reftable format); `stamp` is
+/// `SubmoduleCheckout::stamp`. C#: `SubmoduleEntry`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmoduleEntry {
+    pub path: String,
+    pub recorded: String,
+    pub directory: PathBuf,
+    pub git_directory: Option<PathBuf>,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub stamp: Option<String>,
+}
+
+impl SubmoduleEntry {
+    pub fn is_initialized(&self) -> bool {
+        self.git_directory.is_some()
+    }
+
+    /// The folder name ("lint" for "tools/lint").
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    /// The submodule's checkout, for the status read inside it; `None` while it is not initialized.
+    pub fn checkout(&self) -> Option<SubmoduleCheckout> {
+        self.git_directory.as_ref().map(|git_directory| SubmoduleCheckout {
+            path: self.path.clone(),
+            directory: self.directory.clone(),
+            git_directory: git_directory.clone(),
+            stamp: self.stamp.clone().unwrap_or_default(),
+        })
+    }
+}
+
+/// A submodule as `.gitmodules` declares it: its name, path, URL and the branch `--remote` follows (`None`: the
+/// remote's HEAD). C#: `SubmoduleDeclaration`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmoduleDeclaration {
+    pub name: String,
+    pub path: String,
+    pub url: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// Two commits of a submodule compared: `from` (what the superproject records) and `to` (what is checked out, or
+/// staged), each `None` when that commit is not in the submodule's repository (`from_missing`, `to_missing`: not
+/// fetched there). `ahead` counts the commits only `to` has, `behind` those only `from` has, with up to the requested
+/// number of each, newest first. `to_on_remote`: some remote-tracking branch of the submodule contains `to` (`None`
+/// when not read). C#: `SubmoduleCommits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmoduleCommits {
+    pub from: Option<Commit>,
+    pub to: Option<Commit>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub ahead_commits: Vec<Commit>,
+    pub behind_commits: Vec<Commit>,
+    pub from_missing: bool,
+    pub to_missing: bool,
+    pub to_on_remote: Option<bool>,
+}
+
+impl SubmoduleCommits {
+    pub fn is_comparable(&self) -> bool {
+        !self.from_missing && !self.to_missing
+    }
+}
+
+/// Where a checkout sits inside a superproject: the superproject's working tree and the submodule's path in it
+/// ('/'). C#: `SuperprojectLink`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperprojectLink {
+    pub worktree: PathBuf,
+    pub path: String,
+}
+
+impl SuperprojectLink {
+    /// The superproject's folder name (its whole path when that has none).
+    pub fn name(&self) -> String {
+        let text = self.worktree.to_string_lossy();
+        let separators = ['\\', '/'];
+        let trimmed = text.trim_end_matches(separators);
+        match trimmed.rsplit(separators).next() {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => text.into_owned(),
+        }
+    }
+}

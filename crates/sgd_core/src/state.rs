@@ -61,6 +61,8 @@ pub(crate) struct State {
     holders: Mutex<HashMap<String, String>>,
     pub(crate) unpushed: Mutex<HashMap<String, UnpushedEntry>>,
     pub(crate) authors: Mutex<HashMap<String, (i64, i64, ConfiguredAuthor)>>,
+    /// The gitlinks of the last indexes read (`GitRepository.Submodules.cs`).
+    pub(crate) gitlinks: crate::submodules::GitlinkCache,
 }
 
 impl std::fmt::Debug for State {

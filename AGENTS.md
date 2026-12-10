@@ -269,7 +269,7 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - **0.34.2** (2026-12-09, tag on `7cd826f`): the brand kit's split-and-merge icon everywhere (`design/icon/README.md`
   says how each file is made), and selector rows that keep their height when their actions appear. The first
   release whose smoke test passed on all three systems, the Mac start included.
-- **0.34.3** (2026-12-09, the latest release): the app icon across the title and status rows opens the GitHub page
+- **0.34.3** (published 2026-12-10, tag on `136b4bd`, the latest release): the app icon across the title and status rows opens the GitHub page
   (`workspace.openProjectPage`; hidden on macOS, where the traffic lights take that corner), and the folder and
   terminal buttons moved to the end of the sidebar column. The status row is two parts at the sidebar seam: the
   path, a notice and those buttons on the left; busy and errors on the right, over the comparison. Also fixes F5
@@ -281,6 +281,10 @@ project and the tools that drive it, and in the one-time settings import. Do not
   budget). Expect more of the same kind; fix them the same way (see "Tests"). But read the failure's numbers before
   calling it timing: the F5 viewport check failed again after a longer wait, and was a real race in the product
   (offset 300, then 0 for good), now reproduced deterministically by the Changes self-check.
+- **Open (macOS):** in 0.34.3's release smoke test the Changes self-check once found the file context menu not
+  open 10 s after a headless right-click on a selected row (selection and label right, the menu's items never
+  bound); the rerun passed, as did CI's Mac job on the same commit. Not yet understood; if it recurs, start from
+  `RightClick` in `ChangesSelfCheck` and the list's `ContextFlyout` opening on macOS.
 - **Memory:** 0.34.1 on Windows uses about 300 MB private memory (GitHub Desktop 3.7.1: about 270 MB over four
   processes). Reduce it only where that costs no speed: measure the start, the first History row, opening a diff,
   a refresh and dialog openings before and after, on a generated fixture, and drop changes that slow them.

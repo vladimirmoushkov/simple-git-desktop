@@ -560,6 +560,23 @@ impl DiffView {
     }
 
     pub(super) fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let started = std::time::Instant::now();
+        self.paint_core(bounds, window, cx);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if ms > 8.0 {
+            if sgd_trace::enabled() {
+                sgd_trace::write("slow-paint", serde_json::json!({ "ms": (ms * 10.0).round() / 10.0, "offset_y": self.offset_y, "cached_lines": self.lines.len() }));
+            }
+            if std::env::var_os("SGD_DIFF_PAINT_LOG").is_some() {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open("diff_paint.log") {
+                    let _ = writeln!(file, "paint {ms:.1} ms at offset {} (cached lines {})", self.offset_y, self.lines.len());
+                }
+            }
+        }
+    }
+
+    fn paint_core(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_metrics(cx);
         let palette = *Palette::get(cx);
         if self.cached_dark != Some(palette.is_dark) {

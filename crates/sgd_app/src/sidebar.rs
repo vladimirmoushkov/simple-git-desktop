@@ -25,7 +25,10 @@ fn grow(mut element: Div, factor: f32) -> Div {
 impl Workspace {
     pub(crate) fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let pane = self.comparison.clone();
+        let pane = match self.tab {
+            Tab::Changes => self.changes_comparison.clone(),
+            Tab::History => self.history_comparison.clone(),
+        };
         div()
             .flex_1()
             .min_h(px(0.))

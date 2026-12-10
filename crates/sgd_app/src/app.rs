@@ -4,12 +4,41 @@
 
 use std::path::PathBuf;
 
-use gpui::{App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowAppearance, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext as _, Bounds, Font, Pixels, TaskExt as _, TitlebarOptions, WindowAppearance, WindowBounds,
+    WindowOptions, font, px, size,
+};
 use gpui_platform::application;
+use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
 
 use crate::assets::{self, Assets};
 use crate::palette::Palette;
 use crate::workspace::Workspace;
+
+/// Fonts and sizes for Zed's `ui` components (their typography asks the theme for them); the shell itself does not
+/// use `ui`, but a pane or later work that does would panic without this.
+struct AppFonts {
+    ui: Font,
+    buffer: Font,
+}
+
+impl ThemeSettingsProvider for AppFonts {
+    fn ui_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
+        &self.ui
+    }
+    fn buffer_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
+        &self.buffer
+    }
+    fn ui_font_size(&self, _cx: &App) -> Pixels {
+        px(13.)
+    }
+    fn buffer_font_size(&self, _cx: &App) -> Pixels {
+        px(12.)
+    }
+    fn ui_density(&self, _cx: &App) -> UiDensity {
+        UiDensity::Default
+    }
+}
 
 const MIN_SIZE: (f32, f32) = (1040., 608.);
 
@@ -40,6 +69,11 @@ pub fn run() {
     application().with_assets(Assets).run(move |cx: &mut App| {
         crate::bench::init(cx);
         assets::register_fonts(cx);
+        theme::init(LoadThemes::JustBase, cx);
+        theme::set_theme_settings_provider(
+            Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
+            cx,
+        );
         cx.set_global(palette_for(cx));
         crate::text_input::bind_keys(cx);
         crate::selector::bind_keys(cx);

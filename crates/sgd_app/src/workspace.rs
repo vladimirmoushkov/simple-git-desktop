@@ -149,7 +149,10 @@ pub struct Workspace {
     pub(crate) search: Entity<TextInput>,
     pub(crate) file_filter: Entity<TextInput>,
 
-    pub(crate) comparison: Option<Entity<ComparisonPane>>,
+    /// One pane per tab, like the C# window's `ChangesComparison` and `HistoryComparison`: each keeps its document
+    /// while the other tab is shown, so switching back draws it in the same frame.
+    pub(crate) changes_comparison: Option<Entity<ComparisonPane>>,
+    pub(crate) history_comparison: Option<Entity<ComparisonPane>>,
     pub(crate) flyout: Option<Flyout>,
     pub(crate) sync_menu: bool,
     last_dismiss: Option<(FlyoutKind, Instant)>,
@@ -168,6 +171,8 @@ pub struct Workspace {
     secondary_busy: bool,
     refresh_track: Option<RefreshTrack>,
     milestones: Milestones,
+    /// Events of the frame being rendered; the root's painted marker sends them after the frame is presented.
+    frame_events: Rc<std::cell::RefCell<Vec<ShellEvent>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -238,7 +243,8 @@ impl Workspace {
             files_busy: false,
             search,
             file_filter,
-            comparison: None,
+            changes_comparison: None,
+            history_comparison: None,
             flyout: None,
             sync_menu: false,
             last_dismiss: None,
@@ -255,6 +261,7 @@ impl Workspace {
             secondary_busy: false,
             refresh_track: None,
             milestones: Milestones::default(),
+            frame_events: Rc::default(),
             _subscriptions: subscriptions,
         };
         match repository {
@@ -309,9 +316,14 @@ impl Workspace {
 
     fn apply_opened(&mut self, opened: Opened, cx: &mut Context<Self>) {
         let Opened { git, location, status } = opened;
-        if self.comparison.is_none() {
+        if self.changes_comparison.is_none() {
             let pane_git = git.clone();
-            self.comparison = Some(cx.new(|cx| ComparisonPane::new(pane_git, cx)));
+            self.changes_comparison = Some(cx.new(|cx| ComparisonPane::new(pane_git, cx)));
+            let pane_git = git.clone();
+            self.history_comparison = Some(cx.new(|cx| ComparisonPane::new(pane_git, cx)));
+        } else {
+            // A different checkout: nothing of the old one stays on screen.
+            self.clear_comparison(cx);
         }
         self.git = Some(git);
         self.location = Some(location.clone());
@@ -539,9 +551,7 @@ impl Workspace {
         self.staged = Rc::new(staged);
         self.selection = next;
         self.loaded = true;
-        if self.tab == Tab::Changes {
-            self.show_selection(cx);
-        }
+        self.show_selection(cx);
         cx.notify();
     }
 
@@ -553,7 +563,7 @@ impl Workspace {
 
     /// Shows the selected change in the comparison, or its empty state.
     fn show_selection(&mut self, cx: &mut Context<Self>) {
-        let (Some(pane), Some(location)) = (self.comparison.clone(), self.location.clone()) else { return };
+        let (Some(pane), Some(location)) = (self.changes_comparison.clone(), self.location.clone()) else { return };
         let request = self.selected_row().and_then(|row| row.request(&location));
         pane.update(cx, |pane, cx| match request {
             Some(request) => pane.show(location, request, cx),
@@ -604,17 +614,14 @@ impl Workspace {
         }
         self.tab = tab;
         self.milestones.tab_shown = Some(tab);
-        match tab {
-            Tab::Changes => self.show_selection(cx),
-            Tab::History => {
-                if !self.history_loaded && !self.history_busy {
-                    self.read_page(0, false, cx);
-                } else {
-                    // Rows and files that are already read are drawn with the tab.
-                    self.milestones.history_rows = !self.commit_view.is_empty();
-                    self.milestones.history_files = !self.file_view.is_empty();
-                    self.show_history_file(cx);
-                }
+        // Each tab's pane keeps its document, so a switch shows the retained diff without a new request.
+        if tab == Tab::History {
+            if !self.history_loaded && !self.history_busy {
+                self.read_page(0, false, cx);
+            } else {
+                // Rows and files that are already read are drawn with the tab.
+                self.milestones.history_rows = !self.commit_view.is_empty();
+                self.milestones.history_files = !self.file_view.is_empty();
             }
         }
         cx.notify();
@@ -692,7 +699,7 @@ impl Workspace {
             if let Some(first) = self.commits.first() {
                 let id = first.commit.id.clone();
                 self.select_commit_id(id, false, cx);
-            } else if self.tab == Tab::History {
+            } else {
                 self.clear_comparison(cx);
             }
         } else if let Some(id) = self.selected_commit.clone() {
@@ -709,7 +716,7 @@ impl Workspace {
     }
 
     fn clear_comparison(&mut self, cx: &mut Context<Self>) {
-        if let Some(pane) = self.comparison.clone() {
+        if let Some(pane) = self.history_comparison.clone() {
             pane.update(cx, |pane, cx| pane.clear(cx));
         }
     }
@@ -742,9 +749,7 @@ impl Workspace {
         });
         if !shown && self.selected_file.is_some() {
             self.selected_file = None;
-            if self.tab == Tab::History {
-                self.clear_comparison(cx);
-            }
+            self.clear_comparison(cx);
         }
         cx.notify();
     }
@@ -796,9 +801,7 @@ impl Workspace {
                         if !keep {
                             this.selected_file = this.file_view.first().and_then(|&i| this.commit_files.get(i)).map(|r| r.path.clone());
                         }
-                        if this.tab == Tab::History {
-                            this.show_history_file(cx);
-                        }
+                        this.show_history_file(cx);
                     }
                     Err(error) => this.error = Some(format!("Could not read the commit's files: {error:#}").into()),
                 }
@@ -820,7 +823,7 @@ impl Workspace {
     }
 
     fn show_history_file(&mut self, cx: &mut Context<Self>) {
-        let (Some(pane), Some(location)) = (self.comparison.clone(), self.location.clone()) else { return };
+        let (Some(pane), Some(location)) = (self.history_comparison.clone(), self.location.clone()) else { return };
         let request = match (&self.selected_commit, &self.selected_file) {
             (Some(commit), Some(path)) => {
                 let parent = self.commits.iter().find(|row| row.commit.id == *commit).and_then(|row| row.commit.parents.first().cloned());
@@ -1075,9 +1078,10 @@ impl Workspace {
         }
     }
 
-    /// Schedules the events of the milestones whose content is in the frame being rendered: they are sent when the
-    /// current app update ends, which on Windows is right after that frame's `Present`.
-    fn schedule_milestones(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Collects the events of the milestones whose content is in the frame being rendered. They are sent by
+    /// `frame_marker`, which paints last: it defers them to the end of the app update, which on Windows is right
+    /// after that frame's `Present`.
+    fn collect_milestones(&mut self) {
         let mut events = Vec::new();
         if std::mem::take(&mut self.milestones.usable) {
             events.push(ShellEvent::Usable);
@@ -1096,21 +1100,47 @@ impl Workspace {
         if std::mem::take(&mut self.milestones.refreshed) {
             events.push(ShellEvent::Refreshed { changed: true });
         }
-        if !events.is_empty() {
-            cx.defer_in(window, move |_, _, cx| {
-                for event in events {
-                    cx.emit(event);
+        self.frame_events.borrow_mut().extend(events);
+    }
+
+    /// An invisible element painted after everything else: when events are waiting, the frame that draws them is
+    /// being painted now.
+    fn frame_marker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let events = self.frame_events.clone();
+        let this = cx.weak_entity();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, _, cx| {
+                let due: Vec<ShellEvent> = std::mem::take(&mut *events.borrow_mut());
+                if due.is_empty() {
+                    return;
                 }
-            });
-        }
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    this.update(cx, |_, cx| {
+                        for event in due {
+                            cx.emit(event);
+                        }
+                    })
+                    .ok();
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 
     // ---------------------------------------------------------------------------------------------------------
     // For the bench (read-only)
 
-    /// The one comparison pane; the Changes and History tabs share it, as in the C# window.
-    pub fn comparison(&self) -> Option<&Entity<ComparisonPane>> {
-        self.comparison.as_ref()
+    /// The Changes tab's comparison pane (created once the repository is found).
+    pub fn changes_comparison(&self) -> Option<&Entity<ComparisonPane>> {
+        self.changes_comparison.as_ref()
+    }
+
+    /// The History tab's comparison pane.
+    pub fn history_comparison(&self) -> Option<&Entity<ComparisonPane>> {
+        self.history_comparison.as_ref()
     }
 
     pub fn current_tab(&self) -> Tab {
@@ -1159,7 +1189,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         UiBounds::of(cx).clear();
-        self.schedule_milestones(window, cx);
+        self.collect_milestones();
         let palette = *Palette::get(cx);
         div()
             .id("workspace")
@@ -1182,5 +1212,6 @@ impl Render for Workspace {
             .child(self.render_chrome(window, cx))
             .child(self.render_body(window, cx))
             .child(self.render_app_icon(&palette))
+            .child(self.frame_marker(cx))
     }
 }

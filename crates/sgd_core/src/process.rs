@@ -91,6 +91,14 @@ pub(crate) struct RunOptions {
     pub output_limit: Option<usize>,
     /// A long-lived helper: standard input is a pipe and diagnostics are dropped (C#: `StartHelper`).
     pub helper: bool,
+    /// Standard input for the command (C#: `standardInput`, UTF-8 text there). Written, then closed.
+    pub input: Option<Vec<u8>>,
+    /// A write: Git may take optional locks (C#: `readOnly: false`; reads set `GIT_OPTIONAL_LOCKS=0`).
+    pub write: bool,
+    /// Variables for this one command, over the process environment (C#: `commandEnvironment`).
+    pub environment: Vec<(String, String)>,
+    /// Git's index for this command (C#: `indexFile`, `GIT_INDEX_FILE`).
+    pub index_file: Option<PathBuf>,
 }
 
 /// The real Git binary behind Git for Windows' `cmd\git.exe` wrapper and its Unix tools directory.
@@ -128,6 +136,15 @@ impl GitProcess {
 
     pub fn run_owned(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<GitResult> {
         let mut child = self.start(directory, args, options)?;
+        let writer = options.input.clone().and_then(|input| {
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    // Git may exit before it reads everything (an error): that is not a failure of the write.
+                    let _ = stdin.write_all(&input);
+                })
+            })
+        });
         let mut stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
         let limit = options.output_limit.unwrap_or(OUTPUT_LIMIT);
@@ -135,6 +152,9 @@ impl GitProcess {
         let (out, truncated) = read_limited(&mut stdout, limit);
         let (err, _) = error_reader.join().unwrap_or_default();
         let status = child.wait()?;
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
         let exit_code = status.code().unwrap_or(-1);
         if truncated {
             return Err(git_error("Git returned more data than this view can display.", exit_code));
@@ -157,7 +177,7 @@ impl GitProcess {
         let mut command = Command::new(local.map(|l| &l.executable).unwrap_or(&self.executable));
         command.current_dir(directory);
         command
-            .stdin(if options.helper { Stdio::piped() } else { Stdio::null() })
+            .stdin(if options.helper || options.input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(if options.helper { Stdio::null() } else { Stdio::piped() });
         #[cfg(windows)]
@@ -171,6 +191,9 @@ impl GitProcess {
         }
         command.args(args);
 
+        for (key, value) in &options.environment {
+            command.env(key, value);
+        }
         if let Some(client) = local {
             apply_wrapper_environment(&mut command, client);
         }
@@ -186,9 +209,14 @@ impl GitProcess {
         ] {
             command.env_remove(variable);
         }
+        if let Some(index_file) = &options.index_file {
+            command.env("GIT_INDEX_FILE", index_file);
+        }
         command.env("LC_ALL", "C");
         command.env("GIT_TERMINAL_PROMPT", "0");
-        command.env("GIT_OPTIONAL_LOCKS", "0");
+        if !options.write {
+            command.env("GIT_OPTIONAL_LOCKS", "0");
+        }
         command.env("GCM_INTERACTIVE", "0");
         for (key, _) in std::env::vars_os() {
             let upper = key.to_string_lossy().to_ascii_uppercase();

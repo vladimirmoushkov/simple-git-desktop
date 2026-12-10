@@ -10,21 +10,38 @@
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
 mod cancel;
+mod conflicts;
 mod helper;
 mod index;
+mod inventory;
+pub mod layout;
+pub mod locations;
 mod model;
 mod native;
 mod native_patch;
+pub mod operations;
 mod parse;
 mod patchformat;
 mod process;
+mod repository;
+mod revisions;
+mod settings;
+mod stamp;
 mod startup;
+mod state;
+mod unpushed;
+
+#[cfg(test)]
+mod route_selector_tests;
 
 pub use cancel::{Cancel, Cancelled, Linked, Registration, is_cancelled};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use process::GitError;
+pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
+pub use settings::looks_like_commit_id;
 pub use startup::{StartupRead, StartupResult, start_read};
+pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;
 use parse::*;
@@ -47,6 +64,9 @@ struct Inner {
     native: native::Native,
     helpers: helper::HelperPool,
     routes_used: std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>,
+    /// Write locks and the caches of the write side (`state.rs`).
+    state: state::State,
+    locations: OnceLock<locations::GitLocationResolver>,
 }
 
 /// "git version 2.46.2.windows.1" gives (2, 46, 2).
@@ -90,6 +110,8 @@ impl Git {
                 native: native::Native::new(),
                 helpers: helper::HelperPool::new(),
                 routes_used: Default::default(),
+                state: Default::default(),
+                locations: OnceLock::new(),
             }),
         }
     }
@@ -144,6 +166,22 @@ impl Git {
     /// Diff-tree helpers started so far (the dump example and the benchmarks).
     pub fn helpers_started(&self) -> usize {
         self.inner.helpers.started()
+    }
+
+    /// Where this Git reads its configuration (the answer of `git var -l`; see `locations`). The resolver starts its
+    /// background confirmation on the first `current()` or `confirmed()` call.
+    pub fn locations(&self) -> &locations::GitLocationResolver {
+        self.inner.locations.get_or_init(|| {
+            let process = GitProcess::new(self.executable.as_ref().clone());
+            locations::GitLocationResolver::new(
+                self.executable.as_ref().clone(),
+                Default::default(),
+                move |directory, args| {
+                    let result = process.run(directory, args, &RunOptions::default()).ok()?;
+                    (result.exit_code == 0).then_some(result.output)
+                },
+            )
+        })
     }
 
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {

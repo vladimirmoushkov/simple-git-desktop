@@ -53,11 +53,13 @@ anything that runs Git lives in `sgd_core`. `sgd_workspace` never imports `ui`, 
 
 ## Tests
 
-- `sgd_core`: integration tests in `crates/sgd_core/tests/`, against real Git in temporary repositories
-  (`tests/common/sandbox.rs`, port of `tests/SimpleGit.Core.Tests/Sandbox.cs`). Tests run in parallel threads of one
-  process: **never** call `std::env::set_var`. Give the environment (private `GIT_CONFIG_GLOBAL`,
-  `GIT_CONFIG_NOSYSTEM=1`, `HOME`) to the `Git` instance (`Git::with_environment`) and to the sandbox's own `git`
-  commands.
+- `sgd_core`: integration tests in `crates/sgd_core/tests/<topic>.rs` (one binary per file, `mod common;`), against
+  real Git in temporary repositories. `tests/common/mod.rs` is the port of Core.Tests' `Sandbox.cs`: `common::git()`
+  gives a `Git` for the test executable (`SIMPLE_GIT_DESKTOP_TEST_GIT` or `Git::find`), `Sandbox::new("test_name")`
+  a folder deleted on drop with `init`, `write`, `commit`, and `common::run` / `run_with` / `run_input` run the
+  test's Git. The harness sets a private `HOME` once per binary, before any test starts Git, as the C# module
+  initializer does. Tests run in parallel threads of one process: nowhere else may a test call
+  `std::env::set_var`; give per-command variables to `run_with`.
 - `sgd_workspace`: unit tests for pure code; entity tests with `gpui::TestAppContext` (`gpui` with
   `features = ["test-support"]` in `[dev-dependencies]`).
 - Port the C# tests that cover what you port, keeping their names in snake_case, and say which ones you left out.
@@ -69,7 +71,7 @@ anything that runs Git lives in `sgd_core`. `sgd_workspace` never imports `ui`, 
 cargo build -p <crate> --profile dev-opt        # day to day; --release for benches only
 cargo test -p <crate> --profile dev-opt
 cargo clippy -p <crate> --all-targets --profile dev-opt -- -D warnings
-cargo fmt --all --check
+cargo fmt --all --check                         # rustfmt.toml: 120 columns
 ```
 
 A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one heavy build or test run at a time.

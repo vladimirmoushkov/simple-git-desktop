@@ -43,7 +43,12 @@ mod transport;
 mod unpushed;
 
 #[cfg(test)]
+mod index_tests;
+#[cfg(test)]
 mod route_selector_tests;
+/// Lets the unit tests share the integration tests' harness, which names this crate `sgd_core`.
+#[cfg(test)]
+extern crate self as sgd_core;
 
 pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
@@ -195,6 +200,11 @@ impl Git {
     /// A variable as Git will see it: this instance's environment first, then the process's (C#: `Variable`).
     pub(crate) fn variable(&self, key: &str) -> Option<String> {
         self.inner.process.variable(key)
+    }
+
+    /// Helper processes still running in this process, across every instance (tests; C#: `HelperRegistry.Count`).
+    pub fn helpers_running() -> usize {
+        helper::RUNNING.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// libgit2 handles this instance opened (tests; C#: `NativeHandlesOpened`).

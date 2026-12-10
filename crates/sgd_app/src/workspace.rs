@@ -119,6 +119,8 @@ pub struct Flyout {
 
 pub struct Workspace {
     pub(crate) git: Option<Git>,
+    /// The start-up read, until the first open takes it.
+    startup: Option<sgd_core::StartupRead>,
     pub(crate) location: Option<RepositoryLocation>,
     pub(crate) status: RepositoryStatus,
     pub(crate) worktrees: Vec<Worktree>,
@@ -192,7 +194,14 @@ struct Opened {
 }
 
 impl Workspace {
-    pub fn new(repository: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `startup`: the read `app::run` started for `repository` before the window (C#: `StartupRead`); the first open
+    /// takes its result instead of reading again.
+    pub fn new(
+        repository: Option<PathBuf>,
+        startup: Option<sgd_core::StartupRead>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| TextInput::new("Search commits by ID or message", cx));
         let file_filter = cx.new(|cx| TextInput::new("Filter changed files", cx));
         let subscriptions = vec![
@@ -216,6 +225,7 @@ impl Workspace {
         cx.set_global(UiBounds::default());
         let mut this = Workspace {
             git: None,
+            startup,
             location: None,
             status: RepositoryStatus::default(),
             worktrees: Vec::new(),
@@ -281,6 +291,7 @@ impl Workspace {
         self.error = None;
         self.message = None;
         let known_git = self.git.clone();
+        let startup = self.startup.take();
         // The latest request wins: whatever the previous checkout still had in flight is dropped.
         self.refresh_task = Task::ready(());
         self.secondary_task = Task::ready(());
@@ -290,6 +301,10 @@ impl Workspace {
         self.open_task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
+                    if let Some(result) = startup.and_then(|read| read.wait()) {
+                        let read = result?;
+                        return anyhow::Ok(Opened { git: read.git, location: read.location, status: read.status });
+                    }
                     let git = match known_git {
                         Some(git) => git,
                         None => Git::find()?,

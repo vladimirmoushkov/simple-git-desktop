@@ -66,6 +66,8 @@ fn window_size() -> (f32, f32) {
 /// Starts the app. `repository` is the checkout to open (the first command-line argument).
 pub fn run() {
     let repository = std::env::args_os().nth(1).map(PathBuf::from);
+    // The first status read starts before GPUI and the window (C#: `StartupRead`).
+    let startup = repository.clone().map(sgd_core::start_read);
     application().with_assets(Assets).run(move |cx: &mut App| {
         crate::bench::init(cx);
         assets::register_fonts(cx);
@@ -98,7 +100,7 @@ pub fn run() {
                     window.refresh();
                 })
                 .detach();
-            let workspace = cx.new(|cx| Workspace::new(repository, window, cx));
+            let workspace = cx.new(|cx| Workspace::new(repository, startup, window, cx));
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {
                 log_events(&workspace, std::path::PathBuf::from(log), cx);
             }

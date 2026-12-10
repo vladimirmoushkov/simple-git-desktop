@@ -9,9 +9,12 @@
 //! a small checkout, the first History commits, the commit's file list), under the same conditions, and falls back
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
+mod index;
 mod model;
 mod native;
+mod native_patch;
 mod parse;
+mod patchformat;
 mod process;
 mod startup;
 
@@ -101,7 +104,7 @@ impl Git {
         self.inner.routes_used.lock().unwrap().get(read).copied()
     }
 
-    fn used(&self, read: &'static str, native: bool) {
+    pub(crate) fn used(&self, read: &'static str, native: bool) {
         self.inner.routes_used.lock().unwrap().insert(read, if native { "native" } else { "command" });
     }
 
@@ -342,10 +345,26 @@ impl Git {
     }
 
     /// The patch for one file, complete (no line limit). C#: `ReadPreviewDiffLinesAsync(location, request,
-    /// PatchReadOptions.Complete)`, byte-identical to Git's output (`GitPatchFormat`). Always the command route: the
-    /// C# in-process patches are an optimisation of `git diff` that this port leaves out.
+    /// PatchReadOptions.Complete)`: a small text file's working or commit patch is made in-process when every guard
+    /// holds (`native_patch`), byte-identical to Git's output; otherwise `git diff`.
     pub fn patch(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
-        let _ = location;
+        let mut preview = None;
+        if self.read_options().patch != native::ReadRoute::Command
+            && request.old_path.is_none()
+            && !request.full_context
+            && !request.ignore_whitespace
+            && location.worktree_path.as_ref() == Some(&request.directory)
+        {
+            preview = match request.kind {
+                DiffKind::Worktree => native_patch::try_small_working_patch(self, location, request),
+                DiffKind::Commit if request.commit.as_ref().is_some_and(|c| c.len() == 40) => native_patch::try_small_commit_patch(self, location, request),
+                _ => None,
+            };
+        }
+        self.used("patch", preview.is_some());
+        if let Some(text) = preview {
+            return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
+        }
         let args = patch_arguments(request)?;
         let options = RunOptions { literal_paths: true, ..Default::default() };
         let result = self.run_with(&request.directory, &args, &options)?;
@@ -392,7 +411,6 @@ impl Git {
 
     /// Full text of one side for syntax colouring (None when binary or over the limits). C#: `ReadDiffSideAsync`.
     pub fn side_text(&self, location: &RepositoryLocation, request: &DiffRequest, new_side: bool) -> Result<Option<String>> {
-        let _ = location;
         const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
         let old = !new_side;
         let path = if old { request.old_path.clone().unwrap_or_else(|| request.path.clone()) } else { request.path.clone() };
@@ -414,6 +432,11 @@ impl Git {
             }
         };
         let Some(revision) = revision else { return Ok(None) };
+        if self.read_options().patch != native::ReadRoute::Command
+            && let Some(text) = native_patch::try_blob_side(self, location, request, revision, &path)
+        {
+            return Ok(text);
+        }
         let spec = format!("{revision}:{path}");
         let size = self.run(&request.directory, &["cat-file", "-s", &spec])?;
         let Ok(bytes) = size.output.trim().parse::<u64>() else { return Ok(None) };

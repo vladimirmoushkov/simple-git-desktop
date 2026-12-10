@@ -29,6 +29,8 @@ pub struct ReadOptions {
     pub status: ReadRoute,
     pub history: ReadRoute,
     pub commit_files: ReadRoute,
+    /// Patches and blob sides (C#: `Patch`; Command skips the in-process attempt).
+    pub patch: ReadRoute,
     /// Largest index (entry count) for which the workspace status may be read in-process (C#: 12,000). Above it
     /// Git's own status was faster on every measured repository.
     pub native_status_entry_limit: usize,
@@ -36,13 +38,13 @@ pub struct ReadOptions {
 
 impl Default for ReadOptions {
     fn default() -> Self {
-        ReadOptions { status: ReadRoute::Auto, history: ReadRoute::Auto, commit_files: ReadRoute::Auto, native_status_entry_limit: 12_000 }
+        ReadOptions { status: ReadRoute::Auto, history: ReadRoute::Auto, commit_files: ReadRoute::Auto, patch: ReadRoute::Auto, native_status_entry_limit: 12_000 }
     }
 }
 
 /// Commits read in-process before `git log --skip` takes over (C#: `RecentHistoryLimit`).
 pub(crate) const RECENT_HISTORY_LIMIT: usize = 256;
-const SMALL_WORKING_FILE_LIMIT: u64 = 64 * 1024;
+pub(crate) const SMALL_WORKING_FILE_LIMIT: u64 = 64 * 1024;
 
 pub(crate) struct RecentHistory {
     pub commits: Vec<Commit>,
@@ -53,6 +55,8 @@ pub(crate) struct Native {
     pub routes: RouteSelector,
     pool: Pool,
     search: OnceLock<bool>,
+    pub indexes: crate::index::IndexCache,
+    pub abbreviations: crate::patchformat::AbbreviationCache,
 }
 
 impl std::fmt::Debug for Native {
@@ -63,7 +67,7 @@ impl std::fmt::Debug for Native {
 
 impl Native {
     pub fn new() -> Self {
-        Native { routes: RouteSelector::new(100.0), pool: Pool::default(), search: OnceLock::new() }
+        Native { routes: RouteSelector::new(100.0), pool: Pool::default(), search: OnceLock::new(), indexes: Default::default(), abbreviations: Default::default() }
     }
 }
 
@@ -137,104 +141,7 @@ fn blend(previous: Option<f64>, sample: f64) -> f64 {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// GitIndexFile.cs
-
-/// Version and entry count from the 12-byte header of `.git/index` (C#: `GitIndexFile.ReadHeader`).
-pub(crate) fn read_index_header(path: &Path) -> Option<(u32, usize)> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut header = [0u8; 12];
-    file.read_exact(&mut header).ok()?;
-    if &header[..4] != b"DIRC" {
-        return None;
-    }
-    let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
-    let count = u32::from_be_bytes(header[8..12].try_into().unwrap());
-    ((2..=4).contains(&version) && count <= i32::MAX as u32).then_some((version, count as usize))
-}
-
-struct IndexEntry {
-    path: String,
-    mode: u32,
-    id: [u8; 20],
-    stage: u8,
-    assume_valid: bool,
-}
-
-impl IndexEntry {
-    fn is_regular_file(&self) -> bool {
-        self.mode == 0o100644 || self.mode == 0o100755
-    }
-}
-
-struct IndexFile {
-    version: u32,
-    entries: Vec<IndexEntry>,
-    extensions: Vec<String>,
-}
-
-/// Reads every entry of a version 2 index (C#: `GitIndexFile.Read`; versions 3 and 4 are left to Git by the caller
-/// anyway). None for other formats or a torn read.
-fn read_index(path: &Path) -> Option<IndexFile> {
-    let before = std::fs::metadata(path).ok()?;
-    let data = std::fs::read(path).ok()?;
-    let after = std::fs::metadata(path).ok()?;
-    if before.len() != data.len() as u64 || after.len() != before.len() || after.modified().ok()? != before.modified().ok()? {
-        return None;
-    }
-    const ID: usize = 20;
-    if data.len() < 12 + ID || &data[..4] != b"DIRC" {
-        return None;
-    }
-    let version = u32::from_be_bytes(data[4..8].try_into().ok()?);
-    let count = u32::from_be_bytes(data[8..12].try_into().ok()?) as usize;
-    if version != 2 {
-        return None;
-    }
-    let end = data.len() - ID;
-    let mut entries = Vec::with_capacity(count);
-    let mut offset = 12usize;
-    for _ in 0..count {
-        let start = offset;
-        if offset + 40 + ID + 2 > end {
-            return None;
-        }
-        let mode = u32::from_be_bytes(data[offset + 24..offset + 28].try_into().ok()?);
-        let mut id = [0u8; ID];
-        id.copy_from_slice(&data[offset + 40..offset + 40 + ID]);
-        offset += 40 + ID;
-        let flags = u16::from_be_bytes(data[offset..offset + 2].try_into().ok()?);
-        offset += 2;
-        if flags & 0x4000 != 0 {
-            return None; // extended flags need version 3
-        }
-        let terminator = data[offset..end].iter().position(|b| *b == 0)?;
-        let name = std::str::from_utf8(&data[offset..offset + terminator]).ok()?.to_string();
-        // Entries are padded with 1..8 NULs to a multiple of eight bytes.
-        offset = start + ((offset - start + terminator + 8) & !7);
-        if offset > end {
-            return None;
-        }
-        entries.push(IndexEntry { path: name, mode, id, stage: ((flags >> 12) & 3) as u8, assume_valid: flags & 0x8000 != 0 });
-    }
-    let mut extensions = Vec::new();
-    while offset + 8 <= end {
-        let signature = String::from_utf8_lossy(&data[offset..offset + 4]).into_owned();
-        let size = u32::from_be_bytes(data[offset + 4..offset + 8].try_into().ok()?) as usize;
-        extensions.push(signature);
-        if size > end - offset - 8 {
-            return None;
-        }
-        offset += 8 + size;
-    }
-    (offset == end).then_some(IndexFile { version, entries, extensions })
-}
-
-fn index_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
-}
+pub(crate) use crate::index::{index_stamp, read_index_header, IndexEntry, IndexFile};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Where Git reads its configuration (GitProcess.StandardAttributeFiles, GitLocations, LibGit2Search)
@@ -275,7 +182,7 @@ impl Git {
     /// The system and global attribute files Git reads, when the in-process route may run: the selected Git's file
     /// locations are known, libgit2 reads the same configuration files, and no environment variable changes what Git
     /// reads. None means "use Git's command line" (C#: `GitProcess.StandardAttributeFiles`).
-    fn standard_attribute_files(&self) -> Option<Vec<PathBuf>> {
+    pub(crate) fn standard_attribute_files(&self) -> Option<Vec<PathBuf>> {
         const CHANGING: [&str; 13] = [
             "GIT_CONFIG",
             "GIT_CONFIG_GLOBAL",
@@ -417,7 +324,7 @@ fn file_stamp(path: &Path) -> String {
 impl Native {
     /// Leases a handle for `directory` (a checkout or a Git directory). A handle is reused while the files whose
     /// contents libgit2 caches for the life of a handle are unchanged; idle handles older than 30 s are closed.
-    fn open<'a>(&'a self, git: &Git, directory: &Path, location: &RepositoryLocation) -> Option<Lease<'a>> {
+    pub(crate) fn open<'a>(&'a self, git: &Git, directory: &Path, location: &RepositoryLocation) -> Option<Lease<'a>> {
         let key = full_path(directory).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         let stamp = pool_stamp(git, location);
         {
@@ -446,7 +353,7 @@ impl Native {
     }
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     let normalise = |p: &Path| {
         let text = full_path(p).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         if cfg!(windows) || cfg!(target_os = "macos") { text.to_lowercase() } else { text }
@@ -464,7 +371,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
 // ---------------------------------------------------------------------------------------------------------------
 // Attributes (GitRepository.Preview.cs HasSimpleAttributes)
 
-fn is_reparse_point(path: &Path) -> bool {
+pub(crate) fn is_reparse_point(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             #[cfg(windows)]
@@ -481,31 +388,43 @@ fn is_reparse_point(path: &Path) -> bool {
     }
 }
 
-/// Only text and eol attributes are "simple": they cannot change what a status or a patch shows.
-fn has_simple_attribute_text(text: &str) -> bool {
+/// Only text and eol attributes are "simple": they cannot change what a status or a patch shows. A plain extension
+/// glob cannot affect a file with a different suffix (`name` is the file's name; None for the status check).
+pub(crate) fn has_simple_attribute_text(text: &str, name: Option<&str>) -> bool {
     for line in text.lines() {
         let rule = line.trim();
         if rule.is_empty() || rule.starts_with('#') {
             continue;
         }
         let mut fields = rule.split([' ', '\t']).filter(|f| !f.is_empty());
-        fields.next();
-        if fields.any(|value| !matches!(value, "text" | "-text" | "text=auto" | "eol=lf" | "eol=crlf" | "diff=astextplain")) {
+        let pattern = fields.next().unwrap_or("");
+        if let Some(name) = name
+            && pattern.len() > 2
+            && pattern.starts_with("*.")
+            && pattern[2..].bytes().all(|b| b.is_ascii_alphanumeric())
+            && !name.to_lowercase().ends_with(&pattern[1..].to_lowercase())
+        {
+            continue;
+        }
+        if fields.any(|value| !(matches!(value, "text" | "-text" | "text=auto" | "eol=lf" | "eol=crlf") || (name.is_none() && value == "diff=astextplain"))) {
             return false;
         }
     }
     true
 }
 
-fn has_simple_attribute_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else { return !path.exists() };
-    if !metadata.is_file() || metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
+pub(crate) fn has_simple_attribute_file(path: &Path, name: Option<&str>) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else { return true };
+    if !metadata.is_file() {
+        return true; // File.Exists is false
+    }
+    if metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
         return false;
     }
-    std::fs::read(path).ok().and_then(|bytes| String::from_utf8(bytes).ok()).is_some_and(|text| has_simple_attribute_text(&text))
+    std::fs::read(path).ok().and_then(|bytes| String::from_utf8(bytes).ok()).is_some_and(|text| has_simple_attribute_text(&text, name))
 }
 
-fn shared_attribute_files(location: &RepositoryLocation, system_files: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn shared_attribute_files(location: &RepositoryLocation, system_files: &[PathBuf]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = system_files.to_vec();
     files.push(location.common_directory.join("info").join("attributes"));
     if !same_path(&location.common_directory, &location.git_directory) {
@@ -524,7 +443,7 @@ fn shared_attribute_files(location: &RepositoryLocation, system_files: &[PathBuf
 // ---------------------------------------------------------------------------------------------------------------
 // Status (GitRepository.WorkspaceStatus.cs)
 
-fn config_has(config: &git2::Config, key: &str) -> bool {
+pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
     config.get_entry(key).is_ok()
 }
 
@@ -559,7 +478,7 @@ fn supports_workspace_status(config: &git2::Config) -> bool {
 
 fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocation, index: &IndexFile, system_files: &[PathBuf]) -> bool {
     for file in shared_attribute_files(location, system_files) {
-        if !has_simple_attribute_file(&file) {
+        if !has_simple_attribute_file(&file, None) {
             return false;
         }
     }
@@ -590,7 +509,7 @@ fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocatio
         }
         let path = directory.join(".gitattributes");
         let index_path = if relative.is_empty() { ".gitattributes".to_string() } else { format!("{relative}/.gitattributes") };
-        if !has_simple_attribute_file(&path) {
+        if !has_simple_attribute_file(&path, None) {
             return false;
         }
         if !path.exists()
@@ -601,7 +520,7 @@ fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocatio
                     return false;
                 }
                 match std::str::from_utf8(blob.content()) {
-                    Ok(text) if has_simple_attribute_text(text) => {}
+                    Ok(text) if has_simple_attribute_text(text, None) => {}
                     _ => return false,
                 }
             }
@@ -638,8 +557,8 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
     if lock.exists() {
         return None;
     }
-    let index = read_index(&index_path)?;
-    if index.version != 2 || index.extensions.iter().any(|e| e == "link" || e == "sdir") || index_stamp(&index_path)? != stamp {
+    let index = git.native().indexes.read(&index_path)?;
+    if index.version != 2 || index.has_extension("link") || index.has_extension("sdir") || index_stamp(&index_path)? != stamp {
         return None;
     }
 
@@ -742,7 +661,7 @@ fn workspace_change(path: &str, state: git2::Status) -> Option<Change> {
 
 /// Where commit, object and reference reads open libgit2: the common directory of a linked worktree (a handle on the
 /// worktree lacks the repository configuration), otherwise the checkout or Git directory.
-fn object_directory(location: &RepositoryLocation) -> PathBuf {
+pub(crate) fn object_directory(location: &RepositoryLocation) -> PathBuf {
     if same_path(&location.common_directory, &location.git_directory) {
         location.command_directory().clone()
     } else {
@@ -750,7 +669,7 @@ fn object_directory(location: &RepositoryLocation) -> PathBuf {
     }
 }
 
-fn can_read_commit_objects(repo: &Repository, location: &RepositoryLocation) -> bool {
+pub(crate) fn can_read_commit_objects(repo: &Repository, location: &RepositoryLocation) -> bool {
     let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
     let at_common = same_path(repo.path(), &location.common_directory) && !same_path(&location.common_directory, &location.git_directory);
     (at_git_directory || at_common)

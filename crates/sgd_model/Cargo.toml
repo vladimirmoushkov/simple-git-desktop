@@ -6,4 +6,5 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+sgd_core.workspace = true
 anyhow.workspace = true

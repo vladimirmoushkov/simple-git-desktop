@@ -5191,11 +5191,14 @@ name = "sgd_workspace"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "gpui",
  "log",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "sgd_core",
+ "tempfile",
 ]
 
 [[package]]

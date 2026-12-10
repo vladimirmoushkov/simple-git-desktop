@@ -323,7 +323,7 @@ impl Workspace {
                     anyhow::Ok(Opened { git, location, status })
                 })
                 .await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| match result {
                 Ok(opened) => this.apply_opened(opened, cx),
                 Err(error) => {
@@ -406,7 +406,7 @@ impl Workspace {
         self.secondary_busy = true;
         self.secondary_task = cx.spawn(async move |this, cx| {
             let worktrees = worktrees.await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match worktrees {
                     Ok(list) => {
@@ -421,7 +421,7 @@ impl Workspace {
             })
             .ok();
             let branches = branches.await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match branches {
                     Ok(list) => {
@@ -437,7 +437,7 @@ impl Workspace {
             .ok();
             let stashes = stashes.await;
             let identity = identity.await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match stashes {
                     Ok(list) => {
@@ -484,7 +484,7 @@ impl Workspace {
         });
         self.refresh_task = cx.spawn(async move |this, cx| {
             let status = status.await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 match status {
                     Ok(status) => {
@@ -710,7 +710,7 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move { git.history_page(&location, &tip_for_read, page, PAGE_SIZE) })
                 .await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.history_busy = false;
                 match result {
@@ -837,7 +837,7 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move { git.commit_files(&location, &commit, parent.as_deref()) })
                 .await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.files_busy = false;
                 if this.selected_commit.as_deref() != Some(&id) {
@@ -1179,7 +1179,7 @@ impl Workspace {
             move |_, _, window, cx| {
                 window.on_mouse_event(|_: &gpui::ScrollEvent, phase, window, _| {
                     if phase == gpui::DispatchPhase::Capture {
-                        crate::latency::draw_soon_paced(window);
+                        sgd_workspace::latency::draw_soon_paced(window);
                     }
                 });
                 crate::bench::frame_painted(window, cx);
@@ -1295,9 +1295,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_show_history))
             .on_action(cx.listener(Self::on_next_row))
             .on_action(cx.listener(Self::on_prev_row))
-            .capture_any_mouse_down(|_, window, _| crate::latency::draw_soon(window))
-            .capture_any_mouse_up(|_, window, _| crate::latency::draw_soon(window))
-            .capture_key_down(|_, window, _| crate::latency::draw_soon(window))
+            .capture_any_mouse_down(|_, window, _| sgd_workspace::latency::draw_soon(window))
+            .capture_any_mouse_up(|_, window, _| sgd_workspace::latency::draw_soon(window))
+            .capture_key_down(|_, window, _| sgd_workspace::latency::draw_soon(window))
             .relative()
             .size_full()
             .flex()

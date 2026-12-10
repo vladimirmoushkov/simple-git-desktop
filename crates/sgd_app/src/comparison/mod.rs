@@ -305,7 +305,7 @@ impl ComparisonPane {
         let read_request = request.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { load::read(&git, &location, &read_request, &cache) }).await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| this.finish(generation, request, result, cx)).ok();
         }));
         cx.notify();
@@ -391,7 +391,7 @@ impl ComparisonPane {
                     syntax::colour(&parsed, &request.path, request.old_path.as_deref(), old.as_deref(), new.as_deref())
                 })
                 .await;
-            crate::latency::draw_main_soon();
+            sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.syntax_busy = false;
                 this.diff.update(cx, |diff, cx| match tokens {

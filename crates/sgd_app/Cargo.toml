@@ -13,6 +13,7 @@ path = "src/main.rs"
 sgd_core.workspace = true
 sgd_model.workspace = true
 sgd_trace.workspace = true
+sgd_workspace.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 ui.workspace = true

@@ -7,7 +7,6 @@ pub mod comparison;
 pub mod format;
 pub mod items;
 pub mod kit;
-pub mod latency;
 pub mod palette;
 pub mod selector;
 pub mod sidebar;

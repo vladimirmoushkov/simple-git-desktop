@@ -41,6 +41,24 @@ fn main() -> anyhow::Result<()> {
     let command = args[1].clone();
     let rest = &args[2..];
 
+    if command_is(&args, "startup") {
+        // start_read: find + open + status (and the Git version) on one thread; the time until it is taken.
+        let started = Instant::now();
+        let read = start_read(PathBuf::from(&args[0]));
+        eprintln!("# start_read returned after {:.2} ms", ms(started));
+        let result = read.wait().expect("not taken yet")?;
+        eprintln!(
+            "# startup read ready after {:.1} ms (find {:.1}, open {:.1}, status {:.1}; routes: open {}, status {}); {} changes",
+            ms(started),
+            result.find_ms,
+            result.open_ms,
+            result.status_ms,
+            result.git.last_route("open").unwrap_or("?"),
+            result.git.last_route("status").unwrap_or("?"),
+            result.status.changes.len()
+        );
+        return Ok(());
+    }
     let started = Instant::now();
     let git = Git::find()?;
     eprintln!("# find: {:.1} ms ({})", ms(started), git.executable.display());
@@ -176,4 +194,8 @@ fn main() -> anyhow::Result<()> {
 
 fn ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
+}
+
+fn command_is(args: &[String], name: &str) -> bool {
+    args.get(1).is_some_and(|a| a == name)
 }

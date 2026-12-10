@@ -55,20 +55,20 @@ fn read(path: PathBuf) -> Result<StartupResult> {
     let t = Instant::now();
     let git = Git::find()?;
     let find_ms = ms(t);
-    // The version (one process) is needed by the first in-process History read; start it beside open and status.
-    let version = {
+    // The version (one process) is needed by the first in-process History read. It runs beside open and status and
+    // is not waited for: a History read that comes first waits for the same process, never starts a second one.
+    {
         let git = git.clone();
         std::thread::spawn(move || {
             let _ = git.version();
-        })
-    };
+        });
+    }
     let t = Instant::now();
     let location = git.open(&path)?;
     let open_ms = ms(t);
     let t = Instant::now();
     let status = git.status(&location)?;
     let status_ms = ms(t);
-    let _ = version.join();
     Ok(StartupResult { git, location, status, find_ms, open_ms, status_ms })
 }
 

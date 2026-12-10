@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Licence: GNU General Public License, version 3 or later** (GPL-3.0-or-later), the licence of the Zed components the next version is built on. Versions 0.34.3 and earlier stay available under the Apache License 2.0.
+
 ## 0.34.3 — 2026-12-09
 
 The app icon in the window, and the checkout's folder and terminal next to the repository.

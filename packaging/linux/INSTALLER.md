@@ -82,7 +82,7 @@ when the package is removed.
 **Shared libraries in the `.deb` are 0644** (Debian policy 8.1; lintian reports 0755 libraries as errors); in the
 archive, the `.rpm` and the Arch package they stay 0755 as distribution packages there have them. Same bytes.
 
-**Licence.** Apache-2.0 (`-License` changes the SPDX expression in the metadata). The app's build puts the project's
+**Licence.** GPL-3.0-or-later (`-License` changes the SPDX expression in the metadata). The app's build puts the project's
 `LICENSE` and `NOTICE` into `app/licenses/` next to the third-party texts. The Debian copyright file starts with the
 notice and the licence, then lists the third-party texts; the RPM and Arch packages install every file of
 `app/licenses/` into `/usr/share/licenses/simple-git-desktop/`. `-LicenseFile` is only for an archive without

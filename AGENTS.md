@@ -8,7 +8,7 @@ Guidance for AI coding agents (and humans who like checklists) working on **Simp
 A cross-platform desktop Git client (Windows x64, macOS on Apple silicon, Linux x64), built with .NET 10 and Avalonia 12,
 drawn with Skia, no Electron. It is built around Git worktrees: the title bar holds **repository → worktree → branch**
 selectors. It drives the user's installed Git (2.36 or later) and, on Windows, reads some data in-process with libgit2.
-Licence: Apache-2.0. R32 is the earlier Windows-only WPF release, kept in `src/SimpleGit.R32` as a reference.
+Licence: GPL-3.0-or-later (0.34.3 and earlier: Apache-2.0). R32 is the earlier Windows-only WPF release, kept in `src/SimpleGit.R32` as a reference.
 
 ## Repository map
 

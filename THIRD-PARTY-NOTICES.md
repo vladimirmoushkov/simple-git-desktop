@@ -1,6 +1,6 @@
 # Third-party notices
 
-Simple Git Desktop is licensed under the [Apache License 2.0](LICENSE). The release packages include the components below, each under its own license. The license texts that the packages must carry are in the package's `licenses` folder (`app/licenses` on Linux, `Contents/MacOS/licenses` inside the macOS app, `licenses` on Windows).
+Simple Git Desktop is licensed under the [GNU General Public License, version 3 or later](LICENSE) (GPL-3.0-or-later). The release packages include the components below, each under its own license. The license texts that the packages must carry are in the package's `licenses` folder (`app/licenses` on Linux, `Contents/MacOS/licenses` inside the macOS app, `licenses` on Windows).
 
 ## Components in the release packages
 
@@ -31,3 +31,16 @@ These are used by projects in this repository that are not part of the release p
 | AvalonEdit 6.3 | `src/SimpleGit.R32`, the WPF client (R32) kept as the Windows reference | MIT | [icsharpcode/AvalonEdit](https://github.com/icsharpcode/AvalonEdit) |
 | xUnit v3 and the .NET test SDK | Tests | Apache-2.0 / MIT | [xunit/xunit](https://github.com/xunit/xunit), [microsoft/vstest](https://github.com/microsoft/vstest) |
 | Microsoft.Diagnostics.Tracing.TraceEvent | Benchmark tools in `tools/` | MIT | [microsoft/perfview](https://github.com/microsoft/perfview) |
+
+## The Rust edition (in development)
+
+The GPUI edition in `crates/` is not in a release yet. Its full list is written with its packages; its main
+components so far:
+
+| Component | Used for | License | Source |
+| --- | --- | --- | --- |
+| GPUI | User interface framework | Apache-2.0 | [zed-industries/gpui](https://github.com/zed-industries/gpui) |
+| Zed's `ui`, `theme`, `icons` and `menu` crates | Interface components | GPL-3.0-or-later | [zed-industries/zed](https://github.com/zed-industries/zed) |
+| libgit2 (through the `git2` crate) | In-process Git reads | GPL-2.0 with the linking exception (libgit2), MIT or Apache-2.0 (`git2`) | [libgit2/libgit2](https://github.com/libgit2/libgit2), [rust-lang/git2-rs](https://github.com/rust-lang/git2-rs) |
+| tree-sitter and its grammars | Syntax colours | MIT | [tree-sitter/tree-sitter](https://github.com/tree-sitter/tree-sitter) |
+| ureq, rustls, ring, rustls-platform-verifier | The update check's HTTPS request | MIT or Apache-2.0 (ring: Apache-2.0 and ISC) | [algesten/ureq](https://github.com/algesten/ureq), [rustls/rustls](https://github.com/rustls/rustls) |

@@ -1,0 +1,501 @@
+//! Network operations: clone, fetch, pull, push and the remote's web page. Port of the network members of
+//! `GitRepository.cs` (the plain overloads) and `GitRepository.Operations.cs` (the overloads with progress).
+//!
+//! Every function blocks; call it from a background thread. Progress goes to the `progress` function on the calling
+//! thread. Cancelling `cancel` stops the transfer while it can be stopped (see `Progress::can_cancel`) and the call
+//! returns a cancellation (`is_cancelled`); references are updated atomically or not at all.
+
+use crate::Git;
+use crate::cancel::{Cancel, Cancelled, invalid_argument};
+use crate::model::RepositoryLocation;
+use crate::mutation::Mutation;
+use crate::parse::lines;
+use crate::process::{full_path, git_error};
+use crate::progress::{Progress, TrackedOperation};
+use crate::repository::require_worktree;
+use crate::transport::{AuthenticationProfiles, GitAuthentication, Url, authentication_for};
+use anyhow::Result;
+use std::path::Path;
+
+/// Plain or with progress: the two C# overload families share their steps.
+#[derive(Clone, Copy)]
+enum Flavour<'a> {
+    Plain,
+    Tracked(Option<&'a dyn Fn(Progress)>),
+}
+
+impl Git {
+    /// Fetch; cancellation stops the transfer (C#: `FetchAsync(repository, token, authentication)`).
+    pub fn fetch(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        self.fetch_flavoured(location, Flavour::Plain, cancel, authentication)
+    }
+
+    /// Fetch with progress (C#: `FetchAsync(repository, progress, token, authentication)`).
+    pub fn fetch_with_progress(
+        &self,
+        location: &RepositoryLocation,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        self.fetch_flavoured(location, Flavour::Tracked(progress), cancel, authentication)
+    }
+
+    fn fetch_flavoured(
+        &self,
+        location: &RepositoryLocation,
+        flavour: Flavour,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        let progress = match flavour {
+            Flavour::Tracked(progress) => progress,
+            Flavour::Plain => None,
+        };
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            let directory = location.command_directory();
+            let remote = if authentication.is_some_and(|a| !a.is_empty()) {
+                self.fetch_remote(directory, Some(cancel))?
+            } else {
+                None
+            };
+            let profile = authentication_for(authentication, remote.as_deref());
+            let mut args: Vec<&str> = vec!["fetch"];
+            if matches!(flavour, Flavour::Tracked(_)) {
+                args.push("--progress");
+            }
+            args.push("--atomic");
+            if profile.is_some() {
+                args.extend(["--", remote.as_deref().unwrap_or_default()]);
+            }
+            self.run_remote_command(location, directory, &args, flavour, TrackedOperation::Fetch, cancel, profile)
+        })
+    }
+
+    /// Fast-forward pull (C#: `PullAsync(repository, authentication)`; it has no token).
+    pub fn pull(&self, location: &RepositoryLocation, authentication: Option<&AuthenticationProfiles>) -> Result<()> {
+        self.pull_flavoured(location, Flavour::Plain, &Cancel::new(), authentication)
+    }
+
+    /// Fast-forward pull with progress. Cancellable during the fetch; the working tree update runs to completion.
+    pub fn pull_with_progress(
+        &self,
+        location: &RepositoryLocation,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        self.pull_flavoured(location, Flavour::Tracked(progress), cancel, authentication)
+    }
+
+    fn pull_flavoured(
+        &self,
+        location: &RepositoryLocation,
+        flavour: Flavour,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        let (progress, lock_cancel) = match flavour {
+            Flavour::Tracked(progress) => (progress, Some(cancel)),
+            Flavour::Plain => (None, None),
+        };
+        self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
+            let directory = require_worktree(location)?;
+            let remote = if authentication.is_some_and(|a| !a.is_empty()) {
+                self.fetch_remote(&directory, lock_cancel)?
+            } else {
+                None
+            };
+            let profile = authentication_for(authentication, remote.as_deref());
+            let mut args: Vec<&str> = Vec::new();
+            if profile.is_some() {
+                args.extend(["-c", "fetch.all=false"]);
+            }
+            args.push("pull");
+            if matches!(flavour, Flavour::Tracked(_)) {
+                args.push("--progress");
+            }
+            args.extend(["--ff-only", "--no-rebase"]);
+            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Pull, cancel, profile)
+        })
+    }
+
+    /// Push (C#: `PushAsync(repository, branch, firstRemote, authentication)`; it has no token).
+    pub fn push(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        first_remote: Option<&str>,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        self.push_flavoured(location, branch, first_remote, Flavour::Plain, &Cancel::new(), authentication)
+    }
+
+    /// Push with progress. Cancellable until every object has been sent; the remote then decides.
+    pub fn push_with_progress(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        first_remote: Option<&str>,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        self.push_flavoured(location, branch, first_remote, Flavour::Tracked(progress), cancel, authentication)
+    }
+
+    fn push_flavoured(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        first_remote: Option<&str>,
+        flavour: Flavour,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<()> {
+        let (progress, lock_cancel) = match flavour {
+            Flavour::Tracked(progress) => (progress, Some(cancel)),
+            Flavour::Plain => (None, None),
+        };
+        self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
+            let directory = require_worktree(location)?;
+            let tracked = matches!(flavour, Flavour::Tracked(_));
+            if let Some(tracking) = self.find_upstream_cancellable(&directory, branch, lock_cancel)? {
+                let refspec = format!("refs/heads/{branch}:{}", tracking.remote_ref);
+                let mut args = vec!["push"];
+                if tracked {
+                    args.push("--progress");
+                }
+                args.extend(["--", &tracking.remote, &refspec]);
+                let profile = authentication_for(authentication, Some(&tracking.remote));
+                return self.run_remote_command(
+                    location,
+                    &directory,
+                    &args,
+                    flavour,
+                    TrackedOperation::Push,
+                    cancel,
+                    profile,
+                );
+            }
+            let Some(first_remote) = first_remote.filter(|r| !r.trim().is_empty()) else {
+                return Err(git_error("Choose a remote to publish this branch.", -1));
+            };
+            let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+            let mut args = vec!["push"];
+            if tracked {
+                args.push("--progress");
+            }
+            args.extend(["--set-upstream", "--", first_remote, &refspec]);
+            let profile = authentication_for(authentication, Some(first_remote));
+            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Push, cancel, profile)
+        })
+    }
+
+    /// One command of a network operation: tracked (progress, phase-aware cancellation) or plain (`RunMutationAsync`).
+    #[allow(clippy::too_many_arguments)]
+    fn run_remote_command(
+        &self,
+        location: &RepositoryLocation,
+        directory: &Path,
+        args: &[&str],
+        flavour: Flavour,
+        operation: TrackedOperation,
+        cancel: &Cancel,
+        authentication: Option<&GitAuthentication>,
+    ) -> Result<()> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        match flavour {
+            Flavour::Tracked(progress) => {
+                self.run_tracked_command(location, directory, &args, operation, progress, Some(cancel), authentication)
+            }
+            Flavour::Plain => self.run_mutation_with(
+                directory,
+                &args,
+                &Mutation { interactive: true, cancel: Some(cancel), authentication, ..Default::default() },
+            ),
+        }
+    }
+
+    /// Clones `remote` into `directory` (C#: `CloneAsync(remote, directory, token, authentication)`). Cancelling stops
+    /// Git; the new directory is left as Git had it.
+    pub fn clone_repository(
+        &self,
+        remote: &str,
+        directory: &Path,
+        cancel: &Cancel,
+        authentication: Option<&GitAuthentication>,
+    ) -> Result<RepositoryLocation> {
+        let (path, parent) = self.check_clone(remote, directory, authentication)?;
+        let args: Vec<String> = ["clone", "--", remote, &path.to_string_lossy()].map(String::from).into();
+        let result = self.run_transport(&parent, &args, Some(cancel), authentication, false, false, None)?;
+        result.ensure_success(&[])?;
+        self.open(&path)
+    }
+
+    /// Clone with progress. Cancellable throughout: the new directory is removed.
+    pub fn clone_repository_with_progress(
+        &self,
+        remote: &str,
+        directory: &Path,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&GitAuthentication>,
+    ) -> Result<RepositoryLocation> {
+        let (path, parent) = self.check_clone(remote, directory, authentication)?;
+        let existed = path.is_dir();
+        let created = !existed || std::fs::read_dir(&path).map(|mut entries| entries.next().is_none()).unwrap_or(false);
+        let outcome = (|| -> Result<()> {
+            let environment = match authentication {
+                Some(profile) => profile.command_environment()?.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let args: Vec<String> =
+                ["clone", "--progress", "--", remote, &path.to_string_lossy()].map(String::from).into();
+            let args = match authentication {
+                Some(profile) => profile.command_arguments(&args),
+                None => args,
+            };
+            let result = self.process().run_tracked(
+                &parent,
+                &args,
+                TrackedOperation::Clone,
+                progress,
+                Some(cancel),
+                true,
+                &environment,
+            )?;
+            match result {
+                None => Err(anyhow::Error::new(Cancelled)),
+                Some(result) => result.ensure_success(&[]),
+            }
+        })();
+        if let Err(error) = outcome {
+            if created && crate::cancel::is_cancelled(&error) {
+                remove_clone(&path, existed);
+            }
+            return Err(error);
+        }
+        self.open(&path)
+    }
+
+    /// The checks both clones make before they start: the address, the parent folder and the profile. Returns the
+    /// full path of the new checkout and its parent.
+    fn check_clone(
+        &self,
+        remote: &str,
+        directory: &Path,
+        authentication: Option<&GitAuthentication>,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+        if remote.trim().is_empty() {
+            return Err(invalid_argument("The value cannot be an empty string or composed entirely of whitespace."));
+        }
+        if let Some(url) = Url::parse(remote)
+            && matches!(url.scheme.as_str(), "http" | "https")
+            && (url.user_info.contains(':') || !url.query.is_empty())
+        {
+            return Err(invalid_argument("Enter the repository URL and sign in through Git Credential Manager."));
+        }
+        let path = full_path(directory);
+        let parent = path.parent().ok_or_else(|| invalid_argument("Choose a parent folder."))?.to_path_buf();
+        if let Some(profile) = authentication {
+            profile.validate(remote)?;
+        }
+        Ok((path, parent))
+    }
+
+    /// The names of the repository's remotes (`git remote`).
+    pub fn list_remotes(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        let result = self.run(location.command_directory(), &["remote"])?;
+        result.ensure_success(&[])?;
+        Ok(lines(&result.output).into_iter().map(String::from).collect())
+    }
+
+    /// The web page of a branch's remote: the tracked remote's, else `origin`, else the first remote (C#:
+    /// `GetRemotePageAsync`). The address is an absolute URL as text; None when the remote has no web page.
+    pub fn get_remote_page(&self, location: &RepositoryLocation, branch: Option<&str>) -> Result<Option<String>> {
+        let mut remote: Option<String> = None;
+        if let Some(branch) = branch {
+            let key = format!("branch.{branch}.remote");
+            let tracking = self.run(location.command_directory(), &["config", "--get", &key])?;
+            tracking.ensure_success(&[1])?;
+            remote = if tracking.exit_code == 0 { Some(tracking.output.trim().to_string()) } else { None };
+        }
+        if remote.as_deref().is_none_or(|r| r.is_empty() || r == ".") {
+            let remotes = self.list_remotes(location)?;
+            remote = if remotes.iter().any(|r| r == "origin") {
+                Some("origin".to_string())
+            } else {
+                remotes.first().cloned()
+            };
+        }
+        match remote {
+            None => Ok(None),
+            Some(remote) => self.get_remote_page_for(location, &remote),
+        }
+    }
+
+    /// The web page of one remote (C#: `GetRemotePageForAsync`): an HTTPS address from an http, https or ssh URL or
+    /// from `user@host:owner/repo`, without credentials, query and the `.git` suffix.
+    pub fn get_remote_page_for(&self, location: &RepositoryLocation, remote: &str) -> Result<Option<String>> {
+        let result = self.run(location.command_directory(), &["remote", "get-url", "--", remote])?;
+        result.ensure_success(&[])?;
+        Ok(remote_page(result.output.trim()))
+    }
+}
+
+/// The web address of a remote URL (see `Git::get_remote_page_for`).
+pub(crate) fn remote_page(value: &str) -> Option<String> {
+    if let Some(url) = Url::parse(value)
+        && matches!(url.scheme.as_str(), "http" | "https" | "ssh")
+    {
+        let path = escape_path(&strip_git_suffix(&url.path));
+        return Some(if url.scheme == "ssh" {
+            format!("https://{}{path}", url.host)
+        } else {
+            // `Uri` leaves the default port out.
+            let port = url.port.filter(|port| Some(*port) != url.default_port());
+            match port {
+                Some(port) => format!("{}://{}:{port}{path}", url.scheme, url.host),
+                None => format!("{}://{}{path}", url.scheme, url.host),
+            }
+        });
+    }
+    let at = value.find('@')?;
+    let colon = value[at + 1..].find(':')? + at + 1;
+    if colon == value.len() - 1 || !is_host_name(&value[at + 1..colon]) {
+        return None;
+    }
+    let path = strip_git_suffix(&value[colon + 1..]);
+    let path = if path.starts_with('/') { path } else { format!("/{path}") };
+    Some(format!("https://{}{}", value[at + 1..colon].to_ascii_lowercase(), escape_path(&path)))
+}
+
+/// C#: `StripGitSuffix`.
+fn strip_git_suffix(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.len().checked_sub(4) {
+        Some(start) if trimmed.is_char_boundary(start) && trimmed[start..].eq_ignore_ascii_case(".git") => {
+            trimmed[..start].to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+/// The characters `UriBuilder.Path` escapes: spaces, controls, non-ASCII and the few that cannot stand in a path.
+fn escape_path(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for byte in path.replace('\\', "/").bytes() {
+        if byte <= 0x20 || byte >= 0x7F || matches!(byte, b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}') {
+            escaped.push_str(&format!("%{byte:02X}"));
+        } else {
+            escaped.push(byte as char);
+        }
+    }
+    if escaped.is_empty() { "/".to_string() } else { escaped }
+}
+
+/// `Uri.CheckHostName(name) != Unknown`: a DNS name, an IPv4 address or a bracketed IPv6 address.
+fn is_host_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if let Some(inner) = name.strip_prefix('[').and_then(|n| n.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let labels: Vec<&str> = name.strip_suffix('.').unwrap_or(name).split('.').collect();
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// Removes what a cancelled clone left (C#: `RemoveClone`): the new directory, or only what is in a folder that
+/// existed before.
+fn remove_clone(path: &Path, existed: bool) {
+    for _ in 0..10 {
+        if !path.exists() {
+            return;
+        }
+        clear_read_only(path);
+        let removed = if existed {
+            std::fs::read_dir(path).and_then(|entries| {
+                for entry in entries.flatten() {
+                    let target = entry.path();
+                    if entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+                        std::fs::remove_dir_all(&target)?;
+                    } else {
+                        std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir_all(&target))?;
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            std::fs::remove_dir_all(path)
+        };
+        match removed {
+            Ok(()) if existed => return,
+            Ok(()) => {}
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+    }
+}
+
+/// Git's object files are read-only on Windows: clear the attribute below `path` (links are not followed).
+fn clear_read_only(path: &Path) {
+    let Ok(entries) = std::fs::read_dir(path) else { return };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            clear_read_only(&entry.path());
+        } else if let Ok(metadata) = entry.metadata() {
+            let mut permissions = metadata.permissions();
+            if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(entry.path(), permissions);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_pages_are_web_addresses() {
+        let page = |url: &str| remote_page(url);
+        assert_eq!(
+            page("git@github.com:example/worktree-client.git").as_deref(),
+            Some("https://github.com/example/worktree-client")
+        );
+        assert_eq!(page("https://github.com/example/repo.git").as_deref(), Some("https://github.com/example/repo"));
+        assert_eq!(
+            page("https://user:secret@github.com/example/repo.git?x=1#y").as_deref(),
+            Some("https://github.com/example/repo")
+        );
+        assert_eq!(
+            page("ssh://git@example.com:2222/owner/repo.git").as_deref(),
+            Some("https://example.com/owner/repo")
+        );
+        assert_eq!(page("https://example.com:443/owner/repo/").as_deref(), Some("https://example.com/owner/repo"));
+        assert_eq!(page("http://example.com:8080/owner/repo").as_deref(), Some("http://example.com:8080/owner/repo"));
+        assert_eq!(page("https://example.com").as_deref(), Some("https://example.com/"));
+        assert_eq!(page("git@example.com:").as_deref(), None);
+        assert_eq!(page("git@:owner/repo").as_deref(), None);
+        assert_eq!(page("/srv/git/repo.git").as_deref(), None);
+        assert_eq!(page("C:\\remote\\repo").as_deref(), None);
+    }
+}

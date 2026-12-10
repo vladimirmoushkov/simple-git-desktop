@@ -384,7 +384,6 @@ impl Git {
     ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
         cancel.check()?;
-        // TODO(cancel): the token also kills the running Git; that arrives with the process runner's cancellation.
         let mut args = strings(&[
             "log",
             "--max-count=1",
@@ -398,7 +397,8 @@ impl Git {
             args.extend(strings(&["--not", "--remotes"]));
         }
         args.push("--".into());
-        let result = self.run_with(location.command_directory(), &args, &RunOptions::default())?;
+        let options = RunOptions { cancel: Some(cancel.clone()), ..Default::default() };
+        let result = self.run_with(location.command_directory(), &args, &options)?;
         cancel.check()?;
         result.ensure_success(&[])?;
         let fields: Vec<&str> = result.output.split('\0').collect();

@@ -113,8 +113,10 @@ fn main() -> anyhow::Result<()> {
                 let page: usize = rest.first().and_then(|p| p.parse().ok()).unwrap_or(0);
                 let tip = match rest.iter().find(|a| a.starts_with("--tip=")) {
                     Some(tip) => tip["--tip=".len()..].to_string(),
-                    None => "HEAD".to_string(),
+                    // Like the app: the tip is the commit ID the status read just gave (not timed here).
+                    None => git.status(&location)?.head.unwrap_or_else(|| "HEAD".to_string()),
                 };
+                let started = Instant::now();
                 let result = git.history_page(&location, &tip, page, page_size)?;
                 eprintln!("# history page {page}: {:.1} ms ({} commits, has_next={}, {})", ms(started), result.items.len(), result.has_next, git.last_route("history").unwrap_or("?"));
                 if print {
@@ -124,7 +126,10 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             "files" => {
-                let commit = rest.first().cloned().unwrap_or_else(|| "HEAD".into());
+                let name = rest.first().cloned().unwrap_or_else(|| "HEAD".into());
+                // Like the app: a commit ID, resolved before the timed read.
+                let commit = git.history_page(&location, &name, 0, 1)?.items[0].id.clone();
+                let started = Instant::now();
                 let parent = rest.iter().find(|a| a.starts_with("--parent=")).map(|a| a["--parent=".len()..].to_string());
                 let files = git.commit_files(&location, &commit, parent.as_deref())?;
                 eprintln!("# files: {:.1} ms ({}, {})", ms(started), files.len(), git.last_route("commit_files").unwrap_or("?"));

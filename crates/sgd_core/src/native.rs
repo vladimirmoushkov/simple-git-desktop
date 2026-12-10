@@ -821,6 +821,8 @@ fn is_utf8_encoding(commit: &git2::Commit) -> bool {
 /// a list sorted by committer date, where a parent is inserted after every queued commit with the same or a newer
 /// date; parents are queued once. `git log --skip=N` continues the same walk (C#: `TryReadRecentHistory`).
 pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, tip: &str) -> Option<RecentHistory> {
+    let t0 = Instant::now();
+    let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
     git.standard_attribute_files()?;
     let version = git.version()?;
     let zulu = if version >= (2, 46, 0) {
@@ -830,11 +832,14 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
     } else {
         None
     };
+    if trace { eprintln!("  [history] guards {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
     let lease = git.native().open(git, &object_directory(location), location)?;
+    if trace { eprintln!("  [history] open {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
     let repo = lease.repository();
     if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
         return None;
     }
+    if trace { eprintln!("  [history] can_read {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
 
     let first = repo.find_commit(Oid::from_str(tip).ok()?).ok()?;
     let mut commits: Vec<Commit> = Vec::with_capacity(RECENT_HISTORY_LIMIT);
@@ -868,6 +873,7 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
             queue.insert(position, (parent, date));
         }
     }
+    if trace { eprintln!("  [history] walked {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
     let complete = queue.is_empty() && !commits.is_empty();
     (!commits.is_empty()).then_some(RecentHistory { commits, complete })
 }

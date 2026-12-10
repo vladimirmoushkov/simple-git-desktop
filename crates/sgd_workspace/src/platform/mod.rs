@@ -1,14 +1,38 @@
-//! Platform contracts and facts. Port of the small types of `Platform/PlatformAdapters.cs` that the foundation needs
-//! (`OsFamily`, `OsInfo`, `ThemePreference`, `IGitDiscovery`), plus `PackagedApp.cs` and `GitRequirement.cs`. The
-//! other adapters (file picker, clipboard, shell launcher, ...) come with their workflows.
+//! Platform contracts and facts. Port of `Platform/`: `PlatformAdapters.cs` (the adapter traits in
+//! `platform_adapters.rs`; `OsFamily`, `OsInfo`, `ThemePreference` and `GitDiscovery` below), `EditorLauncher.cs`,
+//! `LaunchPlanner.cs`, `ToolDiscovery.cs`, `SystemProbe.cs`, `PackagedApp.cs` and `GitRequirement.cs`; the theme
+//! service entity is `theme_service.rs`.
 //!
-//! Implementations of the traits live in `sgd_app`; nothing here knows which OS it runs on except `OsInfo::current`.
+//! Implementations of the traits live in `sgd_app::platform`; nothing here knows which OS it runs on except
+//! `OsInfo::current` and the real `MachineProbe`.
 
+mod editor_launcher;
 mod git_requirement;
+mod launch_planner;
+#[cfg(test)]
+mod linux_launch_tests;
 mod packaged_app;
+mod platform_adapters;
+mod system_probe;
+mod theme_service;
+mod tool_discovery;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_probe;
+
+pub use editor_launcher::EditorLauncher;
 pub use git_requirement::GitRequirement;
+pub use launch_planner::{LaunchMode, LaunchPlan, LaunchPlanner, LaunchStep};
 pub use packaged_app::PackagedApp;
+pub use platform_adapters::{
+    ClipboardService, CredentialEnvironment, FileFilter, FilePicker, HttpFetcher, HttpTextResponse, PlatformServices,
+    ShellLaunchError, ShellLauncher,
+};
+pub use system_probe::{KnownFolder, MachineProbe, OsPaths, SystemProbe};
+pub use theme_service::{ThemeChanged, ThemeService};
+pub use tool_discovery::{
+    AgentStatus, CredentialManagerStatus, DetectedTool, SshClientKind, ToolCatalog, ToolDiscovery,
+};
 
 /// The OS family, for gesture text (Ctrl on Windows and Linux, Cmd on macOS) and per-OS wording.
 /// C#: `OsFamily`.

@@ -42,3 +42,12 @@ tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter-xml.workspace = true
 unicode-segmentation = "1"
+url = "2"
+# ring, not the default aws-lc-rs: no cmake or NASM to build it. See platform/http_fetcher.rs.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+sgd_workspace = { workspace = true, features = ["test-support"] }

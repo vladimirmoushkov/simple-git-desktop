@@ -8,6 +8,7 @@ pub mod format;
 pub mod items;
 pub mod kit;
 pub mod palette;
+pub mod platform;
 pub mod selector;
 pub mod sidebar;
 pub mod text_input;

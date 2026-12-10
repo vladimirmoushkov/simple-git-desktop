@@ -21,6 +21,8 @@ pub enum ReadRoute {
     Native,
     /// A new Git process per request.
     Command,
+    /// A long-lived `git diff-tree --stdin` process (commit file lists only; other reads treat it as Auto).
+    Helper,
 }
 
 /// Strategy switches (C#: `GitReadOptions`). The defaults are the measured choices.
@@ -66,6 +68,11 @@ impl std::fmt::Debug for Native {
 }
 
 impl Native {
+    /// Closes the idle handles (C#: `NativeRepositoryPool.Release`).
+    pub fn release_handles(&self) {
+        self.pool.idle.lock().unwrap().clear();
+    }
+
     pub fn new() -> Self {
         Native { routes: RouteSelector::new(100.0), pool: Pool::default(), search: OnceLock::new(), indexes: Default::default(), abbreviations: Default::default() }
     }
@@ -231,7 +238,7 @@ impl Git {
         Some(files)
     }
 
-    fn shared_config_files(&self) -> Vec<PathBuf> {
+    pub(crate) fn shared_config_files(&self) -> Vec<PathBuf> {
         match predicted_locations(&self.executable) {
             Some(locations) => {
                 let mut files = locations.config_global.clone();
@@ -313,7 +320,7 @@ fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
     files.iter().map(|f| file_stamp(f)).collect::<Vec<_>>().join("|")
 }
 
-fn file_stamp(path: &Path) -> String {
+pub(crate) fn file_stamp(path: &Path) -> String {
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => format!("{}:{:?}", m.len(), m.modified().ok()),
         Ok(m) => format!("d:{:?}", m.modified().ok()),
@@ -676,6 +683,43 @@ pub(crate) fn can_read_commit_objects(repo: &Repository, location: &RepositoryLo
         && !repo.is_shallow()
         && !location.common_directory.join("info").join("grafts").exists()
         && repo.references_glob("refs/replace/*").map(|mut r| r.next().is_none()).unwrap_or(false)
+}
+
+/// The first parent of `commit` (outer None: unknown, the caller asks Git; inner None: a root commit).
+pub(crate) fn first_parent(git: &Git, location: &RepositoryLocation, commit: &str) -> Option<Option<String>> {
+    git.standard_attribute_files()?;
+    let lease = git.native().open(git, &object_directory(location), location)?;
+    let repo = lease.repository();
+    if !can_read_commit_objects(repo, location) {
+        return None;
+    }
+    let commit = repo.find_commit(Oid::from_str(commit).ok()?).ok()?;
+    Some(commit.parent_ids().next().map(|id| id.to_string()))
+}
+
+/// C#: `PorcelainDiffMatchesPlumbing`: `git diff A B` differs from `diff-tree` only through these settings.
+pub(crate) fn porcelain_diff_matches_plumbing(git: &Git, location: &RepositoryLocation) -> bool {
+    (|| -> Option<bool> {
+        git.standard_attribute_files()?;
+        let lease = git.native().open(git, &object_directory(location), location)?;
+        let config = lease.repository().config().ok()?;
+        if ["diff.relative", "diff.orderfile", "diff.ignoresubmodules", "diff.external"].iter().any(|key| config_has(&config, key)) {
+            return Some(false);
+        }
+        let mut ignored = false;
+        config
+            .entries(None)
+            .ok()?
+            .for_each(|entry| {
+                if let Some(name) = entry.name() {
+                    let name = name.to_ascii_lowercase();
+                    ignored |= name.starts_with("submodule.") && name.ends_with(".ignore");
+                }
+            })
+            .ok()?;
+        Some(!ignored)
+    })()
+    .unwrap_or(false)
 }
 
 /// `%aI`: ISO 8601 with the author's offset. Git prints UTC as `Z` from 2.46 and as `+00:00` up to 2.43.

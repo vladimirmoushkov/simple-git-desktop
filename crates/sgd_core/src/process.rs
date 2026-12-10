@@ -89,6 +89,8 @@ pub(crate) fn safe_error(message: &str) -> String {
 pub(crate) struct RunOptions {
     pub literal_paths: bool,
     pub output_limit: Option<usize>,
+    /// A long-lived helper: standard input is a pipe and diagnostics are dropped (C#: `StartHelper`).
+    pub helper: bool,
 }
 
 /// The real Git binary behind Git for Windows' `cmd\git.exe` wrapper and its Unix tools directory.
@@ -140,12 +142,17 @@ impl GitProcess {
         Ok(GitResult { exit_code, output: String::from_utf8_lossy(&out).into_owned(), error: String::from_utf8_lossy(&err).into_owned() })
     }
 
+    /// Starts a long-lived read-only helper (binary standard streams; never takes optional locks).
+    pub fn start_helper(&self, directory: &Path, args: &[String]) -> Result<std::process::Child> {
+        self.start(directory, args, &RunOptions { helper: true, ..Default::default() })
+    }
+
     fn start(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<std::process::Child> {
         // Local commands start the real binary with the wrapper's environment (see GitProcess.Start).
         let local = if uses_local_client(args) { self.local_client() } else { None };
         let mut command = Command::new(local.map(|l| &l.executable).unwrap_or(&self.executable));
         command.current_dir(directory);
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdin(if options.helper { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(if options.helper { Stdio::null() } else { Stdio::piped() });
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

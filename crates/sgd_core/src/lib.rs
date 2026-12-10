@@ -9,6 +9,7 @@
 //! a small checkout, the first History commits, the commit's file list), under the same conditions, and falls back
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
+mod helper;
 mod index;
 mod model;
 mod native;
@@ -42,6 +43,7 @@ struct Inner {
     options: RwLock<ReadOptions>,
     version: OnceLock<Option<GitVersion>>,
     native: native::Native,
+    helpers: helper::HelperPool,
     routes_used: std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>,
 }
 
@@ -76,7 +78,7 @@ impl Git {
         let process = GitProcess::new(executable.clone());
         Git {
             executable: Arc::new(executable),
-            inner: Arc::new(Inner { process, options: RwLock::new(ReadOptions::default()), version: OnceLock::new(), native: native::Native::new(), routes_used: Default::default() }),
+            inner: Arc::new(Inner { process, options: RwLock::new(ReadOptions::default()), version: OnceLock::new(), native: native::Native::new(), helpers: helper::HelperPool::new(), routes_used: Default::default() }),
         }
     }
 
@@ -105,7 +107,31 @@ impl Git {
     }
 
     pub(crate) fn used(&self, read: &'static str, native: bool) {
-        self.inner.routes_used.lock().unwrap().insert(read, if native { "native" } else { "command" });
+        self.used_route(read, if native { "native" } else { "command" });
+    }
+
+    pub(crate) fn used_route(&self, read: &'static str, route: &'static str) {
+        self.inner.routes_used.lock().unwrap().insert(read, route);
+    }
+
+    /// Starts the long-lived diff-tree helper for the repository ahead of the first History selection, so the first
+    /// commit file list does not wait for a process start (C#: `WarmUpAsync`). Blocking: call it on a background
+    /// thread after opening. Optional, and safe to call repeatedly; a failure to start is not an error.
+    pub fn warm_up(&self, location: &RepositoryLocation) {
+        let _ = self.inner.helpers.try_use(self, location, |_| Ok(()));
+    }
+
+    /// Stops this library's helper processes and closes its cached handles for every checkout of the repository
+    /// (C#: `CloseRepository`). Call it when the UI closes a repository, and before the app writes to a repository
+    /// whose helper might hold files (a repack on Windows). Later reads reopen what they need.
+    pub fn close_repository(&self, location: &RepositoryLocation) {
+        self.inner.helpers.release(location);
+        self.inner.native.release_handles();
+    }
+
+    /// Diff-tree helpers started so far (the dump example and the benchmarks).
+    pub fn helpers_started(&self) -> usize {
+        self.inner.helpers.started()
     }
 
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {
@@ -184,7 +210,7 @@ impl Git {
         match options.status {
             ReadRoute::Native => true,
             ReadRoute::Command => false,
-            ReadRoute::Auto => {
+            ReadRoute::Auto | ReadRoute::Helper => {
                 native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
                     && self.native().routes.prefer_native(&location.git_directory.to_string_lossy())
             }
@@ -299,21 +325,64 @@ impl Git {
             None => None,
         };
         let options = self.read_options();
-        let use_native = match options.commit_files {
-            ReadRoute::Native => true,
-            ReadRoute::Command => false,
+        // C#: CommitFilesRoute. A warm helper answers in milliseconds on any repository size; without one, small
+        // repositories are answered in-process and larger ones start the helper (one process start, like the
+        // command line, and the following selections are cheap).
+        let route = match options.commit_files {
             ReadRoute::Auto => {
-                location.worktree_path.is_some()
+                if self.inner.helpers.is_warm(location) {
+                    ReadRoute::Helper
+                } else if location.worktree_path.is_some()
                     && native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
+                {
+                    ReadRoute::Native
+                } else {
+                    ReadRoute::Helper
+                }
             }
+            route => route,
         };
-        if use_native && commit.len() == 40
-            && let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
-                self.used("commit_files", true);
-                return Ok(files);
-            }
+        if route == ReadRoute::Native && commit.len() == 40
+            && let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref())
+        {
+            self.used("commit_files", true);
+            return Ok(files);
+        }
+        if matches!(route, ReadRoute::Native | ReadRoute::Helper)
+            && let Some(files) = self.commit_files_helper(location, &commit, parent.as_deref())
+        {
+            self.used_route("commit_files", "helper");
+            return Ok(files);
+        }
         self.used("commit_files", false);
         self.commit_files_command(location, &commit, parent.as_deref())
+    }
+
+    /// C#: `TryListCommitFilesWithHelperAsync`. A parent that is not given is the first parent, read from the commit
+    /// object (the command route names it the same way); the helper compares like `git diff A B`, which differs from
+    /// plumbing only through some settings and submodule rules, so those cases are left to the command line.
+    fn commit_files_helper(&self, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> Option<Vec<CommitFile>> {
+        if !is_object_id(commit) {
+            return None;
+        }
+        let first_parent;
+        let parent = match parent {
+            Some(parent) => Some(parent),
+            None => {
+                first_parent = native::first_parent(self, location, commit)?;
+                first_parent.as_deref()
+            }
+        };
+        if parent.is_some() && !native::porcelain_diff_matches_plumbing(self, location) {
+            return None;
+        }
+        let commit = commit.to_ascii_lowercase();
+        let parent = parent.map(str::to_ascii_lowercase);
+        let changes = self.inner.helpers.try_use(self, location, |helper| helper.changes(&commit, parent.as_deref()))?;
+        if parent.is_some() && changes.iter().any(|c| c.source_mode == "160000" || c.target_mode == "160000") {
+            return None;
+        }
+        Some(changes.into_iter().map(|c| CommitFile { path: c.path, old_path: c.old_path, code: c.status }).collect())
     }
 
     /// C#: `ListCommitFilesWithProcessAsync`. Without a parent, a root commit is compared with the empty tree and any

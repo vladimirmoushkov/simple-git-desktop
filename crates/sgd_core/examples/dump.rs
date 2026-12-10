@@ -6,7 +6,8 @@
 //! commit files; `--times N` repeats the read N times (every time is printed, the last result is the one shown);
 //! `--page-size N` (History, default 200).
 //! `patch-compare [--commits N]` compares the in-process patch with the command route's, byte for byte, for every change
-//! of the status and every file of the first N commits (default 50).
+//! of the status and every file of the first N commits (default 50); `--max-files N` samples at most N files per commit
+//! (default 200, evenly spread; the skipped count is printed); `--commit-ids a,b` compares those commits too.
 
 use sgd_core::*;
 use std::path::PathBuf;
@@ -36,6 +37,8 @@ fn main() -> anyhow::Result<()> {
         page_size = value.parse()?;
     }
     let commits_wanted: usize = take(&mut args, "--commits").and_then(|v| v.parse().ok()).unwrap_or(50);
+    let max_files: usize = take(&mut args, "--max-files").and_then(|v| v.parse().ok()).unwrap_or(200);
+    let extra_commits: Vec<String> = take(&mut args, "--commit-ids").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default();
     if args.len() < 2 {
         eprintln!("usage: dump <checkout> status|worktrees|branches|history [page]|files <commit>|patch <path> [--staged|--commit <id>|--untracked]|stashes|identity [--route command|native|auto] [--times N]");
         std::process::exit(2);
@@ -143,7 +146,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             "patch-compare" => {
-                patch_compare(&git, &location, commits_wanted)?;
+                patch_compare(&git, &location, commits_wanted, max_files, &extra_commits)?;
             }
             "patch" => {
                 let path = rest.first().cloned().expect("patch <path>");
@@ -313,7 +316,7 @@ fn median(values: &mut [f64]) -> f64 {
     values.get(values.len() / 2).copied().unwrap_or(0.0)
 }
 
-fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize) -> anyhow::Result<()> {
+fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize, max_files: usize, extra: &[String]) -> anyhow::Result<()> {
     let directory = location.command_directory().clone();
     let request = |path: &str, kind: DiffKind, commit: Option<String>, parent: Option<String>| DiffRequest {
         directory: directory.clone(),
@@ -335,13 +338,20 @@ fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize) -> an
         compare_one(git, location, &r, &format!("worktree {}", change.path), &mut working);
     }
     let mut commit_counts = Counts::default();
-    let history = git.history_page(location, &status.head.clone().unwrap_or_else(|| "HEAD".into()), 0, commits)?;
-    let mut files = 0;
-    for commit in &history.items {
-        for file in git.commit_files(location, &commit.id, None)? {
-            if file.old_path.is_some() {
-                continue;
-            }
+    let mut history = git.history_page(location, &status.head.clone().unwrap_or_else(|| "HEAD".into()), 0, commits)?.items;
+    for name in extra {
+        history.extend(git.history_page(location, name, 0, 1)?.items);
+    }
+    let (mut files, mut skipped) = (0, 0);
+    for commit in &history {
+        let all: Vec<_> = git.commit_files(location, &commit.id, None)?.into_iter().filter(|f| f.old_path.is_none()).collect();
+        let step = all.len().div_ceil(max_files.max(1)).max(1);
+        let chosen: Vec<_> = all.iter().step_by(step).collect();
+        skipped += all.len() - chosen.len();
+        if all.len() > chosen.len() {
+            println!("commit {}: {} files, sampled {}", &commit.id[..8], all.len(), chosen.len());
+        }
+        for file in chosen {
             files += 1;
             let r = request(&file.path, DiffKind::Commit, Some(commit.id.clone()), None);
             compare_one(git, location, &r, &format!("commit {} {}", &commit.id[..8], file.path), &mut commit_counts);
@@ -361,6 +371,6 @@ fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize) -> an
             median(&mut counts.command_ms)
         );
     }
-    println!("commits {}, files {}", history.items.len(), files);
+    println!("commits {}, files {}, skipped by --max-files {}", history.len(), files, skipped);
     Ok(())
 }

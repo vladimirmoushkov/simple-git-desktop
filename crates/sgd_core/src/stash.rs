@@ -1,0 +1,421 @@
+//! Stashes: list, push, apply (with or without dropping), drop, and a stash's files and comparisons. Port of
+//! `GitRepository.Stash.cs`. Writes run under the repository's write lock; apply and drop first check that
+//! `stash@{n}` is still the commit the caller saw.
+
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::*;
+use crate::native::{ReadRoute, file_stamp};
+use crate::parse::{ensure_object_id, lines, operation};
+use crate::process::{GitResult, git_error};
+use anyhow::Result;
+use std::path::Path;
+
+/// What every stash write says when `stash@{n}` is no longer the stash the caller saw.
+pub const STASH_LIST_CHANGED: &str = "The stash list changed. Try again.";
+
+/// The log format of the stash list: id, reflog subject, committer time and parents, NUL separated (`-z`).
+const STASH_FORMAT: &str = "--format=%H%x00%gs%x00%ct%x00%P";
+
+impl Git {
+    /// A cheap fingerprint of the stash list (the stash reference, its reflog and packed references: sizes and write
+    /// times, no Git process). Equal fingerprints mean `stashes` returns the same list (C#: `ReadStashStamp`).
+    pub fn read_stash_stamp(&self, location: &RepositoryLocation) -> String {
+        let common = &location.common_directory;
+        [
+            common.join("logs").join("refs").join("stash"),
+            common.join("refs").join("stash"),
+            common.join("packed-refs"),
+            // The reftable backend keeps references and logs in tables; its table list changes with every update.
+            common.join("reftable").join("tables.list"),
+        ]
+        .iter()
+        .map(|file| file_stamp(file))
+        .collect::<Vec<_>>()
+        .join("|")
+    }
+
+    /// The repository's stashes, newest first (`git stash list`; C#: `ListStashesAsync`). Empty for a bare
+    /// repository.
+    pub fn stashes(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
+        let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
+        // Git lists the stash from its reflog. With the files backend and no reflog there is nothing to list (Git prints
+        // nothing even when refs/stash itself exists), so no process is needed: the common case of a repository that
+        // never stashed.
+        if !location.common_directory.join("reftable").is_dir()
+            && !location.common_directory.join("logs").join("refs").join("stash").is_file()
+        {
+            return Ok(vec![]);
+        }
+        if self.read_options().stash != ReadRoute::Command
+            && let Some(native) = self.try_read_stash_list(location)
+        {
+            self.used("stash", true);
+            return Ok(parse_stash_list(&native));
+        }
+        self.used("stash", false);
+        let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;
+        result.ensure_success(&[])?;
+        Ok(parse_stash_list(&result.output))
+    }
+
+    /// What `git stash list -z --format=%H%x00%gs%x00%ct%x00%P` prints, read in-process: the stash reflog
+    /// (`logs/refs/stash`, newest entry last in the file, first in the list) and each entry's commit (committer time
+    /// and parents, through libgit2). None where Git could answer differently: the reftable backend, replace
+    /// references, grafts, a shallow repository, environment variables that change what Git reads, an entry without a
+    /// commit (C#: `TryReadStashList`).
+    pub(crate) fn try_read_stash_list(&self, location: &RepositoryLocation) -> Option<String> {
+        let common = &location.common_directory;
+        let log = common.join("logs").join("refs").join("stash");
+        let packed = common.join("packed-refs");
+        let packed_has =
+            |matches: fn(&str) -> bool| std::fs::read_to_string(&packed).is_ok_and(|text| text.lines().any(matches));
+        let replace = common.join("refs").join("replace");
+        if self.standard_attribute_files().is_none()
+            || common.join("reftable").is_dir()
+            || common.join("shallow").is_file()
+            || common.join("info").join("grafts").is_file()
+            || replace.is_dir() && std::fs::read_dir(&replace).is_ok_and(|mut entries| entries.next().is_some())
+            || packed_has(|line| line.contains(" refs/replace/"))
+        {
+            return None;
+        }
+        if !log.is_file() {
+            return Some(String::new());
+        }
+        // Git walks the reflog of an existing refs/stash only.
+        if !common.join("refs").join("stash").is_file() && !packed_has(|line| line.ends_with(" refs/stash")) {
+            return None;
+        }
+        let text = String::from_utf8(std::fs::read(&log).ok()?).ok()?;
+        let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
+        let lease = self.native().open(self, location.command_directory(), location)?;
+        let repo = lease.repository();
+        let mut output = String::new();
+        for line in entries.iter().rev() {
+            // "<old> <new> <committer> <time> <zone>\t<message>"
+            let id = (line.len() >= 82 && line.as_bytes()[40] == b' ' && line.as_bytes()[81] == b' ')
+                .then(|| &line[41..81])?;
+            if !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) || id.bytes().all(|b| b == b'0') {
+                return None;
+            }
+            let commit = repo.find_commit(git2::Oid::from_str(id).ok()?).ok()?;
+            let subject = line.find('\t').map_or("", |tab| &line[tab + 1..]);
+            if !output.is_empty() {
+                output.push('\0');
+            }
+            let parents: Vec<String> = commit.parent_ids().map(|parent| parent.to_string()).collect();
+            output.push_str(&format!(
+                "{id}\0{subject}\0{}\0{}",
+                commit.committer().when().seconds(),
+                parents.join(" ")
+            ));
+        }
+        Some(output)
+    }
+
+    /// `git stash push [--include-untracked] [-m message]`. "No local changes to save" is a result (`created` false),
+    /// not an error. `cancel` applies only while waiting for another write to the repository (C#: `StashAsync`).
+    pub fn stash(
+        &self,
+        location: &RepositoryLocation,
+        message: Option<&str>,
+        include_untracked: bool,
+        cancel: &Cancel,
+    ) -> Result<StashPushResult> {
+        self.in_write_lock(location, Some(cancel), None, None, || {
+            let directory = Git::require_worktree(location)?;
+            if let Some(operation) = operation(&location.git_directory) {
+                return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
+            }
+            let before = self.stash_tip(&directory)?;
+            let mut args: Vec<String> = vec!["stash".into(), "push".into()];
+            if include_untracked {
+                args.push("--include-untracked".into());
+            }
+            if let Some(message) = message.filter(|m| !m.trim().is_empty()) {
+                args.push("--message".into());
+                args.push(message.trim().to_string());
+            }
+            let result = self.run_with(&directory, &args, &writes())?;
+            result.ensure_success(&[])?;
+            let after = self.stash_tip(&directory)?;
+            Ok(match after {
+                Some(id) if Some(&id) != before.as_ref() => StashPushResult { created: true, id: Some(id) },
+                _ => StashPushResult { created: false, id: None },
+            })
+        })
+    }
+
+    /// Applies `stash` to the checkout as `git stash apply --index` does, after checking that `stash@{n}` is still that
+    /// commit. When Git cannot restore the staged state ("conflicts in index") the changes are applied unstaged instead
+    /// (`index_restored` false). Conflicts are a result with the unmerged paths, and the stash is kept. With `drop` the
+    /// stash is dropped after a clean apply (checked by commit ID again). Git's refusals (local changes or untracked
+    /// files in the way) are errors and change nothing it did not report (C#: `ApplyStashAsync`).
+    pub fn apply_stash(
+        &self,
+        location: &RepositoryLocation,
+        stash: &StashEntry,
+        drop: bool,
+        cancel: &Cancel,
+    ) -> Result<StashApplyResult> {
+        ensure_object_id(&stash.id)?;
+        self.in_write_lock(location, Some(cancel), None, None, || {
+            let directory = Git::require_worktree(location)?;
+            if let Some(operation) = operation(&location.git_directory) {
+                return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
+            }
+            self.verify_stash(&directory, stash)?;
+            if !self.unmerged_paths(&directory)?.is_empty() {
+                return Err(git_error("Resolve the conflicts in this checkout before applying a stash.", 1));
+            }
+            let staged = self.has_staged_changes(&directory, stash)?;
+
+            // Apply by commit ID: exactly the stash that was checked, whatever happens to the list meanwhile.
+            let apply = |args: &[&str]| {
+                let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+                self.run_with(&directory, &args, &writes())
+            };
+            let mut result = apply(&["stash", "apply", "--index", &stash.id])?;
+            let mut index_restored = true;
+            if result.exit_code != 0 && is_index_conflict(&result) {
+                // The staged state cannot be restored on this index: apply the changes unstaged (Git left the checkout
+                // as it was).
+                index_restored = false;
+                result = apply(&["stash", "apply", &stash.id])?;
+            }
+            if result.exit_code != 0 {
+                let conflicts = self.unmerged_paths(&directory)?;
+                if conflicts.is_empty() {
+                    result.ensure_success(&[])?;
+                }
+                // With conflicts Git does not restore the index ("Index was not unstashed").
+                return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false });
+            }
+            let mut dropped = false;
+            if drop && self.stash_at(&directory, stash.index)?.as_deref() == Some(stash.id.as_str()) {
+                self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])?;
+                dropped = true;
+            }
+            Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped })
+        })
+    }
+
+    /// Drops `stash` (`git stash drop stash@{n}`) after checking that it is still that commit (C#: `DropStashAsync`).
+    pub fn drop_stash(&self, location: &RepositoryLocation, stash: &StashEntry, cancel: &Cancel) -> Result<()> {
+        ensure_object_id(&stash.id)?;
+        self.in_write_lock(location, Some(cancel), None, None, || {
+            let directory = Git::require_worktree(location)?;
+            self.verify_stash(&directory, stash)?;
+            self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])
+        })
+    }
+
+    /// The files of `stash`: its tracked changes (`stash^1` to `stash`, with renames) followed by its untracked files
+    /// (the tree of `stash^3`, as Added). Read the same way History reads a commit's files (C#: `StashChangesAsync`).
+    pub fn stash_changes(&self, location: &RepositoryLocation, stash: &StashEntry) -> Result<Vec<StashFile>> {
+        ensure_object_id(&stash.id)?;
+        let tracked = self.commit_files(location, &stash.id, Some(stash.base_id()))?;
+        let mut files: Vec<StashFile> = tracked
+            .into_iter()
+            .map(|file| StashFile { path: file.path, old_path: file.old_path, code: file.code, is_untracked: false })
+            .collect();
+        if let Some(untracked) = stash.untracked_id() {
+            let added = self.commit_files(location, untracked, None)?;
+            files.extend(added.into_iter().map(|file| StashFile {
+                path: file.path,
+                old_path: None,
+                code: 'A',
+                is_untracked: true,
+            }));
+        }
+        Ok(files)
+    }
+
+    /// The comparison of one file of a stash, as History compares a commit with a chosen parent: a tracked change is the
+    /// stash commit against its base commit, an untracked file the untracked-files commit against nothing (Added).
+    pub fn stash_diff_request(location: &RepositoryLocation, stash: &StashEntry, file: &StashFile) -> DiffRequest {
+        let directory = location.command_directory().clone();
+        if file.is_untracked {
+            DiffRequest {
+                directory,
+                path: file.path.clone(),
+                old_path: None,
+                kind: DiffKind::Commit,
+                commit: stash.untracked_id().map(String::from),
+                parent: None,
+                ignore_whitespace: false,
+                full_context: false,
+            }
+        } else {
+            DiffRequest {
+                directory,
+                path: file.path.clone(),
+                old_path: file.old_path.clone(),
+                kind: DiffKind::Commit,
+                commit: Some(stash.id.clone()),
+                parent: Some(stash.base_id().to_string()),
+                ignore_whitespace: false,
+                full_context: false,
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    fn verify_stash(&self, directory: &Path, stash: &StashEntry) -> Result<()> {
+        match self.stash_at(directory, stash.index)? {
+            Some(id) if id.eq_ignore_ascii_case(&stash.id) => Ok(()),
+            _ => Err(git_error(STASH_LIST_CHANGED, 1)),
+        }
+    }
+
+    /// The commit of `stash@{n}`, or None when there is no such entry.
+    fn stash_at(&self, directory: &Path, index: usize) -> Result<Option<String>> {
+        let spec = format!("refs/stash@{{{index}}}^{{commit}}");
+        let result = self.run(directory, &["rev-parse", "--verify", "--quiet", &spec])?;
+        result.ensure_success(&[1, 128])?;
+        Ok((result.exit_code == 0).then(|| result.output.trim().to_string()))
+    }
+
+    fn stash_tip(&self, directory: &Path) -> Result<Option<String>> {
+        let result = self.run(directory, &["rev-parse", "--verify", "--quiet", "refs/stash^{commit}"])?;
+        result.ensure_success(&[1, 128])?;
+        Ok((result.exit_code == 0).then(|| result.output.trim().to_string()))
+    }
+
+    /// The stash's index commit differs from its base: it holds staged changes.
+    fn has_staged_changes(&self, directory: &Path, stash: &StashEntry) -> Result<bool> {
+        if stash.parents.len() < 2 {
+            return Ok(false);
+        }
+        let base = format!("{}^{{tree}}", stash.base_id());
+        let index = format!("{}^{{tree}}", stash.parents[1]);
+        let result = self.run(directory, &["rev-parse", &base, &index])?;
+        result.ensure_success(&[])?;
+        let trees = lines(&result.output);
+        Ok(trees.len() == 2 && trees[0] != trees[1])
+    }
+
+    /// Paths with unmerged index entries (`git ls-files --unmerged`), each once.
+    pub(crate) fn unmerged_paths(&self, directory: &Path) -> Result<Vec<String>> {
+        let result = self.run(directory, &["ls-files", "--unmerged", "-z"])?;
+        result.ensure_success(&[])?;
+        let mut paths: Vec<String> = Vec::new();
+        for entry in result.output.split('\0').filter(|entry| !entry.is_empty()) {
+            if let Some(tab) = entry.find('\t')
+                && !entry[tab + 1..].is_empty()
+                && !paths.iter().any(|path| path == &entry[tab + 1..])
+            {
+                paths.push(entry[tab + 1..].to_string());
+            }
+        }
+        Ok(paths)
+    }
+}
+
+/// A write: options for `run_with`.
+fn writes() -> crate::process::RunOptions {
+    crate::process::RunOptions { writes: true, ..Default::default() }
+}
+
+/// Git refused `--index` because the staged changes do not apply to the current index.
+fn is_index_conflict(result: &GitResult) -> bool {
+    let text = format!("{}\n{}", result.error, result.output).to_ascii_lowercase();
+    text.contains("conflicts in index") || text.contains("try without --index")
+}
+
+/// Splits Git's stash subject: "On <branch>: <message>" (a message was given), "WIP on <branch>: <commit> <subject>"
+/// (none was). A detached HEAD reads "(no branch)". Branch names cannot contain ':'. Returns (branch, message, work in
+/// progress). C#: `ParseStashSubject`.
+pub(crate) fn parse_stash_subject(subject: &str) -> (Option<String>, String, bool) {
+    for (prefix, automatic) in [("WIP on ", true), ("On ", false)] {
+        let Some(rest) = subject.strip_prefix(prefix) else { continue };
+        let Some(colon) = rest.find(": ") else { break };
+        let branch = &rest[..colon];
+        return (
+            if branch == "(no branch)" || branch.is_empty() { None } else { Some(branch.to_string()) },
+            rest[colon + 2..].to_string(),
+            automatic,
+        );
+    }
+    (None, subject.to_string(), false)
+}
+
+/// C#: `ParseStashList` over `%H%x00%gs%x00%ct%x00%P` records.
+pub(crate) fn parse_stash_list(output: &str) -> Vec<StashEntry> {
+    // -z ends every entry with NUL, and the format separates its four fields with NUL.
+    let fields: Vec<&str> = output.split('\0').collect();
+    let mut stashes = Vec::new();
+    let mut index = 0;
+    while index + 3 < fields.len() {
+        let id = fields[index].trim_matches(['\n', '\r']);
+        if id.is_empty() {
+            break;
+        }
+        let subject = fields[index + 1];
+        let created = fields[index + 2].trim().parse::<i64>().unwrap_or(i64::MIN);
+        let parents: Vec<String> = fields[index + 3].split(' ').filter(|p| !p.is_empty()).map(String::from).collect();
+        index += 4;
+        if parents.len() < 2 {
+            continue; // not a stash commit (Git's reflog may hold anything a script stored)
+        }
+        let (branch, message, automatic) = parse_stash_subject(subject);
+        stashes.push(StashEntry {
+            index: stashes.len(),
+            id: id.to_string(),
+            subject: subject.to_string(),
+            message,
+            branch,
+            is_work_in_progress: automatic,
+            created,
+            parents,
+        });
+    }
+    stashes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stash_subjects_are_split() {
+        assert_eq!(parse_stash_subject("On main: fix the thing"), (Some("main".into()), "fix the thing".into(), false));
+        assert_eq!(
+            parse_stash_subject("WIP on feature/x: 1a2b3c4 subject: more"),
+            (Some("feature/x".into()), "1a2b3c4 subject: more".into(), true)
+        );
+        assert_eq!(parse_stash_subject("WIP on (no branch): 1a2b3c4 s"), (None, "1a2b3c4 s".into(), true));
+        assert_eq!(parse_stash_subject("something else"), (None, "something else".into(), false));
+        assert_eq!(parse_stash_subject("On main"), (None, "On main".into(), false));
+    }
+
+    #[test]
+    fn a_stash_list_is_parsed_and_foreign_entries_are_skipped() {
+        let id = |c: char| c.to_string().repeat(40);
+        let output = format!(
+            "{}\0On main: one\0 1700000000\0{} {}\0{}\0WIP on main: abc s\0xyz\0{} {} {}\0{}\0not a stash\0 1\0{}\0",
+            id('a'),
+            id('1'),
+            id('2'),
+            id('b'),
+            id('3'),
+            id('4'),
+            id('5'),
+            id('c'),
+            id('6')
+        );
+        let stashes = parse_stash_list(&output);
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(stashes[0].index, 0);
+        assert_eq!(stashes[0].created, 1_700_000_000);
+        assert_eq!(stashes[0].name(), "stash@{0}");
+        assert_eq!(stashes[0].untracked_id(), None);
+        assert_eq!(stashes[1].index, 1);
+        assert_eq!(stashes[1].created, i64::MIN);
+        assert!(stashes[1].is_work_in_progress);
+        assert_eq!(stashes[1].untracked_id(), Some(id('5').as_str()));
+        assert_eq!(stashes[1].base_id(), id('3'));
+    }
+}

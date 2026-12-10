@@ -9,6 +9,7 @@
 //! a small checkout, the first History commits, the commit's file list), under the same conditions, and falls back
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
+mod cancel;
 mod helper;
 mod index;
 mod model;
@@ -19,6 +20,7 @@ mod patchformat;
 mod process;
 mod startup;
 
+pub use cancel::{Cancel, Cancelled, Linked, Registration, is_cancelled};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use process::GitError;

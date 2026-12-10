@@ -79,6 +79,20 @@ struct Ruler {
     marks: Vec<(f32, f32, u8)>,
 }
 
+/// See `DiffView::probe`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewProbe {
+    /// (x, y) scroll offsets.
+    pub offset: (f32, f32),
+    /// (x, y) largest offsets.
+    pub max: (f32, f32),
+    pub extent_y: f32,
+    pub bounds: Option<Bounds<Pixels>>,
+    /// The vertical track's centre, from the view's right edge.
+    pub track_center_x: f32,
+    pub can_next: bool,
+}
+
 pub struct DiffView {
     focus: FocusHandle,
     doc: Option<Arc<Document>>,
@@ -93,6 +107,8 @@ pub struct DiffView {
     offset_y: f32,
     /// Size of the element at the last paint (before the first paint: a plausible default).
     size: (f32, f32),
+    /// Where the last frame painted the view, in window coordinates (for the bench's track clicks).
+    window_bounds: Option<Bounds<Pixels>>,
     cw: f32,
     code_font: Option<Font>,
     lines: HashMap<(u32, u32, bool), ShapedLine>,
@@ -131,6 +147,7 @@ impl DiffView {
             offset_x: 0.0,
             offset_y: 0.0,
             size: (900.0, 600.0),
+            window_bounds: None,
             cw: 7.5,
             code_font: None,
             lines: HashMap::new(),
@@ -345,6 +362,19 @@ impl DiffView {
     fn clamp(&mut self) {
         self.offset_y = self.offset_y.clamp(0.0, self.max_y());
         self.offset_x = self.offset_x.clamp(0.0, self.max_x());
+    }
+
+    /// For the bench (read-only): offsets, their ranges, the row extent, the painted bounds and the vertical
+    /// track's centre x in window coordinates.
+    pub fn probe(&self) -> ViewProbe {
+        ViewProbe {
+            offset: (self.offset_x, self.offset_y),
+            max: (self.max_x(), self.max_y()),
+            extent_y: self.row_count() as f32 * LINE_HEIGHT,
+            bounds: self.window_bounds,
+            track_center_x: VBAR_WIDTH / 2.0,
+            can_next: self.can_go_next(),
+        }
     }
 
     pub fn scroll_to(&mut self, y: f32, x: Option<f32>, cx: &mut Context<Self>) {
@@ -609,6 +639,7 @@ impl DiffView {
             self.tags.clear();
         }
         self.size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        self.window_bounds = Some(bounds);
         self.clamp();
         let origin = bounds.origin;
         window.paint_quad(fill(bounds, palette.surface_bg));

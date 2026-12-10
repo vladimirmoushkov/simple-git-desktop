@@ -24,6 +24,7 @@ use sgd_model::{Document, Status};
 use ui::Tooltip;
 
 use self::view::{DiffEvent, DiffView};
+pub use self::view::ViewProbe;
 use crate::palette::Palette;
 
 pub use sgd_model::Layout;
@@ -101,6 +102,15 @@ pub struct ComparisonPane {
 
 impl EventEmitter<ComparisonEvent> for ComparisonPane {}
 
+/// See `ComparisonPane::probe`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaneProbe {
+    pub document: usize,
+    pub loading: bool,
+    pub rows: Option<usize>,
+    pub view: ViewProbe,
+}
+
 impl Focusable for ComparisonPane {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.diff.read(cx).focus_handle(cx)
@@ -145,6 +155,38 @@ impl ComparisonPane {
             pending_shown: None,
             _subscriptions: vec![subscription],
         }
+    }
+
+    /// For the bench (read-only): the shown document's identity (0 for none), whether a read is running, and the
+    /// view's geometry.
+    pub fn probe(&self, cx: &App) -> PaneProbe {
+        PaneProbe {
+            document: self.document.as_ref().map_or(0, |(doc, _)| Arc::as_ptr(doc) as usize),
+            loading: self.loading,
+            rows: self.document_rows(),
+            view: self.diff.read(cx).probe(),
+        }
+    }
+
+    /// The bench's `document` event fields (C#: `BenchDriver.WriteDocument`).
+    pub fn document_info(&self) -> Option<serde_json::Value> {
+        let (doc, request) = self.document.as_ref()?;
+        Some(serde_json::json!({
+            "path": request.path,
+            "rows": doc.row_count(Layout::Split),
+            "unifiedRows": doc.row_count(Layout::Unified),
+            "additions": doc.additions,
+            "removals": doc.removals,
+            "maxColumns": doc.max_columns,
+            "buildMs": (doc.build_ms * 10.0).round() / 10.0,
+            "estimatedMb": (doc.estimated_bytes as f64 / 1048576.0 * 10.0).round() / 10.0,
+            "status": format!("{:?}", doc.status()),
+        }))
+    }
+
+    /// Scrolls the diff (the bench's programmatic steps).
+    pub fn scroll_to(&mut self, y: f32, x: Option<f32>, cx: &mut Context<Self>) {
+        self.diff.update(cx, |diff, cx| diff.scroll_to(y, x, cx));
     }
 
     /// Nothing is being read, built or coloured.
@@ -221,6 +263,8 @@ impl ComparisonPane {
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some((location, request)) = self.last.clone() else { return };
         let request = self.with_options(request);
+        // The same request again (a refresh revalidating the shown file) keeps its colouring going.
+        let same_request = self.request.as_ref() == Some(&request);
         self.generation += 1;
         let generation = self.generation;
         self.request = Some(request.clone());
@@ -240,8 +284,10 @@ impl ComparisonPane {
 
         self.loading = true;
         self.show_loading = false;
-        self.syntax_task = None;
-        self.syntax_busy = false;
+        if !same_request {
+            self.syntax_task = None;
+            self.syntax_busy = false;
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             this.update(cx, |this, cx| {
@@ -280,6 +326,16 @@ impl ComparisonPane {
             }
             Ok(loaded) => {
                 let doc = loaded.doc;
+                // Revalidated unchanged (C#: the shown document is kept and `Presented` raised): nothing is redrawn.
+                if self.error.is_none()
+                    && let Some((shown, shown_request)) = &self.document
+                    && Arc::ptr_eq(shown, &doc)
+                    && shown_request == &request
+                {
+                    self.timings.from_cache = loaded.from_cache;
+                    cx.notify();
+                    return;
+                }
                 self.timings = Timings { read_ms: loaded.read_ms, build_ms: doc.build_ms, from_cache: loaded.from_cache, rows: doc.row_count(self.layout) };
                 if doc.status() == Status::Failed {
                     let message = doc.error.clone().unwrap_or_default();
@@ -629,7 +685,7 @@ impl ComparisonPane {
                     .text_color(palette.text_muted)
                     .child(SharedString::from(position)),
             )
-            .child(button("next", icons::ARROW_DOWN, can_next, "Next change").on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.next_change(cx))))
+            .child(button("next", icons::ARROW_DOWN, can_next, "Next change").relative().child(crate::kit::probe("diff:next")).on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.next_change(cx))))
             .child(button("more", icons::MORE, true, "More actions for this file"));
 
         div()

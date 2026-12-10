@@ -102,6 +102,11 @@ pub fn memory(phase: &str) {
     );
 }
 
+/// Stalls so far (a scroll phase records its own count).
+pub fn stall_count() -> u64 {
+    STALLS.load(Ordering::Relaxed)
+}
+
 /// `end` event; the runner stops the process after it.
 pub fn end(exit: i32) {
     let stalls = STALLS.load(Ordering::Relaxed);

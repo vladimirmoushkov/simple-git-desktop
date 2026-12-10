@@ -101,6 +101,7 @@ pub fn run() {
                 })
                 .detach();
             let workspace = cx.new(|cx| Workspace::new(repository, startup, window, cx));
+            crate::bench::start(&workspace, window, cx);
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {
                 log_events(&workspace, std::path::PathBuf::from(log), cx);
             }

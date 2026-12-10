@@ -79,6 +79,10 @@ pub enum ShellEvent {
     /// An F5 read finished and its result is applied. With `changed` it is sent after the first frame that shows
     /// the result; without it, as soon as the result was applied (nothing visible changed, so no frame is due).
     Refreshed { changed: bool },
+    /// The first frame that draws a selection the user changed (a change, a commit or a commit's file).
+    SelectionShown,
+    /// The first frame after an F5 started (it shows the busy state).
+    RefreshShown,
     /// Opening a repository failed (message).
     OpenFailed(String),
 }
@@ -92,6 +96,8 @@ struct Milestones {
     history_rows: bool,
     history_files: bool,
     refreshed: bool,
+    selection: bool,
+    refresh_started: bool,
 }
 
 /// What an F5 still waits for; `changed` records whether any part brought something different.
@@ -455,6 +461,7 @@ impl Workspace {
         let (Some(git), Some(location)) = (self.git.clone(), self.location.clone()) else { return };
         self.busy = Some("Refreshing…".into());
         self.refresh_track = Some(RefreshTrack { status: true, ..RefreshTrack::default() });
+        self.milestones.refresh_started = true;
         let status = cx.background_spawn({
             let (git, location) = (git.clone(), location.clone());
             async move { git.status(&location) }
@@ -473,12 +480,15 @@ impl Workspace {
                             track.status = false;
                             track.changed |= changed;
                             track.page = history;
-                            track.secondary = true;
+                            // C#'s F5 raises `Refreshed` once the status is applied (and History re-entered); the stashes
+                            // and the identity are read after it, so they are not part of the refresh.
+                            track.secondary = false;
                         }
                         if history {
                             this.read_page(this.page, true, cx);
                         }
                         this.read_secondary(cx);
+                        this.refresh_check(cx);
                     }
                     Err(error) => {
                         this.busy = None;
@@ -510,6 +520,12 @@ impl Workspace {
             RefreshPart::Secondary => track.secondary = false,
         }
         track.changed |= changed;
+        self.refresh_check(cx);
+    }
+
+    /// Sends `Refreshed` when no part of the F5 is outstanding.
+    fn refresh_check(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.refresh_track.as_ref() else { return };
         if track.status || track.page || track.files || track.secondary {
             return;
         }
@@ -527,6 +543,12 @@ impl Workspace {
     // Changes
 
     fn apply_status(&mut self, status: RepositoryStatus, replaced: bool, cx: &mut Context<Self>) {
+        if !replaced && self.loaded && self.status == status {
+            // Unchanged (C#: `Changes.Load` keeps its lists): the lists and the selection stay, and the shown
+            // comparison is only revalidated.
+            self.show_selection(cx);
+            return;
+        }
         let unstaged: Vec<FileRow> =
             status.changes.iter().filter(|c| c.is_unstaged()).map(|c| FileRow::from_change(c, false)).collect();
         let staged: Vec<FileRow> = status
@@ -592,6 +614,7 @@ impl Workspace {
         let next = Some((section, row.path.clone()));
         if self.selection != next {
             self.selection = next;
+            self.milestones.selection = true;
             self.show_selection(cx);
             cx.notify();
         }
@@ -773,6 +796,7 @@ impl Workspace {
         let Some(&i) = self.commit_view.get(view_index) else { return };
         let id = self.commits[i].commit.id.clone();
         if self.selected_commit.as_deref() != Some(&id) {
+            self.milestones.selection = true;
             self.select_commit_id(id, false, cx);
         }
     }
@@ -832,6 +856,7 @@ impl Workspace {
         let path = self.commit_files[i].path.clone();
         if self.selected_file.as_ref() != Some(&path) {
             self.selected_file = Some(path);
+            self.milestones.selection = true;
             self.show_history_file(cx);
             cx.notify();
         }
@@ -1116,6 +1141,12 @@ impl Workspace {
         if std::mem::take(&mut self.milestones.refreshed) {
             events.push(ShellEvent::Refreshed { changed: true });
         }
+        if std::mem::take(&mut self.milestones.selection) {
+            events.push(ShellEvent::SelectionShown);
+        }
+        if std::mem::take(&mut self.milestones.refresh_started) {
+            events.push(ShellEvent::RefreshShown);
+        }
         self.frame_events.borrow_mut().extend(events);
     }
 
@@ -1126,7 +1157,8 @@ impl Workspace {
         let this = cx.weak_entity();
         gpui::canvas(
             |_, _, _| {},
-            move |_, _, _, cx| {
+            move |_, _, window, cx| {
+                crate::bench::frame_painted(window, cx);
                 let due: Vec<ShellEvent> = std::mem::take(&mut *events.borrow_mut());
                 if due.is_empty() {
                     return;
@@ -1185,6 +1217,29 @@ impl Workspace {
     /// Paths of the selected commit's files as shown (the file filter applied).
     pub fn commit_file_paths(&self) -> Vec<String> {
         self.file_view.iter().filter_map(|&i| self.commit_files.get(i)).map(|row| row.path.clone()).collect()
+    }
+
+    /// Scrolls a list so its row `index` is drawn (C#: `ListBox.ScrollIntoView`); `list` is `unstaged`, `staged`,
+    /// `commit` or `file`, as in the bounds ids.
+    pub fn scroll_into_view(&mut self, list: &str, index: usize, cx: &mut Context<Self>) {
+        let handle = match list {
+            "unstaged" => &self.unstaged_scroll,
+            "staged" => &self.staged_scroll,
+            "commit" => &self.commits_scroll,
+            _ => &self.files_scroll,
+        };
+        handle.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Identity of the two Changes lists (the refresh bench's `listsKept`).
+    pub fn lists_identity(&self) -> (usize, usize) {
+        (Rc::as_ptr(&self.unstaged) as *const () as usize, Rc::as_ptr(&self.staged) as *const () as usize)
+    }
+
+    /// The Changes selection as section and path.
+    pub fn selection_key(&self) -> Option<String> {
+        self.selection.as_ref().map(|(section, path)| format!("{section:?}:{path}"))
     }
 
     /// No read of the shell is in flight (the comparison pane's own reads are not counted).

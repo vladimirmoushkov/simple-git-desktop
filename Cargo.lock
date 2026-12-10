@@ -4758,11 +4758,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures",
  "gpui",
  "gpui_platform",
  "icons",
  "log",
  "menu",
+ "raw-window-handle",
  "serde_json",
  "sgd_core",
  "sgd_model",

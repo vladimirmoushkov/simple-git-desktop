@@ -39,6 +39,7 @@ struct Inner {
     options: RwLock<ReadOptions>,
     version: OnceLock<Option<GitVersion>>,
     native: native::Native,
+    routes_used: std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>,
 }
 
 /// "git version 2.46.2.windows.1" gives (2, 46, 2).
@@ -72,7 +73,7 @@ impl Git {
         let process = GitProcess::new(executable.clone());
         Git {
             executable: Arc::new(executable),
-            inner: Arc::new(Inner { process, options: RwLock::new(ReadOptions::default()), version: OnceLock::new(), native: native::Native::new() }),
+            inner: Arc::new(Inner { process, options: RwLock::new(ReadOptions::default()), version: OnceLock::new(), native: native::Native::new(), routes_used: Default::default() }),
         }
     }
 
@@ -94,6 +95,16 @@ impl Git {
         })
     }
 
+    /// Which route answered the last read of this kind (`"status"`, `"history"`, `"commit_files"`): `"native"` or
+    /// `"command"`. For the dump example and the benchmarks.
+    pub fn last_route(&self, read: &str) -> Option<&'static str> {
+        self.inner.routes_used.lock().unwrap().get(read).copied()
+    }
+
+    fn used(&self, read: &'static str, native: bool) {
+        self.inner.routes_used.lock().unwrap().insert(read, if native { "native" } else { "command" });
+    }
+
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {
         self.inner.process.run(directory, args, &RunOptions::default())
     }
@@ -102,12 +113,24 @@ impl Git {
         self.inner.process.run_owned(directory, args, options)
     }
 
+    pub(crate) fn local_client_path(&self) -> Option<PathBuf> {
+        self.inner.process.local_client().map(|c| c.executable.clone())
+    }
+
     pub(crate) fn native(&self) -> &native::Native {
         &self.inner.native
     }
 
     /// C#: `GitRepository.OpenAsync` (rev-parse) gives the checkout's location.
+    /// The checkout's own folder with a `.git` directory is answered in-process (no `rev-parse` process), under the
+    /// same conditions as the C# `TryReopenWorkspace`; anything else asks Git.
     pub fn open(&self, path: &Path) -> Result<RepositoryLocation> {
+        if self.read_options().status != ReadRoute::Command
+            && let Some(location) = native::try_open(self, path) {
+                self.used("open", true);
+                return Ok(location);
+            }
+        self.used("open", false);
         let path = full_path(path);
         let info = self.run(
             &path,
@@ -140,11 +163,13 @@ impl Git {
             let status = native::try_read_status(self, location);
             self.native().routes.record(&key, true, if status.is_some() { started.elapsed().as_secs_f64() * 1000.0 } else { f64::INFINITY });
             if let Some(status) = status {
+                self.used("status", true);
                 return Ok(status);
             }
         }
         let started = std::time::Instant::now();
         let status = self.status_command(location)?;
+        self.used("status", false);
         if location.worktree_path.is_some() {
             self.native().routes.record(&key, false, started.elapsed().as_secs_f64() * 1000.0);
         }
@@ -219,13 +244,12 @@ impl Git {
         let options = self.read_options();
 
         let mut commits: Option<Vec<Commit>> = None;
-        if options.history != ReadRoute::Command && tip.len() == 40 && skip + wanted <= native::RECENT_HISTORY_LIMIT {
-            if let Some(recent) = native::try_read_recent_history(self, location, &tip) {
-                if recent.commits.len() >= skip + wanted || recent.complete {
+        if options.history != ReadRoute::Command && tip.len() == 40 && skip + wanted <= native::RECENT_HISTORY_LIMIT
+            && let Some(recent) = native::try_read_recent_history(self, location, &tip)
+                && (recent.commits.len() >= skip + wanted || recent.complete) {
                     commits = Some(recent.commits.into_iter().skip(skip).take(wanted).collect());
                 }
-            }
-        }
+        self.used("history", commits.is_some());
         let mut commits = match commits {
             Some(commits) => commits,
             None => self.history_command(location, &tip, skip, wanted)?,
@@ -280,11 +304,12 @@ impl Git {
                     && native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
             }
         };
-        if use_native && commit.len() == 40 {
-            if let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
+        if use_native && commit.len() == 40
+            && let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref()) {
+                self.used("commit_files", true);
                 return Ok(files);
             }
-        }
+        self.used("commit_files", false);
         self.commit_files_command(location, &commit, parent.as_deref())
     }
 

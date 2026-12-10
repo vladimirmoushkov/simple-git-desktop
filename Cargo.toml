@@ -50,6 +50,8 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["clock"] }
 log = "0.4"
 serde_json = "1"
+# libgit2 for the in-process reads of sgd_core: no network, no SSH (the C# app uses LibGit2Sharp the same way).
+git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 
 [patch.crates-io]
 # Copied from Zed's Cargo.toml at ZED_REV (livekit, libwebrtc, webrtc-sys, notify and crash-context left out: not used here).

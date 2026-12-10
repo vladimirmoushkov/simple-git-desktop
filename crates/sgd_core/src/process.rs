@@ -226,11 +226,10 @@ fn uses_local_client(args: &[String]) -> bool {
 fn apply_wrapper_environment(command: &mut Command, client: &LocalClient) {
     let bin = client.executable.parent().unwrap_or(Path::new(""));
     let system = bin.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_uppercase());
-    if std::env::var_os("MSYSTEM").is_none() {
-        if let Some(system) = system {
+    if std::env::var_os("MSYSTEM").is_none()
+        && let Some(system) = system {
             command.env("MSYSTEM", system);
         }
-    }
     if std::env::var_os("MSYS").is_none() {
         command.env("MSYS", "disable_pcon");
     }
@@ -285,13 +284,11 @@ pub(crate) fn windows_root(executable: &Path) -> Option<PathBuf> {
     let name = directory.file_name()?.to_string_lossy().to_string();
     let lower = name.to_ascii_lowercase();
     let mut root = if lower == "cmd" || lower == "bin" { directory.parent().map(Path::to_path_buf) } else { None };
-    if let (Some(r), true) = (&root, lower == "bin") {
-        if let Some(mingw) = r.file_name() {
-            if MINGW_DIRECTORIES.iter().any(|m| mingw.to_string_lossy().eq_ignore_ascii_case(m)) {
+    if let (Some(r), true) = (&root, lower == "bin")
+        && let Some(mingw) = r.file_name()
+            && MINGW_DIRECTORIES.iter().any(|m| mingw.to_string_lossy().eq_ignore_ascii_case(m)) {
                 root = r.parent().map(Path::to_path_buf);
             }
-        }
-    }
     root.filter(|r| r.join("git-bash.exe").exists() && r.join("etc").is_dir())
 }
 

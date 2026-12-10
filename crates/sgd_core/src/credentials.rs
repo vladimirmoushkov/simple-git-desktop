@@ -39,8 +39,7 @@ impl Git {
     /// Signs in to GitHub in the browser (`git credential-manager github login --browser`).
     pub fn sign_in_to_github(&self, cancel: &Cancel) -> Result<()> {
         let args: Vec<String> = ["credential-manager", "github", "login", "--browser"].map(String::from).into();
-        let options =
-            RunOptions { writes: true, interactive: true, cancel: Some(cancel.clone()), ..Default::default() };
+        let options = RunOptions { write: true, interactive: true, cancel: Some(cancel.clone()), ..Default::default() };
         self.run_with(&current_directory(), &args, &options)?.ensure_success(&[])
     }
 
@@ -51,7 +50,7 @@ impl Git {
         }
         let args: Vec<String> =
             ["credential-manager", "github", "logout", "--no-ui", "--", account].map(String::from).into();
-        let options = RunOptions { writes: true, ..Default::default() };
+        let options = RunOptions { write: true, ..Default::default() };
         self.run_with(&current_directory(), &args, &options)?.ensure_success(&[])
     }
 }

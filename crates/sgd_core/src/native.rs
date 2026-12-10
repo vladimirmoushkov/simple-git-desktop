@@ -37,6 +37,11 @@ pub struct ReadOptions {
     pub sync_tips: ReadRoute,
     /// The stash list: in-process from the stash reflog unless forced to Command (C#: `Stash`).
     pub stash: ReadRoute,
+    /// Branches, worktrees and remotes: in-process unless forced to `Command` (C#: `Inventory`).
+    pub inventory: ReadRoute,
+    /// Reuse the unpushed-commits answer while HEAD, references and configuration are unchanged
+    /// (C#: `CacheUnpushed`).
+    pub cache_unpushed: bool,
     /// Largest index (entry count) for which the workspace status may be read in-process (C#: 12,000). Above it
     /// Git's own status was faster on every measured repository.
     pub native_status_entry_limit: usize,
@@ -51,6 +56,8 @@ impl Default for ReadOptions {
             patch: ReadRoute::Auto,
             sync_tips: ReadRoute::Auto,
             stash: ReadRoute::Auto,
+            inventory: ReadRoute::Auto,
+            cache_unpushed: true,
             native_status_entry_limit: 12_000,
         }
     }
@@ -156,6 +163,15 @@ impl RouteSelector {
         } else {
             timings.command = Some(blend(timings.command, milliseconds));
         }
+    }
+}
+
+impl RouteSelector {
+    /// The measured times of `key` in milliseconds: (native, command). C#: `Snapshot`, for the tests.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self, key: &str) -> (Option<f64>, Option<f64>) {
+        let map = self.repositories.lock().unwrap();
+        map.get(key).map_or((None, None), |timings| (timings.native, timings.command))
     }
 }
 

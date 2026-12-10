@@ -8,11 +8,12 @@
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled, invalid_argument};
 use crate::model::RepositoryLocation;
+use crate::mutation::Mutation;
 use crate::parse::lines;
 use crate::process::{full_path, git_error};
 use crate::progress::{Progress, TrackedOperation};
+use crate::repository::require_worktree;
 use crate::transport::{AuthenticationProfiles, GitAuthentication, Url, authentication_for};
-use crate::write_lock::Mutation;
 use anyhow::Result;
 use std::path::Path;
 
@@ -56,7 +57,7 @@ impl Git {
             Flavour::Tracked(progress) => progress,
             Flavour::Plain => None,
         };
-        self.in_write_lock(location, Some(cancel), progress, None, || {
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
             let directory = location.command_directory();
             let remote = if authentication.is_some_and(|a| !a.is_empty()) {
                 self.fetch_remote(directory, Some(cancel))?
@@ -103,8 +104,8 @@ impl Git {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
         };
-        self.in_write_lock(location, lock_cancel, progress, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
+            let directory = require_worktree(location)?;
             let remote = if authentication.is_some_and(|a| !a.is_empty()) {
                 self.fetch_remote(&directory, lock_cancel)?
             } else {
@@ -161,10 +162,10 @@ impl Git {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
         };
-        self.in_write_lock(location, lock_cancel, progress, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
+            let directory = require_worktree(location)?;
             let tracked = matches!(flavour, Flavour::Tracked(_));
-            if let Some(tracking) = self.find_upstream(&directory, branch, lock_cancel)? {
+            if let Some(tracking) = self.find_upstream_cancellable(&directory, branch, lock_cancel)? {
                 let refspec = format!("refs/heads/{branch}:{}", tracking.remote_ref);
                 let mut args = vec!["push"];
                 if tracked {
@@ -213,7 +214,7 @@ impl Git {
             Flavour::Tracked(progress) => {
                 self.run_tracked_command(location, directory, &args, operation, progress, Some(cancel), authentication)
             }
-            Flavour::Plain => self.run_mutation(
+            Flavour::Plain => self.run_mutation_with(
                 directory,
                 &args,
                 &Mutation { interactive: true, cancel: Some(cancel), authentication, ..Default::default() },

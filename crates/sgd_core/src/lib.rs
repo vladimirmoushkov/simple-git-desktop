@@ -11,35 +11,52 @@
 
 mod cancel;
 mod cherry_pick;
+mod conflicts;
 mod credentials;
 mod helper;
 mod index;
+mod inventory;
+pub mod layout;
+pub mod locations;
 mod model;
+mod mutation;
 mod native;
 mod native_patch;
 mod network;
+pub mod operations;
 mod parse;
 mod patchformat;
 mod process;
 mod process_tree;
 mod progress;
+mod repository;
+mod revisions;
+mod settings;
+mod stamp;
 mod startup;
 mod stash;
+mod state;
 mod sync_commits;
 mod tracked;
 mod transport;
-mod write_lock;
+mod unpushed;
 
-pub use cancel::{Cancel, Cancelled, InvalidArgument, is_cancelled};
+#[cfg(test)]
+mod route_selector_tests;
+
+pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use process::{GitError, GitResult, RunOptions, observer};
 pub use progress::Progress;
+pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
+pub use settings::looks_like_commit_id;
 pub use startup::{StartupRead, StartupResult, start_read};
 pub use stash::STASH_LIST_CHANGED;
 pub use sync_commits::SYNC_COMMIT_LIMIT;
 pub use transport::{AuthenticationProfiles, GitAuthentication, GitAuthenticationKind};
+pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;
 use parse::*;
@@ -61,8 +78,10 @@ struct Inner {
     version: OnceLock<Option<GitVersion>>,
     native: native::Native,
     helpers: helper::HelperPool,
-    writes: write_lock::WriteLocks,
     routes_used: std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>,
+    /// Write locks and the caches of the write side (`state.rs`).
+    state: state::State,
+    locations: OnceLock<locations::GitLocationResolver>,
 }
 
 /// "git version 2.46.2.windows.1" gives (2, 46, 2).
@@ -113,8 +132,9 @@ impl Git {
                 version: OnceLock::new(),
                 native: native::Native::new(),
                 helpers: helper::HelperPool::new(),
-                writes: write_lock::WriteLocks::default(),
                 routes_used: Default::default(),
+                state: Default::default(),
+                locations: OnceLock::new(),
             }),
         }
     }
@@ -190,6 +210,23 @@ impl Git {
     /// other switches of `RunOptions`. Does not fail on a non-zero exit: see `GitResult::ensure_success`.
     pub fn run_git(&self, directory: &Path, args: &[&str], options: &RunOptions) -> Result<GitResult> {
         self.inner.process.run(directory, args, options)
+    }
+
+    /// Where this Git reads its configuration (the answer of `git var -l`; see `locations`). The resolver starts its
+    /// background confirmation on the first `current()` or `confirmed()` call.
+    pub fn locations(&self) -> &locations::GitLocationResolver {
+        self.inner.locations.get_or_init(|| {
+            let environment = self.inner.process.environment().to_vec();
+            let process = GitProcess::new(self.executable.as_ref().clone(), environment.clone());
+            locations::GitLocationResolver::new(
+                self.executable.as_ref().clone(),
+                environment.into_iter().collect(),
+                move |directory, args| {
+                    let result = process.run(directory, args, &RunOptions::default()).ok()?;
+                    (result.exit_code == 0).then_some(result.output)
+                },
+            )
+        })
     }
 
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {

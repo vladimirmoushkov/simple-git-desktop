@@ -12,17 +12,6 @@ use std::time::SystemTime;
 /// Default for the sync ranges: the commits card shows six rows per side (C#: `SyncCommitLimit`).
 pub const SYNC_COMMIT_LIMIT: usize = 6;
 
-/// Git's answers (LC_ALL=C) when there is nothing to compare against: older Git (2.39) gives them with exit 128 even to
-/// `rev-parse --verify --quiet @{upstream}`, which newer Git answers with a quiet exit 1 (C#: `IsMissingUpstream`).
-pub(crate) fn is_missing_upstream(error: &str) -> bool {
-    let message = error.trim();
-    message.starts_with("fatal: no upstream configured for branch ")
-        || message.starts_with("fatal: HEAD does not point to a branch")
-        || message.starts_with("fatal: no such branch: ")
-        || message.starts_with("fatal: upstream branch ") && message.contains("not stored as a remote-tracking branch")
-        || message == "fatal: bad revision '@{upstream}..HEAD'"
-}
-
 impl Git {
     /// HEAD and its upstream as commit IDs, what `git rev-parse --verify HEAD^{commit}` and
     /// `git rev-parse --verify @{upstream}^{commit}` return. Read in-process (libgit2 resolves the upstream from
@@ -49,7 +38,7 @@ impl Git {
         let upstream = self.run(directory, &["rev-parse", "--verify", "--quiet", "@{upstream}^{commit}"])?;
         // Exit 1 without output: detached, no upstream configured, or its ref is gone. Older Git (2.39, the Git of
         // Debian 12 and of Apple's Command Line Tools) exits 128 with a message for the first two instead.
-        if upstream.exit_code == 128 && is_missing_upstream(&upstream.error) {
+        if upstream.exit_code == 128 && Git::is_missing_upstream(&upstream.error) {
             return Ok(GitSyncTips { head: Some(head.output.trim().to_string()), upstream: None });
         }
         upstream.ensure_success(&[1])?;
@@ -201,7 +190,7 @@ fn check_limit(limit: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_missing_upstream;
+    use crate::Git;
 
     /// Git 2.39 (Debian 12, Apple's Command Line Tools) answers `rev-parse --verify --quiet @{upstream}` on a branch
     /// without an upstream, and on a detached HEAD, with exit 128 and a message instead of a quiet exit 1: the command
@@ -215,7 +204,7 @@ mod tests {
             ("fatal: not a git repository (or any of the parent directories): .git\n", false),
             ("fatal: bad object HEAD\n", false),
         ] {
-            assert_eq!(is_missing_upstream(error), missing, "{error}");
+            assert_eq!(Git::is_missing_upstream(error), missing, "{error}");
         }
     }
 }

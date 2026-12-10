@@ -8,6 +8,7 @@ use crate::model::*;
 use crate::native::{ReadRoute, file_stamp};
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{GitResult, git_error};
+use crate::repository::require_worktree;
 use anyhow::Result;
 use std::path::Path;
 
@@ -123,8 +124,8 @@ impl Git {
         include_untracked: bool,
         cancel: &Cancel,
     ) -> Result<StashPushResult> {
-        self.in_write_lock(location, Some(cancel), None, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock(location, cancel, None, || {
+            let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before stashing."), 1));
             }
@@ -160,8 +161,8 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<StashApplyResult> {
         ensure_object_id(&stash.id)?;
-        self.in_write_lock(location, Some(cancel), None, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock(location, cancel, None, || {
+            let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it before applying a stash."), 1));
             }
@@ -204,8 +205,8 @@ impl Git {
     /// Drops `stash` (`git stash drop stash@{n}`) after checking that it is still that commit (C#: `DropStashAsync`).
     pub fn drop_stash(&self, location: &RepositoryLocation, stash: &StashEntry, cancel: &Cancel) -> Result<()> {
         ensure_object_id(&stash.id)?;
-        self.in_write_lock(location, Some(cancel), None, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock(location, cancel, None, || {
+            let directory = require_worktree(location)?;
             self.verify_stash(&directory, stash)?;
             self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])
         })
@@ -316,7 +317,7 @@ impl Git {
 
 /// A write: options for `run_with`.
 fn writes() -> crate::process::RunOptions {
-    crate::process::RunOptions { writes: true, ..Default::default() }
+    crate::process::RunOptions { write: true, ..Default::default() }
 }
 
 /// Git refused `--index` because the staged changes do not apply to the current index.

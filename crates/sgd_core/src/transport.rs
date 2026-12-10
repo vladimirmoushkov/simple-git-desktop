@@ -6,6 +6,7 @@ use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::parse::lines;
 use crate::process::{GitResult, RunOptions};
+use crate::revisions::Upstream;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -258,14 +259,6 @@ fn quote(path: &str) -> String {
     format!("'{}'", path.replace('\\', "/").replace('\'', "'\"'\"'"))
 }
 
-/// The upstream of a branch (C#: `Upstream`): its remote-tracking reference, the remote and the branch there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Upstream {
-    pub tracking_ref: String,
-    pub remote: String,
-    pub remote_ref: String,
-}
-
 impl Git {
     /// The remote a fetch or pull of the checkout uses: the current branch's, else the only remote, else "origin"
     /// (C#: `FetchRemoteAsync`).
@@ -294,7 +287,7 @@ impl Git {
     }
 
     /// Runs a command that talks to a remote (C#: `RunTransportAsync`): with the profile's arguments and SSH variables
-    /// and `interactive` (credential prompts allowed). `writes` is C#'s `!readOnly`.
+    /// and `interactive` (credential prompts allowed). `write` is C#'s `!readOnly`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_transport(
         &self,
@@ -315,7 +308,7 @@ impl Git {
             None => args.to_vec(),
         };
         let options = RunOptions {
-            writes: !read_only,
+            write: !read_only,
             literal_paths: literal,
             interactive: true,
             input,
@@ -326,8 +319,9 @@ impl Git {
         self.run_with(directory, &args, &options)
     }
 
-    /// The upstream of `branch`, when it tracks a branch of a remote (C#: `FindUpstreamAsync`).
-    pub(crate) fn find_upstream(
+    /// The upstream of `branch`, when it tracks a branch of a remote (C#: `FindUpstreamAsync` with a token;
+    /// `find_upstream` in `revisions.rs` is the same read without one).
+    pub(crate) fn find_upstream_cancellable(
         &self,
         directory: &Path,
         branch: &str,

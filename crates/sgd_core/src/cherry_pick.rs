@@ -11,6 +11,7 @@ use crate::model::*;
 use crate::parse::{ensure_object_id, is_object_id, lines, operation};
 use crate::process::{GitResult, RunOptions, StreamOptions, git_error, safe_error};
 use crate::progress::{Progress, TrackedOperation};
+use crate::repository::require_worktree;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -43,8 +44,8 @@ impl Git {
         if options.mainline == Some(0) {
             return Err(invalid_argument("A merge commit's parent is numbered from 1."));
         }
-        self.in_write_lock(location, Some(cancel), progress, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            let directory = require_worktree(location)?;
             if let Some(operation) = operation(&location.git_directory) {
                 return Err(git_error(format!("{operation}. Finish it first."), -1));
             }
@@ -105,8 +106,8 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
-        self.in_write_lock(location, Some(cancel), progress, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            let directory = require_worktree(location)?;
             let result = self.run_local(&directory, &["cherry-pick".into(), "--abort".into()], progress)?;
             result.ensure_success(&[])
         })
@@ -119,8 +120,8 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<CherryPickResult> {
-        self.in_write_lock(location, Some(cancel), progress, None, || {
-            let directory = Git::require_worktree(location)?;
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            let directory = require_worktree(location)?;
             let Some(before) = read_sequencer_files(&location.git_directory) else {
                 return Err(git_error("No cherry-pick is in progress.", -1));
             };
@@ -154,7 +155,7 @@ impl Git {
         state: CherryPickState,
         result: &GitResult,
     ) -> Result<CherryPickResult> {
-        let directory = Git::require_worktree(location)?;
+        let directory = require_worktree(location)?;
         let message = combined(result);
         if state.pick_head.is_none() {
             return Ok(CherryPickResult {
@@ -360,7 +361,7 @@ impl Git {
 }
 
 fn writes() -> RunOptions {
-    RunOptions { writes: true, ..Default::default() }
+    RunOptions { write: true, ..Default::default() }
 }
 
 /// C#: `Combined`: Git's error text and output, Git's own lines, without user info in URLs.

@@ -5167,6 +5167,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "git2",
+ "serde_json",
 ]
 
 [[package]]
@@ -5191,6 +5192,7 @@ name = "sgd_workspace"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "gpui",
  "log",
  "raw-window-handle",

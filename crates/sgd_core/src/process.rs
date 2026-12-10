@@ -135,7 +135,7 @@ pub struct RunOptions {
     /// Standard input (C#: `standardInput`). Written whole, then closed.
     pub input: Option<Vec<u8>>,
     /// A write (C#: `readOnly: false`): Git may take optional locks.
-    pub writes: bool,
+    pub write: bool,
     /// Git may ask for credentials (C#: `interactive`); the local client is not used for it.
     pub interactive: bool,
     /// Variables for this one command, after the instance's (C#: `commandEnvironment`).
@@ -190,6 +190,11 @@ impl GitProcess {
         self.local.get_or_init(|| find_local_client(&self.executable)).as_ref()
     }
 
+    /// The variables every command of this instance gets.
+    pub fn environment(&self) -> &[(String, String)] {
+        &self.environment
+    }
+
     /// Git processes this instance started (tests; C#: `Started`).
     pub fn started(&self) -> usize {
         self.started.load(Ordering::Relaxed)
@@ -217,7 +222,7 @@ impl GitProcess {
         let exited = Arc::new(AtomicBool::new(false));
         let registration = options.cancel.as_ref().map(|cancel| {
             let exited = exited.clone();
-            cancel.register(move || {
+            cancel.on_cancel(move || {
                 if !exited.load(Ordering::SeqCst) {
                     process_tree::kill_tree(member);
                 }
@@ -289,7 +294,7 @@ impl GitProcess {
         let exited = Arc::new(AtomicBool::new(false));
         let registration = options.cancel.as_ref().map(|cancel| {
             let exited = exited.clone();
-            cancel.register(move || {
+            cancel.on_cancel(move || {
                 if !exited.load(Ordering::SeqCst) {
                     process_tree::kill_tree(member);
                 }
@@ -359,7 +364,7 @@ impl GitProcess {
         let exited = Arc::new(AtomicBool::new(false));
         let registration = cancel.map(|cancel| {
             let exited = exited.clone();
-            cancel.register(move || {
+            cancel.on_cancel(move || {
                 if !exited.load(Ordering::SeqCst) {
                     process_tree::kill_tree(member);
                 }
@@ -407,7 +412,7 @@ impl GitProcess {
             cancel.check()?;
         }
         let started = Instant::now();
-        let options = RunOptions { writes: true, interactive, environment: environment.to_vec(), ..Default::default() };
+        let options = RunOptions { write: true, interactive, environment: environment.to_vec(), ..Default::default() };
         let mut child = self.start(directory, args, &options)?;
         let member = process_tree::member(child.id());
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -489,7 +494,7 @@ impl GitProcess {
         let registration = cancel.map(|cancel| {
             let (tracker, stopped, stopping, closed, exit) =
                 (tracker.clone(), stopped.clone(), stopping.clone(), closed.clone(), exit.clone());
-            cancel.register(move || {
+            cancel.on_cancel(move || {
                 if exit.lock().unwrap().is_some() {
                     return; // Git has finished: there is nothing to stop
                 }
@@ -597,7 +602,7 @@ impl GitProcess {
         }
         command.env("LC_ALL", "C");
         command.env("GIT_TERMINAL_PROMPT", "0");
-        if !options.writes {
+        if !options.write {
             command.env("GIT_OPTIONAL_LOCKS", "0");
         }
         if !options.interactive {

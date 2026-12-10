@@ -1,0 +1,407 @@
+//! The local writes and the reads that go with them: port of the members of `GitRepository.cs` that are not
+//! network operations (init, stage, unstage, commit, switch, branches, worktrees, pending tip, commit count) and of
+//! the plumbing they share (`RunMutationAsync`, `MutateAsync`, `RequireWorktree`, `LinkedPath`).
+//!
+//! Clone, fetch, pull, push and the remote queries belong to the transport module.
+
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::*;
+use crate::parse::ensure_object_id;
+use crate::process::{GitError, GitResult, RunOptions, full_path, git_error};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// Compares two path texts the way the C# code does for worktree paths: ignoring case on Windows only.
+pub(crate) fn same_text(left: &str, right: &str) -> bool {
+    if cfg!(windows) { left.to_lowercase() == right.to_lowercase() } else { left == right }
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+/// C#: `RequireWorktree`.
+pub(crate) fn require_worktree(location: &RepositoryLocation) -> Result<PathBuf> {
+    location.worktree_path.clone().ok_or_else(|| git_error("Select a working checkout.", -1))
+}
+
+/// C#: `LinkedPath`.
+fn linked_path(worktree: &Worktree) -> Result<String> {
+    if !worktree.is_main && !worktree.is_bare {
+        Ok(text(&worktree.path))
+    } else {
+        Err(git_error("Choose a linked worktree.", -1))
+    }
+}
+
+/// C#: `FilePathspec`: the NUL-separated paths of `files` (a renamed file's old path too), without duplicates.
+fn file_pathspec(files: &[Change], indexed: bool) -> Result<String> {
+    if files.is_empty() {
+        anyhow::bail!("Choose at least one file.");
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    for file in files {
+        if !paths.contains(&file.path.as_str()) {
+            paths.push(&file.path);
+        }
+        let code = if indexed { file.index_code } else { file.worktree_code };
+        if code == 'R'
+            && let Some(old) = &file.old_path
+            && !paths.contains(&old.as_str())
+        {
+            paths.push(old);
+        }
+    }
+    let mut selection = paths.join("\0");
+    selection.push('\0');
+    Ok(selection)
+}
+
+/// True when `error` is a `GitError` (C#: `catch (GitException)`).
+fn is_git_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<GitError>().is_some()
+}
+
+impl Git {
+    /// Runs a write: Git without `GIT_OPTIONAL_LOCKS=0`, and the checks of `RunMutationAsync` (C#: `RunAsync` with
+    /// `readOnly: false`).
+    pub(crate) fn run_write(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<GitResult> {
+        let options = RunOptions { write: true, ..options.clone() };
+        self.run_with(directory, args, &options)
+    }
+
+    /// C#: `RunMutationAsync` (without the transport variant): runs a write and requires success.
+    pub(crate) fn run_mutation(
+        &self,
+        directory: &Path,
+        args: &[String],
+        literal: bool,
+        standard_input: Option<&str>,
+    ) -> Result<()> {
+        let options = RunOptions {
+            literal_paths: literal,
+            input: standard_input.map(|input| input.as_bytes().to_vec()),
+            ..Default::default()
+        };
+        self.run_write(directory, args, &options)?.ensure_success(&[])
+    }
+
+    /// C#: `MutateAsync`: a write under the repository's write lock, in the checkout (`working_tree`) or in the
+    /// command directory.
+    pub(crate) fn mutate(
+        &self,
+        location: &RepositoryLocation,
+        args: &[String],
+        working_tree: bool,
+        literal: bool,
+        standard_input: Option<&str>,
+    ) -> Result<()> {
+        self.mutate_cancellable(location, &Cancel::new(), args, working_tree, literal, standard_input)
+    }
+
+    /// As `mutate`; `cancel` ends only the wait for the write lock.
+    pub(crate) fn mutate_cancellable(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        args: &[String],
+        working_tree: bool,
+        literal: bool,
+        standard_input: Option<&str>,
+    ) -> Result<()> {
+        self.in_write_lock(location, cancel, None, || {
+            let directory =
+                if working_tree { require_worktree(location)? } else { location.command_directory().clone() };
+            self.run_mutation(&directory, args, literal, standard_input)
+        })
+    }
+
+    /// `git init --initial-branch=main` in `directory`, then opens it. C#: `InitializeAsync`.
+    pub fn initialize(&self, directory: &Path) -> Result<RepositoryLocation> {
+        let path = full_path(directory);
+        let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone());
+        let args = vec!["init".to_string(), "--initial-branch=main".to_string(), "--".to_string(), text(&path)];
+        self.run_write(&parent, &args, &RunOptions::default())?.ensure_success(&[])?;
+        self.open(&path)
+    }
+
+    /// `git add -A` for the files (a renamed file's old path too). C#: `StageAsync`.
+    pub fn stage(&self, location: &RepositoryLocation, files: &[Change]) -> Result<()> {
+        let selection = file_pathspec(files, false)?;
+        self.mutate(
+            location,
+            &strings(&["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]),
+            true,
+            true,
+            Some(&selection),
+        )
+    }
+
+    /// `git restore --staged` for the files, or `git rm --cached` before the first commit. C#: `UnstageAsync`.
+    pub fn unstage(&self, location: &RepositoryLocation, files: &[Change]) -> Result<()> {
+        let selection = file_pathspec(files, true)?;
+        self.in_write_lock(location, &Cancel::new(), None, || {
+            let tip = self.resolve_tip(location)?;
+            let args = if tip.is_none() {
+                strings(&["rm", "--cached", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])
+            } else {
+                strings(&["restore", "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"])
+            };
+            self.run_mutation(&require_worktree(location)?, &args, true, Some(&selection))
+        })
+    }
+
+    /// `git commit --message`, with `default_identity` as `user.name` and `user.email` when it is complete.
+    /// C#: `CommitAsync`.
+    ///
+    /// `cancel` applies only while waiting for another write to the repository.
+    /// TODO(progress): C# `GitRepository.Operations.cs` also reports progress.
+    pub fn commit(
+        &self,
+        location: &RepositoryLocation,
+        message: &str,
+        default_identity: Option<&Identity>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        if message.trim().is_empty() {
+            anyhow::bail!("A commit message is required.");
+        }
+        let mut args: Vec<String> = Vec::new();
+        if let Some(identity) = default_identity.filter(|i| i.is_complete()) {
+            args.extend(["-c".to_string(), format!("user.name={}", identity.name)]);
+            args.extend(["-c".to_string(), format!("user.email={}", identity.email)]);
+        }
+        args.extend(["commit".to_string(), "--message".to_string(), message.to_string()]);
+        self.mutate_cancellable(location, cancel, &args, true, false, None)
+    }
+
+    /// `git switch -- <branch>`. C#: `SwitchAsync`; `cancel` applies only while waiting for another write.
+    /// TODO(progress): "Updating files" progress.
+    pub fn switch(&self, location: &RepositoryLocation, branch: &str, cancel: &Cancel) -> Result<()> {
+        self.mutate_cancellable(location, cancel, &strings(&["switch", "--", branch]), true, false, None)
+    }
+
+    /// `git switch --create <name>`. C#: `CreateBranchAsync`.
+    pub fn create_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
+        self.mutate(location, &strings(&["switch", "--create", name]), true, false, None)
+    }
+
+    /// `git branch --delete -- <name>`. C#: `DeleteBranchAsync`.
+    pub fn delete_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
+        self.mutate(location, &strings(&["branch", "--delete", "--", name]), false, false, None)
+    }
+
+    /// `git worktree add`: a new branch from `start_point`, or an existing `branch`. C#: `AddWorktreeAsync`;
+    /// `cancel` applies only while waiting for another write.
+    pub fn add_worktree(
+        &self,
+        location: &RepositoryLocation,
+        path: &Path,
+        branch: &str,
+        start_point: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let path = text(&full_path(path));
+        let args = match start_point {
+            Some(start) => strings(&["worktree", "add", "-b", branch, "--", &path, start]),
+            None => strings(&["worktree", "add", "--", &path, branch]),
+        };
+        self.mutate_cancellable(location, cancel, &args, false, false, None)
+    }
+
+    /// `git worktree move`. C#: `MoveWorktreeAsync`.
+    pub fn move_worktree(&self, location: &RepositoryLocation, worktree: &Worktree, destination: &Path) -> Result<()> {
+        let args = strings(&["worktree", "move", "--", &linked_path(worktree)?, &text(&full_path(destination))]);
+        self.relocate_worktree(location, worktree, &args, false)
+    }
+
+    /// `git worktree lock`, with `--reason` when one is given. C#: `LockWorktreeAsync`.
+    pub fn lock_worktree(
+        &self,
+        location: &RepositoryLocation,
+        worktree: &Worktree,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let path = linked_path(worktree)?;
+        let args = match reason.filter(|r| !r.trim().is_empty()) {
+            None => strings(&["worktree", "lock", "--", &path]),
+            Some(reason) => strings(&["worktree", "lock", "--reason", reason, "--", &path]),
+        };
+        self.mutate(location, &args, false, false, None)
+    }
+
+    /// `git worktree unlock`. C#: `UnlockWorktreeAsync`.
+    pub fn unlock_worktree(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
+        let args = strings(&["worktree", "unlock", "--", &linked_path(worktree)?]);
+        self.mutate(location, &args, false, false, None)
+    }
+
+    /// `git worktree remove`. C#: `RemoveWorktreeAsync`.
+    pub fn remove_worktree(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
+        let args = strings(&["worktree", "remove", "--", &linked_path(worktree)?]);
+        self.relocate_worktree(location, worktree, &args, true)
+    }
+
+    /// C#: `RelocateWorktreeAsync`: a move or removal runs from another checkout when the open one is the worktree
+    /// itself.
+    fn relocate_worktree(
+        &self,
+        location: &RepositoryLocation,
+        worktree: &Worktree,
+        args: &[String],
+        removes: bool,
+    ) -> Result<()> {
+        self.in_write_lock(location, &Cancel::new(), None, || {
+            let mut directory = location.command_directory().clone();
+            if same_text(&text(&directory), &text(&worktree.path)) {
+                let candidates = self.worktrees(location)?;
+                directory = candidates
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate.path != worktree.path && !candidate.is_prunable && candidate.path.is_dir()
+                    })
+                    .map(|candidate| candidate.path)
+                    .ok_or_else(|| git_error("Open another checkout before moving or removing this worktree.", -1))?;
+            }
+            // Where Git keeps this worktree's entry (<common>/worktrees/<id>), read while the worktree still exists.
+            let entry = if removes { worktree_entry_directory(location, worktree) } else { None };
+            // On Windows a running file monitor daemon may keep the worktree's folder busy.
+            self.stop_file_monitor(&worktree.path);
+            match self.run_mutation(&directory, args, false, None) {
+                Err(error) if is_git_error(&error) && entry.is_some() && !worktree.path.exists() => {
+                    // Git deletes the working folder first and the worktree's entry under .git/worktrees second. On
+                    // Windows the second step fails ("failed to delete ...: Permission denied") while a read that was
+                    // running when the write began still has a file of that entry open. The folder is gone, so the
+                    // removal cannot be undone: it is finished here instead of leaving a half-removed worktree.
+                    if self.finish_worktree_removal(location, &directory, worktree, entry.as_deref().unwrap()) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }
+                other => other,
+            }
+        })
+    }
+
+    /// Stops the file monitor daemon of the worktree at `worktree`, if one runs ("not running" is ignored). Before a
+    /// worktree is deleted or moved: on Windows a daemon may hold its folder. C#: `StopFileMonitorAsync` (in
+    /// `GitRepository.SpeedUp.cs`; the speed-up port owns it, this is the part the worktree writes need).
+    pub(crate) fn stop_file_monitor(&self, worktree: &Path) {
+        // C#: SpeedUp.HasFileMonitorDaemon: Windows and macOS.
+        if !(cfg!(windows) || cfg!(target_os = "macos")) || !worktree.is_dir() {
+            return;
+        }
+        // TODO(cancel): C# gives up after 15 seconds.
+        let _ = self.run(worktree, &["fsmonitor--daemon", "stop"]);
+    }
+
+    /// Finishes a removal whose working folder is already deleted, as Git's own second step would: deletes this
+    /// worktree's entry folder (and the `worktrees` folder when it is left empty), again after a short wait while a
+    /// reader still holds a file in it (about two seconds at most). Only this worktree's entry is touched: no
+    /// repository-wide prune, which would also drop worktrees whose folder is merely unavailable. True when the entry
+    /// is gone, or when it could not be deleted yet but Git no longer lists the worktree (Git prunes the rest later).
+    /// C#: `FinishWorktreeRemovalAsync`.
+    fn finish_worktree_removal(
+        &self,
+        location: &RepositoryLocation,
+        directory: &Path,
+        worktree: &Worktree,
+        entry: &Path,
+    ) -> bool {
+        for attempt in 0..10 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            self.release_readers(location);
+            let attempted = (|| -> std::io::Result<()> {
+                if entry.is_dir() {
+                    std::fs::remove_dir_all(entry)?;
+                }
+                if let Some(parent) = entry.parent()
+                    && parent.is_dir()
+                    && std::fs::read_dir(parent)?.next().is_none()
+                {
+                    std::fs::remove_dir(parent)?;
+                }
+                Ok(())
+            })();
+            if attempted.is_ok() {
+                return true;
+            }
+            // Still held: wait and try again.
+        }
+        let Ok(listed) = self.run(directory, &["worktree", "list", "--porcelain", "-z"]) else { return false };
+        let wanted = text(&full_path(&worktree.path));
+        listed.exit_code == 0
+            && !listed.output.split('\0').any(|item| {
+                item.strip_prefix("worktree ").is_some_and(|path| same_text(&text(&full_path(path)), &wanted))
+            })
+    }
+
+    /// The newest commit reachable from `tip` (a full object ID), optionally only when no remote-tracking branch
+    /// contains it (`local_only`). C#: `ReadPendingTipAsync`.
+    pub fn read_pending_tip(
+        &self,
+        location: &RepositoryLocation,
+        tip: &str,
+        local_only: bool,
+        cancel: &Cancel,
+    ) -> Result<Option<Commit>> {
+        ensure_object_id(tip)?;
+        cancel.check()?;
+        // TODO(cancel): the token also kills the running Git; that arrives with the process runner's cancellation.
+        let mut args = strings(&[
+            "log",
+            "--max-count=1",
+            "-z",
+            "--no-notes",
+            "--format=%H%x00%P%x00%an%x00%aI%x00%s",
+            "--encoding=UTF-8",
+            tip,
+        ]);
+        if local_only {
+            args.extend(strings(&["--not", "--remotes"]));
+        }
+        args.push("--".into());
+        let result = self.run_with(location.command_directory(), &args, &RunOptions::default())?;
+        cancel.check()?;
+        result.ensure_success(&[])?;
+        let fields: Vec<&str> = result.output.split('\0').collect();
+        Ok((fields.len() >= 5).then(|| Commit {
+            id: fields[0].to_string(),
+            parents: fields[1].split(' ').filter(|p| !p.is_empty()).map(str::to_string).collect(),
+            author: fields[2].to_string(),
+            date: fields[3].to_string(),
+            subject: fields[4].to_string(),
+        }))
+    }
+
+    /// `git rev-list --count <tip> --`. C#: `CountCommitsAsync`.
+    pub fn count_commits(&self, location: &RepositoryLocation, tip: &str) -> Result<u64> {
+        ensure_object_id(tip)?;
+        let result = self.run(location.command_directory(), &["rev-list", "--count", tip, "--"])?;
+        result.ensure_success(&[])?;
+        result.output.trim().parse::<u64>().map_err(|_| git_error("Git returned an unexpected commit count.", -1))
+    }
+}
+
+/// The folder of a linked worktree's entry in the repository, from the worktree's `.git` file
+/// ("gitdir: .../worktrees/<id>"). None unless it is a direct child of the repository's `worktrees` folder.
+/// C#: `WorktreeEntryDirectory`.
+fn worktree_entry_directory(location: &RepositoryLocation, worktree: &Worktree) -> Option<PathBuf> {
+    let pointer = std::fs::read_to_string(worktree.path.join(".git")).ok()?;
+    let pointer = pointer.trim();
+    let rest = pointer.strip_prefix("gitdir:")?;
+    let entry = full_path(worktree.path.join(rest.trim()));
+    let entry = PathBuf::from(text(&entry).trim_end_matches(['\\', '/']));
+    let parent = full_path(location.common_directory.join("worktrees"));
+    let parent = PathBuf::from(text(&parent).trim_end_matches(['\\', '/']));
+    let entry_parent = entry.parent()?;
+    same_text(&text(entry_parent), &text(&parent)).then_some(entry)
+}

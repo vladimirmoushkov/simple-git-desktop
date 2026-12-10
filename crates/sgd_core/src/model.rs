@@ -395,3 +395,149 @@ pub struct Identity {
     pub name: String,
     pub email: String,
 }
+
+impl Identity {
+    /// C#: `GitIdentity.IsComplete`: both parts are present and not blank.
+    pub fn is_complete(&self) -> bool {
+        !self.name.trim().is_empty() && !self.email.trim().is_empty()
+    }
+}
+
+/// C#: `ConfiguredGitAuthor`: the configured identity with the configuration scope each part comes from
+/// ("global", "local", ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredAuthor {
+    pub identity: Identity,
+    pub email_scope: Option<String>,
+    pub name_scope: Option<String>,
+}
+
+/// C#: `GitRemote`: a remote's name, its URL without credentials, and the account named in an HTTP(S) URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub name: String,
+    pub url: String,
+    pub account: String,
+}
+
+/// C#: `RemoteRewrite`: a prepared force-with-lease push of a rewritten branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRewrite {
+    pub branch: String,
+    pub local_commit: String,
+    pub remote: String,
+    pub remote_ref: String,
+    pub expected_remote_commit: String,
+    pub push_url: String,
+}
+
+/// C#: `UndoCommitResult`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoCommitResult {
+    pub message: String,
+    pub staged: bool,
+}
+
+/// C#: `ConflictSide`: this checkout's version (HEAD, "ours") or the commit being merged or picked ("theirs").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictSide {
+    Ours,
+    Theirs,
+}
+
+/// C#: `GitUnpushedCommits`. `ids` are in Git's output order and hold at most the requested limit; `truncated` says
+/// that more exist.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnpushedCommits {
+    pub ids: Vec<String>,
+    pub truncated: bool,
+}
+
+/// C#: `GitRepositoryChanges` (a flags enum): what changed between two stamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RepositoryChanges(pub u32);
+
+impl RepositoryChanges {
+    pub const NONE: RepositoryChanges = RepositoryChanges(0);
+    /// The checkout's HEAD file (branch switch, detach, commit on a detached HEAD).
+    pub const HEAD: RepositoryChanges = RepositoryChanges(1);
+    /// The checkout's index (stage, unstage, commit, checkout).
+    pub const INDEX: RepositoryChanges = RepositoryChanges(2);
+    /// Loose or packed references of the repository and the checkout (commits, branches, fetch, tags).
+    pub const REFERENCES: RepositoryChanges = RepositoryChanges(4);
+    /// Repository, worktree, global or system configuration (remotes, upstreams) and their literal includes.
+    pub const CONFIGURATION: RepositoryChanges = RepositoryChanges(8);
+    /// Worktree metadata: added, moved, removed, locked or unlocked worktrees and every worktree's HEAD.
+    pub const WORKTREES: RepositoryChanges = RepositoryChanges(16);
+    /// FETCH_HEAD (a fetch ran, even if it changed no reference).
+    pub const FETCH_HEAD: RepositoryChanges = RepositoryChanges(32);
+    pub const ALL: RepositoryChanges = RepositoryChanges(63);
+    /// The changes that can alter branches, worktrees or remotes (`RepositoryInventory`).
+    pub const INVENTORY: RepositoryChanges = RepositoryChanges(4 | 8 | 16);
+
+    /// C#: `HasFlag`: every flag of `flag` is set.
+    pub fn has(self, flag: RepositoryChanges) -> bool {
+        self.0 & flag.0 == flag.0
+    }
+
+    /// True when any flag of `mask` is set (`(changes & mask) != 0`).
+    pub fn intersects(self, mask: RepositoryChanges) -> bool {
+        self.0 & mask.0 != 0
+    }
+}
+
+impl std::ops::BitOr for RepositoryChanges {
+    type Output = RepositoryChanges;
+    fn bitor(self, other: RepositoryChanges) -> RepositoryChanges {
+        RepositoryChanges(self.0 | other.0)
+    }
+}
+
+/// C#: `GitRepositoryStamp`: a file system fingerprint of a repository (sizes and write times only, no content and no
+/// Git process). Equal stamps mean Git's answer for the corresponding reads cannot have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepositoryStamp {
+    pub head: i64,
+    pub index: i64,
+    pub references: i64,
+    pub configuration: i64,
+    pub worktrees: i64,
+    pub fetch_head: i64,
+}
+
+impl RepositoryStamp {
+    /// The components that differ from `previous` (everything when there is none).
+    pub fn compare_to(&self, previous: Option<&RepositoryStamp>) -> RepositoryChanges {
+        let Some(previous) = previous else { return RepositoryChanges::ALL };
+        let mut changes = RepositoryChanges::NONE;
+        if self.head != previous.head {
+            changes = changes | RepositoryChanges::HEAD;
+        }
+        if self.index != previous.index {
+            changes = changes | RepositoryChanges::INDEX;
+        }
+        if self.references != previous.references {
+            changes = changes | RepositoryChanges::REFERENCES;
+        }
+        if self.configuration != previous.configuration {
+            changes = changes | RepositoryChanges::CONFIGURATION;
+        }
+        if self.worktrees != previous.worktrees {
+            changes = changes | RepositoryChanges::WORKTREES;
+        }
+        if self.fetch_head != previous.fetch_head {
+            changes = changes | RepositoryChanges::FETCH_HEAD;
+        }
+        changes
+    }
+}
+
+/// C#: `GitRepositoryInventory`: branches, worktrees and remotes as `branches`, `worktrees` and `remotes` return them.
+/// The vectors are shared, so a reused inventory is the same allocation (`Arc::ptr_eq`).
+#[derive(Debug, Clone)]
+pub struct RepositoryInventory {
+    pub branches: std::sync::Arc<Vec<BranchReference>>,
+    pub worktrees: std::sync::Arc<Vec<Worktree>>,
+    pub remotes: std::sync::Arc<Vec<String>>,
+    pub stamp: RepositoryStamp,
+}

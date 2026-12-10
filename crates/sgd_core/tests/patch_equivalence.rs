@@ -121,10 +121,9 @@ fn commit_and_worktree_patches_match_git_for_special_cases() {
             } else if index % 29 == 0 {
                 format!("_private{index} ünïcødé {} tail", "é".repeat(60)) // multibyte character at byte 80
             } else {
-                format!("	body {index} {} {}", words.word(), words.word())
+                format!("\tbody {index} {} {}", words.word(), words.word())
             };
-            line + "
-"
+            line + "\n"
         })
         .collect();
     sandbox.write(&repo, "src/functions.c", &functions);

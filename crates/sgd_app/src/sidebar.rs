@@ -5,8 +5,7 @@
 use std::ops::Range;
 
 use gpui::{
-    Context, Div, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, div, prelude::*, px,
-    uniform_list,
+    Context, Div, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, div, prelude::*, px, uniform_list,
 };
 
 use crate::assets::MONO_FONT;
@@ -50,26 +49,33 @@ impl Workspace {
                     }),
             )
             .child(div().w(px(1.)).flex_none().h_full().bg(palette.line))
-            .child(div().flex_1().min_w(px(0.)).h_full().bg(palette.surface_bg).children(match (pane, &self.message) {
-                (Some(pane), _) => Some(div().size_full().child(pane).into_any_element()),
-                (None, Some(message)) => Some(
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.))
-                        .text_color(palette.text_muted)
-                        .child(message.clone())
-                        .into_any_element(),
-                ),
-                (None, None) => None,
-            }))
+            .child(
+                div().flex_1().min_w(px(0.)).h_full().bg(palette.surface_bg).children(match (pane, &self.message) {
+                    (Some(pane), _) => Some(div().size_full().child(pane).into_any_element()),
+                    (None, Some(message)) => Some(
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.))
+                            .text_color(palette.text_muted)
+                            .child(message.clone())
+                            .into_any_element(),
+                    ),
+                    (None, None) => None,
+                }),
+            )
     }
 
     fn render_tabs(&mut self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *palette;
-        let tab = |this: &Self, which: Tab, id: &'static str, label: &'static str, count: Option<usize>, cx: &mut Context<Self>| {
+        let tab = |this: &Self,
+                   which: Tab,
+                   id: &'static str,
+                   label: &'static str,
+                   count: Option<usize>,
+                   cx: &mut Context<Self>| {
             let selected = this.tab == which;
             let hover_fg = palette.text;
             div()
@@ -90,7 +96,16 @@ impl Workspace {
                 .child(label)
                 .children(count.map(|n| badge(n.to_string(), &palette)))
                 .when(selected, |d| {
-                    d.child(div().absolute().left(px(10.)).right(px(10.)).bottom(px(0.)).h(px(2.)).rounded(px(1.)).bg(palette.accent))
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(10.))
+                            .right(px(10.))
+                            .bottom(px(0.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(palette.accent),
+                    )
                 })
         };
         let changes_count = self.loaded.then_some(self.status.changes.len());
@@ -102,20 +117,29 @@ impl Workspace {
             .flex()
             .flex_row()
             .items_end()
-            .child(div().flex().flex_row().ml(px(4.)).child(tab(self, Tab::Changes, "tab-changes", "Changes", changes_count, cx)).child(tab(
-                self,
-                Tab::History,
-                "tab-history",
-                "History",
-                None,
-                cx,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .ml(px(4.))
+                    .child(tab(self, Tab::Changes, "tab-changes", "Changes", changes_count, cx))
+                    .child(tab(self, Tab::History, "tab-history", "History", None, cx)),
+            )
             .child(div().flex_1())
             .child(
                 div().h_full().flex().items_center().mr(px(6.)).child(
-                    icon_button("refresh", ic::REFRESH, 15., 28., palette.text_muted, palette.row_hover, palette.text, 6.)
-                        .tooltip(tip("Refresh (F5)"))
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    icon_button(
+                        "refresh",
+                        ic::REFRESH,
+                        15.,
+                        28.,
+                        palette.text_muted,
+                        palette.row_hover,
+                        palette.text,
+                        6.,
+                    )
+                    .tooltip(tip("Refresh (F5)"))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 ),
             )
             .child(div().absolute().left(px(0.)).right(px(0.)).bottom(px(0.)).child(hline(palette.line)))
@@ -207,7 +231,13 @@ impl Workspace {
             .flex()
             .flex_row()
             .items_center()
-            .child(div().text_size(px(12.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(palette.text_muted).child(title))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(palette.text_muted)
+                    .child(title),
+            )
             .child(div().ml(px(6.)).child(badge(count.to_string(), &palette)))
             .child(div().flex_1())
             .child(
@@ -224,8 +254,17 @@ impl Workspace {
                 .tooltip(tip(add_tip)),
             )
             .child(
-                icon_button((if section == Section::Unstaged { "more-unstaged" } else { "more-staged" }, 0usize), ic::MORE, 14., 22., palette.text_muted, palette.row_hover, palette.text, 4.)
-                    .tooltip(tip("More")),
+                icon_button(
+                    (if section == Section::Unstaged { "more-unstaged" } else { "more-staged" }, 0usize),
+                    ic::MORE,
+                    14.,
+                    22.,
+                    palette.text_muted,
+                    palette.row_hover,
+                    palette.text,
+                    4.,
+                )
+                .tooltip(tip("More")),
             );
         let list = uniform_list(
             id,
@@ -281,12 +320,25 @@ impl Workspace {
             .child(div().ml(px(6.)).child(badge(total.to_string(), &palette)))
             .child(div().flex_1())
             .when(here > 0, |d| {
-                d.child(div().ml(px(8.)).mr(px(6.)).text_size(px(11.)).text_color(palette.accent).child(format!("{here} from this branch")))
+                d.child(
+                    div()
+                        .ml(px(8.))
+                        .mr(px(6.))
+                        .text_size(px(11.))
+                        .text_color(palette.accent)
+                        .child(format!("{here} from this branch")),
+                )
             })
             .child(icon(ic::CHEVRON_RIGHT, 14., palette.text_muted))
     }
 
-    fn render_composer(&mut self, branch: &str, palette: &Palette, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(
+        &mut self,
+        branch: &str,
+        palette: &Palette,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let palette = *palette;
         let (name, initials) = match &self.identity {
             Some(identity) => {
@@ -324,13 +376,16 @@ impl Workspace {
                     .py(px(8.))
                     .text_color(palette.text_subtle)
                     .child("Commit message")
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(4.))
-                            .right(px(4.))
-                            .child(icon_button("expand-editor", ic::EXPAND, 13., 22., palette.text_muted, palette.row_hover, palette.text, 4.)),
-                    ),
+                    .child(div().absolute().top(px(4.)).right(px(4.)).child(icon_button(
+                        "expand-editor",
+                        ic::EXPAND,
+                        13.,
+                        22.,
+                        palette.text_muted,
+                        palette.row_hover,
+                        palette.text,
+                        4.,
+                    ))),
             )
             .child(
                 div()
@@ -395,7 +450,9 @@ impl Workspace {
                     })
                     .px(px(8.))
                     .child(div().flex_none().child("Commit to"))
-                    .child(div().ml(px(4.)).min_w(px(0.)).flex().child(middle_text(branch.to_string(), palette.accent_text).weight(gpui::FontWeight::SEMIBOLD))),
+                    .child(div().ml(px(4.)).min_w(px(0.)).flex().child(
+                        middle_text(branch.to_string(), palette.accent_text).weight(gpui::FontWeight::SEMIBOLD),
+                    )),
             )
     }
 
@@ -406,7 +463,8 @@ impl Workspace {
         let palette = *palette;
         let search = field_frame(&self.search, Some(ic::SEARCH), window, cx);
         let filter_enabled = !self.commit_files.is_empty();
-        let filter = field_frame(&self.file_filter, Some(ic::FILTER), window, cx).when(!filter_enabled, |d| d.opacity(0.6));
+        let filter =
+            field_frame(&self.file_filter, Some(ic::FILTER), window, cx).when(!filter_enabled, |d| d.opacity(0.6));
 
         let searching = !self.search.read(cx).is_empty();
         let count = self.commit_view.len();
@@ -423,7 +481,11 @@ impl Workspace {
         } else {
             let first = self.page * crate::workspace::PAGE_SIZE + 1;
             let last = first + self.commits.len() - 1;
-            if self.has_next { format!("{first}–{last}").into() } else { format!("{first}–{last} of {last}").into() }
+            if self.has_next {
+                format!("{first}–{last}").into()
+            } else {
+                format!("{first}–{last} of {last}").into()
+            }
         };
         let can_newer = self.page > 0;
         let can_older = self.has_next;
@@ -440,8 +502,16 @@ impl Workspace {
             "".into()
         } else {
             let noun = if files_total == 1 { "changed file" } else { "changed files" };
-            let text = if files_visible == files_total { format!("{files_total} {noun}") } else { format!("{files_visible} of {files_total} {noun}") };
-            if selected.is_some_and(|r| r.commit.parents.is_empty()) { format!("{text} · root commit").into() } else { text.into() }
+            let text = if files_visible == files_total {
+                format!("{files_total} {noun}")
+            } else {
+                format!("{files_visible} of {files_total} {noun}")
+            };
+            if selected.is_some_and(|r| r.commit.parents.is_empty()) {
+                format!("{text} · root commit").into()
+            } else {
+                text.into()
+            }
         };
 
         let commit_list = uniform_list(
@@ -480,7 +550,9 @@ impl Workspace {
             .flex()
             .flex_col()
             .child(div().flex_none().mx(px(8.)).mt(px(8.)).mb(px(6.)).child(search))
-            .child(grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.).child(commit_list).children(commits_bar))
+            .child(
+                grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.).child(commit_list).children(commits_bar),
+            )
             .child(
                 div()
                     .flex_none()
@@ -490,9 +562,23 @@ impl Workspace {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(div().flex_1().min_w(px(0.)).truncate().text_size(px(11.)).text_color(palette.text_muted).child(summary))
-                    .child(pager_button("newer", ic::CHEVRON_LEFT, "Newer commits", can_newer, &palette).on_click(cx.listener(|this, _, _, cx| this.newer_page(cx))))
-                    .child(pager_button("older", ic::CHEVRON_RIGHT, "Older commits", can_older, &palette).on_click(cx.listener(|this, _, _, cx| this.older_page(cx)))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child(summary),
+                    )
+                    .child(
+                        pager_button("newer", ic::CHEVRON_LEFT, "Newer commits", can_newer, &palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.newer_page(cx))),
+                    )
+                    .child(
+                        pager_button("older", ic::CHEVRON_RIGHT, "Older commits", can_older, &palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.older_page(cx))),
+                    ),
             )
             .child(hline(palette.line))
             .child(
@@ -527,11 +613,25 @@ impl Workspace {
                                             .text_color(palette.text_muted)
                                             .child(div().font_family(MONO_FONT).child(short_id))
                                             .when(!files_summary.is_empty(), |d| {
-                                                d.child(div().whitespace_nowrap().child("  ·  ")).child(div().truncate().child(files_summary))
+                                                d.child(div().whitespace_nowrap().child("  ·  "))
+                                                    .child(div().truncate().child(files_summary))
                                             }),
                                     ),
                             )
-                            .child(icon_button("copy-id", ic::COPY, 14., 22., palette.text_muted, palette.row_hover, palette.text, 4.).ml(px(4.)).tooltip(tip("Copy the commit ID"))),
+                            .child(
+                                icon_button(
+                                    "copy-id",
+                                    ic::COPY,
+                                    14.,
+                                    22.,
+                                    palette.text_muted,
+                                    palette.row_hover,
+                                    palette.text,
+                                    4.,
+                                )
+                                .ml(px(4.))
+                                .tooltip(tip("Copy the commit ID")),
+                            ),
                     )
                     .child(filter),
             )
@@ -553,7 +653,10 @@ impl Workspace {
                 .py(px(1.))
                 .px(px(4.))
                 .cursor_pointer()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_commit_ix(view_index, cx)))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.select_commit_ix(view_index, cx)),
+                )
                 .tooltip(tip(row.tooltip.clone()))
                 .child(kit::probe(format!("commit:{view_index}")))
                 .child(
@@ -568,7 +671,18 @@ impl Workspace {
                         .items_center()
                         .when(selected, |d| d.bg(palette.row_selected))
                         .when(!selected, |d| d.hover(move |s| s.bg(hover)))
-                        .when(selected, |d| d.child(div().absolute().left(px(0.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(palette.accent)))
+                        .when(selected, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.))
+                                    .top(px(5.))
+                                    .bottom(px(5.))
+                                    .w(px(2.))
+                                    .rounded(px(1.))
+                                    .bg(palette.accent),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -592,7 +706,14 @@ impl Workspace {
                                         .text_size(px(11.))
                                         .text_color(palette.text_muted)
                                         .child(div().flex_none().font_family(MONO_FONT).child(row.short_id.clone()))
-                                        .child(div().min_w(px(0.)).max_w(px(180.)).truncate().whitespace_nowrap().child(format!("  ·  {}  ·  ", row.author)))
+                                        .child(
+                                            div()
+                                                .min_w(px(0.))
+                                                .max_w(px(180.))
+                                                .truncate()
+                                                .whitespace_nowrap()
+                                                .child(format!("  ·  {}  ·  ", row.author)),
+                                        )
                                         .child(div().flex_none().child(row.relative.clone())),
                                 ),
                         ),
@@ -601,7 +722,13 @@ impl Workspace {
     }
 }
 
-fn pager_button(id: &'static str, path: &'static str, tooltip: &'static str, enabled: bool, palette: &Palette) -> Stateful<Div> {
+fn pager_button(
+    id: &'static str,
+    path: &'static str,
+    tooltip: &'static str,
+    enabled: bool,
+    palette: &Palette,
+) -> Stateful<Div> {
     let color = if enabled { palette.text_muted } else { palette.text_disabled };
     let button = icon_button(id, path, 14., 22., color, palette.row_hover, palette.text, 4.).tooltip(tip(tooltip));
     if enabled { button } else { button.cursor_default() }
@@ -609,7 +736,14 @@ fn pager_button(id: &'static str, path: &'static str, tooltip: &'static str, ena
 
 /// A Changes row (`ChangesView.axaml`, 26 px): file name, muted folder, the row action on hover or selection, the
 /// coloured status letter.
-fn file_row(section: Section, ix: usize, row: &FileRow, selected: bool, palette: &Palette, cx: &mut Context<Workspace>) -> Stateful<Div> {
+fn file_row(
+    section: Section,
+    ix: usize,
+    row: &FileRow,
+    selected: bool,
+    palette: &Palette,
+    cx: &mut Context<Workspace>,
+) -> Stateful<Div> {
     let palette = *palette;
     let hover = palette.row_hover;
     let id_name = if section == Section::Unstaged { "unstaged-row" } else { "staged-row" };
@@ -636,7 +770,18 @@ fn file_row(section: Section, ix: usize, row: &FileRow, selected: bool, palette:
                 .items_center()
                 .when(selected, |d| d.bg(palette.row_selected))
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
-                .when(selected, |d| d.child(div().absolute().left(px(0.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(palette.accent)))
+                .when(selected, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(5.))
+                            .bottom(px(5.))
+                            .w(px(2.))
+                            .rounded(px(1.))
+                            .bg(palette.accent),
+                    )
+                })
                 .child(path_text(row.name.clone(), row.dir.clone(), palette.text, palette.text_muted))
                 .when(row.is_submodule, |d| d.child(div().ml(px(6.)).child(kit::tag("submodule", &palette))))
                 .child(
@@ -674,7 +819,13 @@ fn status_letter(row: &FileRow, palette: &Palette) -> Div {
 }
 
 /// A row of a commit's file list (24 px content, like Changes without the row action).
-fn commit_file_row(view_index: usize, row: &FileRow, selected: bool, palette: &Palette, cx: &mut Context<Workspace>) -> Stateful<Div> {
+fn commit_file_row(
+    view_index: usize,
+    row: &FileRow,
+    selected: bool,
+    palette: &Palette,
+    cx: &mut Context<Workspace>,
+) -> Stateful<Div> {
     let palette = *palette;
     let hover = palette.row_hover;
     let rename = row.old_path.as_ref().map(|old| format!("{old} → {}", row.path));
@@ -685,7 +836,10 @@ fn commit_file_row(view_index: usize, row: &FileRow, selected: bool, palette: &P
         .py(px(1.))
         .px(px(4.))
         .cursor_pointer()
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_commit_file(view_index, cx)))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |this, _, _, cx| this.select_commit_file(view_index, cx)),
+        )
         .tooltip(tip(row.tooltip.clone()))
         .child(kit::probe(format!("file:{view_index}")))
         .child(
@@ -700,10 +854,24 @@ fn commit_file_row(view_index: usize, row: &FileRow, selected: bool, palette: &P
                 .items_center()
                 .when(selected, |d| d.bg(palette.row_selected))
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
-                .when(selected, |d| d.child(div().absolute().left(px(0.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(palette.accent)))
+                .when(selected, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(5.))
+                            .bottom(px(5.))
+                            .w(px(2.))
+                            .rounded(px(1.))
+                            .bg(palette.accent),
+                    )
+                })
                 .child(match rename {
-                    Some(text) => div().flex_1().min_w(px(0.)).flex().child(middle_text(text, palette.text)).into_any_element(),
-                    None => path_text(row.name.clone(), row.dir.clone(), palette.text, palette.text_muted).into_any_element(),
+                    Some(text) => {
+                        div().flex_1().min_w(px(0.)).flex().child(middle_text(text, palette.text)).into_any_element()
+                    }
+                    None => path_text(row.name.clone(), row.dir.clone(), palette.text, palette.text_muted)
+                        .into_any_element(),
                 })
                 .child(status_letter(row, &palette).ml(px(6.)).mr(px(2.))),
         )

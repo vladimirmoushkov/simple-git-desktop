@@ -2,8 +2,8 @@
 //! and the 24 px status row. Ports `Views/TitleBar.axaml` and `Views/StatusBar.axaml`.
 
 use gpui::{
-    Anchor, Context, Hsla, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, WindowControlArea, anchored,
-    deferred, div, img, point, prelude::*, px,
+    Anchor, Context, Hsla, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, WindowControlArea,
+    anchored, deferred, div, img, point, prelude::*, px,
 };
 
 use crate::kit::{ic, icon, icon_button, middle_text, tip};
@@ -33,11 +33,19 @@ fn sync_view(status: &sgd_core::RepositoryStatus) -> SyncView {
     let (label, icon, tooltip) = if status.operation.is_some() || diverged {
         ("Resolve", ic::TERMINAL, "Resolve it in a terminal".to_string())
     } else if has_upstream && status.ahead > 0 {
-        ("Push", ic::PUSH, format!("Push {} commit{} to {upstream}", status.ahead, if status.ahead == 1 { "" } else { "s" }))
+        (
+            "Push",
+            ic::PUSH,
+            format!("Push {} commit{} to {upstream}", status.ahead, if status.ahead == 1 { "" } else { "s" }),
+        )
     } else if has_upstream && status.behind > 0 {
         ("Pull", ic::PULL, "Fetch and fast-forward this branch".to_string())
     } else if !has_upstream && status.branch.is_some() && status.head.is_some() {
-        ("Publish", "icons/cloud-upload.svg", format!("Publish {} to a remote and track it", status.branch.clone().unwrap_or_default()))
+        (
+            "Publish",
+            "icons/cloud-upload.svg",
+            format!("Publish {} to a remote and track it", status.branch.clone().unwrap_or_default()),
+        )
     } else {
         ("Fetch", ic::FETCH, "Fetch from the branch's remote".to_string())
     };
@@ -85,9 +93,20 @@ impl Workspace {
         let maximized = window.is_maximized();
         let palette = *palette;
 
-        let repository_chip = self.chip(FlyoutKind::Repository, "repository-chip", ic::REPOSITORY, repo_text, has_session, &palette, window, cx);
-        let worktree_chip = self.chip(FlyoutKind::Worktree, "worktree-chip", ic::WORKTREE, worktree_text, true, &palette, window, cx);
-        let branch_chip = self.chip(FlyoutKind::Branch, "branch-chip", ic::BRANCH, branch_text, true, &palette, window, cx);
+        let repository_chip = self.chip(
+            FlyoutKind::Repository,
+            "repository-chip",
+            ic::REPOSITORY,
+            repo_text,
+            has_session,
+            &palette,
+            window,
+            cx,
+        );
+        let worktree_chip =
+            self.chip(FlyoutKind::Worktree, "worktree-chip", ic::WORKTREE, worktree_text, true, &palette, window, cx);
+        let branch_chip =
+            self.chip(FlyoutKind::Branch, "branch-chip", ic::BRANCH, branch_text, true, &palette, window, cx);
 
         div()
             .id("title")
@@ -117,10 +136,19 @@ impl Workspace {
             })
             .when(!has_session, |row| row.child(div().flex_1()))
             .child(
-                icon_button("settings", ic::SETTINGS, 16., 30., palette.chrome_muted, palette.chrome_hover, palette.chrome_text, 6.)
-                    .occlude()
-                    .mr(px(4.))
-                    .tooltip(tip("Settings")),
+                icon_button(
+                    "settings",
+                    ic::SETTINGS,
+                    16.,
+                    30.,
+                    palette.chrome_muted,
+                    palette.chrome_hover,
+                    palette.chrome_text,
+                    6.,
+                )
+                .occlude()
+                .mr(px(4.))
+                .tooltip(tip("Settings")),
             )
             .child(
                 div()
@@ -154,9 +182,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let open = self.flyout.as_ref().is_some_and(|f| f.kind == kind);
-        let (bg, line) = if open { (palette.selector_open, palette.selector_line) } else { (palette.selector_bg, gpui::transparent_black()) };
+        let (bg, line) = if open {
+            (palette.selector_open, palette.selector_line)
+        } else {
+            (palette.selector_bg, gpui::transparent_black())
+        };
         let hover = palette.selector_hover;
-        let (muted, fg) = if enabled { (palette.selector_muted, palette.selector_text) } else { (palette.chrome_muted, palette.chrome_muted) };
+        let (muted, fg) = if enabled {
+            (palette.selector_muted, palette.selector_text)
+        } else {
+            (palette.chrome_muted, palette.chrome_muted)
+        };
         let tooltip: SharedString = text.clone().into();
         let chip = div()
             .id(id)
@@ -183,75 +219,84 @@ impl Workspace {
                 d.on_click(cx.listener(move |this, _, window, cx| this.toggle_flyout(kind, window, cx)))
             });
         let view = self.flyout.as_ref().filter(|f| f.kind == kind).map(|f| f.view.clone());
-        div().relative().min_w(px(0.)).flex().when(kind == FlyoutKind::Repository, |d| d.flex_1()).child(chip).children(view.map(|view| {
-            deferred(
-                anchored()
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(8.))
-                    .offset(point(px(0.), px(34.)))
-                    .child(view),
-            )
-            .with_priority(1)
-        }))
+        div().relative().min_w(px(0.)).flex().when(kind == FlyoutKind::Repository, |d| d.flex_1()).child(chip).children(
+            view.map(|view| {
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .offset(point(px(0.), px(34.)))
+                        .child(view),
+                )
+                .with_priority(1)
+            }),
+        )
     }
 
     /// The sync split button: the verb with its counts, and the chevron segment with the Fetch/Pull/Push menu.
-    fn render_sync(&mut self, sync: &SyncView, palette: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sync(
+        &mut self,
+        sync: &SyncView,
+        palette: &Palette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (bg, hover, fg) = (palette.sync_bg, palette.sync_hover, palette.sync_text);
         let menu_open = self.sync_menu;
-        let menu = menu_open.then(|| {
-            let p = *palette;
-            let rows = [
-                (ic::FETCH, "Fetch", "Fetch from the branch's remote"),
-                (ic::PULL, "Pull", "Fetch and fast-forward this branch"),
-                (ic::PUSH, "Push", "Push the commits to the upstream branch"),
-            ];
-            deferred(
-                anchored().anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.)).offset(point(px(0.), px(34.))).child(
-                    div()
-                        .occlude()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.sync_menu = false;
-                            cx.notify();
-                        }))
-                        .w(px(300.))
-                        .p(px(4.))
-                        .rounded(px(8.))
-                        .bg(p.raised_bg)
-                        .border_1()
-                        .border_color(p.popup_line)
-                        .shadow_lg()
-                        .text_color(p.text)
-                        .text_size(px(13.))
-                        .children(rows.into_iter().enumerate().map(|(n, (path, label, description))| {
+        let menu =
+            menu_open.then(|| {
+                let p = *palette;
+                let rows = [
+                    (ic::FETCH, "Fetch", "Fetch from the branch's remote"),
+                    (ic::PULL, "Pull", "Fetch and fast-forward this branch"),
+                    (ic::PUSH, "Push", "Push the commits to the upstream branch"),
+                ];
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopRight)
+                        .snap_to_window_with_margin(px(8.))
+                        .offset(point(px(0.), px(34.)))
+                        .child(
                             div()
-                                .id(("sync-item", n))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.))
-                                .px(px(10.))
-                                .py(px(5.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.row_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .occlude()
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                     this.sync_menu = false;
                                     cx.notify();
                                 }))
-                                .child(icon(path, 15., p.text_muted))
-                                .child(
+                                .w(px(300.))
+                                .p(px(4.))
+                                .rounded(px(8.))
+                                .bg(p.raised_bg)
+                                .border_1()
+                                .border_color(p.popup_line)
+                                .shadow_lg()
+                                .text_color(p.text)
+                                .text_size(px(13.))
+                                .children(rows.into_iter().enumerate().map(|(n, (path, label, description))| {
                                     div()
+                                        .id(("sync-item", n))
                                         .flex()
-                                        .flex_col()
-                                        .child(div().child(label))
-                                        .child(div().text_size(px(11.)).text_color(p.text_muted).child(description)),
-                                )
-                        })),
-                ),
-            )
-            .with_priority(1)
-        });
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.row_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sync_menu = false;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(path, 15., p.text_muted))
+                                        .child(div().flex().flex_col().child(div().child(label)).child(
+                                            div().text_size(px(11.)).text_color(p.text_muted).child(description),
+                                        ))
+                                })),
+                        ),
+                )
+                .with_priority(1)
+            });
         let counts = sync.counts.clone();
         div()
             .relative()
@@ -344,8 +389,18 @@ impl Workspace {
                             .flex_none()
                             .gap(px(2.))
                             .ml(px(8.))
-                            .child(status_button("open-folder", ic::FOLDER_OPEN, "Open the checkout's folder", &palette))
-                            .child(status_button("open-terminal", ic::TERMINAL, "Open a terminal in the checkout", &palette)),
+                            .child(status_button(
+                                "open-folder",
+                                ic::FOLDER_OPEN,
+                                "Open the checkout's folder",
+                                &palette,
+                            ))
+                            .child(status_button(
+                                "open-terminal",
+                                ic::TERMINAL,
+                                "Open a terminal in the checkout",
+                                &palette,
+                            )),
                     ),
             )
             .child(
@@ -371,21 +426,24 @@ impl Workspace {
                                     .tooltip(tip(text.clone()))
                                     .child(text),
                             )
-                            .child(
-                                status_button("dismiss-error", ic::CLOSE, "Dismiss the error", &palette).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.error = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
+                            .child(status_button("dismiss-error", ic::CLOSE, "Dismiss the error", &palette).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.error = None;
+                                    cx.notify();
+                                }),
+                            ))
                     })
                     .when_some(busy, |d, text| d.child(div().truncate().text_color(palette.chrome_text).child(text))),
             )
     }
 }
 
-fn status_button(id: &'static str, path: &'static str, tooltip: &'static str, palette: &Palette) -> Stateful<gpui::Div> {
+fn status_button(
+    id: &'static str,
+    path: &'static str,
+    tooltip: &'static str,
+    palette: &Palette,
+) -> Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -407,9 +465,18 @@ fn status_button(id: &'static str, path: &'static str, tooltip: &'static str, pa
         }))
 }
 
-fn caption_button(id: &'static str, path: &'static str, area: WindowControlArea, close: bool, palette: &Palette) -> Stateful<gpui::Div> {
-    let (hover_bg, hover_fg): (Hsla, Hsla) =
-        if close { (palette.caption_close_hover, palette.caption_close_text) } else { (palette.chrome_hover, palette.chrome_text) };
+fn caption_button(
+    id: &'static str,
+    path: &'static str,
+    area: WindowControlArea,
+    close: bool,
+    palette: &Palette,
+) -> Stateful<gpui::Div> {
+    let (hover_bg, hover_fg): (Hsla, Hsla) = if close {
+        (palette.caption_close_hover, palette.caption_close_text)
+    } else {
+        (palette.chrome_hover, palette.chrome_text)
+    };
     div()
         .id(id)
         .occlude()

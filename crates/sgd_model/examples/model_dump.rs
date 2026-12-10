@@ -28,22 +28,42 @@ pub fn parse_patch(text: &str) -> Vec<PatchLine> {
             match line.as_bytes()[0] {
                 b'+' => {
                     new_rem -= 1;
-                    out.push(PatchLine { text: line.into(), kind: PatchLineKind::Added, old_line: None, new_line: Some(new_line) });
+                    out.push(PatchLine {
+                        text: line.into(),
+                        kind: PatchLineKind::Added,
+                        old_line: None,
+                        new_line: Some(new_line),
+                    });
                     new_line += 1;
                 }
                 b'-' => {
                     old_rem -= 1;
-                    out.push(PatchLine { text: line.into(), kind: PatchLineKind::Removed, old_line: Some(old_line), new_line: None });
+                    out.push(PatchLine {
+                        text: line.into(),
+                        kind: PatchLineKind::Removed,
+                        old_line: Some(old_line),
+                        new_line: None,
+                    });
                     old_line += 1;
                 }
                 b' ' => {
                     old_rem -= 1;
                     new_rem -= 1;
-                    out.push(PatchLine { text: line.into(), kind: PatchLineKind::Context, old_line: Some(old_line), new_line: Some(new_line) });
+                    out.push(PatchLine {
+                        text: line.into(),
+                        kind: PatchLineKind::Context,
+                        old_line: Some(old_line),
+                        new_line: Some(new_line),
+                    });
                     old_line += 1;
                     new_line += 1;
                 }
-                _ => out.push(PatchLine { text: line.into(), kind: PatchLineKind::Plain, old_line: None, new_line: None }),
+                _ => out.push(PatchLine {
+                    text: line.into(),
+                    kind: PatchLineKind::Plain,
+                    old_line: None,
+                    new_line: None,
+                }),
             }
         } else if !line.is_empty() {
             let kind = if line.starts_with('\\') { PatchLineKind::Plain } else { PatchLineKind::Header };
@@ -63,8 +83,18 @@ fn main() {
     let doc = Document::build(&patch, MAX_SOURCE_ROWS);
     println!(
         "patch lines {}, parse {:.1} ms, build {:.1} ms, status {:?}, split rows {}, unified rows {}, blocks {}/{}, +{} -{}, max cols {}, bytes est {} MB",
-        patch.len(), parse_ms, doc.build_ms, doc.status(), doc.row_count(Layout::Split), doc.row_count(Layout::Unified),
-        doc.blocks(Layout::Split).len(), doc.blocks(Layout::Unified).len(), doc.additions, doc.removals, doc.max_columns, doc.estimated_bytes / 1_000_000
+        patch.len(),
+        parse_ms,
+        doc.build_ms,
+        doc.status(),
+        doc.row_count(Layout::Split),
+        doc.row_count(Layout::Unified),
+        doc.blocks(Layout::Split).len(),
+        doc.blocks(Layout::Unified).len(),
+        doc.additions,
+        doc.removals,
+        doc.max_columns,
+        doc.estimated_bytes / 1_000_000
     );
     println!("notice {:?} state {:?}", doc.notice(), doc.state_label());
     if args.iter().any(|a| a == "--dump") {
@@ -73,12 +103,25 @@ fn main() {
         for i in 0..n.min(400) {
             let side = |pane: usize| -> String {
                 let id = doc.pane_rows(layout, pane)[i];
-                if id == FILLER { return "~".into(); }
+                if id == FILLER {
+                    return "~".into();
+                }
                 let r = doc.row(id);
                 let spans: Vec<String> = r.spans().iter().map(|s| format!("{}+{}", s.start, s.len)).collect();
-                format!("{}:{:?}:{}{}{}", r.old_line().max(r.new_line()), r.kind(), r.text(), if spans.is_empty() { String::new() } else { format!(" [{}]", spans.join(",")) }, r.invisible_change().map(|n| format!(" <{n}>")).unwrap_or_default())
+                format!(
+                    "{}:{:?}:{}{}{}",
+                    r.old_line().max(r.new_line()),
+                    r.kind(),
+                    r.text(),
+                    if spans.is_empty() { String::new() } else { format!(" [{}]", spans.join(",")) },
+                    r.invisible_change().map(|n| format!(" <{n}>")).unwrap_or_default()
+                )
             };
-            if layout == Layout::Unified { println!("{i:4} {}", side(0)); } else { println!("{i:4} {} || {}", side(0), side(1)); }
+            if layout == Layout::Unified {
+                println!("{i:4} {}", side(0));
+            } else {
+                println!("{i:4} {} || {}", side(0), side(1));
+            }
         }
     }
 }

@@ -39,9 +39,12 @@ fn main() -> anyhow::Result<()> {
     }
     let commits_wanted: usize = take(&mut args, "--commits").and_then(|v| v.parse().ok()).unwrap_or(50);
     let max_files: usize = take(&mut args, "--max-files").and_then(|v| v.parse().ok()).unwrap_or(200);
-    let extra_commits: Vec<String> = take(&mut args, "--commit-ids").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default();
+    let extra_commits: Vec<String> =
+        take(&mut args, "--commit-ids").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default();
     if args.len() < 2 {
-        eprintln!("usage: dump <checkout> status|worktrees|branches|history [page]|files <commit>|patch <path> [--staged|--commit <id>|--untracked]|stashes|identity [--route command|native|auto] [--times N]");
+        eprintln!(
+            "usage: dump <checkout> status|worktrees|branches|history [page]|files <commit>|patch <path> [--staged|--commit <id>|--untracked]|stashes|identity [--route command|native|auto] [--times N]"
+        );
         std::process::exit(2);
     }
     let checkout = PathBuf::from(&args[0]);
@@ -70,12 +73,24 @@ fn main() -> anyhow::Result<()> {
     let git = Git::find()?;
     eprintln!("# find: {:.1} ms ({})", ms(started), git.executable.display());
     let other = if route == ReadRoute::Helper { ReadRoute::Auto } else { route };
-    git.set_read_options(ReadOptions { status: other, history: other, commit_files: route, patch: if route == ReadRoute::Command { ReadRoute::Command } else { ReadRoute::Auto }, ..Default::default() });
+    git.set_read_options(ReadOptions {
+        status: other,
+        history: other,
+        commit_files: route,
+        patch: if route == ReadRoute::Command { ReadRoute::Command } else { ReadRoute::Auto },
+        ..Default::default()
+    });
     let started = Instant::now();
     let location = git.open(&checkout)?;
     eprintln!("# open: {:.1} ms ({})", ms(started), git.last_route("open").unwrap_or("?"));
     eprintln!("# git version: {:?}", git.version());
-    println!("location: common={} git={} worktree={:?} bare={}", location.common_directory.display(), location.git_directory.display(), location.worktree_path, location.is_bare);
+    println!(
+        "location: common={} git={} worktree={:?} bare={}",
+        location.common_directory.display(),
+        location.git_directory.display(),
+        location.worktree_path,
+        location.is_bare
+    );
 
     for round in 0..times {
         let started = Instant::now();
@@ -83,9 +98,17 @@ fn main() -> anyhow::Result<()> {
         match command.as_str() {
             "status" => {
                 let status = git.status(&location)?;
-                eprintln!("# status: {:.1} ms ({} changes, {})", ms(started), status.changes.len(), git.last_route("status").unwrap_or("?"));
+                eprintln!(
+                    "# status: {:.1} ms ({} changes, {})",
+                    ms(started),
+                    status.changes.len(),
+                    git.last_route("status").unwrap_or("?")
+                );
                 if print {
-                    println!("head={:?} branch={:?} upstream={:?} ahead={} behind={} operation={:?}", status.head, status.branch, status.upstream, status.ahead, status.behind, status.operation);
+                    println!(
+                        "head={:?} branch={:?} upstream={:?} ahead={} behind={} operation={:?}",
+                        status.head, status.branch, status.upstream, status.ahead, status.behind, status.operation
+                    );
                     for change in &status.changes {
                         println!(
                             "{}{} {}{}{}{}",
@@ -126,7 +149,13 @@ fn main() -> anyhow::Result<()> {
                 };
                 let started = Instant::now();
                 let result = git.history_page(&location, &tip, page, page_size)?;
-                eprintln!("# history page {page}: {:.1} ms ({} commits, has_next={}, {})", ms(started), result.items.len(), result.has_next, git.last_route("history").unwrap_or("?"));
+                eprintln!(
+                    "# history page {page}: {:.1} ms ({} commits, has_next={}, {})",
+                    ms(started),
+                    result.items.len(),
+                    result.has_next,
+                    git.last_route("history").unwrap_or("?")
+                );
                 if print {
                     for c in &result.items {
                         println!("{} [{}] {} {} {}", c.id, c.parents.join(" "), c.author, c.date, c.subject);
@@ -138,12 +167,23 @@ fn main() -> anyhow::Result<()> {
                 // Like the app: a commit ID, resolved before the timed read.
                 let commit = git.history_page(&location, &name, 0, 1)?.items[0].id.clone();
                 let started = Instant::now();
-                let parent = rest.iter().find(|a| a.starts_with("--parent=")).map(|a| a["--parent=".len()..].to_string());
+                let parent =
+                    rest.iter().find(|a| a.starts_with("--parent=")).map(|a| a["--parent=".len()..].to_string());
                 let files = git.commit_files(&location, &commit, parent.as_deref())?;
-                eprintln!("# files: {:.1} ms ({}, {})", ms(started), files.len(), git.last_route("commit_files").unwrap_or("?"));
+                eprintln!(
+                    "# files: {:.1} ms ({}, {})",
+                    ms(started),
+                    files.len(),
+                    git.last_route("commit_files").unwrap_or("?")
+                );
                 if print {
                     for f in &files {
-                        println!("{}\t{}{}", f.code, f.path, f.old_path.as_ref().map(|o| format!("\t<- {o}")).unwrap_or_default());
+                        println!(
+                            "{}\t{}{}",
+                            f.code,
+                            f.path,
+                            f.old_path.as_ref().map(|o| format!("\t<- {o}")).unwrap_or_default()
+                        );
                     }
                 }
             }
@@ -183,7 +223,12 @@ fn main() -> anyhow::Result<()> {
                 };
                 let started = Instant::now();
                 let lines = git.patch(&location, &request)?;
-                eprintln!("# patch: {:.1} ms ({} lines, {})", ms(started), lines.len(), git.last_route("patch").unwrap_or("?"));
+                eprintln!(
+                    "# patch: {:.1} ms ({} lines, {})",
+                    ms(started),
+                    lines.len(),
+                    git.last_route("patch").unwrap_or("?")
+                );
                 if print {
                     for line in &lines {
                         println!("{}", line.text);
@@ -222,11 +267,14 @@ fn main() -> anyhow::Result<()> {
                 };
                 let started = Instant::now();
                 let text = git.side_text(&location, &request, !rest.iter().any(|a| a == "--old"))?;
-                eprintln!("# side: {:.1} ms ({})", ms(started), text.as_ref().map(|t| format!("{} bytes", t.len())).unwrap_or("none".into()));
-                if print
-                    && let Some(text) = text {
-                        print!("{text}");
-                    }
+                eprintln!(
+                    "# side: {:.1} ms ({})",
+                    ms(started),
+                    text.as_ref().map(|t| format!("{} bytes", t.len())).unwrap_or("none".into())
+                );
+                if print && let Some(text) = text {
+                    print!("{text}");
+                }
             }
             "stashes" => {
                 let stashes = git.stashes(&location)?;
@@ -259,8 +307,16 @@ fn command_is(args: &[String], name: &str) -> bool {
 }
 
 fn render(lines: &[PatchLine]) -> String {
-    lines.iter().map(|l| format!("{:?}|{:?}|{:?}|{}
-", l.kind, l.old_line, l.new_line, l.text)).collect()
+    lines
+        .iter()
+        .map(|l| {
+            format!(
+                "{:?}|{:?}|{:?}|{}
+",
+                l.kind, l.old_line, l.new_line, l.text
+            )
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -298,7 +354,8 @@ fn compare_one(git: &Git, location: &RepositoryLocation, request: &DiffRequest, 
                 if counts.mismatched <= 5 {
                     println!("MISMATCH {label}");
                     let (c_lines, n_lines): (Vec<&str>, Vec<&str>) = (c.lines().collect(), n.lines().collect());
-                    let at = (0..c_lines.len().max(n_lines.len())).find(|i| c_lines.get(*i) != n_lines.get(*i)).unwrap_or(0);
+                    let at =
+                        (0..c_lines.len().max(n_lines.len())).find(|i| c_lines.get(*i) != n_lines.get(*i)).unwrap_or(0);
                     for i in at.saturating_sub(1)..(at + 3) {
                         println!("  command[{i}]: {:?}", c_lines.get(i));
                         println!("  native [{i}]: {:?}", n_lines.get(i));
@@ -321,7 +378,13 @@ fn median(values: &mut [f64]) -> f64 {
     values.get(values.len() / 2).copied().unwrap_or(0.0)
 }
 
-fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize, max_files: usize, extra: &[String]) -> anyhow::Result<()> {
+fn patch_compare(
+    git: &Git,
+    location: &RepositoryLocation,
+    commits: usize,
+    max_files: usize,
+    extra: &[String],
+) -> anyhow::Result<()> {
     let directory = location.command_directory().clone();
     let request = |path: &str, kind: DiffKind, commit: Option<String>, parent: Option<String>| DiffRequest {
         directory: directory.clone(),
@@ -336,20 +399,27 @@ fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize, max_f
     let mut working = Counts::default();
     let status = git.status(location)?;
     for change in &status.changes {
-        if change.is_unmerged || change.is_submodule || change.is_untracked || change.worktree_code == '.' || change.worktree_code == ' ' {
+        if change.is_unmerged
+            || change.is_submodule
+            || change.is_untracked
+            || change.worktree_code == '.'
+            || change.worktree_code == ' '
+        {
             continue;
         }
         let r = request(&change.path, DiffKind::Worktree, None, None);
         compare_one(git, location, &r, &format!("worktree {}", change.path), &mut working);
     }
     let mut commit_counts = Counts::default();
-    let mut history = git.history_page(location, &status.head.clone().unwrap_or_else(|| "HEAD".into()), 0, commits)?.items;
+    let mut history =
+        git.history_page(location, &status.head.clone().unwrap_or_else(|| "HEAD".into()), 0, commits)?.items;
     for name in extra {
         history.extend(git.history_page(location, name, 0, 1)?.items);
     }
     let (mut files, mut skipped) = (0, 0);
     for commit in &history {
-        let all: Vec<_> = git.commit_files(location, &commit.id, None)?.into_iter().filter(|f| f.old_path.is_none()).collect();
+        let all: Vec<_> =
+            git.commit_files(location, &commit.id, None)?.into_iter().filter(|f| f.old_path.is_none()).collect();
         let step = all.len().div_ceil(max_files.max(1)).max(1);
         let chosen: Vec<_> = all.iter().step_by(step).collect();
         skipped += all.len() - chosen.len();
@@ -362,7 +432,13 @@ fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize, max_f
             compare_one(git, location, &r, &format!("commit {} {}", &commit.id[..8], file.path), &mut commit_counts);
             if let Some(parent) = commit.parents.first() {
                 let r = request(&file.path, DiffKind::Commit, Some(commit.id.clone()), Some(parent.clone()));
-                compare_one(git, location, &r, &format!("commit {} {} (parent given)", &commit.id[..8], file.path), &mut commit_counts);
+                compare_one(
+                    git,
+                    location,
+                    &r,
+                    &format!("commit {} {} (parent given)", &commit.id[..8], file.path),
+                    &mut commit_counts,
+                );
             }
         }
     }
@@ -383,20 +459,25 @@ fn patch_compare(git: &Git, location: &RepositoryLocation, commits: usize, max_f
 fn files_compare(git: &Git, location: &RepositoryLocation, commits: usize, extra: &[String]) -> anyhow::Result<()> {
     let base = git.read_options();
     let status = git.status(location)?;
-    let mut history = git.history_page(location, &status.head.clone().unwrap_or_else(|| "HEAD".into()), 0, commits)?.items;
+    let mut history =
+        git.history_page(location, &status.head.clone().unwrap_or_else(|| "HEAD".into()), 0, commits)?.items;
     for name in extra {
         history.extend(git.history_page(location, name, 0, 1)?.items);
     }
     let started = Instant::now();
     git.warm_up(location);
     println!("warm_up (cold start of the helper): {:.1} ms; helpers started {}", ms(started), git.helpers_started());
-    let read = |route: ReadRoute, commit: &str, parent: Option<&str>| -> anyhow::Result<(Vec<CommitFile>, f64, &'static str)> {
+    let read = |route: ReadRoute,
+                commit: &str,
+                parent: Option<&str>|
+     -> anyhow::Result<(Vec<CommitFile>, f64, &'static str)> {
         git.set_read_options(ReadOptions { commit_files: route, ..base });
         let started = Instant::now();
         let files = git.commit_files(location, commit, parent)?;
         Ok((files, ms(started), git.last_route("commit_files").unwrap_or("?")))
     };
-    let (mut helper_used, mut helper_fell, mut native_used, mut native_fell, mut mismatched, mut reads) = (0, 0, 0, 0, 0, 0);
+    let (mut helper_used, mut helper_fell, mut native_used, mut native_fell, mut mismatched, mut reads) =
+        (0, 0, 0, 0, 0, 0);
     let (mut helper_ms, mut command_ms) = (Vec::new(), Vec::new());
     for commit in &history {
         let mut parents: Vec<Option<&str>> = vec![None];
@@ -406,13 +487,29 @@ fn files_compare(git: &Git, location: &RepositoryLocation, commits: usize, extra
             let (expected, command_time, _) = read(ReadRoute::Command, &commit.id, parent)?;
             let (helper, helper_time, helper_route) = read(ReadRoute::Helper, &commit.id, parent)?;
             let (native, _, native_route) = read(ReadRoute::Native, &commit.id, parent)?;
-            let render = |files: &[CommitFile]| files.iter().map(|f| format!("{:?}
-", f)).collect::<String>();
+            let render = |files: &[CommitFile]| {
+                files
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "{:?}
+",
+                            f
+                        )
+                    })
+                    .collect::<String>()
+            };
             let expected_text = render(&expected);
             for (name, route, files) in [("helper", helper_route, &helper), ("native", native_route, &native)] {
                 if render(files) != expected_text {
                     mismatched += 1;
-                    println!("MISMATCH {name} {} parent {:?}: command {} files, {name} {} files", &commit.id[..8], parent.map(|p| &p[..8]), expected.len(), files.len());
+                    println!(
+                        "MISMATCH {name} {} parent {:?}: command {} files, {name} {} files",
+                        &commit.id[..8],
+                        parent.map(|p| &p[..8]),
+                        expected.len(),
+                        files.len()
+                    );
                 }
                 match (name, route) {
                     ("helper", "helper") => helper_used += 1,
@@ -426,7 +523,16 @@ fn files_compare(git: &Git, location: &RepositoryLocation, commits: usize, extra
                 command_ms.push(command_time);
             }
             if commit.subject.starts_with("bench:") {
-                println!("{} {:<50} parent {:?}: {} files; command {:.1} ms, helper {:.1} ms ({})", &commit.id[..8], commit.subject, parent.map(|p| &p[..8]), expected.len(), command_time, helper_time, helper_route);
+                println!(
+                    "{} {:<50} parent {:?}: {} files; command {:.1} ms, helper {:.1} ms ({})",
+                    &commit.id[..8],
+                    commit.subject,
+                    parent.map(|p| &p[..8]),
+                    expected.len(),
+                    command_time,
+                    helper_time,
+                    helper_route
+                );
             }
         }
     }

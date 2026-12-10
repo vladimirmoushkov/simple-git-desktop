@@ -596,7 +596,11 @@ impl Workspace {
                 }
                 // A selection the user cleared stays cleared; changes appearing in a clean checkout select the first.
                 None => {
-                    if self.unstaged.is_empty() && self.staged.is_empty() { first } else { None }
+                    if self.unstaged.is_empty() && self.staged.is_empty() {
+                        first
+                    } else {
+                        None
+                    }
                 }
             }
         };
@@ -651,8 +655,11 @@ impl Workspace {
             Some(i) => (i as isize + delta).clamp(0, total as isize - 1) as usize,
             None => 0,
         };
-        let (section, index) =
-            if next < self.unstaged.len() { (Section::Unstaged, next) } else { (Section::Staged, next - self.unstaged.len()) };
+        let (section, index) = if next < self.unstaged.len() {
+            (Section::Unstaged, next)
+        } else {
+            (Section::Staged, next - self.unstaged.len())
+        };
         self.select_file(section, index, cx);
         match section {
             Section::Unstaged => self.unstaged_scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest),
@@ -707,9 +714,8 @@ impl Workspace {
         self.history_busy = true;
         self.page_task = cx.spawn(async move |this, cx| {
             let tip_for_read = tip.clone();
-            let result = cx
-                .background_spawn(async move { git.history_page(&location, &tip_for_read, page, PAGE_SIZE) })
-                .await;
+            let result =
+                cx.background_spawn(async move { git.history_page(&location, &tip_for_read, page, PAGE_SIZE) }).await;
             sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.history_busy = false;
@@ -742,11 +748,8 @@ impl Workspace {
         // A refresh that reads the same page again shows no new rows; reading or entering a page does.
         self.milestones.history_rows = !keep && !self.commits.is_empty();
         self.refilter_commits(cx);
-        let still_there = keep
-            && self
-                .selected_commit
-                .as_ref()
-                .is_some_and(|id| self.commits.iter().any(|row| row.commit.id == *id));
+        let still_there =
+            keep && self.selected_commit.as_ref().is_some_and(|id| self.commits.iter().any(|row| row.commit.id == *id));
         if !still_there {
             self.selected_commit = None;
             self.commit_files = Rc::default();
@@ -822,7 +825,8 @@ impl Workspace {
     /// Selects a commit and reads its files; the first file is selected (or, on a refresh, the one that was).
     fn select_commit_id(&mut self, id: String, keep_file: bool, cx: &mut Context<Self>) {
         let (Some(git), Some(location)) = (self.git.clone(), self.location.clone()) else { return };
-        let parent = self.commits.iter().find(|row| row.commit.id == id).and_then(|row| row.commit.parents.first().cloned());
+        let parent =
+            self.commits.iter().find(|row| row.commit.id == id).and_then(|row| row.commit.parents.first().cloned());
         self.selected_commit = Some(id.clone());
         if !keep_file {
             self.refresh_done(RefreshPart::Files, false, cx);
@@ -834,9 +838,8 @@ impl Workspace {
         cx.notify();
         self.files_task = cx.spawn(async move |this, cx| {
             let commit = id.clone();
-            let result = cx
-                .background_spawn(async move { git.commit_files(&location, &commit, parent.as_deref()) })
-                .await;
+            let result =
+                cx.background_spawn(async move { git.commit_files(&location, &commit, parent.as_deref()) }).await;
             sgd_workspace::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.files_busy = false;
@@ -849,15 +852,23 @@ impl Workspace {
                     Ok(files) => {
                         let rows: Vec<FileRow> = files.iter().map(FileRow::from_commit_file).collect();
                         files_changed = this.commit_files.len() != rows.len()
-                            || this.commit_files.iter().zip(&rows).any(|(a, b)| a.path != b.path || a.letter != b.letter);
+                            || this
+                                .commit_files
+                                .iter()
+                                .zip(&rows)
+                                .any(|(a, b)| a.path != b.path || a.letter != b.letter);
                         // Files that were read again by a refresh are not new to the frame.
                         this.milestones.history_files = !keep_file;
                         this.commit_files = Rc::new(rows);
                         this.refilter_files(cx);
                         let keep = keep_file
-                            && this.selected_file.as_ref().is_some_and(|path| this.commit_files.iter().any(|r| r.path == *path));
+                            && this
+                                .selected_file
+                                .as_ref()
+                                .is_some_and(|path| this.commit_files.iter().any(|r| r.path == *path));
                         if !keep {
-                            this.selected_file = this.file_view.first().and_then(|&i| this.commit_files.get(i)).map(|r| r.path.clone());
+                            this.selected_file =
+                                this.file_view.first().and_then(|&i| this.commit_files.get(i)).map(|r| r.path.clone());
                         }
                         this.show_history_file(cx);
                     }
@@ -885,7 +896,11 @@ impl Workspace {
         let (Some(pane), Some(location)) = (self.history_comparison.clone(), self.location.clone()) else { return };
         let request = match (&self.selected_commit, &self.selected_file) {
             (Some(commit), Some(path)) => {
-                let parent = self.commits.iter().find(|row| row.commit.id == *commit).and_then(|row| row.commit.parents.first().cloned());
+                let parent = self
+                    .commits
+                    .iter()
+                    .find(|row| row.commit.id == *commit)
+                    .and_then(|row| row.commit.parents.first().cloned());
                 self.commit_files
                     .iter()
                     .find(|row| row.path == *path)
@@ -1019,7 +1034,9 @@ impl Workspace {
                                 worktree
                                     .branch
                                     .clone()
-                                    .unwrap_or_else(|| if worktree.is_detached { "detached HEAD".into() } else { String::new() })
+                                    .unwrap_or_else(|| {
+                                        if worktree.is_detached { "detached HEAD".into() } else { String::new() }
+                                    })
                                     .into(),
                             )
                             .filter(|d: &SharedString| !d.is_empty()),
@@ -1038,9 +1055,13 @@ impl Workspace {
                     .iter()
                     .map(|branch| SelItem {
                         title: branch.name.clone().into(),
-                        detail: branch.worktree_path.as_ref().filter(|p| Some(*p) != current_worktree.as_ref()).and_then(|p| {
-                            p.file_name().map(|n| SharedString::from(format!("in {}", n.to_string_lossy())))
-                        }),
+                        detail: branch
+                            .worktree_path
+                            .as_ref()
+                            .filter(|p| Some(*p) != current_worktree.as_ref())
+                            .and_then(|p| {
+                                p.file_name().map(|n| SharedString::from(format!("in {}", n.to_string_lossy())))
+                            }),
                         subtitle: None,
                         tags: Vec::new(),
                         current: self.status.branch.as_deref() == Some(branch.name.as_str()),
@@ -1054,20 +1075,16 @@ impl Workspace {
                 let items = vec![SelItem {
                     title: name.into(),
                     detail: None,
-                    subtitle: self.location.as_ref().map(|l| l.common_directory.parent().unwrap_or(&l.common_directory).display().to_string().into()),
+                    subtitle: self.location.as_ref().map(|l| {
+                        l.common_directory.parent().unwrap_or(&l.common_directory).display().to_string().into()
+                    }),
                     tags: Vec::new(),
                     current: true,
                     actions: Vec::new(),
                 }];
                 ("Find a repository", items, vec![(ic::FOLDER_OPEN, "Open repository…")], "No repository matches", 456.)
             }
-            FlyoutKind::Sync => (
-                "",
-                Vec::new(),
-                Vec::new(),
-                "",
-                0.,
-            ),
+            FlyoutKind::Sync => ("", Vec::new(), Vec::new(), "", 0.),
         }
     }
 
@@ -1078,7 +1095,8 @@ impl Workspace {
     pub(crate) fn repository_name(&self) -> String {
         let Some(location) = &self.location else { return String::new() };
         let common = &location.common_directory;
-        let folder = if common.file_name().is_some_and(|n| n == ".git") { common.parent() } else { Some(common.as_path()) };
+        let folder =
+            if common.file_name().is_some_and(|n| n == ".git") { common.parent() } else { Some(common.as_path()) };
         folder
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().trim_end_matches(".git").to_string())
@@ -1088,7 +1106,9 @@ impl Workspace {
     pub(crate) fn worktree_name(&self) -> String {
         let Some(location) = &self.location else { return String::new() };
         match &location.worktree_path {
-            Some(path) => path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string()),
+            Some(path) => {
+                path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+            }
             None => "(bare)".to_string(),
         }
     }

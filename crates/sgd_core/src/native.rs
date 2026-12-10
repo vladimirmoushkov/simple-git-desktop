@@ -3,10 +3,10 @@
 //! `GitRepository.CommitRead.cs`, with the same conditions: a read the in-process route cannot prove identical to
 //! Git's own answer returns `None`, and the caller runs the command route instead.
 
+use crate::Git;
 use crate::model::*;
 use crate::parse::operation;
 use crate::process::{full_path, windows_root};
-use crate::Git;
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,7 +40,13 @@ pub struct ReadOptions {
 
 impl Default for ReadOptions {
     fn default() -> Self {
-        ReadOptions { status: ReadRoute::Auto, history: ReadRoute::Auto, commit_files: ReadRoute::Auto, patch: ReadRoute::Auto, native_status_entry_limit: 12_000 }
+        ReadOptions {
+            status: ReadRoute::Auto,
+            history: ReadRoute::Auto,
+            commit_files: ReadRoute::Auto,
+            patch: ReadRoute::Auto,
+            native_status_entry_limit: 12_000,
+        }
     }
 }
 
@@ -74,7 +80,13 @@ impl Native {
     }
 
     pub fn new() -> Self {
-        Native { routes: RouteSelector::new(100.0), pool: Pool::default(), search: OnceLock::new(), indexes: Default::default(), abbreviations: Default::default() }
+        Native {
+            routes: RouteSelector::new(100.0),
+            pool: Pool::default(),
+            search: OnceLock::new(),
+            indexes: Default::default(),
+            abbreviations: Default::default(),
+        }
     }
 }
 
@@ -148,7 +160,7 @@ fn blend(previous: Option<f64>, sample: f64) -> f64 {
     }
 }
 
-pub(crate) use crate::index::{index_stamp, read_index_header, IndexEntry, IndexFile};
+pub(crate) use crate::index::{IndexEntry, IndexFile, index_stamp, read_index_header};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Where Git reads its configuration (GitProcess.StandardAttributeFiles, GitLocations, LibGit2Search)
@@ -222,9 +234,10 @@ impl Git {
             }
         }
         if let Some(program_data) = env("ProgramData")
-            && Path::new(&program_data).join("Git").join("config").exists() {
-                return None; // Read by one implementation and not necessarily the other.
-            }
+            && Path::new(&program_data).join("Git").join("config").exists()
+        {
+            return None; // Read by one implementation and not necessarily the other.
+        }
         let locations = predicted_locations(&self.executable)?;
         if !self.native().align_search_paths(&locations) {
             return None;
@@ -232,9 +245,10 @@ impl Git {
         let mut files = vec![locations.attributes_system.clone(), locations.attributes_global.clone()];
         // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
         if let Some(client) = self.local_client_path()
-            && let Some(mingw) = client.parent().and_then(|bin| bin.parent()) {
-                files.push(full_path(mingw.join("etc").join("gitattributes")));
-            }
+            && let Some(mingw) = client.parent().and_then(|bin| bin.parent())
+        {
+            files.push(full_path(mingw.join("etc").join("gitattributes")));
+        }
         Some(files)
     }
 
@@ -254,7 +268,7 @@ impl Native {
     /// Keeps libgit2's process-wide configuration search paths equal to the selected Git's (C#: `LibGit2Search`).
     fn align_search_paths(&self, locations: &Locations) -> bool {
         *self.search.get_or_init(|| unsafe {
-            use git2::{opts::set_search_path, ConfigLevel};
+            use git2::{ConfigLevel, opts::set_search_path};
             set_search_path(ConfigLevel::System, &locations.system_directory).is_ok()
                 && set_search_path(ConfigLevel::Global, &locations.home_directory).is_ok()
                 && set_search_path(ConfigLevel::XDG, &locations.xdg_directory).is_ok()
@@ -413,7 +427,10 @@ pub(crate) fn has_simple_attribute_text(text: &str, name: Option<&str>) -> bool 
         {
             continue;
         }
-        if fields.any(|value| !(matches!(value, "text" | "-text" | "text=auto" | "eol=lf" | "eol=crlf") || (name.is_none() && value == "diff=astextplain"))) {
+        if fields.any(|value| {
+            !(matches!(value, "text" | "-text" | "text=auto" | "eol=lf" | "eol=crlf")
+                || (name.is_none() && value == "diff=astextplain"))
+        }) {
             return false;
         }
     }
@@ -428,7 +445,10 @@ pub(crate) fn has_simple_attribute_file(path: &Path, name: Option<&str>) -> bool
     if metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
         return false;
     }
-    std::fs::read(path).ok().and_then(|bytes| String::from_utf8(bytes).ok()).is_some_and(|text| has_simple_attribute_text(&text, name))
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|text| has_simple_attribute_text(&text, name))
 }
 
 pub(crate) fn shared_attribute_files(location: &RepositoryLocation, system_files: &[PathBuf]) -> Vec<PathBuf> {
@@ -467,7 +487,14 @@ fn supports_workspace_status(config: &git2::Config) -> bool {
     {
         return false;
     }
-    for key in ["extensions.objectformat", "core.attributesfile", "core.excludesfile", "core.checkstat", "status.renames", "diff.renames"] {
+    for key in [
+        "extensions.objectformat",
+        "core.attributesfile",
+        "core.excludesfile",
+        "core.checkstat",
+        "status.renames",
+        "diff.renames",
+    ] {
         if config_has(config, key) {
             return false;
         }
@@ -483,7 +510,12 @@ fn supports_workspace_status(config: &git2::Config) -> bool {
     true
 }
 
-fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocation, index: &IndexFile, system_files: &[PathBuf]) -> bool {
+fn supports_workspace_attributes(
+    repo: &Repository,
+    location: &RepositoryLocation,
+    index: &IndexFile,
+    system_files: &[PathBuf],
+) -> bool {
     for file in shared_attribute_files(location, system_files) {
         if !has_simple_attribute_file(&file, None) {
             return false;
@@ -558,9 +590,14 @@ fn supports_workspace_attributes(repo: &Repository, location: &RepositoryLocatio
 /// One directory of `supports_workspace_attributes`: None when it rules the in-process route out (a linked
 /// directory, a working attribute file that is not simple); Some(Some(entry)) when its attribute file is tracked but
 /// missing on disk, so the tracked blob must be checked.
-fn check_attribute_directory<'a>(worktree: &Path, relative: &str, attribute_entries: &HashMap<&str, &'a IndexEntry>) -> Option<Option<&'a IndexEntry>> {
+fn check_attribute_directory<'a>(
+    worktree: &Path,
+    relative: &str,
+    attribute_entries: &HashMap<&str, &'a IndexEntry>,
+) -> Option<Option<&'a IndexEntry>> {
     let directory = if relative.is_empty() { worktree.to_path_buf() } else { worktree.join(relative) };
-    let index_path = || if relative.is_empty() { ".gitattributes".to_string() } else { format!("{relative}/.gitattributes") };
+    let index_path =
+        || if relative.is_empty() { ".gitattributes".to_string() } else { format!("{relative}/.gitattributes") };
     // Windows: one attribute query per path instead of opening handles (std's metadata opens each file, about four
     // times per directory). Anything unusual (a link on the way) takes the full checks below.
     #[cfg(windows)]
@@ -636,12 +673,20 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
         return None;
     }
     let index = git.native().indexes.read(&index_path)?;
-    if index.version != 2 || index.has_extension("link") || index.has_extension("sdir") || index_stamp(&index_path)? != stamp {
+    if index.version != 2
+        || index.has_extension("link")
+        || index.has_extension("sdir")
+        || index_stamp(&index_path)? != stamp
+    {
         return None;
     }
     let lease = git.native().open(git, directory, location)?;
     let repo = lease.repository();
-    if repo.is_bare() || repo.is_shallow() || repo.workdir().is_none_or(|w| !same_path(w, directory)) || !same_path(repo.path(), git_directory) {
+    if repo.is_bare()
+        || repo.is_shallow()
+        || repo.workdir().is_none_or(|w| !same_path(w, directory))
+        || !same_path(repo.path(), git_directory)
+    {
         return None;
     }
     let config = repo.config().ok()?;
@@ -676,7 +721,12 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
         }
     }
     let mut options = StatusOptions::new();
-    options.include_untracked(true).recurse_untracked_dirs(true).include_ignored(false).renames_head_to_index(true).renames_index_to_workdir(false);
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false)
+        .renames_head_to_index(true)
+        .renames_index_to_workdir(false);
     let statuses = repo.statuses(Some(&mut options)).ok()?;
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     for entry in statuses.iter() {
@@ -690,7 +740,15 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
         return None;
     }
     changes.sort_by(|a, b| a.is_untracked.cmp(&b.is_untracked).then_with(|| a.path.as_bytes().cmp(b.path.as_bytes())));
-    Some(RepositoryStatus { head: Some(tip.to_string()), branch, upstream: upstream_name, ahead, behind, changes, operation: None })
+    Some(RepositoryStatus {
+        head: Some(tip.to_string()),
+        branch,
+        upstream: upstream_name,
+        ahead,
+        behind,
+        changes,
+        operation: None,
+    })
 }
 
 /// C#: `WorkspaceChange`: None when the entry is anything but a plain add, modify, delete or untracked file.
@@ -728,7 +786,15 @@ fn workspace_change(path: &str, state: git2::Status) -> Option<Change> {
         s if s.is_empty() => '.',
         _ => return None,
     };
-    Some(Change { path: path.to_string(), old_path: None, index_code: index, worktree_code: working, is_untracked: false, is_unmerged: false, is_submodule: false })
+    Some(Change {
+        path: path.to_string(),
+        old_path: None,
+        index_code: index,
+        worktree_code: working,
+        is_untracked: false,
+        is_unmerged: false,
+        is_submodule: false,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -746,7 +812,8 @@ pub(crate) fn object_directory(location: &RepositoryLocation) -> PathBuf {
 
 pub(crate) fn can_read_commit_objects(repo: &Repository, location: &RepositoryLocation) -> bool {
     let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
-    let at_common = same_path(repo.path(), &location.common_directory) && !same_path(&location.common_directory, &location.git_directory);
+    let at_common = same_path(repo.path(), &location.common_directory)
+        && !same_path(&location.common_directory, &location.git_directory);
     (at_git_directory || at_common)
         && !repo.is_shallow()
         && !location.common_directory.join("info").join("grafts").exists()
@@ -771,7 +838,10 @@ pub(crate) fn porcelain_diff_matches_plumbing(git: &Git, location: &RepositoryLo
         git.standard_attribute_files()?;
         let lease = git.native().open(git, &object_directory(location), location)?;
         let config = lease.repository().config().ok()?;
-        if ["diff.relative", "diff.orderfile", "diff.ignoresubmodules", "diff.external"].iter().any(|key| config_has(&config, key)) {
+        if ["diff.relative", "diff.orderfile", "diff.ignoresubmodules", "diff.external"]
+            .iter()
+            .any(|key| config_has(&config, key))
+        {
             return Some(false);
         }
         let mut ignored = false;
@@ -811,7 +881,12 @@ fn iso_date(seconds: i64, offset_minutes: i32, zulu: bool) -> String {
         let sign = if offset_minutes < 0 { '-' } else { '+' };
         format!("{sign}{:02}:{:02}", offset_minutes.abs() / 60, offset_minutes.abs() % 60)
     };
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{zone}", second_of_day / 3600, second_of_day % 3600 / 60, second_of_day % 60)
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{zone}",
+        second_of_day / 3600,
+        second_of_day % 3600 / 60,
+        second_of_day % 60
+    )
 }
 
 /// pretty.c `format_subject` for `%s`: skip blank lines, then join the lines of the first paragraph with one space,
@@ -859,14 +934,20 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
     } else {
         None
     };
-    if trace { eprintln!("  [history] guards {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
+    if trace {
+        eprintln!("  [history] guards {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
     let lease = git.native().open(git, &object_directory(location), location)?;
-    if trace { eprintln!("  [history] open {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
+    if trace {
+        eprintln!("  [history] open {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
     let repo = lease.repository();
     if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
         return None;
     }
-    if trace { eprintln!("  [history] can_read {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
+    if trace {
+        eprintln!("  [history] can_read {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
 
     let first = repo.find_commit(Oid::from_str(tip).ok()?).ok()?;
     let mut commits: Vec<Commit> = Vec::with_capacity(RECENT_HISTORY_LIMIT);
@@ -900,19 +981,29 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
             queue.insert(position, (parent, date));
         }
     }
-    if trace { eprintln!("  [history] walked {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0); }
+    if trace {
+        eprintln!("  [history] walked {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
     let complete = queue.is_empty() && !commits.is_empty();
     (!commits.is_empty()).then_some(RecentHistory { commits, complete })
 }
 
 /// Files changed by a commit, by a tree comparison without rename detection (C#: `TryListPlainCommitFiles`).
 /// None where Git supplies rename pairing, type changes or submodule metadata.
-pub(crate) fn try_list_commit_files(git: &Git, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> Option<Vec<CommitFile>> {
+pub(crate) fn try_list_commit_files(
+    git: &Git,
+    location: &RepositoryLocation,
+    commit: &str,
+    parent: Option<&str>,
+) -> Option<Vec<CommitFile>> {
     git.standard_attribute_files()?;
     let lease = git.native().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
     let config = repo.config().ok()?;
-    if !can_read_commit_objects(repo, location) || config_has(&config, "diff.orderFile") || config.get_bool("diff.relative").unwrap_or(false) {
+    if !can_read_commit_objects(repo, location)
+        || config_has(&config, "diff.orderFile")
+        || config.get_bool("diff.relative").unwrap_or(false)
+    {
         return None;
     }
     let after = repo.find_commit(Oid::from_str(commit).ok()?).ok()?;
@@ -953,7 +1044,11 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
     git.standard_attribute_files()?;
     let directory = PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']));
     let git_directory = directory.join(".git");
-    if !git_directory.is_dir() || git_directory.join("commondir").exists() || is_reparse_point(&directory) || is_reparse_point(&git_directory) {
+    if !git_directory.is_dir()
+        || git_directory.join("commondir").exists()
+        || is_reparse_point(&directory)
+        || is_reparse_point(&git_directory)
+    {
         return None;
     }
     let repo = Repository::open(&directory).ok()?;
@@ -967,5 +1062,10 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
     // The names libgit2 reports (long names), as Git's rev-parse would.
     let directory = PathBuf::from(full_path(repo.workdir()?).to_string_lossy().trim_end_matches(['\\', '/']));
     let git_directory = directory.join(".git");
-    Some(RepositoryLocation { common_directory: git_directory.clone(), git_directory, worktree_path: Some(directory), is_bare: false })
+    Some(RepositoryLocation {
+        common_directory: git_directory.clone(),
+        git_directory,
+        worktree_path: Some(directory),
+        is_bare: false,
+    })
 }

@@ -134,7 +134,8 @@ pub fn align<'a>(patch: &'a [PatchLine], mut emit: impl FnMut(Aligned<'a>) -> bo
                     Some(start) if start > last_new_line + 1 => start - last_new_line - 1,
                     _ => 0,
                 };
-                if !emit(Aligned { note: Some("… unchanged lines …"), hidden_lines: hidden, ..Default::default() }) {
+                if !emit(Aligned { note: Some("… unchanged lines …"), hidden_lines: hidden, ..Default::default() })
+                {
                     return;
                 }
             }

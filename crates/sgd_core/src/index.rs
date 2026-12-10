@@ -99,7 +99,10 @@ pub(crate) fn read_index(path: &Path) -> Option<IndexFile> {
     let before = std::fs::metadata(path).ok()?;
     let data = std::fs::read(path).ok()?;
     let after = std::fs::metadata(path).ok()?;
-    if before.len() != data.len() as u64 || after.len() != before.len() || after.modified().ok()? != before.modified().ok()? {
+    if before.len() != data.len() as u64
+        || after.len() != before.len()
+        || after.modified().ok()? != before.modified().ok()?
+    {
         return None;
     }
     parse(&data)

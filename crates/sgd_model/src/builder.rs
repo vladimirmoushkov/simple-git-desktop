@@ -96,7 +96,16 @@ impl Builder {
 
     /// Records one source row. Returns its id, or `None` when the document passed its bound.
     #[allow(clippy::too_many_arguments)]
-    fn record(&mut self, text: &str, kind: RowKind, old_line: u32, new_line: u32, cr: bool, spans: &[Span], note: Option<&str>) -> Option<u32> {
+    fn record(
+        &mut self,
+        text: &str,
+        kind: RowKind,
+        old_line: u32,
+        new_line: u32,
+        cr: bool,
+        spans: &[Span],
+        note: Option<&str>,
+    ) -> Option<u32> {
         let doc = &mut self.doc;
         let id = doc.kind.len();
         if id >= self.row_limit || doc.estimated_bytes > MAX_ESTIMATED_BYTES {
@@ -167,11 +176,17 @@ impl Builder {
         if let Some(note) = row.note {
             self.flush_unified_run();
             let text = if row.hidden_lines > 0 {
-                format!("{} unchanged line{}", group_thousands(row.hidden_lines), if row.hidden_lines == 1 { "" } else { "s" })
+                format!(
+                    "{} unchanged line{}",
+                    group_thousands(row.hidden_lines),
+                    if row.hidden_lines == 1 { "" } else { "s" }
+                )
             } else {
                 note.to_string()
             };
-            let Some(id) = self.record(&text, RowKind::Note, row.hidden_lines, 0, false, &[], None) else { return false };
+            let Some(id) = self.record(&text, RowKind::Note, row.hidden_lines, 0, false, &[], None) else {
+                return false;
+            };
             self.add_both(id);
             return true;
         }
@@ -180,7 +195,15 @@ impl Builder {
             self.flush_unified_run();
             let mut text = std::mem::take(&mut self.old.text);
             let cr = expand(&context.text, &mut text);
-            let id = self.record(&text, RowKind::Context, context.old_line.unwrap_or(0), context.new_line.unwrap_or(0), cr, &[], None);
+            let id = self.record(
+                &text,
+                RowKind::Context,
+                context.old_line.unwrap_or(0),
+                context.new_line.unwrap_or(0),
+                cr,
+                &[],
+                None,
+            );
             self.old.text = text;
             let Some(id) = id else { return false };
             self.add_both(id);
@@ -259,7 +282,15 @@ impl Builder {
 
         let old_id = match row.before {
             Some(line) => {
-                let id = self.record(&old.text, Self::kind_of(line), line.old_line.unwrap_or(0), line.new_line.unwrap_or(0), old.cr, &old.spans, old.note);
+                let id = self.record(
+                    &old.text,
+                    Self::kind_of(line),
+                    line.old_line.unwrap_or(0),
+                    line.new_line.unwrap_or(0),
+                    old.cr,
+                    &old.spans,
+                    old.note,
+                );
                 if id.is_none() {
                     self.old = old;
                     self.new = new;
@@ -271,7 +302,15 @@ impl Builder {
         };
         let new_id = match row.after {
             Some(line) => {
-                let id = self.record(&new.text, Self::kind_of(line), line.old_line.unwrap_or(0), line.new_line.unwrap_or(0), new.cr, &new.spans, new.note);
+                let id = self.record(
+                    &new.text,
+                    Self::kind_of(line),
+                    line.old_line.unwrap_or(0),
+                    line.new_line.unwrap_or(0),
+                    new.cr,
+                    &new.spans,
+                    new.note,
+                );
                 if id.is_none() {
                     self.old = old;
                     self.new = new;

@@ -3,12 +3,12 @@
 //! Git's. Every guard of the C# code is kept; a failed guard or any libgit2 error returns None, and the caller runs
 //! `git diff` instead.
 
+use crate::Git;
 use crate::index::IndexFile;
 use crate::model::*;
 use crate::native::*;
 use crate::patchformat as format;
 use crate::process::full_path;
-use crate::Git;
 use git2::{Delta, DiffOptions, FileMode, Oid, Repository};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,10 @@ const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
 /// The content when Git and libgit2 both treat it as plain text and the preview reader splits it into the same lines
 /// as Git's output: no NUL byte, valid non-empty UTF-8, carriage returns only before line feeds (C#: `ReadPlainText`).
 fn is_plain_text(bytes: &[u8], limit: u64) -> bool {
-    if bytes.len() as u64 > limit || bytes.contains(&0) || std::str::from_utf8(bytes).map(|t| t.is_empty()).unwrap_or(true) {
+    if bytes.len() as u64 > limit
+        || bytes.contains(&0)
+        || std::str::from_utf8(bytes).map(|t| t.is_empty()).unwrap_or(true)
+    {
         return false;
     }
     let mut rest = bytes;
@@ -57,7 +60,13 @@ fn working_file(request: &DiffRequest, limit: u64) -> Option<(PathBuf, u64, std:
 
 /// C#: `HasSimpleAttributes(index, repo, checkout, file, systemFiles)`: the attribute files that can apply to the
 /// file contain only text and eol attributes (working files, or their index versions where a file is missing).
-fn has_simple_attributes(index: &IndexFile, repo: &Repository, location: &RepositoryLocation, file: &Path, system_files: &[PathBuf]) -> bool {
+fn has_simple_attributes(
+    index: &IndexFile,
+    repo: &Repository,
+    location: &RepositoryLocation,
+    file: &Path,
+    system_files: &[PathBuf],
+) -> bool {
     let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return false };
     for attributes in shared_attribute_files(location, system_files) {
         if !has_simple_attribute_file(&attributes, Some(&name)) {
@@ -71,7 +80,9 @@ fn has_simple_attributes(index: &IndexFile, repo: &Repository, location: &Reposi
             return false;
         }
         let path = current.join(".gitattributes");
-        let Ok(relative) = full_path(&path).strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")) else { return false };
+        let Ok(relative) = full_path(&path).strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")) else {
+            return false;
+        };
         if !has_simple_attribute_file(&path, Some(&name)) {
             return false;
         }
@@ -117,7 +128,11 @@ fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
 }
 
 /// Unstaged changes of one small text file (C#: `TryReadSmallWorkingPatch`).
-pub(crate) fn try_small_working_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
+pub(crate) fn try_small_working_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+) -> Option<String> {
     let system_files = git.standard_attribute_files()?;
     let (file, length, write_time) = working_file(request, NATIVE_PATCH_BYTE_LIMIT)?;
     let worktree = location.worktree_path.as_ref()?;
@@ -139,7 +154,9 @@ pub(crate) fn try_small_working_patch(git: &Git, location: &RepositoryLocation, 
     {
         use std::os::unix::fs::PermissionsExt;
         // With core.filemode, an executable working file makes Git print "old mode/new mode" lines.
-        if config.get_bool("core.filemode") != Ok(false) && std::fs::metadata(&file).ok()?.permissions().mode() & 0o111 != 0 {
+        if config.get_bool("core.filemode") != Ok(false)
+            && std::fs::metadata(&file).ok()?.permissions().mode() & 0o111 != 0
+        {
             return None;
         }
     }
@@ -172,7 +189,10 @@ pub(crate) fn try_small_working_patch(git: &Git, location: &RepositoryLocation, 
     let diff = repo.diff_index_to_workdir(Some(&libgit_index), Some(&mut options)).ok()?;
     let mut patch = git2::Patch::from_diff(&diff, 0).ok()??;
     let metadata = std::fs::metadata(&file).ok()?;
-    if metadata.len() != length || metadata.modified().ok()? != write_time || std::fs::metadata(&index_path).ok()?.modified().ok()? != index_write {
+    if metadata.len() != length
+        || metadata.modified().ok()? != write_time
+        || std::fs::metadata(&index_path).ok()?.modified().ok()? != index_write
+    {
         return None;
     }
     let (_, added, deleted) = patch.line_stats().ok()?;
@@ -189,10 +209,16 @@ pub(crate) fn try_small_working_patch(git: &Git, location: &RepositoryLocation, 
         return None;
     }
     let (_, packs) = (abbreviation.0, abbreviation.1.clone());
-    let old_name = format::abbreviate(&location.common_directory, &packs, &delta.old_file().id().to_string(), abbreviation.0)?;
-    let new_name = format::abbreviate(&location.common_directory, &packs, &delta.new_file().id().to_string(), abbreviation.0)?;
+    let old_name =
+        format::abbreviate(&location.common_directory, &packs, &delta.old_file().id().to_string(), abbreviation.0)?;
+    let new_name =
+        format::abbreviate(&location.common_directory, &packs, &delta.new_file().id().to_string(), abbreviation.0)?;
     let content = patch.to_buf().ok()?;
-    format::rebuild(content.as_str()?, &format::header(&request.path, format::Kind::Modified, &old_name, &new_name), &old_content)
+    format::rebuild(
+        content.as_str()?,
+        &format::header(&request.path, format::Kind::Modified, &old_name, &new_name),
+        &old_content,
+    )
 }
 
 /// A regular, plain-text blob at `path` in `tree`, or no entry (C#: `IsPlainCommitText`). Outer None: not plain.
@@ -203,7 +229,10 @@ fn plain_commit_entry(repo: &Repository, tree: Option<&git2::Tree>, path: &str) 
         return None;
     }
     let blob = repo.find_blob(entry.id()).ok()?;
-    if blob.is_binary() || blob.size() as u64 > NATIVE_PATCH_BYTE_LIMIT || !is_plain_text(blob.content(), NATIVE_PATCH_BYTE_LIMIT) {
+    if blob.is_binary()
+        || blob.size() as u64 > NATIVE_PATCH_BYTE_LIMIT
+        || !is_plain_text(blob.content(), NATIVE_PATCH_BYTE_LIMIT)
+    {
         return None;
     }
     Some(Some((entry.id(), blob.content().to_vec())))
@@ -211,7 +240,11 @@ fn plain_commit_entry(repo: &Repository, tree: Option<&git2::Tree>, path: &str) 
 
 /// One file of a commit against its parent (C#: `TryReadSmallCommitPatch`). With no parent in the request the commit is
 /// compared with its only parent, or with the empty tree for a root commit (as `git diff-tree --root`).
-pub(crate) fn try_small_commit_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
+pub(crate) fn try_small_commit_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+) -> Option<String> {
     let commit_id = request.commit.as_deref()?;
     if commit_id.len() != 40 || request.parent.as_deref().is_some_and(|p| p.len() != 40) {
         return None;
@@ -223,7 +256,10 @@ pub(crate) fn try_small_commit_patch(git: &Git, location: &RepositoryLocation, r
     let lease = git.native().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
     let config = repo.config().ok()?;
-    if !can_read_commit_objects(repo, location) || !diff_config_is_plain(&config) || format::needs_quoting(&request.path) {
+    if !can_read_commit_objects(repo, location)
+        || !diff_config_is_plain(&config)
+        || format::needs_quoting(&request.path)
+    {
         return None;
     }
     let abbreviation = git.native().abbreviations.cached(&location.common_directory)?;
@@ -276,7 +312,13 @@ pub(crate) fn try_small_commit_patch(git: &Git, location: &RepositoryLocation, r
 
 /// The text of a blob side, in-process (C#: the cat-file helper's `ReadBlobAsync`). Outer None: ask Git; Some(None): the
 /// side has no text (missing, binary or over the limit). `revision` is "" for the index, else "HEAD" or a commit ID.
-pub(crate) fn try_blob_side(git: &Git, location: &RepositoryLocation, request: &DiffRequest, revision: &str, path: &str) -> Option<Option<String>> {
+pub(crate) fn try_blob_side(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    revision: &str,
+    path: &str,
+) -> Option<Option<String>> {
     let worktree = location.worktree_path.as_ref()?;
     if full_path(&request.directory) != full_path(worktree) {
         return None;

@@ -71,7 +71,10 @@ pub(crate) fn parse_branches(output: &str) -> Vec<BranchReference> {
         .filter_map(|line| {
             let (name, worktree) = line.split_once('\0')?;
             let name = name.strip_prefix("refs/heads/")?;
-            Some(BranchReference { name: name.to_string(), worktree_path: if worktree.is_empty() { None } else { Some(full_path(worktree)) } })
+            Some(BranchReference {
+                name: name.to_string(),
+                worktree_path: if worktree.is_empty() { None } else { Some(full_path(worktree)) },
+            })
         })
         .collect()
 }
@@ -162,7 +165,11 @@ pub(crate) fn operation(git_directory: &Path) -> Option<String> {
             continue;
         }
         let command = text.split(' ').next().unwrap_or("");
-        return Some(if matches!(command, "revert" | "r") { "Revert in progress".into() } else { "Cherry-pick in progress".into() });
+        return Some(if matches!(command, "revert" | "r") {
+            "Revert in progress".into()
+        } else {
+            "Cherry-pick in progress".into()
+        });
     }
     None
 }
@@ -171,7 +178,9 @@ pub(crate) fn operation(git_directory: &Path) -> Option<String> {
 pub(crate) fn parse_history(output: &str) -> Vec<Commit> {
     let fields: Vec<&str> = output.split('\0').collect();
     fields
-        .as_chunks::<5>().0.iter()
+        .as_chunks::<5>()
+        .0
+        .iter()
         .map(|record| Commit {
             id: limit_field(record[0], 8192),
             parents: record[1].split(' ').filter(|p| !p.is_empty()).map(str::to_string).collect(),
@@ -218,22 +227,42 @@ pub(crate) fn parse_patch(lines: &[String]) -> Vec<PatchLine> {
             match line.as_bytes()[0] {
                 b'+' => {
                     new_remaining = new_remaining.saturating_sub(1);
-                    result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Added, old_line: None, new_line: Some(new_line) });
+                    result.push(PatchLine {
+                        text: line.clone(),
+                        kind: PatchLineKind::Added,
+                        old_line: None,
+                        new_line: Some(new_line),
+                    });
                     new_line += 1;
                 }
                 b'-' => {
                     old_remaining = old_remaining.saturating_sub(1);
-                    result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Removed, old_line: Some(old_line), new_line: None });
+                    result.push(PatchLine {
+                        text: line.clone(),
+                        kind: PatchLineKind::Removed,
+                        old_line: Some(old_line),
+                        new_line: None,
+                    });
                     old_line += 1;
                 }
                 b' ' => {
                     old_remaining = old_remaining.saturating_sub(1);
                     new_remaining = new_remaining.saturating_sub(1);
-                    result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Context, old_line: Some(old_line), new_line: Some(new_line) });
+                    result.push(PatchLine {
+                        text: line.clone(),
+                        kind: PatchLineKind::Context,
+                        old_line: Some(old_line),
+                        new_line: Some(new_line),
+                    });
                     old_line += 1;
                     new_line += 1;
                 }
-                _ => result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Plain, old_line: None, new_line: None }),
+                _ => result.push(PatchLine {
+                    text: line.clone(),
+                    kind: PatchLineKind::Plain,
+                    old_line: None,
+                    new_line: None,
+                }),
             }
         } else {
             let kind = if line.starts_with('\\') { PatchLineKind::Plain } else { PatchLineKind::Header };
@@ -294,7 +323,11 @@ pub(crate) fn parse_stash_subject(subject: &str) -> (Option<String>, String, boo
         let Some(rest) = subject.strip_prefix(prefix) else { continue };
         let Some(colon) = rest.find(": ") else { break };
         let branch = &rest[..colon];
-        return (if branch == "(no branch)" || branch.is_empty() { None } else { Some(branch.to_string()) }, rest[colon + 2..].to_string(), automatic);
+        return (
+            if branch == "(no branch)" || branch.is_empty() { None } else { Some(branch.to_string()) },
+            rest[colon + 2..].to_string(),
+            automatic,
+        );
     }
     (None, subject.to_string(), false)
 }

@@ -72,7 +72,8 @@ fn tokenize(text: &[char], starts: &mut Vec<usize>) -> usize {
 /// Trimming `head` and `tail` characters would cut a combining sequence.
 fn splits_pair(word: &[char], head: usize, tail: usize) -> bool {
     let joins = |c: char| (c as u32) > 0x2FF && !c.is_alphanumeric();
-    (head > 0 && head < word.len() && joins(word[head])) || (tail > 0 && tail < word.len() && joins(word[word.len() - tail]))
+    (head > 0 && head < word.len() && joins(word[head]))
+        || (tail > 0 && tail < word.len() && joins(word[word.len() - tail]))
 }
 
 /// Adds [from, to), joining it to the previous span when only blanks lie between them.
@@ -135,7 +136,8 @@ impl InlineScratch {
         }
         if before_end < before.len()
             && is_word(before[before_end])
-            && ((before_end > prefix && is_word(before[before_end - 1])) || (after_end > prefix && is_word(after[after_end - 1])))
+            && ((before_end > prefix && is_word(before[before_end - 1]))
+                || (after_end > prefix && is_word(after[after_end - 1])))
         {
             while before_end < before.len() && is_word(before[before_end]) {
                 before_end += 1;

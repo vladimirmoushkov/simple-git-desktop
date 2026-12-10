@@ -2,8 +2,8 @@
 //! filters, two-line rows with tags and hover actions, an optional footer, keyboard Up/Down/Enter/Escape.
 
 use gpui::{
-    Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Render, ScrollHandle,
-    SharedString, Styled, Window, actions, div, prelude::*, px,
+    Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, Styled, Window, actions, div, prelude::*, px,
 };
 
 use crate::kit::{self, icon, tag};
@@ -104,7 +104,8 @@ impl Selector {
                 }
             })
             .collect();
-        self.cursor = if query.is_empty() { self.visible.iter().position(|&i| self.items[i].current).unwrap_or(0) } else { 0 };
+        self.cursor =
+            if query.is_empty() { self.visible.iter().position(|&i| self.items[i].current).unwrap_or(0) } else { 0 };
         cx.notify();
     }
 
@@ -166,7 +167,16 @@ impl Render for Selector {
                     this.choose(cx);
                 }))
                 .when(selected, |d| {
-                    d.child(div().absolute().left(px(0.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(palette.accent))
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(5.))
+                            .bottom(px(5.))
+                            .w(px(2.))
+                            .rounded(px(1.))
+                            .bg(palette.accent),
+                    )
                 })
                 .child(
                     div()
@@ -195,7 +205,12 @@ impl Render for Selector {
                                         .child(item.title.clone()),
                                 )
                                 .children(item.detail.clone().map(|detail| {
-                                    div().min_w(px(0.)).max_w(px(200.)).truncate().text_color(palette.text_muted).child(detail)
+                                    div()
+                                        .min_w(px(0.))
+                                        .max_w(px(200.))
+                                        .truncate()
+                                        .text_color(palette.text_muted)
+                                        .child(detail)
                                 }))
                                 .children(item.tags.iter().map(|text| tag(*text, &palette))),
                         )
@@ -282,8 +297,8 @@ impl Render for Selector {
                     }),
             )
             .when(!footer.is_empty(), |d| {
-                d.child(kit::hline(palette.line)).child(div().flex_none().p(px(4.)).children(footer.into_iter().enumerate().map(
-                    |(n, (path, label))| {
+                d.child(kit::hline(palette.line)).child(div().flex_none().p(px(4.)).children(
+                    footer.into_iter().enumerate().map(|(n, (path, label))| {
                         div()
                             .id(("selector-footer", n))
                             .flex()
@@ -297,8 +312,8 @@ impl Render for Selector {
                             .hover(move |s| s.bg(palette.row_hover))
                             .child(icon(path, 15., palette.text_muted))
                             .child(label)
-                    },
-                )))
+                    }),
+                ))
             })
     }
 }

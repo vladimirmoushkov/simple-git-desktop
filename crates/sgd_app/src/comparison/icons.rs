@@ -5,8 +5,10 @@
 use gpui::{Bounds, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled, Window, canvas, point, px};
 
 pub const UNIFIED: &str = "M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z";
-pub const SPLIT: &str = "M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M12 3 v18";
-pub const STACKED: &str = "M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M3 12 h18";
+pub const SPLIT: &str =
+    "M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M12 3 v18";
+pub const STACKED: &str =
+    "M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M3 12 h18";
 pub const WHITESPACE: &str = "M13 4 v16 M17 4 v16 M19 4 H9.5 a4.5 4.5 0 0 0 0 9 H13";
 pub const FULL_CONTEXT: &str =
     "M10 12 H8 M12 16 v6 M12 2 v6 M16 12 h-2 M22 12 h-2 M4 12 H2 M9 19 l3 3 l3 -3 M9 5 l3 -3 l3 3";
@@ -112,7 +114,14 @@ pub fn paint_icon(data: &str, bounds: Bounds<Pixels>, color: Hsla, window: &mut 
         for x in [5.0f32, 12.0, 19.0] {
             let dot = 2.4;
             let rect = Bounds::new(map(x, 12.0) - point(px(dot / 2.0), px(dot / 2.0)), gpui::size(px(dot), px(dot)));
-            window.paint_quad(gpui::quad(rect, px(dot / 2.0), color, 0.0, Hsla::transparent_black(), gpui::BorderStyle::default()));
+            window.paint_quad(gpui::quad(
+                rect,
+                px(dot / 2.0),
+                color,
+                0.0,
+                Hsla::transparent_black(),
+                gpui::BorderStyle::default(),
+            ));
         }
         return;
     }

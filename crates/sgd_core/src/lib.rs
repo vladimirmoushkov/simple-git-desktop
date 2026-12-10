@@ -22,7 +22,7 @@ mod startup;
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use process::GitError;
-pub use startup::{start_read, StartupRead, StartupResult};
+pub use startup::{StartupRead, StartupResult, start_read};
 
 use anyhow::Result;
 use parse::*;
@@ -69,7 +69,10 @@ impl Git {
     /// `cmd\git.exe` wrapper is found first like in C#; local commands then start the real
     /// `mingw64\bin\git.exe` with the wrapper's environment (`GitProcess.Start`), so no wrapper process runs.
     pub fn find() -> Result<Git> {
-        let executable = existing_executables().into_iter().next().ok_or_else(|| git_error("Git was not found. Install Git 2.36 or later.", -1))?;
+        let executable = existing_executables()
+            .into_iter()
+            .next()
+            .ok_or_else(|| git_error("Git was not found. Install Git 2.36 or later.", -1))?;
         Ok(Git::with_executable(executable))
     }
 
@@ -78,7 +81,14 @@ impl Git {
         let process = GitProcess::new(executable.clone());
         Git {
             executable: Arc::new(executable),
-            inner: Arc::new(Inner { process, options: RwLock::new(ReadOptions::default()), version: OnceLock::new(), native: native::Native::new(), helpers: helper::HelperPool::new(), routes_used: Default::default() }),
+            inner: Arc::new(Inner {
+                process,
+                options: RwLock::new(ReadOptions::default()),
+                version: OnceLock::new(),
+                native: native::Native::new(),
+                helpers: helper::HelperPool::new(),
+                routes_used: Default::default(),
+            }),
         }
     }
 
@@ -155,19 +165,33 @@ impl Git {
     /// same conditions as the C# `TryReopenWorkspace`; anything else asks Git.
     pub fn open(&self, path: &Path) -> Result<RepositoryLocation> {
         if self.read_options().status != ReadRoute::Command
-            && let Some(location) = native::try_open(self, path) {
-                self.used("open", true);
-                return Ok(location);
-            }
+            && let Some(location) = native::try_open(self, path)
+        {
+            self.used("open", true);
+            return Ok(location);
+        }
         self.used("open", false);
         let path = full_path(path);
         let info = self.run(
             &path,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--is-bare-repository", "--is-inside-work-tree", "--show-toplevel"],
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "--is-bare-repository",
+                "--is-inside-work-tree",
+                "--show-toplevel",
+            ],
         )?;
         let values = lines(&info.output);
         if info.exit_code == 128 && values.len() == 4 && values[2] == "true" && values[3] == "false" {
-            return Ok(RepositoryLocation { common_directory: path_of(values[0]), git_directory: path_of(values[1]), worktree_path: None, is_bare: true });
+            return Ok(RepositoryLocation {
+                common_directory: path_of(values[0]),
+                git_directory: path_of(values[1]),
+                worktree_path: None,
+                is_bare: true,
+            });
         }
         info.ensure_success(&[])?;
         if values.len() == 5 && values[2] == "false" && values[3] == "true" {
@@ -190,7 +214,11 @@ impl Git {
         let native_allowed = location.worktree_path.is_some() && self.use_native_status(location, options);
         if native_allowed {
             let status = native::try_read_status(self, location);
-            self.native().routes.record(&key, true, if status.is_some() { started.elapsed().as_secs_f64() * 1000.0 } else { f64::INFINITY });
+            self.native().routes.record(
+                &key,
+                true,
+                if status.is_some() { started.elapsed().as_secs_f64() * 1000.0 } else { f64::INFINITY },
+            );
             if let Some(status) = status {
                 self.used("status", true);
                 return Ok(status);
@@ -211,7 +239,8 @@ impl Git {
             ReadRoute::Native => true,
             ReadRoute::Command => false,
             ReadRoute::Auto | ReadRoute::Helper => {
-                native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
+                native::read_index_header(&location.git_directory.join("index"))
+                    .is_some_and(|(_, count)| count <= options.native_status_entry_limit)
                     && self.native().routes.prefer_native(&location.git_directory.to_string_lossy())
             }
         }
@@ -228,7 +257,16 @@ impl Git {
         // own answer is read in full (C#: CanLeaveSubmoduleContent also looks at the configuration).
         let leave_content = !worktree.join(".gitmodules").exists();
         let args: &[&str] = if leave_content {
-            &["-c", "status.showUntrackedFiles=all", "status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=dirty", "-z"]
+            &[
+                "-c",
+                "status.showUntrackedFiles=all",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+                "-z",
+            ]
         } else {
             &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
         };
@@ -265,7 +303,13 @@ impl Git {
     /// One page of History from `tip` (page 0 = newest). C#: `OpenHistory(location, tip, 200).ReadPageAsync(page)`;
     /// the first 256 commits come from libgit2 like the C# native route, later pages from `git log`.
     /// `tip` is a commit ID or anything Git resolves to a commit (a branch name, `HEAD`).
-    pub fn history_page(&self, location: &RepositoryLocation, tip: &str, page: usize, page_size: usize) -> Result<StreamPage<Commit>> {
+    pub fn history_page(
+        &self,
+        location: &RepositoryLocation,
+        tip: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<StreamPage<Commit>> {
         let page_size = page_size.max(1);
         let tip = self.resolve_commit(location, tip)?;
         let skip = page * page_size;
@@ -273,11 +317,14 @@ impl Git {
         let options = self.read_options();
 
         let mut commits: Option<Vec<Commit>> = None;
-        if options.history != ReadRoute::Command && tip.len() == 40 && skip + wanted <= native::RECENT_HISTORY_LIMIT
+        if options.history != ReadRoute::Command
+            && tip.len() == 40
+            && skip + wanted <= native::RECENT_HISTORY_LIMIT
             && let Some(recent) = native::try_read_recent_history(self, location, &tip)
-                && (recent.commits.len() >= skip + wanted || recent.complete) {
-                    commits = Some(recent.commits.into_iter().skip(skip).take(wanted).collect());
-                }
+            && (recent.commits.len() >= skip + wanted || recent.complete)
+        {
+            commits = Some(recent.commits.into_iter().skip(skip).take(wanted).collect());
+        }
         self.used("history", commits.is_some());
         let mut commits = match commits {
             Some(commits) => commits,
@@ -289,9 +336,19 @@ impl Git {
     }
 
     /// `git log` for History on the command route (C#: `StreamHistoryAsync`), `count` commits after `skip`.
-    pub fn history_command(&self, location: &RepositoryLocation, tip: &str, skip: usize, count: usize) -> Result<Vec<Commit>> {
+    pub fn history_command(
+        &self,
+        location: &RepositoryLocation,
+        tip: &str,
+        skip: usize,
+        count: usize,
+    ) -> Result<Vec<Commit>> {
         ensure_object_id(tip)?;
-        let mut args: Vec<String> = ["log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8"].iter().map(|s| s.to_string()).collect();
+        let mut args: Vec<String> =
+            ["log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
         if skip > 0 {
             args.push(format!("--skip={skip}"));
         }
@@ -318,7 +375,12 @@ impl Git {
     }
 
     /// Files changed by `commit` against `parent` (None = first parent). C#: `ListCommitFilesAsync`.
-    pub fn commit_files(&self, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> Result<Vec<CommitFile>> {
+    pub fn commit_files(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        parent: Option<&str>,
+    ) -> Result<Vec<CommitFile>> {
         let commit = self.resolve_commit(location, commit)?;
         let parent = match parent {
             Some(parent) => Some(self.resolve_commit(location, parent)?),
@@ -333,7 +395,8 @@ impl Git {
                 if self.inner.helpers.is_warm(location) {
                     ReadRoute::Helper
                 } else if location.worktree_path.is_some()
-                    && native::read_index_header(&location.git_directory.join("index")).is_some_and(|(_, count)| count <= options.native_status_entry_limit)
+                    && native::read_index_header(&location.git_directory.join("index"))
+                        .is_some_and(|(_, count)| count <= options.native_status_entry_limit)
                 {
                     ReadRoute::Native
                 } else {
@@ -342,7 +405,8 @@ impl Git {
             }
             route => route,
         };
-        if route == ReadRoute::Native && commit.len() == 40
+        if route == ReadRoute::Native
+            && commit.len() == 40
             && let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref())
         {
             self.used("commit_files", true);
@@ -361,7 +425,12 @@ impl Git {
     /// C#: `TryListCommitFilesWithHelperAsync`. A parent that is not given is the first parent, read from the commit
     /// object (the command route names it the same way); the helper compares like `git diff A B`, which differs from
     /// plumbing only through some settings and submodule rules, so those cases are left to the command line.
-    fn commit_files_helper(&self, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> Option<Vec<CommitFile>> {
+    fn commit_files_helper(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        parent: Option<&str>,
+    ) -> Option<Vec<CommitFile>> {
         if !is_object_id(commit) {
             return None;
         }
@@ -378,7 +447,8 @@ impl Git {
         }
         let commit = commit.to_ascii_lowercase();
         let parent = parent.map(str::to_ascii_lowercase);
-        let changes = self.inner.helpers.try_use(self, location, |helper| helper.changes(&commit, parent.as_deref()))?;
+        let changes =
+            self.inner.helpers.try_use(self, location, |helper| helper.changes(&commit, parent.as_deref()))?;
         if parent.is_some() && changes.iter().any(|c| c.source_mode == "160000" || c.target_mode == "160000") {
             return None;
         }
@@ -387,7 +457,12 @@ impl Git {
 
     /// C#: `ListCommitFilesWithProcessAsync`. Without a parent, a root commit is compared with the empty tree and any
     /// other commit with its first parent.
-    pub fn commit_files_command(&self, location: &RepositoryLocation, commit: &str, parent: Option<&str>) -> Result<Vec<CommitFile>> {
+    pub fn commit_files_command(
+        &self,
+        location: &RepositoryLocation,
+        commit: &str,
+        parent: Option<&str>,
+    ) -> Result<Vec<CommitFile>> {
         ensure_object_id(commit)?;
         let first_parent;
         let parent = match parent {
@@ -402,7 +477,9 @@ impl Git {
             }
         };
         let args: Vec<&str> = match parent {
-            None => vec!["diff-tree", "--root", "--no-commit-id", "-r", "--name-status", "-z", "-M", "-l500", commit, "--"],
+            None => {
+                vec!["diff-tree", "--root", "--no-commit-id", "-r", "--name-status", "-z", "-M", "-l500", commit, "--"]
+            }
             Some(parent) => {
                 ensure_object_id(parent)?;
                 vec!["diff", "--name-status", "-z", "-M", "-l500", parent, commit, "--"]
@@ -426,7 +503,9 @@ impl Git {
         {
             preview = match request.kind {
                 DiffKind::Worktree => native_patch::try_small_working_patch(self, location, request),
-                DiffKind::Commit if request.commit.as_ref().is_some_and(|c| c.len() == 40) => native_patch::try_small_commit_patch(self, location, request),
+                DiffKind::Commit if request.commit.as_ref().is_some_and(|c| c.len() == 40) => {
+                    native_patch::try_small_commit_patch(self, location, request)
+                }
                 _ => None,
             };
         }
@@ -448,10 +527,13 @@ impl Git {
         let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
         // Git lists the stash from its reflog; with the files backend and no reflog there is nothing to list, so no
         // process is needed (the common case of a repository that never stashed).
-        if !location.common_directory.join("reftable").is_dir() && !location.common_directory.join("logs").join("refs").join("stash").is_file() {
+        if !location.common_directory.join("reftable").is_dir()
+            && !location.common_directory.join("logs").join("refs").join("stash").is_file()
+        {
             return Ok(vec![]);
         }
-        let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", "--format=%H%x00%gs%x00%cI%x00%P"])?;
+        let result =
+            self.run(directory, &["stash", "list", "-z", "--no-show-signature", "--format=%H%x00%gs%x00%cI%x00%P"])?;
         result.ensure_success(&[])?;
         Ok(parse_stash_list(&result.output))
     }
@@ -479,10 +561,16 @@ impl Git {
     }
 
     /// Full text of one side for syntax colouring (None when binary or over the limits). C#: `ReadDiffSideAsync`.
-    pub fn side_text(&self, location: &RepositoryLocation, request: &DiffRequest, new_side: bool) -> Result<Option<String>> {
+    pub fn side_text(
+        &self,
+        location: &RepositoryLocation,
+        request: &DiffRequest,
+        new_side: bool,
+    ) -> Result<Option<String>> {
         const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
         let old = !new_side;
-        let path = if old { request.old_path.clone().unwrap_or_else(|| request.path.clone()) } else { request.path.clone() };
+        let path =
+            if old { request.old_path.clone().unwrap_or_else(|| request.path.clone()) } else { request.path.clone() };
         if !old && matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict) {
             let file = full_path(request.directory.join(&path));
             let directory = full_path(&request.directory);
@@ -497,7 +585,11 @@ impl Git {
             DiffKind::Index => Some(if old { "HEAD" } else { "" }),
             DiffKind::Conflict => Some("HEAD"),
             DiffKind::Commit => {
-                if old { request.parent.as_deref() } else { request.commit.as_deref() }
+                if old {
+                    request.parent.as_deref()
+                } else {
+                    request.commit.as_deref()
+                }
             }
         };
         let Some(revision) = revision else { return Ok(None) };

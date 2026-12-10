@@ -74,7 +74,10 @@ impl log::Log for FileLog {
     fn log(&self, r: &log::Record) {
         use std::io::Write;
         if self.enabled(r.metadata()) {
-            let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+            let utc = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
             let _ = writeln!(self.0.lock().unwrap(), "{utc:.1} {} {} {}", r.level(), r.target(), r.args());
         }
     }
@@ -83,7 +86,8 @@ impl log::Log for FileLog {
 
 pub fn run() {
     if let Some(dir) = std::env::var_os("SGD_LOG")
-        && let Ok(file) = std::fs::File::create(std::path::Path::new(&dir).join(format!("gpui-{}.log", std::process::id())))
+        && let Ok(file) =
+            std::fs::File::create(std::path::Path::new(&dir).join(format!("gpui-{}.log", std::process::id())))
     {
         let _ = log::set_boxed_logger(Box::new(FileLog(std::sync::Mutex::new(file))));
         log::set_max_level(log::LevelFilter::Debug);

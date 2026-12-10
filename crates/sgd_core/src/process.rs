@@ -139,7 +139,11 @@ impl GitProcess {
         if truncated {
             return Err(git_error("Git returned more data than this view can display.", exit_code));
         }
-        Ok(GitResult { exit_code, output: String::from_utf8_lossy(&out).into_owned(), error: String::from_utf8_lossy(&err).into_owned() })
+        Ok(GitResult {
+            exit_code,
+            output: String::from_utf8_lossy(&out).into_owned(),
+            error: String::from_utf8_lossy(&err).into_owned(),
+        })
     }
 
     /// Starts a long-lived read-only helper (binary standard streams; never takes optional locks).
@@ -152,7 +156,10 @@ impl GitProcess {
         let local = if uses_local_client(args) { self.local_client() } else { None };
         let mut command = Command::new(local.map(|l| &l.executable).unwrap_or(&self.executable));
         command.current_dir(directory);
-        command.stdin(if options.helper { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(if options.helper { Stdio::null() } else { Stdio::piped() });
+        command
+            .stdin(if options.helper { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(if options.helper { Stdio::null() } else { Stdio::piped() });
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -189,9 +196,7 @@ impl GitProcess {
                 command.env_remove(&key);
             }
         }
-        command
-            .spawn()
-            .map_err(|e| git_error(format!("Unable to start Git in {}. {}", directory.display(), e), -1))
+        command.spawn().map_err(|e| git_error(format!("Unable to start Git in {}. {}", directory.display(), e), -1))
     }
 }
 
@@ -222,7 +227,15 @@ fn uses_local_client(args: &[String]) -> bool {
         }
         return !matches!(
             args[index].as_str(),
-            "--version" | "credential-manager" | "fetch" | "pull" | "push" | "clone" | "ls-remote" | "remote-https" | "submodule"
+            "--version"
+                | "credential-manager"
+                | "fetch"
+                | "pull"
+                | "push"
+                | "clone"
+                | "ls-remote"
+                | "remote-https"
+                | "submodule"
         );
     }
     false
@@ -234,9 +247,10 @@ fn apply_wrapper_environment(command: &mut Command, client: &LocalClient) {
     let bin = client.executable.parent().unwrap_or(Path::new(""));
     let system = bin.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_uppercase());
     if std::env::var_os("MSYSTEM").is_none()
-        && let Some(system) = system {
-            command.env("MSYSTEM", system);
-        }
+        && let Some(system) = system
+    {
+        command.env("MSYSTEM", system);
+    }
     if std::env::var_os("MSYS").is_none() {
         command.env("MSYS", "disable_pcon");
     }
@@ -293,9 +307,10 @@ pub(crate) fn windows_root(executable: &Path) -> Option<PathBuf> {
     let mut root = if lower == "cmd" || lower == "bin" { directory.parent().map(Path::to_path_buf) } else { None };
     if let (Some(r), true) = (&root, lower == "bin")
         && let Some(mingw) = r.file_name()
-            && MINGW_DIRECTORIES.iter().any(|m| mingw.to_string_lossy().eq_ignore_ascii_case(m)) {
-                root = r.parent().map(Path::to_path_buf);
-            }
+        && MINGW_DIRECTORIES.iter().any(|m| mingw.to_string_lossy().eq_ignore_ascii_case(m))
+    {
+        root = r.parent().map(Path::to_path_buf);
+    }
     root.filter(|r| r.join("git-bash.exe").exists() && r.join("etc").is_dir())
 }
 
@@ -337,12 +352,25 @@ pub(crate) fn existing_executables() -> Vec<PathBuf> {
             candidates.push(PathBuf::from(local).join("Programs").join("Git").join("cmd").join("git.exe"));
         }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
-            candidates.push(PathBuf::from(profile).join("scoop").join("apps").join("git").join("current").join("cmd").join("git.exe"));
+            candidates.push(
+                PathBuf::from(profile)
+                    .join("scoop")
+                    .join("apps")
+                    .join("git")
+                    .join("current")
+                    .join("cmd")
+                    .join("git.exe"),
+            );
         }
     } else {
-        let xcode = ["/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git"];
+        let xcode = [
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+        ];
         let mut directories: Vec<PathBuf> = std::env::split_paths(&path).filter(|d| d.is_absolute()).collect();
-        for fixed in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/opt/local/bin"] {
+        for fixed in
+            ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/opt/local/bin"]
+        {
             directories.push(PathBuf::from(fixed));
         }
         for directory in directories {
@@ -361,7 +389,8 @@ pub(crate) fn existing_executables() -> Vec<PathBuf> {
     candidates
         .into_iter()
         .filter(|p| {
-            let key = if cfg!(windows) { p.to_string_lossy().to_ascii_lowercase() } else { p.to_string_lossy().to_string() };
+            let key =
+                if cfg!(windows) { p.to_string_lossy().to_ascii_lowercase() } else { p.to_string_lossy().to_string() };
             if seen.contains(&key) {
                 false
             } else {

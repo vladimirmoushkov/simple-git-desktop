@@ -221,7 +221,13 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcess() -> isize;
-    fn GetProcessTimes(process: isize, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    fn GetProcessTimes(
+        process: isize,
+        creation: *mut FileTime,
+        exit: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
 }
 
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -323,7 +329,11 @@ pub fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     .detach();
 
     // Subscribed before the checkout opens, so no launch milestone can be missed.
-    let launch = Launch { usable: on(Signal::Usable), first: on(Signal::Shown(Pane::Changes)), done: on(Signal::Complete(Pane::Changes)) };
+    let launch = Launch {
+        usable: on(Signal::Usable),
+        first: on(Signal::Shown(Pane::Changes)),
+        done: on(Signal::Complete(Pane::Changes)),
+    };
     let driver = Driver { workspace: workspace.clone(), hwnd, scale: scaling, next_id: 0 };
     cx.spawn(async move |cx| driver.run(launch, cx).await).detach();
 }
@@ -594,7 +604,8 @@ impl Driver {
             Either::Right(_) => bail!("the checkout could not be opened"),
             Either::Left((Err(_), _)) => bail!("usable: the wait was dropped"),
         }
-        let has_changes = self.read(cx, |workspace, _| !workspace.unstaged_paths().is_empty() || !workspace.staged_paths().is_empty());
+        let has_changes = self
+            .read(cx, |workspace, _| !workspace.unstaged_paths().is_empty() || !workspace.staged_paths().is_empty());
         if !has_changes {
             sgd_trace::write("note", json!({ "text": "checkout has no changes; no first diff" }));
             return Ok(());
@@ -682,10 +693,18 @@ impl Driver {
         Ok(())
     }
 
-    async fn select_file(&mut self, name: &str, list: &str, index: usize, pane: Pane, cx: &mut AsyncApp) -> Result<f64> {
+    async fn select_file(
+        &mut self,
+        name: &str,
+        list: &str,
+        index: usize,
+        pane: Pane,
+        cx: &mut AsyncApp,
+    ) -> Result<f64> {
         self.workspace.update(cx, |workspace, cx| workspace.scroll_into_view(list, index, cx));
         self.settle(cx, 150).await;
-        let row = self.bounds(cx, &format!("{list}:{index}")).ok_or_else(|| anyhow!("row {list}:{index} is not drawn"))?;
+        let row =
+            self.bounds(cx, &format!("{list}:{index}")).ok_or_else(|| anyhow!("row {list}:{index} is not drawn"))?;
         let ack = on(Signal::Selection);
         let first_rows = on(Signal::Shown(pane));
         let complete = on(Signal::Complete(pane));
@@ -784,7 +803,8 @@ impl Driver {
 
     async fn history_large_diff(&mut self, cx: &mut AsyncApp) -> Result<()> {
         let option = |name: &str, fallback: &str| sgd_trace::option(name).unwrap_or_else(|| fallback.to_string());
-        let number = |name: &str, fallback: u32| sgd_trace::option(name).and_then(|v| v.parse().ok()).unwrap_or(fallback);
+        let number =
+            |name: &str, fallback: u32| sgd_trace::option(name).and_then(|v| v.parse().ok()).unwrap_or(fallback);
         self.wait_quiet(cx, 300).await;
         self.enter_history("history.enter", cx).await?;
         sgd_trace::memory("large-before");
@@ -821,7 +841,9 @@ impl Driver {
 
     /// Clicks the commit row (real input): ack = selection drawn, mark = first file row, first/done = the diff.
     async fn select_commit(&mut self, name: &str, subject: &str, cx: &mut AsyncApp) -> Result<bool> {
-        let index = self.read(cx, |workspace, _| workspace.history_commits().iter().position(|commit| commit.subject.starts_with(subject)));
+        let index = self.read(cx, |workspace, _| {
+            workspace.history_commits().iter().position(|commit| commit.subject.starts_with(subject))
+        });
         let Some(index) = index else {
             sgd_trace::write("error", json!({ "what": format!("{name}: no commit '{subject}' on the History page") }));
             return Ok(false);
@@ -893,7 +915,14 @@ impl Driver {
     }
 
     /// Wheel notches, one per frame, with frame sampling (C#: `ScrollPhaseAsync`).
-    async fn scroll_phase(&mut self, phase: &str, steps: u32, horizontal: bool, notches: f32, cx: &mut AsyncApp) -> Result<()> {
+    async fn scroll_phase(
+        &mut self,
+        phase: &str,
+        steps: u32,
+        horizontal: bool,
+        notches: f32,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
         let bounds = self.probe(cx, Pane::History).view.bounds.ok_or_else(|| anyhow!("the diff is not drawn"))?;
         let stalls_before = sgd_trace::stall_count();
         self.sample_start(cx);
@@ -939,4 +968,3 @@ impl Driver {
         Ok(())
     }
 }
-

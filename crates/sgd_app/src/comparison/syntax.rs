@@ -165,13 +165,27 @@ fn is_keyword_kind(kind: &str) -> bool {
 }
 
 fn is_call(kind: &str) -> bool {
-    matches!(kind, "call_expression" | "invocation_expression" | "method_invocation" | "call" | "macro_invocation" | "new_expression")
+    matches!(
+        kind,
+        "call_expression"
+            | "invocation_expression"
+            | "method_invocation"
+            | "call"
+            | "macro_invocation"
+            | "new_expression"
+    )
 }
 
 fn is_member(kind: &str) -> bool {
     matches!(
         kind,
-        "member_access_expression" | "field_expression" | "member_expression" | "attribute" | "selector_expression" | "scoped_identifier" | "member_binding_expression"
+        "member_access_expression"
+            | "field_expression"
+            | "member_expression"
+            | "attribute"
+            | "selector_expression"
+            | "scoped_identifier"
+            | "member_binding_expression"
     )
 }
 
@@ -185,17 +199,32 @@ fn classify(node: &Node, field: Option<&str>, lang: Lang) -> Option<(Class, bool
         return Some((Class::Comment, true));
     }
     match kind {
-        "true" | "false" | "null" | "none" | "nil" | "boolean_literal" | "null_literal" | "boolean" | "nullptr" | "this" | "self" | "super" => {
+        "true" | "false" | "null" | "none" | "nil" | "boolean_literal" | "null_literal" | "boolean" | "nullptr"
+        | "this" | "self" | "super" => {
             return Some((Class::Keyword, true));
         }
-        "type_identifier" | "primitive_type" | "predefined_type" | "builtin_type" | "sized_type_specifier" | "void_type" | "integral_type" | "floating_point_type" | "boolean_type" => {
+        "type_identifier"
+        | "primitive_type"
+        | "predefined_type"
+        | "builtin_type"
+        | "sized_type_specifier"
+        | "void_type"
+        | "integral_type"
+        | "floating_point_type"
+        | "boolean_type" => {
             return Some((Class::Type, true));
         }
         "tag_name" => return Some((Class::Tag, true)),
-        "attribute_name" | "class_name" | "id_name" | "property_name" | "namespace_name" => return Some((Class::Type, true)),
+        "attribute_name" | "class_name" | "id_name" | "property_name" | "namespace_name" => {
+            return Some((Class::Type, true));
+        }
         "atx_heading" | "setext_heading" => return Some((Class::Keyword, true)),
-        "code_span" | "fenced_code_block" | "indented_code_block" | "link_destination" => return Some((Class::String, true)),
-        "AttValue" | "attribute_value" | "quoted_attribute_value" | "string_value" => return Some((Class::String, true)),
+        "code_span" | "fenced_code_block" | "indented_code_block" | "link_destination" => {
+            return Some((Class::String, true));
+        }
+        "AttValue" | "attribute_value" | "quoted_attribute_value" | "string_value" => {
+            return Some((Class::String, true));
+        }
         "string_content" | "string_fragment" => return Some((Class::String, true)),
         "escape_sequence" => return Some((Class::String, true)),
         _ => {}
@@ -210,15 +239,35 @@ fn classify(node: &Node, field: Option<&str>, lang: Lang) -> Option<(Class, bool
         }
         return Some((Class::String, true));
     }
-    if matches!(kind, "char_literal" | "character_literal" | "rune_literal" | "character" | "raw_string_literal" | "verbatim_string_literal" | "template_string" | "interpolated_string_expression")
-    {
+    if matches!(
+        kind,
+        "char_literal"
+            | "character_literal"
+            | "rune_literal"
+            | "character"
+            | "raw_string_literal"
+            | "verbatim_string_literal"
+            | "template_string"
+            | "interpolated_string_expression"
+    ) {
         return Some((Class::String, true));
     }
-    if kind.contains("integer") || kind.contains("float") || kind.contains("number") || kind.contains("numeric") || kind.contains("real_literal") || kind.contains("int_literal") || kind.contains("imaginary") || kind.starts_with("hex_") {
+    if kind.contains("integer")
+        || kind.contains("float")
+        || kind.contains("number")
+        || kind.contains("numeric")
+        || kind.contains("real_literal")
+        || kind.contains("int_literal")
+        || kind.contains("imaginary")
+        || kind.starts_with("hex_")
+    {
         return Some((Class::Number, true));
     }
     // Names: types in a type position, functions at their declaration and call.
-    if matches!(kind, "identifier" | "field_identifier" | "property_identifier" | "name" | "Name" | "shorthand_property_identifier") {
+    if matches!(
+        kind,
+        "identifier" | "field_identifier" | "property_identifier" | "name" | "Name" | "shorthand_property_identifier"
+    ) {
         let parent = node.parent()?;
         let parent_kind = parent.kind();
         if matches!(parent_kind, "STag" | "ETag" | "EmptyElemTag") {
@@ -231,10 +280,18 @@ fn classify(node: &Node, field: Option<&str>, lang: Lang) -> Option<(Class, bool
             return Some((Class::Type, true));
         }
         if field == Some("name") {
-            if parent_kind.contains("function") || parent_kind.contains("method") || parent_kind.contains("constructor") {
+            if parent_kind.contains("function") || parent_kind.contains("method") || parent_kind.contains("constructor")
+            {
                 return Some((Class::Function, true));
             }
-            if parent_kind.contains("class") || parent_kind.contains("struct") || parent_kind.contains("interface") || parent_kind.contains("enum") || parent_kind.contains("trait") || parent_kind.contains("record") || parent_kind.contains("namespace") {
+            if parent_kind.contains("class")
+                || parent_kind.contains("struct")
+                || parent_kind.contains("interface")
+                || parent_kind.contains("enum")
+                || parent_kind.contains("trait")
+                || parent_kind.contains("record")
+                || parent_kind.contains("namespace")
+            {
                 return Some((Class::Type, true));
             }
             if is_member(parent_kind) && parent.parent().is_some_and(|grand| is_call(grand.kind())) {
@@ -244,10 +301,12 @@ fn classify(node: &Node, field: Option<&str>, lang: Lang) -> Option<(Class, bool
         if is_call(parent_kind) && matches!(field, Some("function") | Some("name") | Some("macro")) {
             return Some((Class::Function, true));
         }
-        if is_member(parent_kind) && matches!(field, Some("field") | Some("property") | Some("attribute") | Some("name"))
-            && parent.parent().is_some_and(|grand| is_call(grand.kind())) {
-                return Some((Class::Function, true));
-            }
+        if is_member(parent_kind)
+            && matches!(field, Some("field") | Some("property") | Some("attribute") | Some("name"))
+            && parent.parent().is_some_and(|grand| is_call(grand.kind()))
+        {
+            return Some((Class::Function, true));
+        }
     }
     None
 }
@@ -348,15 +407,28 @@ pub fn colour_from_rows(doc: &Document, path: &str, old_path: Option<&str>) -> O
             place(&mut new, row.new_line(), row.text());
         }
     }
-    let (old, new) = (old.join("
-"), new.join("
-"));
+    let (old, new) = (
+        old.join(
+            "
+",
+        ),
+        new.join(
+            "
+",
+        ),
+    );
     colour(doc, path, old_path, Some(&old), Some(&new))
 }
 
 /// Colours the rows of `doc`: parses the old and new side texts (None: that side has no text) with the grammar of
 /// `path`. Returns None when there is no grammar or nothing parsed.
-pub fn colour(doc: &Document, path: &str, old_path: Option<&str>, old: Option<&str>, new: Option<&str>) -> Option<Tokens> {
+pub fn colour(
+    doc: &Document,
+    path: &str,
+    old_path: Option<&str>,
+    old: Option<&str>,
+    new: Option<&str>,
+) -> Option<Tokens> {
     let lang = language_for(path).or_else(|| old_path.and_then(language_for))?;
     let old_colours = old.and_then(|text| colour_side(text, lang));
     let new_colours = new.and_then(|text| colour_side(text, lang));

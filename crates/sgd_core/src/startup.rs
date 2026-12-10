@@ -2,8 +2,8 @@
 //! (`Workspace/Workflow/StartupRead.cs`); `start_read` does the same: `find` + `open` + `status` (and the Git version
 //! the in-process History needs) on a thread of its own, and the app takes the result when its first frame is ready.
 
-use crate::model::*;
 use crate::Git;
+use crate::model::*;
 use anyhow::Result;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -101,7 +101,8 @@ impl StartupRead {
     /// Waits up to `timeout` for the result and takes it.
     pub fn wait_timeout(&self, timeout: Duration) -> Option<Result<StartupResult>> {
         let guard = self.slot.0.lock().unwrap();
-        let (mut guard, _) = self.slot.1.wait_timeout_while(guard, timeout, |state| matches!(state, State::Running)).unwrap();
+        let (mut guard, _) =
+            self.slot.1.wait_timeout_while(guard, timeout, |state| matches!(state, State::Running)).unwrap();
         Self::take(&mut guard)
     }
 

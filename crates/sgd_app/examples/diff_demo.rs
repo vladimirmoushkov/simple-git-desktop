@@ -8,7 +8,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{App, Bounds, Context, Entity, Font, Pixels, Render, Window, WindowBounds, WindowOptions, div, font, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Context, Entity, Font, Pixels, Render, Window, WindowBounds, WindowOptions, div, font, prelude::*, px,
+    size,
+};
 use gpui_platform::application;
 use sgd_app::comparison::{self, ComparisonEvent, ComparisonPane, Layout};
 use sgd_app::palette::Palette;
@@ -84,52 +87,61 @@ fn main() {
     application().run(move |cx: &mut App| {
         theme::init(LoadThemes::JustBase, cx);
         cx.set_global(if dark { Palette::dark() } else { Palette::light() });
-        theme::set_theme_settings_provider(Box::new(DemoFonts { ui: font("Segoe UI"), buffer: font("JetBrains Mono") }), cx);
+        theme::set_theme_settings_provider(
+            Box::new(DemoFonts { ui: font("Segoe UI"), buffer: font("JetBrains Mono") }),
+            cx,
+        );
         comparison::init(cx);
 
         let git = Git::find().expect("git");
         let location = git.open(&checkout).expect("open");
         let bounds = Bounds::centered(None, size(px(1270.), px(810.)), cx);
         let started = Instant::now();
-        cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, move |_, cx| {
-            let pane = cx.new(|cx| ComparisonPane::new(git, cx));
-            cx.subscribe(&pane, move |pane, event: &ComparisonEvent, cx| match event {
-                ComparisonEvent::Shown { request, rows } => {
-                    {
+        cx.open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            move |_, cx| {
+                let pane = cx.new(|cx| ComparisonPane::new(git, cx));
+                cx.subscribe(&pane, move |pane, event: &ComparisonEvent, cx| match event {
+                    ComparisonEvent::Shown { request, rows } => {
                         let t = pane.read(cx).last_timings();
                         log(&format!(
                             "shown {} rows={} after {:.1} ms (git+parse {:.1} ms, build {:.1} ms, cached {})",
-                            request.path, rows, started.elapsed().as_secs_f64() * 1000.0, t.read_ms, t.build_ms, t.from_cache
+                            request.path,
+                            rows,
+                            started.elapsed().as_secs_f64() * 1000.0,
+                            t.read_ms,
+                            t.build_ms,
+                            t.from_cache
                         ))
                     }
-                }
-                ComparisonEvent::Complete { request } => log(&format!(
-                    "complete {} after {:.1} ms (idle {}, rows {:?})",
-                    request.path,
-                    started.elapsed().as_secs_f64() * 1000.0,
-                    pane.read(cx).is_idle(),
-                    pane.read(cx).document_rows()
-                )),
-                ComparisonEvent::ViewportChanged => log("viewport changed"),
-                ComparisonEvent::Failed { request, message } => log(&format!("failed {}: {message}", request.path)),
-            })
-            .detach();
-            pane.update(cx, |pane, cx| {
-                pane.set_layout(layout, cx);
-                let request = DiffRequest {
-                    directory: location.command_directory().clone(),
-                    path,
-                    old_path,
-                    kind,
-                    commit,
-                    parent: None,
-                    ignore_whitespace: false,
-                    full_context: false,
-                };
-                pane.show(location, request, cx);
-            });
-            cx.new(|_| Demo { pane })
-        })
+                    ComparisonEvent::Complete { request } => log(&format!(
+                        "complete {} after {:.1} ms (idle {}, rows {:?})",
+                        request.path,
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        pane.read(cx).is_idle(),
+                        pane.read(cx).document_rows()
+                    )),
+                    ComparisonEvent::ViewportChanged => log("viewport changed"),
+                    ComparisonEvent::Failed { request, message } => log(&format!("failed {}: {message}", request.path)),
+                })
+                .detach();
+                pane.update(cx, |pane, cx| {
+                    pane.set_layout(layout, cx);
+                    let request = DiffRequest {
+                        directory: location.command_directory().clone(),
+                        path,
+                        old_path,
+                        kind,
+                        commit,
+                        parent: None,
+                        ignore_whitespace: false,
+                        full_context: false,
+                    };
+                    pane.show(location, request, cx);
+                });
+                cx.new(|_| Demo { pane })
+            },
+        )
         .detach_and_log_err(cx);
         cx.activate(true);
     });

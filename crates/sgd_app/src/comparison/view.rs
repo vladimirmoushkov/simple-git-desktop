@@ -15,9 +15,9 @@ use std::sync::Arc;
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent,
-    ShapedLine, SharedString, Style, TextAlign, TextRun, Window, div, fill, font, pattern_slash, point,
-    prelude::*, px, quad, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, ShapedLine,
+    SharedString, Style, TextAlign, TextRun, Window, div, fill, font, pattern_slash, point, prelude::*, px, quad,
+    relative, size,
 };
 use sgd_model::{Document, FILLER, Layout, Row, RowKind};
 
@@ -279,7 +279,11 @@ impl DiffView {
             if row.new_line() == 0 && row.old_line() == 0 {
                 continue;
             }
-            let reached = if restore.new_line > 0 { row.new_line() >= restore.new_line } else { row.old_line() >= restore.old_line };
+            let reached = if restore.new_line > 0 {
+                row.new_line() >= restore.new_line
+            } else {
+                row.old_line() >= restore.old_line
+            };
             if !reached {
                 continue;
             }
@@ -313,7 +317,8 @@ impl DiffView {
 
     fn needs_hbar(&self, width: f32) -> bool {
         let Some(doc) = &self.doc else { return false };
-        let pane_w = if self.layout == Layout::Split { ((width - VBAR_WIDTH) / 2.0).floor() } else { width - VBAR_WIDTH };
+        let pane_w =
+            if self.layout == Layout::Split { ((width - VBAR_WIDTH) / 2.0).floor() } else { width - VBAR_WIDTH };
         self.extent_width(doc) > pane_w - self.gutter_width(doc) - CODE_PADDING
     }
 
@@ -401,9 +406,11 @@ impl DiffView {
             return (0, 0);
         }
         if let Some((block, offset)) = self.jump
-            && (offset - self.offset_y).abs() < 0.5 && block <= blocks.len() {
-                return (block, blocks.len());
-            }
+            && (offset - self.offset_y).abs() < 0.5
+            && block <= blocks.len()
+        {
+            return (block, blocks.len());
+        }
         // A change jumped to sits two rows below the top; a hunk's first change is three rows below its start.
         let mut anchor = (self.offset_y / LINE_HEIGHT) as i64 + 3;
         let at_bottom = self.max_y() > 0.0 && self.offset_y >= self.max_y() - 0.5;
@@ -606,8 +613,23 @@ impl DiffView {
         self.code_font = Some(font);
     }
 
-    fn shape(&self, window: &Window, text: &str, size: f32, font: &Font, color: Hsla, force: Option<f32>) -> ShapedLine {
-        let run = TextRun { len: text.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
+    fn shape(
+        &self,
+        window: &Window,
+        text: &str,
+        size: f32,
+        font: &Font,
+        color: Hsla,
+        force: Option<f32>,
+    ) -> ShapedLine {
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
         window.text_system().shape_line(SharedString::from(text.to_string()), px(size), &[run], force.map(px))
     }
 
@@ -617,12 +639,20 @@ impl DiffView {
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         if ms > 8.0 {
             if sgd_trace::enabled() {
-                sgd_trace::write("slow-paint", serde_json::json!({ "ms": (ms * 10.0).round() / 10.0, "offset_y": self.offset_y, "cached_lines": self.lines.len() }));
+                sgd_trace::write(
+                    "slow-paint",
+                    serde_json::json!({ "ms": (ms * 10.0).round() / 10.0, "offset_y": self.offset_y, "cached_lines": self.lines.len() }),
+                );
             }
             if std::env::var_os("SGD_DIFF_PAINT_LOG").is_some() {
                 use std::io::Write;
                 if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open("diff_paint.log") {
-                    let _ = writeln!(file, "paint {ms:.1} ms at offset {} (cached lines {})", self.offset_y, self.lines.len());
+                    let _ = writeln!(
+                        file,
+                        "paint {ms:.1} ms at offset {} (cached lines {})",
+                        self.offset_y,
+                        self.lines.len()
+                    );
                 }
             }
         }
@@ -654,13 +684,27 @@ impl DiffView {
         let unified = self.layout == Layout::Unified;
         let number_w = self.number_width(&doc);
         let gutter = self.gutter_width(&doc);
-        let rel = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
+        let rel =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
 
         for (index, pane) in panes.iter().enumerate() {
             let mask = ContentMask { bounds: rel(pane.x, pane.y, pane.w, pane.h) };
             let rows = doc.pane_rows(self.layout, index);
             window.with_content_mask(Some(mask), |window| {
-                self.paint_pane(window, cx, &palette, &doc, tokens.as_deref(), rows, *pane, origin, number_w, gutter, unified, index == 0);
+                self.paint_pane(
+                    window,
+                    cx,
+                    &palette,
+                    &doc,
+                    tokens.as_deref(),
+                    rows,
+                    *pane,
+                    origin,
+                    number_w,
+                    gutter,
+                    unified,
+                    index == 0,
+                );
             });
         }
 
@@ -721,7 +765,8 @@ impl DiffView {
         unified: bool,
         is_before: bool,
     ) {
-        let rel = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
+        let rel =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
         let count = rows.len();
         if count == 0 || pane.w <= 0.0 || pane.h <= 0.0 {
             return;
@@ -761,8 +806,18 @@ impl DiffView {
             }
 
             let (background, gutter_tint, mark, inline) = match row.kind() {
-                RowKind::Added => (Some(palette.diff_added_bg), palette.diff_added_gutter, palette.diff_added_mark, Some(palette.diff_added_inline)),
-                RowKind::Removed => (Some(palette.diff_removed_bg), palette.diff_removed_gutter, palette.diff_removed_mark, Some(palette.diff_removed_inline)),
+                RowKind::Added => (
+                    Some(palette.diff_added_bg),
+                    palette.diff_added_gutter,
+                    palette.diff_added_mark,
+                    Some(palette.diff_added_inline),
+                ),
+                RowKind::Removed => (
+                    Some(palette.diff_removed_bg),
+                    palette.diff_removed_gutter,
+                    palette.diff_removed_mark,
+                    Some(palette.diff_removed_inline),
+                ),
                 _ => (None, palette.diff_gutter_bg, palette.diff_line_number, None),
             };
             if let Some(background) = background {
@@ -783,14 +838,34 @@ impl DiffView {
                 let font = self.code_font.clone().unwrap();
                 let line = self.shape(window, sign, CODE_SIZE, &font, mark, Some(self.cw));
                 let x = pane.x + gutter - MARKER_WIDTH + (MARKER_WIDTH - self.cw) / 2.0;
-                let _ = line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+                let _ = line.paint(
+                    point(origin.x + px(x), origin.y + px(top)),
+                    px(LINE_HEIGHT),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
 
             // Code, clipped to the code area.
             let code_mask = ContentMask { bounds: rel(code_left, pane.y, code_w, pane.h) };
             let x = code_left + CODE_PADDING - self.offset_x;
             window.with_content_mask(Some(code_mask), |window| {
-                self.paint_code(window, cx, palette, doc, tokens, &row, x, top, code_left, code_left + code_w, inline, origin);
+                self.paint_code(
+                    window,
+                    cx,
+                    palette,
+                    doc,
+                    tokens,
+                    &row,
+                    x,
+                    top,
+                    code_left,
+                    code_left + code_w,
+                    inline,
+                    origin,
+                );
             });
             index += 1;
         }
@@ -808,13 +883,24 @@ impl DiffView {
                     end += 1;
                 }
                 let bar_top = pane.y + start as f32 * LINE_HEIGHT - self.offset_y;
-                window.paint_quad(fill(rel(pane.x, bar_top, 3.0, (end - start + 1) as f32 * LINE_HEIGHT), palette.accent));
+                window.paint_quad(fill(
+                    rel(pane.x, bar_top, 3.0, (end - start + 1) as f32 * LINE_HEIGHT),
+                    palette.accent,
+                ));
             }
         }
     }
 
     /// A run of filler rows: hatched, the hatch anchored to content coordinates so it scrolls with the rows.
-    fn paint_filler(&mut self, window: &mut Window, palette: &Palette, pane: PaneRect, origin: Point<Pixels>, first: usize, last: usize) {
+    fn paint_filler(
+        &mut self,
+        window: &mut Window,
+        palette: &Palette,
+        pane: PaneRect,
+        origin: Point<Pixels>,
+        first: usize,
+        last: usize,
+    ) {
         let top = pane.y + first as f32 * LINE_HEIGHT - self.offset_y;
         let height = (last - first + 1) as f32 * LINE_HEIGHT;
         // Only the visible part, with its top on the 8 px lattice of the run, so the stripes do not move when it is cut.
@@ -833,7 +919,16 @@ impl DiffView {
         window.paint_quad(fill(rect, pattern_slash(palette.diff_filler_hatch, 1.4, 6.6)));
     }
 
-    fn paint_band(&mut self, window: &mut Window, cx: &mut App, palette: &Palette, row: &Row<'_>, pane: PaneRect, origin: Point<Pixels>, top: f32) {
+    fn paint_band(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        palette: &Palette,
+        row: &Row<'_>,
+        pane: PaneRect,
+        origin: Point<Pixels>,
+        top: f32,
+    ) {
         let text = if row.hidden_lines() > 0 { format!("⋯  {}", row.text()) } else { "⋯".to_string() };
         if !self.bands.contains_key(&text) {
             if self.bands.len() > 256 {
@@ -846,10 +941,20 @@ impl DiffView {
         let line = &self.bands[&text];
         let width = f32::from(line.width);
         let x = (pane.x + (pane.w - width) / 2.0).round();
-        let _ = line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+        let _ =
+            line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
     }
 
-    fn paint_number(&mut self, window: &mut Window, cx: &mut App, palette: &Palette, number: u32, right: f32, top: f32, origin: Point<Pixels>) {
+    fn paint_number(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        palette: &Palette,
+        number: u32,
+        right: f32,
+        top: f32,
+        origin: Point<Pixels>,
+    ) {
         if number == 0 {
             return;
         }
@@ -858,12 +963,14 @@ impl DiffView {
                 self.numbers.clear();
             }
             let font = self.code_font.clone().unwrap();
-            let line = self.shape(window, &number.to_string(), CODE_SIZE, &font, palette.diff_line_number, Some(self.cw));
+            let line =
+                self.shape(window, &number.to_string(), CODE_SIZE, &font, palette.diff_line_number, Some(self.cw));
             self.numbers.insert(number, line);
         }
         let line = &self.numbers[&number];
         let x = right - f32::from(line.width);
-        let _ = line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+        let _ =
+            line.paint(point(origin.x + px(x), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
     }
 
     /// One row's code: inline highlights, then the shaped chunks that intersect `[clip_left, clip_right]`, then the
@@ -888,7 +995,8 @@ impl DiffView {
         let cw = self.cw;
         let ascii = row.is_ascii();
         let char_index = |byte: usize| if ascii { byte } else { text[..byte.min(text.len())].chars().count() };
-        let rel_rect = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
+        let rel_rect =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
         if let Some(inline) = inline {
             for span in row.spans() {
                 let from = char_index(span.start as usize);
@@ -922,7 +1030,14 @@ impl DiffView {
                     }
                     let left = x + (chunk * CHUNK) as f32 * cw;
                     let line = &self.lines[&key];
-                    let _ = line.paint(point(origin.x + px(left), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+                    let _ = line.paint(
+                        point(origin.x + px(left), origin.y + px(top)),
+                        px(LINE_HEIGHT),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
             }
         }
@@ -937,15 +1052,33 @@ impl DiffView {
             let line = &self.tags[note];
             let end = x + char_len as f32 * cw + 6.0;
             if let Some(inline) = inline {
-                window.paint_quad(fill(rel_rect(end - 3.0, top + 3.0, f32::from(line.width) + 6.0, LINE_HEIGHT - 6.0), inline));
+                window.paint_quad(fill(
+                    rel_rect(end - 3.0, top + 3.0, f32::from(line.width) + 6.0, LINE_HEIGHT - 6.0),
+                    inline,
+                ));
             }
-            let _ = line.paint(point(origin.x + px(end), origin.y + px(top)), px(LINE_HEIGHT), TextAlign::Left, None, window, cx);
+            let _ = line.paint(
+                point(origin.x + px(end), origin.y + px(top)),
+                px(LINE_HEIGHT),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
         let _ = doc;
     }
 
     /// Shapes characters `[chunk * 256, chunk * 256 + 256)` of a row, coloured by `spans`.
-    fn build_chunk(&self, window: &Window, palette: &Palette, text: &str, ascii: bool, chunk: usize, spans: &[TokenSpan]) -> Option<ShapedLine> {
+    fn build_chunk(
+        &self,
+        window: &Window,
+        palette: &Palette,
+        text: &str,
+        ascii: bool,
+        chunk: usize,
+        spans: &[TokenSpan],
+    ) -> Option<ShapedLine> {
         let (start, end) = if ascii {
             (chunk * CHUNK, ((chunk + 1) * CHUNK).min(text.len()))
         } else {
@@ -974,7 +1107,14 @@ impl DiffView {
             }
             match runs.last_mut() {
                 Some(last) if last.color == color => last.len += len,
-                _ => runs.push(TextRun { len, font: font.clone(), color, background_color: None, underline: None, strikethrough: None }),
+                _ => runs.push(TextRun {
+                    len,
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }),
             }
         };
         let mut position = start;
@@ -1001,7 +1141,13 @@ impl DiffView {
         Some(window.text_system().shape_line(shown, px(CODE_SIZE), &runs, Some(px(self.cw))))
     }
 
-    fn paint_vertical_bar(&mut self, window: &mut Window, palette: &Palette, doc: &Arc<Document>, origin: Point<Pixels>) {
+    fn paint_vertical_bar(
+        &mut self,
+        window: &mut Window,
+        palette: &Palette,
+        doc: &Arc<Document>,
+        origin: Point<Pixels>,
+    ) {
         // Transparent track: a thin neutral thumb, with the overview ruler's change marks in a 4 px lane beside it.
         let track = self.vertical_track();
         let lane = track.x + track.w - RULER_WIDTH;
@@ -1012,7 +1158,8 @@ impl DiffView {
                 2 => palette.diff_removed_mark.opacity(RULER_OPACITY),
                 _ => palette.line_strong,
             };
-            let rect = Bounds::new(point(origin.x + px(lane), origin.y + px(track.y + y)), size(px(RULER_WIDTH), px(height)));
+            let rect =
+                Bounds::new(point(origin.x + px(lane), origin.y + px(track.y + y)), size(px(RULER_WIDTH), px(height)));
             window.paint_quad(fill(rect, color));
         }
         let (thumb_top, thumb_h) = self.vertical_thumb(&track);
@@ -1022,7 +1169,14 @@ impl DiffView {
             let left = if active { track.x } else { track.x + 1.0 };
             let rect = Bounds::new(point(origin.x + px(left), origin.y + px(thumb_top)), size(px(width), px(thumb_h)));
             let color = if active { palette.scroll_thumb_hover } else { palette.scroll_thumb };
-            window.paint_quad(quad(rect, px(width / 2.0), color, 0.0, Hsla::transparent_black(), BorderStyle::default()));
+            window.paint_quad(quad(
+                rect,
+                px(width / 2.0),
+                color,
+                0.0,
+                Hsla::transparent_black(),
+                BorderStyle::default(),
+            ));
         }
     }
 
@@ -1047,9 +1201,10 @@ impl DiffView {
         let rows = doc.row_count(self.layout);
         let key = (track_h as u32, rows, self.doc_id, self.layout);
         if let Some(ruler) = &self.ruler
-            && ruler.key == key {
-                return ruler.marks.clone();
-            }
+            && ruler.key == key
+        {
+            return ruler.marks.clone();
+        }
         let mut list = Vec::new();
         let pixels = track_h as usize;
         if rows > 0 && pixels > 0 {
@@ -1107,7 +1262,10 @@ impl DiffView {
         window.on_mouse_event({
             let view = view.clone();
             move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left || !bounds.contains(&event.position) {
+                if phase != DispatchPhase::Bubble
+                    || event.button != MouseButton::Left
+                    || !bounds.contains(&event.position)
+                {
                     return;
                 }
                 let local = event.position - bounds.origin;

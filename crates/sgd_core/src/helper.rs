@@ -18,7 +18,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PER_KIND: usize = 2;
 const IDLE_LIFETIME: Duration = Duration::from_secs(30);
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
-pub(crate) const DIFF_TREE_ARGUMENTS: [&str; 8] = ["diff-tree", "--stdin", "-r", "-z", "-M", "-l500", "--root", "--always"];
+pub(crate) const DIFF_TREE_ARGUMENTS: [&str; 8] =
+    ["diff-tree", "--stdin", "-r", "-z", "-M", "-l500", "--root", "--always"];
 
 /// A helper could not answer (not started, died, timed out, protocol error). The caller uses another route.
 #[derive(Debug)]
@@ -72,7 +73,17 @@ impl DiffTreeHelper {
                 }
             }
         });
-        Some(DiffTreeHelper { child, input: Some(input), output, buffer: Vec::new(), start: 0, stamp, last_use: Instant::now(), sequence: 0, broken: false })
+        Some(DiffTreeHelper {
+            child,
+            input: Some(input),
+            output,
+            buffer: Vec::new(),
+            start: 0,
+            stamp,
+            last_use: Instant::now(),
+            sequence: 0,
+            broken: false,
+        })
     }
 
     fn is_usable(&mut self) -> bool {
@@ -260,7 +271,12 @@ fn stamp(git: &Git, location: &RepositoryLocation) -> String {
 impl HelperPool {
     pub fn new() -> Self {
         HelperPool {
-            shared: std::sync::Arc::new(Shared { state: Mutex::new(State::default()), capacity: Condvar::new(), wake: Condvar::new(), started: Default::default() }),
+            shared: std::sync::Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                capacity: Condvar::new(),
+                wake: Condvar::new(),
+                started: Default::default(),
+            }),
         }
     }
 
@@ -277,7 +293,12 @@ impl HelperPool {
 
     /// Runs `use_helper` on a helper, starting one if needed. None when no helper could answer (the caller then uses a
     /// new Git process).
-    pub fn try_use<R>(&self, git: &Git, location: &RepositoryLocation, use_helper: impl Fn(&mut DiffTreeHelper) -> Answer<R>) -> Option<R> {
+    pub fn try_use<R>(
+        &self,
+        git: &Git,
+        location: &RepositoryLocation,
+        use_helper: impl Fn(&mut DiffTreeHelper) -> Answer<R>,
+    ) -> Option<R> {
         let slot_key = key(location);
         let stamp = stamp(git, location);
         let mut found: Option<DiffTreeHelper> = None;
@@ -287,7 +308,10 @@ impl HelperPool {
             if state.disposed {
                 return None;
             }
-            let slot = state.slots.entry(slot_key.clone()).or_insert_with(|| Slot { common: common(location), ..Default::default() });
+            let slot = state
+                .slots
+                .entry(slot_key.clone())
+                .or_insert_with(|| Slot { common: common(location), ..Default::default() });
             if slot.failed_at.is_some_and(|at| at.elapsed() < RETRY_AFTER_FAILURE) {
                 return None;
             }

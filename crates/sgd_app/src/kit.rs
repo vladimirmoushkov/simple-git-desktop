@@ -2,9 +2,8 @@
 //! elements that trim by themselves (a middle-trimmed name and a file path with a muted folder).
 
 use gpui::{
-    AnyView, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Render, ShapedLine, SharedString, Size, Stateful, Style, Svg, TextRun, Window, div, point, prelude::*,
-    px, svg,
+    AnyView, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels,
+    Render, ShapedLine, SharedString, Size, Stateful, Style, Svg, TextRun, Window, div, point, prelude::*, px, svg,
 };
 
 use crate::assets::UI_FONT;
@@ -215,7 +214,15 @@ fn shape(window: &Window, text: &str, font_size: Pixels, font: &gpui::Font, colo
 }
 
 /// `text` cut in the middle ("long-na…me.rs") so that it fits `width`.
-fn middle_trim(window: &Window, text: &str, width: Pixels, font_size: Pixels, font: &gpui::Font, color: Hsla, start: bool) -> ShapedLine {
+fn middle_trim(
+    window: &Window,
+    text: &str,
+    width: Pixels,
+    font_size: Pixels,
+    font: &gpui::Font,
+    color: Hsla,
+    start: bool,
+) -> ShapedLine {
     let full = shape(window, text, font_size, font, color);
     if full.width <= width {
         return full;
@@ -319,7 +326,16 @@ impl Element for MiddleText {
         (id, ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
 
     fn paint(
         &mut self,
@@ -332,7 +348,8 @@ impl Element for MiddleText {
         cx: &mut App,
     ) {
         let font = self.font();
-        let line = middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.start);
+        let line =
+            middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.start);
         let line_height = px((self.font_size * 1.3).round());
         let _ = line.paint(bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
     }
@@ -379,7 +396,16 @@ impl Element for PathText {
         (window.request_layout(style, [], cx), ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut Window, _: &mut App) {}
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
 
     fn paint(
         &mut self,

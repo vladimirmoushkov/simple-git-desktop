@@ -23,8 +23,8 @@ use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
 use sgd_model::{Document, Status};
 use ui::Tooltip;
 
-use self::view::{DiffEvent, DiffView};
 pub use self::view::ViewProbe;
+use self::view::{DiffEvent, DiffView};
 use crate::palette::Palette;
 
 pub use sgd_model::Layout;
@@ -200,7 +200,8 @@ impl ComparisonPane {
             return None;
         }
         let (doc, _) = self.document.as_ref()?;
-        (doc.status() == Status::Complete && doc.notice().is_none() && doc.row_count(self.layout) > 0).then(|| doc.row_count(self.layout))
+        (doc.status() == Status::Complete && doc.notice().is_none() && doc.row_count(self.layout) > 0)
+            .then(|| doc.row_count(self.layout))
     }
 
     /// Shows the diff for `request`. Reads run in the background; the latest call wins.
@@ -272,15 +273,17 @@ impl ComparisonPane {
 
         // Returning to an unchanged commit comparison reuses it without reading or redrawing.
         if let Some((_, shown)) = &self.document
-            && shown == &request && request.kind == DiffKind::Commit {
-                self.loading = false;
-                self.show_loading = false;
-                self.task = None;
-                let rows = self.document.as_ref().map_or(0, |(doc, _)| doc.row_count(self.layout));
-                self.pending_shown = Some((request, rows));
-                cx.notify();
-                return;
-            }
+            && shown == &request
+            && request.kind == DiffKind::Commit
+        {
+            self.loading = false;
+            self.show_loading = false;
+            self.task = None;
+            let rows = self.document.as_ref().map_or(0, |(doc, _)| doc.row_count(self.layout));
+            self.pending_shown = Some((request, rows));
+            cx.notify();
+            return;
+        }
 
         self.loading = true;
         self.show_loading = false;
@@ -311,7 +314,13 @@ impl ComparisonPane {
         cx.notify();
     }
 
-    fn finish(&mut self, generation: u64, request: DiffRequest, result: anyhow::Result<load::Loaded>, cx: &mut Context<Self>) {
+    fn finish(
+        &mut self,
+        generation: u64,
+        request: DiffRequest,
+        result: anyhow::Result<load::Loaded>,
+        cx: &mut Context<Self>,
+    ) {
         if generation != self.generation {
             return;
         }
@@ -337,14 +346,20 @@ impl ComparisonPane {
                     cx.notify();
                     return;
                 }
-                self.timings = Timings { read_ms: loaded.read_ms, build_ms: doc.build_ms, from_cache: loaded.from_cache, rows: doc.row_count(self.layout) };
+                self.timings = Timings {
+                    read_ms: loaded.read_ms,
+                    build_ms: doc.build_ms,
+                    from_cache: loaded.from_cache,
+                    rows: doc.row_count(self.layout),
+                };
                 if doc.status() == Status::Failed {
                     let message = doc.error.clone().unwrap_or_default();
                     self.error = Some(message.clone());
                     cx.emit(ComparisonEvent::Failed { request: request.clone(), message });
                 }
                 let same_file = self.document.as_ref().is_some_and(|(_, shown)| same_file(shown, &request));
-                let has_rows = doc.status() == Status::Complete && doc.row_count(self.layout) > 0 && doc.notice().is_none();
+                let has_rows =
+                    doc.status() == Status::Complete && doc.row_count(self.layout) > 0 && doc.notice().is_none();
                 self.document = Some((doc.clone(), request.clone()));
                 if has_rows {
                     self.diff.update(cx, |diff, cx| diff.set_document(Some(doc.clone()), same_file, cx));
@@ -425,16 +440,27 @@ impl ComparisonPane {
         }
         match doc.status() {
             Status::TooLarge => Body::Message(
-                format!("This comparison is too large to show here (more than {} lines).", group(sgd_model::MAX_SOURCE_ROWS as u32)),
+                format!(
+                    "This comparison is too large to show here (more than {} lines).",
+                    group(sgd_model::MAX_SOURCE_ROWS as u32)
+                ),
                 None,
             ),
-            Status::Failed => Body::Message(format!("Unable to load this comparison. {}", summarize(doc.error.as_deref().unwrap_or(""))), Some("Try again")),
+            Status::Failed => Body::Message(
+                format!("Unable to load this comparison. {}", summarize(doc.error.as_deref().unwrap_or(""))),
+                Some("Try again"),
+            ),
             Status::Complete => {
                 if let Some(notice) = doc.notice() {
                     Body::Message(notice, None)
                 } else if doc.row_count(self.layout) == 0 {
                     Body::Message(
-                        if request.ignore_whitespace { "No changes with whitespace ignored" } else { "No textual changes" }.into(),
+                        if request.ignore_whitespace {
+                            "No changes with whitespace ignored"
+                        } else {
+                            "No textual changes"
+                        }
+                        .into(),
                         None,
                     )
                 } else {
@@ -500,9 +526,16 @@ impl Render for ComparisonPane {
 
         let header = self.render_header(&palette, cx);
         let content = match body {
-            Body::Rows => div().flex_1().min_h_0().relative().child(self.diff.clone()).children(marker).into_any_element(),
+            Body::Rows => {
+                div().flex_1().min_h_0().relative().child(self.diff.clone()).children(marker).into_any_element()
+            }
             Body::Message(text, action) => {
-                let mut column = div().flex().flex_col().items_center().gap(px(10.0)).child(div().text_size(px(13.0)).text_color(palette.text_muted).child(text));
+                let mut column = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().text_size(px(13.0)).text_color(palette.text_muted).child(text));
                 if let Some(label) = action {
                     column = column.child(
                         div()
@@ -522,7 +555,15 @@ impl Render for ComparisonPane {
                             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.load(cx))),
                     );
                 }
-                div().flex_1().min_h_0().flex().items_center().justify_center().child(column).children(marker).into_any_element()
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(column)
+                    .children(marker)
+                    .into_any_element()
             }
         };
 
@@ -542,7 +583,11 @@ impl ComparisonPane {
     fn render_header(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let palette = *palette;
         let request = self.request.clone();
-        let document = self.document.as_ref().filter(|(_, shown)| Some(shown) == request.as_ref() || request.is_none()).map(|(doc, _)| doc.clone());
+        let document = self
+            .document
+            .as_ref()
+            .filter(|(_, shown)| Some(shown) == request.as_ref() || request.is_none())
+            .map(|(doc, _)| doc.clone());
         let counted = document.as_ref().filter(|doc| doc.status() != Status::TooLarge);
 
         let mut left = div().flex().items_center().min_w_0().overflow_hidden().gap(px(0.0));
@@ -551,19 +596,56 @@ impl ComparisonPane {
             let title: String = match &request.old_path {
                 Some(old) if old != &request.path => {
                     let (old_name, old_directory) = split_path(old);
-                    if old_directory == directory { format!("{old_name} → {name}") } else { format!("{old} → {name}") }
+                    if old_directory == directory {
+                        format!("{old_name} → {name}")
+                    } else {
+                        format!("{old} → {name}")
+                    }
                 }
                 _ => name.to_string(),
             };
             left = left
-                .child(div().min_w(px(40.0)).overflow_hidden().whitespace_nowrap().font_weight(gpui::FontWeight::SEMIBOLD).text_size(px(13.0)).child(title))
-                .child(div().min_w(px(40.0)).overflow_hidden().whitespace_nowrap().ml(px(8.0)).text_size(px(13.0)).text_color(palette.text_muted).child(directory.to_string()));
+                .child(
+                    div()
+                        .min_w(px(40.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(13.0))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .min_w(px(40.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .ml(px(8.0))
+                        .text_size(px(13.0))
+                        .text_color(palette.text_muted)
+                        .child(directory.to_string()),
+                );
             if let Some(doc) = counted {
                 if doc.additions > 0 {
-                    left = left.child(div().flex_none().ml(px(14.0)).font_family("JetBrains Mono").text_size(px(12.0)).text_color(palette.diff_added_mark).child(format!("+{}", group(doc.additions))));
+                    left = left.child(
+                        div()
+                            .flex_none()
+                            .ml(px(14.0))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(12.0))
+                            .text_color(palette.diff_added_mark)
+                            .child(format!("+{}", group(doc.additions))),
+                    );
                 }
                 if doc.removals > 0 {
-                    left = left.child(div().flex_none().ml(px(6.0)).font_family("JetBrains Mono").text_size(px(12.0)).text_color(palette.diff_removed_mark).child(format!("−{}", group(doc.removals))));
+                    left = left.child(
+                        div()
+                            .flex_none()
+                            .ml(px(6.0))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(12.0))
+                            .text_color(palette.diff_removed_mark)
+                            .child(format!("−{}", group(doc.removals))),
+                    );
                 }
                 if let Some(state) = doc.state_label() {
                     left = left.child(
@@ -659,24 +741,39 @@ impl ComparisonPane {
                     .p(px(2.0))
                     .rounded(px(6.0))
                     .bg(palette.panel_alt_bg)
-                    .child(segment("unified", icons::UNIFIED, Layout::Unified, "Unified: one column, removed lines above added lines"))
-                    .child(segment("split", icons::SPLIT, Layout::Split, "Side by side: before on the left, after on the right"))
+                    .child(segment(
+                        "unified",
+                        icons::UNIFIED,
+                        Layout::Unified,
+                        "Unified: one column, removed lines above added lines",
+                    ))
+                    .child(segment(
+                        "split",
+                        icons::SPLIT,
+                        Layout::Split,
+                        "Side by side: before on the left, after on the right",
+                    ))
                     .child(segment("stacked", icons::STACKED, Layout::Stacked, "Stacked: before above, after below")),
             )
-            .child(toggle("whitespace", icons::WHITESPACE, self.ignore_whitespace, "Ignore whitespace changes").on_click(cx.listener(
-                |this, _: &ClickEvent, _window, cx| {
-                    this.ignore_whitespace = !this.ignore_whitespace;
-                    this.load(cx);
-                },
-            )))
-            .child(toggle("fullcontext", icons::FULL_CONTEXT, self.full_context, "Show the whole file").on_click(cx.listener(
-                |this, _: &ClickEvent, _window, cx| {
+            .child(
+                toggle("whitespace", icons::WHITESPACE, self.ignore_whitespace, "Ignore whitespace changes").on_click(
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.ignore_whitespace = !this.ignore_whitespace;
+                        this.load(cx);
+                    }),
+                ),
+            )
+            .child(toggle("fullcontext", icons::FULL_CONTEXT, self.full_context, "Show the whole file").on_click(
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.full_context = !this.full_context;
                     this.load(cx);
-                },
-            )))
+                }),
+            ))
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(6.0)).bg(palette.line))
-            .child(button("previous", icons::ARROW_UP, can_previous, "Previous change").on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.previous_change(cx))))
+            .child(
+                button("previous", icons::ARROW_UP, can_previous, "Previous change")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.previous_change(cx))),
+            )
             .child(
                 div()
                     .min_w(px(36.0))
@@ -687,7 +784,12 @@ impl ComparisonPane {
                     .text_color(palette.text_muted)
                     .child(SharedString::from(position)),
             )
-            .child(button("next", icons::ARROW_DOWN, can_next, "Next change").relative().child(crate::kit::probe("diff:next")).on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.next_change(cx))))
+            .child(
+                button("next", icons::ARROW_DOWN, can_next, "Next change")
+                    .relative()
+                    .child(crate::kit::probe("diff:next"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.next_change(cx))),
+            )
             .child(button("more", icons::MORE, true, "More actions for this file"));
 
         div()

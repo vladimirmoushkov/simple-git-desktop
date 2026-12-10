@@ -1,0 +1,218 @@
+//! Test harness for sgd_core's integration tests. Port of `tests/SimpleGit.Core.Tests/Sandbox.cs`
+//! (`TestEnvironment` and `Sandbox`).
+//!
+//! Each file in `tests/` is its own test binary; use this module with `mod common;` and start every test with
+//! `common::git()` or `Sandbox::new(..)`, which set up the environment first.
+#![allow(dead_code)]
+
+use sgd_core::Git;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Environment {
+    root: PathBuf,
+    git: PathBuf,
+}
+
+/// C#: `TestEnvironment.Initialize` (a module initializer). HOME and XDG_CONFIG_HOME point into a private temporary
+/// folder before Git or libgit2 is first used, so the user's global configuration never takes part. System
+/// configuration is left as installed: the in-process routes must match Git under the configuration users have.
+///
+/// This is the only place a test may change the process environment (docs/RUST.md, "Tests"). It runs once, before
+/// any test of the binary starts Git: every test enters through `git()` or `Sandbox::new`, which wait for it.
+fn environment() -> &'static Environment {
+    static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
+    ENVIRONMENT.get_or_init(|| {
+        let temp = std::env::temp_dir();
+        remove_stale_roots(&temp);
+        let root = temp.join(format!("simplegit-core-tests-{}", std::process::id()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".config").join("git")).expect("create the test home");
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[user]\n\tname = Core Tests\n\temail = core-tests@example.invalid\n[init]\n\tdefaultBranch = main\n\
+             [advice]\n\tdetachedHead = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
+        )
+        .expect("write the test .gitconfig");
+        // SAFETY: runs once, before any test of this binary reads the environment or starts Git (see above).
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::set_var("GIT_TERMINAL_PROMPT", "0");
+        }
+        let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
+            Some(chosen) => PathBuf::from(chosen),
+            None => Git::find().expect("Git is required for these tests.").executable.as_ref().clone(),
+        };
+        Environment { root, git }
+    })
+}
+
+/// Test runs that ended without cleaning up (a crash, a debugger stop) leave their root; remove the ones older than
+/// a day, so concurrent runs are never touched.
+fn remove_stale_roots(temp: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("simplegit-core-tests-") {
+            continue;
+        }
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|age| age.as_secs() > 24 * 3600) {
+            try_delete(&entry.path());
+        }
+    }
+}
+
+/// The Git executable the tests use (`SIMPLE_GIT_DESKTOP_TEST_GIT`, or the one `Git::find` finds).
+pub fn git_executable() -> PathBuf {
+    environment().git.clone()
+}
+
+/// A Core instance for the test's Git (C#: `TestEnvironment.CoreAsync`). Each call gives a new instance with its own
+/// caches and helpers, like `new GitRepository(..)`.
+pub fn git() -> Git {
+    Git::with_executable(environment().git.clone())
+}
+
+/// A temporary folder for one test, deleted when dropped (C#: `Sandbox`).
+pub struct Sandbox {
+    pub root: PathBuf,
+}
+
+impl Sandbox {
+    /// `name` is the test's name (C# takes it from `[CallerMemberName]`); a counter keeps folders apart.
+    pub fn new(name: &str) -> Sandbox {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let root = environment().root.join(format!("{name}-{}", COUNTER.fetch_add(1, Ordering::Relaxed) + 1));
+        std::fs::create_dir_all(&root).expect("create the sandbox");
+        Sandbox { root }
+    }
+
+    pub fn path(&self, parts: &[&str]) -> PathBuf {
+        parts.iter().fold(self.root.clone(), |path, part| path.join(part))
+    }
+
+    /// Creates a repository with deterministic settings and returns its checkout path (`autocrlf` false).
+    pub fn init(&self, name: &str) -> PathBuf {
+        self.init_with(name, false)
+    }
+
+    pub fn init_with(&self, name: &str, autocrlf: bool) -> PathBuf {
+        let path = self.path(&[name]);
+        std::fs::create_dir_all(&path).expect("create the repository folder");
+        run(&path, &["init", "--quiet", "--initial-branch=main"]);
+        run(&path, &["config", "core.autocrlf", if autocrlf { "true" } else { "false" }]);
+        run(&path, &["config", "core.safecrlf", "false"]);
+        path
+    }
+
+    pub fn write(&self, directory: &Path, relative: &str, content: &str) -> PathBuf {
+        self.write_bytes(directory, relative, content.as_bytes())
+    }
+
+    pub fn write_bytes(&self, directory: &Path, relative: &str, content: &[u8]) -> PathBuf {
+        let full = directory.join(relative);
+        std::fs::create_dir_all(full.parent().expect("a file has a folder")).expect("create the folder");
+        std::fs::write(&full, content).expect("write the file");
+        full
+    }
+
+    /// `git add -A` and a commit (empty allowed); returns the new commit's id.
+    pub fn commit(&self, directory: &Path, message: &str) -> String {
+        run(directory, &["add", "-A"]);
+        run(directory, &["commit", "--quiet", "--allow-empty", "-m", message]);
+        run(directory, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        try_delete(&self.root);
+    }
+}
+
+/// Runs the test's Git in `directory` and returns its output; panics with Git's error when it fails.
+pub fn run(directory: &Path, args: &[&str]) -> String {
+    run_process(directory, None, &[], args)
+}
+
+/// As `run`, with variables (such as a fixed `GIT_COMMITTER_DATE`) for this one Git process. Never set them on the
+/// test process: tests run in parallel, and every Git process another test starts would inherit them.
+pub fn run_with(environment: &[(&str, &str)], directory: &Path, args: &[&str]) -> String {
+    run_process(directory, None, environment, args)
+}
+
+pub fn run_input(directory: &Path, input: &str, args: &[&str]) -> String {
+    run_process(directory, Some(input), &[], args)
+}
+
+fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)], args: &[&str]) -> String {
+    use std::io::Write;
+    let mut command = Command::new(&environment().git);
+    command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
+    for (name, value) in variables {
+        command.env(name, value);
+    }
+    command
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().expect("start git");
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(input.as_bytes()).expect("write to git");
+    }
+    let output = child.wait_with_output().expect("wait for git");
+    if !output.status.success() {
+        panic!(
+            "git {} failed ({:?}): {}",
+            args.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    String::from_utf8(output.stdout).expect("git's output is UTF-8")
+}
+
+/// Deletes a folder, clearing read-only attributes first (Git's object files are read-only on Windows); retries
+/// while another process (an antivirus scan, a helper that is closing) holds a file.
+pub fn try_delete(path: &Path) {
+    for _ in 0..5 {
+        if !path.exists() {
+            return;
+        }
+        clear_read_only(path);
+        if std::fs::remove_dir_all(path).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn clear_read_only(path: &Path) {
+    let Ok(entries) = std::fs::read_dir(path) else { return };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            clear_read_only(&entry.path());
+        } else if let Ok(metadata) = entry.metadata() {
+            let mut permissions = metadata.permissions();
+            if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(entry.path(), permissions);
+            }
+        }
+    }
+}

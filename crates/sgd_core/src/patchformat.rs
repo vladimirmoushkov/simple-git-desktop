@@ -217,7 +217,10 @@ impl AbbreviationCache {
 fn inspect(common_directory: &Path) -> AbbreviationInfo {
     let objects = common_directory.join("objects");
     let pack = objects.join("pack");
-    if objects.join("info").join("alternates").exists() || pack.join("multi-pack-index").exists() || pack.join("multi-pack-index.d").exists() {
+    if objects.join("info").join("alternates").exists()
+        || pack.join("multi-pack-index").exists()
+        || pack.join("multi-pack-index.d").exists()
+    {
         return None;
     }
     let mut count: i64 = 0;

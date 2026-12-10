@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use gpui::{
     App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, Render, SharedString,
-    Subscription, Task, Window, div, prelude::*, px,
+    Subscription, Task, Window, canvas, div, prelude::*, px,
 };
 use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
 use sgd_model::{Document, Status};
@@ -412,36 +412,32 @@ impl Render for ComparisonPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
         let body = self.body(cx);
-        if !matches!(body, Body::Rows) {
-            if let Some((request, rows)) = self.pending_shown.take() {
-                let entity = cx.entity();
-                cx.defer(move |cx| {
-                    entity.update(cx, |_, cx| {
-                        cx.emit(ComparisonEvent::Shown { request: request.clone(), rows });
-                        cx.emit(ComparisonEvent::Complete { request });
-                    })
-                });
-            }
-        } else if self.pending_shown.is_some() {
-            // A reused commit comparison: the rows are already on screen.
-            if let Some((request, rows)) = self.pending_shown.take() {
-                let entity = cx.entity();
-                let colours_pending = self.syntax_busy;
-                cx.defer(move |cx| {
-                    entity.update(cx, |_, cx| {
-                        cx.emit(ComparisonEvent::Shown { request: request.clone(), rows });
-                        if !colours_pending {
-                            cx.emit(ComparisonEvent::Complete { request });
-                        }
-                    })
-                });
-            }
-        }
+        // `Shown` for notices (and for a reused comparison whose rows are already on screen) is signalled from a
+        // marker element's paint, so that it fires after the frame that shows it, as for rows.
+        let colours_pending = self.syntax_busy;
+        let marker = self.pending_shown.take().map(|(request, rows)| {
+            let entity = cx.entity();
+            canvas(
+                |_, _, _| (),
+                move |_, _, _, cx| {
+                    cx.defer(move |cx| {
+                        entity.update(cx, |_, cx| {
+                            cx.emit(ComparisonEvent::Shown { request: request.clone(), rows });
+                            if !colours_pending {
+                                cx.emit(ComparisonEvent::Complete { request });
+                            }
+                        })
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         let _ = window;
 
         let header = self.render_header(&palette, cx);
         let content = match body {
-            Body::Rows => div().flex_1().min_h_0().relative().child(self.diff.clone()).into_any_element(),
+            Body::Rows => div().flex_1().min_h_0().relative().child(self.diff.clone()).children(marker).into_any_element(),
             Body::Message(text, action) => {
                 let mut column = div().flex().flex_col().items_center().gap(px(10.0)).child(div().text_size(px(13.0)).text_color(palette.text_muted).child(text));
                 if let Some(label) = action {
@@ -463,7 +459,7 @@ impl Render for ComparisonPane {
                             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.load(cx))),
                     );
                 }
-                div().flex_1().min_h_0().flex().items_center().justify_center().child(column).into_any_element()
+                div().flex_1().min_h_0().flex().items_center().justify_center().child(column).children(marker).into_any_element()
             }
         };
 

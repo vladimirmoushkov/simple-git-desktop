@@ -228,8 +228,22 @@ mod os {
         }
     }
 
+    /// Ends the Git process this library started. Its start time is checked like any member's; when it could not be
+    /// read at start (`started` 0), the process is ended by ID all the same: it is our own child, whose handle the
+    /// runner still holds, so Windows cannot have given its ID to another process.
     pub fn kill(member: Member) {
-        kill_verified(member);
+        if member.started != 0 {
+            kill_verified(member);
+            return;
+        }
+        // SAFETY: the handle is closed before returning.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, member.id);
+            if !handle.is_null() {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
     }
 
     /// Windows has no process groups here: the descendant listing does the work.

@@ -1,6 +1,15 @@
 //! Simple Git Desktop on GPUI: proof of concept (read-only).
 
 pub mod app;
+pub mod assets;
 pub mod bench;
 pub mod comparison;
+pub mod format;
+pub mod items;
+pub mod kit;
 pub mod palette;
+pub mod selector;
+pub mod sidebar;
+pub mod text_input;
+pub mod title_bar;
+pub mod workspace;

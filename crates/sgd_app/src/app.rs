@@ -1,67 +1,71 @@
-//! Application start: Zed `ui` set-up and the main window.
+//! Application start: assets and fonts, colours, the main window.
+//!
+//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
 
-use gpui::{App, Bounds, Font, Pixels, WindowBounds, WindowOptions, font, px, size};
+use std::path::PathBuf;
+
+use gpui::{App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowAppearance, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
-use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
-use ui::prelude::*;
 
+use crate::assets::{self, Assets};
 use crate::palette::Palette;
+use crate::workspace::Workspace;
 
-/// Fonts and sizes for Zed's `ui` components (its typography asks the theme for them).
-struct AppFonts {
-    ui: Font,
-    buffer: Font,
-}
+const MIN_SIZE: (f32, f32) = (1040., 608.);
 
-impl ThemeSettingsProvider for AppFonts {
-    fn ui_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
-        &self.ui
-    }
-    fn buffer_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
-        &self.buffer
-    }
-    fn ui_font_size(&self, _cx: &App) -> Pixels {
-        px(13.)
-    }
-    fn buffer_font_size(&self, _cx: &App) -> Pixels {
-        px(12.)
-    }
-    fn ui_density(&self, _cx: &App) -> UiDensity {
-        UiDensity::Default
+fn palette_for(cx: &App) -> Palette {
+    match std::env::var("SGD_THEME").ok().as_deref() {
+        Some("dark") => Palette::dark(),
+        Some("light") => Palette::light(),
+        _ => match cx.window_appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Palette::dark(),
+            _ => Palette::light(),
+        },
     }
 }
 
-struct Shell {
-    traced: std::rc::Rc<std::cell::Cell<bool>>,
+fn window_size() -> (f32, f32) {
+    std::env::var("SGD_WINDOW")
+        .ok()
+        .and_then(|value| {
+            let (w, h) = value.split_once(['x', 'X'])?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .unwrap_or((1270., 810.))
 }
 
-impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::bench::first_frame(window, cx, self.traced.clone());
-        v_flex()
-            .size_full()
-            .bg(Palette::get(cx).surface_bg)
-            .p_4()
-            .gap_2()
-            .child(Label::new("Simple Git Desktop (GPUI)"))
-            .child(Button::new("hello", "Hello from Zed's ui"))
-    }
-}
-
+/// Starts the app. `repository` is the checkout to open (the first command-line argument).
 pub fn run() {
-    application().run(|cx: &mut App| {
+    let repository = std::env::args_os().nth(1).map(PathBuf::from);
+    application().with_assets(Assets).run(move |cx: &mut App| {
         crate::bench::init(cx);
-        theme::init(LoadThemes::JustBase, cx);
-        cx.set_global(Palette::light());
-        theme::set_theme_settings_provider(
-            Box::new(AppFonts { ui: font("Segoe UI"), buffer: font("Cascadia Mono") }),
-            cx,
-        );
-        let bounds = Bounds::centered(None, size(px(1270.), px(810.)), cx);
-        cx.open_window(
-            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
-            |_, cx| cx.new(|_| Shell { traced: Default::default() }),
-        )
+        assets::register_fonts(cx);
+        cx.set_global(palette_for(cx));
+        crate::text_input::bind_keys(cx);
+        crate::selector::bind_keys(cx);
+        crate::workspace::bind_keys(cx);
+
+        let (width, height) = window_size();
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Simple Git Desktop".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            window
+                .observe_window_appearance(|window, cx| {
+                    cx.set_global(palette_for(cx));
+                    window.refresh();
+                })
+                .detach();
+            cx.new(|cx| Workspace::new(repository, window, cx))
+        })
         .detach_and_log_err(cx);
         cx.activate(true);
     });

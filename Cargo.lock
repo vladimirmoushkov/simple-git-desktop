@@ -4732,6 +4732,7 @@ dependencies = [
  "sgd_trace",
  "theme",
  "ui",
+ "unicode-segmentation",
 ]
 
 [[package]]

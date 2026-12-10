@@ -9,6 +9,7 @@
 //! the open dialog is picked up by `cx.notify()`. An untouched field still shows no error.
 
 use super::DialogModel;
+use crate::platform::FileFilter;
 use gpui::{App, Context, SharedString};
 use std::path::Path;
 use std::rc::Rc;
@@ -327,12 +328,13 @@ pub struct PathField {
     pub mode: PathPickMode,
     pub required: bool,
     validate: Option<Validator>,
-    // TODO(platform): the picker's file filters (C#: `IReadOnlyList<FileFilter>`), once `platform::FileFilter` exists.
+    /// The picker's file types (C#: `Filters`). GPUI's pickers cannot show them yet; they are kept for when they can.
+    pub filters: Vec<FileFilter>,
 }
 
 impl PathField {
     pub fn new(label: impl Into<SharedString>, mode: PathPickMode) -> Self {
-        Self { label: label.into(), text: String::new(), mode, required: false, validate: None }
+        Self { label: label.into(), text: String::new(), mode, required: false, validate: None, filters: Vec::new() }
     }
 
     pub fn text(mut self, text: impl Into<String>) -> Self {
@@ -347,6 +349,11 @@ impl PathField {
 
     pub fn validate(mut self, validate: impl Fn(&str) -> Option<String> + 'static) -> Self {
         self.validate = Some(Rc::new(validate));
+        self
+    }
+
+    pub fn filters(mut self, filters: Vec<FileFilter>) -> Self {
+        self.filters = filters;
         self
     }
 

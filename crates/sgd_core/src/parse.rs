@@ -1,0 +1,337 @@
+//! Parsers for Git's output (ports of the parsing in `GitRepository.cs`, `GitRepository.Diff.cs` and
+//! `GitRepository.Stash.cs`). No process and no libgit2 here.
+
+use crate::model::*;
+use crate::process::{full_path, git_error};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// Appended to a field or line longer than the caller's limit (C#: `GitProcess.ShortenedLineMarker`).
+pub(crate) const SHORTENED_LINE_MARKER: &str = "  [line shortened]";
+
+/// C#: `Lines`: split at `\n` or `\r\n`, empty entries removed.
+pub(crate) fn lines(output: &str) -> Vec<&str> {
+    output.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.is_empty()).collect()
+}
+
+/// Cuts `text` to `limit` characters and marks it (C#: `SplitOutputAsync`'s `FinishSegment`).
+pub(crate) fn limit_field(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}{}", &text[..end], SHORTENED_LINE_MARKER),
+        None => text.to_string(),
+    }
+}
+
+/// C#: `ShortBranch`.
+fn short_branch(branch: Option<&str>) -> Option<String> {
+    branch.map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string())
+}
+
+/// C#: the output of `git worktree list --porcelain -z`.
+pub(crate) fn parse_worktrees(output: &str) -> Vec<Worktree> {
+    let mut worktrees: Vec<Worktree> = Vec::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for field in output.split('\0') {
+        if field.is_empty() {
+            let get = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+            let has = |name: &str| fields.iter().any(|(k, _)| k == name);
+            if let Some(path) = get("worktree") {
+                let is_main = worktrees.is_empty();
+                worktrees.push(Worktree {
+                    path: full_path(path),
+                    head: get("HEAD"),
+                    branch: short_branch(get("branch").as_deref()),
+                    is_main,
+                    is_bare: has("bare"),
+                    is_detached: has("detached"),
+                    is_locked: has("locked"),
+                    lock_reason: get("locked"),
+                    is_prunable: has("prunable"),
+                    prune_reason: get("prunable"),
+                });
+            }
+            fields.clear();
+            continue;
+        }
+        let (key, value) = match field.find(' ') {
+            Some(space) => (field[..space].to_string(), field[space + 1..].to_string()),
+            None => (field.to_string(), String::new()),
+        };
+        // A later field replaces an earlier one of the same name (a dictionary in C#).
+        fields.retain(|(k, _)| *k != key);
+        fields.push((key, value));
+    }
+    worktrees
+}
+
+/// C#: `ListBranchesAsync`'s parsing of `%(refname)%00%(worktreepath)`.
+pub(crate) fn parse_branches(output: &str) -> Vec<BranchReference> {
+    lines(output)
+        .into_iter()
+        .filter_map(|line| {
+            let (name, worktree) = line.split_once('\0')?;
+            let name = name.strip_prefix("refs/heads/")?;
+            Some(BranchReference { name: name.to_string(), worktree_path: if worktree.is_empty() { None } else { Some(full_path(worktree)) } })
+        })
+        .collect()
+}
+
+/// C#: `ParseStatus` for `git status --porcelain=v2 --branch -z`.
+pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<RepositoryStatus> {
+    let mut changes: Vec<Change> = Vec::new();
+    let entries: Vec<&str> = text.split('\0').collect();
+    let (mut head, mut branch, mut upstream) = (None, None, None);
+    let (mut ahead, mut behind) = (0u32, 0u32);
+    let mut index = 0;
+    while index < entries.len() {
+        let entry = entries[index];
+        if let Some(value) = entry.strip_prefix("# branch.oid ") {
+            head = if value == "(initial)" { None } else { Some(value.to_string()) };
+        } else if let Some(value) = entry.strip_prefix("# branch.head ") {
+            branch = if value == "(detached)" { None } else { Some(value.to_string()) };
+        } else if let Some(value) = entry.strip_prefix("# branch.upstream ") {
+            upstream = Some(value.to_string());
+        } else if let Some(value) = entry.strip_prefix("# branch.ab ") {
+            let values: Vec<&str> = value.split(' ').collect();
+            if values.len() == 2 {
+                ahead = values[0].parse::<i64>().unwrap_or(0).unsigned_abs() as u32;
+                behind = values[1].parse::<i64>().unwrap_or(0).unsigned_abs() as u32;
+            }
+        } else if let Some(path) = entry.strip_prefix("? ") {
+            changes.push(Change {
+                path: path.to_string(),
+                old_path: None,
+                index_code: '?',
+                worktree_code: '?',
+                is_untracked: true,
+                is_unmerged: false,
+                is_submodule: false,
+            });
+        } else if matches!(entry.chars().next(), Some('1' | '2' | 'u')) {
+            let kind = entry.chars().next().unwrap();
+            let count = match kind {
+                '1' => 9,
+                '2' => 10,
+                _ => 11,
+            };
+            let fields: Vec<&str> = entry.splitn(count, ' ').collect();
+            if fields.len() != count || fields[1].chars().count() != 2 {
+                return Err(git_error("Git returned an unsupported status record.", -1));
+            }
+            let old_path = if kind == '2' && index + 1 < entries.len() {
+                index += 1;
+                Some(entries[index].to_string())
+            } else {
+                None
+            };
+            let mut codes = fields[1].chars();
+            changes.push(Change {
+                path: fields[fields.len() - 1].to_string(),
+                old_path,
+                index_code: codes.next().unwrap(),
+                worktree_code: codes.next().unwrap(),
+                is_untracked: false,
+                is_unmerged: kind == 'u',
+                is_submodule: fields[2].starts_with('S'),
+            });
+        }
+        index += 1;
+    }
+    Ok(RepositoryStatus { head, branch, upstream, ahead, behind, changes, operation })
+}
+
+/// C#: `Operation`: a merge, rebase, cherry-pick or revert in progress.
+pub(crate) fn operation(git_directory: &Path) -> Option<String> {
+    if git_directory.join("rebase-merge").is_dir() || git_directory.join("rebase-apply").is_dir() {
+        return Some("Rebase or patch application in progress".into());
+    }
+    if git_directory.join("MERGE_HEAD").is_file() {
+        return Some("Merge in progress".into());
+    }
+    if git_directory.join("CHERRY_PICK_HEAD").is_file() {
+        return Some("Cherry-pick in progress".into());
+    }
+    if git_directory.join("REVERT_HEAD").is_file() {
+        return Some("Revert in progress".into());
+    }
+    // A sequence that stopped without CHERRY_PICK_HEAD is still in progress (C#: `SequencerCommand`).
+    let todo = std::fs::read_to_string(git_directory.join("sequencer").join("todo")).ok()?;
+    for line in todo.lines() {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        let command = text.split(' ').next().unwrap_or("");
+        return Some(if matches!(command, "revert" | "r") { "Revert in progress".into() } else { "Cherry-pick in progress".into() });
+    }
+    None
+}
+
+/// The log format of History: `%H%x00%P%x00%an%x00%aI%x00%s`, NUL separated by `-z`.
+pub(crate) fn parse_history(output: &str) -> Vec<Commit> {
+    let fields: Vec<&str> = output.split('\0').collect();
+    fields
+        .chunks_exact(5)
+        .map(|record| Commit {
+            id: limit_field(record[0], 8192),
+            parents: record[1].split(' ').filter(|p| !p.is_empty()).map(str::to_string).collect(),
+            author: limit_field(record[2], 8192),
+            date: limit_field(record[3], 8192),
+            subject: limit_field(record[4], 8192),
+        })
+        .collect()
+}
+
+/// C#: `ListCommitFilesWithProcessAsync`'s parsing of `--name-status -z`.
+pub(crate) fn parse_name_status(output: &str) -> Vec<CommitFile> {
+    let fields: Vec<&str> = output.split('\0').collect();
+    let mut files = Vec::new();
+    let mut index = 0;
+    while index + 1 < fields.len() && !fields[index].is_empty() {
+        let code = fields[index].chars().next().unwrap();
+        index += 1;
+        let first = fields[index];
+        index += 1;
+        if matches!(code, 'R' | 'C') && index < fields.len() {
+            files.push(CommitFile { path: fields[index].to_string(), old_path: Some(first.to_string()), code });
+            index += 1;
+        } else {
+            files.push(CommitFile { path: first.to_string(), old_path: None, code });
+        }
+    }
+    files
+}
+
+/// C#: `ParsePatchAsync` over the lines of a patch.
+pub(crate) fn parse_patch(lines: &[String]) -> Vec<PatchLine> {
+    let (mut old_line, mut new_line) = (0u32, 0u32);
+    let (mut old_remaining, mut new_remaining) = (0u32, 0u32);
+    let mut result = Vec::with_capacity(lines.len());
+    for line in lines {
+        if let Some((old_start, old_count, new_start, new_count)) = hunk_header(line) {
+            old_line = old_start;
+            old_remaining = old_count.unwrap_or(1);
+            new_line = new_start;
+            new_remaining = new_count.unwrap_or(1);
+            result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Hunk, old_line: None, new_line: None });
+        } else if !line.is_empty() && (old_remaining > 0 || new_remaining > 0) {
+            match line.as_bytes()[0] {
+                b'+' => {
+                    new_remaining = new_remaining.saturating_sub(1);
+                    result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Added, old_line: None, new_line: Some(new_line) });
+                    new_line += 1;
+                }
+                b'-' => {
+                    old_remaining = old_remaining.saturating_sub(1);
+                    result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Removed, old_line: Some(old_line), new_line: None });
+                    old_line += 1;
+                }
+                b' ' => {
+                    old_remaining = old_remaining.saturating_sub(1);
+                    new_remaining = new_remaining.saturating_sub(1);
+                    result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Context, old_line: Some(old_line), new_line: Some(new_line) });
+                    old_line += 1;
+                    new_line += 1;
+                }
+                _ => result.push(PatchLine { text: line.clone(), kind: PatchLineKind::Plain, old_line: None, new_line: None }),
+            }
+        } else {
+            let kind = if line.starts_with('\\') { PatchLineKind::Plain } else { PatchLineKind::Header };
+            result.push(PatchLine { text: line.clone(), kind, old_line: None, new_line: None });
+        }
+    }
+    result
+}
+
+/// `^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`
+fn hunk_header(line: &str) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_start, rest) = number(rest)?;
+    let (old_count, rest) = match rest.strip_prefix(',') {
+        Some(after) => {
+            let (count, rest) = number(after)?;
+            (Some(count), rest)
+        }
+        None => (None, rest),
+    };
+    let rest = rest.strip_prefix(" +")?;
+    let (new_start, rest) = number(rest)?;
+    let (new_count, rest) = match rest.strip_prefix(',') {
+        Some(after) => {
+            let (count, rest) = number(after)?;
+            (Some(count), rest)
+        }
+        None => (None, rest),
+    };
+    rest.starts_with(" @@").then_some((old_start, old_count, new_start, new_count))
+}
+
+fn number(text: &str) -> Option<(u32, &str)> {
+    let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    if end == 0 {
+        return None;
+    }
+    // C#: ParseNumber gives 0 for an overflow.
+    Some((text[..end].parse().unwrap_or(0), &text[end..]))
+}
+
+/// Splits patch output as `GitProcess.StreamAsync` does with `'\n'`: lines longer than `limit` characters are cut
+/// and marked; a trailing `\r` is kept (`PatchReadOptions.Complete`); no empty last segment.
+pub(crate) fn split_patch_lines(output: &str, limit: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for segment in output.split('\n') {
+        lines.push(limit_field(segment, limit));
+    }
+    if output.ends_with('\n') || output.is_empty() {
+        lines.pop();
+    }
+    lines
+}
+
+/// C#: `GitRepository.ParseStashSubject`. Returns (branch, message, work in progress).
+pub(crate) fn parse_stash_subject(subject: &str) -> (Option<String>, String, bool) {
+    for (prefix, automatic) in [("WIP on ", true), ("On ", false)] {
+        let Some(rest) = subject.strip_prefix(prefix) else { continue };
+        let Some(colon) = rest.find(": ") else { break };
+        let branch = &rest[..colon];
+        return (if branch == "(no branch)" || branch.is_empty() { None } else { Some(branch.to_string()) }, rest[colon + 2..].to_string(), automatic);
+    }
+    (None, subject.to_string(), false)
+}
+
+/// C#: `ParseStashList` over `%H%x00%gs%x00%cI%x00%P` records.
+pub(crate) fn parse_stash_list(output: &str) -> Vec<StashEntry> {
+    let fields: Vec<&str> = output.split('\0').collect();
+    let mut stashes = Vec::new();
+    let mut index = 0;
+    while index + 3 < fields.len() {
+        let id = fields[index].trim_matches(['\n', '\r']);
+        if id.is_empty() {
+            break;
+        }
+        let subject = fields[index + 1];
+        let date = fields[index + 2].to_string();
+        let parents = fields[index + 3].split(' ').filter(|p| !p.is_empty()).count();
+        index += 4;
+        if parents < 2 {
+            continue; // not a stash commit
+        }
+        let (branch, message, _) = parse_stash_subject(subject);
+        stashes.push(StashEntry { index: stashes.len(), id: id.to_string(), message, branch, date });
+    }
+    stashes
+}
+
+/// C#: a full 40 or 64 hex digit object ID (`EnsureObjectId`).
+pub(crate) fn is_object_id(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn ensure_object_id(value: &str) -> Result<()> {
+    if is_object_id(value) { Ok(()) } else { Err(anyhow::anyhow!("A full Git object ID is required.")) }
+}
+
+/// `git rev-parse` output paths: `Path.GetFullPath` of each value.
+pub(crate) fn path_of(value: &str) -> PathBuf {
+    full_path(value)
+}

@@ -12,6 +12,7 @@
 mod cancel;
 mod conflicts;
 mod helper;
+mod history_search;
 mod index;
 mod inventory;
 pub mod layout;

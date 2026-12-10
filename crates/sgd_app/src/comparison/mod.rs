@@ -291,6 +291,9 @@ impl ComparisonPane {
                 self.document = Some((doc.clone(), request.clone()));
                 if has_rows {
                     self.diff.update(cx, |diff, cx| diff.set_document(Some(doc.clone()), same_file, cx));
+                    if let Some(tokens) = loaded.tokens {
+                        self.diff.update(cx, |diff, cx| diff.set_tokens(&doc, tokens, cx));
+                    }
                     self.diff.update(cx, |diff, cx| diff.set_layout(self.layout, cx));
                     self.start_syntax(doc, request, cx);
                 } else {
@@ -321,8 +324,13 @@ impl ComparisonPane {
             let parsed = doc.clone();
             let tokens = cx
                 .background_spawn(async move {
-                    let old = if request.kind == DiffKind::Untracked { None } else { git.side_text(&location, &request, false).ok().flatten() };
-                    let new = git.side_text(&location, &request, true).ok().flatten();
+                    // Both sides at once, as the C# app reads them.
+                    let (old, new) = std::thread::scope(|scope| {
+                        let old = (request.kind != DiffKind::Untracked)
+                            .then(|| scope.spawn(|| git.side_text(&location, &request, false).ok().flatten()));
+                        let new = git.side_text(&location, &request, true).ok().flatten();
+                        (old.and_then(|h| h.join().ok().flatten()), new)
+                    });
                     syntax::colour(&parsed, &request.path, request.old_path.as_deref(), old.as_deref(), new.as_deref())
                 })
                 .await;

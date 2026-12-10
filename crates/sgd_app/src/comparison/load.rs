@@ -93,6 +93,8 @@ impl Cache {
 /// What a read produced.
 pub struct Loaded {
     pub doc: Arc<Document>,
+    /// Colours from the patch text, for documents up to `syntax::PATCH_COLOUR_ROWS` rows.
+    pub tokens: Option<Arc<super::syntax::Tokens>>,
     pub from_cache: bool,
     pub read_ms: f64,
 }
@@ -106,7 +108,8 @@ pub fn read(git: &Git, location: &RepositoryLocation, request: &DiffRequest, cac
         stamp: (request.kind != DiffKind::Commit).then(|| read_stamp(location, request)),
     };
     if let Some(doc) = cache.lock().unwrap().get(&key) {
-        return Ok(Loaded { doc, from_cache: true, read_ms: started.elapsed().as_secs_f64() * 1000.0 });
+        let tokens = patch_colours(&doc, request);
+        return Ok(Loaded { doc, tokens, from_cache: true, read_ms: started.elapsed().as_secs_f64() * 1000.0 });
     }
     let patch = git.patch(location, request)?;
     let read_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -115,5 +118,13 @@ pub fn read(git: &Git, location: &RepositoryLocation, request: &DiffRequest, cac
     if key.stamp.is_none() || key.stamp.as_ref() == Some(&read_stamp(location, request)) {
         cache.lock().unwrap().set(key, doc.clone());
     }
-    Ok(Loaded { doc, from_cache: false, read_ms })
+    let tokens = patch_colours(&doc, request);
+    Ok(Loaded { doc, tokens, from_cache: false, read_ms })
+}
+
+fn patch_colours(doc: &Document, request: &DiffRequest) -> Option<Arc<super::syntax::Tokens>> {
+    (doc.source_count() <= super::syntax::PATCH_COLOUR_ROWS)
+        .then(|| super::syntax::colour_from_rows(doc, &request.path, request.old_path.as_deref()))
+        .flatten()
+        .map(Arc::new)
 }

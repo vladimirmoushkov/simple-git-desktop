@@ -317,6 +317,43 @@ fn expanded_offsets(raw: &str) -> Option<Vec<u32>> {
     Some(map)
 }
 
+/// Rows up to which the patch-text colours are computed with the read (larger documents wait for the full files).
+pub const PATCH_COLOUR_ROWS: usize = 5000;
+/// Line numbers beyond which a side is not rebuilt from the rows (the blank gaps would cost more than they help).
+const PATCH_COLOUR_LINES: u32 = 200_000;
+
+/// Colours from the patch text alone, shown until the full files arrive (C#: the patch-text colours of
+/// `ComparisonWorkflow` before `LoadSyntaxContext`): each side's lines are rebuilt from the rows at their own line
+/// numbers, the collapsed gaps left blank, and parsed like a file.
+pub fn colour_from_rows(doc: &Document, path: &str, old_path: Option<&str>) -> Option<Tokens> {
+    language_for(path).or_else(|| old_path.and_then(language_for))?;
+    let mut old: Vec<&str> = Vec::new();
+    let mut new: Vec<&str> = Vec::new();
+    fn place<'a>(lines: &mut Vec<&'a str>, number: u32, text: &'a str) {
+        let index = number as usize - 1;
+        if lines.len() <= index {
+            lines.resize(index + 1, "");
+        }
+        lines[index] = text;
+    }
+    for src in 0..doc.source_count() as u32 {
+        let row = doc.row(src);
+        if row.is_note() || row.old_line() > PATCH_COLOUR_LINES || row.new_line() > PATCH_COLOUR_LINES {
+            continue;
+        }
+        if row.old_line() > 0 && row.kind() != RowKind::Added {
+            place(&mut old, row.old_line(), row.text());
+        }
+        if row.new_line() > 0 && row.kind() != RowKind::Removed {
+            place(&mut new, row.new_line(), row.text());
+        }
+    }
+    let (old, new) = (old.join("
+"), new.join("
+"));
+    colour(doc, path, old_path, Some(&old), Some(&new))
+}
+
 /// Colours the rows of `doc`: parses the old and new side texts (None: that side has no text) with the grammar of
 /// `path`. Returns None when there is no grammar or nothing parsed.
 pub fn colour(doc: &Document, path: &str, old_path: Option<&str>, old: Option<&str>, new: Option<&str>) -> Option<Tokens> {

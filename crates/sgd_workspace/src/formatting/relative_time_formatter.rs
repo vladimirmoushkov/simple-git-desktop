@@ -109,8 +109,7 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap()
     }
 
-    // C#: FormattingTests.Relative_uses_the_commit_row_buckets (the comparison with CommitItem.Relative waits for the
-    // row view models).
+    // C#: FormattingTests.Relative_uses_the_commit_row_buckets.
     #[test]
     fn relative_uses_the_commit_row_buckets() {
         let day = 86_400;
@@ -132,6 +131,11 @@ mod tests {
         for (seconds, expected) in cases {
             let value = now() - TimeDelta::seconds(seconds);
             assert_eq!(RelativeTimeFormatter::relative_at(&value, &now()), expected, "{seconds} s");
+            // Identical to the commit row's formatter.
+            assert_eq!(
+                crate::workflow::CommitItem::relative(now() - value),
+                RelativeTimeFormatter::relative_at(&value, &now())
+            );
         }
     }
 

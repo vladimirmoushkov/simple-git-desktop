@@ -191,7 +191,7 @@ impl DiffView {
         }
     }
 
-    /// Whether colours for the current document are still being prepared (`Complete` waits for them).
+    /// Whether colours for the current document are still being prepared.
     pub fn set_colours_pending(&mut self, pending: bool, cx: &mut Context<Self>) {
         if self.colours_pending != pending {
             self.colours_pending = pending;
@@ -659,7 +659,9 @@ impl DiffView {
             let entity = cx.entity();
             cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::FirstRows { rows })));
         }
-        if !self.signalled_complete && !self.colours_pending {
+        // `Complete` as the C# DiffView's `CompleteRendered`: the first frame that draws rows of a complete document;
+        // it does not wait for syntax colours (they refine the rows later, as in the C# app).
+        if !self.signalled_complete {
             self.signalled_complete = true;
             let entity = cx.entity();
             cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::Complete)));

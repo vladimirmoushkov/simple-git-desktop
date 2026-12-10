@@ -34,9 +34,9 @@ pub enum ComparisonEvent {
     /// The first rows of `request` were drawn (or, for a notice such as "Binary file changed", the notice; `rows`
     /// is 0 then).
     Shown { request: DiffRequest, rows: usize },
-    /// The first painted frame where the document is complete and the colours of its rows are applied (or the file
-    /// gets none). When `Shown` lands in the same frame, both are emitted from it, `Shown` first. Notices emit it
-    /// right after their `Shown`.
+    /// The first painted frame that draws rows of the complete document, like the C# DiffView's `CompleteRendered`
+    /// (syntax colours refine the rows later and are not waited for). Documents are built whole here, so it comes
+    /// from the same frame as `Shown`, right after it. Notices emit it right after their `Shown`.
     Complete { request: DiffRequest },
     /// The scroll position of the rows changed (wheel, thumb, keys, layout switch); emitted after the painted frame.
     ViewportChanged,
@@ -414,7 +414,6 @@ impl Render for ComparisonPane {
         let body = self.body(cx);
         // `Shown` for notices (and for a reused comparison whose rows are already on screen) is signalled from a
         // marker element's paint, so that it fires after the frame that shows it, as for rows.
-        let colours_pending = self.syntax_busy;
         let marker = self.pending_shown.take().map(|(request, rows)| {
             let entity = cx.entity();
             canvas(
@@ -423,9 +422,7 @@ impl Render for ComparisonPane {
                     cx.defer(move |cx| {
                         entity.update(cx, |_, cx| {
                             cx.emit(ComparisonEvent::Shown { request: request.clone(), rows });
-                            if !colours_pending {
-                                cx.emit(ComparisonEvent::Complete { request });
-                            }
+                            cx.emit(ComparisonEvent::Complete { request });
                         })
                     });
                 },

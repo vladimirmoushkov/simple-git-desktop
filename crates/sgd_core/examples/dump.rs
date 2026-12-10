@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
     git.set_read_options(ReadOptions { status: route, history: route, commit_files: route, ..Default::default() });
     let started = Instant::now();
     let location = git.open(&checkout)?;
-    eprintln!("# open: {:.1} ms", ms(started));
+    eprintln!("# open: {:.1} ms ({})", ms(started), git.last_route("open").unwrap_or("?"));
     eprintln!("# git version: {:?}", git.version());
     println!("location: common={} git={} worktree={:?} bare={}", location.common_directory.display(), location.git_directory.display(), location.worktree_path, location.is_bare);
 
@@ -57,7 +57,7 @@ fn main() -> anyhow::Result<()> {
         match command.as_str() {
             "status" => {
                 let status = git.status(&location)?;
-                eprintln!("# status: {:.1} ms ({} changes)", ms(started), status.changes.len());
+                eprintln!("# status: {:.1} ms ({} changes, {})", ms(started), status.changes.len(), git.last_route("status").unwrap_or("?"));
                 if print {
                     println!("head={:?} branch={:?} upstream={:?} ahead={} behind={} operation={:?}", status.head, status.branch, status.upstream, status.ahead, status.behind, status.operation);
                     for change in &status.changes {
@@ -98,7 +98,7 @@ fn main() -> anyhow::Result<()> {
                     None => "HEAD".to_string(),
                 };
                 let result = git.history_page(&location, &tip, page, page_size)?;
-                eprintln!("# history page {page}: {:.1} ms ({} commits, has_next={})", ms(started), result.items.len(), result.has_next);
+                eprintln!("# history page {page}: {:.1} ms ({} commits, has_next={}, {})", ms(started), result.items.len(), result.has_next, git.last_route("history").unwrap_or("?"));
                 if print {
                     for c in &result.items {
                         println!("{} [{}] {} {} {}", c.id, c.parents.join(" "), c.author, c.date, c.subject);
@@ -109,7 +109,7 @@ fn main() -> anyhow::Result<()> {
                 let commit = rest.first().cloned().unwrap_or_else(|| "HEAD".into());
                 let parent = rest.iter().find(|a| a.starts_with("--parent=")).map(|a| a["--parent=".len()..].to_string());
                 let files = git.commit_files(&location, &commit, parent.as_deref())?;
-                eprintln!("# files: {:.1} ms ({})", ms(started), files.len());
+                eprintln!("# files: {:.1} ms ({}, {})", ms(started), files.len(), git.last_route("commit_files").unwrap_or("?"));
                 if print {
                     for f in &files {
                         println!("{}\t{}{}", f.code, f.path, f.old_path.as_ref().map(|o| format!("\t<- {o}")).unwrap_or_default());

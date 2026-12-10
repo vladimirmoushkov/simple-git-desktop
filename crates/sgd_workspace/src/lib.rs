@@ -5,5 +5,6 @@ pub mod caching;
 pub mod formatting;
 pub mod latency;
 pub mod platform;
+pub mod settings;
 pub mod shell;
 pub mod threading;

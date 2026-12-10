@@ -43,6 +43,10 @@ pub enum DiffEvent {
     Viewport,
     /// The first rows of the current document were painted (and presented).
     FirstRows { rows: usize },
+    /// A painted frame where the document is complete and its colours are applied (or it gets none).
+    Complete,
+    /// The scroll position of a painted frame differs from the one before it (emitted after that frame).
+    ViewportChanged,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +84,10 @@ pub struct DiffView {
     doc: Option<Arc<Document>>,
     doc_id: u64,
     tokens: Option<SharedTokens>,
+    /// Colours are expected but have not arrived yet.
+    colours_pending: bool,
+    signalled_complete: bool,
+    painted_offset: (f32, f32),
     layout: Layout,
     offset_x: f32,
     offset_y: f32,
@@ -116,6 +124,9 @@ impl DiffView {
             doc: None,
             doc_id: 0,
             tokens: None,
+            colours_pending: false,
+            signalled_complete: false,
+            painted_offset: (0.0, 0.0),
             layout: Layout::Split,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -153,6 +164,8 @@ impl DiffView {
         self.ruler = None;
         self.jump = None;
         self.signalled_first = false;
+        self.signalled_complete = false;
+        self.colours_pending = false;
         self.restore = None;
         match (restore, self.doc.is_some()) {
             (Some(restore), true) => {
@@ -172,7 +185,16 @@ impl DiffView {
     pub fn set_tokens(&mut self, doc: &Arc<Document>, tokens: SharedTokens, cx: &mut Context<Self>) {
         if self.doc.as_ref().is_some_and(|current| Arc::ptr_eq(current, doc)) {
             self.tokens = Some(tokens);
+            self.colours_pending = false;
             self.lines.clear();
+            cx.notify();
+        }
+    }
+
+    /// Whether colours for the current document are still being prepared (`Complete` waits for them).
+    pub fn set_colours_pending(&mut self, pending: bool, cx: &mut Context<Self>) {
+        if self.colours_pending != pending {
+            self.colours_pending = pending;
             cx.notify();
         }
     }
@@ -628,12 +650,25 @@ impl DiffView {
             self.paint_horizontal_bar(window, &palette, origin);
         }
 
-        if !self.signalled_first {
+        // Deferred: it runs after this frame was drawn and presented.
+        let was_first = !self.signalled_first;
+        let rows = doc.row_count(self.layout);
+        if was_first {
             self.signalled_first = true;
+            self.painted_offset = (self.offset_x, self.offset_y);
             let entity = cx.entity();
-            let rows = doc.row_count(self.layout);
-            // Deferred: it runs after this frame was drawn and presented.
             cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::FirstRows { rows })));
+        }
+        if !self.signalled_complete && !self.colours_pending {
+            self.signalled_complete = true;
+            let entity = cx.entity();
+            cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::Complete)));
+        }
+        let now = (self.offset_x, self.offset_y);
+        if !was_first && now != self.painted_offset {
+            self.painted_offset = now;
+            let entity = cx.entity();
+            cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(DiffEvent::ViewportChanged)));
         }
     }
 

@@ -103,6 +103,14 @@ fn main() {
                         ))
                     }
                 }
+                ComparisonEvent::Complete { request } => log(&format!(
+                    "complete {} after {:.1} ms (idle {}, rows {:?})",
+                    request.path,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    pane.read(cx).is_idle(),
+                    pane.read(cx).document_rows()
+                )),
+                ComparisonEvent::ViewportChanged => log("viewport changed"),
                 ComparisonEvent::Failed { request, message } => log(&format!("failed {}: {message}", request.path)),
             })
             .detach();

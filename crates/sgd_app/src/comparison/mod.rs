@@ -34,6 +34,12 @@ pub enum ComparisonEvent {
     /// The first rows of `request` were drawn (or, for a notice such as "Binary file changed", the notice; `rows`
     /// is 0 then).
     Shown { request: DiffRequest, rows: usize },
+    /// The first painted frame where the document is complete and the colours of its rows are applied (or the file
+    /// gets none). When `Shown` lands in the same frame, both are emitted from it, `Shown` first. Notices emit it
+    /// right after their `Shown`.
+    Complete { request: DiffRequest },
+    /// The scroll position of the rows changed (wheel, thumb, keys, layout switch); emitted after the painted frame.
+    ViewportChanged,
     /// Reading or building the diff failed.
     Failed { request: DiffRequest, message: String },
 }
@@ -85,6 +91,8 @@ pub struct ComparisonPane {
     cache: Arc<Mutex<load::Cache>>,
     task: Option<Task<()>>,
     syntax_task: Option<Task<()>>,
+    /// Colours are being read or parsed.
+    syntax_busy: bool,
     timings: Timings,
     /// A notice or message state that must report `Shown` once it is on screen.
     pending_shown: Option<(DiffRequest, usize)>,
@@ -109,6 +117,12 @@ impl ComparisonPane {
                     cx.emit(ComparisonEvent::Shown { request: request.clone(), rows: *rows });
                 }
             }
+            DiffEvent::Complete => {
+                if let Some((_, request)) = &this.document {
+                    cx.emit(ComparisonEvent::Complete { request: request.clone() });
+                }
+            }
+            DiffEvent::ViewportChanged => cx.emit(ComparisonEvent::ViewportChanged),
         });
         ComparisonPane {
             git,
@@ -126,10 +140,25 @@ impl ComparisonPane {
             cache: Arc::new(Mutex::new(load::Cache::default())),
             task: None,
             syntax_task: None,
+            syntax_busy: false,
             timings: Timings::default(),
             pending_shown: None,
             _subscriptions: vec![subscription],
         }
+    }
+
+    /// Nothing is being read, built or coloured.
+    pub fn is_idle(&self) -> bool {
+        !self.loading && !self.syntax_busy
+    }
+
+    /// The row count of the rows on screen (None while there are no rows, e.g. a notice).
+    pub fn document_rows(&self) -> Option<usize> {
+        if self.error.is_some() {
+            return None;
+        }
+        let (doc, _) = self.document.as_ref()?;
+        (doc.status() == Status::Complete && doc.notice().is_none() && doc.row_count(self.layout) > 0).then(|| doc.row_count(self.layout))
     }
 
     /// Shows the diff for `request`. Reads run in the background; the latest call wins.
@@ -149,6 +178,7 @@ impl ComparisonPane {
         self.error = None;
         self.task = None;
         self.syntax_task = None;
+        self.syntax_busy = false;
         self.diff.update(cx, |diff, cx| diff.set_document(None, false, cx));
         cx.notify();
     }
@@ -210,6 +240,8 @@ impl ComparisonPane {
 
         self.loading = true;
         self.show_loading = false;
+        self.syntax_task = None;
+        self.syntax_busy = false;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             this.update(cx, |this, cx| {
@@ -276,10 +308,13 @@ impl ComparisonPane {
     /// background; a selection that moves on before then reads nothing).
     fn start_syntax(&mut self, doc: Arc<Document>, request: DiffRequest, cx: &mut Context<Self>) {
         self.syntax_task = None;
+        self.syntax_busy = false;
         if !syntax::supports(&request.path) && !request.old_path.as_deref().is_some_and(syntax::supports) {
             return;
         }
         let Some((location, _)) = self.last.clone() else { return };
+        self.syntax_busy = true;
+        self.diff.update(cx, |diff, cx| diff.set_colours_pending(true, cx));
         let git = self.git.clone();
         self.syntax_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
@@ -291,12 +326,14 @@ impl ComparisonPane {
                     syntax::colour(&parsed, &request.path, request.old_path.as_deref(), old.as_deref(), new.as_deref())
                 })
                 .await;
-            if let Some(tokens) = tokens {
-                this.update(cx, |this, cx| {
-                    this.diff.update(cx, |diff, cx| diff.set_tokens(&doc, Arc::new(tokens), cx));
-                })
-                .ok();
-            }
+            this.update(cx, |this, cx| {
+                this.syntax_busy = false;
+                this.diff.update(cx, |diff, cx| match tokens {
+                    Some(tokens) => diff.set_tokens(&doc, Arc::new(tokens), cx),
+                    None => diff.set_colours_pending(false, cx),
+                });
+            })
+            .ok();
         }));
     }
 
@@ -378,13 +415,26 @@ impl Render for ComparisonPane {
         if !matches!(body, Body::Rows) {
             if let Some((request, rows)) = self.pending_shown.take() {
                 let entity = cx.entity();
-                cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(ComparisonEvent::Shown { request, rows })));
+                cx.defer(move |cx| {
+                    entity.update(cx, |_, cx| {
+                        cx.emit(ComparisonEvent::Shown { request: request.clone(), rows });
+                        cx.emit(ComparisonEvent::Complete { request });
+                    })
+                });
             }
         } else if self.pending_shown.is_some() {
             // A reused commit comparison: the rows are already on screen.
             if let Some((request, rows)) = self.pending_shown.take() {
                 let entity = cx.entity();
-                cx.defer(move |cx| entity.update(cx, |_, cx| cx.emit(ComparisonEvent::Shown { request, rows })));
+                let colours_pending = self.syntax_busy;
+                cx.defer(move |cx| {
+                    entity.update(cx, |_, cx| {
+                        cx.emit(ComparisonEvent::Shown { request: request.clone(), rows });
+                        if !colours_pending {
+                            cx.emit(ComparisonEvent::Complete { request });
+                        }
+                    })
+                });
             }
         }
         let _ = window;

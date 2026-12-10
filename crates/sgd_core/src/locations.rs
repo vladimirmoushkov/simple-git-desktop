@@ -146,7 +146,10 @@ pub type RunGit = dyn Fn(&Path, &[&str]) -> Option<String> + Send + Sync;
 struct State {
     locations: Option<GitLocations>,
     confirmation_started: bool,
+    /// The answer is known (`current` stops predicting).
     confirmed: bool,
+    /// The confirmation also finished writing the cache file (what `confirmed` waits for, like C#'s task).
+    finished: bool,
 }
 
 struct Shared {
@@ -177,7 +180,12 @@ impl GitLocationResolver {
                 executable,
                 environment,
                 run_git: Box::new(run_git),
-                state: Mutex::new(State { locations: None, confirmation_started: false, confirmed: false }),
+                state: Mutex::new(State {
+                    locations: None,
+                    confirmation_started: false,
+                    confirmed: false,
+                    finished: false,
+                }),
                 done: Condvar::new(),
             }),
         }
@@ -201,7 +209,7 @@ impl GitLocationResolver {
     pub fn confirmed(&self) -> Option<GitLocations> {
         let _ = self.current();
         let mut state = self.shared.state.lock().unwrap();
-        while !state.confirmed {
+        while !state.finished {
             state = self.shared.done.wait(state).unwrap();
         }
         state.locations.clone()
@@ -255,11 +263,12 @@ impl Shared {
             let mut state = self.state.lock().unwrap();
             state.locations = confirmed.clone();
             state.confirmed = true;
-            self.done.notify_all();
         }
         if let Some(confirmed) = confirmed {
             self.write_cache(&confirmed);
         }
+        self.state.lock().unwrap().finished = true;
+        self.done.notify_all();
     }
 
     fn cache_key(&self) -> String {

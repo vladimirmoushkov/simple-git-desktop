@@ -1,0 +1,131 @@
+//! Per-instance state of the write side: the write locks (`GitRepository._writes`, `_writeWaiters`, `_writeHolders`
+//! and `InWriteLockAsync` from `GitRepository.cs`) and the caches of `GitRepository.Unpushed.cs` and
+//! `GitRepository.Settings.cs`.
+
+use crate::Git;
+use crate::model::{ConfiguredAuthor, RepositoryLocation, RepositoryStamp, UnpushedCommits};
+use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// A binary semaphore (C#: `SemaphoreSlim(1, 1)`).
+#[derive(Default)]
+struct Gate {
+    busy: Mutex<bool>,
+    free: Condvar,
+}
+
+impl Gate {
+    fn is_busy(&self) -> bool {
+        *self.busy.lock().unwrap()
+    }
+
+    fn acquire(&self) {
+        let mut busy = self.busy.lock().unwrap();
+        while *busy {
+            busy = self.free.wait(busy).unwrap();
+        }
+        *busy = true;
+    }
+
+    fn release(&self) {
+        *self.busy.lock().unwrap() = false;
+        self.free.notify_one();
+    }
+}
+
+/// Releases the gate and clears the holder when the write ends, however it ends.
+struct Held<'a> {
+    state: &'a State,
+    key: String,
+    gate: Arc<Gate>,
+    holder: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if self.holder {
+            self.state.holders.lock().unwrap().remove(&self.key);
+        }
+        self.gate.release();
+    }
+}
+
+/// The answer of `list_unpushed_commits` with the stamp and limit it was read for.
+type UnpushedEntry = (RepositoryStamp, usize, Arc<UnpushedCommits>);
+
+#[derive(Default)]
+pub(crate) struct State {
+    gates: Mutex<HashMap<String, Arc<Gate>>>,
+    waiters: Mutex<HashMap<String, usize>>,
+    holders: Mutex<HashMap<String, String>>,
+    pub(crate) unpushed: Mutex<HashMap<String, UnpushedEntry>>,
+    pub(crate) authors: Mutex<HashMap<String, (i64, i64, ConfiguredAuthor)>>,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("State")
+    }
+}
+
+/// Keys compare ignoring case on Windows, as the C# dictionaries do (`OperatingSystem.IsWindows()`).
+fn key_of(text: &str) -> String {
+    if cfg!(windows) { text.to_lowercase() } else { text.to_string() }
+}
+
+impl Git {
+    /// Runs `action` while holding the repository's write lock (C#: `InWriteLockAsync`). One write at a time per
+    /// repository (keyed by its common directory); writers wait in turn.
+    ///
+    /// Long-lived readers keep pack files and Git directories open; Windows cannot delete or move open files, so a
+    /// write (and the automatic maintenance it may start) never runs alongside them: the readers are released first.
+    ///
+    /// `holder` names a long write (C#: `SpeedUpWrite`) so `writes_waiting_behind` can count the writes queued
+    /// behind it.
+    pub(crate) fn in_write_lock<T>(
+        &self,
+        location: &RepositoryLocation,
+        holder: Option<&str>,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        // TODO(cancel): C# `token` ends the wait for the gate; `progress` gets a Waiting report when it is busy.
+        let state = &self.inner.state;
+        let key = key_of(&location.common_directory.to_string_lossy());
+        let gate = state.gates.lock().unwrap().entry(key.clone()).or_default().clone();
+        *state.waiters.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+        gate.acquire();
+        if let Some(count) = state.waiters.lock().unwrap().get_mut(&key) {
+            *count = count.saturating_sub(1);
+        }
+        if let Some(holder) = holder {
+            state.holders.lock().unwrap().insert(key.clone(), holder.to_string());
+        }
+        let _held = Held { state, key, gate, holder: holder.is_some() };
+        self.release_readers(location);
+        action()
+    }
+
+    /// True while a write holds the repository's write lock (for tests and diagnostics).
+    pub fn write_in_progress(&self, location: &RepositoryLocation) -> bool {
+        let key = key_of(&location.common_directory.to_string_lossy());
+        self.inner.state.gates.lock().unwrap().get(&key).is_some_and(|gate| gate.is_busy())
+    }
+
+    /// How many writes to `location` (a commit, a stage...) wait for its write lock while a write started as `holder`
+    /// (for example the speed-up) holds it; 0 when that write does not hold it. C#: `WritesWaitingBehind`.
+    pub fn writes_waiting_behind(&self, location: &RepositoryLocation, holder: &str) -> usize {
+        let key = key_of(&location.common_directory.to_string_lossy());
+        let state = &self.inner.state;
+        if state.holders.lock().unwrap().get(&key).is_some_and(|current| current == holder) {
+            state.waiters.lock().unwrap().get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// C#: `ReleaseReaders`: stops the helper processes and closes the cached handles of the repository.
+    pub(crate) fn release_readers(&self, location: &RepositoryLocation) {
+        self.close_repository(location);
+    }
+}

@@ -1,0 +1,332 @@
+//! Branches, worktrees and remotes in one read, in-process when the answer can be reproduced exactly. Port of
+//! `GitRepository.Inventory.cs`.
+
+use crate::Git;
+use crate::model::*;
+use crate::native::{ReadRoute, config_has, same_path};
+use crate::parse::lines;
+use crate::process::full_path;
+use anyhow::Result;
+use git2::{Config, Reference, ReferenceType, Repository};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+impl Git {
+    /// Branches, worktrees and remotes, equal to `branches`, `worktrees` and the remote names. Read in-process (no Git
+    /// process) when the repository's layout and configuration are ones whose answer this library reproduces
+    /// exactly; otherwise with the three Git commands in parallel. C#: `ReadInventoryAsync`.
+    ///
+    /// With `previous`, returns it (with the new stamp, the same shared lists) when nothing that affects the
+    /// inventory changed since it was read.
+    pub fn read_inventory(
+        &self,
+        location: &RepositoryLocation,
+        previous: Option<&RepositoryInventory>,
+    ) -> Result<RepositoryInventory> {
+        // The stamp is taken first: a change during the read makes the next comparison differ.
+        let stamp = self.read_repository_stamp(location);
+        if let Some(previous) = previous
+            && !stamp.compare_to(Some(&previous.stamp)).intersects(RepositoryChanges::INVENTORY)
+        {
+            return Ok(RepositoryInventory { stamp, ..previous.clone() });
+        }
+        if self.read_options().inventory != ReadRoute::Command
+            && let Some(native) = self.try_read_inventory(location, &stamp)
+        {
+            return Ok(native);
+        }
+
+        let (branches, worktrees, remotes) = std::thread::scope(|scope| {
+            let branches = scope.spawn(|| self.branches(location));
+            let worktrees = scope.spawn(|| self.worktrees(location));
+            let remotes = scope.spawn(|| self.remote_names(location));
+            (branches.join(), worktrees.join(), remotes.join())
+        });
+        Ok(RepositoryInventory {
+            branches: Arc::new(joined(branches)?),
+            worktrees: Arc::new(joined(worktrees)?),
+            remotes: Arc::new(joined(remotes)?),
+            stamp,
+        })
+    }
+
+    /// `git remote`: the names of the remotes (C#: `ListRemotesAsync`, which the transport module ports; this is the
+    /// read the inventory's command route needs).
+    fn remote_names(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        let result = self.run(location.command_directory(), &["remote"])?;
+        result.ensure_success(&[])?;
+        Ok(lines(&result.output).into_iter().map(str::to_string).collect())
+    }
+
+    /// The in-process inventory, or None when a guard fails (then Git's commands answer). Public for the tests that
+    /// compare it with Git's own answer. C#: `TryReadInventory`.
+    #[doc(hidden)]
+    pub fn try_read_inventory(
+        &self,
+        location: &RepositoryLocation,
+        stamp: &RepositoryStamp,
+    ) -> Option<RepositoryInventory> {
+        self.standard_attribute_files()?;
+        // Opened on the common directory: a handle on a linked worktree lacks the repository configuration.
+        let common = RepositoryLocation { git_directory: location.common_directory.clone(), ..location.clone() };
+        let lease = self.native().open(self, &location.common_directory, &common)?;
+        let repo = lease.repository();
+        let config = repo.config().ok()?;
+        if !same_path(repo.path(), &location.common_directory)
+            || config_has(&config, "core.worktree")
+            || config_has(&config, "extensions.relativeworktrees")
+            || has_include(&config)?
+            || has_entries(&location.common_directory.join("remotes"))
+            || has_entries(&location.common_directory.join("branches"))
+            || has_link_in_path(&location.common_directory)
+        {
+            return None;
+        }
+
+        let worktrees = read_worktrees(repo, location, &config)?;
+
+        // for-each-ref --sort=refname refs/heads/ with %(worktreepath): byte order, symbolic refs left to Git.
+        let mut occupied: HashMap<&str, &Path> = HashMap::new();
+        for item in &worktrees {
+            if let Some(head) = &item.head_ref {
+                occupied.entry(head.as_str()).or_insert(&item.worktree.path);
+            }
+        }
+        let mut branches: Vec<(Vec<u8>, BranchReference)> = Vec::new();
+        for reference in repo.references().ok()? {
+            let reference = reference.ok()?;
+            let name = reference.name()?;
+            let Some(short) = name.strip_prefix("refs/heads/") else { continue };
+            if reference.kind() != Some(ReferenceType::Direct)
+                || reference.target().is_none()
+                || !Reference::is_valid_name(name)
+            {
+                return None;
+            }
+            branches.push((
+                name.as_bytes().to_vec(),
+                BranchReference { name: short.to_string(), worktree_path: occupied.get(name).map(full_path) },
+            ));
+        }
+        branches.sort_by(|left, right| left.0.cmp(&right.0));
+
+        // `git remote`: every subsection name of remote.<name>.<key> at any level, sorted by bytes.
+        let mut remotes: Vec<String> = Vec::new();
+        let entries = config.entries(None).ok()?;
+        entries
+            .for_each(|entry| {
+                let Some(key) = entry.name() else { return };
+                if key.len() >= "remote.".len()
+                    && key[.."remote.".len()].eq_ignore_ascii_case("remote.")
+                    && let Some(last) = key.rfind('.')
+                    && last > "remote.".len()
+                {
+                    let name = &key["remote.".len()..last];
+                    if !remotes.iter().any(|seen| seen == name) {
+                        remotes.push(name.to_string());
+                    }
+                }
+            })
+            .ok()?;
+        remotes.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+
+        Some(RepositoryInventory {
+            branches: Arc::new(branches.into_iter().map(|item| item.1).collect()),
+            worktrees: Arc::new(worktrees.into_iter().map(|item| item.worktree).collect()),
+            remotes: Arc::new(remotes),
+            stamp: *stamp,
+        })
+    }
+}
+
+/// The result of a read thread; a panic in it is an error of the read.
+fn joined<T>(result: std::thread::Result<Result<T>>) -> Result<T> {
+    result.unwrap_or_else(|_| Err(anyhow::anyhow!("A read failed.")))
+}
+
+/// True when the configuration has an `include` or `includeIf` entry. None when it cannot be read.
+fn has_include(config: &Config) -> Option<bool> {
+    let mut found = false;
+    config
+        .entries(None)
+        .ok()?
+        .for_each(|entry| {
+            if entry.name().is_some_and(|name| name.len() >= 7 && name[..7].eq_ignore_ascii_case("include")) {
+                found = true;
+            }
+        })
+        .ok()?;
+    Some(found)
+}
+
+struct NativeWorktree {
+    worktree: Worktree,
+    head_ref: Option<String>,
+}
+
+/// `git worktree list --porcelain -z` (builtin/worktree.c, worktree.c): the main worktree first, then the linked
+/// ones with a readable gitdir file, sorted by path with core.ignorecase's rule; prunable when the recorded location
+/// no longer exists (unless locked). None for anything unusual. C#: `ReadWorktrees`.
+fn read_worktrees(repo: &Repository, location: &RepositoryLocation, config: &Config) -> Option<Vec<NativeWorktree>> {
+    let common = PathBuf::from(location.common_directory.to_string_lossy().trim_end_matches(['\\', '/']));
+    let bare = config.get_bool("core.bare").ok() == Some(true);
+    if bare != repo.is_bare() {
+        return None;
+    }
+    let main_path = if common.file_name().is_some_and(|name| name == ".git") {
+        common.parent()?.to_path_buf()
+    } else {
+        common.clone()
+    };
+    let short = |reference: &Option<String>| {
+        reference.as_deref().map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string())
+    };
+    let mut items = Vec::new();
+    if bare {
+        items.push(NativeWorktree {
+            worktree: Worktree {
+                path: full_path(&main_path),
+                head: None,
+                branch: None,
+                is_main: true,
+                is_bare: true,
+                is_detached: false,
+                is_locked: false,
+                lock_reason: None,
+                is_prunable: false,
+                prune_reason: None,
+            },
+            head_ref: read_head_ref(&common.join("HEAD")),
+        });
+    } else {
+        let main = head(repo, &common.join("HEAD"))?;
+        items.push(NativeWorktree {
+            worktree: Worktree {
+                path: full_path(&main_path),
+                head: Some(main.id.clone()),
+                branch: short(&main.reference),
+                is_main: true,
+                is_bare: false,
+                is_detached: main.reference.is_none(),
+                is_locked: false,
+                lock_reason: None,
+                is_prunable: false,
+                prune_reason: None,
+            },
+            head_ref: main.reference,
+        });
+    }
+
+    let mut linked: Vec<NativeWorktree> = Vec::new();
+    let metadata = common.join("worktrees");
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(&metadata).ok()?.flatten() {
+            let entry = entry.path();
+            if !entry.is_dir() {
+                continue;
+            }
+            let gitdir = entry.join("gitdir");
+            if !gitdir.is_file() {
+                continue; // Git skips entries without a readable gitdir file.
+            }
+            let recorded = std::fs::read_to_string(&gitdir).ok()?;
+            let recorded = recorded.trim_end();
+            if recorded.is_empty() || !Path::new(recorded).is_absolute() {
+                return None;
+            }
+            let path = recorded.strip_suffix("/.git").unwrap_or(recorded);
+            let state = head(repo, &entry.join("HEAD"))?;
+            let lock_file = entry.join("locked");
+            let locked = lock_file.is_file();
+            let mut lock_reason = None;
+            if locked {
+                let reason = std::fs::read_to_string(&lock_file).ok()?;
+                if reason.contains('\n') && reason.trim_end_matches('\n').contains('\n') {
+                    return None;
+                }
+                lock_reason = Some(reason.trim_end_matches('\n').to_string());
+            }
+            let prunable = !locked && !Path::new(recorded).exists();
+            linked.push(NativeWorktree {
+                worktree: Worktree {
+                    path: full_path(path),
+                    head: Some(state.id.clone()),
+                    branch: short(&state.reference),
+                    is_main: false,
+                    is_bare: false,
+                    is_detached: state.reference.is_none(),
+                    is_locked: locked,
+                    lock_reason: if locked { lock_reason } else { None },
+                    is_prunable: prunable,
+                    prune_reason: prunable.then(|| "gitdir file points to non-existent location".to_string()),
+                },
+                head_ref: state.reference,
+            });
+        }
+    }
+    let ignore_case = config.get_bool("core.ignorecase").ok() == Some(true);
+    linked.sort_by(|left, right| compare_paths(&left.worktree.path, &right.worktree.path, ignore_case));
+    items.extend(linked);
+    Some(items)
+}
+
+/// `fspathcmp`: strcmp, or strcasecmp (ASCII case folding) with core.ignorecase. C#: `ComparePaths`.
+fn compare_paths(left: &Path, right: &Path, ignore_case: bool) -> Ordering {
+    let normal = |path: &Path| path.to_string_lossy().replace('\\', "/").into_bytes();
+    let fold = |byte: &u8| if ignore_case { byte.to_ascii_lowercase() } else { *byte };
+    let (a, b) = (normal(left), normal(right));
+    a.iter().map(fold).cmp(b.iter().map(fold))
+}
+
+/// A worktree's HEAD: (object ID or zeros when unborn, symbolic target or None when detached).
+struct HeadState {
+    id: String,
+    reference: Option<String>,
+}
+
+/// C#: `Head`.
+fn head(repo: &Repository, head_file: &Path) -> Option<HeadState> {
+    let text = std::fs::read_to_string(head_file).ok()?;
+    let text = text.trim_end_matches(['\n', '\r']);
+    if let Some(target) = text.strip_prefix("ref: ") {
+        if !target.starts_with("refs/heads/") {
+            return None;
+        }
+        return match repo.find_reference(target) {
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {
+                Some(HeadState { id: "0".repeat(40), reference: Some(target.to_string()) })
+            }
+            Err(_) => None,
+            Ok(reference) => {
+                let id = reference.target().filter(|_| reference.kind() == Some(ReferenceType::Direct))?.to_string();
+                (id.len() == 40).then(|| HeadState { id, reference: Some(target.to_string()) })
+            }
+        };
+    }
+    (text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .then(|| HeadState { id: text.to_string(), reference: None })
+}
+
+fn read_head_ref(head_file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(head_file).ok()?;
+    text.trim_end_matches(['\n', '\r']).strip_prefix("ref: ").map(str::to_string)
+}
+
+fn has_entries(directory: &Path) -> bool {
+    std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// Git reports real paths (symbolic links resolved); paths through links are left to Git.
+fn has_link_in_path(path: &Path) -> bool {
+    let full = full_path(path);
+    let mut current: Option<&Path> = Some(&full);
+    while let Some(directory) = current {
+        if directory.exists() && std::fs::symlink_metadata(directory).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+        current = directory.parent();
+    }
+    false
+}

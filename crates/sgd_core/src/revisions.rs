@@ -5,6 +5,7 @@
 //! is the part of it that checks the checkout and the lease.
 
 use crate::Git;
+use crate::cancel::Cancel;
 use crate::model::*;
 use crate::parse::{ensure_object_id, lines, operation};
 use crate::process::{RunOptions, git_error};
@@ -56,9 +57,9 @@ impl Git {
         branch: &str,
         expected_head: &str,
     ) -> Result<UndoCommitResult> {
-        self.in_write_lock(location, None, || {
+        self.in_write_lock(location, &Cancel::new(), None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
-            let message = self.read_messages(location, &[expected_head.to_string()])?.remove(0);
+            let message = self.read_messages(location, &[expected_head.to_string()], &Cancel::new())?.remove(0);
             let spec = format!("{expected_head}^1");
             let parent = self.run(&directory, &["rev-parse", "--verify", "--quiet", &spec])?;
             parent.ensure_success(&[1])?;
@@ -158,10 +159,16 @@ impl Git {
     }
 
     /// The full messages of `commits`, in the order given. C#: `ReadMessagesAsync`.
-    pub fn read_messages(&self, location: &RepositoryLocation, commits: &[String]) -> Result<Vec<String>> {
+    pub fn read_messages(
+        &self,
+        location: &RepositoryLocation,
+        commits: &[String],
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
         if commits.is_empty() {
             return Ok(vec![]);
         }
+        cancel.check()?;
         for id in commits {
             ensure_object_id(id)?;
         }
@@ -169,6 +176,7 @@ impl Git {
         args.extend(commits.iter().cloned());
         args.push("--".into());
         let result = self.run_with(location.command_directory(), &args, &RunOptions::default())?;
+        cancel.check()?;
         result.ensure_success(&[])?;
         let fields: Vec<&str> = result.output.split('\0').collect();
         let mut messages: HashMap<String, String> = HashMap::new();
@@ -211,7 +219,7 @@ impl Git {
         for id in commits {
             ensure_object_id(id)?;
         }
-        self.in_write_lock(location, None, || {
+        self.in_write_lock(location, &Cancel::new(), None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
             let mut args = strings(&["rev-list", "--no-walk=unsorted", "--parents"]);
             args.extend(commits.iter().cloned());
@@ -376,15 +384,17 @@ impl Git {
     }
 
     /// `git merge --ff --no-edit -- refs/heads/<source>` into the checked-out `branch`. C#: `MergeBranchAsync`.
-    /// TODO(progress): progress variant of `GitRepository.Operations.cs`; it runs to completion once started.
+    /// `cancel` applies only while waiting for another write to the repository (the progress variant of
+    /// `GitRepository.Operations.cs`; TODO(progress): the "Updating files" reports).
     pub fn merge_branch(
         &self,
         location: &RepositoryLocation,
         branch: &str,
         expected_head: &str,
         source: &str,
+        cancel: &Cancel,
     ) -> Result<()> {
-        self.in_write_lock(location, None, || {
+        self.in_write_lock(location, cancel, None, || {
             let directory = self.verify_checkout(location, branch, expected_head)?;
             let args = strings(&["merge", "--ff", "--no-edit", "--", &format!("refs/heads/{source}")]);
             self.run_mutation(&directory, &args, false, None)
@@ -399,10 +409,13 @@ impl Git {
         location: &RepositoryLocation,
         branch: &str,
         local_commit: &str,
+        cancel: &Cancel,
     ) -> Result<RemoteRewrite> {
         ensure_object_id(local_commit)?;
         let directory = require_worktree(location)?;
+        cancel.check()?;
         let upstream = self.find_upstream(&directory, branch)?;
+        cancel.check()?;
         let Some(upstream) = upstream.filter(|u| u.remote != "." && !u.tracking_ref.is_empty()) else {
             return Err(git_error("Choose a branch tracking a remote branch.", 1));
         };
@@ -414,7 +427,9 @@ impl Git {
         }
         expected.ensure_success(&[])?;
         let expected_commit = expected.output.trim().to_string();
+        cancel.check()?;
         self.require_small_rewrite(&directory, local_commit, &expected_commit)?;
+        cancel.check()?;
         let push_url = self.read_push_url(&directory, &upstream.remote)?;
         Ok(RemoteRewrite {
             branch: branch.to_string(),

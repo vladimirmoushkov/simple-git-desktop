@@ -13,6 +13,7 @@
 mod common;
 
 use common::{Sandbox, run};
+use sgd_core::Cancel;
 
 /// C#: `Local_writes_run_to_completion_and_report_that_they_cannot_be_cancelled`, without its progress reports (the
 /// tracked variant that reports them is not ported yet): a switch of 200 files runs to completion.
@@ -29,7 +30,7 @@ fn local_writes_run_to_completion() {
     sandbox.commit(&repo, "two");
     let git = common::git();
     let location = git.open(&repo).unwrap();
-    git.switch(&location, "other").unwrap();
+    git.switch(&location, "other", &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "other");
     assert_eq!(std::fs::read_to_string(repo.join("f").join("1.txt")).unwrap().replace("\r\n", "\n"), "1\n");
 }
@@ -49,7 +50,7 @@ fn a_hook_that_fails_the_commit_surfaces_gits_message_and_leaves_no_lock() {
     let location = git.open(&repo).unwrap();
     let status = git.status(&location).unwrap();
     git.stage(&location, &status.changes).unwrap();
-    let error = git.commit(&location, "blocked", None).unwrap_err();
+    let error = git.commit(&location, "blocked", None, &Cancel::new()).unwrap_err();
     assert!(error.to_string().contains("refused by the hook"), "{error}");
     assert!(!repo.join(".git").join("index.lock").exists());
     assert_eq!(git.resolve_tip(&location).unwrap(), None);

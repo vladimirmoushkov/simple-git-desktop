@@ -1,0 +1,306 @@
+//! Port of `OperationTrackerTests` (tests/SimpleGit.Workspace.Tests/ShellTests.cs) and `OperationErrorTests`'
+//! headline test. GPUI's test executor plays the C# `ManualTime`: `advance_clock` then `run_until_parked`.
+
+use super::*;
+use gpui::TestAppContext;
+
+fn new_tracker(cx: &mut TestAppContext) -> Entity<OperationTracker> {
+    cx.new(OperationTracker::new)
+}
+
+fn start(
+    tracker: &Entity<OperationTracker>,
+    text: &str,
+    options: OperationOptions,
+    cx: &mut TestAppContext,
+) -> OperationHandle {
+    let text = text.to_string();
+    tracker.update(cx, |t, cx| t.start(text, options, cx)).expect("start")
+}
+
+fn advance(cx: &mut TestAppContext, milliseconds: u64) {
+    cx.executor().advance_clock(Duration::from_millis(milliseconds));
+    cx.run_until_parked();
+}
+
+fn read<R>(tracker: &Entity<OperationTracker>, cx: &mut TestAppContext, f: impl FnOnce(&OperationTracker) -> R) -> R {
+    tracker.read_with(cx, |t, _| f(t))
+}
+
+fn complete(
+    tracker: &Entity<OperationTracker>,
+    handle: &OperationHandle,
+    notice: Option<&str>,
+    cx: &mut TestAppContext,
+) {
+    let notice = notice.map(|n| SharedString::from(n.to_string()));
+    tracker.update(cx, |t, cx| t.complete(handle.id(), notice, Vec::new(), cx));
+}
+
+fn current(tracker: &Entity<OperationTracker>, cx: &mut TestAppContext) -> Option<OperationId> {
+    read(tracker, cx, |t| t.current().map(Operation::id))
+}
+
+#[gpui::test]
+fn progress_becomes_visible_only_after_150_ms(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let operation = start(&tracker, "Fetching origin…", OperationOptions::READ, cx);
+    assert!(read(&tracker, cx, |t| t.is_busy()));
+    assert_eq!(current(&tracker, cx), Some(operation.id()));
+    assert!(!read(&tracker, cx, |t| t.is_progress_visible()));
+    advance(cx, 149);
+    assert!(!read(&tracker, cx, |t| t.is_progress_visible()));
+    advance(cx, 1);
+    assert!(read(&tracker, cx, |t| t.is_progress_visible()));
+    complete(&tracker, &operation, None, cx);
+    assert!(!read(&tracker, cx, |t| t.is_busy()));
+    assert!(!read(&tracker, cx, |t| t.is_progress_visible()));
+}
+
+#[gpui::test]
+fn a_short_operation_never_shows_progress(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let operation = start(&tracker, "Reading status…", OperationOptions::READ, cx);
+    advance(cx, 100);
+    complete(&tracker, &operation, None, cx);
+    advance(cx, 200);
+    assert!(!read(&tracker, cx, |t| t.is_progress_visible()));
+    assert_eq!(current(&tracker, cx), None);
+}
+
+#[gpui::test]
+fn cancel_is_acknowledged_at_once_and_withdrawn_in_the_finishing_phase(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let commit = start(&tracker, "Committing…", OperationOptions::WRITE, cx);
+    assert!(read(&tracker, cx, |t| t.get(commit.id()).unwrap().can_cancel()));
+    commit.enter_finishing(Some("Finishing commit…"));
+    cx.run_until_parked();
+    assert!(!read(&tracker, cx, |t| t.get(commit.id()).unwrap().can_cancel()));
+    assert!(!tracker.update(cx, |t, cx| t.cancel(cx)));
+    assert!(!commit.is_cancelled());
+    assert_eq!(read(&tracker, cx, |t| t.get(commit.id()).unwrap().text().to_string()), "Finishing commit…");
+    complete(&tracker, &commit, Some("Committed"), cx);
+    assert_eq!(read(&tracker, cx, |t| t.notice().map(|n| n.to_string())), Some("Committed".into()));
+
+    let fetch = start(&tracker, "Fetching…", OperationOptions::WRITE, cx);
+    assert!(tracker.update(cx, |t, cx| t.cancel(cx)));
+    // Acknowledged synchronously: the token is cancelled, the text changes and Cancel is gone.
+    assert!(fetch.is_cancelled());
+    read(&tracker, cx, |t| {
+        let operation = t.get(fetch.id()).unwrap();
+        assert_eq!(operation.state(), OperationState::Cancelling);
+        assert_eq!(operation.text().as_ref(), "Cancelling…");
+        assert!(!operation.can_cancel());
+    });
+    // A report from the worker after Cancel does not replace "Cancelling…".
+    fetch.report(Some("Receiving objects"), Some(0.5));
+    cx.run_until_parked();
+    assert_eq!(read(&tracker, cx, |t| t.get(fetch.id()).unwrap().text().to_string()), "Cancelling…");
+    tracker.update(cx, |t, cx| t.cancelled(fetch.id(), cx));
+    assert_eq!(read(&tracker, cx, |t| t.notice().map(|n| n.to_string())), Some("Cancelled".into()));
+    assert!(!read(&tracker, cx, |t| t.is_writing()));
+}
+
+#[gpui::test]
+fn an_operation_without_cancel_never_offers_it(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let pull = start(&tracker, "Pulling…", OperationOptions::UNCANCELLABLE_WRITE, cx);
+    assert!(!read(&tracker, cx, |t| t.get(pull.id()).unwrap().can_cancel()));
+    assert!(!tracker.update(cx, |t, cx| t.cancel(cx)));
+}
+
+#[gpui::test]
+fn errors_stay_until_dismissed_or_a_user_operation_starts(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let push = start(&tracker, "Pushing…", OperationOptions::WRITE, cx);
+    let error = anyhow::anyhow!("Push was rejected.\nhint: Updates were rejected because the remote contains work.");
+    tracker.update(cx, |t, cx| t.fail_with(push.id(), &error, cx));
+    read(&tracker, cx, |t| {
+        assert_eq!(t.error().unwrap().summary, "Push was rejected.");
+        assert!(t.error().unwrap().details.contains("hint:"));
+    });
+
+    // Automatic work (a refresh, a history read) does not clear it.
+    let refresh = start(&tracker, "Refreshing changes…", OperationOptions::BACKGROUND_READ, cx);
+    advance(cx, 1000);
+    complete(&tracker, &refresh, None, cx);
+    assert!(read(&tracker, cx, |t| t.has_error()));
+
+    tracker.update(cx, |t, cx| t.dismiss_error(cx));
+    assert!(!read(&tracker, cx, |t| t.has_error()));
+
+    let fetch = start(&tracker, "Fetching…", OperationOptions::WRITE, cx);
+    tracker.update(cx, |t, cx| t.fail_with(fetch.id(), &anyhow::anyhow!("Disk full"), cx));
+    assert!(read(&tracker, cx, |t| t.has_error()));
+    start(&tracker, "Fetching again…", OperationOptions::WRITE, cx);
+    assert!(!read(&tracker, cx, |t| t.has_error()));
+}
+
+#[gpui::test]
+fn only_one_write_runs_at_a_time(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let write = start(&tracker, "Staging…", OperationOptions::WRITE, cx);
+    assert!(read(&tracker, cx, |t| t.is_writing()));
+    let second = tracker.update(cx, |t, cx| t.start("Committing…", OperationOptions::WRITE, cx));
+    assert_eq!(second.err().map(|e| e.to_string()), Some(ANOTHER_WRITE_RUNS.to_string()));
+    let read_op = start(&tracker, "Reading commits…", OperationOptions::BACKGROUND_READ, cx);
+    complete(&tracker, &read_op, None, cx);
+    complete(&tracker, &write, None, cx);
+    assert!(!read(&tracker, cx, |t| t.is_writing()));
+}
+
+#[gpui::test]
+fn the_operation_underneath_keeps_its_own_clock(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let outer = start(&tracker, "Opening…", OperationOptions::READ, cx);
+    advance(cx, 200);
+    assert!(read(&tracker, cx, |t| t.is_progress_visible()));
+    let inner = start(&tracker, "Reading commits…", OperationOptions::READ, cx);
+    assert!(!read(&tracker, cx, |t| t.is_progress_visible()));
+    complete(&tracker, &inner, None, cx);
+    assert_eq!(current(&tracker, cx), Some(outer.id()));
+    assert!(read(&tracker, cx, |t| t.is_progress_visible()));
+}
+
+#[gpui::test]
+fn a_write_keeps_the_status_row_and_cancel_while_reads_start(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let fetch = start(&tracker, "Fetching origin…", OperationOptions::WRITE, cx);
+    advance(cx, 200);
+    let refresh = start(&tracker, "Refreshing…", OperationOptions::BACKGROUND_READ, cx);
+    let read_op = start(&tracker, "Reading the comparison…", OperationOptions::READ, cx);
+    // The row still names the fetch and its progress stays visible: Cancel cancels the fetch, not a read.
+    assert_eq!(current(&tracker, cx), Some(fetch.id()));
+    assert!(read(&tracker, cx, |t| t.is_progress_visible()));
+    assert!(tracker.update(cx, |t, cx| t.cancel(cx)));
+    assert!(fetch.is_cancelled());
+    assert!(!read_op.is_cancelled());
+    assert!(!refresh.is_cancelled());
+    tracker.update(cx, |t, cx| t.cancelled(fetch.id(), cx));
+    // Then the newest operation the user started, before an automatic one.
+    assert_eq!(current(&tracker, cx), Some(read_op.id()));
+    complete(&tracker, &read_op, None, cx);
+    assert_eq!(current(&tracker, cx), Some(refresh.id()));
+}
+
+#[gpui::test]
+fn an_automatic_read_does_not_take_the_status_row_from_the_users_operation(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let search = start(&tracker, "Searching commit messages…", OperationOptions::READ, cx);
+    let refresh = start(&tracker, "Refreshing…", OperationOptions::BACKGROUND_READ, cx);
+    assert_eq!(current(&tracker, cx), Some(search.id()));
+    complete(&tracker, &refresh, None, cx);
+    assert_eq!(current(&tracker, cx), Some(search.id()));
+}
+
+#[gpui::test]
+async fn run_reports_failures_and_cancellations(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let failed = cx.update(|cx| {
+        OperationTracker::run(&tracker, "Fetching…", OperationOptions::READ, None, cx, |_| async {
+            Err::<(), _>(anyhow::anyhow!("fatal: could not read from remote"))
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(failed.await, None);
+    read(&tracker, cx, |t| {
+        assert_eq!(t.error().unwrap().summary, "fatal: could not read from remote");
+        assert_eq!(t.error().unwrap().operation.as_deref(), Some("Fetching…"));
+    });
+
+    let cloning = cx.update(|cx| {
+        OperationTracker::run(&tracker, "Cloning…", OperationOptions::READ, None, cx, |operation| {
+            let (sender, receiver) = futures::channel::oneshot::channel::<()>();
+            let registration = operation.cancel().on_cancel(move || {
+                let _ = sender.send(());
+            });
+            async move {
+                let _ = receiver.await;
+                drop(registration);
+                Err::<(), _>(sgd_core::Cancelled.into())
+            }
+        })
+    });
+    cx.run_until_parked();
+    assert!(tracker.update(cx, |t, cx| t.cancel(cx)));
+    cx.run_until_parked();
+    assert_eq!(cloning.await, None);
+    assert_eq!(read(&tracker, cx, |t| t.notice().map(|n| n.to_string())), Some("Cancelled".into()));
+}
+
+#[gpui::test]
+fn reports_from_a_worker_thread_are_applied_on_the_ui_thread(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let fetch = start(&tracker, "Fetching origin…", OperationOptions::WRITE, cx);
+    let worker = fetch.clone();
+    std::thread::spawn(move || {
+        worker.report(Some("Receiving objects"), Some(0.25));
+        worker.report(None, Some(1.7));
+    })
+    .join()
+    .unwrap();
+    cx.run_until_parked();
+    read(&tracker, cx, |t| {
+        let operation = t.get(fetch.id()).unwrap();
+        assert_eq!(operation.text().as_ref(), "Receiving objects");
+        assert_eq!(operation.progress(), Some(1.0));
+        assert_eq!(operation.progress_percent(), "100%");
+    });
+    fetch.clear_progress();
+    cx.run_until_parked();
+    assert_eq!(read(&tracker, cx, |t| t.get(fetch.id()).unwrap().progress()), None);
+}
+
+#[gpui::test]
+fn a_notice_button_clears_the_notice_then_runs(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let ran = Rc::new(std::cell::Cell::new(0));
+    let counter = ran.clone();
+    let action = NoticeAction::new("Undo", move |_, _| counter.set(counter.get() + 1)).with_tooltip("Undo the commit");
+    tracker.update(cx, |t, cx| t.show_notice(Some("Committed".into()), vec![action], cx));
+    assert_eq!(read(&tracker, cx, |t| t.notice_actions().len()), 1);
+    let window = cx.add_empty_window();
+    window.update(|window, cx| tracker.update(cx, |t, cx| t.run_notice_action("Undo", window, cx)));
+    assert_eq!(ran.get(), 1);
+    assert!(tracker.read_with(window, |t, _| t.notice().is_none() && t.notice_actions().is_empty()));
+    // Once the notice is gone, its button does nothing.
+    window.update(|window, cx| tracker.update(cx, |t, cx| t.run_notice_action("Undo", window, cx)));
+    assert_eq!(ran.get(), 1);
+}
+
+#[test]
+fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first_line() {
+    let worktree = OperationError::from_text(
+        "Preparing worktree (new branch 'qa-wt2')\nfatal: could not create leading directories of 'x': Invalid argument\n",
+        None,
+    );
+    assert_eq!(worktree.summary, "fatal: could not create leading directories of 'x': Invalid argument");
+    assert!(worktree.details.starts_with("Preparing worktree"));
+
+    assert_eq!(
+        OperationError::from_text(
+            "To origin\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'origin'\nhint: Updates were rejected",
+            None
+        )
+        .summary,
+        "error: failed to push some refs to 'origin'"
+    );
+    assert_eq!(
+        OperationError::from_text("Cloning into 'x'...\r\nerror: first\r\nfatal: second\r\n", None).summary,
+        "fatal: second"
+    );
+    assert_eq!(
+        OperationError::from_text("Choose a remote to publish this branch.", None).summary,
+        "Choose a remote to publish this branch."
+    );
+    assert_eq!(OperationError::from_text("  \n ", None).summary, "The operation failed.");
+    // The app's own explanation comes first, Git's output after a blank line: the explanation is the headline.
+    assert_eq!(
+        OperationError::from_text(
+            "origin/main moved after your last fetch. Fetch and try again.\n\nTo origin\nerror: failed to push some refs",
+            None
+        )
+        .summary,
+        "origin/main moved after your last fetch. Fetch and try again."
+    );
+}

@@ -120,7 +120,7 @@ impl Git {
     /// TODO(stream): C# streams the output and stops Git at the first entry; this runs Git to the end.
     pub fn has_changes_inside(&self, submodule: &SubmoduleCheckout, cancel: &Cancel) -> Result<bool> {
         cancel.check()?;
-        let result = self.run(&submodule.directory, &SUBMODULE_STATUS_ARGUMENTS)?;
+        let result = self.run_cancellable(&submodule.directory, &SUBMODULE_STATUS_ARGUMENTS, Some(cancel))?;
         cancel.check()?;
         if result.output.split('\0').any(|record| !record.is_empty()) {
             return Ok(true);

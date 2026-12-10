@@ -11,7 +11,9 @@ use crate::submodules::{SUBMODULE_STATUS_ARGUMENTS, trim_separator};
 use crate::{Git, GitVersion};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 /// The holder name of speed-up writes (`Git::writes_waiting_behind`). C#: `SpeedUpWrite`.
 pub const SPEED_UP_WRITE: &str = "speed-up";
@@ -62,6 +64,32 @@ impl std::fmt::Debug for SpeedUpPlatform {
 pub(crate) struct SpeedUpState {
     platform: RwLock<SpeedUpPlatform>,
     build: Mutex<Option<(GitVersion, bool)>>,
+}
+
+/// A token that cancels itself after a time (C#: `new CancellationTokenSource(TimeSpan)`). Dropping it before then ends
+/// its timer thread.
+struct TimeLimit {
+    cancel: Cancel,
+    _end: Sender<()>,
+}
+
+impl TimeLimit {
+    fn new(limit: Duration) -> TimeLimit {
+        let cancel = Cancel::new();
+        let (end, ended) = mpsc::channel::<()>();
+        let timer = cancel.clone();
+        std::thread::spawn(move || {
+            // Disconnected means the limit was dropped in time.
+            if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+                timer.cancel();
+            }
+        });
+        TimeLimit { cancel, _end: end }
+    }
+
+    fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
 }
 
 fn version_text(version: GitVersion) -> String {
@@ -188,8 +216,9 @@ impl Git {
         if !self.speed_up_platform().has_file_monitor_daemon || !worktree.is_dir() {
             return;
         }
-        // TODO(cancel): C# gives up after 15 seconds.
-        let _ = self.run(worktree, &["fsmonitor--daemon", "stop"]);
+        // Gives up after 15 seconds, as C# does.
+        let limit = TimeLimit::new(Duration::from_secs(15));
+        let _ = self.run_cancellable(worktree, &["fsmonitor--daemon", "stop"], Some(limit.cancel()));
     }
 
     /// The working tree's top folder, or a `GitError`: a bare repository, or a path Git does not see as a checkout's
@@ -202,7 +231,8 @@ impl Git {
             return Err(git_error(format!("The folder {} does not exist.", worktree.display()), -1));
         }
         cancel.check()?;
-        let result = self.run(worktree, &["rev-parse", "--is-inside-work-tree", "--show-prefix"])?;
+        let result =
+            self.run_cancellable(worktree, &["rev-parse", "--is-inside-work-tree", "--show-prefix"], Some(cancel))?;
         cancel.check()?;
         if result.exit_code != 0 || lines(&result.output) != ["true"] {
             return Err(git_error(
@@ -248,9 +278,10 @@ impl Git {
             return Ok(read);
         }
         cancel.check()?;
-        // TODO(cancel): C# gives up after 30 seconds.
+        // Gives up after 30 seconds, as C# does.
+        let limit = TimeLimit::new(Duration::from_secs(30));
         let current = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-        let result = self.run(&current, &["version", "--build-options"])?;
+        let result = self.run_cancellable(&current, &["version", "--build-options"], Some(limit.cancel()))?;
         result.ensure_success(&[])?;
         let read = parse_git_build(&result.output);
         *build = Some(read);
@@ -267,7 +298,7 @@ impl Git {
         let result = self.run_write(
             worktree,
             &["update-index".into(), "--test-untracked-cache".into()],
-            &RunOptions::default(),
+            &RunOptions { cancel: Some(cancel.clone()), ..Default::default() },
         )?;
         Ok(result.exit_code == 0)
     }
@@ -276,8 +307,11 @@ impl Git {
     /// C#: `ReadSpeedUpValuesAsync`.
     fn read_speed_up_values(&self, directory: &Path, cancel: &Cancel) -> Result<SpeedUpValues> {
         cancel.check()?;
-        let result = self
-            .run(directory, &["config", "--local", "--null", "--get-regexp", r"^core\.(fsmonitor|untrackedcache)$"])?;
+        let result = self.run_cancellable(
+            directory,
+            &["config", "--local", "--null", "--get-regexp", r"^core\.(fsmonitor|untrackedcache)$"],
+            Some(cancel),
+        )?;
         cancel.check()?;
         result.ensure_success(&[1])?;
         let (mut monitor, mut untracked, mut custom) = (None, None, false);
@@ -373,7 +407,8 @@ impl Git {
                 continue;
             }
             cancel.check()?;
-            let top = self.run(&path, &["rev-parse", "--is-inside-work-tree", "--show-prefix"])?;
+            let top =
+                self.run_cancellable(&path, &["rev-parse", "--is-inside-work-tree", "--show-prefix"], Some(cancel))?;
             if top.exit_code != 0 || lines(&top.output) != ["true"] {
                 continue;
             }

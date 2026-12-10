@@ -84,8 +84,11 @@ impl Git {
             return Ok(Vec::new());
         }
         cancel.check()?;
-        let result =
-            self.run(worktree, &["config", "--file", ".gitmodules", "--null", "--get-regexp", r"^submodule\."])?;
+        let result = self.run_cancellable(
+            worktree,
+            &["config", "--file", ".gitmodules", "--null", "--get-regexp", r"^submodule\."],
+            Some(cancel),
+        )?;
         cancel.check()?;
         result.ensure_success(&[1])?;
         Ok(parse_declarations(&result.output))
@@ -98,7 +101,7 @@ impl Git {
     /// TODO(stream): C# streams the output and stops Git once `limit` entries arrived; this runs Git to the end.
     pub fn count_changes_inside(&self, submodule: &SubmoduleCheckout, limit: usize, cancel: &Cancel) -> Result<usize> {
         cancel.check()?;
-        let result = self.run(&submodule.directory, &SUBMODULE_STATUS_ARGUMENTS)?;
+        let result = self.run_cancellable(&submodule.directory, &SUBMODULE_STATUS_ARGUMENTS, Some(cancel))?;
         cancel.check()?;
         let mut count = 0;
         for record in result.output.split('\0') {
@@ -140,7 +143,7 @@ impl Git {
         };
         if from.eq_ignore_ascii_case(to) {
             // At the recorded commit: its subject is all there is to read.
-            let same = self.read_commits(directory, &["--no-walk", to])?;
+            let same = self.read_commits(directory, &["--no-walk", to], cancel)?;
             return Ok(match same.and_then(|commits| commits.into_iter().next()) {
                 Some(commit) => empty(Some(commit.clone()), Some(commit), false, false),
                 None => empty(None, None, true, true),
@@ -149,8 +152,9 @@ impl Git {
         let range = format!("{from}...{to}");
         // The two reads are independent: they run side by side, as in C#.
         let (found, counted) = std::thread::scope(|scope| {
-            let endpoints = scope.spawn(|| self.read_commits(directory, &["--no-walk=unsorted", from, to]));
-            let counts = self.run(directory, &["rev-list", "--left-right", "--count", &range, "--"]);
+            let endpoints = scope.spawn(|| self.read_commits(directory, &["--no-walk=unsorted", from, to], cancel));
+            let counts =
+                self.run_cancellable(directory, &["rev-list", "--left-right", "--count", &range, "--"], Some(cancel));
             (endpoints.join().expect("the read does not panic"), counts)
         });
         let found = found?;
@@ -181,7 +185,7 @@ impl Git {
             } else {
                 let mut range = vec!["--no-walk=unsorted"];
                 range.extend(existing);
-                self.read_commits(directory, &range)?.unwrap_or_default()
+                self.read_commits(directory, &range, cancel)?.unwrap_or_default()
             };
             return Ok(empty(find_commit(&known, from), find_commit(&known, to), !has(from), !has(to)));
         };
@@ -192,12 +196,17 @@ impl Git {
         // "rev-list -n 1 <to> --not --remotes" prints <to> when no remote-tracking branch contains it (asked only when
         // <to> has commits of its own: otherwise the recorded commit's history holds it).
         let (ahead_commits, behind_commits, remote) = std::thread::scope(|scope| {
-            let ahead_read =
-                (ahead > 0).then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, to, "--not", from])));
-            let behind_read =
-                (behind > 0).then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, from, "--not", to])));
-            let remote = (ahead > 0)
-                .then(|| self.run(directory, &["rev-list", "--max-count=1", to, "--not", "--remotes", "--"]));
+            let ahead_read = (ahead > 0)
+                .then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, to, "--not", from], cancel)));
+            let behind_read = (behind > 0)
+                .then(|| scope.spawn(|| self.read_commits(directory, &[&maximum, from, "--not", to], cancel)));
+            let remote = (ahead > 0).then(|| {
+                self.run_cancellable(
+                    directory,
+                    &["rev-list", "--max-count=1", to, "--not", "--remotes", "--"],
+                    Some(cancel),
+                )
+            });
             let join = |handle: Option<std::thread::ScopedJoinHandle<'_, Result<Option<Vec<Commit>>>>>| {
                 handle.map(|handle| handle.join().expect("the read does not panic"))
             };
@@ -233,7 +242,11 @@ impl Git {
         ensure_object_id(from)?;
         ensure_object_id(to)?;
         cancel.check()?;
-        let counted = self.run(directory, &["rev-list", "--left-right", "--count", &format!("{from}...{to}"), "--"])?;
+        let counted = self.run_cancellable(
+            directory,
+            &["rev-list", "--left-right", "--count", &format!("{from}...{to}"), "--"],
+            Some(cancel),
+        )?;
         cancel.check()?;
         if counted.exit_code != 0 {
             return Ok(None);
@@ -249,7 +262,7 @@ impl Git {
     }
 
     /// One `git log` in `directory`; `None` when Git refuses (an unknown commit). C#: `ReadCommitsAsync`.
-    fn read_commits(&self, directory: &Path, range: &[&str]) -> Result<Option<Vec<Commit>>> {
+    fn read_commits(&self, directory: &Path, range: &[&str], cancel: &Cancel) -> Result<Option<Vec<Commit>>> {
         let mut args: Vec<String> =
             ["log", "-z", "--no-notes", "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--encoding=UTF-8"]
                 .iter()
@@ -257,7 +270,8 @@ impl Git {
                 .collect();
         args.extend(range.iter().map(|argument| argument.to_string()));
         args.push("--".to_string());
-        let result = self.run_with(directory, &args, &RunOptions::default())?;
+        let options = RunOptions { cancel: Some(cancel.clone()), ..Default::default() };
+        let result = self.run_with(directory, &args, &options)?;
         if result.exit_code != 0 {
             return Ok(None);
         }
@@ -285,9 +299,10 @@ impl Git {
             return Ok(0);
         }
         cancel.check()?;
-        let result = self.run(
+        let result = self.run_cancellable(
             &submodule.directory,
             &["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes", "--"],
+            Some(cancel),
         )?;
         cancel.check()?;
         if result.exit_code != 0 {

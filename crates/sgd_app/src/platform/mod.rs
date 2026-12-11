@@ -9,17 +9,20 @@
 //! | `ThemeService.cs` | `theme_service.rs` (the logic is `sgd_workspace::platform::ThemeService`) |
 //! | `AvaloniaClipboardService.cs`, `AvaloniaFilePicker.cs` | `clipboard.rs`, `file_picker.rs` |
 //! | `PlatformServicesFactory.cs` | `platform_services_factory.rs` |
-//! | `FileSystemFileWatcher.cs` | `file_watcher.rs` (Windows; the other systems have no watcher yet) |
+//! | Avalonia's default macOS application menu | `app_menu.rs` |
+//! | `FileSystemFileWatcher.cs` | `file_watcher.rs` (Windows) and `notify_watcher.rs` (Linux inotify, macOS FSEvents) |
 //!
 //! Not ported: `WindowChrome*.cs`, `X11Frame.cs` and `AvaloniaUiDispatcher.cs` (other branches, or no GPUI
 //! counterpart); `PlatformBootstrap.cs`, whose only job is Avalonia's `AppBuilder` options
 //! (`SIMPLE_GIT_DESKTOP_RENDER`, `SIMPLE_GIT_DESKTOP_COMPOSITION`: renderer and composition modes GPUI does not
 //! expose), so there is nothing to hand to GPUI.
 
+pub mod app_menu;
 pub mod clipboard;
 pub mod file_picker;
 pub mod file_watcher;
 pub mod http_fetcher;
+mod notify_watcher;
 pub mod platform_services_factory;
 pub mod shell;
 pub mod system_git_discovery;

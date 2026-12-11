@@ -12,7 +12,7 @@
 //! and `transfer` (C#: `operation.Options.CanCancel`) is an argument, because the handle does not carry the options.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use sgd_core::Progress;
@@ -22,6 +22,15 @@ use crate::threading::Signal;
 
 /// The sign-in hint's delay.
 pub const SIGN_IN_DELAY: Duration = Duration::from_secs(2);
+
+static SIGN_IN_DELAY_MS: AtomicU64 = AtomicU64::new(SIGN_IN_DELAY.as_millis() as u64);
+
+/// Changes the sign-in hint's delay for the whole process. For tests: the hint waits on the real clock, so on a loaded
+/// machine a write that takes more than 2 s makes it post from its own thread into a test's deterministic scheduler,
+/// which panics. C# gives the watch the shell's `TimeProvider`, which a test controls.
+pub fn set_sign_in_delay(delay: Duration) {
+    SIGN_IN_DELAY_MS.store(delay.as_millis() as u64, Ordering::Relaxed);
+}
 /// C#: `SignInWatch.Text`.
 pub const SIGN_IN_TEXT: &str = "Waiting for sign-in…";
 
@@ -45,7 +54,9 @@ impl SignInWatch {
         let stop = Arc::new(Signal::new());
         let (signal, operation) = (stop.clone(), operation.clone());
         let spawned = std::thread::Builder::new().name("sgd-sign-in".into()).spawn(move || {
-            if signal.wait_timeout(SIGN_IN_DELAY) || operation.is_cancelled() {
+            if signal.wait_timeout(Duration::from_millis(SIGN_IN_DELAY_MS.load(Ordering::Relaxed)))
+                || operation.is_cancelled()
+            {
                 return;
             }
             operation.report(Some(SIGN_IN_TEXT), None);

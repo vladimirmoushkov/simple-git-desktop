@@ -16,7 +16,9 @@
 
 mod git_operation_progress;
 
-pub use git_operation_progress::{GitOperationProgress, Mirror, SIGN_IN_DELAY, SIGN_IN_TEXT, SignInWatch};
+pub use git_operation_progress::{
+    GitOperationProgress, Mirror, SIGN_IN_DELAY, SIGN_IN_TEXT, SignInWatch, set_sign_in_delay,
+};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};

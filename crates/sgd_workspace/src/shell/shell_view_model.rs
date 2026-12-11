@@ -5,7 +5,6 @@
 //! exists. The window is a thin host over it: views read these entities and bind to the commands.
 //!
 //! Seams (C# members not ported yet; each later task plugs in here):
-//! - The stash pane's files and comparison (`StashActions` and `StashWorkflow`'s list and pages are ported).
 //! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
 //! - `CherryPick` (`CherryPickBanner`) and `CherryPickActions`.
 //! - `Updates` (`UpdateCheck`) and `SettingsFeature` (settings, identities, remotes, authentication, speed-up).

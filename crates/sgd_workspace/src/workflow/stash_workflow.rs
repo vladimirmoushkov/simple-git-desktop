@@ -1,27 +1,40 @@
-//! Port of `Workflow/StashWorkflow.cs`, without the stash's files and comparison: the repository's stash list read
-//! after an open and after every refresh (stashes belong to the repository, so one made in another worktree or a
-//! terminal shows after a refresh, off the first-frame path), the rows (`StashItem`), and the page the Changes tab is on
-//! (its own lists, the stash list, or one stash) with the open stash, which `StashActions` apply and delete.
+//! Port of `Workflow/StashWorkflow.cs`: the repository's stash list read after an open and after every refresh
+//! (stashes belong to the repository, so one made in another worktree or a terminal shows after a refresh, off the
+//! first-frame path), the rows (`StashItem`), the page the Changes tab is on (its own lists, the stash list, or one
+//! stash) with the open stash, which `StashActions` apply and delete, and the open stash's files and the selected
+//! file's comparison.
+//!
+//! A stash's files are immutable and cached by commit ID (bounded by entries and bytes). Reads are latest-request-wins
+//! (a generation and the stored `Task`; a newer request or leaving the stash drops the older one) and run as
+//! background operations whose Cancel in the status row shows "Reading the stash's files was cancelled" with Try again.
 //!
 //! Deviations:
-//! - A stash's files, `FilesState`, `SelectFile` and the stash comparison are a later port (the stash pane's views).
-//!   `open_stash` therefore only opens the page.
-//! - `open_list`, `open_stash`, `back` and `close` are state only. In C# they also switch the view to Changes, close
-//!   the submodule list, clear the stash comparison and reveal the Changes comparison; the caller does that (the
-//!   stash pane's later port wires it at the shell).
+//! - A GPUI entity cannot read the entity that is updating it, so the workflow does not read its owner. It holds the
+//!   Changes workflow (to cover and reveal its comparison) and is told by the controller whether the Changes view is
+//!   shown (`set_changes_view`). Opening the list from another view emits `StashEvent::ChangesViewRequested`, which the
+//!   controller answers with `set_view(Changes)`; the page change emits `PageChanged`, after which the controller's
+//!   `active_comparison` is the stash comparison. The submodule list is a later port.
 //! - The list read has no operation of its own and no stamp cache yet (Core has no `ReadStashStamp`), as before.
+//! - The comparison workflow has no `Tracker` yet (its reads are not operations), as in the other workflows.
 //! - A stash whose time Core could not read (`i64::MIN`) shows "unknown date".
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-use gpui::{AppContext as _, Context, EventEmitter, SharedString, Task};
-use sgd_core::StashEntry;
+use std::path::PathBuf;
 
-use super::WorkspaceSession;
+use chrono::{DateTime, Utc};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
+use sgd_core::{CommitFile, DiffRequest, Git, StashEntry, StashFile};
+
+use super::{ChangesWorkflow, ComparisonWorkflow, FileItem, WorkspaceSession};
+use crate::caching::LruCache;
+use crate::comparison::ComparisonService;
 use crate::formatting::RelativeTimeFormatter;
+use crate::operations::{OperationHandle, OperationTracker};
 use crate::settings::PathKeys;
+use crate::shell::ViewState;
+use crate::threading::unless_cancelled;
 
 /// Where the Changes tab is: its own lists, the stash list, or one stash. C#: `StashPage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +62,10 @@ pub enum StashEvent {
     ListApplied,
     /// The page changed.
     PageChanged,
+    /// A stash's files were applied.
+    FilesApplied,
+    /// The stash list was opened from another view: the controller switches to the Changes view.
+    ChangesViewRequested,
 }
 
 /// A stash row: the message (Git's automatic "WIP on …" reads "Work in progress"), then the branch it was made on and
@@ -129,9 +146,23 @@ impl StashItem {
     }
 }
 
+type FilesKey = (PathBuf, String);
+
 /// C#: `StashWorkflow`.
-#[derive(Default)]
 pub struct StashWorkflow {
+    operations: Entity<OperationTracker>,
+    changes: Entity<ChangesWorkflow>,
+    comparison: Entity<ComparisonWorkflow>,
+    files_state: Entity<ViewState>,
+    changes_view: bool,
+    file_cache: LruCache<FilesKey, Arc<Vec<StashFile>>>,
+    files: Arc<Vec<Arc<FileItem>>>,
+    stash_files: Arc<Vec<StashFile>>,
+    selected_file: Option<Arc<FileItem>>,
+    is_loading_files: bool,
+    files_generation: u64,
+    files_task: Option<Task<()>>,
+    files_operation: Option<OperationHandle>,
     items: Vec<Arc<StashItem>>,
     items_repository: Option<String>,
     session: Option<Rc<WorkspaceSession>>,
@@ -146,8 +177,64 @@ pub struct StashWorkflow {
 impl EventEmitter<StashEvent> for StashWorkflow {}
 
 impl StashWorkflow {
-    pub fn new() -> Self {
-        Self::default()
+    pub const FILE_LIST_CACHE_ENTRIES: usize = 32;
+    pub const FILE_LIST_CACHE_BYTES: i64 = 8 * 1024 * 1024;
+    pub const LIST_PLACEHOLDER: &'static str = "Open a stash to see its changes";
+    pub const FILE_PLACEHOLDER: &'static str = "Select a file from this stash";
+
+    pub fn new(
+        operations: Entity<OperationTracker>,
+        changes: Entity<ChangesWorkflow>,
+        service: Arc<ComparisonService>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let comparison = cx.new(|cx| ComparisonWorkflow::new(service, Self::LIST_PLACEHOLDER, cx));
+        let files_state = cx.new(|_| ViewState::new());
+        StashWorkflow {
+            operations,
+            changes,
+            comparison,
+            files_state,
+            changes_view: true,
+            file_cache: LruCache::with_limits(
+                Self::FILE_LIST_CACHE_ENTRIES,
+                Self::FILE_LIST_CACHE_BYTES,
+                |files: &Arc<Vec<StashFile>>| {
+                    64 + files.iter().map(|file| 160 + 2 * file.path.len() as i64).sum::<i64>()
+                },
+            ),
+            files: Arc::default(),
+            stash_files: Arc::default(),
+            selected_file: None,
+            is_loading_files: false,
+            files_generation: 0,
+            files_task: None,
+            files_operation: None,
+            items: Vec::new(),
+            items_repository: None,
+            session: None,
+            read_task: None,
+            reading: false,
+            page: StashPage::None,
+            last_navigation: None,
+            list_selection: None,
+            shown: None,
+        }
+    }
+
+    /// The selected stash file's comparison (read-only, like a commit's file in History).
+    pub fn comparison(&self) -> &Entity<ComparisonWorkflow> {
+        &self.comparison
+    }
+
+    /// Loading, empty and error message for a stash's files.
+    pub fn files_state(&self) -> &Entity<ViewState> {
+        &self.files_state
+    }
+
+    /// The controller tells which view is shown (the Changes comparison is revealed when the pane closes there).
+    pub fn set_changes_view(&mut self, shown: bool) {
+        self.changes_view = shown;
     }
 
     /// Newest first, as Git lists them.
@@ -259,25 +346,32 @@ impl StashWorkflow {
         }
     }
 
-    /// Shows the stash list (the row under the Changes lists). State only: see the module's deviations. Not in a bare
-    /// repository.
+    /// Shows the stash list (the row under the Changes lists), in the Changes view. Not in a bare repository.
     pub fn open_list(&mut self, cx: &mut Context<Self>) {
         if !self.has_stashes() || self.session.as_ref().is_none_or(|session| session.location.is_bare) {
             return;
+        }
+        if !self.changes_view {
+            cx.emit(StashEvent::ChangesViewRequested);
         }
         let keep = self.list_selection.as_ref().filter(|selected| self.items.iter().any(|i| Arc::ptr_eq(i, selected)));
         self.list_selection = keep.or(self.items.first()).cloned();
         self.navigate(StashPage::List, StashNavigation::Open, cx);
     }
 
-    /// Opens one stash. (The stash's files are a later port.)
+    /// Opens one stash: its files, the first one selected and compared.
     pub fn open_stash(&mut self, item: &Arc<StashItem>, cx: &mut Context<Self>) {
-        if self.session.is_none() || !self.items.iter().any(|known| Arc::ptr_eq(known, item)) {
+        let Some(session) = self.session.clone() else { return };
+        if !self.items.iter().any(|known| Arc::ptr_eq(known, item)) {
             return;
         }
         self.list_selection = Some(item.clone());
         if self.shown.as_ref().is_none_or(|shown| !Arc::ptr_eq(shown, item)) || self.page != StashPage::Detail {
             self.set_shown(Some(item.clone()), cx);
+            self.files = Arc::default();
+            self.stash_files = Arc::default();
+            self.selected_file = None;
+            self.load_files(session, item.clone(), cx);
         }
         self.navigate(StashPage::Detail, StashNavigation::Open, cx);
     }
@@ -304,16 +398,220 @@ impl StashWorkflow {
     }
 
     fn leave_detail(&mut self, cx: &mut Context<Self>) {
+        self.files_generation += 1;
+        self.files_task = None;
+        self.end_files_operation(false, cx);
+        self.is_loading_files = false;
         self.set_shown(None, cx);
+        self.files = Arc::default();
+        self.stash_files = Arc::default();
+        self.selected_file = None;
+        self.files_state.update(cx, |state, cx| state.show_content(cx));
     }
 
     fn navigate(&mut self, page: StashPage, how: StashNavigation, cx: &mut Context<Self>) {
         self.last_navigation = Some(how);
+        if page != StashPage::Detail {
+            self.comparison.update(cx, |comparison, cx| comparison.clear(Self::LIST_PLACEHOLDER, cx));
+        }
+        let covering = page != StashPage::None;
+        self.changes.update(cx, |changes, _| changes.set_covered(covering));
         if self.page != page {
             self.page = page;
             cx.emit(StashEvent::PageChanged);
         }
         cx.notify();
+        // The Changes comparison was left alone while the stash pane covered it: show it current again.
+        if !covering && self.changes_view {
+            self.changes.update(cx, |changes, cx| changes.reveal(cx));
+        }
+    }
+
+    /// The Changes view became visible again with the stash pane open: revalidates the shown comparison.
+    pub fn reveal(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = self.selected_file.clone() {
+            self.show_file(&file, cx);
+        }
+    }
+
+    // ------------------------------------------------------------------ one stash: files and comparison
+
+    pub fn files(&self) -> &[Arc<FileItem>] {
+        &self.files
+    }
+
+    pub fn selected_file(&self) -> Option<&Arc<FileItem>> {
+        self.selected_file.as_ref()
+    }
+
+    pub fn is_loading_files(&self) -> bool {
+        self.is_loading_files
+    }
+
+    /// "3 changed files".
+    pub fn files_summary(&self) -> String {
+        match self.files.len() {
+            1 => "1 changed file".to_string(),
+            count => format!("{} changed files", crate::workflow::group(count)),
+        }
+    }
+
+    /// The Core file behind a row of `files` (tracked change or untracked file).
+    pub fn file_of(&self, item: &Arc<FileItem>) -> Option<&StashFile> {
+        self.files.iter().position(|file| Arc::ptr_eq(file, item)).and_then(|index| self.stash_files.get(index))
+    }
+
+    pub fn select_file(&mut self, file: Option<Arc<FileItem>>, cx: &mut Context<Self>) {
+        self.selected_file = file.clone();
+        cx.notify();
+        match file {
+            None => self.comparison.update(cx, |comparison, cx| comparison.clear(Self::FILE_PLACEHOLDER, cx)),
+            Some(file) => self.show_file(&file, cx),
+        }
+    }
+
+    pub fn request_for(&self, file: &Arc<FileItem>) -> Option<DiffRequest> {
+        let session = self.session.as_ref()?;
+        let stash = self.shown.as_ref()?;
+        let stash_file = self.file_of(file)?;
+        Some(Git::stash_diff_request(&session.location, &stash.entry, stash_file))
+    }
+
+    fn show_file(&mut self, file: &Arc<FileItem>, cx: &mut Context<Self>) {
+        let (Some(session), Some(request)) = (self.session.clone(), self.request_for(file)) else { return };
+        let head = session.status.head.clone();
+        self.comparison.update(cx, |comparison, cx| {
+            comparison.show(session.git.clone(), session.location.clone(), request, head, None, cx)
+        });
+    }
+
+    fn load_files(&mut self, session: Rc<WorkspaceSession>, item: Arc<StashItem>, cx: &mut Context<Self>) {
+        let key: FilesKey = (session.location.common_directory.clone(), item.entry.id.clone());
+        if let Some(cached) = self.file_cache.try_get(&key) {
+            self.files_generation += 1;
+            self.files_task = None;
+            self.end_files_operation(false, cx);
+            self.apply_files(cached, cx);
+            return;
+        }
+        self.files_generation += 1;
+        let generation = self.files_generation;
+        self.is_loading_files = true;
+        cx.notify();
+        self.files_state.update(cx, |state, cx| state.show_loading("Reading the stash's files…", cx));
+        self.comparison.update(cx, |comparison, cx| comparison.clear(Self::FILE_PLACEHOLDER, cx));
+        self.end_files_operation(false, cx);
+        let operation = self
+            .operations
+            .update(cx, |tracker, cx| {
+                tracker.start(
+                    "Reading the files in this stash…",
+                    crate::operations::OperationOptions::BACKGROUND_READ,
+                    cx,
+                )
+            })
+            .ok();
+        let cancel = operation.as_ref().map(|operation| operation.cancel().clone());
+        self.files_operation = operation;
+        let (git, location, entry) = (session.git.clone(), session.location.clone(), item.entry.clone());
+        self.files_task = Some(cx.spawn(async move |this, cx| {
+            let read = cx.background_spawn(async move { git.stash_changes(&location, &entry).map(Arc::new) });
+            let outcome = unless_cancelled(read, cancel).await;
+            crate::latency::draw_main_soon();
+            this.update(cx, |this, cx| {
+                if generation != this.files_generation {
+                    return;
+                }
+                match outcome {
+                    None => this.files_cancelled(cx),
+                    Some(Err(error)) => this.files_failed(&error, cx),
+                    Some(Ok(files)) => {
+                        this.file_cache.set(key, files.clone());
+                        if this.shown.as_ref().is_some_and(|shown| shown.entry.id == item.entry.id) {
+                            this.apply_files(files, cx);
+                        }
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn retry_files_handler(&self, cx: &mut Context<Self>) -> crate::Handler {
+        let this = cx.entity().downgrade();
+        Rc::new(move |_, cx| {
+            this.update(cx, |this, cx| {
+                if let (Some(session), Some(item)) = (this.session.clone(), this.shown.clone()) {
+                    this.load_files(session, item, cx);
+                }
+            })
+            .ok();
+        })
+    }
+
+    fn files_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.files_task = None;
+        self.is_loading_files = false;
+        let again = self.retry_files_handler(cx);
+        self.files_state.update(cx, |state, cx| {
+            state.show_empty("Reading the stash's files was cancelled", Some("Try again".into()), Some(again), cx)
+        });
+        self.end_files_operation(true, cx);
+        cx.notify();
+    }
+
+    fn files_failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.files_task = None;
+        self.is_loading_files = false;
+        let again = self.retry_files_handler(cx);
+        let reason = crate::operations::OperationError::from_error(error, None).summary;
+        let message = format!("Unable to read the stash's files. {reason}");
+        self.files_state.update(cx, |state, cx| state.show_error(message, Some("Try again".into()), Some(again), cx));
+        if let Some(operation) = self.files_operation.take() {
+            self.operations.update(cx, |tracker, cx| tracker.fail_with(operation.id(), error, cx));
+        }
+        cx.notify();
+    }
+
+    fn apply_files(&mut self, files: Arc<Vec<StashFile>>, cx: &mut Context<Self>) {
+        self.is_loading_files = false;
+        self.end_files_operation(false, cx);
+        let items: Vec<Arc<FileItem>> = files
+            .iter()
+            .map(|file| {
+                Arc::new(FileItem::from_commit_file(&CommitFile {
+                    path: file.path.clone(),
+                    old_path: file.old_path.clone(),
+                    code: file.code,
+                }))
+            })
+            .collect();
+        let empty = items.is_empty();
+        self.files = Arc::new(items);
+        self.stash_files = files;
+        cx.notify();
+        if empty {
+            self.files_state.update(cx, |state, cx| state.show_empty("This stash has no file changes", None, None, cx));
+            self.comparison.update(cx, |comparison, cx| comparison.clear("This stash has no file changes", cx));
+        } else {
+            self.files_state.update(cx, |state, cx| state.show_content(cx));
+        }
+        cx.emit(StashEvent::FilesApplied);
+        if let Some(first) = self.files.first().cloned() {
+            self.select_file(Some(first), cx);
+        }
+    }
+
+    fn end_files_operation(&mut self, cancelled: bool, cx: &mut Context<Self>) {
+        if let Some(operation) = self.files_operation.take() {
+            self.operations.update(cx, |tracker, cx| {
+                if cancelled {
+                    tracker.cancelled(operation.id(), cx);
+                } else {
+                    tracker.complete(operation.id(), None, Vec::new(), cx);
+                }
+            });
+        }
     }
 
     // ------------------------------------------------------------------ reading the list

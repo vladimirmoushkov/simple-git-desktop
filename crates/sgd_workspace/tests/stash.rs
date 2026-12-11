@@ -10,7 +10,7 @@ use gpui::TestAppContext;
 use sgd_core::StashEntry;
 use sgd_workspace::commands::{CommandRegistry, stash_commands};
 use sgd_workspace::dialogs::{ConfirmationDialog, DialogDefault, DialogModel, form};
-use sgd_workspace::workflow::{StashDialog, StashItem, StashNavigation, StashPage};
+use sgd_workspace::workflow::{StashDialog, StashItem, StashNavigation, StashPage, StashWorkflow};
 
 use common::{Harness, Sandbox, Slot, drain, pump, run};
 
@@ -200,10 +200,16 @@ fn a_stash_made_elsewhere_appears_after_a_refresh_and_a_detached_one_has_no_bran
     });
 }
 
-// C#: StashGitTests.The_list_opens_a_stash_with_its_files_and_goes_back (the navigation; the stash's files and
-// comparison are the stash pane's port).
+fn comparison_complete(app: &Harness, cx: &mut TestAppContext) -> bool {
+    let comparison = app.stashes.read_with(cx, |stashes, _| stashes.comparison().clone());
+    comparison.read_with(cx, |comparison, _| {
+        comparison.document().is_some_and(|shown| shown.document.status() == sgd_model::Status::Complete)
+    })
+}
+
+// C#: StashGitTests.The_list_opens_a_stash_with_its_files_and_goes_back.
 #[gpui::test]
-fn the_list_opens_a_stash_and_goes_back(cx: &mut TestAppContext) {
+fn the_list_opens_a_stash_with_its_files_and_goes_back(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("stash_navigate");
     let main = repository(&sandbox, "navigate");
     write(&sandbox, &main, "notes.txt", "untracked\n");
@@ -220,22 +226,133 @@ fn the_list_opens_a_stash_and_goes_back(cx: &mut TestAppContext) {
         );
         assert!(std::sync::Arc::ptr_eq(stashes.list_selection().unwrap(), &stashes.items()[0]));
     });
+    let list_comparison = app.stashes.read_with(cx, |stashes, _| stashes.comparison().clone());
+    assert_eq!(
+        list_comparison.read_with(cx, |comparison, _| comparison.placeholder().to_string()),
+        StashWorkflow::LIST_PLACEHOLDER
+    );
+    // The stash comparison is the one the user sees while the pane is open.
+    let active = app.controller.read_with(cx, |controller, cx| controller.active_comparison(cx));
+    assert_eq!(active, list_comparison);
+
     app.stashes.update(cx, |stashes, cx| {
         let item = stashes.items()[0].clone();
         stashes.open_stash(&item, cx)
     });
-    app.stashes.read_with(cx, |stashes, _| assert_eq!(stashes.page(), StashPage::Detail));
+    assert!(
+        pump(cx, |cx| {
+            app.stashes.read_with(cx, |stashes, cx| {
+                stashes.files().len() == 2 && stashes.comparison().read(cx).request().is_some()
+            })
+        }),
+        "the stash's files were not read"
+    );
+    app.stashes.read_with(cx, |stashes, cx| {
+        assert_eq!(stashes.page(), StashPage::Detail);
+        let files: Vec<(&str, &str)> = stashes.files().iter().map(|f| (f.path.as_str(), f.letter.as_ref())).collect();
+        assert_eq!(files, [("README.md", "M"), ("notes.txt", "A")]);
+        assert_eq!(stashes.files_summary(), "2 changed files");
+        assert!(std::sync::Arc::ptr_eq(stashes.selected_file().unwrap(), &stashes.files()[0]));
+        let request = stashes.comparison().read(cx).request().unwrap();
+        let shown = stashes.shown().unwrap();
+        assert_eq!(
+            (request.kind, request.commit.as_deref(), request.parent.as_deref()),
+            (sgd_core::DiffKind::Commit, Some(shown.entry.id.as_str()), Some(shown.entry.base_id()))
+        );
+    });
+    app.stashes.update(cx, |stashes, cx| {
+        let file = stashes.files()[1].clone();
+        stashes.select_file(Some(file), cx)
+    });
+    app.stashes.read_with(cx, |stashes, cx| {
+        let request = stashes.comparison().read(cx).request().unwrap();
+        let shown = stashes.shown().unwrap();
+        assert_eq!((request.commit.as_deref(), request.parent.as_deref()), (shown.entry.untracked_id(), None));
+        let file = stashes.file_of(&stashes.files()[1]).unwrap();
+        assert!(file.is_untracked);
+    });
+    assert!(pump(cx, |cx| comparison_complete(&app, cx)));
+    let additions = list_comparison.read_with(cx, |comparison, _| comparison.document().unwrap().document.additions);
+    assert_eq!(additions, 1);
 
     app.stashes.update(cx, |stashes, cx| stashes.back(cx));
     app.stashes.read_with(cx, |stashes, _| {
         assert_eq!((stashes.page(), stashes.last_navigation()), (StashPage::List, Some(StashNavigation::Back)));
         assert!(std::sync::Arc::ptr_eq(stashes.list_selection().unwrap(), &stashes.items()[0]));
         assert!(stashes.shown().is_none());
+        assert!(stashes.files().is_empty());
     });
     app.stashes.update(cx, |stashes, cx| stashes.back(cx));
     app.stashes.read_with(cx, |stashes, _| {
         assert_eq!((stashes.page(), stashes.last_navigation()), (StashPage::None, Some(StashNavigation::Back)));
     });
+    let changes_comparison = app.changes.read_with(cx, |changes, _| changes.comparison().clone());
+    let active = app.controller.read_with(cx, |controller, cx| controller.active_comparison(cx));
+    assert_eq!(active, changes_comparison);
+}
+
+// The stash's files are cached by commit ID: opening it again shows them without reading, and a newer open wins.
+#[gpui::test]
+fn a_stash_s_files_are_cached_and_the_latest_open_wins(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stash_files_cache");
+    let main = repository(&sandbox, "cache");
+    let app = Harness::open(cx, &main);
+    wait_stashes(&app, cx, 2);
+    // Open one stash and, before its read ran, the other: only the second one's files are shown.
+    app.stashes.update(cx, |stashes, cx| {
+        stashes.open_list(cx);
+        let (first, second) = (stashes.items()[0].clone(), stashes.items()[1].clone());
+        stashes.open_stash(&first, cx);
+        stashes.back(cx);
+        stashes.open_stash(&second, cx);
+    });
+    assert!(pump(cx, |cx| app.stashes.read_with(cx, |stashes, _| !stashes.is_loading_files())));
+    app.stashes.read_with(cx, |stashes, _| {
+        assert_eq!(stashes.shown().unwrap().title, "Feature work");
+        assert_eq!(stashes.files().len(), 1);
+    });
+    // Back and open the first again: the cached list is applied at once (no loading state).
+    app.stashes.update(cx, |stashes, cx| {
+        stashes.back(cx);
+        let first = stashes.items()[0].clone();
+        stashes.open_stash(&first, cx);
+    });
+    assert!(pump(cx, |cx| app
+        .stashes
+        .read_with(cx, |stashes, _| !stashes.is_loading_files() && stashes.files().len() == 1)));
+    app.stashes.update(cx, |stashes, cx| {
+        stashes.back(cx);
+        let first = stashes.items()[0].clone();
+        stashes.open_stash(&first, cx);
+    });
+    app.stashes.read_with(cx, |stashes, _| {
+        assert!(!stashes.is_loading_files(), "the cached files are applied without reading");
+        assert_eq!(stashes.files().len(), 1);
+    });
+}
+
+// Cancel in the status row stops the read of a stash's files and offers Try again; a retry reads them.
+#[gpui::test]
+fn cancelling_the_read_of_a_stash_s_files_offers_try_again(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stash_files_cancel");
+    let main = repository(&sandbox, "cancel");
+    let app = Harness::open(cx, &main);
+    wait_stashes(&app, cx, 2);
+    app.stashes.update(cx, |stashes, cx| {
+        stashes.open_list(cx);
+        let item = stashes.items()[0].clone();
+        stashes.open_stash(&item, cx);
+    });
+    // The read is an operation; Cancel is requested before the worker's result arrives.
+    app.operations.update(cx, |operations, cx| {
+        operations.cancel(cx);
+    });
+    assert!(pump(cx, |cx| app.stashes.read_with(cx, |stashes, _| !stashes.is_loading_files())));
+    let state = app.stashes.read_with(cx, |stashes, _| stashes.files_state().clone());
+    let (kind, message) = state.read_with(cx, |state, _| (state.kind(), state.message().to_string()));
+    assert_eq!(kind, sgd_workspace::shell::ViewStateKind::Empty);
+    assert_eq!(message, "Reading the stash's files was cancelled");
+    assert!(app.stashes.read_with(cx, |stashes, _| stashes.files().is_empty()));
 }
 
 // C#: StashGitTests.Stash_changes_asks_for_a_message_and_names_the_stash.

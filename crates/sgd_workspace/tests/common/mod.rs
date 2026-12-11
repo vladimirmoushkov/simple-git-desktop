@@ -64,6 +64,10 @@ fn environment() -> &'static Environment {
             std::env::set_var("GIT_TERMINAL_PROMPT", "0");
             std::env::set_var("GCM_INTERACTIVE", "never");
         }
+        // The "Waiting for sign-in…" hint waits on the real clock and posts from a thread of its own, which a test's
+        // scheduler rejects ("not deterministic") when a write takes more than 2 s on a loaded machine: no test here
+        // may reach it.
+        sgd_workspace::operations::set_sign_in_delay(Duration::from_secs(3600));
         let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
             Some(chosen) => PathBuf::from(chosen),
             None => Git::find().expect("Git is required for these tests.").executable.as_ref().clone(),

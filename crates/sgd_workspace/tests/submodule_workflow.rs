@@ -34,6 +34,8 @@ use common::{Sandbox, TestDiscovery, drain, pump, run};
 // ---------------------------------------------------------------------------------------------- the harness
 
 struct Header {
+    /// Owns the actions the commands run: dropping the shell drops their handlers.
+    _shell: Entity<ShellViewModel>,
     controller: Entity<WorkspaceController>,
     operations: Entity<OperationTracker>,
     settings: Entity<SettingsStore>,
@@ -54,9 +56,6 @@ fn name_of(path: &Path) -> String {
 
 impl Header {
     fn new(cx: &mut TestAppContext) -> Header {
-        // The "Waiting for sign-in…" hint runs on the real clock and posts from its own thread, which a test's
-        // scheduler rejects: no write here may reach it, however slow the machine is.
-        sgd_workspace::operations::set_sign_in_delay(std::time::Duration::from_secs(3600));
         let folder = Sandbox::new("submodule-settings");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
@@ -98,6 +97,7 @@ impl Header {
             (controller.changes().clone(), controller.submodule_list().clone(), controller.submodules().clone())
         });
         let header = Header {
+            _shell: shell,
             controller,
             operations,
             settings,

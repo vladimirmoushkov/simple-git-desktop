@@ -141,6 +141,12 @@ impl DialogState {
         self.loading_text.as_ref()
     }
 
+    /// A note in the footer once the read behind the dialog ended ("Full messages loaded; your edits are kept.").
+    /// C#: the protected `LoadingText` setter.
+    pub fn set_loading_text(&mut self, text: Option<SharedString>) {
+        self.loading_text = text;
+    }
+
     pub fn is_closed(&self) -> bool {
         self.outcome.is_some()
     }

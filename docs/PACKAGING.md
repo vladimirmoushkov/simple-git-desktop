@@ -310,8 +310,8 @@ first Rust release is tagged.
 
 ### Not done yet
 
-- **Signing.** None of the Rust packages is signed: SignPath for the Windows files and Apple notarisation are as for
-  .NET (AGENTS.md, "Releases").
+- **Signing.** None of the Rust packages is signed, as for .NET: SignPath declined for now and there is no Apple
+  notarisation (AGENTS.md, "Releases"). Only the Store's MSIX is signed, by Microsoft.
 - **Third-party notices.** `THIRD-PARTY-RUST.md` lists crates, versions, licence expressions and sources, not the
   licence texts. Inter's OFL text is not in the repository (`crates/sgd_app/assets/fonts` has JetBrains Mono's), and
   libgit2's licence (`libgit2-sys` ships it) is not copied into `licenses/`.

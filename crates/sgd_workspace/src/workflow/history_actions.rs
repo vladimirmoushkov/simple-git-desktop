@@ -1,0 +1,1137 @@
+//! Port of `Workflow/HistoryActions.cs`.
+//!
+//! The History and comparison commands: copy IDs and messages (history order), show a commit in a terminal, paging,
+//! search, undo and squash, and the comparison's file actions (reveal, terminal, editor, export). One entity, attached by
+//! the shell.
+//!
+//! Deviations:
+//! - An entity (`HistoryActions`) instead of a static `Attach`. Command conditions never read it (a command refreshes
+//!   while it is being updated); what they need lives in `Shared` (the platform adapters and the file state).
+//! - Platform adapters come as `HistoryPlatform` (`set_platform`, from `PlatformServices`). Without them the clipboard is
+//!   GPUI's own and the launches are disabled.
+//! - `ResolveAuthor` (C#: a static hook nobody sets, so Git's configured identity signs a squash) is `set_resolve_author`
+//!   with a synchronous callback.
+//! - `ExportPatch` streams Git's patch with `Git::export_diff` into a temporary file next to the target, then moves it.
+//! - After a squash the checkout is re-read in the background (C#: `Refresh()`, which as a user-started read clears the
+//!   notice and any error the write just reported).
+//! - Failures of launches and the clipboard are reported like the registry's `Failed` handler does (the status row,
+//!   operation text = the command's label).
+
+use std::cell::RefCell;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{App, AppContext as _, ClipboardItem, Context, Entity, SharedString, Subscription, Task, WeakEntity};
+use sgd_core::{Cancel, DiffRequest, Identity};
+
+use super::{
+    ChangesActions, ComparisonWorkflow, HistoryRules, HistoryWorkflow, SquashDialog, SquashPlan, StashWorkflow,
+    UndoCommitDialog, WorkspaceController, WorkspaceEvent, WorkspaceSession, display, group,
+};
+use crate::commands::{CommandHandler, CommandRegistry, history_commands as ids};
+use crate::dialogs::{DialogModel, DialogService};
+use crate::operations::{OperationError, OperationOptions, OperationTracker};
+use crate::platform::{
+    ClipboardService, EditorLauncher, FileFilter, FilePicker, PlatformServices, ShellLaunchError, ShellLauncher,
+};
+use crate::settings::SettingsStore;
+use crate::shell::ComposerViewModel;
+
+/// The adapters History's actions use (a slice of `PlatformServices`). C#: `shell.Platform`.
+#[derive(Clone)]
+pub struct HistoryPlatform {
+    pub clipboard: Rc<dyn ClipboardService>,
+    pub shell: Option<Arc<dyn ShellLauncher>>,
+    pub editor: Option<Arc<dyn EditorLauncher>>,
+    pub files: Option<Rc<dyn FilePicker>>,
+}
+
+impl Default for HistoryPlatform {
+    /// GPUI's clipboard, and no launcher, editor or picker.
+    fn default() -> Self {
+        Self { clipboard: Rc::new(GpuiClipboard), shell: None, editor: None, files: None }
+    }
+}
+
+impl From<&PlatformServices> for HistoryPlatform {
+    fn from(services: &PlatformServices) -> Self {
+        Self {
+            clipboard: services.clipboard.clone(),
+            shell: Some(services.shell.clone()),
+            editor: Some(services.editor.clone()),
+            files: Some(services.files.clone()),
+        }
+    }
+}
+
+/// The clipboard of the GPUI platform, for a shell started without `PlatformServices`.
+struct GpuiClipboard;
+
+impl ClipboardService for GpuiClipboard {
+    fn set_text(&self, text: &str, cx: &mut App) -> anyhow::Result<()> {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        Ok(())
+    }
+}
+
+/// The visible comparison's file on disk: its path, whether it exists, and the nearest existing folder inside the
+/// checkout. Checked on a worker whenever the request changes (no disk access on the UI thread).
+#[derive(Default)]
+struct FileState {
+    generation: u64,
+    path: Option<PathBuf>,
+    folder: Option<PathBuf>,
+    exists: bool,
+    /// What the state was last computed for (the request and the checkout), so a notification that changed neither
+    /// does no work.
+    key: Option<(Option<DiffRequest>, Option<String>)>,
+}
+
+impl FileState {
+    fn reason(&self) -> &'static str {
+        if self.path.is_none() { "Select a file" } else { "The file's folder is not in this checkout" }
+    }
+
+    fn missing_reason(&self) -> &'static str {
+        if self.path.is_none() { "Select a file" } else { "The file does not exist in this checkout" }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Shared {
+    platform: Rc<RefCell<HistoryPlatform>>,
+    file: Rc<RefCell<FileState>>,
+}
+
+type ResolveAuthor = Rc<dyn Fn(&WorkspaceSession, &App) -> Option<Identity>>;
+
+/// C#: `HistoryActions`.
+pub struct HistoryActions {
+    workspace: Entity<WorkspaceController>,
+    operations: Entity<OperationTracker>,
+    history: Entity<HistoryWorkflow>,
+    composer: Entity<ComposerViewModel>,
+    changes_actions: Entity<ChangesActions>,
+    commands: Entity<CommandRegistry>,
+    dialogs: Entity<DialogService>,
+    settings: Entity<SettingsStore>,
+    shared: Shared,
+    resolve_author: Option<ResolveAuthor>,
+    file_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The commands that follow the selection (C#: `selectionCommands`).
+const SELECTION_COMMANDS: [&str; 9] = [
+    ids::COPY_COMMIT_ID,
+    ids::COPY_SHOWN_COMMIT_ID,
+    ids::COPY_COMMIT_MESSAGE,
+    ids::SHOW_IN_TERMINAL,
+    ids::UNDO_COMMIT,
+    ids::SQUASH_COMMITS,
+    ids::NEWER_COMMITS,
+    ids::OLDER_COMMITS,
+    ids::CLEAR_SEARCH,
+];
+
+const FILE_COMMANDS: [&str; 6] = [
+    ids::REVEAL_FILE,
+    ids::OPEN_FILE_EXTERNALLY,
+    ids::OPEN_IN_EDITOR,
+    ids::OPEN_TERMINAL_HERE,
+    ids::COPY_PATH,
+    ids::EXPORT_PATCH,
+];
+
+impl HistoryActions {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        workspace: Entity<WorkspaceController>,
+        operations: Entity<OperationTracker>,
+        composer: Entity<ComposerViewModel>,
+        changes_actions: Entity<ChangesActions>,
+        commands: Entity<CommandRegistry>,
+        dialogs: Entity<DialogService>,
+        settings: Entity<SettingsStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let history = workspace.read(cx).history().clone();
+        let changes_comparison = workspace.read(cx).changes().read(cx).comparison().clone();
+        let stashes = workspace.read(cx).stashes().clone();
+        let stash_comparison = stashes.read(cx).comparison().clone();
+        let history_comparison = history.read(cx).comparison().clone();
+        let mut subscriptions = vec![
+            // Selection, eligibility, paging, search and the revision read all notify the workflow.
+            cx.observe(&history, |this, _, cx| this.refresh_selection_commands(cx)),
+            cx.subscribe(&workspace, |this, _, event: &WorkspaceEvent, cx| {
+                if matches!(
+                    event,
+                    WorkspaceEvent::Opened | WorkspaceEvent::Refreshed { .. } | WorkspaceEvent::ViewChanged(_)
+                ) {
+                    this.update_file_state(true, cx);
+                }
+            }),
+            // A close has no event, only a notification (the session is gone).
+            cx.observe(&workspace, |this, _, cx| this.update_file_state(false, cx)),
+            // The stash pane opening or closing changes which comparison the file commands act on.
+            cx.observe(&stashes, |this, _: Entity<StashWorkflow>, cx| this.update_file_state(false, cx)),
+        ];
+        for comparison in [changes_comparison, history_comparison, stash_comparison] {
+            subscriptions.push(cx.observe(&comparison, |this, _, cx| this.update_file_state(false, cx)));
+        }
+        let this = Self {
+            workspace,
+            operations,
+            history,
+            composer,
+            changes_actions,
+            commands,
+            dialogs,
+            settings,
+            shared: Shared::default(),
+            resolve_author: None,
+            file_task: None,
+            _subscriptions: subscriptions,
+        };
+        this.attach(cx);
+        this.attach_external_actions(cx);
+        this.refresh_selection_commands(cx);
+        this
+    }
+
+    /// The adapters the actions use (clipboard, launcher, editor, pickers). Call it once the platform is known.
+    pub fn set_platform(&mut self, platform: HistoryPlatform, cx: &mut Context<Self>) {
+        *self.shared.platform.borrow_mut() = platform;
+        self.refresh_selection_commands(cx);
+        self.refresh_file_commands(cx);
+    }
+
+    /// Resolves the author of a squash (the changes feature's identity rules). `None`, or a `None` result, lets Git use
+    /// its configured identity. C#: the static `ResolveAuthor`.
+    pub fn set_resolve_author(&mut self, resolve: Option<ResolveAuthor>) {
+        self.resolve_author = resolve;
+    }
+
+    // ------------------------------------------------------------------ the selection's commands
+
+    fn refresh_selection_commands(&self, cx: &mut Context<Self>) {
+        let history = self.history.read(cx);
+        let count = history.selection_count();
+        let other = history.is_other_branch();
+        let undo = history.undo().clone();
+        let squash = history.squash().clone();
+        let copy_ids =
+            if count > 1 { format!("Copy {} commit IDs", group(count)) } else { "Copy commit ID".to_string() };
+        let copy_messages = if count > 1 {
+            format!("Copy {} commit messages", group(count))
+        } else {
+            "Copy commit message".to_string()
+        };
+        let squash_label =
+            if count > 1 { format!("Squash {} commits…", group(count)) } else { "Squash commits…".to_string() };
+        self.commands.update(cx, |commands, cx| {
+            commands.set_label(ids::COPY_COMMIT_ID, &copy_ids, cx);
+            commands.set_label(ids::COPY_COMMIT_MESSAGE, &copy_messages, cx);
+            commands.set_label(ids::SQUASH_COMMITS, &squash_label, cx);
+            // Another branch's history: undo and squash edit the checked-out branch, so they leave the menu.
+            commands.set_visible(ids::UNDO_COMMIT, count <= 1 && !other, cx);
+            commands.set_visible(ids::SQUASH_COMMITS, count > 1 && !other, cx);
+            commands.set_visible(ids::SHOW_IN_TERMINAL, count <= 1, cx);
+            commands.set_description(
+                ids::UNDO_COMMIT,
+                if undo.allowed { &undo.reason } else { HistoryRules::UNDO_DESCRIPTION },
+                cx,
+            );
+            commands.set_description(
+                ids::SQUASH_COMMITS,
+                if squash.allowed { &squash.reason } else { "Combine the selected commits into one" },
+                cx,
+            );
+            for id in SELECTION_COMMANDS {
+                commands.refresh(id, cx);
+            }
+        });
+    }
+
+    fn refresh_file_commands(&self, cx: &mut Context<Self>) {
+        self.commands.update(cx, |commands, cx| {
+            for id in FILE_COMMANDS {
+                commands.refresh(id, cx);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------ small helpers
+
+    fn show_notice(&self, notice: String, cx: &mut Context<Self>) {
+        self.operations.update(cx, |tracker, cx| tracker.show_notice(Some(SharedString::from(notice)), Vec::new(), cx));
+    }
+
+    /// A failure outside a tracked operation, shown in the status row under the command's label.
+    fn report(&self, message: &str, label: &str, cx: &mut Context<Self>) {
+        let error = OperationError::from_text(message, Some(label));
+        self.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
+    }
+
+    fn set_clipboard(&self, text: &str, label: &str, cx: &mut Context<Self>) -> bool {
+        let clipboard = self.shared.platform.borrow().clipboard.clone();
+        match clipboard.set_text(text, cx) {
+            Ok(()) => true,
+            Err(error) => {
+                self.report(&error.to_string(), label, cx);
+                false
+            }
+        }
+    }
+
+    /// Starts a launch on a worker; a failure is reported under `label`.
+    fn launch(
+        &mut self,
+        label: &'static str,
+        work: impl FnOnce() -> Result<(), ShellLaunchError> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { work() }).await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| this.report(error.message(), label, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------ commits
+
+    fn copy_commit_id(&mut self, cx: &mut Context<Self>) {
+        let list: Vec<String> =
+            self.history.read(cx).selected_in_list_order().iter().map(|item| item.commit.id.clone()).collect();
+        if list.is_empty() {
+            return;
+        }
+        if !self.set_clipboard(&list.join("\n"), "Copy commit ID", cx) {
+            return;
+        }
+        self.show_notice(
+            if list.len() == 1 {
+                format!("Copied {}", &list[0][..list[0].len().min(8)])
+            } else {
+                format!("Copied {} commit IDs", group(list.len()))
+            },
+            cx,
+        );
+    }
+
+    fn copy_shown_commit_id(&mut self, cx: &mut Context<Self>) {
+        let Some(commit) = self.history.read(cx).selected_commit().cloned() else { return };
+        if self.set_clipboard(&commit.commit.id, "Copy commit ID", cx) {
+            self.show_notice(format!("Copied {}", commit.commit.short_id()), cx);
+        }
+    }
+
+    fn copy_commit_message(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let commits: Vec<_> =
+            self.history.read(cx).selected_in_list_order().iter().map(|item| item.commit.clone()).collect();
+        let read = self.history.update(cx, |history, cx| history.read_messages(&commits, cx));
+        cx.spawn(async move |this, cx| {
+            let Some(messages) = read.await else { return };
+            let text = messages
+                .iter()
+                .map(|message| message.trim_end())
+                .filter(|message| !message.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            this.update(cx, |this, cx| {
+                if text.is_empty() {
+                    this.show_notice(
+                        if commits.len() == 1 {
+                            "The selected commit has no message."
+                        } else {
+                            "The selected commits have no message."
+                        }
+                        .to_string(),
+                        cx,
+                    );
+                    return;
+                }
+                if this.set_clipboard(&text, "Copy commit message", cx) {
+                    this.show_notice(
+                        if commits.len() == 1 {
+                            "Copied the commit message".to_string()
+                        } else {
+                            format!("Copied {} commit messages", group(commits.len()))
+                        },
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+    }
+
+    /// Why "Show commit in terminal" is off, or `None` (C#: `TerminalBlocked`).
+    fn terminal_blocked(history: &HistoryWorkflow, shared: &Shared) -> Option<String> {
+        let [item] = history.selected_commits() else { return Some("Select one commit".into()) };
+        if !HistoryRules::is_full_object_id(&item.commit.id) {
+            return Some("This commit has no full object ID".into());
+        }
+        let can_run = shared.platform.borrow().shell.as_ref().is_some_and(|shell| shell.can_run_in_terminal());
+        if !can_run {
+            return Some("Running a command in a terminal is not supported on this system".into());
+        }
+        None
+    }
+
+    fn show_in_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return };
+        let Some(item) = self.history.read(cx).selected_commits().first().cloned() else { return };
+        let Some(shell) = self.shared.platform.borrow().shell.clone() else { return };
+        let (directory, git) = (session.checkout_path(), session.git.executable.display().to_string());
+        let arguments: Vec<String> =
+            ["--no-pager", "show", "--no-ext-diff", "--stat", "--format=fuller", &item.commit.id, "--"]
+                .map(String::from)
+                .into();
+        self.launch("Show commit in terminal", move || shell.run_in_terminal(&directory, &git, &arguments), cx);
+    }
+
+    // ------------------------------------------------------------------ undo
+
+    /// Undo the latest commit after a confirmation naming it; the write is `ChangesActions::undo_commit`, shared with
+    /// the composer's strip.
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let history = self.history.read(cx);
+        let [item] = history.selected_commits() else { return Task::ready(()) };
+        let Some(branch) = session.status.branch.clone() else { return Task::ready(()) };
+        if !history.undo().allowed {
+            return Task::ready(());
+        }
+        let commit = item.commit.clone();
+        let key = session.location.git_directory.to_string_lossy().into_owned();
+        let keeps_draft = self.composer.read(cx).has_draft(&key);
+        let dialog = cx.new(|_| UndoCommitDialog::new(commit.clone(), branch.clone(), None, keeps_draft));
+        let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog, cx));
+        cx.spawn(async move |this, cx| {
+            if !completion.await {
+                return;
+            }
+            let next = this
+                .update(cx, |this, cx| {
+                    // Re-check after the dialog: the checkout may have moved meanwhile (Core checks again under its
+                    // write lock).
+                    let current = this.workspace.read(cx).session().cloned();
+                    let writing = this.operations.read(cx).is_writing();
+                    match current {
+                        Some(current)
+                            if current.location == session.location
+                                && current.status.head.as_deref() == Some(commit.id.as_str())
+                                && current.status.branch.as_deref() == Some(branch.as_str())
+                                && !writing =>
+                        {
+                            // One undo write for the app: the composer's (tracker, uncancellable, lists re-read,
+                            // message back, notice). It re-reads the checkout after success and failure alike.
+                            Some(
+                                this.changes_actions.update(cx, |actions, cx| {
+                                    actions.undo_commit(&current, branch, commit.id.clone(), cx)
+                                }),
+                            )
+                        }
+                        _ => {
+                            this.operations.update(cx, |tracker, cx| {
+                                tracker.report_error(
+                                    OperationError {
+                                        summary: "The checkout changed. Select the latest commit again to undo it."
+                                            .into(),
+                                        details: "The checkout changed while the confirmation was open.".into(),
+                                        operation: Some("Undo commit".into()),
+                                    },
+                                    cx,
+                                )
+                            });
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(write) = next {
+                write.await;
+            }
+        })
+    }
+
+    // ------------------------------------------------------------------ squash
+
+    pub fn squash(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let history = self.history.read(cx);
+        let Some(plan) = history.squash_plan().cloned().filter(|_| history.squash().allowed) else {
+            return Task::ready(());
+        };
+        // The dialog opens at once on the subjects History already holds; the full messages load behind it and replace
+        // them unless the user edited the field. Squash is enabled at once: confirming early uses the field as it is.
+        let dialog = cx.new(|_| SquashDialog::new(plan.clone()));
+        let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+        let message_ids = plan.ids();
+        let (git, location) = (session.git.clone(), session.location.clone());
+        let workspace = self.workspace.clone();
+        let same_location = session.location.clone();
+        dialog.update(cx, |dialog, cx| {
+            let _ = dialog.load_behind(
+                "Loading the full messages…",
+                move |cancel: Cancel| async move { git.read_messages(&location, &message_ids, &cancel) },
+                move |dialog, messages, cx| {
+                    if workspace.read(cx).session().is_some_and(|current| current.location == same_location) {
+                        dialog.messages_loaded(&messages, cx);
+                    }
+                },
+                |dialog, _error, cx| dialog.messages_failed(cx),
+                cx,
+            );
+        });
+        cx.spawn(async move |this, cx| {
+            if !shown.await {
+                return;
+            }
+            let message = dialog.read_with(cx, |dialog, _| dialog.message().trim().to_string());
+            let run = this
+                .update(cx, |this, cx| {
+                    // Re-validate after the dialog (R32): same checkout, same tip, same selection, still eligible.
+                    let current = this.workspace.read(cx).session().cloned();
+                    let again = this.history.read(cx).squash_plan().map(SquashPlan::ids);
+                    let writing = this.operations.read(cx).is_writing();
+                    match current {
+                        Some(current)
+                            if current.status.head.as_deref() == Some(plan.expected_head.as_str())
+                                && again.as_ref() == Some(&plan.ids())
+                                && !writing =>
+                        {
+                            Some(this.run_squash(current, &plan, message, cx))
+                        }
+                        _ => {
+                            this.operations.update(cx, |tracker, cx| {
+                                tracker.report_error(
+                                    OperationError {
+                                        summary: "The checkout changed. Select the commits again to squash them."
+                                            .into(),
+                                        details: "HEAD, the branch or the selection changed while the squash message was edited."
+                                            .into(),
+                                        operation: Some("Squash commits".into()),
+                                    },
+                                    cx,
+                                )
+                            });
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(run) = run {
+                run.await;
+                // Either way the tip may have moved: re-read the status (History reloads when the tip changed).
+                this.update(cx, |this, cx| this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx)))
+                    .ok();
+            }
+        })
+    }
+
+    fn run_squash(
+        &mut self,
+        session: Rc<WorkspaceSession>,
+        plan: &SquashPlan,
+        message: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<()>> {
+        let author = self.resolve_author.as_ref().and_then(|resolve| resolve(&session, cx));
+        let count = plan.oldest_first.len();
+        let (branch, expected, commit_ids) = (plan.branch.clone(), plan.expected_head.clone(), plan.ids());
+        let (git, location) = (session.git.clone(), session.location.clone());
+        OperationTracker::run(
+            &self.operations,
+            format!("Squashing {count} commits…"),
+            OperationOptions::UNCANCELLABLE_WRITE,
+            Some(SharedString::from(format!("Squashed {count} commits"))),
+            cx,
+            move |handle| {
+                handle.enter_finishing(Some(&format!("Squashing {count} commits on {branch}…")));
+                async move { git.squash_commits(&location, &branch, &expected, &commit_ids, &message, author.as_ref()) }
+            },
+        )
+    }
+
+    // ------------------------------------------------------------------ comparison files
+
+    fn active_comparison(&self, cx: &App) -> Entity<ComparisonWorkflow> {
+        self.workspace.read(cx).active_comparison(cx)
+    }
+
+    fn active_request(&self, cx: &App) -> Option<DiffRequest> {
+        let workspace = self.workspace.read(cx);
+        workspace.has_session().then(|| workspace.active_comparison(cx).read(cx).request().cloned()).flatten()
+    }
+
+    /// Re-derives the file the commands act on. `force`: even when the request and checkout are the ones the state was
+    /// last computed for (a refresh: the file may have appeared or gone).
+    fn update_file_state(&mut self, force: bool, cx: &mut Context<Self>) {
+        let request = self.active_request(cx);
+        let root = self.workspace.read(cx).session().map(|session| session.checkout_path());
+        let key = (request.clone(), root.clone());
+        if !force && self.shared.file.borrow().key.as_ref() == Some(&key) {
+            return;
+        }
+        let path = match (&request, &root) {
+            (Some(request), Some(root)) => full_path(root, request),
+            _ => None,
+        };
+        let generation = {
+            let mut state = self.shared.file.borrow_mut();
+            state.generation += 1;
+            state.key = Some(key);
+            state.path = path.clone();
+            state.folder = None;
+            state.exists = false;
+            state.generation
+        };
+        self.refresh_file_commands(cx);
+        let (Some(path), Some(root)) = (path, root) else {
+            self.file_task = None;
+            return;
+        };
+        let shared = self.shared.file.clone();
+        self.file_task = Some(cx.spawn(async move |this, cx| {
+            let (exists, folder) = cx
+                .background_spawn(async move {
+                    let exists = path.is_file();
+                    let mut folder = path.parent().map(Path::to_path_buf);
+                    while let Some(candidate) = &folder
+                        && !candidate.is_dir()
+                    {
+                        folder = candidate.parent().map(Path::to_path_buf);
+                    }
+                    let folder = folder.filter(|folder| is_inside(Path::new(&root), folder));
+                    (exists, folder)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                {
+                    let mut state = shared.borrow_mut();
+                    if state.generation != generation {
+                        return;
+                    }
+                    state.exists = exists;
+                    state.folder = folder;
+                }
+                this.refresh_file_commands(cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// The editor chosen in Settings, else the OS default editor (C#: `SettingsFeature.OpenInEditorAsync`).
+    fn open_in_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let editor_path = self.settings.read(cx).current().editor_path.clone().filter(|path| !path.trim().is_empty());
+        let platform = self.shared.platform.borrow().clone();
+        let file = path.display().to_string();
+        match (platform.editor, platform.shell) {
+            (Some(editor), _) => {
+                self.launch("Open in editor", move || editor.open_in_editor(editor_path.as_deref(), &file), cx)
+            }
+            (None, Some(shell)) => self.launch("Open in editor", move || shell.open_file(&file), cx),
+            (None, None) => {}
+        }
+    }
+
+    fn open_externally(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(shell) = self.shared.platform.borrow().shell.clone() else { return };
+        let file = path.display().to_string();
+        self.launch("Open externally", move || shell.open_file(&file), cx);
+    }
+
+    /// Saves the full patch of the visible comparison (streamed by Git into a temporary file next to the target, then
+    /// moved over it) and opens it in the editor chosen in Settings, or the OS default.
+    pub fn export_patch(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let comparison = self.active_comparison(cx);
+        let Some(request) = comparison.read(cx).request().cloned() else { return Task::ready(()) };
+        let Some(files) = self.shared.platform.borrow().files.clone() else { return Task::ready(()) };
+        let name = request.path.rsplit('/').next().unwrap_or(&request.path).to_string();
+        let filters = [FileFilter::new("Patch files", &["*.patch", "*.diff"]), FileFilter::new("All files", &["*"])];
+        let picked = files.pick_save_file(
+            "Save patch",
+            Some(&format!("{name}.patch")),
+            Some(&session.checkout_path()),
+            &filters,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let target = match picked.await {
+                Ok(Some(target)) => target,
+                Ok(None) => return,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.report(&error.to_string(), "Export patch…", cx)).ok();
+                    return;
+                }
+            };
+            let saved = this
+                .update(cx, |this, cx| {
+                    let file_name = Path::new(&target)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let git = session.git.clone();
+                    let (request, written) = (request.clone(), target.clone());
+                    OperationTracker::run(
+                        &this.operations,
+                        format!("Saving the patch of {name}…"),
+                        OperationOptions::READ,
+                        Some(SharedString::from(format!("Saved {file_name}"))),
+                        cx,
+                        move |handle| {
+                            let cancel = handle.cancel().clone();
+                            async move { write_patch(&git, &request, Path::new(&written), &cancel) }
+                        },
+                    )
+                })
+                .ok();
+            let Some(saved) = saved else { return };
+            if saved.await.is_some() {
+                this.update(cx, |this, cx| this.open_in_editor(PathBuf::from(&target), cx)).ok();
+            }
+        })
+    }
+
+    // ------------------------------------------------------------------ attaching
+
+    /// The comparison's one suggested action for binary and too-large files ("Open externally"). It is asked while a
+    /// comparison updates, possibly inside the workspace controller's own update, so it reads no entity: the checkout
+    /// is the request's own directory.
+    fn attach_external_actions(&self, cx: &mut Context<Self>) {
+        let actions: WeakEntity<Self> = cx.weak_entity();
+        let workspace = self.workspace.read(cx);
+        let comparisons = [
+            workspace.changes().read(cx).comparison().clone(),
+            self.history.read(cx).comparison().clone(),
+            workspace.stashes().read(cx).comparison().clone(),
+        ];
+        for comparison in comparisons {
+            let actions = actions.clone();
+            comparison.update(cx, |comparison, _| {
+                comparison.set_external_action(Some(Rc::new(move |request: &DiffRequest, _: &App| {
+                    let path = full_path(&display(&request.directory), request)?;
+                    let actions = actions.clone();
+                    let run: crate::Handler = Rc::new(move |_, cx| {
+                        let path = path.clone();
+                        actions.update(cx, |actions, cx| actions.open_externally(path, cx)).ok();
+                    });
+                    Some((SharedString::from("Open externally"), run))
+                })));
+            });
+        }
+    }
+
+    fn attach(&self, cx: &mut Context<Self>) {
+        let actions: WeakEntity<Self> = cx.weak_entity();
+        let history = self.history.clone();
+        let shared = self.shared.clone();
+        let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
+        let run = |actions: &WeakEntity<Self>, f: fn(&mut Self, &mut Context<Self>)| {
+            let actions = actions.clone();
+            CommandHandler::new(move |_, cx| {
+                actions.update(cx, f).ok();
+            })
+        };
+        let run_task = |actions: &WeakEntity<Self>, f: fn(&mut Self, &mut Context<Self>) -> Task<()>| {
+            let actions = actions.clone();
+            CommandHandler::new(move |_, cx| {
+                actions.update(cx, |this, cx| f(this, cx).detach()).ok();
+            })
+        };
+
+        // ---- commits
+        {
+            let when = history.clone();
+            handlers.push((
+                ids::COPY_COMMIT_ID,
+                run(&actions, Self::copy_commit_id)
+                    .when(move |cx| when.read(cx).selection_count() > 0)
+                    .disabled_reason(|_| Some("Select a commit".into())),
+            ));
+        }
+        {
+            let when = history.clone();
+            handlers.push((
+                ids::COPY_SHOWN_COMMIT_ID,
+                run(&actions, Self::copy_shown_commit_id)
+                    .when(move |cx| when.read(cx).selected_commit().is_some())
+                    .disabled_reason(|_| Some("Select a commit".into())),
+            ));
+        }
+        {
+            let (when, reason) = (history.clone(), history.clone());
+            handlers.push((
+                ids::COPY_COMMIT_MESSAGE,
+                run_task(&actions, Self::copy_commit_message)
+                    .when(move |cx| {
+                        let history = when.read(cx);
+                        history.selection_count() > 0 && !history.is_reading_revisions()
+                    })
+                    .disabled_reason(move |cx| {
+                        Some(
+                            if reason.read(cx).selection_count() == 0 {
+                                "Select a commit"
+                            } else {
+                                "Reading commit messages…"
+                            }
+                            .to_string(),
+                        )
+                    }),
+            ));
+        }
+        {
+            let (when, reason) = (history.clone(), history.clone());
+            let (when_shared, reason_shared) = (shared.clone(), shared.clone());
+            handlers.push((
+                ids::SHOW_IN_TERMINAL,
+                run(&actions, Self::show_in_terminal)
+                    .when(move |cx| Self::terminal_blocked(when.read(cx), &when_shared).is_none())
+                    .disabled_reason(move |cx| Self::terminal_blocked(reason.read(cx), &reason_shared)),
+            ));
+        }
+        {
+            let (when, reason, run_on) = (history.clone(), history.clone(), history.clone());
+            handlers.push((
+                ids::NEWER_COMMITS,
+                CommandHandler::new(move |_, cx| run_on.update(cx, |history, cx| history.newer_page(cx)))
+                    .when(move |cx| when.read(cx).can_go_newer())
+                    .disabled_reason(move |cx| {
+                        Some(
+                            if reason.read(cx).is_loading_commits() {
+                                "Reading commits…"
+                            } else {
+                                "This is the newest page"
+                            }
+                            .to_string(),
+                        )
+                    }),
+            ));
+        }
+        {
+            let (when, reason, run_on) = (history.clone(), history.clone(), history.clone());
+            handlers.push((
+                ids::OLDER_COMMITS,
+                CommandHandler::new(move |_, cx| run_on.update(cx, |history, cx| history.older_page(cx)))
+                    .when(move |cx| when.read(cx).can_go_older())
+                    .disabled_reason(move |cx| {
+                        Some(
+                            if reason.read(cx).is_loading_commits() {
+                                "Reading commits…"
+                            } else {
+                                "This is the oldest page"
+                            }
+                            .to_string(),
+                        )
+                    }),
+            ));
+        }
+        {
+            let (when, run_on) = (history.clone(), history.clone());
+            handlers.push((
+                ids::CLEAR_SEARCH,
+                CommandHandler::new(move |_, cx| run_on.update(cx, |history, cx| history.clear_search(cx)))
+                    .when(move |cx| {
+                        let history = when.read(cx);
+                        history.has_search_text() || history.is_search_active()
+                    })
+                    .disabled_reason(|_| Some("Nothing to clear".into())),
+            ));
+        }
+        {
+            let (when, reason) = (history.clone(), history.clone());
+            handlers.push((
+                ids::UNDO_COMMIT,
+                run_task(&actions, Self::undo)
+                    .when(move |cx| when.read(cx).undo().allowed)
+                    .disabled_reason(move |cx| Some(reason.read(cx).undo().reason.clone())),
+            ));
+        }
+        {
+            let (when, reason) = (history.clone(), history.clone());
+            handlers.push((
+                ids::SQUASH_COMMITS,
+                run_task(&actions, Self::squash)
+                    .when(move |cx| when.read(cx).squash().allowed)
+                    .disabled_reason(move |cx| Some(reason.read(cx).squash().reason.clone())),
+            ));
+        }
+
+        // ---- comparison file actions
+        {
+            let (when, reason, run_shared) = (shared.clone(), shared.clone(), shared.clone());
+            let actions = actions.clone();
+            handlers.push((
+                ids::REVEAL_FILE,
+                CommandHandler::new(move |_, cx| {
+                    let (exists, path, folder) = {
+                        let state = run_shared.file.borrow();
+                        (state.exists, state.path.clone(), state.folder.clone())
+                    };
+                    let Some(shell) = run_shared.platform.borrow().shell.clone() else { return };
+                    actions
+                        .update(cx, |actions, cx| match (exists, path, folder) {
+                            (true, Some(path), _) => {
+                                let file = path.display().to_string();
+                                actions.launch("Reveal in the file manager", move || shell.reveal_file(&file), cx)
+                            }
+                            (_, _, Some(folder)) => {
+                                let folder = folder.display().to_string();
+                                actions.launch("Reveal in the file manager", move || shell.open_folder(&folder), cx)
+                            }
+                            _ => {}
+                        })
+                        .ok();
+                })
+                .when(move |_| when.file.borrow().folder.is_some() && when.platform.borrow().shell.is_some())
+                .disabled_reason(move |_| file_reason(&reason, FileReason::Folder)),
+            ));
+        }
+        {
+            let (when, reason, run_shared) = (shared.clone(), shared.clone(), shared.clone());
+            let actions = actions.clone();
+            handlers.push((
+                ids::OPEN_FILE_EXTERNALLY,
+                CommandHandler::new(move |_, cx| {
+                    let path = run_shared.file.borrow().path.clone();
+                    if let Some(path) = path {
+                        actions.update(cx, |actions, cx| actions.open_externally(path, cx)).ok();
+                    }
+                })
+                .when(move |_| when.file.borrow().exists && when.platform.borrow().shell.is_some())
+                .disabled_reason(move |_| file_reason(&reason, FileReason::Exists)),
+            ));
+        }
+        {
+            let (when, reason, run_shared) = (shared.clone(), shared.clone(), shared.clone());
+            let actions = actions.clone();
+            handlers.push((
+                ids::OPEN_IN_EDITOR,
+                CommandHandler::new(move |_, cx| {
+                    let path = run_shared.file.borrow().path.clone();
+                    if let Some(path) = path {
+                        actions.update(cx, |actions, cx| actions.open_in_editor(path, cx)).ok();
+                    }
+                })
+                .when(move |_| {
+                    let platform = when.platform.borrow();
+                    when.file.borrow().exists && (platform.editor.is_some() || platform.shell.is_some())
+                })
+                .disabled_reason(move |_| file_reason(&reason, FileReason::Exists)),
+            ));
+        }
+        {
+            let (when, reason, run_shared) = (shared.clone(), shared.clone(), shared.clone());
+            let actions = actions.clone();
+            handlers.push((
+                ids::OPEN_TERMINAL_HERE,
+                CommandHandler::new(move |_, cx| {
+                    let folder = run_shared.file.borrow().folder.clone();
+                    let Some(shell) = run_shared.platform.borrow().shell.clone() else { return };
+                    if let Some(folder) = folder {
+                        let folder = folder.display().to_string();
+                        actions
+                            .update(cx, |actions, cx| {
+                                actions.launch("Open terminal here", move || shell.open_terminal(&folder), cx)
+                            })
+                            .ok();
+                    }
+                })
+                .when(move |_| when.file.borrow().folder.is_some() && when.platform.borrow().shell.is_some())
+                .disabled_reason(move |_| file_reason(&reason, FileReason::Folder)),
+            ));
+        }
+        {
+            let (when, reason, run_shared) = (shared.clone(), shared.clone(), shared.clone());
+            let actions = actions.clone();
+            handlers.push((
+                ids::COPY_PATH,
+                CommandHandler::new(move |_, cx| {
+                    let path = run_shared.file.borrow().path.clone();
+                    if let Some(path) = path {
+                        actions
+                            .update(cx, |actions, cx| {
+                                let text = path.display().to_string();
+                                if actions.set_clipboard(&text, "Copy path", cx) {
+                                    actions.show_notice(format!("Copied {text}"), cx);
+                                }
+                            })
+                            .ok();
+                    }
+                })
+                .when(move |_| when.file.borrow().path.is_some())
+                .disabled_reason(move |_| file_reason(&reason, FileReason::Path)),
+            ));
+        }
+        {
+            let workspace = self.workspace.clone();
+            let when_shared = shared.clone();
+            let has_request = move |cx: &App| {
+                let workspace = workspace.read(cx);
+                workspace.has_session() && workspace.active_comparison(cx).read(cx).request().is_some()
+            };
+            handlers.push((
+                ids::EXPORT_PATCH,
+                run_task(&actions, Self::export_patch)
+                    .when(move |cx| has_request(cx) && when_shared.platform.borrow().files.is_some())
+                    .disabled_reason(|_| Some("Select a file".into())),
+            ));
+        }
+        self.commands.update(cx, |commands, cx| {
+            for (id, handler) in handlers {
+                commands.set_handler(id, handler, cx);
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FileReason {
+    Folder,
+    Exists,
+    Path,
+}
+
+/// The tooltip of a disabled file command (C#: `Reason` and `MissingReason`).
+fn file_reason(shared: &Shared, which: FileReason) -> Option<String> {
+    let state = shared.file.borrow();
+    Some(
+        match which {
+            FileReason::Exists => state.missing_reason(),
+            FileReason::Folder | FileReason::Path => state.reason(),
+        }
+        .to_string(),
+    )
+}
+
+/// Streams the patch into a temporary file next to `target`, then moves it over the target. The temporary file never
+/// outlives the call.
+fn write_patch(git: &sgd_core::Git, request: &DiffRequest, target: &Path, cancel: &Cancel) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = format!(
+        "{:x}{:x}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let temporary = PathBuf::from(format!("{}.{unique}.tmp", target.display()));
+    let result = (|| -> anyhow::Result<()> {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let mut output = std::io::BufWriter::with_capacity(64 * 1024, file);
+        git.export_diff(request, &mut output, Some(cancel))?;
+        output.flush()?;
+        drop(output);
+        std::fs::rename(&temporary, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// `Path.GetFullPath` without the file system: separators and `.` and `..` resolved.
+fn lexical(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !result.pop() {
+                    result.push("..");
+                }
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    result
+}
+
+/// `folder` is `root` or below it (component-wise; case-insensitive on Windows, as `Path.GetRelativePath` is).
+fn is_inside(root: &Path, folder: &Path) -> bool {
+    let (root, folder) = (lexical(Path::new(&display(root))), lexical(Path::new(&display(folder))));
+    let mut folder = folder.components();
+    for expected in root.components() {
+        match folder.next() {
+            Some(actual) if same_component(expected, actual) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn same_component(a: Component, b: Component) -> bool {
+    if cfg!(windows) {
+        a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// The checkout path of a request's file, if it stays inside the checkout (R32's rule).
+fn full_path(checkout: &str, request: &DiffRequest) -> Option<PathBuf> {
+    let root = lexical(&std::path::absolute(checkout).ok()?);
+    let full = lexical(&std::path::absolute(request.directory.join(&request.path)).ok()?);
+    is_inside(&root, &full).then(|| PathBuf::from(display(&full)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(directory: &str, path: &str) -> DiffRequest {
+        DiffRequest {
+            directory: PathBuf::from(directory),
+            path: path.into(),
+            old_path: None,
+            kind: sgd_core::DiffKind::Worktree,
+            commit: None,
+            parent: None,
+            ignore_whitespace: false,
+            full_context: false,
+        }
+    }
+
+    fn root() -> String {
+        std::env::temp_dir().join("sgd-history-actions-root").display().to_string()
+    }
+
+    #[test]
+    fn a_file_inside_the_checkout_has_a_full_path() {
+        let root = root();
+        let path = full_path(&root, &request(&root, "src/lib.rs")).expect("inside");
+        assert!(path.ends_with(Path::new("src").join("lib.rs")));
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_checkout_has_none() {
+        let root = root();
+        assert!(full_path(&root, &request(&root, "../outside.txt")).is_none());
+        assert!(full_path(&root, &request(&root, "src/../../outside.txt")).is_none());
+    }
+
+    #[test]
+    fn dots_inside_the_checkout_resolve() {
+        let root = root();
+        let path = full_path(&root, &request(&root, "src/../docs/./readme.md")).expect("inside");
+        assert!(path.ends_with(Path::new("docs").join("readme.md")));
+        assert!(!path.to_string_lossy().contains(".."));
+    }
+
+    #[test]
+    fn a_sibling_folder_with_the_same_prefix_is_outside() {
+        let root = root();
+        let sibling = format!("{root}-other");
+        assert!(!is_inside(Path::new(&root), Path::new(&sibling)));
+        assert!(is_inside(Path::new(&root), Path::new(&root)));
+    }
+}

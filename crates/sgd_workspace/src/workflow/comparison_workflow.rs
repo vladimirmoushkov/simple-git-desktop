@@ -8,7 +8,8 @@
 //!
 //! Deviations: documents are read whole (see `ComparisonService`), so there is no partial document, no `Prefetch`
 //! (the open does not overlap the first comparison with the lists yet) and no `Prewarm`; `Tracker` (the status-row
-//! operation for slow reads, set by C#'s `HistoryActions`) and `ExternalAction` are seams for those ports. Events
+//! operation for slow reads, set by C#'s `HistoryActions`) is a seam for that port; `ExternalAction` is
+//! `set_external_action`, set by `HistoryActions`. Events
 //! replace the C# `Document`/`Presented`/`DocumentUpdated` notifications; the view keeps the layout, which is a view
 //! setting in C# too.
 
@@ -16,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
 use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
 use sgd_model::{Document, Status};
 
@@ -71,6 +72,10 @@ pub enum ComparisonEvent {
     Failed { request: DiffRequest, message: String },
 }
 
+/// The one suggested action for binary and too-large comparisons ("Open externally"): its label and what it does
+/// (C#: `ExternalAction`, a `Func<DiffRequest, (string Label, ICommand Command)?>`).
+pub type ExternalAction = Rc<dyn Fn(&DiffRequest, &App) -> Option<(SharedString, crate::Handler)>>;
+
 /// The last request as the owner gave it (without the toolbar's options), for Try again and option changes.
 #[derive(Clone)]
 struct Last {
@@ -102,6 +107,7 @@ pub struct ComparisonWorkflow {
     syntax_task: Option<Task<()>>,
     syntax_busy: bool,
     timings: Timings,
+    external_action: Option<ExternalAction>,
 }
 
 impl EventEmitter<ComparisonEvent> for ComparisonWorkflow {}
@@ -131,7 +137,14 @@ impl ComparisonWorkflow {
             syntax_task: None,
             syntax_busy: false,
             timings: Timings::default(),
+            external_action: None,
         }
+    }
+
+    /// The one suggested action for binary and too-large comparisons ("Open externally"), provided by the shell with the
+    /// platform launcher. `None` hides the action. Applies from the next state change.
+    pub fn set_external_action(&mut self, action: Option<ExternalAction>) {
+        self.external_action = action;
     }
 
     /// The centered message shown instead of the comparison (no selection, loading, empty, error).
@@ -492,6 +505,11 @@ impl ComparisonWorkflow {
             return;
         };
         let document = &shown.document;
+        let external = self.external_action.clone().and_then(|action| action(&request, cx));
+        let (external_label, external_run) = match external {
+            Some((label, run)) => (Some(label), Some(run)),
+            None => (None, None),
+        };
         match document.status() {
             Status::Failed => {
                 let summary = document
@@ -512,7 +530,7 @@ impl ComparisonWorkflow {
                     "This comparison is too large to show here (more than {} lines).",
                     super::change_selection::group(sgd_model::MAX_SOURCE_ROWS)
                 );
-                self.state.update(cx, |state, cx| state.show_empty(message, None, None, cx));
+                self.state.update(cx, |state, cx| state.show_empty(message, external_label, external_run, cx));
             }
             Status::Complete => {
                 let binary = document.header.is_binary || document.message.as_deref() == Some("Binary file changed");
@@ -522,7 +540,8 @@ impl ComparisonWorkflow {
                     let text = conflict.empty_text.clone();
                     self.state.update(cx, |state, cx| state.show_empty(text, None, None, cx));
                 } else if let Some(notice) = document.notice() {
-                    self.state.update(cx, |state, cx| state.show_empty(notice, None, None, cx));
+                    let (label, run) = if binary { (external_label, external_run) } else { (None, None) };
+                    self.state.update(cx, |state, cx| state.show_empty(notice, label, run, cx));
                 } else if empty {
                     let text = if request.ignore_whitespace {
                         "No changes with whitespace ignored"

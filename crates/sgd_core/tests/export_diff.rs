@@ -35,10 +35,33 @@ fn export_diff_writes_git_s_patch_of_a_commit() {
     assert!(text.contains("diff --git a/a.txt b/a.txt"), "{text}");
     assert!(text.contains("+two"), "{text}");
     // The same bytes Git prints for the same arguments.
-    let expected = run(&repo, &["diff-tree", "--root", "--no-commit-id", "-r", "-p", "--no-color", "--no-ext-diff",
-        "--no-textconv", "--no-relative", "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/",
-        "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ", "--submodule=short",
-        "-M", "-l500", "--unified=3", &id, "--", "a.txt"]);
+    let expected = run(
+        &repo,
+        &[
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "-r",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--diff-algorithm=myers",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+            "--output-indicator-context= ",
+            "--submodule=short",
+            "-M",
+            "-l500",
+            "--unified=3",
+            &id,
+            "--",
+            "a.txt",
+        ],
+    );
     assert_eq!(text.replace("\r\n", "\n"), expected.replace("\r\n", "\n"));
 }
 

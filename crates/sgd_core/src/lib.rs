@@ -673,13 +673,7 @@ impl Git {
         cancel: Option<&Cancel>,
     ) -> Result<()> {
         let args = patch_arguments(request)?;
-        self.process().copy_output(
-            &request.directory,
-            &args,
-            destination,
-            request.kind == DiffKind::Untracked,
-            cancel,
-        )
+        self.process().copy_output(&request.directory, &args, destination, request.kind == DiffKind::Untracked, cancel)
     }
 
     /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity). None when

@@ -86,7 +86,7 @@ mod windows {
                 }
                 let file = OpenOptions::new().read(!write).write(write).open(device);
                 if let Ok(file) = file {
-                    SetStdHandle(which, file.into_raw_handle().cast());
+                    SetStdHandle(which, file.into_raw_handle());
                 }
             }
         }

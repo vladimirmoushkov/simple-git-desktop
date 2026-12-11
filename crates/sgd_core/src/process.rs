@@ -357,7 +357,6 @@ impl GitProcess {
     }
 
     /// Copies Git's standard output to `destination` (C#: `CopyOutputAsync`).
-    #[allow(dead_code)] // for the blob preview
     pub fn copy_output(
         &self,
         directory: &Path,

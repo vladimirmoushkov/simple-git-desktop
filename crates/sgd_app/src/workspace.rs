@@ -186,7 +186,10 @@ impl Workspace {
                     this.milestones.history_files = true;
                     cx.notify();
                 }
-                HistoryEvent::UnpushedApplied | HistoryEvent::PagingChanged => {}
+                HistoryEvent::UnpushedApplied
+                | HistoryEvent::PagingChanged
+                | HistoryEvent::MissingApplied
+                | HistoryEvent::BranchesApplied => {}
             }),
             cx.subscribe(&search, |this, input, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Changed => {

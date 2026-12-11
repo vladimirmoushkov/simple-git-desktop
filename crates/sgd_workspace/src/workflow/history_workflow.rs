@@ -8,9 +8,12 @@
 //! Deviations: the workflow holds the session the controller hands it (`set_session`) instead of reading its owner
 //! (a GPUI entity cannot read the entity that is updating it). Pages are read whole (`Git::history_page` and
 //! `Git::history_search_page`), so there are no partial rows ("3 matches so far"). `HistoryWorkflow.Branches.cs`
-//! (another branch's history, missing marks, pending selections), cherry-pick eligibility, commit messages
-//! (`ReadMessagesAsync`) and the prewarm of the next file's comparison are later ports: `tip_of` is the checked-out
-//! head and the hooks they need are marked "Branches seam".
+//! (another branch's history, missing marks, pending selections, cherry-pick eligibility) is the `branches` module
+//! below this one; commit messages (`ReadMessagesAsync`) are `read_messages`. The prewarm of the next file's
+//! comparison is a later port.
+
+mod branches;
+mod revisions;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,7 +22,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
-use sgd_core::{Commit, DiffKind, DiffRequest};
+use sgd_core::{Cancel, Commit, DiffKind, DiffRequest};
 
 use super::change_selection::group;
 use super::{CommitItem, ComparisonWorkflow, Eligibility, FileItem, HistoryRules, SquashPlan, WorkspaceSession};
@@ -73,6 +76,19 @@ pub enum HistoryEvent {
     UnpushedApplied,
     /// The newer/older commands may have changed state.
     PagingChanged,
+    /// The missing marks of the shown branch were applied to the rows (C#: `MissingApplied`).
+    MissingApplied,
+    /// The branch list was read (C#: `BranchesApplied`).
+    BranchesApplied,
+}
+
+pub use branches::HistoryBranch;
+
+/// The running read of commit messages (C#: `_revisionRead` and its operation).
+struct RevisionRead {
+    cancel: Cancel,
+    operation: Option<OperationHandle>,
+    _task: Task<()>,
 }
 
 type FileListKey = (PathBuf, String, Option<String>);
@@ -115,6 +131,12 @@ pub struct HistoryWorkflow {
     undo: Eligibility,
     squash: Eligibility,
     squash_plan: Option<SquashPlan>,
+    /// History of another branch (`HistoryWorkflow.Branches.cs`).
+    branches: branches::BranchState,
+    /// A revision read (commit messages) is running; it blocks undo and squash like R32's `_revisionRead`.
+    is_reading_revisions: bool,
+    revision: Option<RevisionRead>,
+    revision_generation: u64,
     /// Exact unpushed ids (Core: `rev-list @{upstream}..HEAD`) for one session object; every refresh makes a new
     /// session, so a refresh asks again (Core answers from its stamp cache when unchanged).
     unpushed: Option<(Rc<WorkspaceSession>, HashSet<String>)>,
@@ -183,6 +205,10 @@ impl HistoryWorkflow {
             undo: Eligibility::no("Select the latest commit to undo it"),
             squash: Eligibility::no("Select two or more consecutive commits to squash them"),
             squash_plan: None,
+            branches: branches::BranchState::new(),
+            is_reading_revisions: false,
+            revision: None,
+            revision_generation: 0,
             unpushed: None,
             unpushed_requested: None,
             commits_generation: 0,
@@ -357,9 +383,9 @@ impl HistoryWorkflow {
         self.selected_parent.as_ref()
     }
 
-    /// Another branch's history is shown (Branches seam: always false until that port).
-    pub fn is_other_branch(&self) -> bool {
-        false
+    /// A revision read (commit messages) is running: undo and squash wait for it.
+    pub fn is_reading_revisions(&self) -> bool {
+        self.is_reading_revisions
     }
 
     /// No read of History is in flight (the comparison's own reads are not counted).
@@ -398,7 +424,7 @@ impl HistoryWorkflow {
             return;
         }
         let Some(session) = self.session.clone() else { return };
-        let Some(tip) = tip_of(&session) else { return };
+        let Some(tip) = self.tip_of(&session) else { return };
         if Some(query.as_str()) == self.active_query.as_deref()
             && !self.search_cancelled
             && (self.is_searching || self.page.as_ref().is_some_and(|page| page.query.as_deref() == Some(&query)))
@@ -425,7 +451,7 @@ impl HistoryWorkflow {
         self.search_cancelled = false;
         self.page_number = 0;
         if let Some(session) = self.session.clone()
-            && let Some(tip) = tip_of(&session)
+            && let Some(tip) = self.tip_of(&session)
         {
             let select_first = self.selected_commit.is_none();
             self.read(session, tip, None, 0, select_first, cx);
@@ -517,10 +543,30 @@ impl HistoryWorkflow {
     pub fn refresh_eligibility(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             self.set_eligibility(Eligibility::no(NOT_OPEN), Eligibility::no(NOT_OPEN), None, cx);
+            self.set_cherry_pick(Eligibility::no(NOT_OPEN), None, cx);
             return;
         };
-        let busy = self.operations.read(cx).is_writing();
+        let writing = self.operations.read(cx).is_writing();
+        let busy = writing || self.is_reading_revisions;
         let bare = session.location.is_bare;
+        self.refresh_cherry_pick(&session, bare, writing, cx);
+        if self.is_other_branch() {
+            // Undo and squash edit the checked-out branch: they need its own history on screen.
+            self.set_eligibility(
+                Eligibility::no("Show this checkout's history to undo a commit"),
+                Eligibility::no("Show this checkout's history to squash commits"),
+                None,
+                cx,
+            );
+            let mut changed = false;
+            for item in self.commits.iter() {
+                changed |= item.set_can_undo(false);
+            }
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
         let selected: Vec<Commit> = self.selected_commits.iter().map(|item| item.commit.clone()).collect();
         let undo = HistoryRules::can_undo(&selected, &session.status, bare, busy);
         let chain = if selected.len() >= 2 { self.loaded_chain(&session) } else { Vec::new() };
@@ -581,10 +627,21 @@ impl HistoryWorkflow {
     }
 
     fn apply_marks(&mut self, session: &Rc<WorkspaceSession>, cx: &mut Context<Self>) {
+        let missing_changed = self.apply_missing_marks(session);
+        if self.is_other_branch() {
+            let mut changed = missing_changed;
+            for item in self.commits.iter() {
+                changed |= item.set_unpushed(false);
+            }
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
         let chain = self.loaded_chain(session);
         let unpushed = HistoryRules::unpushed(&chain, &session.status);
         let exact = self.unpushed.as_ref().filter(|(known, _)| Rc::ptr_eq(known, session)).map(|(_, ids)| ids);
-        let mut changed = false;
+        let mut changed = missing_changed;
         for item in self.commits.iter() {
             let id = item.commit.id.to_lowercase();
             changed |= item.set_unpushed(unpushed.contains(&id) || exact.is_some_and(|ids| ids.contains(&id)));
@@ -595,6 +652,11 @@ impl HistoryWorkflow {
     }
 
     fn request_unpushed(&mut self, session: &Rc<WorkspaceSession>, cx: &mut Context<Self>) {
+        self.request_missing(session, cx);
+        // Another branch on screen: its rows carry the missing marks, not unpushed ones.
+        if self.is_other_branch() {
+            return;
+        }
         let status = &session.status;
         // Nothing ahead of an upstream (or none): there is nothing to mark and nothing to read.
         if status.upstream.is_none() || status.ahead == 0 || status.head.is_none() {
@@ -769,6 +831,8 @@ impl HistoryWorkflow {
 
     /// A different checkout was opened: nothing of the previous one stays.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.reset_branch(cx);
+        self.cancel_revision_read(cx);
         self.unpushed_task = None;
         self.unpushed = None;
         self.unpushed_requested = None;
@@ -813,7 +877,8 @@ impl HistoryWorkflow {
     /// The History view became visible (or the checkout was refreshed while it is visible).
     pub fn enter(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
-        let Some(tip) = tip_of(&session) else {
+        self.read_branches(&session, cx);
+        let Some(tip) = self.tip_of(&session) else {
             self.set_summary("This checkout has no commits", None);
             if !self.commits.is_empty() {
                 self.commits = Arc::default();
@@ -908,7 +973,7 @@ impl HistoryWorkflow {
             return;
         }
         let Some(session) = self.session.clone() else { return };
-        let Some(tip) = tip_of(&session) else { return };
+        let Some(tip) = self.tip_of(&session) else { return };
         self.page_number -= 1;
         let select_first = self.active_query.is_none();
         self.read(session, tip, self.active_query.clone(), self.page_number, select_first, cx);
@@ -919,7 +984,7 @@ impl HistoryWorkflow {
             return;
         }
         let Some(session) = self.session.clone() else { return };
-        let Some(tip) = tip_of(&session) else { return };
+        let Some(tip) = self.tip_of(&session) else { return };
         self.page_number += 1;
         let select_first = self.active_query.is_none();
         self.read(session, tip, self.active_query.clone(), self.page_number, select_first, cx);
@@ -934,7 +999,7 @@ impl HistoryWorkflow {
     pub fn retry_commits(&mut self, cx: &mut Context<Self>) {
         self.search_cancelled = false;
         if let Some(session) = self.session.clone()
-            && let Some(tip) = tip_of(&session)
+            && let Some(tip) = self.tip_of(&session)
         {
             let select_first = self.active_query.is_none();
             self.read(session, tip, self.active_query.clone(), self.page_number, select_first, cx);
@@ -1181,7 +1246,10 @@ impl HistoryWorkflow {
         } else {
             self.commits_state.update(cx, |state, cx| state.show_content(cx));
         }
-        // Branches seam: `TakePendingSelection` (a cherry-picked commit to select) goes here.
+        let pending = self.take_pending_selection(&page.commits);
+        if let Some(first) = pending.first().cloned() {
+            self.set_selection(pending, Some(first), cx);
+        }
         if self.selected_commits.is_empty() {
             let reselect = self
                 .selected_commit
@@ -1224,7 +1292,7 @@ impl HistoryWorkflow {
                 };
                 let range = format!("{}–{}", group(first), group(last));
                 let branch =
-                    session.status.branch.clone().unwrap_or_else(|| format!("detached HEAD at {}", short(&page.tip)));
+                    self.shown_branch_name(session).unwrap_or_else(|| format!("detached HEAD at {}", short(&page.tip)));
                 match total {
                     Some(all) => self.set_summary(
                         format!("{range} of {}", group(all as usize)),
@@ -1442,11 +1510,6 @@ fn option_ptr_eq<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
         (None, None) => true,
         _ => false,
     }
-}
-
-/// The tip whose history is shown (Branches seam: another branch's tip goes here).
-fn tip_of(session: &WorkspaceSession) -> Option<String> {
-    session.status.head.clone()
 }
 
 /// The History search treats this text as a commit ID first (C#: `LooksLikeCommitId`).

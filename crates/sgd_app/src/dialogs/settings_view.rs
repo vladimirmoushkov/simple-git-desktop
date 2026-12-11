@@ -10,10 +10,11 @@ use sgd_workspace::dialogs::DialogActions as _;
 use sgd_workspace::platform::ThemePreference;
 use sgd_workspace::settings::SettingsDialog;
 
-use super::{command_state, run_command};
+use super::command_button;
+use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::{
     Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, Segment, field_label,
-    group_heading, hint_line, icon_button, segments,
+    group_heading, hint_line, icon_button, live_hint_line, segments,
 };
 use crate::kit::ic;
 use crate::palette::Palette;
@@ -242,13 +243,14 @@ impl Render for SettingsView {
                              tip: &'static str| {
             let dialog = self.dialog.clone();
             Segment::new(id, label, icon, theme == value)
+                .accessible_name(format!("{label} theme"))
                 .tooltip(tip)
                 .focus(&self.themes[index])
                 .on_press(move |_, cx| dialog.update(cx, |dialog, cx| dialog.set_theme(value, cx)))
         };
         let theme_box = div()
             .child(field_label("Theme", &palette))
-            .child(div().flex().flex_row().child(segments(&palette).children([
+            .child(div().flex().flex_row().child(segments("theme", "Theme", &palette).children([
                 theme_segment(
                     0,
                     "theme-system",
@@ -262,8 +264,9 @@ impl Render for SettingsView {
             ])))
             .child(hint_line("Applies at once; Cancel restores the previous theme.", false, false, &palette));
 
-        let (copy_enabled, copy_tip) = command_state(settings_commands::COPY_DIAGNOSTICS, cx)
-            .unwrap_or((false, SharedString::from("Copy a report for a bug report")));
+        let copy_diagnostics =
+            command_button("copy-diagnostics", settings_commands::COPY_DIAGNOSTICS, "Copy diagnostics", cx)
+                .focus(&self.copy_diagnostics);
         let about_box = div()
             .flex()
             .flex_col()
@@ -276,7 +279,7 @@ impl Render for SettingsView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(div().flex_none().text_size(px(13.)).child(about))
+                            .child(div().flex_none().text_size(px(13.)).child(a11y::text("about", about)))
                             .child(
                                 div()
                                     .id("edition-text")
@@ -287,30 +290,31 @@ impl Render for SettingsView {
                                     .text_size(px(13.))
                                     .text_color(palette.text_muted)
                                     .tooltip(crate::kit::tip(edition.clone()))
+                                    .a11y(A11y::text(edition.clone()))
                                     .child(edition),
                             )
-                            .child(
-                                div().flex_none().ml(px(8.)).child(
-                                    Button::new("copy-diagnostics", "Copy diagnostics")
-                                        .enabled(copy_enabled)
-                                        .focus(&self.copy_diagnostics)
-                                        .tooltip(copy_tip)
-                                        .on_press(|window, cx| {
-                                            run_command(settings_commands::COPY_DIAGNOSTICS, window, cx)
-                                        }),
-                                ),
-                            ),
+                            .child(div().flex_none().ml(px(8.)).child(copy_diagnostics)),
                     )
-                    .child(div().mt(px(4.)).text_size(px(12.)).text_color(palette.text_muted).child(licence))
-                    .child(hint_line(diagnostics_hint, false, false, &palette)),
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(a11y::text("licence", licence)),
+                    )
+                    // C#: `LiveSetting="Polite"`, so "Copied" is announced.
+                    .child(live_hint_line("diagnostics-hint", diagnostics_hint, &palette)),
             )
             .children(show_updates.then(|| {
                 let dialog = self.dialog.clone();
                 div()
                     .child(
-                        CheckBox::new("check-for-updates", updates_label, updates_on).focus(&self.updates).on_toggle(
-                            move |on, _, cx| dialog.update(cx, |dialog, cx| dialog.set_check_for_updates(on, cx)),
-                        ),
+                        CheckBox::new("check-for-updates", updates_label, updates_on)
+                            .help(updates_hint)
+                            .focus(&self.updates)
+                            .on_toggle(move |on, _, cx| {
+                                dialog.update(cx, |dialog, cx| dialog.set_check_for_updates(on, cx))
+                            }),
                     )
                     .child(hint_line(updates_hint, false, true, &palette))
             }));

@@ -1,14 +1,19 @@
 //! A framed list of selectable rows (C#: `ListBox Classes="plain"`): the profiles and the saved accounts. One row is
 //! selected; a click selects it, a double click or Enter activates it, Delete removes it, Up, Down, Home and End move
 //! the selection. The rows are the owner's elements (`row(index, selected)`); the list only frames, selects and scrolls.
+//!
+//! Accessibility: a list box named `label`; each row an option named by `name(index)` with its place and selection.
+//! Focus stays on the list (as in Avalonia), and the selected row claims GPUI's active descendant, so a reader
+//! announces the row as Up and Down move the selection.
 
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, ElementId, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*, px,
 };
 
+use super::a11y::{A11y, AccessibleExt as _};
 use crate::palette::Palette;
 
 actions!(sg_list_box, [Up, Down, First, Last, Activate, Remove]);
@@ -26,6 +31,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 type RowFn = Rc<dyn Fn(usize, bool, &Palette) -> AnyElement>;
+type NameFn = Rc<dyn Fn(usize) -> SharedString>;
 type IndexFn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
@@ -39,18 +45,21 @@ pub struct ListBox {
     min_height: f32,
     max_height: f32,
     row: RowFn,
+    name: NameFn,
     on_select: Option<IndexFn>,
     on_activate: Option<IndexFn>,
     on_remove: Option<IndexFn>,
 }
 
 impl ListBox {
+    /// `label` names the list and `name(index)` each row for screen readers; `row` draws a row.
     pub fn new(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         focus: &FocusHandle,
         count: usize,
         selected: Option<usize>,
+        name: impl Fn(usize) -> SharedString + 'static,
         row: impl Fn(usize, bool, &Palette) -> AnyElement + 'static,
     ) -> Self {
         Self {
@@ -63,6 +72,7 @@ impl ListBox {
             min_height: 0.,
             max_height: f32::MAX,
             row: Rc::new(row),
+            name: Rc::new(name),
             on_select: None,
             on_activate: None,
             on_remove: None,
@@ -112,6 +122,7 @@ impl RenderOnce for ListBox {
             min_height,
             max_height,
             row,
+            name,
             on_select,
             on_activate,
             on_remove,
@@ -136,6 +147,8 @@ impl RenderOnce for ListBox {
             let (select, activate, focus) = (on_select.clone(), on_activate.clone(), focus.clone());
             div()
                 .id(("list-row", index))
+                .a11y(A11y::option(name(index), index, count, is_selected))
+                .when(is_selected, |d| d.aria_active_descendant())
                 .relative()
                 .mx(px(2.))
                 .rounded(px(4.))
@@ -172,8 +185,7 @@ impl RenderOnce for ListBox {
             .id(id)
             .key_context("SgListBox")
             .track_focus(&focus)
-            .role(Role::ListBox)
-            .aria_label(label)
+            .a11y(A11y::list(label, count))
             .on_action(move |_: &Up, window, cx| go_up(window, cx))
             .on_action(move |_: &Down, window, cx| go_down(window, cx))
             .on_action(move |_: &First, window, cx| go_first(window, cx))
@@ -220,7 +232,7 @@ impl RenderOnce for ListBox {
                     .text_center()
                     .text_size(px(12.))
                     .text_color(palette.text_muted)
-                    .child(text)
+                    .child(super::a11y::text("list-empty", text))
             }))
     }
 }

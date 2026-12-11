@@ -6,18 +6,23 @@
 //! dialog's error); every frame the widgets take the model's text, choice, items and enabled state back, so values the
 //! dialog sets itself (a suggested folder, items that arrived behind the open dialog) show at once. While the dialog
 //! is busy the fields are disabled (C#: the body's `IsEnabled="{Binding !IsBusy}"`).
+//!
+//! Accessibility: every field is named by its label (C#: `AutomationProperties.Name="{Binding Label}"`); a check box
+//! and a text field get the hint (or the shown error) as help text; a note is text. Each field sits in its own id scope
+//! (`field:<n>`), so equal hint texts of two fields stay two nodes.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, Global, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, Global, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{DialogModel, FieldId, FieldKind, FormModel, PathPickMode};
 use sgd_workspace::platform::FilePicker;
 
+use crate::controls::a11y;
 use crate::controls::{
     CheckBox, DropItem, Dropdown, DropdownEvent, TextArea, TextAreaEvent, field_label, hint_line, icon_button,
     text_field,
@@ -61,9 +66,9 @@ impl<D: FormModel> FormView<D> {
             .collect();
         for (id, plan) in fields {
             let widget = match plan {
-                WidgetPlan::Text { placeholder, multiline, monospace } if multiline => {
+                WidgetPlan::Text { label, placeholder, multiline, monospace } if multiline => {
                     let area = cx.new(|cx| {
-                        let area = TextArea::new(placeholder.unwrap_or_default(), cx);
+                        let area = TextArea::new(label, placeholder.unwrap_or_default(), cx);
                         if monospace { area.mono() } else { area }
                     });
                     subscriptions.push(cx.subscribe(&area, move |this, area, _: &TextAreaEvent, cx| {
@@ -174,7 +179,7 @@ fn id_index(id: FieldId) -> usize {
 }
 
 enum WidgetPlan {
-    Text { placeholder: Option<SharedString>, multiline: bool, monospace: bool },
+    Text { label: SharedString, placeholder: Option<SharedString>, multiline: bool, monospace: bool },
     Path,
     Choice(SharedString),
     Check,
@@ -185,6 +190,7 @@ impl WidgetPlan {
     fn of(kind: &FieldKind, label: &SharedString) -> Self {
         match kind {
             FieldKind::Text(text) => Self::Text {
+                label: label.clone(),
                 placeholder: text.placeholder.clone(),
                 multiline: text.multiline,
                 monospace: text.monospace,
@@ -256,6 +262,8 @@ impl<D: FormModel> Render for FormView<D> {
                 Some(Widget::Text { input, .. }) | Some(Widget::Path { input, .. }) => input.update(cx, |input, cx| {
                     input.sync_text(&text, cx);
                     input.set_disabled(!row.enabled, cx);
+                    input.set_label(row.label.clone(), cx);
+                    input.set_help(row.hint.clone().unwrap_or_default(), cx);
                 }),
                 Some(Widget::Area(area)) => area.update(cx, |area, cx| {
                     area.sync_text(&text, cx);
@@ -324,6 +332,7 @@ impl<D: FormModel> Render for FormView<D> {
                     div()
                         .child(
                             CheckBox::new(("check", id_index(id)), row.label.clone(), row.checked)
+                                .help(row.hint.clone().unwrap_or_default())
                                 .enabled(row.enabled)
                                 .focus(handle)
                                 .on_toggle(move |checked, _, cx| {
@@ -338,10 +347,10 @@ impl<D: FormModel> Render for FormView<D> {
                 Widget::Note => div()
                     .text_size(px(12.))
                     .text_color(palette.text_muted)
-                    .child(row.note.unwrap_or_default())
+                    .child(a11y::text("note", row.note.unwrap_or_default()))
                     .into_any_element(),
             };
-            children.push(element);
+            children.push(div().id(("field", id_index(id))).child(element).into_any_element());
         }
         div().flex().flex_col().gap(px(14.)).children(children)
     }

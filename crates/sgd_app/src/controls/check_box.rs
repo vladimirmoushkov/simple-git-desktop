@@ -1,11 +1,14 @@
 //! A check box. C#: the Fluent `CheckBox` with the app's palette and `MinHeight` 24: a 20 px box with a 4 px radius,
-//! the accent fill and a white tick when checked, 8 px to its content, Space toggles.
+//! the accent fill and a white tick when checked, 8 px to its content, Space toggles. Accessibility: a check box
+//! named by its label, with its state, `help` (C#: the field's hint as `AutomationProperties.HelpText`) and whether it
+//! is enabled.
 
 use gpui::{
     AnyElement, App, ElementId, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Toggled, Window, actions, div, prelude::*, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*, px,
 };
 
+use super::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
 
@@ -26,6 +29,7 @@ pub struct CheckBox {
     enabled: bool,
     focus: Option<FocusHandle>,
     top_aligned: bool,
+    help: Option<SharedString>,
     on_toggle: Option<ToggleHandler>,
 }
 
@@ -40,6 +44,7 @@ impl CheckBox {
             enabled: true,
             focus: None,
             top_aligned: false,
+            help: None,
             on_toggle: None,
         }
     }
@@ -59,6 +64,12 @@ impl CheckBox {
 
     pub fn focus(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
+        self
+    }
+
+    /// The help text a screen reader reads after the name (C#: `AutomationProperties.HelpText`, the hint under it).
+    pub fn help(mut self, text: impl Into<SharedString>) -> Self {
+        self.help = Some(text.into());
         self
     }
 
@@ -87,9 +98,7 @@ impl RenderOnce for CheckBox {
         let mut row = div()
             .id(self.id)
             .key_context("SgCheck")
-            .role(Role::CheckBox)
-            .aria_label(self.label.clone())
-            .aria_toggled(if checked { Toggled::True } else { Toggled::False })
+            .a11y(A11y::check_box(self.label.clone(), checked).help(self.help.unwrap_or_default()).disabled(!enabled))
             .relative()
             .flex()
             .flex_row()

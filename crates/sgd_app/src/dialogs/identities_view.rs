@@ -1,6 +1,9 @@
 //! The body of the commit identities manager: the profiles list with Add, Edit and Remove, and the identities detected
 //! on this computer. Port of `Views/Dialogs/IdentitiesDialogView.axaml(.cs)`. Double click or Enter on a row edits it,
 //! Delete removes it. (The access keys of the labels have no counterpart in GPUI.)
+//!
+//! Accessibility: the list is "Commit identity profiles" (C#'s name), each row named "name, email"; each detected
+//! identity is a group named by its caption, with its "Add <caption>" button.
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -8,6 +11,7 @@ use gpui::{
 };
 use sgd_workspace::settings::IdentitiesDialog;
 
+use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::{Button, ListBox, field_label, hint_line};
 use crate::palette::Palette;
 
@@ -54,12 +58,17 @@ impl Render for IdentitiesView {
         }
         let has_selection = selected.is_some();
         let rows = entries.clone();
+        let names = entries.clone();
         let list = ListBox::new(
             "profiles",
             "Commit identity profiles",
             &self.list,
             entries.len(),
             selected,
+            move |index| {
+                let (name, email) = &names[index];
+                format!("{name}, {email}").into()
+            },
             move |index, _, palette| {
                 let (name, email) = &rows[index];
                 div()
@@ -131,6 +140,8 @@ impl Render for IdentitiesView {
                 let dialog = self.dialog.clone();
                 let picked = suggestion.clone();
                 div()
+                    .id(("detected", index))
+                    .a11y(A11y::group(caption.clone()))
                     .group(group.clone())
                     .flex()
                     .flex_row()
@@ -147,8 +158,13 @@ impl Render for IdentitiesView {
                             .flex_col()
                             .gap(px(1.))
                             .text_size(px(13.))
-                            .child(div().truncate().child(caption.clone()))
-                            .child(div().truncate().text_color(palette.text_muted).child(suggestion.source.clone())),
+                            .child(div().truncate().child(a11y::text("caption", caption.clone())))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(palette.text_muted)
+                                    .child(a11y::text("source", suggestion.source.clone())),
+                            ),
                     )
                     .child(
                         div()

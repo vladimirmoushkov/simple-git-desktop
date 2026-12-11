@@ -1,32 +1,56 @@
 //! The pieces around a dialog's fields. C#: `Label.field` (12 px, medium, muted, 4 px under), `TextBlock.hint`
 //! (11.5 px, subtle, 4 px above; red as an error), the `TextBox` frame and the overlay scroll thumb.
+//!
+//! Accessibility: the label and the hint are text a reader can reach (C#: `Label` and `TextBlock` are in the automation
+//! tree too). The label does not name the field by itself: give the field the same text as its name (every control
+//! here takes it), and the hint as its help text where C# does (`A11y::help`, `TextInput::set_help`). Their ids come
+//! from the text (`a11y::text_id`), so put each field in its own id scope when two could carry the same text.
 
 use gpui::{
     AnyElement, App, Div, Entity, Hsla, IntoElement, ParentElement as _, ScrollHandle, SharedString, Styled as _,
     Window, div, prelude::*, px,
 };
 
+use super::a11y::AccessibleExt as _;
+
+use super::a11y;
 use crate::palette::Palette;
 use crate::text_input::TextInput;
 
 /// The label above a field.
 pub fn field_label(text: impl Into<SharedString>, palette: &Palette) -> Div {
+    let text: SharedString = text.into();
     div()
         .mb(px(4.))
         .text_size(px(12.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(palette.text_muted)
-        .child(text.into())
+        .child(a11y::text(a11y::text_id("label", &text), text))
 }
 
 /// The muted line under a field, or its error in danger red. `indent` starts it under a check box's text.
 pub fn hint_line(text: impl Into<SharedString>, error: bool, indent: bool, palette: &Palette) -> Div {
+    let text: SharedString = text.into();
     div()
         .mt(px(if indent { 0. } else { 4. }))
         .when(indent, |d| d.ml(px(28.)))
         .text_size(px(11.5))
         .text_color(if error { palette.danger } else { palette.text_subtle })
-        .child(text.into())
+        .child(a11y::text(a11y::text_id("hint", &text), text))
+}
+
+/// A hint whose changes are announced (C#: a hint `TextBlock` with `LiveSetting="Polite"`, such as "Copied to the
+/// clipboard" under Copy diagnostics). `id` stays the same while the text changes.
+pub fn live_hint_line(id: impl Into<gpui::ElementId>, text: impl Into<SharedString>, palette: &Palette) -> AnyElement {
+    let text: SharedString = text.into();
+    div()
+        .id(id)
+        .mt(px(4.))
+        .text_size(px(11.5))
+        .text_color(palette.text_subtle)
+        .a11y(a11y::A11y::status(text.clone(), a11y::LiveSetting::Polite))
+        .child(text)
+        .into_any_element()
 }
 
 /// The frame of a text field (`TextBox`): 28 px high at least, 6 px radius, the accent border when focused, the

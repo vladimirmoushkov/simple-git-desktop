@@ -1,5 +1,10 @@
 //! A single-line text field (adapted from GPUI's `input` example): typing, selection, clipboard, IME. Emits
 //! `TextInputEvent`s; the owner reads `text()`.
+//!
+//! Accessibility: a text input whose name is its `label` (C#: `AutomationProperties.Name`, the field's label), or the
+//! placeholder when there is no label (the search boxes, whose placeholder says what they search); its value is the
+//! text, and a screen reader (or voice control) can set it. The caret and selection are not exposed yet (that needs
+//! AccessKit text runs), so readers do not follow the caret.
 
 use std::ops::Range;
 
@@ -11,6 +16,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::palette::Palette;
 
 actions!(
@@ -62,6 +68,9 @@ pub struct TextInput {
     is_selecting: bool,
     /// A disabled field shows its text in the disabled colour and takes no input and no focus by Tab.
     disabled: bool,
+    /// The accessible name (the placeholder when empty) and help text.
+    label: SharedString,
+    help: SharedString,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -79,7 +88,38 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             disabled: false,
+            label: SharedString::default(),
+            help: SharedString::default(),
         }
+    }
+
+    /// The accessible name: the label shown above the field (C#: `AutomationProperties.Name`). Without one, the
+    /// placeholder names the field.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    pub fn set_label(&mut self, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let label = label.into();
+        if self.label != label {
+            self.label = label;
+            cx.notify();
+        }
+    }
+
+    /// The help text a screen reader reads after the name and value (the hint or error under the field).
+    pub fn set_help(&mut self, help: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let help = help.into();
+        if self.help != help {
+            self.help = help;
+            cx.notify();
+        }
+    }
+
+    /// The name a screen reader says: the label, else the placeholder.
+    pub fn accessible_name(&self) -> &SharedString {
+        if self.label.is_empty() { &self.placeholder } else { &self.label }
     }
 
     /// A field in a dialog is reached by Tab (the window's own search boxes are not).
@@ -612,7 +652,25 @@ impl gpui::Element for TextElement {
 impl Render for TextInput {
     /// The text line only (the owner draws the field's frame, icon and clear button around it).
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let a11y = A11y::text_input(self.accessible_name().clone(), self.content.clone())
+            .placeholder(self.placeholder.clone())
+            .help(self.help.clone())
+            .disabled(self.disabled);
+        let this = cx.entity().downgrade();
         div()
+            .id("text-input")
+            .a11y(a11y)
+            .on_a11y_action(gpui::AccessibleAction::SetValue, move |data, _window, cx| {
+                if let Some(gpui::accesskit::ActionData::Value(value)) = data {
+                    let value = value.to_string();
+                    this.update(cx, |input, cx| {
+                        if !input.disabled {
+                            input.set_text(&value, cx);
+                        }
+                    })
+                    .ok();
+                }
+            })
             .flex_1()
             .min_w(px(0.))
             .overflow_hidden()

@@ -2,6 +2,9 @@
 //! `TextWrapping="Wrap"`): typing, IME, selection by keys and mouse, the clipboard, Up and Down through the visual
 //! lines. Enter inserts a new line; Tab is left to the dialog (it moves focus); Esc and Ctrl+Enter reach the dialog.
 //! Adapted from `text_input.rs`, which holds the single-line field.
+//!
+//! Accessibility: a multi-line text input named by `label` (required: C#'s `AutomationProperties.Name`), with the text
+//! as its value; a screen reader can set the value. Caret and selection are not exposed yet (as in `TextInput`).
 
 use std::ops::Range;
 
@@ -14,6 +17,7 @@ use gpui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::a11y::{A11y, AccessibleExt as _};
 use crate::assets::{MONO_FONT, UI_FONT};
 use crate::palette::Palette;
 
@@ -85,6 +89,7 @@ pub enum AreaHeight {
 pub struct TextArea {
     focus: FocusHandle,
     content: SharedString,
+    label: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -113,10 +118,12 @@ impl Focusable for TextArea {
 }
 
 impl TextArea {
-    pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+    /// `label` is the accessible name (the label above the box); `placeholder` shows while it is empty.
+    pub fn new(label: impl Into<SharedString>, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
+            label: label.into(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -841,8 +848,25 @@ impl Render for TextArea {
         };
         let (horizontal, vertical) = self.padding;
         let scroll = self.scroll.clone();
+        let this = cx.entity().downgrade();
         div()
             .id("text-area")
+            .a11y(
+                A11y::text_area(self.label.clone(), self.content.clone())
+                    .placeholder(self.placeholder.clone())
+                    .disabled(self.disabled),
+            )
+            .on_a11y_action(gpui::AccessibleAction::SetValue, move |data, _window, cx| {
+                if let Some(gpui::accesskit::ActionData::Value(value)) = data {
+                    let value = value.to_string();
+                    this.update(cx, |area, cx| {
+                        if !area.disabled {
+                            area.set_text(&value, cx);
+                        }
+                    })
+                    .ok();
+                }
+            })
             .key_context("SgTextArea")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)

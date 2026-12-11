@@ -43,13 +43,14 @@ impl RepositorySettingsView {
             let dialog = dialog.read(cx);
             (dialog.alias_placeholder(), dialog.authentication().clone())
         };
-        let alias = cx.new(|cx| TextInput::new(placeholder, cx).tab_stop(true));
+        let alias = cx.new(|cx| TextInput::new(placeholder, cx).tab_stop(true).label("Alias"));
         let identity = cx.new(|cx| Dropdown::new("repo-identity", "Commit identity", cx));
         let remote = cx.new(|cx| Dropdown::new("repo-remote", "Remote", cx));
-        let remote_name = cx.new(|cx| TextInput::new("origin", cx).tab_stop(true));
+        let remote_name = cx.new(|cx| TextInput::new("origin", cx).tab_stop(true).label("Remote name"));
         let url = cx.new(|cx| {
             TextInput::new("https://github.com/owner/repository.git or git@host:owner/repository.git", cx)
                 .tab_stop(true)
+                .label("Repository URL")
         });
         let authentication = cx.new(|cx| AuthenticationView::new(fields, cx));
         let account = cx.new(|cx| {
@@ -206,6 +207,7 @@ impl Render for RepositorySettingsView {
         let speed_box = div()
             .child(
                 CheckBox::new("speed-up", speed_label, speed_on)
+                    .help(speed_hint.clone())
                     .enabled(speed_enabled)
                     .focus(&self.speed_up)
                     .on_toggle(move |on, _, cx| speed_dialog.update(cx, |dialog, cx| dialog.set_speed_up(on, cx))),

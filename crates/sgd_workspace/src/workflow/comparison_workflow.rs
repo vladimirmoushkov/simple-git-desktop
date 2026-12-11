@@ -8,7 +8,8 @@
 //!
 //! Deviations: documents are read whole (see `ComparisonService`), so there is no partial document, no `Prefetch`
 //! (the open does not overlap the first comparison with the lists yet) and no `Prewarm`; `Tracker` (the status-row
-//! operation for slow reads, set by C#'s `HistoryActions`) is a seam for that port; `ExternalAction` is
+//! operation for slow reads, which C#'s `HistoryActions` sets on the Changes comparison) is not ported yet;
+//! `ExternalAction` is
 //! `set_external_action`, set by `HistoryActions`. Events
 //! replace the C# `Document`/`Presented`/`DocumentUpdated` notifications; the view keeps the layout, which is a view
 //! setting in C# too.

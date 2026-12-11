@@ -761,3 +761,81 @@ fn medium_fixture_history_matches_the_command_line(cx: &mut TestAppContext) {
         assert_eq!(shown, files);
     }
 }
+
+// ---------------------------------------------------------------------------------------------- instant dialogs
+
+/// C#: InstantDialogTests.SquashReady: three commits with bodies on main, History open with the newest two selected.
+fn squash_ready(sandbox: &Sandbox, cx: &mut TestAppContext, name: &str) -> (PathBuf, Harness) {
+    let repo = sandbox.init(name);
+    sandbox.write(&repo, "README.md", "# demo\n");
+    sandbox.commit(&repo, "Initial commit");
+    for index in 1..=3 {
+        sandbox.write(&repo, &format!("f{index}.txt"), &format!("{index}\n"));
+        run(&repo, &["add", "--", &format!("f{index}.txt")]);
+        sandbox.commit_staged(&repo, &format!("Subject {index}\n\nBody of commit {index}."));
+    }
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    select(&h, cx, &["Subject 3", "Subject 2"]);
+    h.history.read_with(cx, |history, _| assert!(history.squash().allowed, "{}", history.squash().reason));
+    (repo, h)
+}
+
+// C#: InstantDialogTests.Squash_opens_at_once_on_the_subjects_and_the_full_messages_replace_them.
+#[gpui::test]
+fn squash_opens_at_once_on_the_subjects_and_the_full_messages_replace_them(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant_squash");
+    let (_, h) = squash_ready(&sandbox, cx, "instant-squash");
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    // In the same frame: before anything was pumped.
+    let dialog = h.dialog::<SquashDialog>(cx).expect("the dialog opens at once");
+    dialog.read_with(cx, |dialog, cx| {
+        assert!(dialog.dialog().is_loading());
+        assert_eq!(dialog.message(), "Subject 2\n\nSubject 3");
+        assert!(dialog.can_accept(cx));
+        assert!(!dialog.is_edited());
+    });
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.message(), "Subject 2\n\nBody of commit 2.\n\nSubject 3\n\nBody of commit 3.");
+        assert_eq!(dialog.dialog().loading_text(), None);
+    });
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    cx.update(|cx| current.cancel(cx));
+}
+
+// C#: InstantDialogTests.Squash_keeps_the_users_edits_when_the_full_messages_arrive.
+#[gpui::test]
+fn squash_keeps_the_users_edits_when_the_full_messages_arrive(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant_squash_edit");
+    let (_, h) = squash_ready(&sandbox, cx, "instant-squash-edit");
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.dialog::<SquashDialog>(cx).expect("the dialog opens at once");
+    dialog.update(cx, |dialog, cx| dialog.set_message("My own message", cx));
+    assert!(dialog.read_with(cx, |dialog, _| dialog.is_edited()));
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.message(), "My own message");
+        assert_eq!(
+            dialog.dialog().loading_text().map(|text| text.to_string()).as_deref(),
+            Some(SquashDialog::EDITS_KEPT)
+        );
+    });
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    cx.update(|cx| current.cancel(cx));
+}
+
+// C#: InstantDialogTests.Confirming_a_squash_before_the_messages_arrive_uses_the_field_as_it_is.
+#[gpui::test]
+fn confirming_a_squash_before_the_messages_arrive_uses_the_field_as_it_is(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant_squash_early");
+    let (repo, h) = squash_ready(&sandbox, cx, "instant-squash-early");
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.dialog::<SquashDialog>(cx).expect("the dialog opens at once");
+    assert!(dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading()));
+    h.accept(cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.dialog().is_closed()));
+    wait_notice(&h, cx, "Squashed 2 commits");
+    assert_eq!(run(&repo, &["log", "-1", "--format=%B"]).trim_end(), "Subject 2\n\nSubject 3");
+    assert_eq!(lines(&repo, &["log", "--format=%s"]), ["Subject 2", "Subject 1", "Initial commit"]);
+}

@@ -6,29 +6,31 @@
 //!
 //! Seams (C# members not ported yet; each later task plugs in here):
 //! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
-//! - `CherryPick` (`CherryPickBanner`) and `CherryPickActions`.
 //! - `Updates` (`UpdateCheck`) and `SettingsFeature` (settings, identities, remotes, authentication, speed-up).
 //! - `Title.AttachActions` (`HeaderActions`: the repository, worktree, branch and sync
-//!   commands) and `HistoryActions` (copy message, show in terminal, undo, squash, the comparison's file commands).
-//! - `Platform.Shell` (open folder, terminal, browser): those commands stay "Not available yet".
+//!   commands).
+//! - `Platform.Shell` (open folder, terminal, browser): those commands stay "Not available yet". History's actions
+//!   take the clipboard, the launcher, the editor and the file picker with `set_platform` (until the app hands the
+//!   shell its `PlatformServices`, the clipboard is GPUI's and the launches are off).
 //! - The start without a path (the first existing recent checkout) and the settings problem report.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{AppContext as _, ClipboardItem, Context, Entity, Task, WeakEntity};
+use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
 use sgd_core::Identity;
 
 use super::{ComposerEvent, ComposerViewModel, StatusViewModel, TitleBarViewModel};
-use crate::commands::{self, CommandHandler, CommandRegistry, history_commands, workspace_commands};
+use crate::commands::{self, CommandHandler, CommandRegistry, workspace_commands};
 use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
 use crate::operations::OperationTracker;
-use crate::platform::{FileWatcher, GitDiscovery, OsFamily};
+use crate::platform::{FileWatcher, GitDiscovery, OsFamily, PlatformServices};
 use crate::settings::SettingsStore;
 use crate::workflow::{
-    ChangesActions, ChangesWorkflow, HistoryWorkflow, StartupRead, StashActions, WorkspaceController, WorkspaceView,
+    ChangesActions, ChangesWorkflow, CherryPickActions, CherryPickBanner, CherryPickEvent, HistoryActions,
+    HistoryPlatform, HistoryWorkflow, StartupRead, StashActions, WorkspaceController, WorkspaceView,
 };
 
 /// The Changes tab's tooltip in a bare repository.
@@ -57,6 +59,9 @@ pub struct ShellViewModel {
     composer: Entity<ComposerViewModel>,
     changes_actions: Entity<ChangesActions>,
     stash_actions: Entity<StashActions>,
+    cherry_pick: Entity<CherryPickBanner>,
+    history_actions: Entity<HistoryActions>,
+    cherry_pick_actions: Entity<CherryPickActions>,
     starting: bool,
     activation_refresh: Option<Task<()>>,
     was_deactivated: bool,
@@ -90,6 +95,11 @@ impl ShellViewModel {
             let (workspace, settings, operations) = (workspace.clone(), settings.clone(), operations.clone());
             cx.new(|cx| ComposerViewModel::new(workspace, settings, operations, cx))
         };
+        // The banner of a stopped cherry-pick; the composer steps aside while Continue owns the commit.
+        let cherry_pick = {
+            let workspace = workspace.clone();
+            cx.new(|cx| CherryPickBanner::new(workspace, cx))
+        };
         let changes_actions = {
             let (workspace, operations, composer, commands, dialogs) =
                 (workspace.clone(), operations.clone(), composer.clone(), commands.clone(), dialogs.clone());
@@ -100,7 +110,30 @@ impl ShellViewModel {
                 (workspace.clone(), operations.clone(), commands.clone(), dialogs.clone());
             cx.new(|cx| StashActions::new(workspace, operations, commands, dialogs, cx))
         };
+        let history_actions = {
+            let (workspace, operations, composer, changes_actions, commands, dialogs, settings) = (
+                workspace.clone(),
+                operations.clone(),
+                composer.clone(),
+                changes_actions.clone(),
+                commands.clone(),
+                dialogs.clone(),
+                settings.clone(),
+            );
+            cx.new(|cx| {
+                HistoryActions::new(workspace, operations, composer, changes_actions, commands, dialogs, settings, cx)
+            })
+        };
+        let cherry_pick_actions = {
+            let (workspace, operations, banner, commands, dialogs) =
+                (workspace.clone(), operations.clone(), cherry_pick.clone(), commands.clone(), dialogs.clone());
+            cx.new(|cx| CherryPickActions::new(workspace, operations, banner, commands, dialogs, cx))
+        };
         let subscriptions = vec![
+            cx.subscribe(&cherry_pick, |this, banner, _: &CherryPickEvent, cx| {
+                let owns = banner.read(cx).owns_commit();
+                this.composer.update(cx, |composer, cx| composer.set_cherry_pick_owns_commit(owns, cx));
+            }),
             cx.observe(&operations, |this, _, cx| this.commands.update(cx, |commands, cx| commands.refresh_all(cx))),
             cx.observe(&workspace, |this, _, cx| {
                 this.commands.update(cx, |commands, cx| commands.refresh_all(cx));
@@ -120,6 +153,9 @@ impl ShellViewModel {
             composer,
             changes_actions,
             stash_actions,
+            cherry_pick,
+            history_actions,
+            cherry_pick_actions,
             starting: true,
             activation_refresh: None,
             was_deactivated: false,
@@ -127,6 +163,25 @@ impl ShellViewModel {
         };
         this.attach_handlers(cx);
         this
+    }
+
+    /// The banner of a stopped cherry-pick (C#: `CherryPick`).
+    pub fn cherry_pick(&self) -> &Entity<CherryPickBanner> {
+        &self.cherry_pick
+    }
+
+    pub fn history_actions(&self) -> &Entity<HistoryActions> {
+        &self.history_actions
+    }
+
+    pub fn cherry_pick_actions(&self) -> &Entity<CherryPickActions> {
+        &self.cherry_pick_actions
+    }
+
+    /// Gives History's actions the clipboard, the launcher, the editor and the file picker (C#: `shell.Platform`).
+    pub fn set_platform(&mut self, services: &PlatformServices, cx: &mut Context<Self>) {
+        let platform = HistoryPlatform::from(services);
+        self.history_actions.update(cx, |actions, cx| actions.set_platform(platform, cx));
     }
 
     pub fn operations(&self) -> &Entity<OperationTracker> {
@@ -241,7 +296,6 @@ impl ShellViewModel {
     fn attach_handlers(&self, cx: &mut Context<Self>) {
         let workspace = self.workspace.downgrade();
         let operations = self.operations.downgrade();
-        let history = self.workspace.read(cx).history().downgrade();
         let read_workspace =
             |workspace: &WeakEntity<WorkspaceController>, cx: &gpui::App, f: &dyn Fn(&WorkspaceController) -> bool| {
                 workspace.upgrade().is_some_and(|workspace| f(workspace.read(cx)))
@@ -317,62 +371,6 @@ impl ShellViewModel {
                     run.update(cx, |tracker, cx| tracker.dismiss_error(cx)).ok();
                 })
                 .when(move |cx| when.upgrade().is_some_and(|tracker| tracker.read(cx).has_error())),
-            ));
-        }
-
-        // History (C#: `HistoryActions.Attach`, the read side).
-        let history_when = |history: &WeakEntity<HistoryWorkflow>, f: fn(&HistoryWorkflow) -> bool| {
-            let history = history.clone();
-            move |cx: &gpui::App| history.upgrade().is_some_and(|history| f(history.read(cx)))
-        };
-        let history_run = |history: &WeakEntity<HistoryWorkflow>,
-                           f: fn(&mut HistoryWorkflow, &mut Context<HistoryWorkflow>)| {
-            let history = history.clone();
-            move |_: &mut gpui::Window, cx: &mut gpui::App| {
-                history.update(cx, f).ok();
-            }
-        };
-        handlers.push((
-            history_commands::NEWER_COMMITS,
-            CommandHandler::new(history_run(&history, |history, cx| history.newer_page(cx)))
-                .when(history_when(&history, HistoryWorkflow::can_go_newer)),
-        ));
-        handlers.push((
-            history_commands::OLDER_COMMITS,
-            CommandHandler::new(history_run(&history, |history, cx| history.older_page(cx)))
-                .when(history_when(&history, HistoryWorkflow::can_go_older)),
-        ));
-        handlers.push((
-            history_commands::CLEAR_SEARCH,
-            CommandHandler::new(history_run(&history, |history, cx| history.clear_search(cx)))
-                .when(history_when(&history, |history| history.has_search_text() || history.is_search_active())),
-        ));
-        {
-            let read = history.clone();
-            handlers.push((
-                history_commands::COPY_COMMIT_ID,
-                CommandHandler::new(move |_, cx| {
-                    let Some(history) = read.upgrade() else { return };
-                    let ids: Vec<String> =
-                        history.read(cx).selected_in_list_order().iter().map(|item| item.commit.id.clone()).collect();
-                    if !ids.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(ids.join("\n")));
-                    }
-                })
-                .when(history_when(&history, |history| history.selection_count() > 0)),
-            ));
-        }
-        {
-            let read = history.clone();
-            handlers.push((
-                history_commands::COPY_SHOWN_COMMIT_ID,
-                CommandHandler::new(move |_, cx| {
-                    let Some(history) = read.upgrade() else { return };
-                    if let Some(commit) = history.read(cx).selected_commit() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(commit.commit.id.clone()));
-                    }
-                })
-                .when(history_when(&history, |history| history.selected_commit().is_some())),
             ));
         }
 

@@ -477,7 +477,7 @@ impl HistoryActions {
         let workspace = self.workspace.clone();
         let same_location = session.location.clone();
         dialog.update(cx, |dialog, cx| {
-            let _ = dialog.load_behind(
+            drop(dialog.load_behind(
                 "Loading the full messages…",
                 move |cancel: Cancel| async move { git.read_messages(&location, &message_ids, &cancel) },
                 move |dialog, messages, cx| {
@@ -487,7 +487,7 @@ impl HistoryActions {
                 },
                 |dialog, _error, cx| dialog.messages_failed(cx),
                 cx,
-            );
+            ));
         });
         cx.spawn(async move |this, cx| {
             if !shown.await {

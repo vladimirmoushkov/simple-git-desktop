@@ -194,6 +194,7 @@ impl TestHost {
             clipboard: Rc::new(NoClipboard),
             files: picker.clone(),
             theme,
+            watcher: None,
         };
         let discovery = Arc::new(ToolDiscovery::new(Arc::new(FakeProbe::new(OsInfo::current()))));
         let saved_git = Arc::new(SavedGitDiscovery::new(Arc::new(NoGit), || None, Arc::new(Signal::completed())));

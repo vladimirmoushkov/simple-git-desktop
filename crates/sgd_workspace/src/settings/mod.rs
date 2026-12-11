@@ -6,8 +6,12 @@
 mod app_settings;
 mod authentication_fields;
 mod authentication_form_field;
+#[cfg(test)]
+mod authentication_tests;
 mod commit_identities;
 mod diagnostics_report;
+#[cfg(test)]
+mod diagnostics_tests;
 mod github_accounts_dialog;
 mod identities_dialog;
 mod identity_editor;

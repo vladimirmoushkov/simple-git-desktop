@@ -27,6 +27,9 @@
     <AvaloniaResource Include="Assets/**" />
     <None Include="Assets/Fonts/JetBrainsMono-OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
           Link="licenses/JetBrainsMono-OFL.txt" />
+    <!-- Inter (Avalonia.Fonts.Inter): the licence text, with the copyright line from the font files' name table. -->
+    <None Include="Assets/Fonts/Inter-OFL.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"
+          Link="licenses/Inter-OFL.txt" />
     <!-- The project licence and the notices every package carries (THIRD-PARTY-NOTICES.md lists the components). -->
     <None Include="../../LICENSE;../../NOTICE;../../THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="PreserveNewest" Link="licenses/%(Filename)%(Extension)" />

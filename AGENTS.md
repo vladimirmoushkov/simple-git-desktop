@@ -278,6 +278,7 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - After a release is published, check the **Release smoke test** run (see "Continuous integration").
 - Do not run `packaging/build.ps1` (20-40 minutes, needs Docker) or the MSI install test in
   `packaging/windows/INSTALLER.md` (it installs into the current user's profile) unless the machine's owner asks.
+- **Licences:** every package carries `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md` and the font licences in its `licenses` folder, and the Rust edition's also `THIRD-PARTY-LICENSES.txt` (generated, committed, `python tools/gpui/licences.py check` in CI; see `docs/RUST.md`, "Licences"). A change to `Cargo.lock` regenerates it. A new dependency with a license the audit rejects is not added.
 - Release packages need a clean tree with LF line endings. On Windows, `* text=auto` checks text out with CRLF, so set
   `git config core.eol lf` and check the files out again first.
 - The version is `<Version>` in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj`.
@@ -288,10 +289,10 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - The GitHub release carries the eight packages and a `SHA256SUMS` without the MSIX: the MSIX is unsigned until the
   Store signs it, so it would not install from GitHub. It goes to Partner Center (`docs/store/listing.md`).
 - **Code signing:** only the Store's MSIX is signed (by Microsoft), so SmartScreen warns on the MSI and the zip. The
-  Store takes no unsigned MSI or EXE (those need a trusted-root certificate), which is why it gets the MSIX. The
-  planned route for the MSI and the zip is SignPath Foundation's free certificate for open-source projects, waiting on
-  the owner's application. No certificate silences SmartScreen at once: reputation builds over weeks. Sign only our
-  own files (`SimpleGit*.dll`, the executable, the MSI), never third-party DLLs.
+  Store takes no unsigned MSI or EXE (those need a trusted-root certificate), which is why it gets the MSIX. SignPath
+  Foundation declined for now (December 2026: the project needs more community traction first), so the MSI, the zip
+  and the macOS and Linux packages stay unsigned; do not add signing steps. If signing comes later: no certificate
+  silences SmartScreen at once (reputation builds over weeks), and sign only our own files, never third-party ones.
 - **macOS bundle layout:** the .NET launcher resolves the main assembly's symlink, so the app's base folder is
   `Contents/Resources/app`. `packaging/macos/sign-and-zip.sh` keeps Mach-O files in `Contents/MacOS`, the rest in
   `Contents/Resources/app`, and links each way, so either folder has everything. Anything the app looks up next to
@@ -314,9 +315,9 @@ project and the tools that drive it, and in the one-time settings import. Do not
   terminal buttons moved to the end of the sidebar column. The status row is two parts at the sidebar seam: the
   path, a notice and those buttons on the left; busy and errors on the right, over the comparison. Also fixes F5
   jumping to the top of a large diff on a busy machine (`DiffView.TryRestore` waits for enough rows).
-- **Microsoft Store:** the 0.34.1 MSIX (product 9P031ZHR6D4R) was submitted for certification on 2026-12-09, to
-  publish when it passes. Once it is listed, add the Store to the README's download section. 0.34.3's MSIX is built
-  for the next submission (each submission needs a higher version).
+- **Microsoft Store:** Microsoft approved the app (product 9P031ZHR6D4R); it is listed at
+  https://apps.microsoft.com/detail/9P031ZHR6D4R since December 2026, and the README's download section links it.
+  Each new submission needs a higher version than the last one submitted (0.34.3's MSIX is built for the next).
 - **CI flakiness:** timing-sensitive tests and checks have each failed once on GitHub's runners and were made
   robust as found (`SettingsStoreTests`, `SyncCardTimingTests`, the Changes F5 viewport check, the header dialog
   budget). Expect more of the same kind; fix them the same way (see "Tests"). But read the failure's numbers before
@@ -330,8 +331,8 @@ project and the tools that drive it, and in the one-time settings import. Do not
   processes). Reduce it only where that costs no speed: measure the start, the first History row, opening a diff,
   a refresh and dialog openings before and after, on a generated fixture, and drop changes that slow them.
 - **Next (0.35 candidates):** the memory work above; a CI job that builds the macOS package and starts it on the Mac
-  runner; repeating the suites on CI to flush out timing-sensitive tests; Compare two commits; code signing
-  (SignPath) and Apple notarization; winget, Homebrew and AUR.
+  runner; repeating the suites on CI to flush out timing-sensitive tests; Compare two commits; winget, Homebrew and
+  AUR. Code signing waits until SignPath accepts the project.
 
 ## Commits and pull requests
 

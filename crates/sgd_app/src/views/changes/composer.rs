@@ -22,7 +22,7 @@ use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::menu::CommandMenu;
 use crate::controls::text_area::AreaHeight;
 use crate::controls::{TextArea, TextAreaEvent};
-use crate::kit::{self, ic, icon, icon_button, tip};
+use crate::kit::{ic, icon, icon_button, tip};
 use crate::palette::Palette;
 use crate::views::command::{BindCommand as _, command, execute};
 use crate::views::{probe::UiBounds, redraw_on};

@@ -319,6 +319,7 @@ impl Render for ChangesTab {
                     move |s| s.bg(line)
                 })
                 .tooltip(crate::kit::tip("Drag to resize the Unstaged and Staged sections"))
+                .child(corner_probe("changes:splitter"))
                 .on_drag(SplitDrag, |_, _, _, cx| cx.new(|_| SplitGhost))
         });
 

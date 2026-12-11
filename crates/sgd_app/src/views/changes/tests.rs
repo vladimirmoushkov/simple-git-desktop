@@ -388,3 +388,145 @@ fn conflicted_files_show_the_tag_and_the_tools_for_the_selected_one(cx: &mut Tes
     wait_idle(&mut view);
     assert!(staged(&mut view).iter().any(|item| item.path == "both.txt"));
 }
+
+
+#[gpui::test]
+fn the_row_action_follows_the_pointer(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_hover");
+    let checkout = fixture(&sandbox, "repo");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let names: Vec<String> = unstaged(&mut view).iter().map(|item| item.name.to_string()).collect();
+    let row = view.bounds("unstaged:3").unwrap();
+    view.cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    view.cx.run_until_parked();
+    let tree = tree(&mut view);
+    let buttons: Vec<String> = tree.all(gpui::accesskit::Role::Button).iter().map(|node| node.name().to_string()).collect();
+    assert!(buttons.contains(&format!("Stage {}", names[3])), "the hovered row shows its action: {buttons:?}");
+    assert!(buttons.contains(&format!("Stage {}", names[0])), "the selected row keeps it");
+    assert!(!buttons.contains(&format!("Stage {}", names[1])));
+}
+
+#[gpui::test]
+fn dragging_the_splitter_resizes_the_sections(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_split");
+    let checkout = fixture(&sandbox, "repo");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let before = view.bounds("staged:0").unwrap();
+    let splitter = view.bounds("changes:splitter").unwrap();
+    let start = splitter.center();
+    view.cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+    view.cx.simulate_mouse_move(gpui::point(start.x, start.y - gpui::px(60.)), Some(gpui::MouseButton::Left), Modifiers::none());
+    view.cx.simulate_mouse_move(gpui::point(start.x, start.y - gpui::px(120.)), Some(gpui::MouseButton::Left), Modifiers::none());
+    view.cx.simulate_mouse_up(gpui::point(start.x, start.y - gpui::px(120.)), gpui::MouseButton::Left, Modifiers::none());
+    view.settle();
+    let after = view.bounds("staged:0").unwrap();
+    assert!(after.origin.y < before.origin.y - gpui::px(50.), "{:?} -> {:?}", before.origin, after.origin);
+}
+
+#[gpui::test]
+fn a_draft_survives_a_view_switch_and_belongs_to_its_checkout(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_drafts");
+    let checkout = fixture(&sandbox, "repo");
+    common::run(&checkout, &["worktree", "add", "-q", "../linked", "-b", "linked"]);
+    let linked = checkout.parent().unwrap().join("linked");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let model = composer(&mut view);
+    model.update(&mut view.cx, |composer, cx| composer.set_message("Draft kept across views", cx));
+    view.press(&format!("{}-2", primary()));
+    view.press(&format!("{}-1", primary()));
+    assert_eq!(model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Draft kept across views");
+    // The box shows it too.
+    let tree = tree(&mut view);
+    let area = tree.all(gpui::accesskit::Role::MultilineTextInput);
+    assert!(area.iter().any(|node| node.value.as_deref() == Some("Draft kept across views")), "{:?}", tree.outline());
+
+    // Another checkout has its own draft.
+    let controller = view.shell.read_with(&view.cx, |shell, _| shell.workspace().clone());
+    controller.update(&mut view.cx, |controller, cx| controller.open(&linked, cx));
+    assert!(view.wait_until(|workspace, cx| {
+        workspace.shell().read(cx).workspace().read(cx).session().is_some_and(|session| session.checkout_path().ends_with("linked"))
+    }));
+    view.settle();
+    assert_eq!(model.read_with(&view.cx, |composer, _| composer.message().to_string()), "");
+    model.update(&mut view.cx, |composer, cx| composer.set_message("Draft of the linked worktree", cx));
+    controller.update(&mut view.cx, |controller, cx| controller.open(&checkout, cx));
+    assert!(view.wait_until(|workspace, cx| {
+        workspace.shell().read(cx).workspace().read(cx).session().is_some_and(|session| session.checkout_path().ends_with("repo"))
+    }));
+    view.settle();
+    assert_eq!(model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Draft kept across views");
+}
+
+#[gpui::test]
+fn the_commit_button_names_a_detached_head(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_detached");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    common::run(&checkout, &["checkout", "-q", "--detach"]);
+    sandbox.write(&checkout, "a.txt", "two\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let text = composer(&mut view).read_with(&view.cx, |composer, cx| composer.commit_text(cx));
+    assert_eq!(text, "Commit (detached HEAD)");
+    let tree = tree(&mut view);
+    assert!(tree.all(gpui::accesskit::Role::Button).iter().any(|node| node.name() == "Commit (detached HEAD)"));
+}
+
+#[gpui::test]
+fn the_expanded_editor_edits_the_same_draft_and_primary_enter_commits_from_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_editor");
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "a.txt", "two\n");
+    common::run(&checkout, &["add", "a.txt"]);
+    let mut view = ViewHarness::open(cx, &checkout);
+    let model = composer(&mut view);
+    let ready = model.clone();
+    assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
+    model.update(&mut view.cx, |composer, cx| composer.set_message("From the expanded editor", cx));
+    view.settle();
+    assert!(view.command(changes_commands::EXPAND_EDITOR));
+    view.settle();
+    assert!(view.read(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()), "the editor opens");
+    // Primary+Enter in the editor commits (closes docs/RUST-GAPS.md's entry).
+    view.press(&format!("{}-enter", primary()));
+    wait_idle(&mut view);
+    assert_eq!(common::run(&checkout, &["log", "-1", "--format=%s"]).trim(), "From the expanded editor");
+    assert!(!view.read(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()));
+}
+
+#[gpui::test]
+fn f5_after_an_edit_rereads_the_shown_file_and_keeps_its_viewport(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_viewport");
+    let lines: String = (0..600).map(|n| format!("    var line{n} = {n};\n")).collect();
+    let checkout = sandbox.repository("repo", &[("Large.cs", &lines), ("b.txt", "one\n")]);
+    let edited: String = (0..600).map(|n| format!("    var line{n} = {};\n", if n % 2 == 0 { n + 1 } else { n })).collect();
+    sandbox.write(&checkout, "Large.cs", &edited);
+    sandbox.write(&checkout, "b.txt", "two\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let index = unstaged(&mut view).iter().position(|item| item.path == "Large.cs").unwrap();
+    view.click(&format!("unstaged:{index}"));
+    let pane = view.read(|workspace, _| workspace.changes_comparison().unwrap().clone());
+    assert!(view.wait_until({
+        let pane = pane.clone();
+        move |_, cx| pane.read(cx).probe(cx).document != 0 && !pane.read(cx).probe(cx).loading
+    }));
+    view.settle();
+    pane.update(&mut view.cx, |pane, cx| pane.scroll_to(300., None, cx));
+    view.settle();
+    let (shown, offset) = pane.read_with(&view.cx, |pane, cx| {
+        let probe = pane.probe(cx);
+        (probe.document, probe.view.offset.1)
+    });
+    assert!(offset > 0., "the diff scrolled");
+    sandbox.write(&checkout, "Large.cs", &(edited.clone() + "    var extra = 1;\n"));
+    view.press("f5");
+    assert!(view.wait_until({
+        let pane = pane.clone();
+        move |_, cx| {
+            let probe = pane.read(cx).probe(cx);
+            probe.document != shown && probe.document != 0 && !probe.loading
+        }
+    }));
+    view.settle();
+    let kept = pane.read_with(&view.cx, |pane, cx| pane.probe(cx).view.offset.1);
+    assert!((kept - offset).abs() < 1., "the viewport moved from {offset} to {kept}");
+    assert_eq!(selection(&mut view).2.as_deref(), Some("Large.cs"));
+}

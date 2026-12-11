@@ -1,37 +1,530 @@
 //! The stash pane: the list of stashes and one stash with its files, in place of the Changes lists inside the Changes
-//! tab (the stash's file shows in the comparison column).
+//! tab (the stash's file shows in the comparison column, `Workspace`'s third `ComparisonPane`).
 //!
-//! TODO(port): `Views/StashView.axaml(.cs)` over `StashWorkflow` (`controller.stashes()`): the list page (Back,
-//! "Stash changes", the 44 px stash rows with relative dates) and the detail page (Back, the title, Apply, Delete, the
-//! menu with "Apply and delete", the read-only file rows). `is_shown` becomes `StashWorkflow::is_open`; the stash's
-//! comparison pane (C#: `MainWindow`'s `StashComparison`) is a third `ComparisonPane` the window shows meanwhile.
+//! Port of `Views/StashView.axaml(.cs)` over `StashWorkflow`: the list page (Back, "Stashes", the count, "Stash
+//! changes", the 44 px rows: the message, then the branch and the relative date) and the detail page (Back, the title,
+//! the branch, the relative date and the stash's name, Apply, Delete, the menu with "Apply and delete", the summary
+//! and the read-only file rows with their context menu). Arrows move in the list, Enter or a press opens a stash, Esc,
+//! Backspace or Alt+Left go back one level; the window forwards those keys (`ChangesTab::handle_key`), because the
+//! window's root owns the keyboard focus of the lists (docs/RUST.md, "Focus and keys").
 
-use gpui::{App, Context, Entity, IntoElement, Render, Subscription, Window, div};
-use sgd_workspace::workflow::StashWorkflow;
+use std::ops::Range;
+use std::sync::Arc;
 
+use gpui::{
+    Anchor, AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, point, prelude::*, px, uniform_list,
+};
+use sgd_workspace::commands::{history_commands, stash_commands};
+use sgd_workspace::workflow::{FileItem, StashItem, StashPage, StashWorkflow};
+
+use crate::assets::MONO_FONT;
+use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::ButtonKind;
+use crate::kit::{self, badge, hline, ic, icon, icon_button_named, middle_text, path_text, tip};
+use crate::palette::Palette;
+use crate::views::command;
 use crate::views::redraw_on;
+use crate::views::rows::{state_message, state_overlay, status_letter};
+use crate::views::sidebar_pane::{
+    MenuAt, MenuEntry, back_button, command_button, command_icon_button, list_row, menu, popup, popup_at, probed,
+};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
 pub struct StashPane {
     stashes: Entity<StashWorkflow>,
+    list_scroll: UniformListScrollHandle,
+    files_scroll: UniformListScrollHandle,
+    /// The open menu: under the "More" button, or at the pointer on a file row.
+    menu: Option<MenuAt>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl StashPane {
     pub fn new(stashes: Entity<StashWorkflow>, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![redraw_on(&stashes, cx)];
-        StashPane { stashes, _subscriptions: subscriptions }
+        let mut subscriptions = vec![redraw_on(&stashes, cx)];
+        let files_state = stashes.read(cx).files_state().clone();
+        subscriptions.push(redraw_on(&files_state, cx));
+        // The buttons read the commands' state (Apply is disabled while another write runs).
+        if let Some(registry) = command::registry(cx) {
+            subscriptions.push(redraw_on(&registry, cx));
+        }
+        StashPane {
+            stashes,
+            list_scroll: UniformListScrollHandle::new(),
+            files_scroll: UniformListScrollHandle::new(),
+            menu: None,
+            _subscriptions: subscriptions,
+        }
     }
 
-    /// The pane replaces the Changes lists. Never yet (C#: `StashWorkflow.IsOpen`).
+    /// The pane replaces the Changes lists (C#: `StashWorkflow.IsOpen`).
     pub fn is_shown(&self, cx: &App) -> bool {
-        let _ = self.stashes.read(cx);
+        self.stashes.read(cx).is_open()
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Input (forwarded by the window)
+
+    /// Up and down: the next or previous stash in the list, or file in the open stash.
+    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let workflow = self.stashes.read(cx);
+        match workflow.page() {
+            StashPage::List => {
+                let items = workflow.items();
+                if items.is_empty() {
+                    return;
+                }
+                let current = workflow.list_selection().and_then(|s| items.iter().position(|i| Arc::ptr_eq(i, s)));
+                let next = step(current, delta, items.len());
+                let item = items[next].clone();
+                self.list_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+                self.stashes.update(cx, |stashes, cx| stashes.set_list_selection(Some(item), cx));
+            }
+            StashPage::Detail => {
+                let files = workflow.files();
+                if files.is_empty() {
+                    return;
+                }
+                let current = workflow.selected_file().and_then(|s| files.iter().position(|f| Arc::ptr_eq(f, s)));
+                let next = step(current, delta, files.len());
+                let file = files[next].clone();
+                self.files_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+                self.stashes.update(cx, |stashes, cx| stashes.select_file(Some(file), cx));
+            }
+            StashPage::None => {}
+        }
+        cx.notify();
+    }
+
+    /// Esc, Backspace or Alt+Left go back one level; Enter opens the highlighted stash. False when the key is not the
+    /// pane's.
+    pub fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let (key, modifiers) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+        let none = !modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
+        if self.menu.is_some() {
+            if key == "escape" && none {
+                self.close_menu(cx);
+                return true;
+            }
+            return false;
+        }
+        let back = match key {
+            "escape" | "backspace" => none,
+            "left" => modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift,
+            _ => false,
+        };
+        if back {
+            self.stashes.update(cx, |stashes, cx| stashes.back(cx));
+            return true;
+        }
+        if key == "enter" && none && self.stashes.read(cx).page() == StashPage::List {
+            let selected = self.stashes.read(cx).list_selection().cloned();
+            if let Some(item) = selected {
+                self.stashes.update(cx, |stashes, cx| stashes.open_stash(&item, cx));
+                return true;
+            }
+        }
         false
+    }
+
+    fn open(&mut self, index: usize, cx: &mut Context<Self>) {
+        let item = self.stashes.read(cx).items().get(index).cloned();
+        if let Some(item) = item {
+            self.stashes.update(cx, |stashes, cx| stashes.open_stash(&item, cx));
+        }
+    }
+
+    fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        let file = self.stashes.read(cx).files().get(index).cloned();
+        if let Some(file) = file {
+            self.stashes.update(cx, |stashes, cx| stashes.select_file(Some(file), cx));
+        }
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu = if self.menu.is_some() { None } else { Some(MenuAt::Button) };
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The list page
+
+    fn list_page(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *palette;
+        let count = self.stashes.read(cx).count();
+        let back = {
+            let stashes = self.stashes.clone();
+            back_button("stash-back", "Back to Changes", &palette, move |_, cx| {
+                stashes.update(cx, |stashes, cx| stashes.back(cx))
+            })
+        };
+        let header = div()
+            .flex_none()
+            .h(px(36.))
+            .mx(px(6.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(back)
+            .child(
+                div()
+                    .ml(px(8.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(a11y::text(a11y::text_id("stash-pane-title", "Stashes"), "Stashes")),
+            )
+            .child(div().ml(px(6.)).child(badge(count.to_string(), &palette)))
+            .child(div().flex_1())
+            .child(command_icon_button("stash-changes", stash_commands::STASH, ic::PLUS, &palette, cx));
+        let list = uniform_list(
+            "stash-rows",
+            count,
+            cx.processor(move |this: &mut StashPane, range: Range<usize>, _window, cx| {
+                let palette = *Palette::get(cx);
+                let workflow = this.stashes.read(cx);
+                let (items, selection) = (workflow.items().to_vec(), workflow.list_selection().cloned());
+                range
+                    .filter_map(|ix| {
+                        let item = items.get(ix)?;
+                        let selected = selection.as_ref().is_some_and(|s| Arc::ptr_eq(s, item));
+                        Some(stash_item_row(ix, items.len(), item, selected, &palette, cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.list_scroll);
+        let bar = kit::scrollbar(&self.list_scroll, &palette);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(hline(palette.line))
+            .child(
+                div()
+                    .id("stash-list")
+                    .a11y(A11y::list("Stashes", count))
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(list)
+                    .children(bar),
+            )
+            .into_any_element()
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The detail page
+
+    fn detail_page(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let palette = *palette;
+        let workflow = self.stashes.read(cx);
+        let shown = workflow.shown().cloned();
+        let summary = workflow.files_summary();
+        let file_count = workflow.files().len();
+        let files_state = state_message(workflow.files_state(), cx);
+        let back = {
+            let stashes = self.stashes.clone();
+            back_button("stash-detail-back", "Back to stashes", &palette, move |_, cx| {
+                stashes.update(cx, |stashes, cx| stashes.back(cx))
+            })
+        };
+        let accent_or_muted = |current: bool| if current { palette.accent } else { palette.text_muted };
+        let title_block = div()
+            .flex_1()
+            .min_w(px(0.))
+            .ml(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .when_some(shown.clone(), |d, shown| {
+                d.child(
+                    div()
+                        .id("stash-detail-title")
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .min_w(px(0.))
+                        .truncate()
+                        .tooltip(tip(shown.tooltip.clone()))
+                        .child(shown.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .min_w(px(0.))
+                        .text_size(px(11.))
+                        .text_color(palette.text_muted)
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(180.))
+                                .truncate()
+                                .text_color(accent_or_muted(shown.is_current_branch))
+                                .child(shown.branch_text.clone()),
+                        )
+                        .child(div().flex_none().child("  ·  "))
+                        .child(div().flex_none().child(shown.relative_date.clone()))
+                        .child(div().flex_none().child("  ·  "))
+                        .child(div().flex_none().font_family(MONO_FONT).child(shown.name())),
+                )
+            });
+        let header = div()
+            .flex_none()
+            .h(px(48.))
+            .ml(px(6.))
+            .mr(px(12.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(back)
+            .child(title_block);
+        let apply = probed(
+            "stash:apply",
+            command_button("stash-apply", stash_commands::APPLY, "Apply", ButtonKind::Primary, cx).min_width(80.),
+        );
+        let delete_command = command::command(stash_commands::DELETE, cx);
+        let delete_fg = if delete_command.enabled { palette.text } else { palette.text_disabled };
+        let delete = probed(
+            "stash:delete",
+            command_button("stash-delete", stash_commands::DELETE, "Delete", ButtonKind::Quiet, cx).content(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icon(ic::TRASH, 14., delete_fg))
+                    .child(div().child("Delete")),
+            ),
+        );
+        let more = self.more_button(&palette, cx);
+        let actions = div()
+            .flex_none()
+            .h(px(40.))
+            .ml(px(12.))
+            .mr(px(8.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(apply)
+            .child(delete)
+            .child(more);
+        let section = div().flex_none().h(px(28.)).ml(px(12.)).mr(px(6.)).mt(px(4.)).flex().items_center().child(
+            div()
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(palette.text_muted)
+                .child(a11y::text(a11y::text_id("stash-files-summary", &summary), summary.clone())),
+        );
+        let list = uniform_list(
+            "stash-file-rows",
+            file_count,
+            cx.processor(move |this: &mut StashPane, range: Range<usize>, _window, cx| {
+                let palette = *Palette::get(cx);
+                let workflow = this.stashes.read(cx);
+                let (files, selection) = (workflow.files().to_vec(), workflow.selected_file().cloned());
+                range
+                    .filter_map(|ix| {
+                        let file = files.get(ix)?;
+                        let selected = selection.as_ref().is_some_and(|s| Arc::ptr_eq(s, file));
+                        Some(stash_file_row(ix, files.len(), file, selected, &palette, cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.files_scroll);
+        let bar = kit::scrollbar(&self.files_scroll, &palette);
+        let context_menu = match self.menu {
+            Some(MenuAt::Pointer(position)) => {
+                let this = cx.entity();
+                Some(popup_at(
+                    position,
+                    menu(
+                        "stash-file-menu",
+                        "File actions",
+                        &[
+                            MenuEntry::Command(history_commands::REVEAL_FILE),
+                            MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
+                            MenuEntry::Command(history_commands::COPY_PATH),
+                        ],
+                        None,
+                        move |_, cx| this.update(cx, |pane, cx| pane.close_menu(cx)),
+                        &palette,
+                        cx,
+                    ),
+                ))
+            }
+            _ => None,
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(hline(palette.line))
+            .child(actions)
+            .child(hline(palette.line))
+            .child(section)
+            .child(
+                div()
+                    .id("stash-files")
+                    .a11y(A11y::list("Files in this stash", file_count))
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(list)
+                    .children(bar)
+                    .children(files_state.map(|text| state_overlay(text, &palette)))
+                    .children(context_menu),
+            )
+            .into_any_element()
+    }
+
+    /// The "More stash actions" button with its menu ("Apply and delete").
+    fn more_button(&mut self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let palette = *palette;
+        let this = cx.entity();
+        let button = icon_button_named(
+            "stash-more",
+            "More stash actions",
+            ic::MORE,
+            15.,
+            28.,
+            palette.text_muted,
+            palette.row_hover,
+            palette.text,
+            6.,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx)))
+        .child(kit::probe("stash:more"));
+        let menu_open = self.menu == Some(MenuAt::Button);
+        div().relative().child(button).when(menu_open, |d| {
+            d.child(popup(
+                Anchor::TopLeft,
+                point(px(0.), px(30.)),
+                menu(
+                    "stash-menu",
+                    "More stash actions",
+                    &[MenuEntry::Command(stash_commands::APPLY_AND_DELETE)],
+                    Some("stash:more"),
+                    move |_, cx| this.update(cx, |pane, cx| pane.close_menu(cx)),
+                    &palette,
+                    cx,
+                ),
+            ))
+        })
     }
 }
 
+/// The row after `current` moved by `delta`, kept inside the list (nothing selected: the first).
+fn step(current: Option<usize>, delta: isize, count: usize) -> usize {
+    match current {
+        Some(i) => (i as isize + delta).clamp(0, count as isize - 1) as usize,
+        None => 0,
+    }
+}
+
+/// A stash row, 44 px like a commit row: the message, then the branch it was made on and when.
+fn stash_item_row(
+    ix: usize,
+    count: usize,
+    item: &Arc<StashItem>,
+    selected: bool,
+    palette: &Palette,
+    cx: &mut Context<StashPane>,
+) -> Stateful<gpui::Div> {
+    let palette = *palette;
+    let branch_color = if item.is_current_branch { palette.accent } else { palette.text_muted };
+    let content = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(div().min_w(px(0.)).truncate().child(item.title.clone()))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_w(px(0.))
+                .text_size(px(11.))
+                .text_color(palette.text_muted)
+                .child(div().mr(px(4.)).child(icon(ic::BRANCH, 12., branch_color)))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(200.))
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_color(branch_color)
+                        .child(item.branch_text.clone()),
+                )
+                .child(div().flex_none().child("  ·  "))
+                .child(div().flex_none().child(item.relative_date.clone())),
+        );
+    list_row(("stash-item", ix), format!("stash:{ix}"), 46., 6., selected, &palette, content)
+        .a11y(A11y::option(item.accessible_name(), ix, count, selected).help(item.absolute_date.clone()))
+        .tooltip(tip(item.tooltip.clone()))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open(ix, cx)))
+}
+
+/// A file row of the open stash, 26 px like a Changes row, read-only: the file name, the muted directory (a rename
+/// as "old → new") and the coloured status letter.
+fn stash_file_row(
+    ix: usize,
+    count: usize,
+    file: &Arc<FileItem>,
+    selected: bool,
+    palette: &Palette,
+    cx: &mut Context<StashPane>,
+) -> Stateful<gpui::Div> {
+    let palette = *palette;
+    let name = if file.has_old_path() {
+        div().flex_1().min_w(px(0.)).flex().child(middle_text(file.rename_text(), palette.text)).into_any_element()
+    } else {
+        path_text(file.name.clone(), file.directory.clone(), palette.text, palette.text_muted).into_any_element()
+    };
+    let letter = status_letter(file, &palette)
+        .id(("stash-file-letter", ix))
+        .ml(px(4.))
+        .mr(px(2.))
+        .tooltip(tip(file.status_word.clone()));
+    list_row(("stash-file", ix), format!("stash-file:{ix}"), 26., 4., selected, &palette, div().flex().flex_1().min_w(px(0.)).items_center().child(name).child(letter))
+        .a11y(A11y::option(file.accessible_name(), ix, count, selected))
+        .tooltip(tip(file.tooltip.clone()))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(ix, cx)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.select_file(ix, cx);
+                this.menu = Some(MenuAt::Pointer(event.position));
+                cx.notify();
+            }),
+        )
+}
+
 impl Render for StashPane {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let page = self.stashes.read(cx).page();
+        if page != StashPage::Detail && matches!(self.menu, Some(MenuAt::Pointer(_))) {
+            self.menu = None;
+        }
+        match page {
+            StashPage::List => self.list_page(&palette, cx),
+            StashPage::Detail => self.detail_page(&palette, cx),
+            StashPage::None => div().into_any_element(),
+        }
     }
 }

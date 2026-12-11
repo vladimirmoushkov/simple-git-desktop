@@ -1,6 +1,6 @@
 //! App commands: one definition per action (label, gesture per OS, enabled state, tooltip). Port of
 //! `Commands/AppCommand.cs`, `CommandRegistry.cs` and `Gesture.cs`, and the registration files `WorkspaceCommands.cs`,
-//! `ChangesCommands.cs`, `HistoryCommands.cs` and `RepositoryCommands.cs` (ids as constants, `register`).
+//! `ChangesCommands.cs`, `StashCommands.cs`, `HistoryCommands.cs` and `RepositoryCommands.cs` (ids as constants, `register`).
 
 mod app_command;
 pub mod changes_commands;
@@ -8,6 +8,7 @@ mod command_registry;
 mod gesture;
 pub mod history_commands;
 pub mod repository_commands;
+pub mod stash_commands;
 pub mod workspace_commands;
 
 pub use app_command::{AppCommand, CommandHandler, NOT_AVAILABLE};
@@ -19,6 +20,7 @@ pub fn register_all(registry: &mut CommandRegistry) -> anyhow::Result<()> {
     workspace_commands::register(registry)?;
     repository_commands::register(registry)?;
     changes_commands::register(registry)?;
+    stash_commands::register(registry)?;
     history_commands::register(registry)?;
     Ok(())
 }

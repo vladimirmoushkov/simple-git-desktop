@@ -342,7 +342,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = *palette;
-        let identity = self.shell.read(cx).identity().cloned();
+        let identity = self.shell.read(cx).identity(cx);
         let (name, initials) = match &identity {
             Some(identity) => {
                 let initials: String = identity

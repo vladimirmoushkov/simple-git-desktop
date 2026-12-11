@@ -310,7 +310,7 @@ fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestA
 fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns_the_focus(cx: &mut TestAppContext) {
     let header = Header::new("repository_flyout");
     let mut view = header.open(cx, &header.main);
-    let window_focus = view.read(|workspace, cx| gpui::Focusable::focus_handle(workspace, cx));
+    let window_focus = view.read(gpui::Focusable::focus_handle);
     open_flyout(&mut view, "r", FlyoutKind::Repository);
     // The flyout is drawn in the frame of the key press: its filter, its first rows and its footer.
     assert!(view.bounds("selector:repository:filter").is_some(), "the filter field is drawn at once");

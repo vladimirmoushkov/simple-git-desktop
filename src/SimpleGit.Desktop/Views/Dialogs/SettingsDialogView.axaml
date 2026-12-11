@@ -114,6 +114,12 @@
                   AutomationProperties.Name="{Binding CheckForUpdatesLabel}" AutomationProperties.HelpText="{Binding CheckForUpdatesHint}" />
         <TextBlock Name="CheckForUpdatesHint" Classes="hint check-hint" Text="{Binding CheckForUpdatesHint}" TextWrapping="Wrap" />
       </StackPanel>
+      <!-- The legal notices: copyright, free software under the GPL without a warranty, where the license is (GPL-3.0 section 5(d)). -->
+      <StackPanel Name="LegalNotices" Spacing="2">
+        <TextBlock Name="CopyrightText" Classes="hint" Text="{x:Static settings:SettingsDialog.CopyrightText}" TextWrapping="Wrap" />
+        <TextBlock Name="LicenseText" Classes="hint" Text="{x:Static settings:SettingsDialog.LicenseText}" TextWrapping="Wrap" />
+        <TextBlock Name="LicenseWhereText" Classes="hint" Text="{x:Static settings:SettingsDialog.LicenseWhereText}" TextWrapping="Wrap" />
+      </StackPanel>
     </StackPanel>
   </StackPanel>
 </UserControl>

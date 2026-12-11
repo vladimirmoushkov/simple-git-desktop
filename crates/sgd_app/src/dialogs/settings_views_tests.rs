@@ -141,10 +141,10 @@ fn the_about_group_carries_the_licence_and_the_theme_follows_the_keyboard(cx: &m
     assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
     f.cx.run_until_parked();
     let dialog = current::<SettingsDialog>(&mut f).unwrap();
-    assert_eq!(
-        dialog.read_with(f.cx, |dialog, _| dialog.licence_text()),
-        "Licence: GNU General Public License, version 3 or later"
-    );
+    let notices = dialog.read_with(f.cx, |dialog, _| dialog.licence_text());
+    assert!(notices.starts_with("Copyright \u{a9} 2026 "));
+    assert!(notices.contains("GNU General Public License, version 3 or later"));
+    assert!(notices.contains("no warranty"));
     // From the Git box: Browse, Editor box, Browse, identity, Edit identities, then the three theme segments.
     for _ in 0..6 {
         f.cx.simulate_keystrokes("tab");

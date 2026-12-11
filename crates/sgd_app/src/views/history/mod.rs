@@ -1,13 +1,24 @@
-//! The History tab: the search box, the commit list with its pager, the shown commit's header, the file filter and
-//! the commit's files. Port of `Views/HistoryView.axaml(.cs)`; the commit rows are `commit_list.rs`, the commit's
-//! header and files `files.rs`.
+//! The History tab: the branch row, the search box, the commit list with its selection bar and pager, the shown
+//! commit's header, the file filter and the commit's files. Port of `Views/HistoryView.axaml(.cs)`. Owner: agent D.
+//!
+//! | C# | Rust |
+//! | --- | --- |
+//! | `HistoryView.axaml` (layout, the commit header, the pager) | `mod.rs` |
+//! | `BranchRow`, `BranchPicker`, `OtherBranchNote` | `branch_row.rs` |
+//! | `SearchBox`, Clear search, `MarksLegend` | `search.rs` |
+//! | the `Commits` item template, the context menu | `commit_list.rs` |
+//! | `SquashBar` | `selection_bar.rs` |
+//! | `ParentPicker`, `FileFilterBox`, `CommitFiles` | `files.rs` |
 //!
 //! An entity embedded as a cached area (`views::area`): it reads the `HistoryWorkflow` and owns the two text boxes
 //! (search and file filter) and the lists' scroll positions. The window forwards Up and Down to `move_selection`,
 //! Primary+F to `focus_search` and the bench's scrolls to `scroll_into_view`.
 
+mod branch_row;
 mod commit_list;
 mod files;
+mod search;
+mod selection_bar;
 
 use std::sync::Arc;
 
@@ -170,7 +181,7 @@ impl HistoryTab {
 impl Render for HistoryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let search = field_frame(&self.search, Some(ic::SEARCH), window, cx);
+        let search = search::search_box(&self.search, window, cx);
         let history = self.history.read(cx);
         let filter_enabled = history.can_filter_files();
         let filter =
@@ -225,13 +236,15 @@ impl Render for HistoryTab {
             .size_full()
             .flex()
             .flex_col()
-            .child(div().flex_none().mx(px(8.)).mt(px(8.)).mb(px(6.)).child(search))
+            .children(branch_row::branch_row(cx))
+            .child(search)
             .child(
                 grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.)
                     .child(commit_list)
                     .children(commits_bar)
                     .children(commits_state.map(|text| state_overlay(text, &palette))),
             )
+            .children(selection_bar::selection_bar(cx))
             .child(
                 div()
                     .flex_none()

@@ -2,11 +2,17 @@
 //! is two parts split at the sidebar seam, as in C#: on the left the path (or a notice) with the folder and terminal
 //! buttons (`location.rs`); on the right, over the comparison, busy and errors (`live.rs`).
 //!
+//! Owner: agent E. The notice and its buttons are `notice.rs`, the way back from a submodule `back.rs`; busy's
+//! spinner, progress and Cancel, and the error's Details are still to port in `live.rs`
+//! (TODO(port): `StatusBar.axaml`'s `Busy` and `Error`).
+//!
 //! An entity embedded as a cached area (`views::area`): it draws again only when the status view model (or the
 //! registry, through its bound commands) changes, not on every frame of the window.
 
+mod back;
 mod live;
 mod location;
+mod notice;
 
 use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, px};
 use sgd_workspace::shell::StatusViewModel;
@@ -48,7 +54,7 @@ impl Render for StatusBar {
                 .flex()
                 .flex_row()
                 .text_size(px(12.))
-                .child(location::location(path, &palette))
+                .child(location::location(path, [notice::notice_buttons(cx), back::back_button(cx)], &palette))
                 .child(live::live(error, busy, &palette, cx)),
         )
     }

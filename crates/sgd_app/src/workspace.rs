@@ -32,11 +32,13 @@ use crate::dialogs::DialogHost;
 use crate::kit::UiBounds;
 use crate::palette::Palette;
 use crate::views::changes::ChangesTab;
+use crate::views::cherry_pick_banner::CherryPickBannerView;
 use crate::views::history::{HistoryList, HistoryTab};
 use crate::views::sidebar::SidebarTabs;
 use crate::views::status_bar::StatusBar;
+use crate::views::submodules::detail::SubmoduleDetailView;
 use crate::views::title_bar::TitleBar;
-use crate::views::{SelectionShown, area, welcome};
+use crate::views::{SelectionShown, area, splitter, welcome};
 
 pub use crate::views::sidebar::Tab;
 pub use crate::views::title_bar::FlyoutKind;
@@ -102,6 +104,9 @@ pub struct Workspace {
     status_bar: Entity<StatusBar>,
     changes_tab: Entity<ChangesTab>,
     history_tab: Entity<HistoryTab>,
+    cherry_pick_banner: Entity<CherryPickBannerView>,
+    /// A submodule's commits in place of the comparison (C#: `MainWindow`'s `SubmoduleDetail`).
+    submodule_detail: Entity<SubmoduleDetailView>,
     /// One pane per tab, like the C# window's `ChangesComparison` and `HistoryComparison`: each keeps its document
     /// while the other tab is shown, so switching back draws it in the same frame.
     changes_comparison: Entity<ComparisonPane>,
@@ -157,6 +162,14 @@ impl Workspace {
         let changes_tab = cx
             .new(|cx| ChangesTab::new(shell.clone(), controller.clone(), changes.clone(), selection_shown.clone(), cx));
         let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), cx));
+        let cherry_pick_banner = {
+            let banner = shell.read(cx).cherry_pick().clone();
+            cx.new(|cx| CherryPickBannerView::new(banner, cx))
+        };
+        let submodule_detail = {
+            let list = controller.read(cx).submodule_list().clone();
+            cx.new(|cx| SubmoduleDetailView::new(list, cx))
+        };
         let mut subscriptions = vec![
             cx.subscribe(&controller, |this, _, event: &WorkspaceEvent, cx| this.on_workspace_event(event, cx)),
             cx.subscribe(&history, |this, _, event: &HistoryEvent, cx| match event {
@@ -206,6 +219,8 @@ impl Workspace {
             status_bar,
             changes_tab,
             history_tab,
+            cherry_pick_banner,
+            submodule_detail,
             changes_comparison,
             history_comparison,
             focus,
@@ -562,9 +577,14 @@ impl Workspace {
         let controller = self.controller.read(cx);
         let has_session = controller.has_session();
         let changes_count = controller.session().map(|session| session.status.changes.len());
-        let pane = has_session.then(|| match tab {
-            Tab::Changes => self.changes_comparison.clone(),
-            Tab::History => self.history_comparison.clone(),
+        let pane = has_session.then(|| {
+            if self.submodule_detail.read(cx).is_shown(cx) {
+                return self.submodule_detail.clone().into_any_element();
+            }
+            match tab {
+                Tab::Changes => self.changes_comparison.clone().into_any_element(),
+                Tab::History => self.history_comparison.clone().into_any_element(),
+            }
         });
         let message = if has_session || controller.is_opening() {
             None
@@ -592,7 +612,7 @@ impl Workspace {
                     .child(SidebarTabs { current: tab, changes_count })
                     .child(shown),
             )
-            .child(div().w(px(1.)).flex_none().h_full().bg(palette.line))
+            .child(splitter::seam(palette))
             .child(div().flex_1().min_w(px(0.)).h_full().bg(palette.surface_bg).children(match (pane, message) {
                 (Some(pane), _) => Some(div().size_full().child(pane).into_any_element()),
                 (None, Some(message)) => Some(welcome::message_view(message, palette).into_any_element()),
@@ -644,6 +664,8 @@ impl Render for Workspace {
                     .child(self.title_bar.clone())
                     .child(area(&self.status_bar, StatusBar::area_style())),
             )
+            // Level 2: a stopped cherry-pick's band across the window.
+            .child(self.cherry_pick_banner.clone())
             // Level 3: sidebar, seam, comparison.
             .child(self.render_body(tab, &palette, cx))
             .child(crate::views::title_bar::app_icon(&palette))

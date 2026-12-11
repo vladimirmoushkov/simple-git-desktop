@@ -1,5 +1,10 @@
-//! What the comparison column says while no checkout is open: that the folder could not be opened, or how to open
-//! one. A stand-in for `Views/WelcomeView.axaml`, which is not ported yet.
+//! What the window shows while no checkout is open. Owner: agent E.
+//!
+//! TODO(port): `Views/WelcomeView.axaml(.cs)`: over the sidebar and the comparison (C#: rows 2-3, all columns, while
+//! `ShellViewModel::show_welcome`), Add existing, Clone and Initialize (access keys A, L, I, as the repository
+//! flyout's footer), and the "No Git found" notice with Get Git (`workspace.getGit`) and Check again
+//! (`workspace.checkGit`). Until then the comparison column says that the folder could not be opened, or how to open
+//! one.
 
 use gpui::{IntoElement, ParentElement, SharedString, Styled, div, px};
 

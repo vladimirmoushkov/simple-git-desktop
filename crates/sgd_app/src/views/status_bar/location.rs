@@ -1,13 +1,14 @@
 //! The status row's left part, over the sidebar (C#: `StatusBar.axaml`'s `Location`): the checkout's path (C#: `Idle`)
 //! after the app icon, and the open-folder and open-terminal buttons at the sidebar's edge.
 
-use gpui::{IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
+use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
 
 use super::status_button;
 use crate::kit::{ic, tip};
 use crate::palette::Palette;
 
-pub(super) fn location(path: SharedString, palette: &Palette) -> impl IntoElement {
+/// `after_path`: what follows the path (the notice's buttons, Back), when shown.
+pub(super) fn location(path: SharedString, after_path: [Option<AnyElement>; 2], palette: &Palette) -> impl IntoElement {
     div()
         .w(px(383.))
         .flex_none()
@@ -27,6 +28,7 @@ pub(super) fn location(path: SharedString, palette: &Palette) -> impl IntoElemen
                 .tooltip(tip(path.clone()))
                 .child(path),
         )
+        .children(after_path.into_iter().flatten())
         .child(
             div()
                 .flex()

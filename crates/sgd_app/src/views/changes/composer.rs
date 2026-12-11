@@ -1,11 +1,15 @@
-//! The composer under the lists: the message box with its expand button, the identity chip and the Commit button.
-//! Port of `Views/ComposerView.axaml` (drawn only so far: the message editor, the identity picker and the button's
-//! states are not ported yet).
+//! The composer under the lists: the message box with its expand button, the identity chip and the Commit button
+//! (`commit_button.rs`). Port of `Views/ComposerView.axaml` over `sgd_workspace::shell::ComposerViewModel`.
+//!
+//! TODO(port): `Views/ComposerView.axaml(.cs)`: the message editor (a `controls::TextArea`, the draft, Primary+Enter),
+//! the expand button (the commit editor dialog), the pending strip with Undo; the identity chip opens
+//! `identity_picker.rs`. The composer becomes an entity of its own when it owns the editor (embedded uncached in
+//! `ChangesTab`, see `views::probe`).
 
 use gpui::{IntoElement, ParentElement, Styled, div, prelude::*, px};
 use sgd_core::Identity;
 
-use crate::kit::{ic, icon, icon_button, middle_text};
+use crate::kit::{ic, icon, icon_button};
 use crate::palette::Palette;
 
 pub(super) fn composer(branch: &str, identity: Option<&Identity>, palette: &Palette) -> impl IntoElement + use<> {
@@ -100,32 +104,5 @@ pub(super) fn composer(branch: &str, identity: Option<&Identity>, palette: &Pale
                 )
                 .child(icon(ic::CHEVRON_DOWN, 13., palette.text_subtle)),
         )
-        .child(
-            div()
-                .id("commit-button")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .w_full()
-                .h(px(32.))
-                .rounded(px(6.))
-                .bg(palette.accent)
-                .text_color(palette.accent_text)
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .hover({
-                    let hover = palette.accent_hover;
-                    move |s| s.bg(hover)
-                })
-                .px(px(8.))
-                .child(div().flex_none().child("Commit to"))
-                .child(
-                    div()
-                        .ml(px(4.))
-                        .min_w(px(0.))
-                        .flex()
-                        .child(middle_text(branch.to_string(), palette.accent_text).weight(gpui::FontWeight::SEMIBOLD)),
-                ),
-        )
+        .child(super::commit_button::commit_button(branch, &palette))
 }

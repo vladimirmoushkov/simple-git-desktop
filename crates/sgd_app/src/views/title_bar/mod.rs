@@ -2,6 +2,8 @@
 //! and the window's caption buttons. Port of `Views/TitleBar.axaml(.cs)`; the app icon across the title and status
 //! rows is `app_icon` (C#: `MainWindow`'s `AppIconButton`), drawn by the window over both rows.
 //!
+//! Owner: agent A (with the window chrome: `caption.rs`, `app_icon.rs`).
+//!
 //! An entity: it owns the open flyout (a `Selector`) and the sync menu, and reads the shell's `TitleBarViewModel`
 //! and `WorkspaceController`. It is embedded uncached (`.child(entity)`): GPUI does not replay a cached view's window
 //! control areas (`window_control_area`: the drag region and the caption buttons), so a cached title bar would stop
@@ -13,6 +15,7 @@
 //! | `Button.chip` (repository, worktree, branch) | `chip.rs` |
 //! | `Controls/SelectorPanel.axaml` (the flyout) | `selector.rs` |
 //! | the sync split button and its menu | `sync_button.rs` |
+//! | `SyncCard.axaml` | `sync_card.rs` |
 //! | `MainWindow`'s caption buttons (`WindowChromeAdapter`) | `caption.rs` |
 //! | `MainWindow`'s `AppIconButton` | `app_icon.rs` |
 
@@ -21,6 +24,7 @@ mod caption;
 mod chip;
 pub mod selector;
 mod sync_button;
+mod sync_card;
 
 use std::time::Instant;
 

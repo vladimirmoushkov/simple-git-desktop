@@ -155,5 +155,6 @@ impl TitleBar {
                     .child(icon(ic::CHEVRON_DOWN, 14., fg)),
             )
             .children(menu)
+            .children(super::sync_card::sync_card(cx))
     }
 }

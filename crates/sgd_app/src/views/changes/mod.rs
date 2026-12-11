@@ -1,13 +1,27 @@
-//! The Changes tab: the two lists, the stash row and the composer, top to bottom. Port of the `ChangesPane` grid in
-//! `Views/Sidebar.axaml`; the lists are `lists.rs` (`ChangesView.axaml`), the composer `composer.rs`
-//! (`ComposerView.axaml`), the stash row `views::stash::stash_row`.
+//! The Changes tab: the two lists, the conflict tools, the Submodules and stash rows and the composer, top to bottom;
+//! the stash pane or the Submodules list in place of the lists while open. Port of the `ChangesPane` grid in
+//! `Views/Sidebar.axaml`. Owner: agent B, except the stash and submodules modules (agent C).
+//!
+//! | C# | Rust |
+//! | --- | --- |
+//! | `Sidebar.axaml`'s `ChangesPane` grid | `mod.rs` |
+//! | `ChangesView.axaml` (the lists, the rows, conflict rows) | `lists.rs` |
+//! | `Sidebar.axaml`'s `ConflictTools` and `CherryPickNote` | `conflicts.rs` |
+//! | `ComposerView.axaml` | `composer.rs` |
+//! | `ComposerView.axaml`'s identity chip flyout | `identity_picker.rs` |
+//! | `ComposerView.axaml`'s `CommitButton` | `commit_button.rs` |
+//! | `Sidebar.axaml`'s `StashRow`, `StashView.axaml` | `views::stash` |
+//! | `Sidebar.axaml`'s `SubmodulesRow`, `SubmodulesView.axaml` | `views::submodules` |
 //!
 //! An entity embedded as a cached area (`views::area`): it reads the `ChangesWorkflow`, the controller's stash
 //! workflow and the shell's identity, and draws again only when one of them changes, not on every frame of the diff.
 //! It owns the lists' scroll positions; the window forwards Up and Down to `move_selection` and the bench's scrolls
 //! to `scroll_into_view`.
 
+mod commit_button;
 mod composer;
+mod conflicts;
+mod identity_picker;
 mod lists;
 
 use std::sync::Arc;
@@ -22,6 +36,9 @@ use sgd_workspace::workflow::{ChangeSection, ChangeSelection, ChangesWorkflow, W
 use crate::palette::Palette;
 use crate::views::probe::probe_scope;
 use crate::views::rows::{state_message, state_overlay};
+use crate::views::stash::stash_pane::StashPane;
+use crate::views::submodules::submodules_pane::SubmodulesPane;
+use crate::views::submodules::submodules_row::submodules_row;
 use crate::views::{SelectionShown, redraw_on};
 
 pub struct ChangesTab {
@@ -31,6 +48,9 @@ pub struct ChangesTab {
     unstaged_scroll: UniformListScrollHandle,
     staged_scroll: UniformListScrollHandle,
     selection_shown: SelectionShown,
+    /// In place of the lists while open (agent C).
+    stash_pane: Entity<StashPane>,
+    submodules_pane: Entity<SubmodulesPane>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,7 +72,12 @@ impl ChangesTab {
             redraw_on(&list_state, cx),
             redraw_on(&stashes, cx),
         ];
+        let stash_pane = cx.new(|cx| StashPane::new(stashes.clone(), cx));
+        let submodule_list = controller.read(cx).submodule_list().clone();
+        let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, cx));
         ChangesTab {
+            stash_pane,
+            submodules_pane,
             shell,
             controller,
             changes,
@@ -140,6 +165,17 @@ impl Render for ChangesTab {
         let stash_total = stashes.count();
         let identity = self.shell.read(cx).identity(cx);
 
+        // The stash pane or the Submodules list replace the lists while open (C#: the sidebar's `Panel`).
+        let replaced = if self.stash_pane.read(cx).is_shown(cx) {
+            Some(self.stash_pane.clone().into_any_element())
+        } else if self.submodules_pane.read(cx).is_shown(cx) {
+            Some(self.submodules_pane.clone().into_any_element())
+        } else {
+            None
+        };
+        if let Some(pane) = replaced {
+            return probe_scope(cx.entity_id(), div().size_full().child(pane));
+        }
         let unstaged_section = has_unstaged.then(|| self.render_section(ChangeSection::Unstaged, &palette, cx));
         let staged_section = has_staged.then(|| self.render_section(ChangeSection::Staged, &palette, cx));
 
@@ -161,6 +197,11 @@ impl Render for ChangesTab {
                         .children(staged_section)
                         .children(list_state.map(|text| state_overlay(text, &palette))),
                 )
+                // C#: the `ChangesPane` grid's rows: conflict tools, cherry-pick note, Submodules row, stash row,
+                // composer.
+                .children(conflicts::conflict_tools(cx))
+                .children(conflicts::cherry_pick_note(cx))
+                .children(submodules_row(cx))
                 .when(stash_total > 0, |d| {
                     d.child(crate::views::stash::stash_row::stash_row(stash_total, stash_here, &palette))
                 })

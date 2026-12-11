@@ -8,13 +8,16 @@
 //! - A view only reads view models and calls their methods or commands (`command`): no Git, no rules.
 
 pub mod changes;
+pub mod cherry_pick_banner;
 pub mod command;
 pub mod history;
 pub mod probe;
 pub mod rows;
 pub mod sidebar;
+pub mod splitter;
 pub mod stash;
 pub mod status_bar;
+pub mod submodules;
 pub mod title_bar;
 pub mod welcome;
 

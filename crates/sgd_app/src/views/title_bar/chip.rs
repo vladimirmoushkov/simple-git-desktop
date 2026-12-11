@@ -77,7 +77,7 @@ impl TitleBar {
                     .text_color(muted)
                     .child(parent)
             }))
-            .child(middle_text(text, fg).weight(FontWeight::SEMIBOLD))
+            .child(div().flex_1().min_w(px(0.)).flex().child(middle_text(text, fg).weight(FontWeight::SEMIBOLD)))
             .child(icon(ic::CHEVRON_DOWN, 14., muted).ml(px(6.)))
             .when(!open, |d| d.tooltip(tip(tooltip)))
             .when(enabled, |d| {

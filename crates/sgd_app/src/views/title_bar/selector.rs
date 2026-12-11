@@ -250,7 +250,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             .flex_row()
             .items_center()
             .cursor_pointer()
-            .when(highlighted, |d| d.bg(palette.row_selected))
+            .when(highlighted, |d| d.bg(palette.row_selected_inactive))
             .when(!highlighted, |d| d.hover(move |s| s.bg(palette.row_hover)))
             .when_some(tooltip, |d, text| d.tooltip(tip(text)))
             .on_click(move |_, _, cx| SelectorViewModel::accept(&model, Some(chosen.clone()), cx))
@@ -302,11 +302,11 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                             .children(data.tags.iter().map(|text| tag(text.clone(), &palette))),
                     )
                     .children(data.subtitle.clone().filter(|subtitle| !subtitle.is_empty()).map(|subtitle| {
-                        // A path trims at its start ("…\dev\orchard"), where the folder name is.
+                        // A path keeps its first characters and its end ("C:\Users…\orchard").
                         div()
                             .min_w(px(0.))
                             .flex()
-                            .child(middle_text(subtitle, palette.text_muted).trim_start().size(11.))
+                            .child(middle_text(subtitle, palette.text_muted).keep_head(8).size(11.))
                     })),
             )
             .when(has_actions, |d| {
@@ -363,7 +363,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                     14.,
                     22.,
                     fg,
-                    if enabled { palette.row_selected_inactive } else { gpui::transparent_black() },
+                    if enabled { palette.row_selected } else { gpui::transparent_black() },
                     hover_fg,
                     4.,
                 )

@@ -47,9 +47,10 @@ pub const MIN_CHIP_WIDTH: f32 = 72.;
 pub const CHIP_SPACING: f32 = 8.;
 
 /// A chip's width for a name `text_px` wide: padding 9 + 7, border 2, icon 16 and its margin 8, chevron 14 and its
-/// margin 6.
+/// margin 6. Whole pixels, rounded up (the layout rounds sizes to pixels, and a name even a fraction wider than the
+/// room it gets is trimmed).
 pub fn chip_natural_width(text_px: f32) -> f32 {
-    text_px + 9. + 7. + 2. + 16. + 8. + 14. + 6.
+    (text_px + 9. + 7. + 2. + 16. + 8. + 14. + 6.).ceil() + 1.
 }
 
 /// `ShrinkPanel.Distribute`: children at their natural widths; when the row does not fit in `available` (the gaps
@@ -82,7 +83,7 @@ pub fn distribute(natural: &[f32], spacing: f32, available: f32, min_item: f32) 
 /// 1 px seam and the 26 px chevron segment.
 pub fn sync_group_width(label_px: f32, counts_px: f32) -> f32 {
     let counts = if counts_px > 0. { 6. + counts_px } else { 0. };
-    10. + 15. + 6. + label_px + counts + 10. + 1. + 26.
+    (10. + 15. + 6. + label_px + counts + 10.).ceil() + 1. + 26.
 }
 
 #[cfg(test)]
@@ -135,8 +136,15 @@ mod tests {
     }
 
     #[test]
+    fn a_chip_is_whole_pixels_with_room_to_spare_for_the_rounding() {
+        assert_eq!(chip_natural_width(48.7), 49. + 62. + 1.);
+    }
+
+    #[test]
     fn the_sync_group_counts_the_verb_and_the_counts() {
         assert_eq!(sync_group_width(30., 0.), 10. + 15. + 6. + 30. + 10. + 1. + 26.);
         assert_eq!(sync_group_width(30., 20.), 10. + 15. + 6. + 30. + 6. + 20. + 10. + 1. + 26.);
+        // A fraction of a pixel more text is a pixel more room.
+        assert_eq!(sync_group_width(30.2, 0.), 10. + 15. + 6. + 31. + 10. + 1. + 26.);
     }
 }

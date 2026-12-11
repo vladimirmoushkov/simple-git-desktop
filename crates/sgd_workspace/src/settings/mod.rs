@@ -26,10 +26,12 @@ mod saved_git_discovery;
 mod settings_dialog;
 #[cfg(test)]
 mod settings_dialog_tests;
+mod settings_feature;
 mod settings_host;
 mod settings_location;
 mod settings_store;
 mod sign_in_watch;
+mod speed_up_feature;
 #[cfg(test)]
 mod test_fixtures;
 #[cfg(test)]
@@ -65,8 +67,12 @@ pub use repository_settings_dialog::{
     RemoteChoice, RepositorySettingsDialog, SPEED_UP_LABEL, WorkContext, speed_up_hint,
 };
 pub use settings_dialog::{IdentityChoice, SettingsDialog};
+pub use settings_feature::{
+    DIAGNOSTICS_COPIED_NOTICE, DIAGNOSTICS_READ_LIMIT, SETTINGS_WITH_TOOLS_DESCRIPTION, SettingsFeature, SettingsParts,
+};
 pub use settings_host::{
     CoreSpeedUpRead, DiagnosticsCopied, DiagnosticsSignal, OpenCheckout, SettingsHost, SettingsShell, SharedFuture,
     SpeedUpRead, ready_shared,
 };
-pub use sign_in_watch::SignInWatch;
+pub use sign_in_watch::{Mirror, SignInWatch};
+pub use speed_up_feature::{CoreSpeedUpGit, SpeedUpFeature, SpeedUpGit, WaitingWatch};

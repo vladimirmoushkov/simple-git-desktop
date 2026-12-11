@@ -292,7 +292,6 @@ impl Render for CommandMenu {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().size_0().into_any_element() };
         let palette = *Palette::get(cx);
-        let count = open.rows.iter().filter(|row| matches!(row, Row::Item { .. })).count();
         let spoken = open
             .highlighted
             .and_then(|index| open.rows.get(index))
@@ -301,16 +300,13 @@ impl Render for CommandMenu {
                 Row::Separator => SharedString::default(),
             })
             .unwrap_or_default();
-        let mut item_index = 0;
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
             Row::Item { label, description, tooltip, gesture, enabled, .. } => {
-                let position = item_index;
-                item_index += 1;
                 let highlighted = open.highlighted == Some(index);
                 let enabled = *enabled;
                 let mut a11y =
-                    A11y::new(Role::MenuItem, label.clone()).help(description.clone()).position(position, count);
+                    A11y::new(Role::MenuItem, label.clone()).help(description.clone());
                 if let Some(gesture) = gesture {
                     a11y = a11y.shortcut(gesture.clone());
                 }

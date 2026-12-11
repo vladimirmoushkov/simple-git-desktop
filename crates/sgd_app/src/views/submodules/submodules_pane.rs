@@ -125,10 +125,10 @@ impl SubmodulesPane {
     }
 
     fn initialize_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(item) = self.list.read(cx).items().get(index).cloned() {
-            if !item.is_initialized() {
-                self.activate(&item, cx);
-            }
+        if let Some(item) = self.list.read(cx).items().get(index).cloned()
+            && !item.is_initialized()
+        {
+            self.activate(&item, cx);
         }
     }
 

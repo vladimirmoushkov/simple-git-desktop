@@ -404,3 +404,45 @@ fn without_git_the_welcome_view_says_git_is_required_and_check_again_finds_one_i
     let tree = A11yTree::of(&mut view.cx);
     assert!(tree.find(gpui::Role::Heading, "Git is required").is_none(), "and the notice goes");
 }
+
+// ------------------------------------------------------------------------------------------------ access keys
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn alt_and_a_letter_press_the_welcome_views_buttons_and_the_help_text_names_the_key(cx: &mut TestAppContext) {
+    let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
+    // The name is the plain text; the key is in the help text, where C# set the accelerator key.
+    let tree = A11yTree::of(&mut view.cx);
+    let add = tree.expect(gpui::Role::Button, "Add existing…");
+    assert!(add.description.as_deref().is_some_and(|help| help.ends_with("(Alt+A)")), "{:?}", add.description);
+    let clone = tree.expect(gpui::Role::Button, "Clone…");
+    assert!(clone.description.as_deref().is_some_and(|help| help.ends_with("(Alt+L)")), "{:?}", clone.description);
+    // Alt+L is Clone's key (C_lone…).
+    view.press("alt-l");
+    let open = view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).is_open());
+    assert!(open, "Alt+L presses Clone…");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn access_keys_inside_a_dialog_act_on_the_dialog_and_check_boxes_take_them_too(cx: &mut TestAppContext) {
+    let (_sandbox, mut view) = open(cx, "keys_access_dialog");
+    view.press(&format!("{}-,", primary()));
+    let settings = view.shell.read_with(&view.cx, |shell, cx| {
+        shell
+            .dialogs()
+            .read(cx)
+            .current()
+            .and_then(|dialog| dialog.downcast::<sgd_workspace::settings::SettingsDialog>())
+    });
+    let settings = settings.expect("Settings is open");
+    let before = settings.read_with(&view.cx, |dialog, _| dialog.check_for_updates());
+    // "Check for _updates": Alt+U toggles it, from wherever focus is in the dialog.
+    view.press("alt-u");
+    let after = settings.read_with(&view.cx, |dialog, _| dialog.check_for_updates());
+    assert_ne!(before, after, "Alt+U toggled Check for updates");
+    // Alt+C is the window's Changes… nothing: with a dialog open nothing behind it answers.
+    let tab = view.read(|workspace, cx| workspace.current_tab(cx));
+    view.press("alt-h");
+    assert_eq!(view.read(|workspace, cx| workspace.current_tab(cx)), tab);
+}

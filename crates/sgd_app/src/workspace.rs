@@ -28,6 +28,7 @@ use sgd_workspace::workflow::{
 };
 
 use crate::comparison::ComparisonPane;
+use crate::controls::access_keys::AccessKeys;
 use crate::dialogs::DialogHost;
 use crate::kit::UiBounds;
 use crate::palette::Palette;
@@ -144,6 +145,8 @@ pub struct Workspace {
     welcome: Entity<WelcomeView>,
     /// Until the user types or clicks, the first open (or the welcome view) places focus (C#: `_initialFocusPending`).
     initial_focus_pending: bool,
+    /// Alt is held: the access keys draw underlined (the window draws again when it changes).
+    alt_down: bool,
     /// The dialog over the window (nothing drawn while no dialog is open).
     dialog_host: Entity<DialogHost>,
 
@@ -277,6 +280,7 @@ impl Workspace {
             save_width: Task::ready(()),
             welcome,
             initial_focus_pending: true,
+            alt_down: false,
             dialog_host,
             refresh_pending: false,
             milestones: Milestones::default(),
@@ -515,13 +519,19 @@ impl Workspace {
     /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`). Not a `cx.listener`: the handlers of the
     /// window's own commands (F6, search, the flyouts) update the window, which a listener holds while it runs.
     fn on_key_down(this: &Entity<Self>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
-        let commands = {
+        let (commands, dialog) = {
             let this = this.read(cx);
-            if this.dialog_open(cx) {
-                return;
-            }
-            this.commands.clone()
+            (this.commands.clone(), this.dialog_open(cx).then(|| this.dialog_host.read(cx).surface().clone()))
         };
+        // Alt plus a letter: the access key of a button or check box in the scope the keyboard is in (inside the open
+        // dialog, or the window).
+        if AccessKeys::activate(&event.keystroke, dialog.as_ref(), window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if dialog.is_some() {
+            return;
+        }
         if CommandRegistry::dispatch_keystroke(&commands, &event.keystroke, window, cx) {
             cx.stop_propagation();
         }
@@ -770,6 +780,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab(cx);
+        AccessKeys::begin_frame(cx);
         if self.initial_focus_pending && self.shell.read(cx).show_welcome(cx) {
             // Not now: focus changes are not made while the frame is built.
             cx.defer_in(window, |this, window, cx| this.place_initial_focus(window, cx));
@@ -787,6 +798,12 @@ impl Render for Workspace {
             .key_context("SgWorkspace")
             .on_action(cx.listener(Self::on_next_row))
             .on_action(cx.listener(Self::on_prev_row))
+            // The access keys show while Alt is held.
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if std::mem::replace(&mut this.alt_down, event.modifiers.alt) != event.modifiers.alt {
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(Self::on_next_tab_stop))
             .on_action(cx.listener(Self::on_previous_tab_stop))
             .on_key_down({

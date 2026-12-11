@@ -237,7 +237,9 @@ fn large_replacement_run_spills_and_still_aligns() {
 }
 
 /// C#: `ComparisonBuilder.InlineDifference(before, after, minimumSimilarity)`; the spans are char ranges.
-fn inline_difference(before: &str, after: &str, minimum_similarity: f64) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+type Marks = Vec<(usize, usize)>;
+
+fn inline_difference(before: &str, after: &str, minimum_similarity: f64) -> (Marks, Marks) {
     let (before, after): (Vec<char>, Vec<char>) = (before.chars().collect(), after.chars().collect());
     let mut scratch = InlineScratch::default();
     scratch.difference(&before, &after, minimum_similarity);

@@ -60,6 +60,12 @@ diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the curre
 - Views match the C# app: the same layout, spacing (4/8/12/16 px), texts, tooltips, accessible names and states,
   as `docs/DESIGN.md` describes and the C# `.axaml` files implement. Look at your renders (light and dark, the
   minimum window 1040 × 608, long names) with `tools/gpui/capture.cs`, which runs the app on a private desktop.
+- To render a dialog without clicking: `SGD_SHOW_DIALOG=<name>[,<name>]` opens a sample dialog (`dialogs/samples.rs`
+  lists the names: `clone`, `new-worktree`, `confirm-destructive`, `commit-editor`, `cherry-pick`, ...), and
+  `SGD_RUN_COMMAND=<id>[,<id>]` runs a command (`settings.open`, `repository.settings`, `settings.identities`,
+  `settings.githubAccounts`), both 1.5 s after the window opens. `capture.cs` posts keys without real modifiers on
+  Windows (the app reads Ctrl and Shift with `GetKeyState`), so open dialogs that need a shortcut this way; put a
+  `wait` between a `click` and the `type` that follows it.
 
 ## Tests
 

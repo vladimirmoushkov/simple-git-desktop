@@ -16,12 +16,12 @@ use sgd_workspace::workflow::{CommitItem, SubmoduleCommitLine, SubmoduleDetail, 
 
 use crate::assets::MONO_FONT;
 use crate::controls::ButtonKind;
-use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{hline, ic, icon, tip};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
-use crate::views::sidebar_pane::{command_button, probed};
+use crate::views::sidebar_pane::{command_button, probed, text_node};
 
 /// An entity the window shows in the comparison column, uncached (C#: `MainWindow`'s `SubmoduleDetail`).
 pub struct SubmoduleDetailView {
@@ -101,30 +101,19 @@ impl Render for SubmoduleDetailView {
                 )
             });
         let body = body(&detail, label_width, &palette, cx);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(palette.surface_bg)
-            .child(header)
-            .child(hline(palette.line))
-            .child(
-                div()
-                    .id("submodule-detail-body")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(div().p(px(16.)).child(body)),
-            )
+        div().size_full().flex().flex_col().bg(palette.surface_bg).child(header).child(hline(palette.line)).child(
+            div()
+                .id("submodule-detail-body")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(div().p(px(16.)).child(body)),
+        )
     }
 }
 
 fn secondary(text: &str, kind: &'static str, palette: &Palette) -> AnyElement {
-    div()
-        .text_size(px(12.))
-        .text_color(palette.text_muted)
-        .child(a11y::text(a11y::text_id(kind, text), text.to_string()))
-        .into_any_element()
+    div().text_size(px(12.)).text_color(palette.text_muted).child(text_node(kind, text.to_string())).into_any_element()
 }
 
 fn body(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette, cx: &App) -> impl IntoElement + use<> {
@@ -136,14 +125,12 @@ fn body(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette, cx: &A
         .gap(px(12.))
         .when(!detail.subtitle.is_empty(), |d| d.child(secondary(&detail.subtitle, "submodule-subtitle", &palette)))
         .when(!detail.summary.is_empty(), |d| {
-            d.child(div().child(a11y::text(a11y::text_id("submodule-summary", &detail.summary), detail.summary.clone())))
+            d.child(div().child(text_node("submodule-summary", detail.summary.clone())))
         })
         .when(detail.is_loading(), |d| d.child(secondary(&detail.loading_text, "submodule-loading", &palette)))
         .when(detail.has_from(), |d| d.child(endpoints(detail, label_width, &palette)))
         .when(detail.has_distance(), |d| d.child(distance(detail, &palette)))
-        .when(detail.has_inside(), |d| {
-            d.child(div().child(a11y::text(a11y::text_id("submodule-inside", &detail.inside_text), detail.inside_text.clone())))
-        })
+        .when(detail.has_inside(), |d| d.child(div().child(text_node("submodule-inside", detail.inside_text.clone()))))
         .when(detail.has_warning(), |d| d.child(warning(&detail.warning, &palette)))
         .child(actions(detail, cx))
 }
@@ -226,7 +213,9 @@ fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + u
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .children(detail.commits.iter().enumerate().map(|(ix, commit)| commit_row(ix, count, commit, &palette))),
+                    .children(
+                        detail.commits.iter().enumerate().map(|(ix, commit)| commit_row(ix, count, commit, &palette)),
+                    ),
             )
         })
         .when(detail.has_more(), |d| {
@@ -235,7 +224,7 @@ fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + u
                     .ml(px(12.))
                     .text_size(px(11.))
                     .text_color(palette.text_muted)
-                    .child(a11y::text(a11y::text_id("submodule-more", &detail.more_text), detail.more_text.clone())),
+                    .child(text_node("submodule-more", detail.more_text.clone())),
             )
         })
 }
@@ -272,7 +261,7 @@ fn warning(text: &str, palette: &Palette) -> impl IntoElement + use<> {
         .border_color(palette.warning_line)
         .bg(palette.warning_soft)
         .child(div().flex_none().mt(px(2.)).mr(px(8.)).child(icon(ic::WARNING, 14., palette.warning)))
-        .child(div().flex_1().min_w(px(0.)).child(a11y::text(a11y::text_id("submodule-warning-text", text), text.to_string())))
+        .child(div().flex_1().min_w(px(0.)).child(text_node("submodule-warning-text", text.to_string())))
 }
 
 /// The actions, the primary one first: Initialize, Open (primary in the list), Stage the new pointer, Open, Pull

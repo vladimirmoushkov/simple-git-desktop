@@ -6,19 +6,17 @@
 //! after it"), the explanation, and Continue, Skip this commit and Abort… bound to their commands
 //! (`cherry_pick_commands`). The primary button is the one `continue_is_default` / `skip_is_default` name.
 
-use gpui::{
-    Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, prelude::*, px,
-};
+use gpui::{Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window, div, prelude::*, px};
 use sgd_workspace::commands::cherry_pick_commands;
 use sgd_workspace::workflow::{CherryPickBanner, CherryPickStep, CherryPickStepKind};
 
-use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::ButtonKind;
+use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::kit::{ic, icon, tip};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
-use crate::views::sidebar_pane::{command_button, probed};
+use crate::views::sidebar_pane::{command_button, probed, text_node};
 
 /// An entity the window shows between the status row and the body, uncached.
 pub struct CherryPickBannerView {
@@ -78,9 +76,14 @@ impl Render for CherryPickBannerView {
         let explanation = banner.explanation();
         let (continue_primary, skip_primary) = (banner.continue_is_default(), banner.skip_is_default());
         let kind = |primary: bool| if primary { ButtonKind::Primary } else { ButtonKind::Secondary };
-        let continue_button =
-            command_button("cherry-pick-continue", cherry_pick_commands::CONTINUE, "Continue", kind(continue_primary), cx)
-                .min_width(80.);
+        let continue_button = command_button(
+            "cherry-pick-continue",
+            cherry_pick_commands::CONTINUE,
+            "Continue",
+            kind(continue_primary),
+            cx,
+        )
+        .min_width(80.);
         let skip_button =
             command_button("cherry-pick-skip", cherry_pick_commands::SKIP, "Skip this commit", kind(skip_primary), cx);
         let abort_button =
@@ -124,7 +127,7 @@ impl Render for CherryPickBannerView {
                         div()
                             .text_size(px(12.))
                             .text_color(palette.text_muted)
-                            .child(a11y::text(a11y::text_id("cherry-pick-explanation", &text), text))
+                            .child(text_node("cherry-pick-explanation", text))
                     })),
             )
             .child(

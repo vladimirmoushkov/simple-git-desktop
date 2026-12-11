@@ -120,7 +120,8 @@ fn continue_waits_for_the_conflict_and_finishes_the_cherry_pick(cx: &mut TestApp
     let registry = commands(&mut view);
 
     // Continue says why it cannot run, and a press does nothing.
-    let tooltip = registry.read_with(&view.cx, |commands, _| commands.get(ids::CONTINUE).unwrap().tooltip().to_string());
+    let tooltip =
+        registry.read_with(&view.cx, |commands, _| commands.get(ids::CONTINUE).unwrap().tooltip().to_string());
     assert_eq!(tooltip, "Resolve and stage f.txt first");
     assert!(!registry.read_with(&view.cx, |commands, cx| commands.can_execute(ids::CONTINUE, cx)));
     view.click("cherry-pick:continue");
@@ -147,20 +148,13 @@ fn continue_waits_for_the_conflict_and_finishes_the_cherry_pick(cx: &mut TestApp
 fn abort_asks_first_and_returns_the_branch_to_where_it_was(cx: &mut TestAppContext) {
     let (_sandbox, checkout, tip) = stopped("cp_abort_view");
     let (mut view, banner) = open(cx, &checkout);
-    let registry = commands(&mut view);
-    eprintln!(
-        "abort enabled {} tooltip {:?}; bounds {:?}",
-        registry.read_with(&view.cx, |commands, cx| commands.can_execute(ids::ABORT, cx)),
-        registry.read_with(&view.cx, |commands, _| commands.get(ids::ABORT).unwrap().tooltip().to_string()),
-        view.bounds("cherry-pick:abort")
-    );
-    eprintln!("{}", A11yTree::of(&mut view.cx).outline());
     view.click("cherry-pick:abort");
     assert!(
         view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).current().is_some()),
         "Abort did not ask"
     );
-    let dialog: AnyDialog = view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).current().cloned()).unwrap();
+    let dialog: AnyDialog =
+        view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).current().cloned()).unwrap();
     let confirmation = dialog.downcast::<ConfirmationDialog>().expect("a confirmation");
     confirmation.read_with(&view.cx, |dialog, _| {
         assert!(dialog.dialog().destructive);
@@ -174,7 +168,8 @@ fn abort_asks_first_and_returns_the_branch_to_where_it_was(cx: &mut TestAppConte
     // Accepting aborts it.
     view.click("cherry-pick:abort");
     assert!(view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).current().is_some()));
-    let dialog: AnyDialog = view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).current().cloned()).unwrap();
+    let dialog: AnyDialog =
+        view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).current().cloned()).unwrap();
     view.cx.update(|_, cx| dialog.accept(cx));
     assert!(view.wait_until(|_, cx| !banner.read(cx).is_visible()), "Abort did not finish");
     view.settle();

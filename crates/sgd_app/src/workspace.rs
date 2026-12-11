@@ -691,7 +691,7 @@ impl Render for Workspace {
                     .child(area(&self.status_bar, StatusBar::area_style())),
             )
             // Level 2: a stopped cherry-pick's band across the window.
-            .child(self.cherry_pick_banner.clone())
+            .child(div().flex_none().w_full().child(self.cherry_pick_banner.clone()))
             // Level 3: sidebar, seam, comparison.
             .child(self.render_body(tab, &palette, cx))
             .child(crate::views::title_bar::app_icon(&palette))

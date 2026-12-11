@@ -23,12 +23,20 @@ fn repository(sandbox: &Sandbox, name: &str) -> PathBuf {
             ("src/settings/Parser.cs", "class Parser\n{\n    string[] Lines(string t) => t.Split('\\n');\n}\n"),
         ],
     );
-    sandbox.write(&main, "src/settings/Parser.cs", "class Parser\n{\n    string[] Lines(string t) => t.Split(\"\\n\");\n}\n");
+    sandbox.write(
+        &main,
+        "src/settings/Parser.cs",
+        "class Parser\n{\n    string[] Lines(string t) => t.Split(\"\\n\");\n}\n",
+    );
     run(&main, &["stash", "push", "--quiet", "-m", "Try a faster parser for the settings file"]);
     sandbox.write(&main, "README.md", "# Orchard\n\nWork in progress.\n");
     run(&main, &["stash", "push", "--quiet"]);
     run(&main, &["switch", "--quiet", "-c", "feature/login"]);
-    sandbox.write(&main, "src/app/Login.cs", "class Login\n{\n    bool Check() => Valid();\n    bool Valid() => true;\n}\n");
+    sandbox.write(
+        &main,
+        "src/app/Login.cs",
+        "class Login\n{\n    bool Check() => Valid();\n    bool Valid() => true;\n}\n",
+    );
     sandbox.write(&main, "src/app/LoginRules.md", "# Rules\n");
     run(&main, &["stash", "push", "--quiet", "--include-untracked", "-m", "Fix the login form validation"]);
     run(&main, &["switch", "--quiet", "main"]);
@@ -67,9 +75,19 @@ fn wait_files(view: &mut ViewHarness, count: usize) {
     assert!(
         view.wait_until(|_, cx| {
             let list = list.read(cx);
-            list.files().len() == count && list.selected_file().is_some() && list.comparison().read(cx).request().is_some()
+            list.files().len() == count
+                && list.selected_file().is_some()
+                && list.comparison().read(cx).request().is_some()
         }),
-        "the stash's files were not read"
+        "the stash's files were not read: {}",
+        list.read_with(&view.cx, |list, cx| format!(
+            "{} files, selected {:?}, request {:?}, loading {}, state {:?}",
+            list.files().len(),
+            list.selected_file().map(|f| f.path.clone()),
+            list.comparison().read(cx).request().map(|r| r.path.clone()),
+            list.is_loading_files(),
+            list.files_state().read(cx).message()
+        ))
     );
     view.settle();
 }
@@ -139,7 +157,8 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
     let first = view.bounds("stash:0").unwrap();
     assert!((first.size.height.as_f32() - 46.).abs() < 0.5, "{first:?}");
     // The stash comparison takes the Changes comparison's place (the placeholder of the list).
-    assert!(view.read(|workspace, cx| workspace.stash_comparison().is_some() && workspace.shell().read(cx).workspace().read(cx).stashes().read(cx).is_open()));
+    assert!(view.read(|workspace, cx| workspace.stash_comparison().is_some()
+        && workspace.shell().read(cx).workspace().read(cx).stashes().read(cx).is_open()));
 
     // Names a screen reader reads: the back and add buttons, the rows with their help text.
     let tree = A11yTree::of(&mut view.cx);
@@ -173,8 +192,7 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
     // The list again; Up and Enter open the first stash with its files, the first one selected and compared.
     view.click("stash-row");
     wait_page(&mut view, StashPage::List);
-    view.press("down");
-    view.press("up");
+    view.press("up up");
     view.press("enter");
     wait_page(&mut view, StashPage::Detail);
     wait_files(&mut view, 2);
@@ -197,8 +215,7 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
     tree.expect(Role::Button, "Delete");
     tree.expect(Role::ListBox, "Files in this stash");
     assert!(tree.find(Role::Label, "2 changed files").is_some(), "{}", tree.outline());
-    assert!(tree.all(Role::ListBoxOption).iter().any(|node| node.name().starts_with("Modified: src/app/Login.cs")
-        || node.name().contains("src/app/Login.cs")));
+    assert!(tree.all(Role::ListBoxOption).iter().any(|node| node.name().contains("Login.cs")), "{}", tree.outline());
 
     // Down shows the next file's comparison; a press on a file selects it.
     view.press("down");
@@ -250,15 +267,18 @@ fn apply_apply_and_delete_and_delete_work_from_the_stash_pane(cx: &mut TestAppCo
     // The "More stash actions" menu holds Apply and delete; Esc closes it; a press runs it.
     open(&mut view, "Work in progress");
     view.click("stash:more");
-    assert_eq!(view.probes("stash-menu:"), ["stash-menu:0"]);
     let tree = A11yTree::of(&mut view.cx);
     tree.expect(Role::Menu, "More stash actions");
     tree.expect(Role::MenuItem, "Apply and delete");
     view.press("escape");
-    assert!(view.probes("stash-menu:").is_empty());
+    assert!(A11yTree::of(&mut view.cx).find(Role::Menu, "More stash actions").is_none());
     assert_eq!(page(&mut view), StashPage::Detail, "Esc closed the menu first");
+    // A press on the button right after a menu closed on its own press is the same press; wait a moment.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    // The menu has the keyboard: Down highlights the item, Enter chooses it.
     view.click("stash:more");
-    view.click("stash-menu:0");
+    view.press("down");
+    view.press("enter");
     wait_idle(&mut view);
     assert_eq!(notice(&mut view).as_deref(), Some("Applied and deleted “Work in progress”"));
     assert_eq!(list.read_with(&view.cx, |list, _| list.count()), 2);
@@ -298,16 +318,16 @@ fn a_right_click_on_a_stash_file_selects_it_and_opens_its_menu(cx: &mut TestAppC
     wait_page(&mut view, StashPage::Detail);
     wait_files(&mut view, 2);
     let second = view.bounds("stash-file:1").unwrap().center();
+    view.cx.simulate_mouse_move(second, None, gpui::Modifiers::none());
     view.cx.simulate_mouse_down(second, MouseButton::Right, gpui::Modifiers::none());
     view.cx.simulate_mouse_up(second, MouseButton::Right, gpui::Modifiers::none());
     view.cx.run_until_parked();
     assert_eq!(selected_path(&mut view).as_deref(), Some("src/app/LoginRules.md"));
-    assert_eq!(view.probes("stash-file-menu:").len(), 3);
     let tree = A11yTree::of(&mut view.cx);
     tree.expect(Role::MenuItem, "Reveal in the file manager");
     tree.expect(Role::MenuItem, "Open terminal here");
     tree.expect(Role::MenuItem, "Copy path");
     view.press("escape");
-    assert!(view.probes("stash-file-menu:").is_empty());
+    assert!(A11yTree::of(&mut view.cx).find(Role::Menu, "File actions").is_none());
     assert_eq!(page(&mut view), StashPage::Detail);
 }

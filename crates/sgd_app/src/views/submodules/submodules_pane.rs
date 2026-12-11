@@ -12,19 +12,19 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, point, prelude::*, px, uniform_list,
+    AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render,
+    Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use sgd_workspace::commands::submodule_commands;
 use sgd_workspace::workflow::{SubmoduleActions, SubmoduleItem, SubmoduleStateKind, SubmodulesWorkflow};
 
-use crate::controls::ButtonKind;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::{ButtonKind, MenuEntry};
 use crate::kit::{self, badge, hline, ic, icon_button_named, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
-use crate::views::sidebar_pane::{MenuEntry, back_button, command_button, list_row, menu, popup, probed};
+use crate::views::sidebar_pane::{MenuHandle, back_button, command_button, list_row, probed};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
 pub struct SubmodulesPane {
@@ -32,7 +32,7 @@ pub struct SubmodulesPane {
     /// Runs Open and Initialize for a row (the commands act on the row the detail shows).
     actions: Entity<SubmoduleActions>,
     scroll: UniformListScrollHandle,
-    menu_open: bool,
+    more: MenuHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -44,7 +44,9 @@ impl SubmodulesPane {
             subscriptions.push(redraw_on(&registry, cx));
         }
         subscriptions.push(redraw_on(&actions, cx));
-        SubmodulesPane { list, actions, scroll: UniformListScrollHandle::new(), menu_open: false, _subscriptions: subscriptions }
+        let (more, subscription) = MenuHandle::new("More submodule actions", cx);
+        subscriptions.push(subscription);
+        SubmodulesPane { list, actions, scroll: UniformListScrollHandle::new(), more, _subscriptions: subscriptions }
     }
 
     /// The pane replaces the Changes lists (C#: `SubmodulesWorkflow.IsOpen`).
@@ -78,11 +80,8 @@ impl SubmodulesPane {
     pub fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let (key, modifiers) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
         let none = !modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
-        if self.menu_open {
-            if key == "escape" && none {
-                self.close_menu(cx);
-                return true;
-            }
+        // An open menu has the keyboard (its own Esc, arrows and Enter).
+        if self.more.is_open(cx) {
             return false;
         }
         let back = match key {
@@ -133,12 +132,6 @@ impl SubmodulesPane {
         }
     }
 
-    fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.menu_open) {
-            cx.notify();
-        }
-    }
-
     // ---------------------------------------------------------------------------------------------------------
     // Drawing
 
@@ -148,7 +141,7 @@ impl SubmodulesPane {
         let back = back_button("submodules-back", "Back to Changes", &palette, move |_, cx| {
             list.update(cx, |list, cx| list.close(cx))
         });
-        let this = cx.entity();
+        let menu = self.more.menu.clone();
         let more = icon_button_named(
             "submodules-more",
             "More submodule actions",
@@ -160,33 +153,18 @@ impl SubmodulesPane {
             palette.text,
             6.,
         )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.menu_open = !this.menu_open;
-            cx.notify();
+        .on_click(cx.listener(|this, _, window, cx| {
+            let entries = [
+                MenuEntry::Command(submodule_commands::ADD),
+                MenuEntry::Command(submodule_commands::INITIALIZE_ALL),
+                MenuEntry::Separator,
+                MenuEntry::Command(submodule_commands::SYNC_URL),
+                MenuEntry::Command(submodule_commands::REMOVE),
+            ];
+            this.more.toggle("submodules:more", true, &entries, window, cx)
         }))
         .child(kit::probe("submodules:more"));
-        let menu_open = self.menu_open;
-        let more = div().relative().child(more).when(menu_open, |d| {
-            d.child(popup(
-                Anchor::TopRight,
-                point(px(28.), px(30.)),
-                menu(
-                    "submodules-menu",
-                    "More submodule actions",
-                    &[
-                        MenuEntry::Command(submodule_commands::ADD),
-                        MenuEntry::Command(submodule_commands::INITIALIZE_ALL),
-                        MenuEntry::Separator,
-                        MenuEntry::Command(submodule_commands::SYNC_URL),
-                        MenuEntry::Command(submodule_commands::REMOVE),
-                    ],
-                    Some("submodules:more"),
-                    move |_, cx| this.update(cx, |pane, cx| pane.close_menu(cx)),
-                    &palette,
-                    cx,
-                ),
-            ))
-        });
+        let more = div().relative().child(more).child(menu);
         div()
             .flex_none()
             .h(px(36.))
@@ -203,18 +181,16 @@ impl SubmodulesPane {
             )
             .child(div().ml(px(6.)).child(badge(count.to_string(), &palette)))
             .child(div().flex_1())
-            .child(
-                div().mr(px(2.)).child(probed(
-                    "submodules:update-all",
-                    command_button(
-                        "submodules-update-all",
-                        submodule_commands::UPDATE_ALL,
-                        "Update all",
-                        ButtonKind::Secondary,
-                        cx,
-                    ),
-                )),
-            )
+            .child(div().mr(px(2.)).child(probed(
+                "submodules:update-all",
+                command_button(
+                    "submodules-update-all",
+                    submodule_commands::UPDATE_ALL,
+                    "Update all",
+                    ButtonKind::Secondary,
+                    cx,
+                ),
+            )))
             .child(more)
     }
 }
@@ -224,7 +200,6 @@ impl Render for SubmodulesPane {
         let palette = *Palette::get(cx);
         let list = self.list.read(cx);
         if !list.is_open() {
-            self.menu_open = false;
             return div().into_any_element();
         }
         let count = list.count();

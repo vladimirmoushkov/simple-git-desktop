@@ -12,31 +12,32 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, point, prelude::*, px, uniform_list,
+    AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement, Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 use sgd_workspace::commands::{history_commands, stash_commands};
 use sgd_workspace::workflow::{FileItem, StashItem, StashPage, StashWorkflow};
 
 use crate::assets::MONO_FONT;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
-use crate::controls::ButtonKind;
+use crate::controls::{ButtonKind, CommandMenu, MenuEntry};
 use crate::kit::{self, badge, hline, ic, icon, icon_button_named, middle_text, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command;
 use crate::views::redraw_on;
 use crate::views::rows::{state_message, state_overlay, status_letter};
-use crate::views::sidebar_pane::{
-    MenuAt, MenuEntry, back_button, command_button, command_icon_button, list_row, menu, popup, popup_at, probed,
-};
+use crate::views::sidebar_pane::{MenuHandle, back_button, command_button, command_icon_button, list_row, probed};
 
 /// An entity embedded uncached in `ChangesTab` (its probes belong to that area, see `views::probe`).
 pub struct StashPane {
     stashes: Entity<StashWorkflow>,
     list_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
-    /// The open menu: under the "More" button, or at the pointer on a file row.
-    menu: Option<MenuAt>,
+    /// The "More stash actions" menu under the button.
+    more: MenuHandle,
+    /// The file rows' context menu, at the pointer.
+    file_menu: Entity<CommandMenu>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -49,11 +50,15 @@ impl StashPane {
         if let Some(registry) = command::registry(cx) {
             subscriptions.push(redraw_on(&registry, cx));
         }
+        let (more, subscription) = MenuHandle::new("More stash actions", cx);
+        subscriptions.push(subscription);
+        let file_menu = cx.new(|cx| CommandMenu::new("File actions", cx));
         StashPane {
             stashes,
             list_scroll: UniformListScrollHandle::new(),
             files_scroll: UniformListScrollHandle::new(),
-            menu: None,
+            more,
+            file_menu,
             _subscriptions: subscriptions,
         }
     }
@@ -102,11 +107,8 @@ impl StashPane {
     pub fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let (key, modifiers) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
         let none = !modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform;
-        if self.menu.is_some() {
-            if key == "escape" && none {
-                self.close_menu(cx);
-                return true;
-            }
+        // An open menu has the keyboard (its own Esc, arrows and Enter).
+        if self.more.is_open(cx) || self.file_menu.read(cx).is_open() {
             return false;
         }
         let back = match key {
@@ -140,17 +142,6 @@ impl StashPane {
         if let Some(file) = file {
             self.stashes.update(cx, |stashes, cx| stashes.select_file(Some(file), cx));
         }
-    }
-
-    fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn toggle_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu = if self.menu.is_some() { None } else { Some(MenuAt::Button) };
-        cx.notify();
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -238,14 +229,9 @@ impl StashPane {
             })
         };
         let accent_or_muted = |current: bool| if current { palette.accent } else { palette.text_muted };
-        let title_block = div()
-            .flex_1()
-            .min_w(px(0.))
-            .ml(px(8.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .when_some(shown.clone(), |d, shown| {
+        let title_block = div().flex_1().min_w(px(0.)).ml(px(8.)).flex().flex_col().gap(px(2.)).when_some(
+            shown.clone(),
+            |d, shown| {
                 d.child(
                     div()
                         .id("stash-detail-title")
@@ -275,7 +261,8 @@ impl StashPane {
                         .child(div().flex_none().child("  ·  "))
                         .child(div().flex_none().font_family(MONO_FONT).child(shown.name())),
                 )
-            });
+            },
+        );
         let header = div()
             .flex_none()
             .h(px(48.))
@@ -343,28 +330,6 @@ impl StashPane {
         .size_full()
         .track_scroll(&self.files_scroll);
         let bar = kit::scrollbar(&self.files_scroll, &palette);
-        let context_menu = match self.menu {
-            Some(MenuAt::Pointer(position)) => {
-                let this = cx.entity();
-                Some(popup_at(
-                    position,
-                    menu(
-                        "stash-file-menu",
-                        "File actions",
-                        &[
-                            MenuEntry::Command(history_commands::REVEAL_FILE),
-                            MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
-                            MenuEntry::Command(history_commands::COPY_PATH),
-                        ],
-                        None,
-                        move |_, cx| this.update(cx, |pane, cx| pane.close_menu(cx)),
-                        &palette,
-                        cx,
-                    ),
-                ))
-            }
-            _ => None,
-        };
         div()
             .size_full()
             .flex()
@@ -385,7 +350,7 @@ impl StashPane {
                     .child(list)
                     .children(bar)
                     .children(files_state.map(|text| state_overlay(text, &palette)))
-                    .children(context_menu),
+                    .child(self.file_menu.clone()),
             )
             .into_any_element()
     }
@@ -393,7 +358,7 @@ impl StashPane {
     /// The "More stash actions" button with its menu ("Apply and delete").
     fn more_button(&mut self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let palette = *palette;
-        let this = cx.entity();
+        let more = self.more.menu.clone();
         let button = icon_button_named(
             "stash-more",
             "More stash actions",
@@ -405,24 +370,11 @@ impl StashPane {
             palette.text,
             6.,
         )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx)))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.more.toggle("stash:more", false, &[MenuEntry::Command(stash_commands::APPLY_AND_DELETE)], window, cx)
+        }))
         .child(kit::probe("stash:more"));
-        let menu_open = self.menu == Some(MenuAt::Button);
-        div().relative().child(button).when(menu_open, |d| {
-            d.child(popup(
-                Anchor::TopLeft,
-                point(px(0.), px(30.)),
-                menu(
-                    "stash-menu",
-                    "More stash actions",
-                    &[MenuEntry::Command(stash_commands::APPLY_AND_DELETE)],
-                    Some("stash:more"),
-                    move |_, cx| this.update(cx, |pane, cx| pane.close_menu(cx)),
-                    &palette,
-                    cx,
-                ),
-            ))
-        })
+        div().relative().child(button).child(more)
     }
 }
 
@@ -500,27 +452,38 @@ fn stash_file_row(
         .ml(px(4.))
         .mr(px(2.))
         .tooltip(tip(file.status_word.clone()));
-    list_row(("stash-file", ix), format!("stash-file:{ix}"), 26., 4., selected, &palette, div().flex().flex_1().min_w(px(0.)).items_center().child(name).child(letter))
-        .a11y(A11y::option(file.accessible_name(), ix, count, selected))
-        .tooltip(tip(file.tooltip.clone()))
-        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(ix, cx)))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.select_file(ix, cx);
-                this.menu = Some(MenuAt::Pointer(event.position));
-                cx.notify();
-            }),
-        )
+    list_row(
+        ("stash-file", ix),
+        format!("stash-file:{ix}"),
+        26.,
+        4.,
+        selected,
+        &palette,
+        div().flex().flex_1().min_w(px(0.)).items_center().child(name).child(letter),
+    )
+    .a11y(A11y::option(file.accessible_name(), ix, count, selected))
+    .tooltip(tip(file.tooltip.clone()))
+    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(ix, cx)))
+    // The menu opens on release, like a platform's: a press moves focus to the window's root, which would take it
+    // from the menu.
+    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(ix, cx)))
+    .on_mouse_up(
+        MouseButton::Right,
+        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+            let entries = [
+                MenuEntry::Command(history_commands::REVEAL_FILE),
+                MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
+                MenuEntry::Command(history_commands::COPY_PATH),
+            ];
+            this.file_menu.update(cx, |menu, cx| menu.open_at(event.position, &entries, window, cx));
+        }),
+    )
 }
 
 impl Render for StashPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
         let page = self.stashes.read(cx).page();
-        if page != StashPage::Detail && matches!(self.menu, Some(MenuAt::Pointer(_))) {
-            self.menu = None;
-        }
         match page {
             StashPage::List => self.list_page(&palette, cx),
             StashPage::Detail => self.detail_page(&palette, cx),

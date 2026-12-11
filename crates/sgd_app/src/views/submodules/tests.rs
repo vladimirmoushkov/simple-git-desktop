@@ -45,7 +45,13 @@ fn fixture(name: &str) -> Fixture {
     let web = root.join("libs").join("web");
     let api = root.join("libs").join("api");
     for index in 1..=3 {
-        commit(&sandbox, &web, &format!("src/new{index}.txt"), &format!("{index}\n"), &format!("New web commit {index}"));
+        commit(
+            &sandbox,
+            &web,
+            &format!("src/new{index}.txt"),
+            &format!("{index}\n"),
+            &format!("New web commit {index}"),
+        );
     }
     run(&root.join("libs").join("infra"), &["checkout", "--quiet", "--detach"]);
     std::fs::write(api.join("src").join("main.txt"), "edited inside\n").unwrap();
@@ -86,7 +92,12 @@ fn selected(view: &mut ViewHarness, list: &Entity<SubmodulesWorkflow>) -> Option
     list.read_with(&view.cx, |list, _| list.list_selection().map(|item| item.path().to_string()))
 }
 
-fn wait_detail(view: &mut ViewHarness, list: &Entity<SubmodulesWorkflow>, what: &str, ready: fn(&SubmodulesWorkflow) -> bool) {
+fn wait_detail(
+    view: &mut ViewHarness,
+    list: &Entity<SubmodulesWorkflow>,
+    what: &str,
+    ready: fn(&SubmodulesWorkflow) -> bool,
+) {
     assert!(view.wait_until(|_, cx| ready(list.read(cx))), "{what} did not arrive");
     view.settle();
 }
@@ -168,7 +179,10 @@ fn the_list_shows_rows_by_attention_and_the_detail_follows_the_selection(cx: &mu
     tree.expect(Role::Button, "Stage the new pointer");
     tree.expect(Role::List, "Commits");
     assert_eq!(tree.all(Role::ListItem).len(), 3, "{}", tree.outline());
-    assert_eq!(sorted(view.probes("detail:")), ["detail:check-out-recorded", "detail:open", "detail:pull-latest", "detail:stage-pointer"]);
+    assert_eq!(
+        sorted(view.probes("detail:")),
+        ["detail:check-out-recorded", "detail:open", "detail:pull-latest", "detail:stage-pointer"]
+    );
     // The warning says the commits are on no remote branch.
     let warning = list.read_with(&view.cx, |list, _| list.detail().warning.clone());
     assert!(warning.contains("on no remote branch"), "{warning}");
@@ -238,31 +252,35 @@ fn update_all_asks_first_and_the_menu_lists_the_submodule_commands(cx: &mut Test
         view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).current().is_some()),
         "Update all did not ask"
     );
-    let dialog: AnyDialog = view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).current().cloned()).unwrap();
+    let dialog: AnyDialog =
+        view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).current().cloned()).unwrap();
     assert!(dialog.downcast::<ConfirmationDialog>().is_some());
     view.cx.update(|_, cx| dialog.cancel(cx));
     view.settle();
 
     view.click("submodules:more");
-    // Add, Initialize all, a separator, Sync URL, Remove: the items have probes 0, 1, 3 and 4.
-    assert_eq!(
-        view.probes("submodules-menu:"),
-        ["submodules-menu:0", "submodules-menu:1", "submodules-menu:3", "submodules-menu:4"]
-    );
+    // Add, Initialize all, a separator, Sync URL, Remove.
     let tree = A11yTree::of(&mut view.cx);
     tree.expect(Role::Menu, "More submodule actions");
     tree.expect(Role::MenuItem, "Add submodule…");
     tree.expect(Role::MenuItem, "Initialize all");
-    assert!(tree.all(Role::MenuItem).iter().any(|item| item.name().starts_with("Sync the URL of ")), "{}", tree.outline());
+    assert!(
+        tree.all(Role::MenuItem).iter().any(|item| item.name().starts_with("Sync the URL of ")),
+        "{}",
+        tree.outline()
+    );
     assert!(tree.all(Role::MenuItem).iter().any(|item| item.name().starts_with("Remove ")), "{}", tree.outline());
     // Esc closes the menu, not the list.
     view.press("escape");
-    assert!(view.probes("submodules-menu:").is_empty());
+    assert!(A11yTree::of(&mut view.cx).find(Role::Menu, "More submodule actions").is_none());
     assert!(list.read_with(&view.cx, |list, _| list.is_open()));
 
-    // Initialize all, from the menu.
+    // Initialize all, from the menu (a moment after it closed: see the stash test).
+    std::thread::sleep(std::time::Duration::from_millis(200));
     view.click("submodules:more");
-    view.click("submodules-menu:1");
+    view.press("down");
+    view.press("down");
+    view.press("enter");
     assert!(view.wait_until(|_, cx| list.read(cx).items().iter().all(|item| item.is_initialized())));
 }
 
@@ -278,7 +296,10 @@ fn a_moved_submodule_in_changes_shows_its_commits_and_stages_the_new_pointer(cx:
     view.click(&format!("unstaged:{index}"));
     wait_detail(&mut view, &list, "the web commits", |list| list.detail().has_commits());
     assert!(view.read(|workspace, cx| workspace.shows_submodule_detail(cx)));
-    assert_eq!(sorted(view.probes("detail:")), ["detail:check-out-recorded", "detail:open", "detail:pull-latest", "detail:stage-pointer"]);
+    assert_eq!(
+        sorted(view.probes("detail:")),
+        ["detail:check-out-recorded", "detail:open", "detail:pull-latest", "detail:stage-pointer"]
+    );
     // The primary action comes first, left to right.
     let stage = view.bounds("detail:stage-pointer").unwrap();
     let open = view.bounds("detail:open").unwrap();

@@ -82,6 +82,14 @@ fn menu_items(view: &mut ViewHarness) -> Vec<(String, bool)> {
     items
 }
 
+fn choose(view: &mut ViewHarness, id: &str) {
+    let menu = view.workspace.read_with(&view.cx, |workspace, cx| workspace.changes_tab().read(cx).menu().clone());
+    let id = id.to_string();
+    let chosen = view.cx.update(|window, cx| menu.update(cx, |menu, cx| menu.choose(&id, window, cx)));
+    assert!(chosen, "{id} is not an enabled item of the open menu");
+    view.settle();
+}
+
 fn tree(view: &mut ViewHarness) -> A11yTree {
     A11yTree::of(&mut view.cx)
 }
@@ -187,10 +195,10 @@ fn ctrl_a_ctrl_click_and_the_section_menu_commands(cx: &mut TestAppContext) {
     view.click("more:unstaged");
     let labels: Vec<String> = menu_items(&mut view).into_iter().map(|(label, _)| label).collect();
     assert_eq!(labels, ["Select all", "Clear selection", "Invert selection", "Stash changes…"]);
-    view.click("menu-item:2");
+    choose(&mut view, "changes.invertSelection");
     assert_eq!(selection(&mut view).1.len(), 6, "Invert selection");
     view.click("more:unstaged");
-    view.click("menu-item:1");
+    choose(&mut view, "changes.clearSelection");
     assert!(selection(&mut view).1.is_empty(), "Clear selection");
 }
 
@@ -376,14 +384,7 @@ fn conflicted_files_show_the_tag_and_the_tools_for_the_selected_one(cx: &mut Tes
     // The row's option carries the same name.
     tree.expect(gpui::accesskit::Role::ListBoxOption, "both.txt, Conflict, both modified");
     // Mark resolved and stage moves it to Staged.
-    eprintln!("selected {:?}", selection(&mut view));
-    eprintln!("bounds {:?}", view.bounds("conflict:mark-resolved"));
-    eprintln!("enabled {}", view.cx.update(|_, cx| crate::views::command::command("conflict.markResolved", cx).enabled));
     view.click("conflict:mark-resolved");
-    eprintln!("clicked: staged {:?}", staged(&mut view).len());
-    eprintln!("ran {}", view.command("conflict.markResolved"));
     wait_idle(&mut view);
-    eprintln!("after {:?} staged {:?}", selection(&mut view), staged(&mut view).iter().map(|i| i.path.clone()).collect::<Vec<_>>());
-    eprintln!("git {}", common::run(&checkout, &["status", "--short"]));
     assert!(staged(&mut view).iter().any(|item| item.path == "both.txt"));
 }

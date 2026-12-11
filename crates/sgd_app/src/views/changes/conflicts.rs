@@ -29,7 +29,7 @@ fn tool(
             .accessible_name(text.clone())
             .content(div().w_full().min_w(px(0.)).truncate().child(text)),
     )
-    .child(crate::kit::probe(format!("conflict:{id}")))
+        .child(super::corner_probe(format!("conflict:{id}")))
 }
 
 /// The conflict tools, under the lists (C#: the `ChangesPane` grid's row 1), while the selected file has a conflict.

@@ -15,14 +15,14 @@ use std::sync::Arc;
 
 use gpui::{
     Context, Div, InteractiveElement as _, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Stateful,
-    StatefulInteractiveElement as _, Styled, Window, div, prelude::*, px, uniform_list,
+    StatefulInteractiveElement as _, Styled, Window, div, point, prelude::*, px, uniform_list,
 };
 use sgd_workspace::commands::{changes_commands, history_commands, stash_commands};
-use sgd_workspace::workflow::{ChangeSection, ChangeSelection, FileItem};
+use sgd_workspace::workflow::{ChangeSection, ChangeSelection, ChangesWorkflow, FileItem};
 
 use super::ChangesTab;
-use super::menu::{MenuEntry, Placement};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::menu::{MenuChoice, MenuEntry, MenuItemSpec};
 use crate::kit::{self, badge, ic, icon, icon_button, path_text, tip};
 use crate::palette::Palette;
 use crate::views::command::{BindCommand as _, command};
@@ -109,11 +109,13 @@ impl ChangesTab {
                 .bind_command(all_id, cx),
             )
             .child(
-                icon_button(("more", sid), ic::MORE, 14., 22., palette.text_muted, palette.row_hover, palette.text, 4.)
-                    .a11y(A11y::button(more_name).expanded(false))
-                    .tooltip(tip(more_tip))
-                    .child(kit::probe(format!("more:{name}")))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_section_menu(section, window, cx))),
+                // The probe comes first: an absolute child without insets sits where the flow would put it.
+                div().relative().flex_none().child(super::corner_probe(format!("more:{name}"))).child(
+                    icon_button(("more", sid), ic::MORE, 14., 22., palette.text_muted, palette.row_hover, palette.text, 4.)
+                        .a11y(A11y::button(more_name).expanded(false))
+                        .tooltip(tip(more_tip))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_section_menu(section, window, cx))),
+                ),
             );
         let list = uniform_list(
             name,
@@ -131,12 +133,13 @@ impl ChangesTab {
                         let row = rows.get(ix)?;
                         let selected = selection.section() == section && selection.contains(row);
                         let primary = selected && selection.primary().is_some_and(|primary| Arc::ptr_eq(primary, row));
+                        let hovered = this.hovered == Some((section, ix));
                         Some(file_row(
                             section,
                             ix,
                             total,
                             row,
-                            RowState { selected, primary, list_focused, keyboard },
+                            RowState { selected, primary, hovered, list_focused, keyboard },
                             &palette,
                             cx,
                         ))
@@ -256,7 +259,7 @@ impl ChangesTab {
             self.anchor = Some(item.clone());
             self.select_file(section, index, cx);
         }
-        let entries = vec![
+        let entries = [
             MenuEntry::Command(changes_commands::STAGE_SELECTED),
             MenuEntry::Command(changes_commands::UNSTAGE_SELECTED),
             MenuEntry::Separator,
@@ -264,28 +267,34 @@ impl ChangesTab {
             MenuEntry::Command(history_commands::OPEN_FILE_EXTERNALLY),
             MenuEntry::Command(history_commands::COPY_PATH),
         ];
-        self.menu.update(cx, |menu, cx| menu.open(entries, Placement::At(position), false, cx));
+        self.menu.update(cx, |menu, cx| menu.open_at(position, &entries, window, cx));
+        // The menu has the focus now: the window's own click-to-focus must not take it back.
+        window.prevent_default();
     }
 
     /// The More (or Selection) menu of a section header.
-    pub(super) fn open_section_menu(&mut self, section: ChangeSection, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_section_menu(&mut self, section: ChangeSection, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = crate::views::probe::UiBounds::of(cx).get(&format!("more:{}", probe_prefix(section))) else {
             return;
         };
         let changes = self.changes.clone();
         let list = changes.read(cx).list_of(section).clone();
         let selection = changes.read(cx).selection().clone();
-        let action = |id: &'static str, enabled: bool, run: fn(&mut sgd_workspace::workflow::ChangesWorkflow, ChangeSection, &mut Context<sgd_workspace::workflow::ChangesWorkflow>)| {
+        type Act = fn(&mut ChangesWorkflow, ChangeSection, &mut Context<ChangesWorkflow>);
+        let action = |id: &'static str, enabled: bool, run: Act| {
             let view = command(id, cx);
             let changes = changes.clone();
-            MenuEntry::Action {
+            MenuChoice::Item(MenuItemSpec {
+                id: view.id,
                 label: view.label,
+                detail: None,
                 tooltip: view.description,
                 enabled,
+                checked: None,
                 run: std::rc::Rc::new(move |_, cx| {
                     changes.update(cx, |changes, cx| run(changes, section, cx));
                 }),
-            }
+            })
         };
         let mut entries = vec![
             action(
@@ -303,10 +312,12 @@ impl ChangesTab {
             }),
         ];
         if section == ChangeSection::Unstaged {
-            entries.push(MenuEntry::Separator);
-            entries.push(MenuEntry::Command(stash_commands::STASH));
+            entries.push(MenuChoice::Separator);
+            entries.push(MenuChoice::Command(stash_commands::STASH));
         }
-        self.menu.update(cx, |menu, cx| menu.open(entries, Placement::BelowRight(target), false, cx));
+        // C#: `BottomEdgeAlignedRight`.
+        let position = point(target.right(), target.bottom() + px(2.));
+        self.menu.update(cx, |menu, cx| menu.open_custom(position, gpui::Anchor::TopRight, &entries, window, cx));
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -409,6 +420,8 @@ struct RowState {
     selected: bool,
     /// The row the comparison shows (the list's active descendant).
     primary: bool,
+    /// The pointer is over the row: its action shows (C#: `:pointerover`).
+    hovered: bool,
     /// The lists hold the window's focus: selected rows are tinted, otherwise they keep the bar only.
     list_focused: bool,
     keyboard: bool,
@@ -427,7 +440,7 @@ fn file_row(
 ) -> Stateful<Div> {
     let palette = *palette;
     let hover = palette.row_hover;
-    let RowState { selected, primary, list_focused, keyboard } = state;
+    let RowState { selected, primary, hovered, list_focused, keyboard } = state;
     let prefix = probe_prefix(section);
     let can_stage = row.can_stage();
     let (action_icon, action_command) = if row.staged {
@@ -470,13 +483,10 @@ fn file_row(
     } else {
         action = action.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     }
-    // C#: the row-actions button is `IsVisible` only on hover, focus or selection, so its room appears with it.
-    let action = div()
-        .ml(px(4.))
-        .flex_none()
-        .when(!selected, |d| d.hidden().group_hover("file-row", |s| s.flex()))
-        .when(selected, |d| d.flex())
-        .child(action);
+    // C#: the row-actions button is `IsVisible` only on hover, focus or selection, so its room appears with it. The
+    // choice is made here, from the hovered row the tab keeps: a style that changes `display` on hover would be
+    // laid out one way and painted another.
+    let action = (selected || hovered).then(|| div().ml(px(4.)).flex().flex_none().child(action));
     let conflict_tag = (row.is_conflict() && !row.staged).then(|| {
         div()
             .ml(px(6.))
@@ -515,6 +525,16 @@ fn file_row(
                 this.right_click(section, ix, event.position, window, cx)
             }),
         )
+        .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
+            let here = Some((section, ix));
+            if *hover && this.hovered != here {
+                this.hovered = here;
+                cx.notify();
+            } else if !*hover && this.hovered == here {
+                this.hovered = None;
+                cx.notify();
+            }
+        }))
         .tooltip(tip(row.tooltip.clone()))
         .child(kit::probe(format!("{prefix}:{ix}")))
         .child(
@@ -543,7 +563,7 @@ fn file_row(
                 .child(path_text(row.name.clone(), row.directory.clone(), palette.text, palette.text_muted))
                 .children(conflict_tag)
                 .when_some(row.submodule_tag.clone(), |d, tag| d.child(div().ml(px(6.)).child(kit::tag(tag, &palette))))
-                .child(action)
+                .children(action)
                 .child(
                     status_letter(row, &palette)
                         .id(("status", ix))

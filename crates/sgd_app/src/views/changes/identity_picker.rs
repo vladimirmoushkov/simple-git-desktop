@@ -8,32 +8,36 @@ use std::rc::Rc;
 use gpui::{App, Entity};
 use sgd_workspace::shell::ComposerViewModel;
 
-use super::menu::MenuEntry;
+use crate::controls::menu::{MenuChoice, MenuItemSpec};
 
-pub(super) fn entries(composer: &Entity<ComposerViewModel>, cx: &App) -> Vec<MenuEntry> {
+pub(super) fn entries(composer: &Entity<ComposerViewModel>, cx: &App) -> Vec<MenuChoice> {
     composer
         .read(cx)
         .identity_options(cx)
         .into_iter()
-        .map(|option| {
+        .enumerate()
+        .map(|(index, option)| {
             if option.is_separator {
-                return MenuEntry::Separator;
+                return MenuChoice::Separator;
             }
             if let Some(id) = option.command_id {
-                return MenuEntry::Command(id);
+                return MenuChoice::Command(id);
             }
             let choice = option.choice.clone();
             let composer = composer.clone();
-            MenuEntry::Choice {
+            MenuChoice::Item(MenuItemSpec {
+                id: format!("identity-{index}").into(),
                 label: option.label.into(),
                 detail: option.detail.filter(|detail| !detail.is_empty()).map(Into::into),
-                checked: option.is_checked,
+                tooltip: Default::default(),
+                enabled: true,
+                checked: Some(option.is_checked),
                 run: Rc::new(move |_, cx| {
                     if let Some(choice) = choice.clone() {
                         composer.update(cx, |composer, cx| composer.choose(choice, cx));
                     }
                 }),
-            }
+            })
         })
         .collect()
 }

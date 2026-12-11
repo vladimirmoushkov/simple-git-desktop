@@ -23,7 +23,6 @@ mod composer;
 mod conflicts;
 mod identity_picker;
 mod lists;
-mod menu;
 #[cfg(test)]
 mod tests;
 
@@ -40,7 +39,7 @@ use sgd_workspace::workflow::{
 };
 
 use self::composer::ComposerView;
-use self::menu::PopupMenu;
+use crate::controls::menu::CommandMenu;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::palette::Palette;
 use crate::views::probe::{UiBounds, probe_scope};
@@ -49,6 +48,12 @@ use crate::views::stash::stash_pane::StashPane;
 use crate::views::submodules::submodules_pane::SubmodulesPane;
 use crate::views::submodules::submodules_row::submodules_row;
 use crate::views::{SelectionShown, redraw_on};
+
+/// A bounds probe with explicit insets: an absolute child without them sits where the flow would put it, which in a
+/// block or after other children is not the parent's corner.
+pub(super) fn corner_probe(id: impl Into<gpui::SharedString>) -> impl IntoElement {
+    div().absolute().top_0().left_0().size_full().child(crate::kit::probe(id))
+}
 
 /// The sections' splitter being dragged.
 struct SplitDrag;
@@ -79,13 +84,15 @@ pub struct ChangesTab {
     /// The row a Shift range starts from (Avalonia's anchor).
     anchor: Option<Arc<FileItem>>,
     /// The shared file menu and the sections' More menus.
-    menu: Entity<PopupMenu>,
+    menu: Entity<CommandMenu>,
     composer: Entity<ComposerView>,
     /// The share of the Unstaged section the user dragged the splitter to (C#: `_userSplit`).
     user_share: Option<f32>,
     /// The sections' height as of the last frame, to choose their shares (C#: `UpdateSections`).
     sections_height: f32,
     focus_watched: bool,
+    /// The row under the pointer: its action shows.
+    hovered: Option<(ChangeSection, usize)>,
     /// In place of the lists while open (agent C).
     stash_pane: Entity<StashPane>,
     submodules_pane: Entity<SubmodulesPane>,
@@ -105,8 +112,8 @@ impl ChangesTab {
         let composer_model = shell.read(cx).composer().clone();
         let cherry_pick = shell.read(cx).cherry_pick().clone();
         let commands = shell.read(cx).commands().clone();
-        let menu = cx.new(|cx| PopupMenu::new("Files", focus.clone(), cx));
-        let composer = cx.new(|cx| ComposerView::new(&shell, focus.clone(), cx));
+        let menu = cx.new(|cx| CommandMenu::new("Files", cx));
+        let composer = cx.new(|cx| ComposerView::new(&shell, cx));
         let subscriptions = vec![
             redraw_on(&shell, cx),
             redraw_on(&composer_model, cx),
@@ -138,18 +145,24 @@ impl ChangesTab {
             user_share: None,
             sections_height: 0.,
             focus_watched: false,
+            hovered: None,
             _subscriptions: subscriptions,
         }
     }
 
     /// The entries of the open file or section menu (label, enabled), empty when none is open (tests).
     pub fn menu_items(&self, cx: &gpui::App) -> Vec<(String, bool)> {
-        self.menu.read(cx).items(cx)
+        self.menu.read(cx).items().into_iter().map(|item| (item.label.to_string(), item.enabled)).collect()
+    }
+
+    /// The shared file and section menu (tests choose its items).
+    pub fn menu(&self) -> &Entity<CommandMenu> {
+        &self.menu
     }
 
     /// The entries of the open identity picker (tests).
     pub fn picker_items(&self, cx: &gpui::App) -> Vec<(String, bool)> {
-        self.composer.read(cx).picker().read(cx).items(cx)
+        self.composer.read(cx).picker().read(cx).items().into_iter().map(|item| (item.label.to_string(), item.enabled)).collect()
     }
 
     /// The layout the window gives the cached area.
@@ -323,7 +336,7 @@ impl Render for ChangesTab {
                         .min_h(px(0.))
                         .flex()
                         .flex_col()
-                        .child(crate::kit::probe("changes:sections"))
+                        .child(corner_probe("changes:sections"))
                         .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDrag>, _, cx| {
                             let bounds = event.bounds;
                             let available = f32::from(bounds.size.height) - SPLITTER;
@@ -350,6 +363,7 @@ impl Render for ChangesTab {
                 })
                 .child(self.composer.clone())
                 .child(self.menu.clone()),
+
         )
     }
 }

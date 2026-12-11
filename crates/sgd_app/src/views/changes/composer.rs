@@ -18,8 +18,8 @@ use sgd_workspace::commands::changes_commands;
 use sgd_workspace::shell::{ComposerEvent, ComposerViewModel, ShellViewModel};
 use sgd_workspace::workflow::CherryPickBanner;
 
-use super::menu::{Placement, PopupMenu};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::menu::CommandMenu;
 use crate::controls::text_area::AreaHeight;
 use crate::controls::{TextArea, TextAreaEvent};
 use crate::kit::{self, ic, icon, icon_button, tip};
@@ -31,7 +31,7 @@ pub struct ComposerView {
     composer: Entity<ComposerViewModel>,
     cherry_pick: Entity<CherryPickBanner>,
     area: Entity<TextArea>,
-    menu: Entity<PopupMenu>,
+    menu: Entity<CommandMenu>,
     /// The identity chip is a tab stop: Enter and Space open the picker.
     chip_focus: FocusHandle,
     /// The view model asked for the message field's focus, or for the picker: done when the composer draws.
@@ -41,7 +41,7 @@ pub struct ComposerView {
 }
 
 impl ComposerView {
-    pub fn new(shell: &Entity<ShellViewModel>, restore_focus: FocusHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(shell: &Entity<ShellViewModel>, cx: &mut Context<Self>) -> Self {
         let composer = shell.read(cx).composer().clone();
         let cherry_pick = shell.read(cx).cherry_pick().clone();
         let changes = shell.read(cx).workspace().read(cx).changes().clone();
@@ -51,7 +51,7 @@ impl ComposerView {
                 .padding_right(32.)
                 .height(AreaHeight::Between(64., 132.))
         });
-        let menu = cx.new(|cx| PopupMenu::new("Commit identity", restore_focus, cx));
+        let menu = cx.new(|cx| CommandMenu::new("Commit identity", cx));
         let commands = shell.read(cx).commands().clone();
         let subscriptions = vec![
             redraw_on(&composer, cx),
@@ -88,16 +88,16 @@ impl ComposerView {
     }
 
     /// The open identity picker (tests).
-    pub fn picker(&self) -> &Entity<PopupMenu> {
+    pub fn picker(&self) -> &Entity<CommandMenu> {
         &self.menu
     }
 
     /// Opens the picker over the chip: Automatic, App default, the saved profiles, then Edit identities…, the current
     /// choice checked.
-    fn open_picker(&mut self, keyboard: bool, cx: &mut Context<Self>) {
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = UiBounds::of(cx).get("composer:identity") else { return };
         let entries = super::identity_picker::entries(&self.composer, cx);
-        self.menu.update(cx, |menu, cx| menu.open(entries, Placement::AboveLeft(target), keyboard, cx));
+        self.menu.update(cx, |menu, cx| menu.open_custom(target.origin, gpui::Anchor::BottomLeft, &entries, window, cx));
     }
 
     fn on_chip_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -130,8 +130,8 @@ impl Render for ComposerView {
         if std::mem::take(&mut self.picker_requested) {
             // The chip's bounds are those of the last frame: open once this frame's update is done.
             let this = cx.entity();
-            cx.defer(move |cx| {
-                this.update(cx, |this, cx| this.open_picker(false, cx));
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |this, cx| this.open_picker(window, cx));
             });
         }
 
@@ -223,7 +223,7 @@ impl Render for ComposerView {
                     .on_click(cx.listener(|_, _, window, cx| {
                         execute(changes_commands::CHOOSE_IDENTITY, window, cx);
                     }))
-                    .child(kit::probe("composer:identity"))
+                    .child(super::corner_probe("composer:identity"))
                     .when(chip_focused, |d| {
                         d.child(
                             div()

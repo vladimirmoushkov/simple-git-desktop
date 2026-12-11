@@ -707,6 +707,9 @@ impl Driver {
         cx: &mut AsyncApp,
     ) -> Result<f64> {
         self.workspace.update(cx, |workspace, cx| workspace.scroll_into_view(list, index, cx));
+        // The scroll applies in the next layout: draw it now, so the row's bounds are those of a drawn frame. On the
+        // runner's desktop a frame asked for with a bare notify can take longer than the settle below.
+        self.drawn_now(cx).await?;
         self.settle(cx, 150).await;
         let row =
             self.bounds(cx, &format!("{list}:{index}")).ok_or_else(|| anyhow!("row {list}:{index} is not drawn"))?;

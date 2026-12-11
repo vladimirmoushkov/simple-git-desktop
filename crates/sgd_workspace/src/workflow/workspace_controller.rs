@@ -12,7 +12,13 @@
 //! - The controller hands each workflow the session (`set_session`) instead of the workflows reading their owner.
 //! - Git discovery is a shared once-cell: `prepare` starts it on a worker, the open's worker waits for it. The start-up
 //!   read's Git client is adopted, as in C#.
-//! - Not ported yet (seams): submodules (`SubmoduleScan`, `SubmodulesWorkflow`, the superproject link), `UseGit`'s retired
+//! - Submodules: the controller owns `SubmoduleScan` (`submodules()`) and `SubmodulesWorkflow` (`submodule_list()`) as
+//!   entities and wires them as C# does: each open and refresh lists the submodules on the worker (files only), hands
+//!   them to the list, merges the scan's answers into the Changes lists and starts the scan; a submodule's session
+//!   names its superproject. `SubmodulesWorkflow` never reads another entity, so the controller pushes the view and
+//!   the stash pane's state to it (`view_changed`) and handles its `OpenListRequested` and `Closed` events (C#: the
+//!   list called `_owner` directly).
+//! - Not ported yet (seams): `UseGit`'s retired
 //!   instances (the old Git is dropped), reopening a remembered workspace (`ReopenWorkspaceAsync`), the
 //!   Changes comparison's prefetch, the alias follow-up on a settings change, and the stash stamp in the refresh
 //!   baseline (Core has no `ReadStashStamp` yet; a stash made elsewhere shows at the next F5 or watched change).
@@ -23,10 +29,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::anyhow;
-use gpui::{AppContext as _, Context, Entity, EventEmitter, Task};
-use sgd_core::{Git, RepositoryLocation, RepositoryStamp, RepositoryStatus};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
+use sgd_core::{
+    Git, RepositoryLocation, RepositoryStamp, RepositoryStatus, SubmoduleCheckout, SubmoduleEntry, SuperprojectLink,
+};
 
-use super::{ChangesWorkflow, CheckoutWatch, HistoryWorkflow, StartupRead, StashEvent, StashWorkflow};
+use super::submodule_scan::SubmoduleScanEvent;
+use super::{
+    ChangesWorkflow, CheckoutWatch, HistoryWorkflow, StartupRead, StashEvent, StashWorkflow, SubmoduleScan,
+    SubmodulesEvent, SubmodulesWorkflow,
+};
 use crate::comparison::ComparisonService;
 use crate::operations::{OperationEvent, OperationHandle, OperationOptions, OperationTracker};
 use crate::platform::{FileWatcher, GitDiscovery};
@@ -51,6 +63,9 @@ pub struct WorkspaceSession {
     pub worktree_name: String,
     pub branch_name: String,
     pub main_path: String,
+    /// The checkout is a submodule of that superproject (the title shows "platform › web" and the status row "Back to
+    /// platform").
+    pub superproject: Option<SuperprojectLink>,
 }
 
 impl WorkspaceSession {
@@ -76,7 +91,14 @@ impl WorkspaceSession {
             worktree_name,
             branch_name,
             main_path: main,
+            superproject: None,
         }
+    }
+
+    /// The same session as a submodule of `superproject` (C#: the `Superproject` argument of `CreateSession`).
+    pub fn with_superproject(mut self, superproject: Option<SuperprojectLink>) -> WorkspaceSession {
+        self.superproject = superproject;
+        self
     }
 
     /// The checkout's folder as the user knows it (without Windows' `\\?\` prefix).
@@ -93,7 +115,24 @@ impl WorkspaceSession {
         let alias = (self.repository_name != WorkspaceController::name(&self.main_path))
             .then_some(self.repository_name.as_str());
         WorkspaceSession::new(self.git.clone(), self.location.clone(), status, self.main_path.clone(), alias)
+            .with_superproject(self.superproject.clone())
     }
+}
+
+/// Every submodule of the checkout for the row and the list (files only), and the initialized ones whose content the
+/// status left out, for the "changed inside" scan. C#: `ListSubmodules`.
+fn list_submodules(
+    git: &Git,
+    location: &RepositoryLocation,
+    status: &RepositoryStatus,
+) -> (Vec<SubmoduleEntry>, Vec<SubmoduleCheckout>) {
+    let entries = git.list_submodules(location).unwrap_or_default();
+    let scan = if status.submodule_content {
+        Vec::new()
+    } else {
+        entries.iter().filter_map(SubmoduleEntry::checkout).collect()
+    };
+    (entries, scan)
 }
 
 /// A path as shown: Windows' verbatim prefix removed.
@@ -142,6 +181,9 @@ struct OpenRead {
     session: WorkspaceSession,
     unstaged: Vec<Arc<super::FileItem>>,
     staged: Vec<Arc<super::FileItem>>,
+    /// Every submodule the index records (for the row and the list), and the initialized ones to scan.
+    entries: Vec<SubmoduleEntry>,
+    scan: Vec<SubmoduleCheckout>,
     remember: bool,
 }
 
@@ -156,6 +198,8 @@ pub struct WorkspaceController {
     changes: Entity<ChangesWorkflow>,
     history: Entity<HistoryWorkflow>,
     stashes: Entity<StashWorkflow>,
+    submodule_scan: Entity<SubmoduleScan>,
+    submodule_list: Entity<SubmodulesWorkflow>,
     watch: Arc<CheckoutWatch>,
     git: Option<GitSlot>,
     startup: Option<Arc<StartupRead>>,
@@ -206,6 +250,16 @@ impl WorkspaceController {
             cx.new(|cx| StashWorkflow::new(operations, changes, comparisons, cx))
         };
         let watch = CheckoutWatch::new(watcher);
+        let submodule_scan = cx.new(|_| {
+            let mut scan = SubmoduleScan::new();
+            scan.set_watch(watch.clone());
+            scan
+        });
+        let submodule_list = {
+            let scan = submodule_scan.clone();
+            cx.new(|_| SubmodulesWorkflow::new(scan))
+        };
+        changes.update(cx, |changes, _| changes.attach_submodules(submodule_list.clone()));
         // Every write the app runs counts as a change, whatever the watcher has delivered yet.
         let subscriptions = vec![
             cx.subscribe(&operations, |this, _, event, _| {
@@ -218,8 +272,42 @@ impl WorkspaceController {
             // opened from History switches to the Changes view first.
             cx.subscribe(&stashes, |this, _, event: &StashEvent, cx| match event {
                 StashEvent::ChangesViewRequested => this.set_view(WorkspaceView::Changes, cx),
-                StashEvent::PageChanged => cx.notify(),
+                StashEvent::PageChanged => {
+                    // The stash pane and the Submodules list take the same place: the detail follows whichever
+                    // shows (C#: `Stashes.OpenList` closes the list first).
+                    let stash_open = this.stashes.read(cx).is_open();
+                    let view = this.view;
+                    this.submodule_list.update(cx, |list, cx| {
+                        if stash_open {
+                            list.close(cx);
+                        }
+                        list.view_changed(view, stash_open, cx);
+                    });
+                    cx.notify();
+                }
                 _ => {}
+            }),
+            cx.subscribe(&submodule_scan, |this, _, event: &SubmoduleScanEvent, cx| match event {
+                SubmoduleScanEvent::Changed => this.on_submodules_changed(cx),
+                SubmoduleScanEvent::Settled => this.decide_opened_clean(cx),
+            }),
+            cx.subscribe(&submodule_list, |this, _, event: &SubmodulesEvent, cx| match event {
+                // C#: `OpenList` closes the stash pane, keeps a clean checkout from switching to History and shows
+                // the Changes tab.
+                SubmodulesEvent::OpenListRequested => {
+                    this.stashes.update(cx, |stashes, cx| stashes.close(cx));
+                    this.changes.update(cx, |changes, _| changes.keep_view());
+                    if this.view != WorkspaceView::Changes {
+                        this.set_view(WorkspaceView::Changes, cx);
+                    }
+                }
+                // C#: `Close` reveals the Changes comparison again.
+                SubmodulesEvent::Closed => {
+                    if this.view == WorkspaceView::Changes {
+                        this.changes.update(cx, |changes, cx| changes.reveal(cx));
+                    }
+                }
+                SubmodulesEvent::TargetChanged | SubmodulesEvent::ListApplied => {}
             }),
         ];
         WorkspaceController {
@@ -231,6 +319,8 @@ impl WorkspaceController {
             changes,
             history,
             stashes,
+            submodule_scan,
+            submodule_list,
             watch,
             git: None,
             startup: None,
@@ -278,6 +368,18 @@ impl WorkspaceController {
     /// The repository's stashes, shown inside the Changes tab.
     pub fn stashes(&self) -> &Entity<StashWorkflow> {
         &self.stashes
+    }
+
+    /// "Changed inside" of the open checkout's submodules, read after each status (the Changes rows' captions).
+    /// C#: `Submodules`.
+    pub fn submodules(&self) -> &Entity<SubmoduleScan> {
+        &self.submodule_scan
+    }
+
+    /// The open checkout's submodules as sub-repositories: the Submodules row and list, and a submodule's detail.
+    /// C#: `SubmoduleList`.
+    pub fn submodule_list(&self) -> &Entity<SubmodulesWorkflow> {
+        &self.submodule_list
     }
 
     /// The open checkout's file-system change signal (`refresh_if_changed`).
@@ -461,6 +563,9 @@ impl WorkspaceController {
             };
             watch.watch(&location);
             let (unstaged, staged) = ChangesWorkflow::build_lists(&status);
+            let (entries, scan) = list_submodules(&git, &location, &status);
+            // A submodule's checkout names its superproject (files only), for the title and the way back.
+            let superproject = location.worktree_path.as_ref().and_then(|tree| git.find_superproject(tree));
             // A linked worktree of a registered repository takes the repository's caption and main path; otherwise
             // the main checkout is the folder holding the common .git directory.
             let common = location.common_directory.to_string_lossy().into_owned();
@@ -471,14 +576,21 @@ impl WorkspaceController {
                     PathKeys::same(Some(&entry.checkout_path), Some(&full_text))
                         || PathKeys::same(Some(&entry.main_path), Some(&full_text))
                 })
-                .or_else(|| recent.iter().find(|entry| PathKeys::same(Some(&entry.common_directory), Some(&common))));
-            let main = registered
-                .map(|entry| entry.main_path.clone())
-                .filter(|main| !main.is_empty())
-                .unwrap_or_else(|| Self::main_path_of(&location));
+                .or_else(|| recent.iter().find(|entry| PathKeys::same(Some(&entry.common_directory), Some(&common))))
+                .filter(|_| superproject.is_none());
+            // A submodule's Git directory is under the superproject's .git/modules: its own folder is its main path.
+            let main = match (&superproject, &location.worktree_path) {
+                (Some(_), Some(tree)) => display(tree),
+                _ => registered
+                    .map(|entry| entry.main_path.clone())
+                    .filter(|main| !main.is_empty())
+                    .unwrap_or_else(|| Self::main_path_of(&location)),
+            };
             let alias = registered.and_then(|entry| entry.alias.clone());
-            let session = WorkspaceSession::new(git, location, status, main, alias.as_deref());
-            anyhow::Ok(OpenRead { session, unstaged, staged, remember: true })
+            let remember = superproject.is_none();
+            let session =
+                WorkspaceSession::new(git, location, status, main, alias.as_deref()).with_superproject(superproject);
+            anyhow::Ok(OpenRead { session, unstaged, staged, entries, scan, remember })
         });
         self.open_task = Some(cx.spawn(async move |this, cx| {
             let outcome = unless_cancelled(read, cancel).await;
@@ -532,7 +644,7 @@ impl WorkspaceController {
     }
 
     fn apply_opened(&mut self, read: OpenRead, cx: &mut Context<Self>) {
-        let OpenRead { session, unstaged, staged, remember } = read;
+        let OpenRead { session, mut unstaged, mut staged, entries, scan, remember } = read;
         let session = Rc::new(session);
         self.generation += 1;
         if self.git_missing {
@@ -550,6 +662,9 @@ impl WorkspaceController {
             history.set_session(Some(session.clone()), cx);
         });
         self.stashes.update(cx, |stashes, cx| stashes.opened(Some(session.clone()), cx));
+        let current = self.changes.read(cx).unstaged().clone();
+        self.submodule_list.update(cx, |list, cx| list.apply(session.clone(), entries, current, cx));
+        self.merge_inside(&session, &mut unstaged, &mut staged, cx);
         self.changes.update(cx, |changes, cx| {
             changes.set_visible(changes_view);
             changes.load(Some(session.clone()), unstaged, staged, changes_view, true, cx);
@@ -557,14 +672,13 @@ impl WorkspaceController {
         // Started on the worker already; a newer open may have watched another checkout meanwhile.
         self.watch.watch(&session.location);
         self.baseline = None;
+        self.submodule_scan.update(cx, |scanner, cx| scanner.scan(&session, true, Some(scan), cx));
         if self.view == WorkspaceView::History {
             self.history.update(cx, |history, cx| history.enter(cx));
         }
-        // C#: `ChangesWorkflow.OnOpened`: a clean checkout with commits opens in History (R32).
-        let clean = self.changes.update(cx, |changes, _| changes.take_opened_clean());
-        if clean && self.view == WorkspaceView::Changes && session.status.head.is_some() {
-            self.set_view(WorkspaceView::History, cx);
-        }
+        // C#: `ChangesWorkflow.OnOpened`: a clean checkout with commits opens in History (R32); with submodules, once
+        // their answers are known.
+        self.decide_opened_clean(cx);
         cx.notify();
         cx.emit(WorkspaceEvent::Opened);
         if remember {
@@ -592,6 +706,10 @@ impl WorkspaceController {
         self.refresh_ticket += 1;
         let ticket = self.refresh_ticket;
         self.generation += 1;
+        if !background {
+            // F5 reads what can change without a commit ID changing (a push, a new branch) again.
+            self.submodule_list.update(cx, |list, _| list.forget());
+        }
         let options = if background { OperationOptions::BACKGROUND_READ } else { OperationOptions::READ };
         let operation =
             self.operations.update(cx, |tracker, cx| tracker.start("Refreshing changes…", options, cx)).ok();
@@ -609,7 +727,8 @@ impl WorkspaceController {
             // to read again.
             let baseline = before.filter(|before| *before == Baseline::read(&git, &location, sequence));
             let (unstaged, staged) = ChangesWorkflow::build_lists(&status);
-            anyhow::Ok((status, baseline, unstaged, staged))
+            let (entries, scan) = list_submodules(&git, &location, &status);
+            anyhow::Ok((status, baseline, unstaged, staged, entries, scan))
         });
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
             let outcome = unless_cancelled(read, cancel).await;
@@ -638,13 +757,21 @@ impl WorkspaceController {
                             });
                         }
                     }
-                    Some(Ok((status, baseline, unstaged, staged))) => {
+                    Some(Ok((status, baseline, unstaged, staged, entries, scan))) => {
                         if let Some(operation) = operation {
                             this.operations
                                 .update(cx, |tracker, cx| tracker.complete(operation.id(), None, Vec::new(), cx));
                         }
                         if current {
-                            this.apply_refreshed(&session, status, baseline, unstaged, staged, cx);
+                            this.apply_refreshed(
+                                &session,
+                                status,
+                                baseline,
+                                (unstaged, staged),
+                                (entries, scan),
+                                background,
+                                cx,
+                            );
                         }
                     }
                 }
@@ -653,15 +780,19 @@ impl WorkspaceController {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_refreshed(
         &mut self,
         session: &Rc<WorkspaceSession>,
         status: RepositoryStatus,
         baseline: Option<Baseline>,
-        unstaged: Vec<Arc<super::FileItem>>,
-        staged: Vec<Arc<super::FileItem>>,
+        lists: (Vec<Arc<super::FileItem>>, Vec<Arc<super::FileItem>>),
+        submodules: (Vec<SubmoduleEntry>, Vec<SubmoduleCheckout>),
+        background: bool,
         cx: &mut Context<Self>,
     ) {
+        let (mut unstaged, mut staged) = lists;
+        let (entries, scan) = submodules;
         let changed = status != session.status;
         let next = Rc::new(session.with_status(status));
         self.session = Some(next.clone());
@@ -670,8 +801,13 @@ impl WorkspaceController {
         }
         self.baseline = baseline;
         let changes_view = self.view == WorkspaceView::Changes;
+        let current = self.changes.read(cx).unstaged().clone();
+        self.submodule_list.update(cx, |list, cx| list.apply(next.clone(), entries, current, cx));
+        self.merge_inside(&next, &mut unstaged, &mut staged, cx);
         self.changes
             .update(cx, |changes, cx| changes.load(Some(next.clone()), unstaged, staged, changes_view, false, cx));
+        // F5 reads every submodule again; an automatic refresh reads only those that may have changed.
+        self.submodule_scan.update(cx, |scanner, cx| scanner.scan(&next, !background, Some(scan), cx));
         self.history.update(cx, |history, cx| {
             history.set_session(Some(next.clone()), cx);
             if !changes_view {
@@ -758,6 +894,8 @@ impl WorkspaceController {
             history.set_session(None, cx);
         });
         self.stashes.update(cx, |stashes, cx| stashes.opened(None, cx));
+        self.submodule_scan.update(cx, |scan, cx| scan.reset(None, cx));
+        self.submodule_list.update(cx, |list, cx| list.reset(cx));
         self.watch.stop();
         self.baseline = None;
         self.release(Some(&closed), None, cx);
@@ -777,6 +915,8 @@ impl WorkspaceController {
         let changes_view = view == WorkspaceView::Changes;
         self.changes.update(cx, |changes, _| changes.set_visible(changes_view));
         self.stashes.update(cx, |stashes, _| stashes.set_changes_view(changes_view));
+        let stash_open = self.stashes.read(cx).is_open();
+        self.submodule_list.update(cx, |list, cx| list.view_changed(view, stash_open, cx));
         if view == WorkspaceView::History {
             let comparison = self.changes.read(cx).comparison().clone();
             comparison.update(cx, |comparison, cx| comparison.suspend(ChangesWorkflow::COMPARISON_PLACEHOLDER, cx));
@@ -792,6 +932,57 @@ impl WorkspaceController {
             }
         }
         cx.emit(WorkspaceEvent::ViewChanged(view));
+    }
+
+    /// The lists with the submodules known to have changes inside, from the scan's answers so far.
+    fn merge_inside(
+        &self,
+        session: &WorkspaceSession,
+        unstaged: &mut Vec<Arc<super::FileItem>>,
+        staged: &mut Vec<Arc<super::FileItem>>,
+        cx: &App,
+    ) {
+        let scan = self.submodule_scan.read(cx);
+        let inside = scan.changed_inside_for(&session.location);
+        if !inside.is_empty() {
+            (*unstaged, *staged) = ChangesWorkflow::build_lists_with_inside(
+                &session.status,
+                inside,
+                scan.inside_counts_for(&session.location),
+            );
+        }
+    }
+
+    /// Submodule answers arrived: the lists show them (the status itself is unchanged). C#: `OnSubmodulesChanged`.
+    fn on_submodules_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else { return };
+        if self.is_opening {
+            return;
+        }
+        let current = self.changes.read(cx).unstaged().clone();
+        self.submodule_list.update(cx, |list, cx| list.inside_changed(current, cx));
+        let (mut unstaged, mut staged) = ChangesWorkflow::build_lists(&session.status);
+        self.merge_inside(&session, &mut unstaged, &mut staged, cx);
+        let changes_view = self.view == WorkspaceView::Changes;
+        self.changes.update(cx, |changes, cx| changes.load_captions(Some(session), unstaged, staged, changes_view, cx));
+    }
+
+    /// C#: `ChangesWorkflow.OnOpened`: a clean checkout with commits opens in History (R32), unless the user did
+    /// something meanwhile. Submodules with changes inside arrive after the status: it waits for the scan to settle
+    /// (`SubmoduleScanEvent::Settled` asks again).
+    fn decide_opened_clean(&mut self, cx: &mut Context<Self>) {
+        if !self.changes.read(cx).opened_clean_pending() || self.submodule_scan.read(cx).is_busy() {
+            return;
+        }
+        let clean = self.changes.update(cx, |changes, _| changes.take_opened_clean());
+        let count = {
+            let changes = self.changes.read(cx);
+            changes.unstaged().len() + changes.staged().len()
+        };
+        let head = self.session.as_ref().is_some_and(|session| session.status.head.is_some());
+        if clean && self.view == WorkspaceView::Changes && head && count == 0 {
+            self.set_view(WorkspaceView::History, cx);
+        }
     }
 
     /// After a checkout opens: at idle, Core starts the History helpers (`Git::warm_up`) so the first History

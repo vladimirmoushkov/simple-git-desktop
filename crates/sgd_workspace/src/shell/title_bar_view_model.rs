@@ -7,8 +7,8 @@
 //! - Besides the selectors' own rows (read through `HeaderCache` when a flyout opens, as C# does) the title bar still
 //!   reads the worktrees and branches after every open and refresh (as the proof of concept did: `worktrees()` and
 //!   `branches()`), so a view can draw them in its first frame.
-//! - The rows of an open submodule and of its superproject (`Superproject`, `SubmoduleList`) are a seam: no nested
-//!   submodule rows are listed and the repository chip has no parent text until submodules are ported.
+//! - The repository flyout nests the open repository's submodules under its row (from `SubmodulesWorkflow`), or in a
+//!   submodule the open one and its siblings (read from the superproject's files on the flyout's worker).
 //! - The three selectors are entities; `TitleSelectors` is the handle `HeaderActions` uses to close flyouts and
 //!   invalidate rows (C#: `CloseFlyouts`, `InvalidateLists`).
 //! - `RepositoryRemoved` is an event (`TitleBarEvent`).
@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
-use sgd_core::{BranchReference, RepositoryStamp, Worktree};
+use sgd_core::{BranchReference, RepositoryStamp, SubmoduleEntry, Worktree};
 
 use super::{SyncCardViewModel, SyncViewModel};
 use crate::commands::{CommandRegistry, repository_commands};
@@ -35,6 +35,8 @@ use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 #[derive(Debug, Clone, PartialEq, Default)]
 struct Texts {
     repository: SharedString,
+    /// For an open submodule, its superproject before its name in the chip ("platform ›", muted); else empty.
+    repository_parent: SharedString,
     repository_tooltip: SharedString,
     worktree: SharedString,
     worktree_tooltip: SharedString,
@@ -172,6 +174,7 @@ impl TitleBarViewModel {
         let title = cx.weak_entity();
         let repositories = {
             let (read_title, accept_workspace, before_title) = (title.clone(), workspace.clone(), title.clone());
+            let siblings_workspace = workspace.downgrade();
             cx.new(|_| {
                 SelectorViewModel::new(
                     "Repositories",
@@ -187,6 +190,14 @@ impl TitleBarViewModel {
                                 .upgrade()
                                 .map(|title| title.read(cx).registry_rows.clone())
                                 .unwrap_or_default();
+                            // What the siblings need from the open submodule, taken here: the job runs on a worker.
+                            let siblings = siblings_workspace
+                                .upgrade()
+                                .and_then(|workspace| workspace.read(cx).session().cloned())
+                                .and_then(|session| {
+                                    let superproject = session.superproject.clone()?;
+                                    Some((session.git.clone(), superproject, session.location.common_directory.clone()))
+                                });
                             let job: Job<Vec<Arc<RepositoryItem>>> = Box::new(move |cancel| {
                                 let mut checked = Vec::with_capacity(rows.len());
                                 for row in rows {
@@ -198,6 +209,45 @@ impl TitleBarViewModel {
                                     let mut item = RepositoryItem::check(row.entry.clone(), row.item.is_current);
                                     set_repository_actions(&mut item);
                                     checked.push(Arc::new(item));
+                                }
+                                // In a submodule: its sibling submodules too, read from the superproject's files.
+                                if let Some((git, superproject, common_directory)) = &siblings
+                                    && let Some(current) =
+                                        checked.iter().position(|row| row.is_submodule && row.item.is_current)
+                                    && let Some(siblings) =
+                                        git.list_submodules_of(&superproject.worktree).filter(|s| s.len() > 1)
+                                {
+                                    checked.remove(current);
+                                    let rows = siblings.iter().map(|entry| {
+                                        let is_current = entry.path == superproject.path;
+                                        let state = if !entry.is_initialized() {
+                                            Some("not initialized")
+                                        } else if entry
+                                            .head
+                                            .as_deref()
+                                            .is_some_and(|head| !head.eq_ignore_ascii_case(&entry.recorded))
+                                        {
+                                            Some("moved")
+                                        } else {
+                                            None
+                                        };
+                                        let key = if is_current {
+                                            common_directory.clone()
+                                        } else {
+                                            entry.git_directory.clone().unwrap_or_else(|| entry.directory.clone())
+                                        };
+                                        Arc::new(RepositoryItem::submodule(
+                                            &entry.path,
+                                            &crate::workflow::display(&entry.directory),
+                                            &crate::workflow::display(&key),
+                                            state,
+                                            entry.is_initialized(),
+                                            is_current,
+                                        ))
+                                    });
+                                    for (offset, row) in rows.enumerate() {
+                                        checked.insert(current + offset, row);
+                                    }
                                 }
                                 Ok(checked)
                             });
@@ -540,28 +590,92 @@ impl TitleBarViewModel {
 
     fn registry_rows(&self, cx: &App) -> Vec<Arc<RepositoryItem>> {
         let session = self.workspace.read(cx).session().cloned();
+        let superproject = session.as_ref().and_then(|session| session.superproject.clone());
         let mut entries: Vec<RecentRepository> = self.settings.read(cx).current().recent.clone();
+        let hosts = |entry: &RecentRepository, worktree: &str| {
+            PathKeys::same(Some(&entry.main_path), Some(worktree))
+                || PathKeys::same(Some(&entry.checkout_path), Some(worktree))
+        };
         if let Some(session) = &session {
             let common = session.location.common_directory.to_string_lossy().into_owned();
-            if !entries.iter().any(|entry| PathKeys::same(Some(&entry.common_directory), Some(&common))) {
+            // An open submodule is listed under its superproject (nested), not as a repository of its own.
+            if superproject.is_none()
+                && !entries.iter().any(|entry| PathKeys::same(Some(&entry.common_directory), Some(&common)))
+            {
                 entries
                     .insert(0, RecentRepository::new(common, session.main_path.clone(), session.checkout_path(), None));
             }
         }
-        entries
+        if let Some(superproject) = &superproject {
+            let worktree = crate::workflow::display(&superproject.worktree);
+            if !entries.iter().any(|entry| hosts(entry, &worktree)) {
+                let common = Path::new(&worktree).join(".git").to_string_lossy().into_owned();
+                entries.insert(0, RecentRepository::new(common, worktree.clone(), worktree, None));
+            }
+        }
+        let mut rows: Vec<Arc<RepositoryItem>> = entries
             .into_iter()
             .map(|entry| {
-                let current = session.as_ref().is_some_and(|session| {
-                    PathKeys::same(
-                        Some(&entry.common_directory),
-                        Some(&session.location.common_directory.to_string_lossy()),
-                    )
-                });
+                let current = superproject.is_none()
+                    && session.as_ref().is_some_and(|session| {
+                        PathKeys::same(
+                            Some(&entry.common_directory),
+                            Some(&session.location.common_directory.to_string_lossy()),
+                        )
+                    });
                 let mut item = RepositoryItem::new(entry, current, None, false, None);
                 set_repository_actions(&mut item);
                 Arc::new(item)
             })
-            .collect()
+            .collect();
+        let Some(session) = session else { return rows };
+        // The open repository's submodules (or, in a submodule, the open one) under the row of the repository that
+        // holds them.
+        let host = match &superproject {
+            Some(superproject) => {
+                let worktree = crate::workflow::display(&superproject.worktree);
+                rows.iter().position(|row| hosts(&row.entry, &worktree))
+            }
+            None => rows.iter().position(|row| row.item.is_current),
+        };
+        let Some(host) = host else { return rows };
+        let nested: Vec<Arc<RepositoryItem>> = match &superproject {
+            Some(superproject) => vec![Arc::new(RepositoryItem::submodule(
+                &superproject.path,
+                &session.checkout_path(),
+                &session.location.common_directory.to_string_lossy(),
+                None,
+                true,
+                true,
+            ))],
+            None => {
+                let list = self.workspace.read(cx).submodule_list().read(cx);
+                let mut items: Vec<_> = list.items().to_vec();
+                items.sort_by(|a, b| a.path().cmp(b.path()));
+                items
+                    .iter()
+                    .map(|item| {
+                        let entry: &SubmoduleEntry = &item.entry;
+                        let directory = crate::workflow::display(&entry.directory);
+                        let key = entry
+                            .git_directory
+                            .as_deref()
+                            .map(crate::workflow::display)
+                            .unwrap_or_else(|| directory.clone());
+                        Arc::new(RepositoryItem::submodule(
+                            item.path(),
+                            &directory,
+                            &key,
+                            (!item.is_checking).then_some(item.state_text.as_str()),
+                            item.is_initialized(),
+                            false,
+                        ))
+                    })
+                    .collect()
+            }
+        };
+        rows.splice(host + 1..host + 1, nested);
+        rows
     }
 
     // ------------------------------------------------------------------ the chips
@@ -572,6 +686,15 @@ impl TitleBarViewModel {
 
     pub fn repository_tooltip(&self) -> &SharedString {
         &self.texts.repository_tooltip
+    }
+
+    /// For an open submodule, its superproject before its name in the chip ("platform ›", muted); else empty.
+    pub fn repository_parent_text(&self) -> &SharedString {
+        &self.texts.repository_parent
+    }
+
+    pub fn has_repository_parent(&self) -> bool {
+        !self.texts.repository_parent.is_empty()
     }
 
     pub fn worktree_text(&self) -> &SharedString {
@@ -744,7 +867,21 @@ impl TitleBarViewModel {
         };
         Texts {
             repository: session.repository_name.clone().into(),
-            repository_tooltip: format!("{}\n{}", session.repository_name, session.main_path).into(),
+            repository_parent: session
+                .superproject
+                .as_ref()
+                .map(|parent| SharedString::from(format!("{} ›", parent.name())))
+                .unwrap_or_default(),
+            repository_tooltip: match &session.superproject {
+                Some(superproject) => format!(
+                    "{}, a submodule of {}\n{}",
+                    session.repository_name,
+                    superproject.name(),
+                    session.main_path
+                ),
+                None => format!("{}\n{}", session.repository_name, session.main_path),
+            }
+            .into(),
             worktree: session.worktree_name.clone().into(),
             worktree_tooltip: format!(
                 "Choose or manage a worktree ({})\n{}\n{state}",

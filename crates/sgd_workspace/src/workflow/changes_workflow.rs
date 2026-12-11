@@ -6,17 +6,20 @@
 //! thread.
 //!
 //! Deviations: the workflow holds the session and the visibility the controller hands it (`load`, `set_visible`)
-//! instead of reading its owner. Submodules with changes inside (`WithChangedInside`, the submodule scan) and the
-//! stash pane's visibility are later ports; a submodule row clears the comparison as in C#. The clean-checkout
-//! decision (`OnOpened`) is taken by the controller after `Opened` through `take_opened_clean`.
+//! instead of reading its owner. A selected submodule row is handed to `SubmodulesWorkflow` (`attach_submodules`),
+//! which shows its detail, and clears the comparison as in C#; `build_lists_with_inside` merges the submodule scan's
+//! answers into the lists. The clean-checkout decision (`OnOpened`) is taken by the controller after `Opened` through
+//! `take_opened_clean`.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AppContext as _, Context, Entity, EventEmitter};
-use sgd_core::{DiffKind, DiffRequest, RepositoryLocation, RepositoryStatus};
+use std::collections::{HashMap, HashSet};
 
-use super::{ChangeSection, ChangeSelection, ComparisonWorkflow, FileItem, WorkspaceSession};
+use gpui::{AppContext as _, Context, Entity, EventEmitter};
+use sgd_core::{Change, DiffKind, DiffRequest, RepositoryLocation, RepositoryStatus};
+
+use super::{ChangeSection, ChangeSelection, ComparisonWorkflow, FileItem, SubmodulesWorkflow, WorkspaceSession};
 use crate::comparison::ComparisonService;
 use crate::shell::ViewState;
 
@@ -45,6 +48,7 @@ pub struct ChangesWorkflow {
     selection: ChangeSelection,
     after_write: Option<AfterWrite>,
     opened_clean: bool,
+    submodules: Option<Entity<SubmodulesWorkflow>>,
     comparison: Entity<ComparisonWorkflow>,
     list_state: Entity<ViewState>,
 }
@@ -65,9 +69,15 @@ impl ChangesWorkflow {
             selection: ChangeSelection::none(),
             after_write: None,
             opened_clean: false,
+            submodules: None,
             comparison: cx.new(|cx| ComparisonWorkflow::new(service, "Select a changed file", cx)),
             list_state: cx.new(|_| ViewState::new()),
         }
+    }
+
+    /// The workflow that shows a selected submodule row's detail (the controller hands it over once).
+    pub fn attach_submodules(&mut self, submodules: Entity<SubmodulesWorkflow>) {
+        self.submodules = Some(submodules);
     }
 
     pub fn unstaged(&self) -> &FileList {
@@ -142,6 +152,76 @@ impl ChangesWorkflow {
         (unstaged, staged)
     }
 
+    /// The lists with the submodules known to have changes inside (`SubmoduleScan`), as Git's recursive status lists
+    /// them: the submodule's row gains the caption, and one that is not a change of its own appears as Modified.
+    /// `inside_counts`: how many changes each read submodule has inside (the rows say "2 changed inside"). C#: the
+    /// `BuildLists` overload with `changedInside`.
+    pub fn build_lists_with_inside(
+        status: &RepositoryStatus,
+        changed_inside: &HashSet<String>,
+        inside_counts: &HashMap<String, usize>,
+    ) -> (Vec<Arc<FileItem>>, Vec<Arc<FileItem>>) {
+        if changed_inside.is_empty() || status.submodule_content {
+            // The status itself says which submodules changed inside: no counts either.
+            return Self::build_lists(status);
+        }
+        let merged = Self::with_changed_inside(&status.changes, changed_inside);
+        let unstaged = merged
+            .iter()
+            .filter(|change| change.is_unstaged())
+            .map(|change| {
+                let count = (change.changed_inside).then(|| inside_counts.get(&change.path)).flatten();
+                Arc::new(FileItem::from_change_with_inside(change, false, count.map(|count| *count as i32)))
+            })
+            .collect();
+        let staged = merged
+            .iter()
+            .filter(|change| change.is_staged() && !change.is_unmerged)
+            .map(|change| Arc::new(FileItem::from_change(change, true)))
+            .collect();
+        (unstaged, staged)
+    }
+
+    /// Merges the submodules known to have changes inside into `changes`: tracked entries come first in path order,
+    /// untracked ones after them (porcelain v2). C#: `WithChangedInside`.
+    pub fn with_changed_inside(changes: &[Change], changed_inside: &HashSet<String>) -> Vec<Change> {
+        let inside_only = |path: &str| Change {
+            path: path.to_string(),
+            old_path: None,
+            index_code: '.',
+            worktree_code: 'M',
+            is_untracked: false,
+            is_unmerged: false,
+            is_submodule: true,
+            changed_inside: true,
+            commit_moved: false,
+            head_object: None,
+            index_object: None,
+        };
+        let mut merged = Vec::with_capacity(changes.len() + changed_inside.len());
+        let mut missing: std::collections::BTreeSet<&str> = changed_inside.iter().map(String::as_str).collect();
+        for change in changes {
+            while let Some(first) = missing.first().copied() {
+                if !(change.is_untracked || first < change.path.as_str()) {
+                    break;
+                }
+                merged.push(inside_only(first));
+                missing.remove(first);
+            }
+            if change.is_submodule && !change.is_untracked && missing.remove(change.path.as_str()) {
+                merged.push(Change {
+                    changed_inside: true,
+                    worktree_code: if change.worktree_code == '.' { 'M' } else { change.worktree_code },
+                    ..change.clone()
+                });
+            } else {
+                merged.push(change.clone());
+            }
+        }
+        merged.extend(missing.into_iter().map(inside_only));
+        merged
+    }
+
     pub fn show_opening_state(&mut self, cx: &mut Context<Self>) {
         self.list_state.update(cx, |state, cx| state.show_loading("Reading changes…", cx));
     }
@@ -178,6 +258,33 @@ impl ChangesWorkflow {
         replaced: bool,
         cx: &mut Context<Self>,
     ) {
+        self.load_with(session, unstaged, staged, select_first, replaced, false, cx);
+    }
+
+    /// Only the submodule scan's answers changed (a refresh of the same status): a selection a write is waiting to
+    /// make stays pending for the write's own refresh. C#: `Load(..., captionsOnly: true)`.
+    pub fn load_captions(
+        &mut self,
+        session: Option<Rc<WorkspaceSession>>,
+        unstaged: Vec<Arc<FileItem>>,
+        staged: Vec<Arc<FileItem>>,
+        select_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_with(session, unstaged, staged, select_first, false, true, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_with(
+        &mut self,
+        session: Option<Rc<WorkspaceSession>>,
+        unstaged: Vec<Arc<FileItem>>,
+        staged: Vec<Arc<FileItem>>,
+        select_first: bool,
+        replaced: bool,
+        captions_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         if session.is_some() {
             self.session = session;
         }
@@ -204,7 +311,7 @@ impl ChangesWorkflow {
             self.after_write = None;
             self.opened_clean = select_first && first.is_empty();
             if select_first { first } else { ChangeSelection::none() }
-        } else if let Some(intent) = self.after_write.take() {
+        } else if let Some(intent) = self.after_write.take_if(|_| !captions_only) {
             intent(&self.unstaged, &self.staged)
         } else if !previous.is_empty() {
             let restored = ChangeSelection::restore(&previous, &self.unstaged, &self.staged);
@@ -283,6 +390,11 @@ impl ChangesWorkflow {
         std::mem::take(&mut self.opened_clean)
     }
 
+    /// Like `take_opened_clean`, without clearing it (the decision waits for the submodule scan).
+    pub fn opened_clean_pending(&self) -> bool {
+        self.opened_clean
+    }
+
     pub fn request_for(&self, item: Option<&FileItem>) -> Option<DiffRequest> {
         Self::request_in(item, &self.session.as_ref()?.location)
     }
@@ -320,7 +432,12 @@ impl ChangesWorkflow {
             return;
         }
         let selected = self.selected().cloned();
-        // A submodule has no text to compare (its commits show there in C#; a later port).
+        // A submodule has no text to compare: its commits show in the comparison area instead (Git's raw "Subproject
+        // commit <id>-dirty" lines said nothing useful).
+        if let Some(submodules) = self.submodules.clone() {
+            let (row, unstaged) = (selected.clone(), self.unstaged.clone());
+            submodules.update(cx, |submodules, cx| submodules.show_row(row, unstaged, cx));
+        }
         if selected.as_ref().is_some_and(|item| item.is_submodule()) {
             self.comparison.update(cx, |comparison, cx| comparison.clear(Self::COMPARISON_PLACEHOLDER, cx));
             return;

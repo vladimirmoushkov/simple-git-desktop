@@ -42,7 +42,7 @@ use crate::settings::{ReleaseVersion, SavedGitDiscovery, SettingsFeature, Settin
 use crate::threading::{Clock, Signal};
 use crate::workflow::{
     ChangesActions, ChangesWorkflow, CherryPickActions, CherryPickBanner, CherryPickEvent, HistoryActions,
-    HistoryPlatform, HistoryWorkflow, StartupRead, StashActions, WorkspaceController, WorkspaceView,
+    HistoryPlatform, HistoryWorkflow, StartupRead, StashActions, SubmoduleActions, WorkspaceController, WorkspaceView,
 };
 
 /// The Changes tab's tooltip in a bare repository.
@@ -86,6 +86,7 @@ pub struct ShellViewModel {
     composer: Entity<ComposerViewModel>,
     changes_actions: Entity<ChangesActions>,
     stash_actions: Entity<StashActions>,
+    submodule_actions: Entity<SubmoduleActions>,
     saved_git: Arc<SavedGitDiscovery>,
     updates: Option<Entity<UpdateCheck>>,
     settings_feature: Option<Rc<SettingsFeature>>,
@@ -147,6 +148,11 @@ impl ShellViewModel {
                 (workspace.clone(), operations.clone(), commands.clone(), dialogs.clone());
             cx.new(|cx| StashActions::new(workspace, operations, commands, dialogs, cx))
         };
+        let submodule_actions = {
+            let (workspace, operations, changes_actions, commands, dialogs) =
+                (workspace.clone(), operations.clone(), changes_actions.clone(), commands.clone(), dialogs.clone());
+            cx.new(|cx| SubmoduleActions::new(workspace, operations, changes_actions, commands, dialogs, cx))
+        };
         let history_actions = {
             let (workspace, operations, composer, changes_actions, commands, dialogs, settings) = (
                 workspace.clone(),
@@ -191,6 +197,7 @@ impl ShellViewModel {
             composer,
             changes_actions,
             stash_actions,
+            submodule_actions,
             saved_git,
             updates: None,
             settings_feature: None,
@@ -348,6 +355,10 @@ impl ShellViewModel {
 
     pub fn stash_actions(&self) -> &Entity<StashActions> {
         &self.stash_actions
+    }
+
+    pub fn submodule_actions(&self) -> &Entity<SubmoduleActions> {
+        &self.submodule_actions
     }
 
     /// The identity the next commit would use (`None` while it is unknown or unusable).

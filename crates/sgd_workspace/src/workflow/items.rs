@@ -3,9 +3,8 @@
 //! Row view models: a changed file (`FileItem`) and a commit (`CommitItem`). Both are built off the UI thread and
 //! shared as `Arc`, so a refresh can keep the very row objects a list shows (C#: reference equality of the items).
 //!
-//! Deviations: Core's `Change` does not carry `ChangedInside`, `CommitMoved` or `CanStage` yet (the submodule scan is a
-//! later port), so a submodule row's tag is "moved" for a changed gitlink and "submodule" otherwise, `inside_count` is
-//! always `None` and every row can be staged. `CommitItem`'s marks (`is_unpushed`, `can_undo`, `is_missing`,
+//! Deviations: `FileItem::from_change` takes the submodule scan's count as `from_change_with_inside` (C#: the
+//! optional `insideCount`). `CommitItem`'s marks (`is_unpushed`, `can_undo`, `is_missing`,
 //! `is_present`) are atomics instead of notifying properties: the History workflow notifies when it changes them.
 //! The colour classes (`IsAdded` …) stay with the views, which map `FileStatusKind` to the palette.
 
@@ -45,9 +44,10 @@ pub struct FileItem {
     pub tooltip: SharedString,
     /// For a conflicted file: Git's unmerged state; else None.
     pub conflict: Option<ConflictKind>,
-    /// For a submodule with changes inside: how many, when known (always None until the submodule scan is ported).
+    /// For a submodule whose checkout has changes: how many (status entries inside it, an untracked folder counting
+    /// once), when the submodule scan has read them; None when unknown (Git's recursive status says only yes or no).
     pub inside_count: Option<i32>,
-    /// The submodule's tag ("moved", "submodule"); None for a file.
+    /// The submodule's tag: "moved", "2 changed inside", "moved · changed inside", "submodule"; None for a file.
     pub submodule_tag: Option<String>,
 }
 
@@ -56,6 +56,9 @@ impl FileItem {
     pub const CHANGED_INSIDE_CAPTION: &'static str = "changed inside";
     /// The caption of a submodule checked out at another commit than the recorded one.
     pub const MOVED_CAPTION: &'static str = "moved";
+    /// The row's tooltip adds what the caption means.
+    pub const CHANGED_INSIDE_TOOLTIP: &'static str =
+        "The submodule has modified or untracked files in its own checkout.";
 
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -68,6 +71,7 @@ impl FileItem {
         change: Option<Change>,
         commit_file: Option<CommitFile>,
         conflict: Option<ConflictKind>,
+        inside_count: Option<i32>,
     ) -> FileItem {
         let (name, directory) = match path.rfind('/') {
             Some(slash) => (&path[slash + 1..], &path[..slash]),
@@ -77,10 +81,10 @@ impl FileItem {
             Some(old) if old != path => format!("{word}: {old} → {path}"),
             _ => format!("{word}: {path}"),
         };
-        let submodule_tag = describe_submodule(change.as_ref(), staged);
+        let submodule_tag = describe_submodule(change.as_ref(), staged, inside_count);
         if change.as_ref().is_some_and(|change| change.is_submodule) {
             tooltip.push('\n');
-            tooltip.push_str(&submodule_tooltip(change.as_ref().unwrap(), staged));
+            tooltip.push_str(&submodule_tooltip(change.as_ref().unwrap(), staged, inside_count));
         }
         FileItem {
             path: path.to_string(),
@@ -95,12 +99,17 @@ impl FileItem {
             commit_file,
             tooltip: tooltip.into(),
             conflict,
-            inside_count: None,
+            inside_count,
             submodule_tag,
         }
     }
 
     pub fn from_change(change: &Change, staged: bool) -> FileItem {
+        FileItem::from_change_with_inside(change, staged, None)
+    }
+
+    /// `inside_count`: for a submodule with changes inside, how many, when known (the submodule scan).
+    pub fn from_change_with_inside(change: &Change, staged: bool, inside_count: Option<i32>) -> FileItem {
         let code = if staged { change.index_code } else { change.worktree_code };
         let conflict = change.is_unmerged.then(|| ConflictKind::for_codes(change.index_code, change.worktree_code));
         let (letter, word, kind) = match &conflict {
@@ -118,16 +127,39 @@ impl FileItem {
             Some(change.clone()),
             None,
             conflict,
+            inside_count,
         )
     }
 
     pub fn from_commit_file(file: &CommitFile) -> FileItem {
         let (letter, word, kind) = describe(file.code);
-        FileItem::new(&file.path, file.old_path.as_deref(), letter, word, kind, false, None, Some(file.clone()), None)
+        FileItem::new(
+            &file.path,
+            file.old_path.as_deref(),
+            letter,
+            word,
+            kind,
+            false,
+            None,
+            Some(file.clone()),
+            None,
+            None,
+        )
     }
 
     pub fn has_directory(&self) -> bool {
         !self.directory.is_empty()
+    }
+
+    /// "changed inside", or "2 changed inside" when the count is known. C#: `InsideCaption`.
+    pub fn inside_caption(count: Option<i32>) -> String {
+        match count {
+            Some(count) if count >= super::submodule_scan::INSIDE_LIMIT as i32 => {
+                format!("{}+ {}", super::group(super::submodule_scan::INSIDE_LIMIT), Self::CHANGED_INSIDE_CAPTION)
+            }
+            Some(count) if count > 0 => format!("{} {}", super::group(count as usize), Self::CHANGED_INSIDE_CAPTION),
+            _ => Self::CHANGED_INSIDE_CAPTION.to_string(),
+        }
     }
 
     /// The row is a submodule (a gitlink).
@@ -135,12 +167,16 @@ impl FileItem {
         self.change.as_ref().is_some_and(|change| change.is_submodule)
     }
 
-    /// A staged row can always be unstaged. An unstaged row can be staged unless it is a submodule whose only change
-    /// is inside its own checkout (Git has nothing to record for it in this repository; those changes are committed in
-    /// the submodule). Core's `Change` does not say that yet (the submodule scan is a later port), so every row can be
-    /// staged. C#: `CanStage`.
+    /// A submodule with modified or untracked files in its own checkout: the row's "changed inside" caption.
+    pub fn changed_inside(&self) -> bool {
+        self.change.as_ref().is_some_and(|change| change.changed_inside)
+    }
+
+    /// The row's stage button does something: false for a submodule whose only change is inside its own checkout (Git
+    /// has nothing to record in the superproject; those changes are committed in the submodule). Staged rows can
+    /// always be unstaged. C#: `CanStage`.
     pub fn can_stage(&self) -> bool {
-        true
+        self.staged || self.change.as_ref().is_none_or(Change::can_stage)
     }
 
     /// The disabled stage button's tooltip, and what Space or Enter on the row says. C#: `StageBlockedReason`.
@@ -215,26 +251,60 @@ fn describe(code: char) -> (char, String, FileStatusKind) {
     (letter, word.to_string(), kind)
 }
 
-/// C#: `FileItem.DescribeSubmodule`, without the "changed inside" captions (see the module's deviations).
-fn describe_submodule(change: Option<&Change>, staged: bool) -> Option<String> {
+/// C#: `FileItem.DescribeSubmodule`.
+fn describe_submodule(change: Option<&Change>, staged: bool, inside_count: Option<i32>) -> Option<String> {
     let change = change?;
     if !change.is_submodule || change.is_untracked || change.is_unmerged {
         return None;
     }
     let code = if staged { change.index_code } else { change.worktree_code };
-    Some(if code == 'M' { FileItem::MOVED_CAPTION } else { "submodule" }.to_string())
+    if code != 'M' {
+        return Some("submodule".to_string());
+    }
+    if staged {
+        return Some(FileItem::MOVED_CAPTION.to_string());
+    }
+    Some(if change.commit_moved {
+        if change.changed_inside {
+            format!("{} · {}", FileItem::MOVED_CAPTION, FileItem::inside_caption(inside_count))
+        } else {
+            FileItem::MOVED_CAPTION.to_string()
+        }
+    } else {
+        FileItem::inside_caption(inside_count)
+    })
 }
 
-/// C#: `FileItem.SubmoduleTooltip`, for the cases Core reports today.
-fn submodule_tooltip(change: &Change, staged: bool) -> String {
+/// C#: `FileItem.SubmoduleTooltip`.
+fn submodule_tooltip(change: &Change, staged: bool, inside_count: Option<i32>) -> String {
     let code = if staged { change.index_code } else { change.worktree_code };
     if code != 'M' || change.is_untracked || change.is_unmerged {
-        "A submodule: a repository inside this one.".to_string()
-    } else if staged {
-        "A submodule: the staged commit is not the one the last commit records. Commit to record it.".to_string()
+        return "A submodule: a repository inside this one.".to_string();
+    }
+    if staged {
+        return "A submodule: the staged commit is not the one the last commit records. Commit to record it."
+            .to_string();
+    }
+    let inside = if !change.changed_inside {
+        String::new()
     } else {
-        "A submodule checked out at another commit than the recorded one. Stage it to record the new commit."
-            .to_string()
+        let mut text = FileItem::CHANGED_INSIDE_TOOLTIP.to_string();
+        if let Some(count) = inside_count.filter(|count| *count > 0) {
+            text.push_str(&format!(" ({} change{})", super::group(count as usize), if count == 1 { "" } else { "s" }));
+        }
+        text
+    };
+    if change.commit_moved {
+        let mut text = "A submodule checked out at another commit than the recorded one. Stage it to record the new \
+                        commit."
+            .to_string();
+        if !inside.is_empty() {
+            text.push('\n');
+            text.push_str(&inside);
+        }
+        text
+    } else {
+        format!("{inside}\nNothing to stage here: open it to commit them there.")
     }
 }
 

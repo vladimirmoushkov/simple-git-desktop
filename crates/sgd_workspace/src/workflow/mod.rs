@@ -23,6 +23,10 @@ mod items;
 mod startup_read;
 mod stash_actions;
 mod stash_workflow;
+mod submodule_actions;
+mod submodule_dialogs;
+mod submodule_scan;
+mod submodules_workflow;
 mod undo_commit_dialog;
 mod workspace_controller;
 
@@ -51,5 +55,11 @@ pub use items::{CommitItem, FileItem, FileStatusKind};
 pub use startup_read::StartupRead;
 pub use stash_actions::{StashActions, StashDialog};
 pub use stash_workflow::{StashEvent, StashItem, StashNavigation, StashPage, StashWorkflow};
+pub use submodule_actions::SubmoduleActions;
+pub use submodule_dialogs::AddSubmoduleDialog;
+pub use submodule_scan::{INSIDE_LIMIT, SubmoduleScan, SubmoduleScanEvent};
+pub use submodules_workflow::{
+    SubmoduleCommitLine, SubmoduleDetail, SubmoduleItem, SubmoduleStateKind, SubmodulesEvent, SubmodulesWorkflow,
+};
 pub use undo_commit_dialog::UndoCommitDialog;
 pub use workspace_controller::{WorkspaceController, WorkspaceEvent, WorkspaceSession, WorkspaceView, display};

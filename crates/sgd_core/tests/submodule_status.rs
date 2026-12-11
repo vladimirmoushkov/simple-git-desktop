@@ -2,9 +2,8 @@
 //! `has_changes_inside` reads it per submodule. Together they must give Git's recursive answer. Port of
 //! `SubmoduleStatusTests.cs`.
 //!
-//! Left out here: the parts of the C# tests that assert `Change.ChangedInside`, which `sgd_core::Change` does not carry
-//! (the workspace derives it from `has_changes_inside`). The same comparison is made on Git's own porcelain output and
-//! on the changes' paths and codes.
+//! The comparison is made on Git's own porcelain output and on the changes' paths and codes; the `Change` flags
+//! (`changed_inside`, `commit_moved`, the object IDs) have a test of their own at the end.
 
 mod common;
 
@@ -341,4 +340,50 @@ fn the_in_process_status_reports_the_whole_status() {
     assert_eq!(git.last_route("status"), Some("native"), "the in-process read answered");
     assert!(read.submodule_content);
     assert!(!git.status_command(&location).unwrap().submodule_content);
+}
+
+/// The status record's `<sub>` field and object IDs become `changed_inside`, `commit_moved`, `head_object` and
+/// `index_object`, as Git's recursive status reports them, and `can_stage` follows. Port of the `ChangedInside`
+/// assertions of `SubmoduleStatusTests.cs`.
+#[test]
+fn the_status_record_says_what_is_inside_and_what_moved() {
+    let sandbox = Sandbox::new("the_status_record_says_what_is_inside_and_what_moved");
+    let sup = superproject(&sandbox);
+    sandbox.write(&sup, "libs/lib-a/src/one.txt", "edited inside\n");
+    sandbox.write(&sup, "libs/lib-b/untracked.txt", "new inside\n");
+    sandbox.write(&sup, "libs/lib-c/extra.txt", "committed inside\n");
+    sandbox.commit(&sup.join("libs").join("lib-c"), "Move lib-c");
+    sandbox.write(&sup, "README.md", "super edited\n");
+
+    let git = command_core();
+    let location = open(&git, &sup);
+    let recursive = git.status_recursive(&location).unwrap();
+    let row = |name: &str| recursive.changes.iter().find(|change| change.path == name).unwrap();
+    let (a, b, c, readme) = (row("libs/lib-a"), row("libs/lib-b"), row("libs/lib-c"), row("README.md"));
+    assert!(a.changed_inside && !a.commit_moved && !a.can_stage());
+    assert!(b.changed_inside && !b.commit_moved && !b.can_stage());
+    assert!(!c.changed_inside && c.commit_moved && c.can_stage());
+    assert!(!readme.changed_inside && !readme.commit_moved && readme.head_object.is_none() && readme.can_stage());
+    // The commit the index records, and the one HEAD records (the same: nothing is staged).
+    let recorded = run(&sup, &["rev-parse", ":libs/lib-c"]).trim().to_string();
+    assert_eq!(c.index_object.as_deref(), Some(recorded.as_str()));
+    assert_eq!(c.head_object.as_deref(), Some(recorded.as_str()));
+
+    // Without the content, only what moved is listed, and it is not "changed inside".
+    let workspace = git.status_command(&location).unwrap();
+    let moved = workspace.changes.iter().find(|change| change.path == "libs/lib-c").unwrap();
+    assert!(!moved.changed_inside && moved.commit_moved);
+    assert!(workspace.changes.iter().all(|change| change.path != "libs/lib-a"));
+
+    // A staged new commit: the index and HEAD differ.
+    run(&sup, &["add", "libs/lib-c"]);
+    let staged = git.status_command(&location).unwrap();
+    let staged_row = staged.changes.iter().find(|change| change.path == "libs/lib-c").unwrap();
+    assert_eq!(staged_row.index_code, 'M');
+    assert_ne!(staged_row.head_object, staged_row.index_object);
+    assert_eq!(staged_row.head_object.as_deref(), Some(recorded.as_str()));
+    assert_eq!(
+        staged_row.index_object.as_deref(),
+        Some(run(&sup.join("libs").join("lib-c"), &["rev-parse", "HEAD"]).trim())
+    );
 }

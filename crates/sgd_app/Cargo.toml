@@ -9,6 +9,10 @@ license.workspace = true
 name = "simple-git-desktop"
 path = "src/main.rs"
 
+# Windows: the icon and the version information (build.rs).
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 [dependencies]
 sgd_core.workspace = true
 sgd_model.workspace = true

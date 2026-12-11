@@ -133,6 +133,9 @@ pub fn run() {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+            // Linux: the X11 class and the Wayland app id, which the menu entry's StartupWMClass and its file name
+            // (`simple-git-desktop.desktop`) match so the window gets the menu entry's icon.
+            app_id: Some("simple-git-desktop".into()),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {

@@ -782,6 +782,8 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
         behind,
         changes,
         operation: None,
+        // Declines what has gitlinks it cannot answer for; its answer is the whole status, as C# (the default).
+        submodule_content: true,
     })
 }
 

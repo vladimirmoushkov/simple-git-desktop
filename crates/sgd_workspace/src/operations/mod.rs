@@ -14,6 +14,10 @@
 //! })
 //! ```
 
+mod git_operation_progress;
+
+pub use git_operation_progress::{GitOperationProgress, Mirror, SIGN_IN_DELAY, SIGN_IN_TEXT, SignInWatch};
+
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, Window};
@@ -281,8 +285,10 @@ impl OperationHandle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationEvent {
-    /// Busy, writing, error or notice changed (command enable state follows it).
-    StateChanged,
+    /// Busy, writing, error or notice changed (command enable state follows it). `writing` is `is_writing` when it
+    /// was raised: GPUI delivers events after the update, when a write that started and ended in it is over (C#'s
+    /// event is synchronous and reads `IsWriting` then).
+    StateChanged { writing: bool },
 }
 
 /// One place that owns what is running: the status row shows `current` (after 150 ms), the error that stays until
@@ -601,6 +607,21 @@ impl OperationTracker {
         true
     }
 
+    /// Cancels the operation `id` if it offers Cancel (C#: `Operation.RequestCancel`; the close guard cancels every
+    /// cancellable operation). Acknowledged synchronously (text "Cancelling…").
+    pub fn request_cancel(&mut self, id: OperationId, cx: &mut Context<Self>) -> bool {
+        let Some(operation) = self.running.iter_mut().find(|o| o.id == id) else { return false };
+        if !operation.can_cancel() {
+            return false;
+        }
+        operation.state = OperationState::Cancelling;
+        operation.text = "Cancelling…".into();
+        let token = operation.cancel.clone();
+        token.cancel();
+        self.raise_state(cx);
+        true
+    }
+
     pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.raise_state(cx);
@@ -691,7 +712,7 @@ impl OperationTracker {
     }
 
     fn raise_state(&mut self, cx: &mut Context<Self>) {
-        cx.emit(OperationEvent::StateChanged);
+        cx.emit(OperationEvent::StateChanged { writing: self.is_writing() });
         cx.notify();
     }
 }

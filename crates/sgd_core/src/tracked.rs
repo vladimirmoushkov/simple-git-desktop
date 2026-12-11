@@ -8,12 +8,13 @@
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::model::RepositoryLocation;
+use crate::operations::lock_residue;
 use crate::process::git_error;
 use crate::progress::{Progress, TrackedOperation};
 use crate::transport::GitAuthentication;
 use anyhow::Result;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
+use std::time::SystemTime;
 
 impl Git {
     /// Runs one tracked Git command and requires success (C#: `RunTrackedAsync` of `GitRepository.Operations.cs`).
@@ -64,39 +65,4 @@ impl Git {
         };
         result.ensure_success(&[])
     }
-}
-
-/// Lock files created since `since` (what a stopped Git could leave behind). C#: `LockResidue`.
-pub(crate) fn lock_residue(location: &RepositoryLocation, since: SystemTime) -> Vec<PathBuf> {
-    let limit = since.checked_sub(Duration::from_secs(1)).unwrap_or(since);
-    let mut found = Vec::new();
-    let mut check = |path: PathBuf| {
-        let created =
-            std::fs::metadata(&path).ok().filter(|m| m.is_file()).and_then(|m| m.created().or(m.modified()).ok());
-        if created.is_some_and(|created| created >= limit) {
-            found.push(path);
-        }
-    };
-    let mut roots = vec![location.common_directory.clone()];
-    if !crate::native::same_path(&location.common_directory, &location.git_directory) {
-        roots.push(location.git_directory.clone());
-    }
-    for root in roots {
-        for name in ["index.lock", "packed-refs.lock", "config.lock", "shallow.lock", "HEAD.lock", "FETCH_HEAD.lock"] {
-            check(root.join(name));
-        }
-        let mut pending = vec![root.join("refs")];
-        while let Some(directory) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&directory) else { continue };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => pending.push(path),
-                    Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "lock") => check(path),
-                    _ => {}
-                }
-            }
-        }
-    }
-    found
 }

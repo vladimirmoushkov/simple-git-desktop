@@ -64,7 +64,7 @@ impl Change {
 }
 
 /// C#: `RepositoryStatus`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryStatus {
     pub head: Option<String>,
     pub branch: Option<String>,
@@ -74,6 +74,26 @@ pub struct RepositoryStatus {
     pub changes: Vec<Change>,
     /// Merge, rebase, cherry-pick … in progress.
     pub operation: Option<String>,
+    /// The read looked inside the submodules' checkouts, so a submodule with modified or untracked files is in
+    /// `changes`. False for the workspace status on the command route, which leaves that to
+    /// `Git::has_changes_inside`: a submodule is then listed only when its recorded commit moved. True by default
+    /// (C#: `SubmoduleContent = true`), and for the in-process read, which declines checkouts it cannot answer.
+    pub submodule_content: bool,
+}
+
+impl Default for RepositoryStatus {
+    fn default() -> Self {
+        RepositoryStatus {
+            head: None,
+            branch: None,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            changes: Vec::new(),
+            operation: None,
+            submodule_content: true,
+        }
+    }
 }
 
 /// C#: `BranchReference`.

@@ -40,4 +40,4 @@ Installed with the .msi: Settings > Apps > Installed apps >
 Simple Git Desktop > Uninstall. From the .zip: delete the folder.
 To remove the settings too, delete the %LOCALAPPDATA%\SimpleGitDesktop folder.
 
-Licence (Apache-2.0) and third-party licences: licenses\ in this folder.
+Licence (GPL-3.0-or-later) and third-party licences: licenses\ in this folder.

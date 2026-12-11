@@ -2,9 +2,9 @@
 //! `has_changes_inside` reads it per submodule. Together they must give Git's recursive answer. Port of
 //! `SubmoduleStatusTests.cs`.
 //!
-//! Left out here, because `sgd_core` has no workspace status with `SubmoduleContent`, `ChangedInside`, `CommitMoved`
-//! or `CanStage` yet: the parts of the C# tests that assert those fields. The same comparison is made below on Git's
-//! own porcelain output.
+//! Left out here: the parts of the C# tests that assert `Change.ChangedInside`, which `sgd_core::Change` does not carry
+//! (the workspace derives it from `has_changes_inside`). The same comparison is made on Git's own porcelain output and
+//! on the changes' paths and codes.
 
 mod common;
 
@@ -41,7 +41,20 @@ fn command_core() -> Git {
     let mut options = git.read_options();
     options.status = sgd_core::ReadRoute::Command;
     git.set_read_options(options);
+    // The configuration Git reads must be known first (C#: `CoreAsync` calls `ConfirmLocationsAsync`).
+    git.locations().confirmed();
     git
+}
+
+/// What the comparison of two statuses looks at: path, both codes and whether it is a submodule.
+fn changes_of(status: &sgd_core::RepositoryStatus) -> Vec<(String, char, char, bool)> {
+    let mut changes: Vec<_> = status
+        .changes
+        .iter()
+        .map(|change| (change.path.clone(), change.index_code, change.worktree_code, change.is_submodule))
+        .collect();
+    changes.sort();
+    changes
 }
 
 /// The paths of Git's porcelain v2 status, as `(path, submodule state)` for the ordinary entries.
@@ -77,6 +90,32 @@ fn dirt_inside_a_submodule_is_read_separately_and_together_matches_git() {
     let git = command_core();
     let location = open(&git, &sup);
     let cancel = Cancel::new();
+    let recursive_status = git.status_recursive(&location).unwrap();
+    let workspace_status = git.status_command(&location).unwrap();
+    assert!(recursive_status.submodule_content);
+    assert!(!workspace_status.submodule_content);
+    for name in ["libs/lib-a", "libs/lib-b"] {
+        assert!(
+            recursive_status
+                .changes
+                .iter()
+                .any(|change| change.path == name && change.is_submodule && change.worktree_code == 'M'),
+            "{name}"
+        );
+    }
+    let mut workspace_paths: Vec<&str> = workspace_status.changes.iter().map(|change| change.path.as_str()).collect();
+    workspace_paths.sort();
+    assert_eq!(
+        workspace_paths,
+        ["README.md", "libs/lib-c"],
+        "without the content: the superproject's file and the submodule whose commit moved"
+    );
+    assert!(
+        workspace_status
+            .changes
+            .iter()
+            .any(|change| change.path == "libs/lib-c" && change.is_submodule && change.worktree_code == 'M')
+    );
     let recursive = porcelain(&sup, &[]);
     let workspace = porcelain(&sup, &["--ignore-submodules=dirty"]);
     // Without the content: only the submodule whose commit moved, and the superproject's own file.
@@ -102,6 +141,13 @@ fn dirt_inside_a_submodule_is_read_separately_and_together_matches_git() {
     let mut expected: Vec<String> = workspace.iter().map(|(path, _)| path.clone()).chain(inside).collect();
     expected.sort();
     assert_eq!(recursive_paths, expected);
+
+    // The same through the library's reads: the recursive status is the workspace status plus the submodules with
+    // changes inside (C#: the `expected` and `actual` of the test).
+    let mut actual = changes_of(&workspace_status);
+    actual.extend(["libs/lib-a", "libs/lib-b"].map(|path| (path.to_string(), '.', 'M', true)));
+    actual.sort();
+    assert_eq!(changes_of(&recursive_status), actual);
 }
 
 #[test]
@@ -151,6 +197,10 @@ fn an_ignore_rule_reads_gits_own_answer(where_: &str) {
 
     // With a rule `--ignore-submodules=dirty` would override it: the workspace status reads Git's own answer.
     assert!(!git.can_leave_submodule_content(&location));
+    let workspace = git.status_command(&location).unwrap();
+    let recursive = git.status_recursive(&location).unwrap();
+    assert!(workspace.submodule_content);
+    assert_eq!(workspace.changes, recursive.changes);
     let arguments = sgd_core::status_arguments(!git.can_leave_submodule_content(&location));
     assert!(!arguments.contains(&"--ignore-submodules=dirty"));
 }
@@ -223,6 +273,12 @@ fn a_private_global_configuration_is_the_one_checked_for_ignore_rules(ignore_rul
     git.locations().confirmed();
     let location = open(&git, &sup);
     assert_eq!(!git.can_leave_submodule_content(&location), ignore_rule);
+    let workspace = git.status_command(&location).unwrap();
+    assert_eq!(workspace.submodule_content, ignore_rule);
+    assert_eq!(
+        git.status_recursive(&location).unwrap().changes.iter().any(|change| change.path == "libs/lib-a"),
+        !ignore_rule
+    );
     // Git's recursive status agrees: with the rule the submodule's edit is not reported.
     let recursive = run_with_global(&sup, &global, &["status", "--porcelain=v2", "--untracked-files=all", "-z"]);
     assert_eq!(recursive.contains("libs/lib-a"), !ignore_rule);
@@ -252,4 +308,37 @@ fn a_checkout_without_submodules_lists_none() {
     let location = open(&git, &repo);
     assert!(git.list_submodule_checkouts(&location).unwrap().is_empty());
     assert!(git.list_submodules(&location).unwrap().is_empty());
+    assert!(!git.status_command(&location).unwrap().submodule_content);
+    assert!(git.status_recursive(&location).unwrap().submodule_content);
+    // A bare repository has no content to leave out: the default answer.
+    let bare = sandbox.path(&["bare.git"]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", bare.to_str().unwrap()]);
+    assert!(git.status_command(&open(&git, &bare)).unwrap().submodule_content);
+}
+
+/// The in-process read answers only where there is nothing to look inside (it declines checkouts it cannot answer
+/// for), so it reports the whole status; the command route of the same checkout leaves the submodules' content out.
+#[test]
+fn the_in_process_status_reports_the_whole_status() {
+    let sandbox = Sandbox::new("the_in_process_status_reports_the_whole_status");
+    let repo = sandbox.init("repo");
+    sandbox.write(
+        &repo, "a.txt", "a
+",
+    );
+    sandbox.commit(&repo, "Initial commit");
+    sandbox.write(
+        &repo, "a.txt", "edited
+",
+    );
+    let git = common::git();
+    let mut options = git.read_options();
+    options.status = sgd_core::ReadRoute::Native;
+    git.set_read_options(options);
+    git.locations().confirmed();
+    let location = open(&git, &repo);
+    let read = git.status(&location).unwrap();
+    assert_eq!(git.last_route("status"), Some("native"), "the in-process read answered");
+    assert!(read.submodule_content);
+    assert!(!git.status_command(&location).unwrap().submodule_content);
 }

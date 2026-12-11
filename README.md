@@ -152,6 +152,6 @@ Version 0.33.0 is the first cross-platform release. Windows and Linux were teste
 
 ## License
 
-Simple Git Desktop is licensed under the [Apache License 2.0](LICENSE). It includes third-party components under their own licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+Simple Git Desktop is licensed under the [GNU General Public License, version 3 or later](LICENSE) (GPL-3.0-or-later). Versions 0.34.3 and earlier were released under the Apache License 2.0. It includes third-party components under their own licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 Simple Git Desktop is an independent project and is not affiliated with GitHub.

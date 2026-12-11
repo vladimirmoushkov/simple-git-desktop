@@ -3,17 +3,22 @@
 //! collapsed row only).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
-    Context, Div, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, div, prelude::*, px, uniform_list,
+    Context, Div, Entity, IntoElement, ParentElement, SharedString, Stateful, Styled, Window, div, prelude::*, px,
+    uniform_list,
 };
+use sgd_workspace::commands::{history_commands, workspace_commands};
+use sgd_workspace::shell::ViewState;
+use sgd_workspace::workflow::{ChangeSection as Section, FileItem};
 
 use crate::assets::MONO_FONT;
-use crate::items::FileRow;
+use crate::items::status_color;
 use crate::kit::{self, badge, hline, ic, icon, icon_button, middle_text, path_text, tip};
 use crate::palette::Palette;
 use crate::text_input::field_frame;
-use crate::workspace::{Section, Tab, Workspace};
+use crate::workspace::{Tab, Workspace};
 
 fn grow(mut element: Div, factor: f32) -> Div {
     element.style().flex_grow = Some(factor);
@@ -24,9 +29,20 @@ fn grow(mut element: Div, factor: f32) -> Div {
 impl Workspace {
     pub(crate) fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let pane = match self.tab {
+        let tab = self.tab(cx);
+        let has_session = self.controller.read(cx).has_session();
+        let pane = has_session.then(|| match tab {
             Tab::Changes => self.changes_comparison.clone(),
             Tab::History => self.history_comparison.clone(),
+        });
+        let message: Option<SharedString> = if has_session || self.controller.read(cx).is_opening() {
+            None
+        } else if self.open_failed {
+            Some("This folder could not be opened as a Git checkout.".into())
+        } else if self.shell.read(cx).show_welcome(cx) {
+            Some("Open a repository: start the app with the checkout's path.".into())
+        } else {
+            None
         };
         div()
             .flex_1()
@@ -43,14 +59,14 @@ impl Workspace {
                     .flex_col()
                     .bg(palette.panel_bg)
                     .child(self.render_tabs(&palette, cx))
-                    .child(match self.tab {
+                    .child(match tab {
                         Tab::Changes => self.render_changes(&palette, window, cx).into_any_element(),
                         Tab::History => self.render_history(&palette, window, cx).into_any_element(),
                     }),
             )
             .child(div().w(px(1.)).flex_none().h_full().bg(palette.line))
             .child(
-                div().flex_1().min_w(px(0.)).h_full().bg(palette.surface_bg).children(match (pane, &self.message) {
+                div().flex_1().min_w(px(0.)).h_full().bg(palette.surface_bg).children(match (pane, message) {
                     (Some(pane), _) => Some(div().size_full().child(pane).into_any_element()),
                     (None, Some(message)) => Some(
                         div()
@@ -60,7 +76,7 @@ impl Workspace {
                             .justify_center()
                             .text_size(px(13.))
                             .text_color(palette.text_muted)
-                            .child(message.clone())
+                            .child(message)
                             .into_any_element(),
                     ),
                     (None, None) => None,
@@ -70,13 +86,9 @@ impl Workspace {
 
     fn render_tabs(&mut self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *palette;
-        let tab = |this: &Self,
-                   which: Tab,
-                   id: &'static str,
-                   label: &'static str,
-                   count: Option<usize>,
-                   cx: &mut Context<Self>| {
-            let selected = this.tab == which;
+        let current = self.tab(cx);
+        let tab = |which: Tab, id: &'static str, label: &'static str, count: Option<usize>, cx: &mut Context<Self>| {
+            let selected = current == which;
             let hover_fg = palette.text;
             div()
                 .id(id)
@@ -91,7 +103,10 @@ impl Workspace {
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(if selected { palette.text } else { palette.text_muted })
                 .hover(move |s| s.text_color(hover_fg))
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_tab(which, cx)))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| this.set_tab(which, window, cx)),
+                )
                 .child(kit::probe(if which == Tab::Changes { "tab:changes" } else { "tab:history" }))
                 .child(label)
                 .children(count.map(|n| badge(n.to_string(), &palette)))
@@ -108,7 +123,7 @@ impl Workspace {
                     )
                 })
         };
-        let changes_count = self.loaded.then_some(self.status.changes.len());
+        let changes_count = self.controller.read(cx).session().map(|session| session.status.changes.len());
         div()
             .relative()
             .flex_none()
@@ -122,8 +137,8 @@ impl Workspace {
                     .flex()
                     .flex_row()
                     .ml(px(4.))
-                    .child(tab(self, Tab::Changes, "tab-changes", "Changes", changes_count, cx))
-                    .child(tab(self, Tab::History, "tab-history", "History", None, cx)),
+                    .child(tab(Tab::Changes, "tab-changes", "Changes", changes_count, cx))
+                    .child(tab(Tab::History, "tab-history", "History", None, cx)),
             )
             .child(div().flex_1())
             .child(
@@ -139,7 +154,9 @@ impl Workspace {
                         6.,
                     )
                     .tooltip(tip("Refresh (F5)"))
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.run_command(workspace_commands::REFRESH, window, cx)),
+                    ),
                 ),
             )
             .child(div().absolute().left(px(0.)).right(px(0.)).bottom(px(0.)).child(hline(palette.line)))
@@ -150,16 +167,20 @@ impl Workspace {
 
     fn render_changes(&mut self, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *palette;
-        let has_unstaged = !self.unstaged.is_empty();
-        let has_staged = !self.staged.is_empty();
-        let empty = self.loaded && !has_unstaged && !has_staged;
-        let branch = self.branch_text();
-        let stash_here = self
-            .stashes
+        let changes = self.changes.read(cx);
+        let has_unstaged = changes.has_unstaged();
+        let has_staged = changes.has_staged();
+        let list_state = state_message(changes.list_state(), cx);
+        let session = self.controller.read(cx).session().cloned();
+        let branch = session.as_ref().map(|session| session.branch_name.clone()).unwrap_or_default();
+        let current_branch = session.as_ref().and_then(|session| session.status.branch.clone());
+        let stashes = self.controller.read(cx).stashes().read(cx);
+        let stash_here = stashes
+            .entries()
             .iter()
-            .filter(|s| s.branch.as_deref().is_some_and(|b| Some(b) == self.status.branch.as_deref()))
+            .filter(|s| s.branch.as_deref().is_some_and(|b| Some(b) == current_branch.as_deref()))
             .count();
-        let stash_total = self.stashes.len();
+        let stash_total = stashes.count();
 
         let unstaged_section = has_unstaged.then(|| self.render_section(Section::Unstaged, &palette, cx));
         let staged_section = has_staged.then(|| self.render_section(Section::Staged, &palette, cx));
@@ -180,32 +201,7 @@ impl Workspace {
                     .children(unstaged_section)
                     .when(has_unstaged && has_staged, |d| d.child(div().flex_none().h(px(7.))))
                     .children(staged_section)
-                    .when(empty, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child("No changes in this checkout"),
-                        )
-                    })
-                    .when(!self.loaded && self.busy.is_some(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child("Reading changes…"),
-                        )
-                    }),
+                    .children(list_state.map(|text| state_overlay(text, &palette))),
             )
             .when(stash_total > 0, |d| d.child(self.render_stash_row(stash_total, stash_here, &palette)))
             .child(self.render_composer(&branch, &palette, window, cx))
@@ -214,8 +210,12 @@ impl Workspace {
     fn render_section(&mut self, section: Section, palette: &Palette, cx: &mut Context<Self>) -> Div {
         let palette = *palette;
         let (title, rows, add_icon, add_tip, id) = match section {
-            Section::Unstaged => ("Unstaged", self.unstaged.clone(), ic::PLUS, "Stage all changes", "unstaged"),
-            Section::Staged => ("Staged", self.staged.clone(), ic::MINUS, "Unstage all changes", "staged"),
+            Section::Unstaged => {
+                ("Unstaged", self.changes.read(cx).unstaged().clone(), ic::PLUS, "Stage all changes", "unstaged")
+            }
+            Section::Staged => {
+                ("Staged", self.changes.read(cx).staged().clone(), ic::MINUS, "Unstage all changes", "staged")
+            }
         };
         let count = rows.len();
         let handle = match section {
@@ -270,12 +270,14 @@ impl Workspace {
             id,
             count,
             cx.processor(move |this: &mut Workspace, range: Range<usize>, _window, cx| {
-                let rows = if section == Section::Unstaged { this.unstaged.clone() } else { this.staged.clone() };
+                let changes = this.changes.read(cx);
+                let rows = changes.list_of(section).clone();
+                let selection = changes.selection().clone();
                 let palette = *Palette::get(cx);
                 range
                     .filter_map(|ix| {
                         let row = rows.get(ix)?;
-                        let selected = this.selection.as_ref().is_some_and(|(s, p)| *s == section && *p == row.path);
+                        let selected = selection.section() == section && selection.contains(row);
                         Some(file_row(section, ix, row, selected, &palette, cx))
                     })
                     .collect::<Vec<_>>()
@@ -337,10 +339,11 @@ impl Workspace {
         branch: &str,
         palette: &Palette,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = *palette;
-        let (name, initials) = match &self.identity {
+        let identity = self.shell.read(cx).identity(cx);
+        let (name, initials) = match &identity {
             Some(identity) => {
                 let initials: String = identity
                     .name
@@ -353,7 +356,7 @@ impl Workspace {
             }
             None => ("Set your name and email".to_string(), "?".to_string()),
         };
-        let has_identity = self.identity.is_some();
+        let has_identity = identity.is_some();
         div()
             .flex_none()
             .w_full()
@@ -462,78 +465,49 @@ impl Workspace {
     fn render_history(&mut self, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *palette;
         let search = field_frame(&self.search, Some(ic::SEARCH), window, cx);
-        let filter_enabled = !self.commit_files.is_empty();
+        let history = self.history.read(cx);
+        let filter_enabled = history.can_filter_files();
         let filter =
             field_frame(&self.file_filter, Some(ic::FILTER), window, cx).when(!filter_enabled, |d| d.opacity(0.6));
-
-        let searching = !self.search.read(cx).is_empty();
-        let count = self.commit_view.len();
-        let summary: SharedString = if !self.history_loaded {
-            "Commits at the selected checkout".into()
-        } else if searching {
-            match count {
-                0 => "No matching commits".into(),
-                1 => "1 match".into(),
-                n => format!("{n} matches").into(),
-            }
-        } else if self.commits.is_empty() {
-            "No commits".into()
-        } else {
-            let first = self.page * crate::workspace::PAGE_SIZE + 1;
-            let last = first + self.commits.len() - 1;
-            if self.has_next {
-                format!("{first}–{last}").into()
-            } else {
-                format!("{first}–{last} of {last}").into()
-            }
-        };
-        let can_newer = self.page > 0;
-        let can_older = self.has_next;
-
-        let selected = self.selected_commit.as_ref().and_then(|id| self.commits.iter().find(|r| r.commit.id == *id));
-        let subject: SharedString = selected.map(|r| r.subject.clone()).unwrap_or_else(|| "Select a commit".into());
-        let short_id: SharedString = selected.map(|r| r.short_id.clone()).unwrap_or_else(|| "".into());
-        let tooltip: SharedString = selected.map(|r| r.tooltip.clone()).unwrap_or_else(|| "".into());
-        let files_total = self.commit_files.len();
-        let files_visible = self.file_view.len();
-        let files_summary: SharedString = if self.files_busy && files_total == 0 {
-            "Reading changed files…".into()
-        } else if selected.is_none() {
-            "".into()
-        } else {
-            let noun = if files_total == 1 { "changed file" } else { "changed files" };
-            let text = if files_visible == files_total {
-                format!("{files_total} {noun}")
-            } else {
-                format!("{files_visible} of {files_total} {noun}")
-            };
-            if selected.is_some_and(|r| r.commit.parents.is_empty()) {
-                format!("{text} · root commit").into()
-            } else {
-                text.into()
-            }
-        };
+        let history = self.history.read(cx);
+        let count = history.commits().len();
+        let files_count = history.visible_files().len();
+        let summary = history.summary().clone();
+        let summary_tooltip = history.summary_tooltip().clone();
+        let can_newer = history.can_go_newer();
+        let can_older = history.can_go_older();
+        let selected = history.selected_commit().cloned();
+        let subject: SharedString =
+            selected.as_ref().map(|r| r.subject.clone()).unwrap_or_else(|| "Select a commit".into());
+        let short_id: SharedString = selected.as_ref().map(|r| r.short_id.clone()).unwrap_or_default();
+        let tooltip: SharedString = selected.as_ref().map(|r| r.tooltip.clone()).unwrap_or_default();
+        let files_summary = history.files_summary().clone();
+        let commits_state = state_message(history.commits_state(), cx);
+        let files_state = state_message(history.files_state(), cx);
 
         let commit_list = uniform_list(
             "commits",
             count,
             cx.processor(|this: &mut Workspace, range: Range<usize>, _window, cx| {
                 let palette = *Palette::get(cx);
-                range.filter_map(|vi| this.render_commit_row(vi, &palette, cx)).collect::<Vec<_>>()
+                range.filter_map(|index| this.render_commit_row(index, &palette, cx)).collect::<Vec<_>>()
             }),
         )
         .track_scroll(&self.commits_scroll)
         .size_full();
         let files_list = uniform_list(
             "commit-files",
-            self.file_view.len(),
+            files_count,
             cx.processor(|this: &mut Workspace, range: Range<usize>, _window, cx| {
                 let palette = *Palette::get(cx);
+                let history = this.history.read(cx);
+                let files = history.visible_files().clone();
+                let shown = history.selected_file().cloned();
                 range
-                    .filter_map(|vi| {
-                        let row = this.commit_files.get(*this.file_view.get(vi)?)?;
-                        let selected = this.selected_file.as_deref() == Some(row.path.as_str());
-                        Some(commit_file_row(vi, row, selected, &palette, cx))
+                    .filter_map(|index| {
+                        let row = files.get(index)?;
+                        let selected = shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, row));
+                        Some(commit_file_row(index, row, selected, &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -551,7 +525,10 @@ impl Workspace {
             .flex_col()
             .child(div().flex_none().mx(px(8.)).mt(px(8.)).mb(px(6.)).child(search))
             .child(
-                grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.).child(commit_list).children(commits_bar),
+                grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.)
+                    .child(commit_list)
+                    .children(commits_bar)
+                    .children(commits_state.map(|text| state_overlay(text, &palette))),
             )
             .child(
                 div()
@@ -564,21 +541,25 @@ impl Workspace {
                     .items_center()
                     .child(
                         div()
+                            .id("history-summary")
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
                             .text_size(px(11.))
                             .text_color(palette.text_muted)
+                            .tooltip(tip(summary_tooltip))
                             .child(summary),
                     )
-                    .child(
-                        pager_button("newer", ic::CHEVRON_LEFT, "Newer commits", can_newer, &palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.newer_page(cx))),
-                    )
-                    .child(
-                        pager_button("older", ic::CHEVRON_RIGHT, "Older commits", can_older, &palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.older_page(cx))),
-                    ),
+                    .child(pager_button("newer", ic::CHEVRON_LEFT, "Newer commits", can_newer, &palette).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.run_command(history_commands::NEWER_COMMITS, window, cx)
+                        }),
+                    ))
+                    .child(pager_button("older", ic::CHEVRON_RIGHT, "Older commits", can_older, &palette).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.run_command(history_commands::OLDER_COMMITS, window, cx)
+                        }),
+                    )),
             )
             .child(hline(palette.line))
             .child(
@@ -630,19 +611,27 @@ impl Workspace {
                                     4.,
                                 )
                                 .ml(px(4.))
-                                .tooltip(tip("Copy the commit ID")),
+                                .tooltip(tip("Copy the commit ID"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_command(history_commands::COPY_SHOWN_COMMIT_ID, window, cx)
+                                })),
                             ),
                     )
                     .child(filter),
             )
-            .child(grow(div().relative().min_h(px(78.)).overflow_hidden(), 2.).child(files_list).children(files_bar))
+            .child(
+                grow(div().relative().min_h(px(78.)).overflow_hidden(), 2.)
+                    .child(files_list)
+                    .children(files_bar)
+                    .children(files_state.map(|text| state_overlay(text, &palette))),
+            )
     }
 
     fn render_commit_row(&self, view_index: usize, palette: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let commit_index = *self.commit_view.get(view_index)?;
-        let row = self.commits.get(commit_index)?;
-        let selected = self.selected_commit.as_deref() == Some(row.commit.id.as_str());
-        let unpushed = self.is_unpushed(commit_index);
+        let history = self.history.read(cx);
+        let row = history.commits().get(view_index)?.clone();
+        let selected = history.selected_commits().iter().any(|item| Arc::ptr_eq(item, &row));
+        let unpushed = row.is_unpushed();
         let palette = *palette;
         let hover = palette.row_hover;
         Some(
@@ -714,7 +703,7 @@ impl Workspace {
                                                 .whitespace_nowrap()
                                                 .child(format!("  ·  {}  ·  ", row.author)),
                                         )
-                                        .child(div().flex_none().child(row.relative.clone())),
+                                        .child(div().flex_none().child(row.relative_date.clone())),
                                 ),
                         ),
                 ),
@@ -739,7 +728,7 @@ fn pager_button(
 fn file_row(
     section: Section,
     ix: usize,
-    row: &FileRow,
+    row: &Arc<FileItem>,
     selected: bool,
     palette: &Palette,
     cx: &mut Context<Workspace>,
@@ -782,8 +771,8 @@ fn file_row(
                             .bg(palette.accent),
                     )
                 })
-                .child(path_text(row.name.clone(), row.dir.clone(), palette.text, palette.text_muted))
-                .when(row.is_submodule, |d| d.child(div().ml(px(6.)).child(kit::tag("submodule", &palette))))
+                .child(path_text(row.name.clone(), row.directory.clone(), palette.text, palette.text_muted))
+                .when_some(row.submodule_tag.clone(), |d, tag| d.child(div().ml(px(6.)).child(kit::tag(tag, &palette))))
                 .child(
                     div()
                         .ml(px(4.))
@@ -805,7 +794,7 @@ fn file_row(
         )
 }
 
-fn status_letter(row: &FileRow, palette: &Palette) -> Div {
+fn status_letter(row: &FileItem, palette: &Palette) -> Div {
     div()
         .w(px(14.))
         .flex_none()
@@ -814,14 +803,14 @@ fn status_letter(row: &FileRow, palette: &Palette) -> Div {
         .font_family(MONO_FONT)
         .text_size(px(11.5))
         .font_weight(gpui::FontWeight::BOLD)
-        .text_color(row.kind.color(palette))
+        .text_color(status_color(row.status_kind, palette))
         .child(row.letter.clone())
 }
 
 /// A row of a commit's file list (24 px content, like Changes without the row action).
 fn commit_file_row(
     view_index: usize,
-    row: &FileRow,
+    row: &Arc<FileItem>,
     selected: bool,
     palette: &Palette,
     cx: &mut Context<Workspace>,
@@ -870,9 +859,28 @@ fn commit_file_row(
                     Some(text) => {
                         div().flex_1().min_w(px(0.)).flex().child(middle_text(text, palette.text)).into_any_element()
                     }
-                    None => path_text(row.name.clone(), row.dir.clone(), palette.text, palette.text_muted)
+                    None => path_text(row.name.clone(), row.directory.clone(), palette.text, palette.text_muted)
                         .into_any_element(),
                 })
                 .child(status_letter(row, &palette).ml(px(6.)).mr(px(2.))),
         )
+}
+
+/// The list's centered message (C#: the `ViewState` overlay), when it shows one.
+fn state_message(state: &Entity<ViewState>, cx: &gpui::App) -> Option<SharedString> {
+    let state = state.read(cx);
+    state.is_visible().then(|| state.message().clone()).filter(|text| !text.is_empty())
+}
+
+/// The muted text over a list (no changes, reading, nothing matches).
+fn state_overlay(text: SharedString, palette: &Palette) -> Div {
+    div()
+        .absolute()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.))
+        .text_color(palette.text_muted)
+        .child(text)
 }

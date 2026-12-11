@@ -1,7 +1,7 @@
 # Privacy policy
 
 Simple Git Desktop is a desktop Git client developed by Vladimir Moushkov and published as open source under the
-Apache License 2.0. This policy covers every edition: the Microsoft Store package, the Windows MSI and zip, the macOS
+GNU General Public License, version 3 or later. This policy covers every edition: the Microsoft Store package, the Windows MSI and zip, the macOS
 and Linux packages, and builds from source.
 
 **In short: the app collects nothing.** It has no telemetry, no analytics, no advertising, no account and no server.

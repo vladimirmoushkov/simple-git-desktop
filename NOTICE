@@ -1,7 +1,15 @@
 Simple Git Desktop
 Copyright 2026 Vladimir Moushkov
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (GPL-3.0-or-later, see LICENSE). It is distributed WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+Versions 0.34.3 and earlier were released under the Apache License, Version
+2.0, and remain available under it.
 
 It includes third-party software and fonts under their own licenses. They are
 listed, with their licenses, in THIRD-PARTY-NOTICES.md.

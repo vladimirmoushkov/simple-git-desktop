@@ -38,4 +38,4 @@ WHERE SETTINGS LIVE
   ${XDG_CONFIG_HOME:-~/.config}/SimpleGitDesktop/settings.json
 To use another file, set SIMPLE_GIT_DESKTOP_SETTINGS_PATH to its full path.
 
-Licence (Apache-2.0) and third-party licences: app/licenses/.
+Licence (GPL-3.0-or-later) and third-party licences: app/licenses/.

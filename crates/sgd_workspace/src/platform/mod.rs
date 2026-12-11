@@ -1,12 +1,13 @@
 //! Platform contracts and facts. Port of `Platform/`: `PlatformAdapters.cs` (the adapter traits in
-//! `platform_adapters.rs`; `OsFamily`, `OsInfo`, `ThemePreference` and `GitDiscovery` below), `EditorLauncher.cs`,
-//! `LaunchPlanner.cs`, `ToolDiscovery.cs`, `SystemProbe.cs`, `PackagedApp.cs` and `GitRequirement.cs`; the theme
-//! service entity is `theme_service.rs`.
+//! `platform_adapters.rs`, `IFileWatcher` in `file_watcher.rs`; `OsFamily`, `OsInfo`, `ThemePreference` and
+//! `GitDiscovery` below), `EditorLauncher.cs`, `LaunchPlanner.cs`, `ToolDiscovery.cs`, `SystemProbe.cs`,
+//! `PackagedApp.cs` and `GitRequirement.cs`; the theme service entity is `theme_service.rs`.
 //!
 //! Implementations of the traits live in `sgd_app::platform`; nothing here knows which OS it runs on except
 //! `OsInfo::current` and the real `MachineProbe`.
 
 mod editor_launcher;
+mod file_watcher;
 mod git_requirement;
 mod launch_planner;
 #[cfg(test)]
@@ -21,6 +22,7 @@ mod tool_discovery;
 pub mod fake_probe;
 
 pub use editor_launcher::EditorLauncher;
+pub use file_watcher::{ChangedCallback, FileWatcher, WatchHandle};
 pub use git_requirement::GitRequirement;
 pub use launch_planner::{LaunchMode, LaunchPlan, LaunchPlanner, LaunchStep};
 pub use packaged_app::PackagedApp;
@@ -97,6 +99,20 @@ impl ThemePreference {
 pub trait GitDiscovery: Send + Sync {
     fn find_git(&self) -> Option<String>;
     fn candidates(&self) -> Vec<String>;
+}
+
+/// Discovery through Core's own search (`Git::find`: PATH, then the usual install folders). C#: the platforms'
+/// `IGitDiscovery`, whose search Core already ports.
+pub struct CoreGitDiscovery;
+
+impl GitDiscovery for CoreGitDiscovery {
+    fn find_git(&self) -> Option<String> {
+        sgd_core::Git::find().ok().map(|git| git.executable.display().to_string())
+    }
+
+    fn candidates(&self) -> Vec<String> {
+        self.find_git().into_iter().collect()
+    }
 }
 
 impl std::fmt::Display for OsFamily {

@@ -3,13 +3,17 @@
 
 pub mod caching;
 pub mod commands;
+pub mod comparison;
 pub mod dialogs;
 pub mod formatting;
+pub mod header;
 pub mod latency;
 pub mod operations;
 pub mod platform;
+pub mod selectors;
 pub mod settings;
 pub mod shell;
+pub mod syntax;
 pub mod threading;
 pub mod workflow;
 

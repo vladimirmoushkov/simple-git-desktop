@@ -9,6 +9,7 @@ use crate::cancel::Cancel;
 use crate::model::*;
 use crate::parse::ensure_object_id;
 use crate::process::{GitError, GitResult, RunOptions, full_path, git_error};
+use crate::progress::{Progress, TrackedOperation};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -157,15 +158,17 @@ impl Git {
     }
 
     /// `git commit --message`, with `default_identity` as `user.name` and `user.email` when it is complete.
-    /// C#: `CommitAsync`.
+    /// C#: `CommitAsync`, both variants.
     ///
-    /// `cancel` applies only while waiting for another write to the repository.
-    /// TODO(progress): C# `GitRepository.Operations.cs` also reports progress.
+    /// `cancel` applies only while waiting for another write to the repository; once Git runs, the commit runs to
+    /// completion. With `progress` the commit is a tracked local write (the C# variant with `IProgress`): "Waiting"
+    /// is reported first when another write holds the lock, and Git's own messages are kept out of the report.
     pub fn commit(
         &self,
         location: &RepositoryLocation,
         message: &str,
         default_identity: Option<&Identity>,
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
         if message.trim().is_empty() {
@@ -177,13 +180,48 @@ impl Git {
             args.extend(["-c".to_string(), format!("user.email={}", identity.email)]);
         }
         args.extend(["commit".to_string(), "--message".to_string(), message.to_string()]);
-        self.mutate_cancellable(location, cancel, &args, true, false, None)
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            self.run_local_write(location, &require_worktree(location)?, &args, progress)
+        })
     }
 
-    /// `git switch -- <branch>`. C#: `SwitchAsync`; `cancel` applies only while waiting for another write.
-    /// TODO(progress): "Updating files" progress.
-    pub fn switch(&self, location: &RepositoryLocation, branch: &str, cancel: &Cancel) -> Result<()> {
-        self.mutate_cancellable(location, cancel, &strings(&["switch", "--", branch]), true, false, None)
+    /// `git switch -- <branch>`. C#: `SwitchAsync`, both variants; `cancel` applies only while waiting for another
+    /// write. With `progress` Git runs with `--progress` and reports "Updating files" (a local write: the reports
+    /// say that it cannot be cancelled).
+    pub fn switch(
+        &self,
+        location: &RepositoryLocation,
+        branch: &str,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let mut args = strings(&["switch"]);
+        if progress.is_some() {
+            args.push("--progress".into());
+        }
+        args.extend(strings(&["--", branch]));
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            self.run_local_write(location, &require_worktree(location)?, &args, progress)
+        })
+    }
+
+    /// A write of the local operations (switch, merge, commit, add worktree) in `directory`, inside the write lock:
+    /// without `progress` the plain write (C#: `RunMutationAsync`), with it the tracked run of
+    /// `TrackedOperation.Local` (C#: `RunTrackedAsync` with `CancellationToken.None`, so nothing stops Git once it
+    /// runs).
+    pub(crate) fn run_local_write(
+        &self,
+        location: &RepositoryLocation,
+        directory: &Path,
+        args: &[String],
+        progress: Option<&dyn Fn(Progress)>,
+    ) -> Result<()> {
+        match progress {
+            None => self.run_mutation(directory, args, false, None),
+            Some(_) => {
+                self.run_tracked_command(location, directory, args, TrackedOperation::Local, progress, None, None)
+            }
+        }
     }
 
     /// `git switch --create <name>`. C#: `CreateBranchAsync`.
@@ -196,14 +234,15 @@ impl Git {
         self.mutate(location, &strings(&["branch", "--delete", "--", name]), false, false, None)
     }
 
-    /// `git worktree add`: a new branch from `start_point`, or an existing `branch`. C#: `AddWorktreeAsync`;
-    /// `cancel` applies only while waiting for another write.
+    /// `git worktree add`: a new branch from `start_point`, or an existing `branch`. C#: `AddWorktreeAsync`, both
+    /// variants; `cancel` applies only while waiting for another write.
     pub fn add_worktree(
         &self,
         location: &RepositoryLocation,
         path: &Path,
         branch: &str,
         start_point: Option<&str>,
+        progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
         let path = text(&full_path(path));
@@ -211,7 +250,9 @@ impl Git {
             Some(start) => strings(&["worktree", "add", "-b", branch, "--", &path, start]),
             None => strings(&["worktree", "add", "--", &path, branch]),
         };
-        self.mutate_cancellable(location, cancel, &args, false, false, None)
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            self.run_local_write(location, location.command_directory(), &args, progress)
+        })
     }
 
     /// `git worktree move`. C#: `MoveWorktreeAsync`.
@@ -343,7 +384,6 @@ impl Git {
     ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
         cancel.check()?;
-        // TODO(cancel): the token also kills the running Git; that arrives with the process runner's cancellation.
         let mut args = strings(&[
             "log",
             "--max-count=1",
@@ -357,7 +397,8 @@ impl Git {
             args.extend(strings(&["--not", "--remotes"]));
         }
         args.push("--".into());
-        let result = self.run_with(location.command_directory(), &args, &RunOptions::default())?;
+        let options = RunOptions { cancel: Some(cancel.clone()), ..Default::default() };
+        let result = self.run_with(location.command_directory(), &args, &options)?;
         cancel.check()?;
         result.ensure_success(&[])?;
         let fields: Vec<&str> = result.output.split('\0').collect();

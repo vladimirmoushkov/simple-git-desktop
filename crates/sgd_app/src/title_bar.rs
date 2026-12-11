@@ -85,11 +85,13 @@ impl Workspace {
     }
 
     fn render_title(&mut self, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_session = self.location.is_some();
-        let repo_text = if has_session { self.repository_name() } else { "Open a repository".to_string() };
-        let worktree_text = self.worktree_name();
-        let branch_text = self.branch_text();
-        let sync = sync_view(&self.status);
+        let session = self.controller.read(cx).session().cloned();
+        let has_session = session.is_some();
+        let title = self.title.read(cx);
+        let repository = (title.repository_text().clone(), title.repository_tooltip().clone());
+        let worktree = (title.worktree_text().clone(), title.worktree_tooltip().clone());
+        let branch = (title.branch_text().clone(), title.branch_tooltip().clone());
+        let sync = session.as_ref().map(|session| sync_view(&session.status));
         let maximized = window.is_maximized();
         let palette = *palette;
 
@@ -97,16 +99,15 @@ impl Workspace {
             FlyoutKind::Repository,
             "repository-chip",
             ic::REPOSITORY,
-            repo_text,
+            repository,
             has_session,
             &palette,
             window,
             cx,
         );
         let worktree_chip =
-            self.chip(FlyoutKind::Worktree, "worktree-chip", ic::WORKTREE, worktree_text, true, &palette, window, cx);
-        let branch_chip =
-            self.chip(FlyoutKind::Branch, "branch-chip", ic::BRANCH, branch_text, true, &palette, window, cx);
+            self.chip(FlyoutKind::Worktree, "worktree-chip", ic::WORKTREE, worktree, true, &palette, window, cx);
+        let branch_chip = self.chip(FlyoutKind::Branch, "branch-chip", ic::BRANCH, branch, true, &palette, window, cx);
 
         div()
             .id("title")
@@ -132,7 +133,7 @@ impl Workspace {
                         .child(worktree_chip.max_w(px(240.)))
                         .child(branch_chip.max_w(px(300.))),
                 )
-                .child(self.render_sync(&sync, &palette, window, cx))
+                .children(sync.map(|sync| self.render_sync(&sync, &palette, window, cx)))
             })
             .when(!has_session, |row| row.child(div().flex_1()))
             .child(
@@ -175,7 +176,7 @@ impl Workspace {
         kind: FlyoutKind,
         id: &'static str,
         leading: &'static str,
-        text: String,
+        (text, tooltip): (SharedString, SharedString),
         enabled: bool,
         palette: &Palette,
         _window: &mut Window,
@@ -193,7 +194,6 @@ impl Workspace {
         } else {
             (palette.chrome_muted, palette.chrome_muted)
         };
-        let tooltip: SharedString = text.clone().into();
         let chip = div()
             .id(id)
             .occlude()
@@ -240,7 +240,7 @@ impl Workspace {
         palette: &Palette,
         _window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let (bg, hover, fg) = (palette.sync_bg, palette.sync_hover, palette.sync_text);
         let menu_open = self.sync_menu;
         let menu =
@@ -352,9 +352,10 @@ impl Workspace {
 
     fn render_status_row(&mut self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *palette;
-        let path = self.path_text();
-        let error = self.error.clone();
-        let busy = self.busy.clone();
+        let status = self.status.read(cx);
+        let path = status.idle_text().clone();
+        let error = status.is_error().then(|| (status.error_text().clone(), status.error_tooltip().clone()));
+        let busy = status.is_busy().then(|| status.busy_text().clone());
         div()
             .flex_none()
             .w_full()
@@ -414,7 +415,7 @@ impl Workspace {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .when_some(error, |d, text| {
+                    .when_some(error, |d, (text, tooltip)| {
                         d.child(icon(ic::WARNING, 13., palette.chrome_danger))
                             .child(
                                 div()
@@ -423,13 +424,16 @@ impl Workspace {
                                     .max_w(px(640.))
                                     .truncate()
                                     .text_color(palette.chrome_danger)
-                                    .tooltip(tip(text.clone()))
+                                    .tooltip(tip(tooltip))
                                     .child(text),
                             )
                             .child(status_button("dismiss-error", ic::CLOSE, "Dismiss the error", &palette).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.error = None;
-                                    cx.notify();
+                                cx.listener(|this, _, window, cx| {
+                                    this.run_command(
+                                        sgd_workspace::commands::workspace_commands::DISMISS_ERROR,
+                                        window,
+                                        cx,
+                                    )
                                 }),
                             ))
                     })

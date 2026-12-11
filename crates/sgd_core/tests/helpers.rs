@@ -67,7 +67,7 @@ fn a_write_through_the_library_releases_helpers_first() {
     git.warm_up(&location);
     assert!(git.helpers_started() >= 1);
     let linked = sandbox.path(&["linked"]);
-    git.add_worktree(&location, &linked, "feature", Some("main"), &Cancel::new()).unwrap();
+    git.add_worktree(&location, &linked, "feature", Some("main"), None, &Cancel::new()).unwrap();
     let worktree =
         git.worktrees(&location).unwrap().into_iter().find(|w| w.branch.as_deref() == Some("feature")).unwrap();
     git.warm_up(&git.open(&linked).unwrap());
@@ -86,11 +86,11 @@ fn removing_a_worktree_finishes_while_a_reader_still_holds_its_entry() {
     let git = common::git();
     let location = git.open(&repo).unwrap();
     let linked = sandbox.path(&["held"]);
-    git.add_worktree(&location, &linked, "held", Some("main"), &Cancel::new()).unwrap();
+    git.add_worktree(&location, &linked, "held", Some("main"), None, &Cancel::new()).unwrap();
     // Another worktree whose folder is unavailable (a drive that is not connected): finishing the removal must not
     // drop it, as a repository-wide prune would.
     let away = sandbox.path(&["away"]);
-    git.add_worktree(&location, &away, "away", Some("main"), &Cancel::new()).unwrap();
+    git.add_worktree(&location, &away, "away", Some("main"), None, &Cancel::new()).unwrap();
     std::fs::rename(&away, sandbox.path(&["away-unplugged"])).unwrap();
     let worktree = git.worktrees(&location).unwrap().into_iter().find(|w| w.branch.as_deref() == Some("held")).unwrap();
     // A reader with a file of the worktree's entry open (sharing reads only, as .NET's FileShare.Read). Windows

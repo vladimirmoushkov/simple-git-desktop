@@ -1104,3 +1104,21 @@ fn a_write_waiting_behind_a_speed_up_names_it_after_300_ms_and_gets_its_text_bac
     assert_eq!(text(cx), "Committing…");
     rig.operations.update(cx, |tracker, cx| tracker.complete(commit.id(), None, Vec::new(), cx));
 }
+
+// C#: UpdateCheckTests.The_shell_never_checks_by_itself.
+#[gpui::test]
+fn the_shell_never_checks_by_itself(cx: &mut TestAppContext) {
+    use sgd_workspace::settings::UpdateCheckOutcome;
+
+    // Tests, self-checks and renders build the shell without the desktop app's start: no client, no request.
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    let updates = rig.shell.read_with(cx, |shell, _| shell.updates().cloned()).expect("the update check is attached");
+    assert!(!updates.read_with(cx, |check, _| check.is_enabled()));
+    let task = updates.update(cx, |check, cx| check.check_if_due(cx));
+    assert_eq!(common::Slot::of(task, cx).wait(cx), UpdateCheckOutcome::NotEnabled);
+    assert_eq!(updates.read_with(cx, |check, _| check.scheduled_runs()), 0);
+    let settings = rig.current_settings(cx);
+    assert!(settings.check_for_updates);
+    assert_eq!(settings.last_update_check, None);
+}

@@ -414,3 +414,80 @@ fn a_submodule_link_is_listed_and_compared(cx: &mut TestAppContext) {
         && c.document().is_some()
         && c.state().read(cx).message().as_ref() == "Submodule added · aaaaaaa")));
 }
+
+// C#: HistoryUnpushedTests.Marks_follow_rev_list_including_the_side_commits_of_a_merge_and_arrive_after_the_rows.
+#[gpui::test]
+fn marks_follow_rev_list_including_the_side_commits_of_a_merge_and_arrive_after_the_rows(cx: &mut TestAppContext) {
+    use sgd_workspace::workflow::HistoryEvent;
+
+    let git = Sandbox::new("unpushed");
+    let repo = git.init("repo");
+    let remote = git.path(&["remote.git"]);
+    run(&git.root, &["init", "--quiet", "--bare", &remote.display().to_string()]);
+    git.write(&repo, "a.txt", "one\n");
+    git.commit(&repo, "Pushed 1");
+    git.write(&repo, "a.txt", "two\n");
+    let pushed = git.commit(&repo, "Pushed 2");
+    run(&repo, &["remote", "add", "origin", &remote.display().to_string()]);
+    run(&repo, &["push", "--quiet", "-u", "origin", "main"]);
+
+    // Two commits on a side branch, merged with a merge commit, then one more commit on main.
+    run(&repo, &["checkout", "--quiet", "-b", "side"]);
+    git.write(&repo, "side.txt", "s1\n");
+    let side1 = git.commit(&repo, "Side 1");
+    git.write(&repo, "side.txt", "s2\n");
+    let side2 = git.commit(&repo, "Side 2");
+    run(&repo, &["checkout", "--quiet", "main"]);
+    git.write(&repo, "a.txt", "three\n");
+    let main1 = git.commit(&repo, "Main 1");
+    run(&repo, &["merge", "--quiet", "--no-ff", "--no-edit", "side"]);
+    let merge = common::head(&repo);
+    git.write(&repo, "a.txt", "four\n");
+    let tip = git.commit(&repo, "After the merge");
+
+    let expected: std::collections::HashSet<String> =
+        run(&repo, &["rev-list", "@{upstream}..HEAD"]).lines().map(|line| line.trim().to_string()).collect();
+    let wanted: std::collections::HashSet<String> = [&side1, &side2, &main1, &merge, &tip].map(|id| id.clone()).into();
+    assert_eq!(expected, wanted);
+
+    let harness = Harness::open(cx, &repo);
+    let history = harness.history.clone();
+    let applied = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = applied.clone();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&history, move |_, event: &HistoryEvent, _| {
+            if matches!(event, HistoryEvent::UnpushedApplied) {
+                counter.set(counter.get() + 1);
+            }
+        })
+    });
+    let marked = |cx: &mut TestAppContext| -> std::collections::HashSet<String> {
+        history.read_with(cx, |h, _| {
+            h.commits().iter().filter(|item| item.is_unpushed()).map(|item| item.commit.id.clone()).collect()
+        })
+    };
+    harness.enter_history(cx);
+    // The exact read may finish before the history view is entered (the open warms History up): either way the marks
+    // arrive after the rows, and the rows are what is checked.
+    assert!(pump(cx, |cx| marked(cx) == expected), "The exact unpushed marks did not arrive: {:?}", marked(cx));
+    let before_refresh = applied.get();
+
+    assert_eq!(marked(cx), expected);
+    assert!(!history.read_with(cx, |h, _| find_commit(h, &pushed).is_unpushed()));
+    // The first-parent chain alone stops at the merge: the side commits come from the exact read.
+    assert!(marked(cx).contains(&side1) && marked(cx).contains(&side2));
+
+    // Unchanged refresh: the same marks (Core answers from its stamp cache).
+    harness.refresh_history(cx);
+    assert!(pump(cx, |_| applied.get() > before_refresh), "The refresh did not re-apply the marks.");
+    assert_eq!(marked(cx), expected);
+
+    // Pushing clears them on the next refresh.
+    run(&repo, &["push", "--quiet", "origin", "main"]);
+    harness.refresh_history(cx);
+    assert!(
+        pump(cx, |cx| history
+            .read_with(cx, |h, _| !h.commits().is_empty() && h.commits().iter().all(|i| !i.is_unpushed()))),
+        "Marks stayed after the push."
+    );
+}

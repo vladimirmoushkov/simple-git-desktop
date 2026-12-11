@@ -19,15 +19,21 @@ pub(crate) mod json;
 mod path_keys;
 mod release_version;
 mod remote_authentication;
+#[cfg(test)]
+mod remote_dialog_tests;
 mod repository_settings_dialog;
 mod saved_git_discovery;
 mod settings_dialog;
+#[cfg(test)]
+mod settings_dialog_tests;
 mod settings_host;
 mod settings_location;
 mod settings_store;
 mod sign_in_watch;
 #[cfg(test)]
 mod test_fixtures;
+#[cfg(test)]
+mod test_host;
 mod update_check;
 
 pub use app_settings::{

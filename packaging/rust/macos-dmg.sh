@@ -8,6 +8,10 @@
 #
 #   macos-dmg.sh <signed-zip> <out-dmg> <epoch> <volume-name> <report-file>
 set -eu
+# SGD_TRACE=1 (build.ps1 sets it) writes every command to the log, which build.ps1 prints when the script fails.
+[ -z "${SGD_TRACE:-}" ] || set -x
+# Say how the script ended, whatever the way: a script that stops silently once left no zip behind and no message.
+trap 'status=$?; echo "$(basename "$0"): exit status $status" >&2; exit $status' EXIT
 zip=$1; out=$2; epoch=$3; volume=$4; report=$5
 
 : >"$report"
@@ -21,7 +25,7 @@ cleanup() {
   if [ -n "$attached" ]; then hdiutil detach "$attached" -quiet 2>/dev/null || hdiutil detach "$attached" -force -quiet 2>/dev/null || true; fi
   rm -rf "$work"
 }
-trap cleanup EXIT
+trap 'status=$?; cleanup; echo "$(basename "$0"): exit status $status" >&2; exit $status' EXIT
 
 detach() {
   n=0

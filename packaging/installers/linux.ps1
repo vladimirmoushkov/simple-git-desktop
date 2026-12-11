@@ -300,7 +300,15 @@ $arguments = @('run', '--rm', '--network', 'none',
 & $docker @arguments 2>&1 | Tee-Object -FilePath $log -Append | ForEach-Object {
     if ("$_" -match '^(===|  ->|  contents:|  depends:|FAIL|nfpm |source:)') { Write-Host "  $_" }
 }
-if ($LASTEXITCODE -ne 0) { throw "Building the Linux installer packages failed (exit code $LASTEXITCODE, see $log)" }
+$dockerExit = $LASTEXITCODE
+# The container runs as root and wrote the stage folder and the packages: hand them back to the user who runs this
+# script (on a Linux CI runner nothing else could delete the stage folder). Windows and macOS Docker mounts map the
+# owner themselves.
+if ($IsLinux) {
+    & $docker run --rm --network none -v "${stage}:/stage" -v "${out}:/out" $Image chown -R "$(& id -u):$(& id -g)" /stage /out 2>&1 | Tee-Object -FilePath $log -Append | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Could not give $stage and $out back to the current user (exit code $LASTEXITCODE)" }
+}
+if ($dockerExit -ne 0) { throw "Building the Linux installer packages failed (exit code $dockerExit, see $log)" }
 $nfpmVersion = (Select-String -LiteralPath $log -Pattern '^nfpm (\S+)' | Select-Object -First 1).Matches[0].Groups[1].Value
 
 # ---------------------------------------------------------------- manifests

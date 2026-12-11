@@ -12,6 +12,10 @@
 #   macos-sign-and-zip.sh <stage-dir> <out-zip> <epoch> <report-file>
 # <stage-dir> holds exactly one folder, which holds "Simple Git Desktop.app" (and README.txt).
 set -eu
+# SGD_TRACE=1 (build.ps1 sets it) writes every command to the log, which build.ps1 prints when the script fails.
+[ -z "${SGD_TRACE:-}" ] || set -x
+# Say how the script ended, whatever the way: a script that stops silently once left no zip behind and no message.
+trap 'status=$?; echo "$(basename "$0"): exit status $status" >&2; exit $status' EXIT
 stage=$1; out=$2; epoch=$3; report=$4
 
 : >"$report"
@@ -19,7 +23,7 @@ log() { printf '%s\n' "$*" | tee -a "$report"; }
 fail() { log "FAIL: $*"; exit 1; }
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'status=$?; rm -rf "$work"; echo "$(basename "$0"): exit status $status" >&2; exit $status' EXIT
 ditto "$stage" "$work"
 root=$(ls "$work")
 [ "$(printf '%s\n' "$root" | wc -l | tr -d ' ')" -eq 1 ] || fail "stage must hold one folder, found: $root"

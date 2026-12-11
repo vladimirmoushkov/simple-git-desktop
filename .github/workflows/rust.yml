@@ -42,6 +42,30 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all --check
 
+  licences:
+    name: Licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # Every crate of the lock file, for all targets: the audit reads their licence files.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      # Fails on a licence that cannot ship with GPL-3.0-or-later, and when licenses/THIRD-PARTY-LICENSES.txt does not
+      # match Cargo.lock (regenerate with `python tools/gpui/licences.py generate`).
+      - name: Licence audit and bundle
+        run: |
+          python3 tools/gpui/licences.py audit
+          python3 tools/gpui/licences.py check
+
   build-test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

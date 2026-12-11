@@ -2,16 +2,20 @@
 //! (the Git and editor candidates, the HTTPS accounts). Typing edits the text; picking a suggestion replaces it. Down
 //! or Alt+Down opens the list, Up and Down move through it, Enter picks, Esc closes it (a second Esc cancels the
 //! dialog). The owner reads `ComboTextEvent`s.
+//!
+//! Accessibility: a combo box named by its label, with the text as its value and whether the list is open; the text
+//! field inside it carries the same name (it has the focus). The open list is a list box of options.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
     Anchor, App, Bounds, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
+use super::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent};
@@ -69,7 +73,8 @@ impl ComboText {
         mono: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| TextInput::new(placeholder, cx).tab_stop(true));
+        let label: SharedString = label.into();
+        let input = cx.new(|cx| TextInput::new(placeholder, cx).tab_stop(true).label(label.clone()));
         let subscription = cx.subscribe(&input, |this, input, event: &TextInputEvent, cx| match event {
             TextInputEvent::Changed => {
                 let text = input.read(cx).text().to_string();
@@ -100,7 +105,7 @@ impl ComboText {
             open: false,
             highlighted: 0,
             bounds: Rc::default(),
-            label: label.into(),
+            label,
             _subscription: subscription,
         }
     }
@@ -198,11 +203,13 @@ impl Render for ComboText {
         };
         let bounds_cell = self.bounds.clone();
         let bounds = bounds_cell.get();
+        let count = self.items.len();
         let list = (self.open && !self.items.is_empty()).then(|| {
             let rows = self.items.iter().enumerate().map(|(index, item)| {
                 let highlighted = index == self.highlighted;
                 div()
                     .id(("combo-item", index))
+                    .a11y(A11y::option(item.clone(), index, count, highlighted))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -233,6 +240,7 @@ impl Render for ComboText {
                     .child(
                         div()
                             .id("combo-list")
+                            .a11y(A11y::list(self.label.clone(), count))
                             .occlude()
                             .w(bounds.size.width)
                             .max_h(px(320.))
@@ -258,9 +266,11 @@ impl Render for ComboText {
         div()
             .id(self.id.clone())
             .key_context("SgCombo")
-            .role(Role::ComboBox)
-            .aria_label(self.label.clone())
-            .aria_expanded(self.open)
+            // The box and, inside it, the text field (named alike) that has the focus.
+            .a11y(
+                A11y::combo_box(self.label.clone(), self.input.read(cx).text().to_string(), self.open)
+                    .disabled(!self.enabled),
+            )
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_previous))

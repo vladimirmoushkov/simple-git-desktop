@@ -3,6 +3,7 @@
 //! (`Theme/Controls.axaml`: `Button`, `.primary`, `.danger`, `TextBox`, `ComboBox`, `CheckBox`, `Label.field`,
 //! `TextBlock.hint`) from the generated `Palette`.
 
+pub mod a11y;
 pub mod button;
 pub mod check_box;
 pub mod combo_text;
@@ -12,11 +13,12 @@ pub mod list_box;
 pub mod text_area;
 pub mod widgets;
 
+pub use a11y::{A11y, AccessibleExt, LiveSetting};
 pub use button::{Button, ButtonKind, icon_button};
 pub use check_box::CheckBox;
 pub use combo_text::{ComboText, ComboTextEvent};
 pub use dropdown::{DropItem, Dropdown, DropdownEvent};
-pub use field::{field_label, hint_line, scroll_thumb, text_field};
+pub use field::{field_label, hint_line, live_hint_line, scroll_thumb, text_field};
 pub use list_box::ListBox;
 pub use text_area::{TextArea, TextAreaEvent};
 pub use widgets::{Segment, detection_panel, group_heading, segments, spinner, status_strip};

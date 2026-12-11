@@ -1,6 +1,9 @@
 //! The body of the expanded commit editor: Write and Preview segments, the message in the code font, the read-only
 //! Markdown preview, and the summary hint. Port of `Views/Dialogs/CommitEditorView.axaml(.cs)`. The host provides the
 //! title, Close and Commit; Primary+Enter commits from anywhere in the body.
+//!
+//! Accessibility (C#'s names): the segments are radio buttons "Write" and "Preview", the box is "Commit message", the
+//! preview a document "Commit message preview" whose value is the message; the hint and the blocked reason are text.
 
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement as _,
@@ -11,6 +14,7 @@ use sgd_workspace::dialogs::DialogActions as _;
 use sgd_workspace::workflow::{CommitEditorDialog, MarkdownBlock, MarkdownBlockKind, MarkdownRun};
 
 use crate::assets::{MONO_FONT, UI_FONT};
+use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::text_area::AreaHeight;
 use crate::controls::{TextArea, TextAreaEvent};
 use crate::palette::Palette;
@@ -36,7 +40,7 @@ pub struct CommitEditorView {
 impl CommitEditorView {
     pub fn new(dialog: Entity<CommitEditorDialog>, cx: &mut Context<Self>) -> Self {
         let area = cx.new(|cx| {
-            TextArea::new("Summary on the first line, then a blank line and the details", cx)
+            TextArea::new("Commit message", "Summary on the first line, then a blank line and the details", cx)
                 .mono()
                 .padding(10., 8.)
                 .height(AreaHeight::Fill)
@@ -123,6 +127,7 @@ impl Render for CommitEditorView {
             let target = preview;
             div()
                 .id(id)
+                .a11y(A11y::radio(label, selected))
                 .track_focus(focus)
                 .flex()
                 .items_center()
@@ -144,6 +149,7 @@ impl Render for CommitEditorView {
             let focused = preview_focus.is_focused(window);
             div()
                 .id("commit-preview")
+                .a11y(A11y::new(gpui::Role::Document, "Commit message preview").value(text.clone()).read_only(true))
                 .track_focus(&preview_focus)
                 .relative()
                 .size_full()
@@ -177,7 +183,7 @@ impl Render for CommitEditorView {
                             .justify_center()
                             .text_size(px(12.))
                             .text_color(palette.text_muted)
-                            .child("Nothing to preview"),
+                            .child(a11y::text("preview-empty", "Nothing to preview")),
                     )
                 })
         };
@@ -195,7 +201,12 @@ impl Render for CommitEditorView {
                     .items_center()
                     .justify_between()
                     .mb(px(8.))
-                    .child(div().text_size(px(12.)).text_color(palette.text_muted).child("Markdown"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(a11y::text("markdown", "Markdown")),
+                    )
                     .child(
                         div()
                             .flex()
@@ -239,7 +250,7 @@ impl Render for CommitEditorView {
                         div()
                             .flex_none()
                             .text_color(if long { palette.warning } else { palette.text_muted })
-                            .child(hint),
+                            .child(a11y::text("hint", hint)),
                     )
                     .children(blocked.map(|reason| {
                         div()
@@ -249,7 +260,7 @@ impl Render for CommitEditorView {
                             .truncate()
                             .text_right()
                             .text_color(palette.text_muted)
-                            .child(reason)
+                            .child(a11y::text("blocked", reason))
                     })),
             )
     }

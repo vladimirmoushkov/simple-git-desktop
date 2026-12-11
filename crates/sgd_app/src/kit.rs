@@ -122,6 +122,10 @@ pub fn tag(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
 }
 
 /// A square quiet icon button (`Button.icon`): `box_px` square, hover surface, optional tooltip.
+///
+/// **No accessible name**: a screen reader cannot reach it. Use [`icon_button_named`], which takes the tooltip text as
+/// the name, or chain `.a11y(A11y::button(tooltip))` (`controls::a11y`). Kept until its callers move (the title bar,
+/// the sidebar and the selectors).
 #[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     id: impl Into<ElementId>,
@@ -145,6 +149,28 @@ pub fn icon_button(
         .group("ib")
         .hover(move |s| s.bg(hover_bg))
         .child(icon(path, icon_px, fg).group_hover("ib", move |s| s.text_color(hover_fg)))
+}
+
+/// A square quiet icon button with its tooltip, which is also its accessible name (C#: `ToolTip.Tip` and
+/// `AutomationProperties.Name` are the same string on every icon button). Add `.a11y(...)` again only to say more
+/// (help text, a disabled state: `A11y::button(name).disabled(true)`).
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_named(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    path: &'static str,
+    icon_px: f32,
+    box_px: f32,
+    fg: Hsla,
+    hover_bg: Hsla,
+    hover_fg: Hsla,
+    radius: f32,
+) -> Stateful<gpui::Div> {
+    use crate::controls::a11y::{A11y, AccessibleExt as _};
+    let name: SharedString = name.into();
+    icon_button(id, path, icon_px, box_px, fg, hover_bg, hover_fg, radius)
+        .a11y(A11y::button(name.clone()))
+        .tooltip(tip(name))
 }
 
 /// Window bounds of the things the bench clicks, keyed by id (`tab:changes`, `tab:history`, `unstaged:<i>`,

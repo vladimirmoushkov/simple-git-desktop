@@ -1,14 +1,19 @@
 //! The body of the cherry-pick dialog: the commits in the order they are applied, how each copy is traced back, the
 //! options behind a collapsed link (recording the source is on in every new dialog), the exact command line. Port of
 //! `Views/Dialogs/CherryPickDialogView.axaml` (docs/DESIGN.md, "Dialogs").
+//!
+//! Accessibility (C#'s names): each commit row is text named by its `accessible_name` ("1. Subject, abc1234, Author");
+//! the options link is a disclosure button named by its label; the check boxes have their names and hints as help
+//! text; the record warning is a polite live region; the command line is named "Git command".
 
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
-    Window, div, prelude::*, px,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, Window, div, prelude::*, px,
 };
 use sgd_workspace::dialogs::DialogModel as _;
 use sgd_workspace::workflow::CherryPickDialog;
 
+use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::{Button, ButtonKind, CheckBox, DropItem, Dropdown, DropdownEvent, hint_line};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
@@ -77,8 +82,10 @@ impl Render for CherryPickView {
         let command_line = dialog.command_line();
         self.parent.update(cx, |parent, cx| parent.sync(&choices, selected.as_ref(), !busy, cx));
 
-        let rows = commits.into_iter().map(|commit| {
+        let rows = commits.into_iter().enumerate().map(|(index, commit)| {
             div()
+                .id(("picked", index))
+                .a11y(A11y::text(commit.accessible_name()))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -110,6 +117,7 @@ impl Render for CherryPickView {
         let toggle_dialog = self.dialog.clone();
         let toggle = Button::new("cherry-pick-options", options_label)
             .kind(ButtonKind::Quiet)
+            .expanded(expanded)
             .focus(&self.options_toggle)
             .tooltip(if expanded { "Hide the options" } else { "Show the options" })
             .content(
@@ -154,6 +162,7 @@ impl Render for CherryPickView {
             .gap(px(10.))
             .child(
                 CheckBox::new("cherry-pick-record", "Record where each commit came from", record_origin)
+                    .help(CherryPickDialog::RECORD_HINT)
                     .focus(&self.record_origin)
                     .enabled(!busy)
                     .content(option("Record where each commit came from", CherryPickDialog::RECORD_HINT))
@@ -175,11 +184,19 @@ impl Render for CherryPickView {
                         .px(px(10.))
                         .py(px(8.))
                         .child(div().flex_none().mt(px(1.)).child(icon(ic::WARNING, 15., palette.warning)))
-                        .child(div().flex_1().min_w(px(0.)).child(warning)),
+                        .child(
+                            div()
+                                .id("record-warning")
+                                .a11y(A11y::status(warning.clone(), LiveSetting::Polite))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(warning),
+                        ),
                 )
             })
             .child(
                 CheckBox::new("cherry-pick-no-commit", "Stage the changes, don't commit", no_commit)
+                    .help(CherryPickDialog::NO_COMMIT_HINT)
                     .focus(&self.no_commit)
                     .enabled(!busy)
                     .content(option("Stage the changes, don't commit", CherryPickDialog::NO_COMMIT_HINT))
@@ -193,14 +210,22 @@ impl Render for CherryPickView {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(div().text_size(px(12.)).text_color(palette.text_muted).child(parent_prompt))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child(a11y::text("parent-prompt", parent_prompt)),
+                        )
                         .child(self.parent.clone())
                         .children(parent_problem.map(|problem| hint_line(problem, true, false, &palette))),
                 )
             })
             .when(!has_merge, |panel| {
                 panel.child(
-                    div().text_size(px(12.)).text_color(palette.text_muted).child(CherryPickDialog::NO_MERGE_NOTE),
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(a11y::text("no-merge", CherryPickDialog::NO_MERGE_NOTE)),
                 )
             });
         let _ = window;
@@ -208,19 +233,20 @@ impl Render for CherryPickView {
             .flex()
             .flex_col()
             .child(div().flex().flex_col().gap(px(6.)).children(rows))
-            .children(
-                already_there
-                    .map(|note| div().mt(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(note)),
-            )
-            .child(div().mt(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(trace))
+            .children(already_there.map(|note| {
+                div().mt(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(a11y::text("already", note))
+            }))
+            .child(div().mt(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(a11y::text("trace", trace)))
             .child(div().mt(px(10.)).ml(px(-2.)).flex().flex_row().child(toggle))
             .when(expanded, |body| body.child(options))
-            .children(
-                changes_note
-                    .map(|note| div().mt(px(12.)).text_size(px(12.)).text_color(palette.text_muted).child(note)),
-            )
+            .children(changes_note.map(|note| {
+                div().mt(px(12.)).text_size(px(12.)).text_color(palette.text_muted).child(a11y::text("changes", note))
+            }))
             .child(
                 div()
+                    .id("command-line")
+                    // Named as in C#; the command itself is the value (a label's name would be its text).
+                    .a11y(A11y::new(gpui::Role::Document, "Git command").value(command_line.clone()).read_only(true))
                     .mt(px(12.))
                     .rounded(px(6.))
                     .bg(palette.panel_bg)

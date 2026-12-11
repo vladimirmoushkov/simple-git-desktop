@@ -204,3 +204,58 @@ fn a_profile_is_removed_after_its_confirmation(cx: &mut TestAppContext) {
     f.cx.run_until_parked();
     assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor.entries().len()), 1);
 }
+
+// -------------------------------------------------------------------------------------------------------------------
+// What a screen reader gets (C#'s names: `SettingsDialogView.axaml`, `IdentitiesDialogView.axaml`).
+
+#[gpui::test]
+fn a_screen_reader_hears_the_settings_names_of_the_csharp_app(cx: &mut TestAppContext) {
+    use gpui::Role;
+
+    use crate::controls::a11y::testing::A11yTree;
+
+    let mut f = fixture(cx, 0);
+    assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
+    f.cx.run_until_parked();
+    let tree = A11yTree::of(f.cx);
+    tree.expect(Role::Dialog, "Settings");
+    // The Git box is an editable combo box; its text field has the focus and the same name.
+    tree.expect(Role::ComboBox, "Git executable");
+    let focused = tree.focused().unwrap();
+    assert!(focused.is(Role::TextInput) && focused.name() == "Git executable", "{}", tree.outline());
+    tree.expect(Role::Button, "Choose the Git executable");
+    tree.expect(Role::ComboBox, "Default commit identity");
+    tree.expect(Role::RadioGroup, "Theme");
+    let system = tree.expect(Role::RadioButton, "System theme");
+    assert_eq!(system.toggled.as_deref(), Some("True"));
+    assert_eq!(tree.expect(Role::RadioButton, "Dark theme").toggled.as_deref(), Some("False"));
+    tree.expect(Role::Heading, "About");
+    // A command's button: its label, and its description as the help text (C#: `CommandBinder`).
+    let copy = tree.expect(Role::Button, "Copy diagnostics");
+    assert!(copy.description.as_deref().is_some_and(|text| text.starts_with("Copy the app")), "{copy:?}");
+    assert!(tree.unnamed_controls().is_empty(), "unnamed controls in\n{}", tree.outline());
+}
+
+#[gpui::test]
+fn the_identities_list_announces_the_selected_profile_with_its_place(cx: &mut TestAppContext) {
+    use gpui::Role;
+
+    use crate::controls::a11y::testing::A11yTree;
+
+    let mut f = fixture(cx, 3);
+    assert!(run(&mut f, settings_commands::EDIT_IDENTITIES));
+    f.cx.run_until_parked();
+    let tree = A11yTree::of(f.cx);
+    let list = tree.expect(Role::ListBox, "Commit identity profiles");
+    assert_eq!(list.size, Some(3));
+    // Focus is on the list; the selected row is reported as the focused node (GPUI's active descendant).
+    let focused = tree.focused().unwrap();
+    assert!(focused.is(Role::ListBoxOption), "{}", tree.outline());
+    assert_eq!(focused.name(), "Person 0, person0@example.com");
+    assert_eq!((focused.position, focused.size, focused.selected), (Some(0), Some(3), Some(true)));
+    f.cx.simulate_keystrokes("down");
+    let tree = A11yTree::of(f.cx);
+    let focused = tree.focused().unwrap();
+    assert_eq!(focused.name(), "Person 1, person1@example.com");
+    assert_eq!(focused.position, Some(1));
+}

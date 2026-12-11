@@ -6,6 +6,7 @@ use gpui::{
 };
 use sgd_workspace::settings::GitHubAccountsDialog;
 
+use crate::controls::a11y;
 use crate::controls::{Button, ListBox, field_label, status_strip};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
@@ -72,12 +73,14 @@ impl Render for GitHubAccountsView {
             )
         };
         let rows = accounts.clone();
+        let names = accounts.clone();
         let list = ListBox::new(
             "github-accounts",
             "Saved GitHub accounts",
             &self.list,
             accounts.len(),
             selected,
+            move |index| names[index].clone().into(),
             move |index, _, palette| {
                 div()
                     .flex()
@@ -116,8 +119,12 @@ impl Render for GitHubAccountsView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().text_size(px(13.)).child(store))
-            .children(manager.map(|path| div().text_size(px(11.)).text_color(palette.text_muted).child(path)))
+            .child(div().text_size(px(13.)).child(a11y::text("store", store)))
+            .children(
+                manager.map(|path| {
+                    div().text_size(px(11.)).text_color(palette.text_muted).child(a11y::text("manager", path))
+                }),
+            )
             .child(div().child(field_label("Saved accounts", &palette)).child(list))
             .child(
                 div()

@@ -28,7 +28,7 @@ pub fn create(theme: ThemePreference, git: Option<Arc<dyn GitDiscovery>>, cx: &m
         clipboard: Rc::new(GpuiClipboard),
         files: Rc::new(GpuiFilePicker),
         theme: new_theme_service(theme, cx),
-        watcher: cfg!(windows).then(|| Arc::new(PlatformFileWatcher) as Arc<dyn FileWatcher>),
+        watcher: Some(Arc::new(PlatformFileWatcher) as Arc<dyn FileWatcher>),
     }
 }
 

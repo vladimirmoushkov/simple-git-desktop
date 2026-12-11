@@ -101,6 +101,12 @@ jobs:
           rustc --version
           git --version
 
+      # macOS: /var is a symbolic link to /private/var and Git reports resolved paths, so repositories under the
+      # default TMPDIR (/var/folders/...) would not compare equal to the paths the tests made them at.
+      - name: Temporary folder
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=$RUNNER_TEMP/" >> "$GITHUB_ENV"
+
       - name: Cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -116,4 +122,4 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --profile dev-opt -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --locked --profile dev-opt
+        run: cargo test --workspace --locked --profile dev-opt --no-fail-fast

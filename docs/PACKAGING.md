@@ -319,23 +319,24 @@ first Rust release is tagged.
 
 ### Built and checked on Windows (2026-12-11)
 
-From commit `875d219` on Windows 11 (build 26300), rustc 1.100.0, `pwsh packaging/build.ps1 -Edition rust -Runtime win-x64`
-(the dist build took about 20 minutes with two jobs on a busy machine):
+From commit `0d9f270` (after the licence staging) on Windows 11 (build 26300), rustc 1.100.0,
+`pwsh packaging/build.ps1 -Edition rust -Runtime win-x64` (the dist build took about 20 minutes with two jobs on a busy
+machine):
 
 | File | Size | Files | SHA-256 |
 | --- | ---: | ---: | --- |
-| `SimpleGitDesktop-0.34.3-win-x64.zip` | 13.5 MB | 7 | `2372e311b8e9f33fdd1885d8eb773e9c704f08a5a928ede4be4a1e81d0e3422f` |
-| `SimpleGitDesktop-0.34.3-win-x64.msi` | 11.7 MB | 7 | `085716bfbf3879d4778aac74551566d96e5e73bae0ddacfe2f7f5d2b42d6f0a1` |
-| `SimpleGitDesktop-0.34.3-win-x64.msix` | 14.2 MB | 47 (7 and 40 Store files) | `dd4c28c3fd592e4a21b5f021e02a0238d25c8eeb10b4c6cbe029fa893a496546` |
+| `SimpleGitDesktop-0.34.3-win-x64.zip` | 13.7 MB | 9 | `d94d267a3b2bd30d48e8ad89d2f71cd0aac5be6f26a278f457efac5bd288e14f` |
+| `SimpleGitDesktop-0.34.3-win-x64.msi` | 11.8 MB | 9 | `03217c1dfe17f7542feb62d4e54b02ad19e845570c66eec515ad87f7aa8161af` |
+| `SimpleGitDesktop-0.34.3-win-x64.msix` | 14.5 MB | 49 (9 and 40 Store files) | `1ef4f858d031082b6191cbf920338242f6cc7d326061fa28032bff0b252f84b0` |
 
-(The .NET 0.34.1 files: zip 68.4 MB, MSI 55.2 MB, MSIX 70.9 MB, 238 files each.) The executable is 48.2 MB; the zip's
-seven files were `SimpleGitDesktop.exe`, `README.txt` and five licence files; with the staged licences there are ten (the licence folder holds seven). The checks that passed:
+(The .NET 0.34.1 files: zip 68.4 MB, MSI 55.2 MB, MSIX 70.9 MB, 238 files each.) The zip holds `SimpleGitDesktop.exe`,
+`README.txt` and the seven files of `licenses/`. The checks that passed:
 
 - the MSI's ICE validation (the same two accepted warnings as before) and its administrative unpack (`msiexec /a`,
   nothing installed) holding exactly the zip's files, byte for byte; the MSIX's `makeappx pack` validation, unpack and
   comparison, and its identity (`VladimirMoushkov.SimpleGitDesktop`, version `0.34.3.0`);
 - `smoke-windows.ps1 -Edition rust` on the zip: manifest, resources (product "Simple Git Desktop", version
-  `0.34.3+875d219dfc`, icon), `--version`, licences, one executable, and a `cold-launch` start on a private desktop
+  `0.34.3+0d9f270b12`, icon), `--version`, licences, one executable, and a `cold-launch` start on a private desktop
   that reached `usable` and exited 0; the self-check and the render are `WAIT`;
 - the executable holds no build-machine path: no user folder, checkout or `.cargo` string, in ASCII or UTF-16. (The
   first build had `C:\Users\...\.cargo\...` in the C code of libgit2 and tree-sitter, `__FILE__` in assertions;

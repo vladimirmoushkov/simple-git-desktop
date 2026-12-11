@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Font, Pixels, TaskExt as _, TitlebarOptions, WindowAppearance, WindowBounds,
-    WindowOptions, font, px, size,
+    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, TitlebarOptions, WindowAppearance,
+    WindowBounds, WindowOptions, font, px, size,
 };
 use gpui_platform::application;
 use sgd_workspace::platform::{OsInfo, PackagedApp, ToolDiscovery};
@@ -108,8 +108,11 @@ pub fn run() {
     // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
     let mut settings = SettingsStore::new(SettingsLocation::resolve());
     settings.load();
-    application().with_assets(Assets).run(move |cx: &mut App| {
+    // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
+    // `ShutdownMode.OnLastWindowClose` did not).
+    application().with_assets(Assets).with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
         crate::bench::init(cx);
+        crate::platform::app_menu::install(cx);
         assets::register_fonts(cx);
         theme::init(LoadThemes::JustBase, cx);
         theme::set_theme_settings_provider(
@@ -118,7 +121,7 @@ pub fn run() {
         );
         cx.set_global(palette_for(cx));
         crate::text_input::bind_keys(cx);
-        crate::selector::bind_keys(cx);
+        crate::views::title_bar::selector::bind_keys(cx);
         crate::workspace::bind_keys(cx);
         crate::controls::bind_keys(cx);
         crate::dialogs::bind_keys(cx);
@@ -133,6 +136,9 @@ pub fn run() {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+            // Linux: the Wayland application ID and the X11 window class, which the desktop entry's `StartupWMClass`
+            // names so the launcher groups the window under the app's icon (the entry is `simple-git-desktop.desktop`).
+            app_id: Some("simple-git-desktop".into()),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {

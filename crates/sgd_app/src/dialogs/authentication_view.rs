@@ -1,13 +1,17 @@
 //! The authentication fields of one remote: the mode, the SSH or Plink client, the private key file and what was
 //! detected for the mode. Port of `Views/Dialogs/AuthenticationFieldsView.axaml`. Reusable: Repository settings places it
 //! with the entity of its fields. (The clone dialog's authentication fields are ordinary form fields here.)
+//!
+//! Accessibility (C#'s names): a group "Authentication" holding the mode drop-down, the client box (named by the
+//! client's label), "Private key file" and the browse buttons; what was detected is announced (a polite live region).
 
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use sgd_workspace::settings::{AuthenticationFields, AuthenticationFieldsChanged};
 
+use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::{
     DropItem, Dropdown, DropdownEvent, detection_panel, field_label, hint_line, icon_button, text_field,
 };
@@ -38,7 +42,7 @@ impl AuthenticationView {
     pub fn new(fields: Entity<AuthenticationFields>, cx: &mut Context<Self>) -> Self {
         let mode = cx.new(|cx| Dropdown::new("auth-mode", "Authentication", cx));
         let client = cx.new(|cx| TextInput::new("", cx).tab_stop(true));
-        let key = cx.new(|cx| TextInput::new("~/.ssh/id_ed25519", cx).tab_stop(true));
+        let key = cx.new(|cx| TextInput::new("~/.ssh/id_ed25519", cx).tab_stop(true).label("Private key file"));
         let subscriptions = vec![
             cx.observe(&fields, |_, _, cx| cx.notify()),
             cx.subscribe(&fields, |_, _, _: &AuthenticationFieldsChanged, cx| cx.notify()),
@@ -100,6 +104,7 @@ impl Render for AuthenticationView {
             .has_detection()
             .then(|| (fields.detection_ok(), fields.detection_text().unwrap_or_default().to_string()));
         self.mode.update(cx, |dropdown, cx| dropdown.sync(&items, Some(&mode_key), enabled, cx));
+        self.client.update(cx, |input, cx| input.set_label(client_label, cx));
         for (input, text) in [(&self.client, &client_text), (&self.key, &key_text)] {
             input.update(cx, |input, cx| {
                 input.sync_text(text, cx);
@@ -147,6 +152,8 @@ impl Render for AuthenticationView {
                 .children(note.map(|note| hint_line(note, false, false, &palette)))
         };
         div()
+            .id("authentication")
+            .a11y(A11y::group("Authentication"))
             .flex()
             .flex_col()
             .gap(px(14.))

@@ -11,18 +11,23 @@
 //!   opened over another gives focus back to the one under it.
 //! - **Body views:** a dialog type with its own body is built in `build_body` (C#: the `DataTemplate`s of the host
 //!   and `DialogViews.Register`); form dialogs share `FormView`.
+//! - **Accessibility:** the card is a modal dialog named by its title (C#: the surface's `AutomationProperties.Name`),
+//!   busy while work runs; the title is a heading and the subtitle text. Focus moves into the dialog as it opens, so a
+//!   reader announces the dialog and the focused field. The footer's error is an assertive live region (C#:
+//!   `LiveSetting="Assertive"`); the busy and loading lines are text.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, actions, div, px,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, actions, div, px,
 };
 use sgd_workspace::dialogs::{AnyDialog, DialogDefault, DialogService, DialogServiceEvent};
 
 use super::ModalOpen;
+use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
 use crate::controls::{Button, ButtonKind, scroll_thumb};
 use crate::palette::Palette;
 
@@ -231,7 +236,17 @@ impl DialogHost {
             .items_center()
             .text_size(px(12.))
             .children(text.map(|(text, is_error)| {
-                div().text_color(if is_error { palette.danger } else { palette.text_muted }).child(text)
+                // Separate ids: a new error is a new node, which a reader announces as it appears.
+                let spec = if is_error {
+                    A11y::status(text.clone(), LiveSetting::Assertive)
+                } else {
+                    A11y::text(text.clone())
+                };
+                div()
+                    .id(if is_error { "dialog-error" } else { "dialog-status" })
+                    .a11y(spec)
+                    .text_color(if is_error { palette.danger } else { palette.text_muted })
+                    .child(text)
             }))
             .into_any_element()
     }
@@ -296,8 +311,7 @@ impl Render for DialogHost {
             .id("dialog-card")
             .key_context("SgDialog")
             .track_focus(&self.surface)
-            .role(Role::Dialog)
-            .aria_label(title.clone())
+            .a11y(A11y::dialog(title.clone()).modal().busy(busy))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::activate))
             .on_action(cx.listener(Self::focus_next))
@@ -326,8 +340,20 @@ impl Render for DialogHost {
                     .pr(px(20.))
                     .pt(px(18.))
                     .pb(px(12.))
-                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                    .children(subtitle.map(|text| div().text_size(px(12.)).text_color(palette.text_muted).child(text))),
+                    .child(
+                        div()
+                            .id("dialog-title")
+                            .a11y(A11y::heading(title.clone(), 1))
+                            .text_size(px(16.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .children(subtitle.map(|text| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(a11y::text("dialog-subtitle", text))
+                    })),
             )
             // The gap under the header stays put; a hairline appears once the body has scrolled under it.
             .child(div().flex_none().h(px(1.)).w_full().bg(if scrolled {
@@ -410,8 +436,10 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashSet;
 
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{AppContext as _, Role, TestAppContext, VisualTestContext};
     use sgd_workspace::dialogs::{ConfirmationDialog, DialogModel as _, FormModel as _};
+
+    use crate::controls::a11y::testing::A11yTree;
     use sgd_workspace::header::{NewBranchDialog, SwitchWithChangesDialog};
 
     use super::*;
@@ -630,6 +658,67 @@ mod tests {
         assert!(error.is_some_and(|error| error.contains("cannot start with")));
         // The primary button stays disabled while the field is invalid.
         assert!(!dialog.read_with(f.cx, |dialog, cx| dialog.can_accept(cx)));
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // What a screen reader gets (the accessibility tree GPUI builds once one is connected).
+
+    #[gpui::test]
+    fn a_screen_reader_meets_a_named_modal_dialog_and_lands_in_its_named_field(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        let title = dialog.read_with(f.cx, |dialog, _| dialog.dialog().title.to_string());
+        let tree = A11yTree::of(f.cx);
+        tree.expect(Role::Dialog, &title);
+        tree.expect(Role::Heading, &title);
+        let focused = tree.focused().expect("a focused node");
+        assert!(focused.is(Role::TextInput), "focus is on the field:\n{}", tree.outline());
+        assert_eq!(focused.name(), "Branch name");
+        assert_eq!(focused.placeholder.as_deref(), Some("feature/name"));
+        tree.expect(Role::Button, "Cancel");
+        tree.expect(Role::Button, "Create branch");
+        assert!(tree.unnamed_controls().is_empty(), "unnamed controls in\n{}", tree.outline());
+
+        f.cx.simulate_input("feature/x");
+        let tree = A11yTree::of(f.cx);
+        assert_eq!(tree.expect(Role::TextInput, "Branch name").value.as_deref(), Some("feature/x"));
+    }
+
+    #[gpui::test]
+    fn a_confirmation_reads_its_message_and_target_and_starts_on_cancel(cx: &mut TestAppContext) {
+        let f = fixture(cx);
+        let service = f.service.clone();
+        let completion = f.cx.update(|_, cx| {
+            service.update(cx, |service, cx| {
+                service.confirm("Delete", "Delete the worktree?", Some("C:/demo/wt".into()), "Delete", true, cx)
+            })
+        });
+        let _result = done(f.cx, completion);
+        f.cx.run_until_parked();
+        let tree = A11yTree::of(f.cx);
+        let dialog = tree.expect(Role::Dialog, "Delete");
+        let inside: Vec<String> = tree.descendants(dialog).iter().map(|node| node.name().to_string()).collect();
+        assert!(inside.contains(&"Delete the worktree?".to_string()), "{inside:?}");
+        assert!(inside.contains(&"C:/demo/wt".to_string()), "{inside:?}");
+        let focused = tree.focused().unwrap();
+        assert!(focused.is(Role::Button) && focused.name() == "Cancel", "{}", tree.outline());
+    }
+
+    #[gpui::test]
+    fn the_footer_error_is_text_in_the_dialog(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        f.cx.update(|_, cx| {
+            dialog.update(cx, |dialog, cx| {
+                dialog.dialog_mut().error = Some("The branch exists already.".into());
+                cx.notify();
+            })
+        });
+        f.cx.run_until_parked();
+        let tree = A11yTree::of(f.cx);
+        tree.expect(Role::Label, "The branch exists already.");
     }
 
     #[gpui::test]

@@ -49,6 +49,34 @@ pub fn command_state(id: &str, cx: &gpui::App) -> Option<(bool, gpui::SharedStri
     Some((registry.can_execute(id, cx), command.tooltip().clone()))
 }
 
+/// A button bound to a command (C#: `CommandBinder`): the command's label as the text and accessible name, its tooltip,
+/// its description as the help text and its gesture as the shortcut; enabled while it can run; a press runs it. Without
+/// a registry (tests) it is disabled with `fallback_label`.
+pub fn command_button(
+    id: impl Into<gpui::ElementId>,
+    command_id: &'static str,
+    fallback_label: &str,
+    cx: &gpui::App,
+) -> crate::controls::Button {
+    use crate::controls::Button;
+    let Some(commands) = cx.try_global::<DialogCommands>() else {
+        return Button::new(id, fallback_label.to_string()).enabled(false);
+    };
+    let registry = commands.0.read(cx);
+    let Some(command) = registry.get(command_id) else {
+        return Button::new(id, fallback_label.to_string()).enabled(false);
+    };
+    let mut button = Button::new(id, command.label().clone())
+        .enabled(registry.can_execute(command_id, cx))
+        .tooltip(command.tooltip().clone())
+        .help(command.description().clone())
+        .on_press(move |window, cx| run_command(command_id, window, cx));
+    if let Some(gesture) = command.gesture_text() {
+        button = button.shortcut(gesture.clone());
+    }
+    button
+}
+
 /// Runs the command (the button was pressed).
 pub fn run_command(id: &str, window: &mut gpui::Window, cx: &mut gpui::App) {
     if let Some(registry) = cx.try_global::<DialogCommands>().map(|commands| commands.0.clone()) {

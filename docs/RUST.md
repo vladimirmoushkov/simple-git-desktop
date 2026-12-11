@@ -60,8 +60,95 @@ diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the curre
   generated with the C# theme by `python design/generate_palette.py` from `design/palette.json`: a new colour is a new
   token there (and a pair in `design/contrast-checks.json`, checked by `design/check_contrast.py`), then regenerate.
 - Views match the C# app: the same layout, spacing (4/8/12/16 px), texts, tooltips, accessible names and states,
-  as `docs/DESIGN.md` describes and the C# `.axaml` files implement. Look at your renders (light and dark, the
+  as `docs/DESIGN.md` describes and the C# `.axaml` files implement (accessibility: see "Accessibility" below). Look at your renders (light and dark, the
   minimum window 1040 × 608, long names) with `tools/gpui/capture.cs`, which runs the app on a private desktop.
+- To render a dialog without clicking: `SGD_SHOW_DIALOG=<name>[,<name>]` opens a sample dialog (`dialogs/samples.rs`
+  lists the names: `clone`, `new-worktree`, `confirm-destructive`, `commit-editor`, `cherry-pick`, ...), and
+  `SGD_RUN_COMMAND=<id>[,<id>]` runs a command (`settings.open`, `repository.settings`, `settings.identities`,
+  `settings.githubAccounts`), both 1.5 s after the window opens. `capture.cs` posts keys without real modifiers on
+  Windows (the app reads Ctrl and Shift with `GetKeyState`), so open dialogs that need a shortcut this way; put a
+  `wait` between a `click` and the `type` that follows it.
+
+## Accessibility
+
+Screen readers (Narrator and NVDA on Windows, VoiceOver on macOS, Orca on Linux) must hear what they hear in the C#
+app: the same names, roles, help texts, states and announcements. GPUI builds an AccessKit tree, but only of
+elements that have **both an id and a role**, and only while an assistive client is connected. A bare string, or a
+`div` without an id and a role, is not in the tree.
+
+The rule for every view:
+
+- Every element a user operates has an id, a role and a name. Icon buttons also have a tooltip, and the tooltip is
+  the name.
+- Texts a screen reader should reach (messages, hints, field labels, notes, a dialog's subtitle) are text nodes:
+  `a11y::text(id, text)` instead of a bare string.
+- Ids are unique in the window: GPUI panics on a duplicate in debug builds and drops the node silently in release
+  (and `dev-opt`). In a loop use `(name, index)`; for a text, `a11y::text_id(kind, &text)`.
+- Take the names from the `.axaml` file you port: `AutomationProperties.Name` is the name, `HelpText` the help text,
+  `LiveSetting` a live region. A command-bound control takes them from its command, as C#'s `CommandBinder` does.
+
+Helpers, in `sgd_app::controls::a11y` (its module doc has the full C# → AccessKit → UIA table):
+
+| Helper | Use |
+| --- | --- |
+| `A11y` and `.a11y(spec)` on any `Stateful<Div>` | One value per element. The constructors take the role and the name: `button`, `check_box`, `radio`, `text_input`, `text_area`, `combo_box`, `list`, `option`, `text`, `status`, `heading`, `dialog`, `group`, `new(role, name)`. Builders add `help`, `shortcut`, `value`, `placeholder`, `selected`, `toggled`, `expanded`, `position(index, count)`, `live`, `disabled`, `modal`, `read_only`, `required`, `busy`. |
+| `A11y::command(&command, name)` | A command-bound control: the label as name, the description as help text, the gesture as shortcut, disabled when it cannot run. `dialogs::command_button` builds the whole button. |
+| `controls::{Button, icon_button, CheckBox, Segment, segments, Dropdown, ComboText, ListBox, TextArea}`, `TextInput` | Accessible already; give them C#'s names: `Button::accessible_name` / `help` / `expanded`, `CheckBox::help`, `Segment::accessible_name`, `segments(id, group_name, ..)`, `ListBox::new(.., name_of_row, row)`, `TextArea::new(label, ..)`, `TextInput::label` (without a label the placeholder is the name). |
+| `kit::icon_button_named` | The kit's icon button with its name and tooltip. `kit::icon_button` has no name; it stays only until its callers (title bar, sidebar, selectors) move. |
+| `field_label`, `hint_line`, `live_hint_line`, `group_heading`, `status_strip`, `detection_panel` | Labels and hints as text nodes, group headings as level-2 headings, status strips and detection panels as polite live regions. |
+
+- Positions count from 0 (`A11y::option(name, index, count, selected)`): AccessKit adds one for UIA. (GPUI's own
+  example passes `i + 1` and is one off.) `A11y::heading(text, level)` takes the level from 1 and writes `level - 1`
+  for the same reason.
+- A list keeps the keyboard focus and its selected row is the active descendant, so the screen reader reads the row
+  (`ListBox` does this).
+- A live region is a text node with `.live(..)` (`A11y::status`): Windows raises LiveRegionChanged when its name
+  changes, macOS announces its value, Orca its name; `A11y::status` sets both.
+- `.a11y()` sets the flags GPUI has no setter for (live, disabled, modal, read-only, required, busy) through the
+  element's `a11y_synthetic_children` hook. An element has one hook: don't add another where those flags are set.
+
+How to check:
+
+- In tests, `controls::a11y::testing::A11yTree::of(cx)` (a `VisualTestContext`) connects a client and reads the tree
+  GPUI built: `expect(role, name)`, `find`, `all`, `focused()` (the focused node or the active descendant),
+  `descendants`, `unnamed_controls()`, `outline()`. Examples: `dialogs/host.rs`, `dialogs/settings_views_tests.rs`.
+  GPUI's debug tree has no live, disabled, modal or busy flags; `A11y`'s unit tests and the dump below cover those.
+- On Windows, the `uia <txt>` step of `tools/gpui/capture.cs` reads the real UI Automation tree from the app's
+  private desktop, as Narrator would, and lists the controls without a name. Keep the dumps in `target\a11y\`
+  (they contain the fixture's paths). Focus does not show there: a window on a private desktop never has the system
+  focus, so the tests check focus.
+
+  ```text
+  Window "New branch" (dialog) dialog modal [415,311 440x187]
+    Text "New branch" (heading) level 1 [436,330 398x20]
+    Edit "Branch name" help="feature/name" [445,407 380x18]
+    Button "Create branch" disabled [722,457 112x28]
+  ```
+
+Support at our GPUI pin (72729192), read from its code and AccessKit's:
+
+- **Windows** (`accesskit_windows`, started by the first `WM_GETOBJECT`): name, control type, AutomationId, value
+  (with SetValue), toggle, expand/collapse, selection, position and size of set, level, enabled, dialog and modal
+  window, live setting with LiveRegionChanged, focus. Our help text arrives as **FullDescription** (C# set UIA
+  HelpText); UIA HelpText carries the placeholder. Not mapped: the shortcut (AcceleratorKey), HeadingLevel (a
+  heading is Text with the localized type "heading", so heading navigation does not find it), and text patterns
+  (caret, selection and words in our text boxes are not read; GPUI has no text runs for custom inputs).
+- **macOS** (`accesskit_macos`): the help text is AXHelp; announcements use the live node's value; modal and
+  disabled are mapped. Not run here (no Mac at hand).
+- **Linux** (`accesskit_unix`, AT-SPI over D-Bus, in both the `wayland` and `x11` features): announcements use the
+  name; the level is not mapped. Not run here.
+
+Open, needing GPUI changes: setters for live, disabled, modal, read-only, required and busy (and more than one
+synthetic-children hook); popups drawn with `deferred(anchored(..))` lose their place in the tree, so an open
+drop-down's list is parented to the window and cannot be the active descendant (our drop-downs report the
+highlighted item as the combo box's value while open instead); text runs for custom text inputs; the shortcut and
+heading level in UIA.
+
+Today only dialogs are in the tree. The main window's views need the same: the title bar, sidebar and selectors
+switch to `kit::icon_button_named`; search and filter boxes get `TextInput::label`; the status row becomes
+`A11y::status(announcement, LiveSetting::Polite)` (C#'s `Live` element); file, commit, stash and worktree rows
+become `A11y::option(row.accessible_name, index, count, selected)` with the list's active descendant; command buttons
+use `A11y::command`.
 
 ## Tests
 
@@ -78,6 +165,110 @@ diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the curre
   `docs/RUST-TESTS.md` maps every C# test to its Rust counterpart (or says why there is none); update it with the port.
 - Test data uses fictional names and `example.com` addresses.
 
+## Views
+
+The window is `sgd_app::workspace::Workspace` (C#: `MainWindow`). It only composes: the layout, the tab switch, the
+dialog host, the window's keys and the bench's hooks. Every area of the C# window is a module under
+`crates/sgd_app/src/views/`, mirroring `src/SimpleGit.Desktop/Views/`.
+
+### Module map
+
+| Area | Rust | C# |
+| --- | --- | --- |
+| Window, layout, keys, bench hooks | `workspace.rs` | `MainWindow.axaml(.cs)` |
+| Title, chips, flyout, sync button, caption buttons, app icon | `views/title_bar/` (`mod.rs`, `chip.rs`, `selector.rs`, `sync_button.rs`, `sync_card.rs`, `caption.rs`, `app_icon.rs`) | `TitleBar.axaml`, `Controls/SelectorPanel.axaml`, `SyncCard.axaml` |
+| Status row | `views/status_bar/` (`mod.rs`, `location.rs`, `live.rs`, `notice.rs`, `back.rs`) | `StatusBar.axaml` |
+| Sidebar tab strip | `views/sidebar.rs` | `Sidebar.axaml` (top row) |
+| Changes tab | `views/changes/` (`mod.rs`, `lists.rs`, `conflicts.rs`, `composer.rs`, `identity_picker.rs`, `commit_button.rs`) | `Sidebar.axaml` (`ChangesPane`), `ChangesView.axaml`, `ComposerView.axaml` |
+| Stash | `views/stash/` (`stash_row.rs`, `stash_pane.rs`) | `Sidebar.axaml` (`StashRow`), `StashView.axaml` |
+| Submodules | `views/submodules/` (`submodules_row.rs`, `submodules_pane.rs`, `detail.rs`) | `Sidebar.axaml` (`SubmodulesRow`), `SubmodulesView.axaml`, `SubmoduleDetailView.axaml` |
+| Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
+| History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`) | `HistoryView.axaml` |
+| Comparison | `comparison/` (unchanged) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
+| Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
+| Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
+| Shared row pieces | `views/rows.rs` | the `StatusKind` brushes, `ViewState` overlay |
+| Command binding, bounds probes, test harness | `views/command.rs`, `views/probe.rs`, `views/test_support.rs` | `Input/CommandBinder.cs`, the self-checks' lookups |
+| Dialogs, controls, text box, drawing helpers | `dialogs/`, `controls/`, `text_input.rs`, `kit.rs` (unchanged) | `Views/Dialogs`, `Theme/Controls.axaml` |
+
+### Entities and components
+
+- **An area that changes on its own is an entity** (`Render`) that reads its view models while it renders. The
+  big ones are cached GPUI views, embedded with `views::area(&entity, Area::area_style())`: the status row
+  (`StatusBar`), the Changes tab (`ChangesTab`) and the History tab (`HistoryTab`). A cached view is drawn again only
+  when it, or a view inside it, is notified, or when its bounds change, so a frame that scrolls the diff or opens
+  a flyout does not render the lists. **A cached view does not follow the entities it reads by itself**: its
+  constructor calls `views::redraw_on(&model, cx)` for every view model it shows (the `ViewState`s and the command
+  registry included). Forgetting one leaves stale data on screen.
+- **The title bar is an entity but not cached**: GPUI does not replay a cached view's window control areas
+  (`window_control_area`: the drag region, the caption buttons), so a cached title would stop moving the window.
+- **Views with state of their own** (a flyout, a text box, a scroll position, focus) are entities too: `Selector`,
+  `StashPane`, `SubmodulesPane`, `SubmoduleDetailView`, `CherryPickBannerView`. Inside an area they are embedded
+  uncached (`.child(entity)`).
+- **Everything else is a component**: a `RenderOnce` struct (`SidebarTabs`) or a function returning an element
+  (rows, chips, the composer, the stash row). The area that draws it passes it the data.
+- **A view only reads view models and calls their methods or commands.** No Git, no rules, no formatting of its
+  own: if a view needs a decision, the view model gets a method (and a test in `sgd_workspace`).
+
+### Commands
+
+`views/command.rs` is the port of `CommandBinder`. `element.bind_command(id, cx)` gives a clickable element the
+command's tooltip (its description and gesture, or why it is disabled) and runs the command on click through
+`CommandRegistry::execute`, which checks `can_execute` again. `command::command(id, cx)` returns a `CommandView` (label,
+description, tooltip, gesture, enabled, visible) for controls that draw a state from it, such as the pager's muted
+chevrons; `command::execute(id, window, cx)` runs one from a mouse-down or a key handler. The registry is the window's
+global (`dialogs::DialogCommands`). When the accessibility layer lands, it sets the accessible name (label), help text
+(description) and accelerator key (gesture) in `bind_command`, so every bound control gets them. Hard-coded tooltips on
+command buttons are a bug.
+
+### Bounds probes
+
+`kit::probe(id)` (defined in `views/probe.rs`) records its parent's window bounds under `id` for the bench, the view
+tests and the self-checks: `tab:changes`, `tab:history`, `refresh`, `unstaged:<i>`, `staged:<i>`, `commit:<i>`,
+`file:<i>`, `diff:next`. Name new probes `<thing>` or `<list>:<index>` and keep the existing ones on the same targets
+(the bench clicks them). An area wraps its content in `probe_scope(cx.entity_id(), ...)`, and the window's render
+calls `UiBounds::begin_frame` with the areas it shows, so only what the latest frame drew is in the map even when a
+cached area was reused. Probes in an entity nested in an area belong to the area's scope; such an entity must not
+be cached itself.
+
+### Focus and keys
+
+The window's root owns the focus handle of the lists (`SgWorkspace` key context): Up and Down go to the shown tab's
+`move_selection`, and every other key reaches `CommandRegistry::dispatch_keystroke` (C#: `KeyboardShortcuts`),
+except while a dialog is open. F6 and Shift+F6 move focus between that handle and the shown comparison pane. A
+flyout returns focus to the root handle when it closes (`TitleBar::new` takes it); dialogs return focus themselves
+(`DialogHost`). A view's own keys are GPUI actions bound in its key context with a `bind_keys` called from
+`app::run` (see `title_bar::selector`).
+
+### Test harness
+
+`views/test_support.rs` (`#[cfg(test)]`) gives `ViewHarness::open(cx, &checkout)`: the real window over a real shell
+on a disposable checkout, in a `VisualTestContext`, with a private Git configuration (sgd_workspace's
+`tests/common`, included by path, with `Sandbox`), temporary settings with `CheckForUpdates` off, a `ManualClock`
+(`advance`) and no HTTP client. Helpers: `wait_until`, `settle`, `draw`, `read`, `bounds`, `probes`, `click` (the
+middle of a probe), `click_at`, `press` (GPUI keystrokes; `primary()` is "ctrl" or "cmd"), `command`. The test window
+draws after every change, so probes are those of the latest frame. `views/view_tests.rs` has two examples. Put an
+area's tests in `views/<area>/tests.rs` (`#[cfg(test)] mod tests;`), named after what the user sees, as the
+equivalents of that area's C# self-checks. Run them with
+`cargo test -p sgd_app --profile dev-opt --lib views::`.
+
+### Ownership for the view agents
+
+Each agent owns its files and touches `workspace.rs` and `views/mod.rs` for at most a line or two (a field and its
+place in the layout). Every stub starts with `//! TODO(port): <C# file>` and names the view model it binds; stubs draw
+nothing, so the window looks as before until they are ported.
+
+| Agent | Owns | Stubs to port (C#) |
+| --- | --- | --- |
+| A: title bar, selectors, sync card, window chrome | `views/title_bar/*` | `sync_card.rs` (`SyncCard.axaml`); the sync menu's commands and the chips' actions in `sync_button.rs`, `mod.rs`, `selector.rs` (`TitleBar.axaml`, `SelectorPanel.axaml`); the submodule's parent in the repository chip |
+| B: Changes, composer, conflicts | `views/changes/*`, `views/rows.rs` | `identity_picker.rs` (`ComposerView.axaml`'s identity flyout), `commit_button.rs` (`CommitButton` states), `conflicts.rs` (`Sidebar.axaml`'s `ConflictTools`, `CherryPickNote`; conflict rows in `lists.rs`, `ChangesView.axaml`), the message editor in `composer.rs` |
+| C: stash, submodules, cherry-pick banner | `views/stash/*`, `views/submodules/*`, `views/cherry_pick_banner.rs` | `stash_pane.rs` (`StashView.axaml`), `submodules_row.rs` (`SubmodulesRow`), `submodules_pane.rs` (`SubmodulesView.axaml`), `detail.rs` (`SubmoduleDetailView.axaml`), `cherry_pick_banner.rs` (`CherryPickBannerView.axaml`) |
+| D: History, comparison toolbar | `views/history/*`, `comparison/mod.rs` (header and toolbar; agree on `comparison/view.rs` with whoever owns the diff) | `search.rs` (`SearchBox`, Clear search, `MarksLegend`), `branch_row.rs` (`BranchRow`, `OtherBranchNote`), `selection_bar.rs` (`SquashBar`, the context menu); `ParentPicker` in `files.rs` |
+| E: status row, welcome, keyboard and focus | `views/status_bar/*`, `views/welcome.rs`, `views/sidebar.rs`, `views/splitter.rs`, the Keys section of `workspace.rs` | `notice.rs` (`NoticeButtons`), `back.rs` (`BackToSuperprojectButton`), `live.rs` (`Busy`, `Error` details), `welcome.rs` (`WelcomeView.axaml`), `splitter.rs` (`SidebarSplitter`), the tab order and focus rules (`KeyboardShortcuts`) |
+
+`views/command.rs`, `views/probe.rs`, `views/test_support.rs` and `views/mod.rs` are shared: change them in a commit of
+their own and say so in the report.
+
 ## Commands
 
 ```sh
@@ -92,6 +283,14 @@ A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one
 `.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--workspace
 --locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
 a dependency change commits the lock file with it.
+
+## Packages
+
+`pwsh packaging/build.ps1 -Edition rust` builds the packages of the system it runs on (zip, MSI and MSIX on Windows;
+tar.gz, deb, rpm and Arch on Linux; zip and DMG on macOS) with the names and identities of the C# release, from
+`cargo build --profile dist`; `.github/workflows/rust-packages.yml` does it on the three runners. The executable
+prints its version with `--version` before GPUI starts. Details: `docs/PACKAGING.md`, "The Rust edition". The
+packaging scripts must not run on a loaded machine (a dist build is a full thin-LTO build): ask the lead.
 
 ## Commits
 

@@ -1,5 +1,6 @@
 //! The body of the squash dialog: the exact range, the commits it replaces and the combined message to edit. Port of
 //! `Views/Dialogs/SquashDialogView.axaml`. (The access key of "Commit _message" has no counterpart in GPUI.)
+//! Accessibility: the range is text, each commit a line of text, the box is "Commit message" and the hint is text.
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
@@ -8,6 +9,7 @@ use gpui::{
 use sgd_workspace::workflow::SquashDialog;
 
 use super::standard_views::target_box;
+use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::text_area::AreaHeight;
 use crate::controls::{TextArea, TextAreaEvent, field_label, hint_line};
 use crate::palette::Palette;
@@ -20,7 +22,7 @@ pub struct SquashView {
 
 impl SquashView {
     pub fn new(dialog: Entity<SquashDialog>, cx: &mut Context<Self>) -> Self {
-        let area = cx.new(|cx| TextArea::new("", cx).mono().height(AreaHeight::Between(140., 260.)));
+        let area = cx.new(|cx| TextArea::new("Commit message", "", cx).mono().height(AreaHeight::Between(140., 260.)));
         let subscriptions = vec![
             cx.observe(&dialog, |_, _, cx| cx.notify()),
             cx.subscribe(&area, |this, area, _: &TextAreaEvent, cx| {
@@ -60,8 +62,11 @@ impl Render for SquashView {
             .gap(px(10.))
             .child(target_box(range, &palette))
             .child(div().id("squash-commits").max_h(px(96.)).overflow_y_scroll().flex().flex_col().children(
-                commits.into_iter().map(|commit| {
+                commits.into_iter().enumerate().map(|(index, commit)| {
+                    let spoken = format!("{} {}", commit.short_id, commit.subject);
                     div()
+                        .id(("squashed", index))
+                        .a11y(A11y::text(spoken))
                         .flex()
                         .flex_row()
                         .py(px(1.))

@@ -5,6 +5,9 @@
 //! Deviation: GPUI has no selectable text, so the message, its details and the target line cannot be selected as the
 //! C# `SelectableTextBlock`s can; the message dialog has a "Copy" button that puts the message and the details on the
 //! clipboard instead.
+//!
+//! Accessibility: the message, the target and the details are text a screen reader reads (C#: the `TextBlock`s and
+//! `SelectableTextBlock`s, which are in the automation tree by themselves; the target is named by its text).
 
 use std::rc::Rc;
 
@@ -15,6 +18,7 @@ use gpui::{
 use sgd_workspace::dialogs::MessageDialog;
 use sgd_workspace::workflow::UndoCommitDialog;
 
+use crate::controls::a11y::{self, text_id};
 use crate::controls::{Button, ButtonKind, icon_button};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
@@ -45,6 +49,7 @@ impl Render for FnBody {
 
 /// The exact thing an action applies to (a path, a branch, a commit), on its own line in the code font.
 pub fn target_box(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div {
+    let text: SharedString = text.into();
     div()
         .rounded(px(6.))
         .bg(palette.panel_alt_bg)
@@ -52,7 +57,7 @@ pub fn target_box(text: impl Into<SharedString>, palette: &Palette) -> gpui::Div
         .py(px(7.))
         .font_family(crate::assets::MONO_FONT)
         .text_size(px(12.5))
-        .child(text.into())
+        .child(a11y::text(text_id("target", &text), text))
 }
 
 /// A message and, when there is one, its target: the body of a confirmation.
@@ -61,7 +66,7 @@ pub fn confirmation(message: SharedString, target: Option<SharedString>, palette
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(div().child(message))
+        .child(div().child(a11y::text("message", message)))
         .children(target.filter(|target| !target.is_empty()).map(|target| target_box(target, palette)))
         .into_any_element()
 }
@@ -73,7 +78,7 @@ pub fn undo_commit(dialog: &UndoCommitDialog, palette: &Palette) -> AnyElement {
         .flex_col()
         .gap(px(10.))
         .child(target_box(dialog.target(), palette))
-        .child(div().child(dialog.explanation()))
+        .child(div().child(a11y::text("explanation", dialog.explanation())))
         .into_any_element()
 }
 
@@ -93,6 +98,8 @@ pub fn message_body(dialog: &Entity<MessageDialog>, window: &Window, cx: &App) -
         Button::new("message-details", "Details")
             .kind(ButtonKind::Quiet)
             .tooltip("Show the details")
+            .accessible_name("Show details")
+            .expanded(show_details)
             .content(
                 div()
                     .flex()
@@ -128,7 +135,7 @@ pub fn message_body(dialog: &Entity<MessageDialog>, window: &Window, cx: &App) -
                 .items_start()
                 .gap(px(8.))
                 .when(is_error, |row| row.child(div().mt(px(1.)).child(icon(ic::ERROR, 16., palette.danger))))
-                .child(div().flex_1().min_w(px(0.)).child(message))
+                .child(div().flex_1().min_w(px(0.)).child(a11y::text("message", message)))
                 .child(icon_button(
                     "message-copy",
                     ic::COPY,
@@ -151,7 +158,7 @@ pub fn message_body(dialog: &Entity<MessageDialog>, window: &Window, cx: &App) -
                     .font_family(crate::assets::MONO_FONT)
                     .text_size(px(12.))
                     .whitespace_nowrap()
-                    .child(details),
+                    .child(a11y::text("details", details)),
             )
         }))
         .into_any_element()

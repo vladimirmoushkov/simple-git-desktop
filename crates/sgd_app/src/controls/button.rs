@@ -1,12 +1,17 @@
 //! Buttons of the dialogs. C#: the `Button` control theme in `Theme/Controls.axaml` (secondary, `.primary`, `.danger`
 //! and `.icon`): 28 px high, 6 px radius, a hover and a pressed step, the disabled look by colour, a focus ring 2 px
 //! outside the button that shows for keyboard focus only.
+//!
+//! Accessibility: both build an `A11y::button` node; the name is the label (or `accessible_name`), the icon button's
+//! name is its tooltip (as in C#, where `ToolTip.Tip` and `AutomationProperties.Name` are the same string). A disabled
+//! button says so ("unavailable"); `help` is C#'s `AutomationProperties.HelpText`.
 
 use gpui::{
     AnyElement, App, ElementId, FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*, px,
+    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*, px,
 };
 
+use super::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{icon, tip};
 use crate::palette::Palette;
 
@@ -47,6 +52,9 @@ pub struct Button {
     on_press: Option<PressHandler>,
     tooltip: Option<SharedString>,
     accessible_name: Option<SharedString>,
+    help: Option<SharedString>,
+    shortcut: Option<SharedString>,
+    expanded: Option<bool>,
     compact: bool,
 }
 
@@ -63,6 +71,9 @@ impl Button {
             on_press: None,
             tooltip: None,
             accessible_name: None,
+            help: None,
+            shortcut: None,
+            expanded: None,
             compact: false,
         }
     }
@@ -108,6 +119,25 @@ impl Button {
     /// The accessible name when it differs from the label ("Add Jane Doe" for "Add").
     pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
         self.accessible_name = Some(name.into());
+        self
+    }
+
+    /// The help text a screen reader reads after the name (C#: `AutomationProperties.HelpText`, a command's
+    /// description).
+    pub fn help(mut self, text: impl Into<SharedString>) -> Self {
+        self.help = Some(text.into());
+        self
+    }
+
+    /// The keyboard shortcut a screen reader announces ("Ctrl+Enter"); it does not bind the key.
+    pub fn shortcut(mut self, text: impl Into<SharedString>) -> Self {
+        self.shortcut = Some(text.into());
+        self
+    }
+
+    /// A disclosure button ("Details"): whether what it shows is open.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
@@ -188,12 +218,19 @@ impl RenderOnce for Button {
         let focus = self.focus.map(|focus| focus.tab_stop(enabled));
         let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
         let on_press: Option<std::rc::Rc<PressHandler>> = self.on_press.map(std::rc::Rc::new);
-        let label = self.label.clone();
+        let mut a11y = A11y::button(self.accessible_name.clone().unwrap_or_else(|| self.label.clone()))
+            .disabled(!enabled)
+            .help(self.help.clone().unwrap_or_default());
+        if let Some(shortcut) = self.shortcut.clone() {
+            a11y = a11y.shortcut(shortcut);
+        }
+        if let Some(expanded) = self.expanded {
+            a11y = a11y.expanded(expanded);
+        }
         let mut button = div()
             .id(self.id)
             .key_context("SgButton")
-            .role(Role::Button)
-            .aria_label(self.accessible_name.clone().unwrap_or_else(|| label.clone()))
+            .a11y(a11y)
             .relative()
             .flex()
             .flex_row()
@@ -250,7 +287,8 @@ impl RenderOnce for Button {
     }
 }
 
-/// A square quiet button for one icon (`Button.icon`): 28 px by default, 22 px `small`. Always has a tooltip.
+/// A square quiet button for one icon (`Button.icon`): 28 px by default, 22 px `small`. Always has a tooltip, which is
+/// also its accessible name.
 #[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     id: impl Into<ElementId>,
@@ -277,8 +315,7 @@ pub fn icon_button(
     let mut button = div()
         .id(id)
         .key_context("SgButton")
-        .role(Role::Button)
-        .aria_label(tooltip.clone())
+        .a11y(A11y::button(tooltip.clone()).disabled(!enabled))
         .relative()
         .flex()
         .items_center()

@@ -1,16 +1,22 @@
 //! A drop-down list (C#: `ComboBox`): a 28 px box showing the chosen item with a chevron; a click, Space, F4 or Alt+Down
 //! opens the list below it; Up and Down change the choice (when closed) or move through the open list, Enter or a
 //! click picks, Esc or a click outside closes. The owner reads the choice from `DropdownEvent::Selected`.
+//!
+//! Accessibility: a combo box named by its label, with the chosen item as its value and whether the list is open. The
+//! open list is a list box of options with their place ("2 of 4"). Focus stays on the box while the list is open (as
+//! in Avalonia), and the list is drawn deferred, outside the box's node, so GPUI's active descendant cannot point into
+//! it; instead the box's value follows the highlighted item while the list is open, which readers announce.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
     Anchor, App, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
+use super::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
 
@@ -45,6 +51,14 @@ pub struct DropItem {
 impl DropItem {
     pub fn new(key: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
         Self { key: key.into(), label: label.into(), detail: None, icon: None }
+    }
+
+    /// What a screen reader says for the item: the label, then the detail.
+    pub fn accessible_text(&self) -> SharedString {
+        match &self.detail {
+            Some(detail) => format!("{}, {detail}", self.label).into(),
+            None => self.label.clone(),
+        }
     }
 
     pub fn icon(mut self, icon: Option<&'static str>) -> Self {
@@ -228,6 +242,10 @@ impl Render for Dropdown {
             (palette.field_bg, palette.line_strong, palette.text)
         };
         let context = if self.open { "SgDropdown DropdownOpen" } else { "SgDropdown" };
+        let count = self.items.len();
+        let spoken_item =
+            if self.open { self.items.get(self.highlighted) } else { self.selected_index().map(|i| &self.items[i]) };
+        let spoken = spoken_item.map(DropItem::accessible_text).unwrap_or_default();
         let bounds_cell = self.bounds.clone();
         let bounds = bounds_cell.get();
         let list = self.open.then(|| {
@@ -236,6 +254,7 @@ impl Render for Dropdown {
                 let highlighted = index == self.highlighted;
                 div()
                     .id(("drop-item", index))
+                    .a11y(A11y::option(item.accessible_text(), index, count, highlighted))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -272,6 +291,7 @@ impl Render for Dropdown {
                     .child(
                         div()
                             .id("drop-list")
+                            .a11y(A11y::list(self.label.clone(), count))
                             .occlude()
                             .w(bounds.size.width)
                             .max_h(px(320.))
@@ -298,9 +318,7 @@ impl Render for Dropdown {
             .id(self.id.clone())
             .key_context(context)
             .track_focus(&self.focus)
-            .role(Role::ComboBox)
-            .aria_label(self.label.clone())
-            .aria_expanded(self.open)
+            .a11y(A11y::combo_box(self.label.clone(), spoken, self.open).disabled(!enabled))
             .on_action(cx.listener(Self::on_open))
             .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_next))

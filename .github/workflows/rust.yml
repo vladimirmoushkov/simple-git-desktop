@@ -92,4 +92,4 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --profile dev-opt -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --locked --profile dev-opt
+        run: cargo test --workspace --locked --profile dev-opt --no-fail-fast

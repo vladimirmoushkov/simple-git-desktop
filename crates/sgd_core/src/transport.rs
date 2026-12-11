@@ -386,9 +386,12 @@ mod tests {
         for url in ["ssh://git@example.com/owner/repo.git", "git@example.com:owner/repo.git", "example.com:repo"] {
             assert!(is_ssh_url(url), "{url}");
         }
-        for url in ["https://example.com/owner/repo.git", "C:\\remote\\repo", "/srv/repo", "ssh://", "repo:", ":repo"] {
+        for url in ["https://example.com/owner/repo.git", "/srv/repo", "ssh://", "repo:", ":repo"] {
             assert!(!is_ssh_url(url), "{url}");
         }
+        // A drive path is rooted only on Windows. Elsewhere it reads as scp-style `host:path` (host "C"), as it does
+        // for Git there and for the C# `Path.IsPathRooted`.
+        assert_eq!(is_ssh_url("C:\\remote\\repo"), !cfg!(windows));
         assert!(try_get_https_url("https://example.com/x"));
         assert!(!try_get_https_url("http://example.com/x"));
         assert!(!try_get_https_url("git@example.com:x"));

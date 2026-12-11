@@ -171,14 +171,16 @@ impl WelcomeView {
                             .flex_row()
                             .gap(px(8.))
                             .mt(px(8.))
-                            .child(
+                            .child(probed(
+                                "welcome:get-git",
                                 command_button("get-git", workspace_commands::GET_GIT, "Get Git…", cx)
                                     .focus(&self.get_git),
-                            )
-                            .child(
+                            ))
+                            .child(probed(
+                                "welcome:check-git",
                                 command_button("check-git", workspace_commands::CHECK_GIT, "Check again", cx)
                                     .focus(&self.check_git),
-                            ),
+                            )),
                     ),
             )
             .into_any_element()
@@ -187,5 +189,5 @@ impl WelcomeView {
 
 /// The button with its bounds recorded for the view tests (`views::probe`).
 fn probed(id: &'static str, button: crate::controls::Button) -> gpui::Div {
-    div().relative().flex_none().child(button).child(crate::kit::probe(id))
+    div().relative().flex_none().child(crate::kit::probe(id)).child(button)
 }

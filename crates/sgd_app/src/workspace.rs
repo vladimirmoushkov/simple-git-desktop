@@ -842,10 +842,6 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn welcome(&self) -> &Entity<WelcomeView> {
-        &self.welcome
-    }
-
     pub(crate) fn splitter(&self) -> &Entity<Splitter> {
         &self.splitter
     }

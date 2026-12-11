@@ -319,6 +319,11 @@ fn with_nothing_open_the_welcome_view_replaces_the_sidebar_and_focus_starts_on_a
     // The row says nothing is open, and Primary+O is the Add existing shortcut it shows.
     let idle = view.shell.read_with(&view.cx, |shell, cx| shell.status().read(cx).idle_text().to_string());
     assert_eq!(idle, "No repository is open");
+    // A click on Clone runs its command: the dialog opens.
+    view.click("welcome:clone");
+    let clone_open = view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).is_open());
+    assert!(clone_open, "a click on Clone opens its dialog");
+    view.press("escape");
     let commands = view.shell.read_with(&view.cx, |shell, _| shell.commands().clone());
     let enabled = commands.read_with(&view.cx, |registry, cx| {
         [repository_commands::ADD_EXISTING, repository_commands::CLONE, repository_commands::INITIALIZE]
@@ -367,7 +372,11 @@ fn without_git_the_welcome_view_says_git_is_required_and_check_again_finds_one_i
     git.set(Some(common::git_executable().display().to_string()));
     view.draw();
     let drawn = view.probes("");
-    assert!(drawn.iter().any(|id| id == "welcome:check-git"), "drawn probes: {drawn:?}\n{}", A11yTree::of(&mut view.cx).outline());
+    assert!(
+        drawn.iter().any(|id| id == "welcome:check-git"),
+        "drawn probes: {drawn:?}\n{}",
+        A11yTree::of(&mut view.cx).outline()
+    );
     view.click("welcome:check-git");
     assert!(
         view.wait_until(|workspace, cx| !workspace.shell().read(cx).workspace().read(cx).git_missing()),

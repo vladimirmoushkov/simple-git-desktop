@@ -10,12 +10,12 @@
 //! - It sits under the sync group, right edges aligned, 440 px wide (narrower only where the window has less room), on
 //!   the selector flyouts' surface. It never takes focus and has no interactive rows. The whole card holds the pointer,
 //!   not only its text.
-//! - While it is open the window's keys and clicks are watched: Escape dismisses it, and so does a click anywhere
-//!   outside it (the click still lands: the listener only watches).
+//! - While it is open the window's clicks are watched: a click anywhere outside it dismisses it (the click still lands:
+//!   the listener only watches), and so does Escape (`TitleBar::dismiss_card`).
 
 use gpui::{
-    AnyElement, App, DispatchPhase, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement as _, Styled, Window, canvas, div, prelude::*, px,
+    AnyElement, App, DispatchPhase, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseDownEvent,
+    ParentElement, StatefulInteractiveElement as _, Styled, Window, canvas, div, prelude::*, px,
 };
 use sgd_workspace::header::{SyncCardContent, SyncCardRow, SyncCardRowKind, SyncCardSection};
 use sgd_workspace::shell::SyncCardViewModel;
@@ -221,24 +221,13 @@ pub(super) fn sync_card(
     )
 }
 
-/// While the card is drawn: Escape dismisses it, and so does a press anywhere outside it. The press still lands (this
-/// only watches); the primary segment's own click dismisses it too and still runs its verb.
+/// While the card is drawn, a press anywhere outside it dismisses it. The press still lands (this only watches); the
+/// primary segment's own click dismisses it too and still runs its verb. Escape is `TitleBar::dismiss_card`, called by
+/// the window's key handler (the card is not on the focus path, so it gets no key events of its own).
 fn watch_window(card: Entity<SyncCardViewModel>) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            window.on_key_event({
-                let card = card.clone();
-                move |event: &KeyDownEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture
-                        && event.keystroke.key == "escape"
-                        && !event.keystroke.modifiers.modified()
-                    {
-                        card.update(cx, |card, cx| card.dismiss(cx));
-                        cx.stop_propagation();
-                    }
-                }
-            });
             window.on_mouse_event({
                 let card = card.clone();
                 move |event: &MouseDownEvent, phase, _, cx| {

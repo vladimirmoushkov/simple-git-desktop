@@ -33,8 +33,9 @@ use crate::views::command;
 
 actions!(sg_selector, [SelectNext, SelectPrev, PageDown, PageUp]);
 
-/// Binds the keys of the flyouts' list.
+/// Binds the keys of the title bar: the flyouts' list and the sync button.
 pub fn bind_keys(cx: &mut App) {
+    super::sync_button::bind_keys(cx);
     cx.bind_keys([
         gpui::KeyBinding::new("down", SelectNext, Some("SgSelector")),
         gpui::KeyBinding::new("up", SelectPrev, Some("SgSelector")),
@@ -236,7 +237,6 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         let row = div()
             .id(("selector-row", position))
             .a11y(A11y::option(data.accessible_name(), position, count, highlighted))
-            .when(highlighted, |d| d.aria_active_descendant())
             .group("selector-row")
             .relative()
             .flex_none()
@@ -245,6 +245,8 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             .rounded(px(4.))
             .pl(px(if data.is_nested { 12. + 20. } else { 12. }))
             .pr(px(6.))
+            // The C# row pads 5 above and 6 below its 22 px minimum: the text sits a pixel above the middle.
+            .pb(px(2.))
             .flex()
             .flex_row()
             .items_center()
@@ -283,7 +285,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                             .min_w(px(0.))
                             .child(
                                 div()
-                                    .min_w(px(48.))
+                                    .min_w(px(0.))
                                     .max_w(px(260.))
                                     .truncate()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -292,7 +294,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                             )
                             .children(data.detail.clone().filter(|detail| !detail.is_empty()).map(|detail| {
                                 div()
-                                    .min_w(px(48.))
+                                    .min_w(px(0.))
                                     .max_w(px(200.))
                                     .truncate()
                                     .text_color(palette.text_muted)
@@ -394,6 +396,8 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
         let message = model.message();
         let footer: Vec<SharedString> = model.footer().to_vec();
         let list_name = model.name().clone();
+        let highlighted_name: SharedString =
+            model.highlighted().map(|item| base(item).accessible_name()).unwrap_or_default().into();
         let count = visible.len();
 
         // The rows near the viewport; the others are one spacer above and one below.
@@ -510,7 +514,9 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
             .child(
                 div()
                     .id("selector-rows")
-                    .a11y(A11y::list(list_name, count))
+                    // The highlighted row is the list's value: the focus stays in the filter field, which the rows are
+                    // not inside (an active descendant needs the focused element to contain it).
+                    .a11y(A11y::list(list_name, count).value(highlighted_name))
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()

@@ -233,6 +233,21 @@ impl TitleBar {
         }
     }
 
+    /// Escape: dismisses the commits card if it is open. True when it did (the key is used).
+    pub fn dismiss_card(&mut self, cx: &mut Context<Self>) -> bool {
+        let card = self.title.read(cx).sync_card().clone();
+        let open = card.read(cx).is_open();
+        if open {
+            card.update(cx, |card, cx| card.dismiss(cx));
+        }
+        open
+    }
+
+    /// Where F6 enters the title: the repository chip (C#: `TitleBar.FocusTarget`).
+    pub fn focus_target(&self) -> Option<FocusHandle> {
+        Some(self.chip_focus[0].clone())
+    }
+
     /// The open flyout, if any.
     pub fn flyout_kind(&self) -> Option<FlyoutKind> {
         self.flyout.as_ref().map(|flyout| flyout.kind)

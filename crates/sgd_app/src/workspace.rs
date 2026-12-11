@@ -291,13 +291,13 @@ impl Workspace {
                 this.update(cx, |workspace, cx| f(workspace, window, cx)).ok();
             })
         };
+        // The selectors' commands update the title bar only, never the window: a shortcut runs them while the window
+        // is being updated (its key handler), where updating it again would panic.
+        let title_bar = self.title_bar.clone();
         let flyout = |kind: FlyoutKind| {
-            let this = this.clone();
+            let title_bar = title_bar.clone();
             CommandHandler::new(move |window, cx| {
-                this.update(cx, |workspace, cx| {
-                    workspace.title_bar.update(cx, |title_bar, cx| title_bar.toggle_flyout(kind, window, cx))
-                })
-                .ok();
+                title_bar.update(cx, |title_bar, cx| title_bar.toggle_flyout(kind, window, cx));
             })
         };
         let handlers = [
@@ -315,12 +315,12 @@ impl Workspace {
             (repository_commands::SHOW_REPOSITORIES, flyout(FlyoutKind::Repository)),
             (repository_commands::SHOW_WORKTREES, flyout(FlyoutKind::Worktree)),
             (repository_commands::SHOW_BRANCHES, flyout(FlyoutKind::Branch)),
-            (
-                repository_commands::SHOW_SYNC_MENU,
-                view(|this, window, cx| {
-                    this.title_bar.update(cx, |title_bar, cx| title_bar.open_sync_menu(window, cx))
-                }),
-            ),
+            (repository_commands::SHOW_SYNC_MENU, {
+                let title_bar = title_bar.clone();
+                CommandHandler::new(move |window, cx| {
+                    title_bar.update(cx, |title_bar, cx| title_bar.open_sync_menu(window, cx));
+                })
+            }),
         ];
         self.commands.update(cx, |commands, cx| {
             for (id, handler) in handlers {
@@ -390,6 +390,14 @@ impl Workspace {
     /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`).
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open(cx) {
+            return;
+        }
+        // Escape dismisses the sync button's commits card (it is not on the focus path).
+        if event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.modified()
+            && self.title_bar.update(cx, |title_bar, cx| title_bar.dismiss_card(cx))
+        {
+            cx.stop_propagation();
             return;
         }
         let commands = self.commands.clone();

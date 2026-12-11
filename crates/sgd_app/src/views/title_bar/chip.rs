@@ -65,7 +65,6 @@ impl TitleBar {
             .bg(bg)
             .text_color(fg)
             .when(enabled, |d| d.cursor_pointer().when(!open, |d| d.hover(move |s| s.bg(hover))))
-            .child(probe(format!("chip:{}", kind.name())))
             .child(icon(leading, 16., muted).mr(px(8.)))
             .children(parent.map(|parent| {
                 div()
@@ -84,15 +83,22 @@ impl TitleBar {
                 d.on_click(cx.listener(move |this, _, window, cx| this.toggle_flyout(kind, window, cx)))
             });
         let view = self.flyout.as_ref().filter(|f| f.kind == kind).map(|f| f.view.any_view());
-        div().relative().flex_none().w(px(width)).flex().child(button).children(view.map(|view| {
-            deferred(
-                anchored()
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(8.))
-                    .offset(point(px(0.), px(34.)))
-                    .child(view),
-            )
-            .with_priority(1)
-        }))
+        div()
+            .relative()
+            .flex_none()
+            .w(px(width))
+            .flex()
+            .child(probe(format!("chip:{}", kind.name())))
+            .child(button)
+            .children(view.map(|view| {
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .offset(point(px(0.), px(34.)))
+                        .child(view),
+                )
+                .with_priority(1)
+            }))
     }
 }

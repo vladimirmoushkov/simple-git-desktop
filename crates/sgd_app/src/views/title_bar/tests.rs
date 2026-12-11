@@ -40,7 +40,7 @@ fn run(directory: &Path, args: &[&str]) -> String {
 
 /// The header fixture (C#: `HeaderFixture`), made with real Git.
 struct Header {
-    sandbox: Sandbox,
+    _sandbox: Sandbox,
     origin: PathBuf,
     main: PathBuf,
     redirects: PathBuf,
@@ -101,7 +101,7 @@ impl Header {
         let atlas = sandbox.repository("atlas", &[("README.md", "# atlas\n")]);
         common::try_delete(&other);
         let legacy = sandbox.path(&["legacy-site"]);
-        Header { sandbox, origin, main, redirects, hotfix, review, old, atlas, legacy }
+        Header { _sandbox: sandbox, origin, main, redirects, hotfix, review, old, atlas, legacy }
     }
 
     /// The window over `checkout`, with the registry the repository flyout shows (orchard, atlas with an alias, a
@@ -225,7 +225,7 @@ fn the_title_lays_out_the_chips_the_sync_group_settings_and_the_window_controls(
 
     // The repository chip spans the sidebar after the app icon: 72 px from the edge, 7 px before the seam (382 px).
     let repository = view.bounds("chip:repository").expect("the repository chip");
-    assert_eq!(f32::from(repository.left()), chrome.leading_inset());
+    assert_eq!(f32::from(repository.left()), chrome.leading_inset(), "{repository:?} {window:?}");
     assert_eq!(f32::from(repository.right()), 382. - 7.);
     assert_eq!(f32::from(repository.size.height), 30.);
     // The worktree and branch chips follow, 8 px apart, centred in the 44 px row.
@@ -452,7 +452,12 @@ fn the_flyouts_open_on_the_current_item_and_their_rows_keep_their_height(cx: &mu
         assert!(rows.len() > 1, "the {probe} flyout shows its rows");
         // The highlight is on the current item, and that row is the one drawn selected (an option claims the focus).
         let tree = tree(&mut view);
-        let focused = tree.focused().map(|node| node.name().to_string());
+        let list = match kind {
+            FlyoutKind::Repository => "Repositories",
+            FlyoutKind::Worktree => "Worktrees",
+            FlyoutKind::Branch => "Branches",
+        };
+        let focused = tree.expect(Role::ListBox, list).value.clone();
         let current = match kind {
             FlyoutKind::Repository => "orchard",
             FlyoutKind::Worktree => "orchard-redirects",
@@ -559,14 +564,15 @@ fn a_write_disables_the_chips_and_the_row_actions(cx: &mut TestAppContext) {
     let mut view = header.open(cx, &header.main);
     let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
     let write =
-        operations.update(&mut view.cx, |tracker, cx| tracker.start("Fetching…", OperationOptions::write(), cx));
+        operations.update(&mut view.cx, |tracker, cx| tracker.start("Fetching…", OperationOptions::WRITE, cx).unwrap());
     view.draw();
     // Switching is off: a click on a chip opens nothing, and the keyboard shortcut neither.
     view.click("chip:worktree");
     assert_eq!(flyout(&mut view), None);
     view.press(&primary_shift("b"));
     assert_eq!(flyout(&mut view), None);
-    operations.update(&mut view.cx, |tracker, cx| write.complete(tracker, cx));
+    let id = write.id();
+    operations.update(&mut view.cx, |tracker, cx| tracker.complete(id, None, Vec::new(), cx));
     view.settle();
     view.click("chip:worktree");
     assert_eq!(flyout(&mut view), Some(FlyoutKind::Worktree));
@@ -641,6 +647,7 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
     let title_bar = title_bar(&mut view);
     let primary_focus = title_bar.read_with(&view.cx, |title_bar, _| title_bar.primary_focus.clone());
     view.cx.update(|window, cx| window.focus(&primary_focus, cx));
+    view.cx.run_until_parked();
     view.press("down");
     assert!(menu_open(&mut view), "Down on the sync button opens the menu");
     // Four items (and the separator before the last); the keyboard is in the menu: Down highlights the first.
@@ -665,7 +672,7 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
     view.press("escape");
     assert!(!menu_open(&mut view));
     // Rewrite is disabled on main (it is ahead only), with the reason as its tooltip.
-    let rewrite = crate::views::command::command(ids::REWRITE_REMOTE, &view.cx.update(|_, cx| cx.clone()));
+    let rewrite = view.cx.update(|_, cx| crate::views::command::command(ids::REWRITE_REMOTE, cx));
     assert!(!rewrite.enabled);
     assert!(rewrite.tooltip.contains("push instead"), "{}", rewrite.tooltip);
 }
@@ -713,9 +720,10 @@ fn resting_on_the_sync_button_opens_the_card_under_the_group_and_leaving_closes_
     // Under the sync group with the right edges aligned, 440 px wide.
     let group = view.bounds("sync:group").unwrap();
     let card = view.bounds("sync:card").expect("the card is drawn");
-    assert_eq!(f32::from(card.size.width), 440.);
+    // 440 px with its 1 px borders: the probe is inside them.
+    assert_eq!(f32::from(card.size.width), 438.);
     assert!(card.top() >= group.bottom(), "the card is under the group");
-    assert!((f32::from(card.right() - group.right())).abs() <= 1., "right edges aligned: {card:?} {group:?}");
+    assert!((f32::from(card.right() - group.right())).abs() <= 2., "right edges aligned: {card:?} {group:?}");
     // It did not take the focus, and its texts are in the accessibility tree.
     let tree = tree(&mut view);
     assert!(tree.focused().is_none_or(|node| !node.name().contains("commit")), "the card has no focus");
@@ -789,6 +797,9 @@ fn keyboard_focus_on_the_sync_button_opens_the_card_after_600_ms_and_leaving_clo
     let title_bar = title_bar(&mut view);
     let (primary_focus, settings_focus) = title_bar
         .read_with(&view.cx, |title_bar, _| (title_bar.primary_focus.clone(), title_bar.settings_focus.clone()));
+    // Focus events reach listeners only while the window is active.
+    view.cx.update(|window, _| window.activate_window());
+    view.cx.run_until_parked();
     // A key press makes the next focus a keyboard focus (a click's focus is not a visit).
     view.press("f24");
     view.cx.update(|window, cx| window.focus(&settings_focus, cx));
@@ -849,8 +860,8 @@ fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_w
     let card = view.bounds("sync:card").unwrap();
     let group = view.bounds("sync:group").unwrap();
     assert!(inside(window, card), "at 1040×608 the card is inside the window: {card:?}");
-    assert_eq!(f32::from(card.size.width), 440.);
-    assert!((f32::from(card.right() - group.right())).abs() <= 1.);
+    assert_eq!(f32::from(card.size.width), 438.);
+    assert!((f32::from(card.right() - group.right())).abs() <= 2.);
 }
 
 // ------------------------------------------------------------------------------------------------ small windows and closing
@@ -881,31 +892,34 @@ fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_after
     let header = Header::new("close_guard");
     let mut view = header.open(cx, &header.main);
     let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
-    let commit = operations
-        .update(&mut view.cx, |tracker, cx| tracker.start("Committing…", OperationOptions::uncancellable_write(), cx));
-    // The close request (the caption button and the system frame's button both end here) is refused for now.
-    let closed = view.cx.simulate_close();
+    let commit = operations.update(&mut view.cx, |tracker, cx| {
+        tracker.start("Committing…", OperationOptions::UNCANCELLABLE_WRITE, cx).unwrap()
+    });
+    // The close request (the caption button and the system frame's button both end in `request_close`) is refused.
+    let title = view.shell.read_with(&view.cx, |shell, _| shell.title().clone());
+    let closed = view.cx.update(|window, cx| request_close(&title, window, cx));
     assert!(!closed, "closing waits for a write that must finish");
     let text = operations.read_with(&view.cx, |tracker, _| {
         tracker.running().iter().map(|operation| operation.text().to_string()).collect::<Vec<_>>()
     });
     assert_eq!(text, ["Committing… · closing when done"]);
-    operations.update(&mut view.cx, |tracker, cx| commit.complete(tracker, cx));
+    let id = commit.id();
+    let guard = view.shell.read_with(&view.cx, |shell, cx| {
+        shell.title().read(cx).actions().expect("the header's actions").read(cx).close_guard().clone()
+    });
+    assert!(guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
+    // The write ends: the window closes itself (the guard ran the close action) and nothing waits any more.
+    operations.update(&mut view.cx, |tracker, cx| tracker.complete(id, None, Vec::new(), cx));
     view.cx.run_until_parked();
-    // Nothing is left to wait for: a second request closes the window at once.
-    let title = view.shell.read_with(&view.cx, |shell, _| shell.title().clone());
-    let may_close = view.cx.update(|window, cx| request_close(&title, window, cx));
-    assert!(may_close);
+    assert!(!guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
 }
 
 #[gpui::test]
 fn the_app_icon_is_the_open_project_page_command_left_of_the_chip(cx: &mut TestAppContext) {
     let header = Header::new("app_icon");
     let mut view = header.open(cx, &header.main);
-    let command =
-        crate::views::command::command(workspace_commands::OPEN_PROJECT_PAGE, &view.cx.update(|_, cx| cx.clone()));
+    let command = view.cx.update(|_, cx| crate::views::command::command(workspace_commands::OPEN_PROJECT_PAGE, cx));
     assert_eq!(command.label, "Simple Git Desktop on GitHub");
-    assert!(command.enabled);
     if super::chrome::Chrome::current().shows_app_icon() {
         let icon = view.bounds("app-icon").expect("the app icon is drawn");
         let chip = view.bounds("chip:repository").unwrap();

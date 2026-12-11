@@ -11,7 +11,7 @@
 
 use gpui::{
     Anchor, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _,
-    Styled, Window, anchored, deferred, div, point, prelude::*, px,
+    Styled, Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 use sgd_workspace::commands::repository_commands;
 use sgd_workspace::header::SyncState;
@@ -24,6 +24,17 @@ use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::kit::{ic, icon, probe, tip};
 use crate::palette::Palette;
 use crate::views::command;
+
+actions!(sg_sync_button, [OpenSyncMenu]);
+
+/// Down and Alt+Down on a segment open the menu (the split-button convention). Bound in the segment's own context, which
+/// wins over the window's binding of Down (the lists' next row).
+pub fn bind_keys(cx: &mut gpui::App) {
+    cx.bind_keys([
+        gpui::KeyBinding::new("down", OpenSyncMenu, Some("SgSyncButton")),
+        gpui::KeyBinding::new("alt-down", OpenSyncMenu, Some("SgSyncButton")),
+    ]);
+}
 
 /// What the title bar knows of the sync group when it lays the row out.
 pub(super) struct SyncLayout {
@@ -40,13 +51,6 @@ pub(super) fn sync_layout(state: SyncState, window: &Window) -> SyncLayout {
 }
 
 impl TitleBar {
-    /// Down or Alt+Down on a segment opens the menu.
-    fn opens_menu(event: &gpui::KeyDownEvent) -> bool {
-        let stroke = &event.keystroke;
-        let m = stroke.modifiers;
-        stroke.key == "down" && !m.control && !m.platform && !m.shift && !m.function
-    }
-
     /// The sync split button with its menu and card. `group_right` is the window x of the group's right edge.
     pub(super) fn render_sync(
         &mut self,
@@ -105,58 +109,51 @@ impl TitleBar {
             .flex_row()
             .child(probe("sync:group"))
             .child(
-                // The transparent area the pointer is tracked on, so the card also opens while the segment is disabled.
-                div()
-                    .id("sync-primary-area")
-                    .flex()
-                    .on_hover(move |hovered, _, cx| {
-                        hover_model.update(cx, |card, cx| {
-                            if *hovered {
-                                card.pointer_entered_button(cx);
-                            } else {
-                                card.pointer_exited_button(cx);
+                // The area around the segment (the card also opens while the segment is disabled).
+                div().id("sync-primary-area").flex().child(
+                    div()
+                        .id("sync-primary")
+                        .key_context("SgSyncButton")
+                        .track_focus(&focus_primary)
+                        // The pointer is tracked on the segment itself (it occludes whatever is behind it).
+                        .on_hover(move |hovered, _, cx| {
+                            hover_model.update(cx, |card, cx| {
+                                if *hovered {
+                                    card.pointer_entered_button(cx);
+                                } else {
+                                    card.pointer_exited_button(cx);
+                                }
+                            })
+                        })
+                        .a11y({
+                            let spec = A11y::button(label.clone()).help(summary).disabled(!primary.enabled);
+                            match &primary.gesture {
+                                Some(gesture) => spec.shortcut(gesture.clone()),
+                                None => spec,
                             }
                         })
-                    })
-                    .child(
-                        div()
-                            .id("sync-primary")
-                            .key_context("SgSyncButton")
-                            .track_focus(&focus_primary)
-                            .a11y({
-                                let spec = A11y::button(label.clone()).help(summary).disabled(!primary.enabled);
-                                match &primary.gesture {
-                                    Some(gesture) => spec.shortcut(gesture.clone()),
-                                    None => spec,
-                                }
-                            })
-                            .occlude()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(30.))
-                            .px(px(10.))
-                            .rounded_l(px(6.))
-                            .bg(primary_bg)
-                            .text_color(primary_fg)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when(primary.enabled, |d| d.cursor_pointer().hover(move |s| s.bg(primary_hover)))
-                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                                if Self::opens_menu(event) {
-                                    cx.stop_propagation();
-                                    this.open_sync_menu(window, cx);
-                                }
-                            }))
-                            .on_click(move |_, window, cx| {
-                                click_model.update(cx, |card, cx| card.dismiss(cx));
-                                command::execute(repository_commands::SYNC_PRIMARY, window, cx);
-                            })
-                            .child(probe("sync:primary"))
-                            .child(icon(verb_icon, 15., primary_fg))
-                            .child(label)
-                            .when(!counts.is_empty(), |d| d.child(div().font_weight(FontWeight::NORMAL).child(counts))),
-                    ),
+                        .occlude()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded_l(px(6.))
+                        .bg(primary_bg)
+                        .text_color(primary_fg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(primary.enabled, |d| d.cursor_pointer().hover(move |s| s.bg(primary_hover)))
+                        .on_action(cx.listener(|this, _: &OpenSyncMenu, window, cx| this.open_sync_menu(window, cx)))
+                        .on_click(move |_, window, cx| {
+                            click_model.update(cx, |card, cx| card.dismiss(cx));
+                            command::execute(repository_commands::SYNC_PRIMARY, window, cx);
+                        })
+                        .child(probe("sync:primary"))
+                        .child(icon(verb_icon, 15., primary_fg))
+                        .child(label)
+                        .when(!counts.is_empty(), |d| d.child(div().font_weight(FontWeight::NORMAL).child(counts))),
+                ),
             )
             .child(
                 div()
@@ -183,13 +180,8 @@ impl TitleBar {
                     .bg(menu_bg)
                     .text_color(menu_fg)
                     .when(menu_command.enabled, |d| d.cursor_pointer().hover(move |s| s.bg(menu_hover)))
-                    .tooltip(tip(menu_command.tooltip.clone()))
-                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                        if Self::opens_menu(event) {
-                            cx.stop_propagation();
-                            this.open_sync_menu(window, cx);
-                        }
-                    }))
+                    .when(!menu_open, |d| d.tooltip(tip(menu_command.tooltip.clone())))
+                    .on_action(cx.listener(|this, _: &OpenSyncMenu, window, cx| this.open_sync_menu(window, cx)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if command::command(repository_commands::SHOW_SYNC_MENU, cx).enabled {
                             this.toggle_sync_menu(window, cx);

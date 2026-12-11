@@ -8,7 +8,7 @@
 //! repository, and say why. UI thread.
 //!
 //! Deviations: an entity; each action returns a GPUI `Task` of the C# `Task<bool>`, and a dialog opens in the same
-//! frame as the action. Opening a stash and its files are the stash pane's (see `StashWorkflow`).
+//! frame as the action. Opening a stash and its files are `StashWorkflow`'s.
 
 use std::rc::Rc;
 

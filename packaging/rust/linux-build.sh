@@ -23,5 +23,7 @@ ldd --version | head -n 1
 # Paths in the executable (panic messages) must not name the build machine.
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=/src=/_$(printf '\037')--remap-path-prefix=/root/.cargo=/cargo"
 export CARGO_ENCODED_RUSTFLAGS
+# The same for the C code of the -sys crates (libgit2, tree-sitter), which the cc crate compiles with CFLAGS.
+export CFLAGS="-ffile-prefix-map=/src=/_ -ffile-prefix-map=/root/.cargo=/cargo"
 cargo build --profile dist --locked -p sgd_app
 ls -l target/dist/simple-git-desktop

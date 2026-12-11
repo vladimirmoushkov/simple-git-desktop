@@ -176,9 +176,12 @@ function Publish-RustApp([string] $Rid, [string] $Publish, [string] $Log) {
         $env:SGD_COMMIT = "$commitShort$(if ($dirty) { '.dirty' })"
         $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cargo' }
         $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$root=/_", "--remap-path-prefix=$cargoHome=/cargo") -join [char]0x1f
+        # The C code built by the -sys crates (libgit2, tree-sitter) puts __FILE__ into assertion messages: the same
+        # rewrite for the C compiler, which the cc crate reads from CFLAGS.
+        $env:CFLAGS = if ($IsWindows) { "/d1trimfile:$cargoHome\ /d1trimfile:$root\" } else { "-ffile-prefix-map=$cargoHome=/cargo -ffile-prefix-map=$root=/_" }
         Push-Location $root
         try { Invoke-Native 'cargo' @('build', '--profile', 'dist', '--locked', '-p', 'sgd_app') $Log }
-        finally { Pop-Location; Remove-Item Env:SGD_COMMIT, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue }
+        finally { Pop-Location; Remove-Item Env:SGD_COMMIT, Env:CARGO_ENCODED_RUSTFLAGS, Env:CFLAGS -ErrorAction SilentlyContinue }
         $source = Join-Path $root "target/dist/simple-git-desktop$suffix"
     }
     if (-not (Test-Path -LiteralPath $source)) { throw "[$Rid] the executable $source is missing" }

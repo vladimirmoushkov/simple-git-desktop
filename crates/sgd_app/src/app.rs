@@ -12,15 +12,16 @@ use gpui::{
     WindowOptions, font, px, size,
 };
 use gpui_platform::application;
-use sgd_workspace::platform::{CoreGitDiscovery, OsInfo};
-use sgd_workspace::settings::{SettingsLocation, SettingsStore};
-use sgd_workspace::shell::{ShellOptions, ShellViewModel};
+use sgd_workspace::platform::{OsInfo, PackagedApp, ToolDiscovery};
+use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
+use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
 use sgd_workspace::workflow::StartupRead;
 use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
 
 use crate::assets::{self, Assets};
+use crate::dialogs::DialogPlatform;
 use crate::palette::Palette;
-use crate::platform::PlatformFileWatcher;
+use crate::platform::{UreqFetcher, create_platform_services};
 use crate::workspace::Workspace;
 
 /// Fonts and sizes for Zed's `ui` components (their typography asks the theme for them); the shell itself does not
@@ -118,6 +119,8 @@ pub fn run() {
         crate::text_input::bind_keys(cx);
         crate::selector::bind_keys(cx);
         crate::workspace::bind_keys(cx);
+        crate::controls::bind_keys(cx);
+        crate::dialogs::bind_keys(cx);
 
         let (width, height) = window_size();
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
@@ -138,15 +141,30 @@ pub fn run() {
                     window.refresh();
                 })
                 .detach();
+            // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
+            // system's Git discovery), then the shell with the watcher and the Git discovery they carry.
+            let services = create_platform_services(settings.current().theme, None, cx);
+            cx.set_global(DialogPlatform { files: services.files.clone() });
             let shell = cx.new(|cx| {
                 let mut shell = ShellViewModel::new(
                     ShellOptions {
-                        discovery: Arc::new(CoreGitDiscovery),
-                        watcher: Some(Arc::new(PlatformFileWatcher)),
+                        discovery: services.git.clone(),
+                        watcher: services.watcher.clone(),
                         settings,
                         comparisons: None,
                         os: OsInfo::current(),
                         clock: Arc::new(sgd_workspace::threading::SystemClock),
+                    },
+                    cx,
+                );
+                // The settings feature (its commands and dialogs, the update check, the header's actions) before
+                // `start`, which opens the repository.
+                shell.attach_settings(
+                    SettingsOptions {
+                        platform: services.clone(),
+                        discovery: Arc::new(ToolDiscovery::current()),
+                        running: ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+                        packaged: PackagedApp::is_packaged(),
                     },
                     cx,
                 );
@@ -155,6 +173,13 @@ pub fn run() {
                 }
                 shell
             });
+            // The update check is the app's only network access besides Git: only this start hands it the HTTP
+            // client (never the bench, the tests or the renders).
+            if !sgd_trace::enabled()
+                && let Some(updates) = shell.read(cx).updates().cloned()
+            {
+                updates.update(cx, |updates, cx| updates.enable(Arc::new(UreqFetcher), cx));
+            }
             let workspace = cx.new(|cx| Workspace::new(shell, repository, window, cx));
             sgd_workspace::latency::set_main_window(window);
             crate::bench::start(&workspace, window, cx);

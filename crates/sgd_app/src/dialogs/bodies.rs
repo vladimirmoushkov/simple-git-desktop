@@ -1,0 +1,85 @@
+//! Which body a dialog gets. C#: the `DataTemplate`s of `DialogHost.axaml` and `DialogViews.Register`. A dialog the
+//! table does not know has no body (the host still draws its title, status and buttons).
+
+use gpui::{AppContext as _, Context};
+use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, MessageDialog};
+use sgd_workspace::header::{
+    CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
+    PublishDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
+};
+use sgd_workspace::workflow::{
+    CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog,
+};
+
+use super::cherry_pick_view::CherryPickView;
+use super::commit_editor_view::CommitEditorView;
+use super::form_view::form_body;
+use super::host::{DialogBody, DialogHost};
+use super::squash_view::SquashView;
+use super::standard_views::{FnBody, confirmation, message_body, undo_commit};
+use crate::palette::Palette;
+
+/// Builds the view of `dialog`'s body (`None` when the dialog type has no view yet).
+pub fn build_body(dialog: &AnyDialog, _window: &mut gpui::Window, cx: &mut Context<DialogHost>) -> Option<DialogBody> {
+    macro_rules! forms {
+        ($($ty:ty),* $(,)?) => {$(
+            if let Some(model) = dialog.downcast::<$ty>() {
+                return Some(form_body(model, cx));
+            }
+        )*};
+    }
+    forms!(
+        CloneDialog,
+        NewWorktreeDialog,
+        MoveWorktreeDialog,
+        LockWorktreeDialog,
+        NewBranchDialog,
+        PublishDialog,
+        RewriteRemoteDialog,
+        StashDialog,
+    );
+    macro_rules! confirmations {
+        ($($ty:ty),* $(,)?) => {$(
+            if let Some(model) = dialog.downcast::<$ty>() {
+                let (message, target) = {
+                    let model = model.read(cx);
+                    (model.message.clone(), model.target.clone())
+                };
+                let view = cx.new(|cx| {
+                    FnBody::new(
+                        &model,
+                        move |_, cx| confirmation(message.clone(), target.clone(), Palette::get(cx)),
+                        cx,
+                    )
+                });
+                return Some(DialogBody::plain(view));
+            }
+        )*};
+    }
+    confirmations!(ConfirmationDialog, DeleteWorktreeDialog, SwitchWithChangesDialog);
+    if let Some(model) = dialog.downcast::<MessageDialog>() {
+        let reader = model.clone();
+        let view = cx.new(|cx| FnBody::new(&model, move |window, cx| message_body(&reader, window, cx), cx));
+        return Some(DialogBody::plain(view));
+    }
+    if let Some(model) = dialog.downcast::<UndoCommitDialog>() {
+        let reader = model.clone();
+        let view = cx.new(|cx| {
+            FnBody::new(&model, move |_, cx| undo_commit(reader.read(cx), Palette::get(cx)), cx)
+        });
+        return Some(DialogBody::plain(view));
+    }
+    if let Some(model) = dialog.downcast::<CommitEditorDialog>() {
+        let view = cx.new(|cx| CommitEditorView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &CommitEditorView, cx| view.first_focus(cx)));
+    }
+    if let Some(model) = dialog.downcast::<SquashDialog>() {
+        let view = cx.new(|cx| SquashView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &SquashView, cx| view.first_focus(cx)));
+    }
+    if let Some(model) = dialog.downcast::<CherryPickDialog>() {
+        let view = cx.new(|cx| CherryPickView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &CherryPickView, _| view.first_focus()));
+    }
+    None
+}

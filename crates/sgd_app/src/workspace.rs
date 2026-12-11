@@ -27,6 +27,7 @@ use sgd_workspace::workflow::{
 };
 
 use crate::comparison::ComparisonPane;
+use crate::dialogs::DialogHost;
 use crate::kit::UiBounds;
 use crate::palette::Palette;
 use crate::selector::{SelItem, Selector, SelectorEvent};
@@ -136,6 +137,8 @@ pub struct Workspace {
     pub(crate) commits_scroll: UniformListScrollHandle,
     pub(crate) files_scroll: UniformListScrollHandle,
     pub(crate) focus: FocusHandle,
+    /// The dialog over the window (nothing drawn while no dialog is open).
+    pub(crate) dialog_host: Entity<DialogHost>,
 
     /// An F5 runs (between `RefreshStarted` and `Refreshed`).
     refresh_pending: bool,
@@ -242,6 +245,10 @@ impl Workspace {
         subscriptions.push(activation);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let dialog_host = {
+            let service = shell.read(cx).dialogs().clone();
+            cx.new(|cx| DialogHost::new(service, window, cx))
+        };
         cx.set_global(UiBounds::default());
         let this = Workspace {
             shell: shell.clone(),
@@ -263,6 +270,7 @@ impl Workspace {
             commits_scroll: UniformListScrollHandle::new(),
             files_scroll: UniformListScrollHandle::new(),
             focus,
+            dialog_host,
             refresh_pending: false,
             open_failed: false,
             milestones: Milestones::default(),
@@ -642,7 +650,15 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------------------------
     // Keys
 
+    /// A dialog is open: the lists and shortcuts behind it are out of reach (C#: `KeyboardShortcuts` is suspended).
+    fn dialog_open(&self, cx: &App) -> bool {
+        self.shell.read(cx).dialogs().read(cx).is_open()
+    }
+
     fn on_next_row(&mut self, _: &SelectNextRow, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open(cx) {
+            return;
+        }
         match self.tab(cx) {
             Tab::Changes => self.move_change_selection(1, cx),
             Tab::History => self.move_history_selection(1, cx),
@@ -650,6 +666,9 @@ impl Workspace {
     }
 
     fn on_prev_row(&mut self, _: &SelectPrevRow, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open(cx) {
+            return;
+        }
         match self.tab(cx) {
             Tab::Changes => self.move_change_selection(-1, cx),
             Tab::History => self.move_history_selection(-1, cx),
@@ -658,6 +677,9 @@ impl Workspace {
 
     /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`).
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open(cx) {
+            return;
+        }
         let commands = self.commands.clone();
         if CommandRegistry::dispatch_keystroke(&commands, &event.keystroke, window, cx) {
             cx.stop_propagation();
@@ -839,6 +861,7 @@ impl Render for Workspace {
             .child(self.render_chrome(window, cx))
             .child(self.render_body(window, cx))
             .child(self.render_app_icon(&palette))
+            .child(self.dialog_host.clone())
             .child(self.frame_marker(cx))
     }
 }

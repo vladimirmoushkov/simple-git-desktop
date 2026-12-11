@@ -4,6 +4,8 @@ pub mod app;
 pub mod assets;
 pub mod bench;
 pub mod comparison;
+pub mod controls;
+pub mod dialogs;
 pub mod items;
 pub mod kit;
 pub mod palette;

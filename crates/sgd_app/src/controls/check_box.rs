@@ -1,0 +1,144 @@
+//! A check box. C#: the Fluent `CheckBox` with the app's palette and `MinHeight` 24: a 20 px box with a 4 px radius,
+//! the accent fill and a white tick when checked, 8 px to its content, Space toggles.
+
+use gpui::{
+    AnyElement, App, ElementId, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Toggled, Window, actions, div, prelude::*, px,
+};
+
+use crate::kit::{ic, icon};
+use crate::palette::Palette;
+
+actions!(sg_check, [Toggle]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new("space", Toggle, Some("SgCheck"))]);
+}
+
+type ToggleHandler = Box<dyn Fn(bool, &mut Window, &mut App) + 'static>;
+
+#[derive(IntoElement)]
+pub struct CheckBox {
+    id: ElementId,
+    label: SharedString,
+    content: Option<AnyElement>,
+    checked: bool,
+    enabled: bool,
+    focus: Option<FocusHandle>,
+    top_aligned: bool,
+    on_toggle: Option<ToggleHandler>,
+}
+
+impl CheckBox {
+    /// `label` is the text and the accessible name.
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            content: None,
+            checked,
+            enabled: true,
+            focus: None,
+            top_aligned: false,
+            on_toggle: None,
+        }
+    }
+
+    /// Other content than the plain label, beside the box (a name with a muted line under it); the box stays at the
+    /// top (`CheckBox.option`).
+    pub fn content(mut self, content: impl IntoElement) -> Self {
+        self.content = Some(content.into_any_element());
+        self.top_aligned = true;
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    /// Called with the new state when the box is clicked or Space is pressed.
+    pub fn on_toggle(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_toggle = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for CheckBox {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let enabled = self.enabled;
+        let checked = self.checked;
+        let focus = self.focus.map(|focus| focus.tab_stop(enabled));
+        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
+        let (box_bg, box_border, tick) = match (checked, enabled) {
+            (true, true) => (palette.accent, palette.accent, palette.accent_text),
+            (true, false) => (palette.text_disabled, palette.text_disabled, palette.panel_bg),
+            (false, true) => (palette.field_bg, palette.line_strong, palette.accent_text),
+            (false, false) => (palette.panel_alt_bg, palette.line, palette.panel_bg),
+        };
+        let text_color = if enabled { palette.text } else { palette.text_disabled };
+        let handler: Option<std::rc::Rc<ToggleHandler>> = self.on_toggle.map(std::rc::Rc::new);
+        let mut row = div()
+            .id(self.id)
+            .key_context("SgCheck")
+            .role(Role::CheckBox)
+            .aria_label(self.label.clone())
+            .aria_toggled(if checked { Toggled::True } else { Toggled::False })
+            .relative()
+            .flex()
+            .flex_row()
+            .gap(px(8.))
+            .min_h(px(24.))
+            .when(self.top_aligned, |d| d.items_start())
+            .when(!self.top_aligned, |d| d.items_center())
+            .text_size(px(13.))
+            .text_color(text_color)
+            .when(enabled, |d| d.cursor_pointer());
+        if let Some(focus) = &focus {
+            row = row.track_focus(focus);
+        }
+        if enabled && let Some(handler) = handler {
+            let on_click = handler.clone();
+            row = row.on_click(move |_, window, cx| on_click(!checked, window, cx));
+            row = row.on_action(move |_: &Toggle, window, cx| handler(!checked, window, cx));
+        }
+        row.child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .size(px(20.))
+                .when(self.top_aligned, |d| d.mt(px(2.)))
+                .rounded(px(4.))
+                .bg(box_bg)
+                .border_1()
+                .border_color(box_border)
+                .when(checked, |d| d.child(icon(ic::CHECK, 14., tick)))
+                .when(ring, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(-3.))
+                            .left(px(-3.))
+                            .right(px(-3.))
+                            .bottom(px(-3.))
+                            .rounded(px(7.))
+                            .border(px(1.5))
+                            .border_color(palette.focus_ring),
+                    )
+                }),
+        )
+        .child(match self.content {
+            Some(content) => div().flex_1().min_w(px(0.)).child(content).into_any_element(),
+            None => div().flex_1().min_w(px(0.)).child(self.label).into_any_element(),
+        })
+    }
+}

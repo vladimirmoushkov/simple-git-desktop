@@ -15,3 +15,8 @@ closes it. `docs/RUST.md` has the porting rules.
 | `header` test `cancelling_a_fetch_mid_transfer` failed once on its 15 s timing assertion during a long run on a loaded machine and passed alone. Watch it on CI. | `crates/sgd_workspace/tests/header.rs` | tests |
 | On the private desktop under load, the first diff sometimes still shows "Reading changes…" more than 8 s after start (the split's baseline build too); start to usable varied 1.8–6.5 s then. Measure on a quiet machine before calling it a bug. | start-up read, `comparison` | lead (bench) |
 | A click made before the repository finishes opening is dropped silently (the commands need an open workspace); check what the C# app does. | `workspace.rs`, commands | keyboard and focus (E) |
+| The drawn diff has no text selection, Copy, Select all or context menu (C#: `DiffView.CopySelectionAsync`, `SelectAll`, the pane's `ContextFlyout`). | `crates/sgd_app/src/comparison/view.rs` | diff (speed-critical; the owner of `view.rs`) |
+| Shift+Up and Shift+Down do not extend History's selection: `HistoryTab::extend_selection` exists, the window has no binding for it. | `crates/sgd_app/src/workspace.rs` (Keys) | keyboard and focus (E) |
+| A context menu opens with the mouse only (C#: also the menu key and Shift+F10). | `controls/menu.rs` callers in `views/history`, `comparison` | keyboard and focus (E) |
+| The header's file name and folder shrink together by their widths, not "the widest first" (`ShrinkPanel`). | `comparison/mod.rs` | accepted deviation |
+| `capture.cs` cannot render at 150 % scaling (the private desktop is 100 %); the 150 % renders of the C# are not matched. | `tools/gpui/capture.cs` | tools |

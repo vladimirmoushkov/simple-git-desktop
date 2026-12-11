@@ -182,13 +182,13 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Stash | `views/stash/` (`stash_row.rs`, `stash_pane.rs`) | `Sidebar.axaml` (`StashRow`), `StashView.axaml` |
 | Submodules | `views/submodules/` (`submodules_row.rs`, `submodules_pane.rs`, `detail.rs`) | `Sidebar.axaml` (`SubmodulesRow`), `SubmodulesView.axaml`, `SubmoduleDetailView.axaml` |
 | Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
-| History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`) | `HistoryView.axaml` |
-| Comparison | `comparison/` (unchanged) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
+| History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`, `state.rs`) | `HistoryView.axaml`, `Controls/EmptyState.axaml` |
+| Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu; `view.rs`: the drawn diff) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
 | Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
 | Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
 | Shared row pieces | `views/rows.rs` | the `StatusKind` brushes, `ViewState` overlay |
 | Command binding, bounds probes, test harness | `views/command.rs`, `views/probe.rs`, `views/test_support.rs` | `Input/CommandBinder.cs`, the self-checks' lookups |
-| Dialogs, controls, text box, drawing helpers | `dialogs/`, `controls/`, `text_input.rs`, `kit.rs` (unchanged) | `Views/Dialogs`, `Theme/Controls.axaml` |
+| Dialogs, controls, text box, drawing helpers | `dialogs/`, `controls/` (`menu.rs`: `CommandMenu`, the context and More menus: items are commands, so label, gesture, icon, enabled state and help come from the registry; opens at the pointer or under a button; Up, Down, Home, End, Enter, Esc; focus returns to the opener), `text_input.rs`, `kit.rs` | `Views/Dialogs`, `Theme/Controls.axaml`, `MenuFlyout` with `CommandBinder` |
 
 ### Entities and components
 

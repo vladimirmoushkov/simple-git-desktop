@@ -1,8 +1,7 @@
 //! Progress, phase-aware cancellation and repository consistency after cancelled transfers, and the process runner's
 //! input, per-instance environment and process-tree handling. Port of the transfer tests of `OperationTests.cs` (the rest of that file is `operations.rs`); the
-//! progress-line parsing cases are unit tests in `src/progress.rs`. `Remote_rewrite_keeps_its_lease...` belongs to the
-//! revisions port (`RewriteRemoteAsync` is in `Revisions.cs`), and `Local_writes_run_to_completion...` runs here through
-//! a cherry-pick, because switching branches is not part of this crate section.
+//! progress-line parsing cases are unit tests in `src/progress.rs`. `Local_writes_run_to_completion...` runs here
+//! through a cherry-pick, because switching branches is not part of this crate section.
 
 mod common;
 
@@ -204,6 +203,68 @@ fn cancelling_a_push_while_writing_leaves_both_repositories_unchanged_and_usable
     common::run(&local, &["config", "--unset", "remote.origin.receivepack"]);
     git.push(&location, "main", None, None).unwrap();
     assert_eq!(tip, common::run(&bare, &["rev-parse", "main"]).trim());
+}
+
+/// C#: `Remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing`: a stale lease is refused, and a fresh one
+/// cancelled while objects are written changes nothing and stays usable.
+#[test]
+fn remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing() {
+    let sandbox = Sandbox::new("remote_rewrite_keeps_its_lease_and_can_be_cancelled_while_writing");
+    let bare = sandbox.path(&["remote.git"]);
+    common::run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", bare.to_str().unwrap()]);
+    let local = sandbox.init("local");
+    sandbox.write(&local, "a.txt", "a\n");
+    sandbox.commit(&local, "base");
+    sandbox.write(&local, "b.txt", "published\n");
+    sandbox.commit(&local, "published");
+    common::run(&local, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    common::run(&local, &["push", "--quiet", "-u", "origin", "main"]);
+    // Rewrite the published commit locally (one behind, one ahead) with a large replacement.
+    common::run(&local, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    write_random(&sandbox, &local, 10, 1_000_000);
+    let rewritten = sandbox.commit(&local, "rewritten");
+
+    let git = common::git();
+    let location = git.open(&local).unwrap();
+
+    // A stale lease: the remote moves after the rewrite was prepared.
+    let stale = git.prepare_remote_rewrite(&location, "main", &rewritten, &Cancel::new()).unwrap();
+    let other = sandbox.path(&["other"]);
+    common::run(&sandbox.root, &["clone", "--quiet", bare.to_str().unwrap(), other.to_str().unwrap()]);
+    sandbox.write(&other, "c.txt", "someone else\n");
+    sandbox.commit(&other, "someone else");
+    common::run(&other, &["push", "--quiet", "origin", "main"]);
+    let advanced = common::run(&bare, &["rev-parse", "main"]).trim().to_string();
+    assert!(git.rewrite_remote(&location, &stale, None, &Cancel::new(), None).is_err());
+    assert_eq!(advanced, common::run(&bare, &["rev-parse", "main"]).trim());
+
+    // A fresh lease, cancelled while objects are written: nothing changes and the lease stays usable.
+    git.fetch(&location, &Cancel::new(), None).unwrap();
+    let lease = git.prepare_remote_rewrite(&location, "main", &rewritten, &Cancel::new()).unwrap();
+    common::run(&local, &["config", "remote.origin.receivepack", &throttle("git-receive-pack", true)]);
+    let remote_before = common::run(&bare, &["for-each-ref"]);
+    let local_before = common::run(&local, &["for-each-ref"]);
+    let cancel = Cancel::new();
+    let recorder = Recorder::new();
+    let sink = |report: Progress| {
+        if report.phase == "Writing objects" && report.can_cancel && report.percent.is_some_and(|p| p > 0 && p < 50) {
+            cancel.cancel();
+        }
+        recorder.reports.lock().unwrap().push(report);
+    };
+    let outcome = git.rewrite_remote(&location, &lease, Some(&sink), &cancel, None);
+    assert!(outcome.as_ref().err().is_some_and(is_cancelled), "{outcome:?}; progress: {}", recorder.describe());
+    assert_eq!(remote_before, common::run(&bare, &["for-each-ref"]));
+    assert_eq!(local_before, common::run(&local, &["for-each-ref"]));
+    assert_consistent(&bare);
+    assert_consistent(&local.join(".git"));
+
+    common::run(&local, &["config", "--unset", "remote.origin.receivepack"]);
+    let progress = Recorder::new();
+    let report = |value: Progress| progress.reports.lock().unwrap().push(value);
+    git.rewrite_remote(&location, &lease, Some(&report), &Cancel::new(), None).unwrap();
+    assert_eq!(rewritten, common::run(&bare, &["rev-parse", "main"]).trim());
+    assert!(progress.all().iter().any(|report| report.phase == "Writing objects"));
 }
 
 /// The whole tree dies on a cancellation: Git, the shell it starts for `uploadpack` and the throttle program. The

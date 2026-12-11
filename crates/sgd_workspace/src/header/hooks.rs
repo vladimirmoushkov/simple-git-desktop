@@ -1,16 +1,17 @@
-//! The seams to the settings feature (`SettingsFeature`, which another task ports): what `HeaderActions` asks of it.
+//! The seams to the settings feature (`SettingsFeature`): what `HeaderActions` asks of it.
 //!
 //! C#: `HeaderActions` holds the `SettingsFeature` and calls `SpeedUp.AfterAddedAsync`, `ForgetRepository`,
 //! `AuthenticationFor`, and the title bar's `AuthenticationChoice` slot (`IAuthenticationChoice`). The Rust header
-//! owns what it can do from the settings file itself (the saved authentication per remote, the remembered speed-up
-//! answer, the registry entries); everything else is a method here with a default that does nothing, so the header
-//! works before the settings feature exists. The settings port implements `HeaderHooks` and hands it to
-//! `ShellViewModel::attach_header_actions`.
+//! owns what it can do from the settings file itself (the saved authentication per remote through
+//! `RemoteAuthenticationStore`, the remembered speed-up answer, the registry entries); everything else is a method
+//! here with a default that does nothing, so the header works without a settings feature. `SettingsFeature`
+//! implements `HeaderHooks`; `ShellViewModel::attach_settings` hands it to `attach_header_actions`.
 
 use gpui::App;
 use sgd_core::{GitAuthentication, GitAuthenticationKind};
 
 use crate::dialogs::{FieldId, Form, FormField};
+use crate::settings::RecentRepository;
 use crate::workflow::WorkspaceSession;
 
 /// The authentication choice inside the clone dialog (Git defaults, Git Credential Manager, OpenSSH key or agent,
@@ -24,6 +25,9 @@ pub trait AuthenticationChoice {
 
     /// The URL changed (the fields may follow it).
     fn url_changed(&mut self, _url: &str, _form: &mut Form) {}
+
+    /// One of the choice's own fields changed (the mode: the fields it needs show). The URL is `url_changed`.
+    fn field_changed(&mut self, _field: FieldId, _form: &mut Form) {}
 
     /// The chosen authentication; `None` for Git's defaults.
     fn authentication(&self, form: &Form) -> Option<GitAuthentication>;
@@ -57,6 +61,12 @@ pub trait HeaderHooks {
 
     /// Opens "Add remote…" (`settings.configureRemote`); false when there is no such command or it did not run.
     fn configure_remote(&self, _cx: &mut App) -> bool {
+        false
+    }
+
+    /// Opens Repository settings for a registered repository (the repository flyout's row action), or for the open
+    /// one when `entry` is `None`. False when it did not open.
+    fn open_repository_settings(&self, _entry: Option<RecentRepository>, _cx: &mut App) -> bool {
         false
     }
 

@@ -44,6 +44,7 @@ use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
+use crate::threading::SystemClock;
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
 pub const BLOCKED_BY_WRITE: &str = "Wait for the running Git operation to finish.";
@@ -220,6 +221,7 @@ impl HeaderGates {
             ids::REMOVE_REPOSITORY => {
                 !self.is_writing(cx) && (matches!(row, Some(RowTarget::Repository(_))) || self.has_session(cx))
             }
+            ids::REPOSITORY_SETTINGS => matches!(row, Some(RowTarget::Repository(item)) if !item.is_missing),
             ids::FETCH => self.ready(cx) && sync.can_fetch(),
             ids::PULL => self.ready(cx) && sync.can_pull(),
             ids::PUSH => self.ready(cx) && sync.can_push(),
@@ -369,6 +371,9 @@ impl HeaderActions {
             (ids::MOVE_WORKTREE, RowTarget::Worktree(item)) => self.move_worktree(Some(item), cx),
             (ids::DELETE_WORKTREE, RowTarget::Worktree(item)) => self.delete_worktree(Some(item), cx),
             (ids::REMOVE_REPOSITORY, RowTarget::Repository(item)) => self.remove_repository(Some(item), cx),
+            (ids::REPOSITORY_SETTINGS, RowTarget::Repository(item)) => {
+                self.hooks.open_repository_settings(Some(item.entry.clone()), cx);
+            }
             _ => return false,
         }
         true
@@ -613,7 +618,7 @@ impl HeaderActions {
         work: impl FnOnce(&dyn Fn(Progress), &Cancel) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         let cancel = handle.cancel().clone();
-        let progress = GitOperationProgress::new(handle, subject, transfer, may_prompt, None);
+        let progress = GitOperationProgress::new(&SystemClock, handle, subject, transfer, may_prompt, None);
         work(&|value| progress.report(value), &cancel)
     }
 }

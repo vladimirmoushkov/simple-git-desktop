@@ -340,3 +340,159 @@ fn repository_data_is_forgotten_with_the_registration() {
     assert_eq!(CommitIdentities::choice_for(&settings, &other), RepositoryIdentityChoice::AppDefault);
     assert!(RemoteAuthenticationStore::get(&settings, &other, "origin").is_some());
 }
+
+// ---------------------------------------------------------------------------------------------- the clone dialog's choice
+
+mod choice {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::dialogs::{FieldId, FieldKind, Form};
+    use crate::header::AuthenticationChoice;
+    use crate::platform::ToolDiscovery;
+
+    struct Rig {
+        choice: SettingsAuthenticationChoice,
+        form: Form,
+        mode: FieldId,
+        client: FieldId,
+        key: FieldId,
+    }
+
+    impl Rig {
+        fn new(probe: FakeProbe) -> Self {
+            let discovery = Arc::new(ToolDiscovery::new(Arc::new(probe)));
+            let mut choice = SettingsAuthenticationChoice::new(discovery, None);
+            let mut form = Form::new();
+            let ids: Vec<FieldId> = choice.fields().into_iter().map(|field| form.add(field)).collect();
+            choice.attach(ids.clone());
+            Self { choice, form, mode: ids[0], client: ids[1], key: ids[2] }
+        }
+
+        /// The user picks a mode (the clone dialog tells the choice, as `FormModel::field_changed`).
+        fn pick(&mut self, kind: GitAuthenticationKind) {
+            self.form.select(self.mode, Some(&kind.to_number().to_string()));
+            self.choice.field_changed(self.mode, &mut self.form);
+        }
+
+        fn type_into(&mut self, field: FieldId, text: &str) {
+            self.form.set_text(field, text);
+            self.choice.field_changed(field, &mut self.form);
+        }
+
+        fn visible(&self) -> (bool, bool) {
+            (self.form.field(self.client).visible, self.form.field(self.key).visible)
+        }
+
+        fn problem(&self, url: &str) -> Option<String> {
+            self.choice.check(url, &self.form)()
+        }
+
+        fn modes(&self) -> usize {
+            match self.form.field(self.mode).kind() {
+                FieldKind::Choice(choice) => choice.items().len(),
+                _ => 0,
+            }
+        }
+    }
+
+    const REMOTE_SSH: &str = "git@git.example.com:team/project.git";
+    const REMOTE_HTTPS: &str = "https://git.example.com/team/project.git";
+
+    #[test]
+    fn the_modes_follow_the_os_and_git_defaults_is_no_authentication() {
+        let windows = Rig::new(windows());
+        let labels: Vec<String> = windows.choice.fields().iter().map(|field| field.label().to_string()).collect();
+        assert_eq!(labels, ["Authentication", "SSH client", "Private key file"]);
+        assert_eq!(
+            windows.form.selected(windows.mode).map(|item| item.label.to_string()).as_deref(),
+            Some("Git defaults")
+        );
+        assert_eq!(windows.choice.authentication(&windows.form), None);
+        assert_eq!(windows.visible(), (false, false));
+        assert_eq!(windows.modes(), 5);
+        assert_eq!(Rig::new(linux()).modes(), 4);
+    }
+
+    #[test]
+    fn a_mode_shows_the_fields_it_uses() {
+        let mut rig = Rig::new(windows());
+        rig.pick(GitAuthenticationKind::OpenSshKey);
+        assert_eq!(rig.visible(), (true, true));
+        // The key is needed: the dialog cannot be accepted without it.
+        assert!(!rig.form.all_valid());
+        rig.type_into(rig.key, WIN_KEY);
+        assert!(rig.form.all_valid());
+        rig.pick(GitAuthenticationKind::OpenSshAgent);
+        assert_eq!(rig.visible(), (true, false));
+        rig.pick(GitAuthenticationKind::Pageant);
+        assert_eq!(rig.visible(), (true, false));
+        rig.pick(GitAuthenticationKind::HttpsGcm);
+        assert_eq!(rig.visible(), (false, false));
+        rig.pick(GitAuthenticationKind::GitDefaults);
+        assert_eq!(rig.visible(), (false, false));
+        assert_eq!(rig.choice.authentication(&rig.form), None);
+    }
+
+    #[test]
+    fn the_value_keeps_only_what_the_mode_uses_and_a_new_mode_clears_the_client() {
+        use sgd_core::GitAuthenticationKind as Core;
+        let mut rig = Rig::new(windows());
+        rig.pick(GitAuthenticationKind::OpenSshKey);
+        rig.type_into(rig.client, WIN_SSH);
+        rig.type_into(rig.key, WIN_KEY);
+        let key = rig.choice.authentication(&rig.form).unwrap();
+        assert_eq!(
+            (key.kind, key.client_path.as_deref(), key.key_path.as_deref()),
+            (Core::OpenSshKey, Some(WIN_SSH), Some(WIN_KEY))
+        );
+
+        // Plink and OpenSSH clients are not interchangeable (R32): a mode change empties the client field.
+        rig.pick(GitAuthenticationKind::Pageant);
+        assert_eq!(rig.form.text(rig.client), "");
+        rig.type_into(rig.client, PLINK);
+        let pageant = rig.choice.authentication(&rig.form).unwrap();
+        assert_eq!(
+            (pageant.kind, pageant.client_path.as_deref(), pageant.key_path),
+            (Core::Pageant, Some(PLINK), None)
+        );
+
+        rig.pick(GitAuthenticationKind::HttpsGcm);
+        let gcm = rig.choice.authentication(&rig.form).unwrap();
+        assert_eq!((gcm.kind, gcm.client_path, gcm.key_path), (Core::HttpsGcm, None, None));
+    }
+
+    #[test]
+    fn the_check_refuses_a_mode_that_does_not_fit_the_url_or_names_a_missing_file() {
+        let mut rig = Rig::new(windows());
+        assert_eq!(rig.problem(REMOTE_HTTPS), None);
+
+        rig.pick(GitAuthenticationKind::HttpsGcm);
+        assert_eq!(rig.problem(REMOTE_HTTPS), None);
+        assert_eq!(rig.problem(REMOTE_SSH).as_deref(), Some("Choose an HTTPS URL for Git Credential Manager."));
+
+        rig.pick(GitAuthenticationKind::OpenSshKey);
+        rig.type_into(rig.client, WIN_SSH);
+        rig.type_into(rig.key, WIN_KEY);
+        assert_eq!(rig.problem(REMOTE_SSH), None);
+        assert_eq!(rig.problem(REMOTE_HTTPS).as_deref(), Some("Choose an SSH URL for this authentication method."));
+        rig.type_into(rig.key, r"C:\Users\alex\.ssh\missing");
+        assert_eq!(rig.problem(REMOTE_SSH).as_deref(), Some("Choose an existing private key file."));
+        rig.type_into(rig.client, r"C:\tools\not-there.exe");
+        assert_eq!(rig.problem(REMOTE_SSH).as_deref(), Some("Choose an installed SSH client executable."));
+    }
+
+    #[test]
+    fn an_empty_client_is_found_by_the_check_and_used_by_the_clone() {
+        let mut rig = Rig::new(linux());
+        rig.pick(GitAuthenticationKind::OpenSshAgent);
+        assert_eq!(rig.form.text(rig.client), "");
+        // Nothing found yet: the value is as typed.
+        assert_eq!(rig.choice.authentication(&rig.form).unwrap().client_path.as_deref(), Some(""));
+        assert_eq!(rig.problem(REMOTE_SSH), None);
+        assert_eq!(rig.choice.authentication(&rig.form).unwrap().client_path.as_deref(), Some("/usr/bin/ssh"));
+        // Typing a client forgets the one found.
+        rig.type_into(rig.client, "/usr/bin/ssh");
+        assert_eq!(rig.choice.authentication(&rig.form).unwrap().client_path.as_deref(), Some("/usr/bin/ssh"));
+    }
+}

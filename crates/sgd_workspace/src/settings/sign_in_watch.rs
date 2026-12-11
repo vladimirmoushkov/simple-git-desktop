@@ -20,7 +20,7 @@ use crate::threading::{Clock, TimerHandle};
 pub type Mirror = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct SignInWatch {
-    _timer: Option<TimerHandle>,
+    timer: Option<TimerHandle>,
 }
 
 impl SignInWatch {
@@ -30,7 +30,7 @@ impl SignInWatch {
     /// `mirror` also receives the text (a dialog that shows the operation's progress).
     pub fn start(handle: &OperationHandle, clock: &dyn Clock, may_prompt: bool, mirror: Option<Mirror>) -> SignInWatch {
         if !may_prompt {
-            return SignInWatch { _timer: None };
+            return SignInWatch { timer: None };
         }
         let handle = handle.clone();
         let timer = clock.timer(
@@ -45,7 +45,14 @@ impl SignInWatch {
                 }
             }),
         );
-        SignInWatch { _timer: Some(timer) }
+        SignInWatch { timer: Some(timer) }
+    }
+
+    /// Stops the hint now (the transfer started), without waiting for the drop. C#: `Dispose`.
+    pub fn stop(&self) {
+        if let Some(timer) = &self.timer {
+            timer.cancel();
+        }
     }
 }
 

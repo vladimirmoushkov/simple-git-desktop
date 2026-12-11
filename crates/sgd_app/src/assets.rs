@@ -8,6 +8,13 @@ use gpui::{App, AssetSource, SharedString};
 pub struct Assets;
 
 static FILES: &[(&str, &[u8])] = &[
+    ("icons/monitor.svg", include_bytes!("../assets/icons/monitor.svg")),
+    ("icons/sun.svg", include_bytes!("../assets/icons/sun.svg")),
+    ("icons/moon.svg", include_bytes!("../assets/icons/moon.svg")),
+    ("icons/user.svg", include_bytes!("../assets/icons/user.svg")),
+    ("icons/globe.svg", include_bytes!("../assets/icons/globe.svg")),
+    ("icons/circle-check.svg", include_bytes!("../assets/icons/circle-check.svg")),
+    ("icons/loader-circle.svg", include_bytes!("../assets/icons/loader-circle.svg")),
     ("icons/archive.svg", include_bytes!("../assets/icons/archive.svg")),
     ("icons/arrow-down.svg", include_bytes!("../assets/icons/arrow-down.svg")),
     ("icons/arrow-down-to-line.svg", include_bytes!("../assets/icons/arrow-down-to-line.svg")),

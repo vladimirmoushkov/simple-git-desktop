@@ -66,7 +66,7 @@ pub struct DialogHost {
     service: Entity<DialogService>,
     shown: Option<AnyDialog>,
     /// The bodies of the dialogs that are open (one shown, the others covered), by dialog.
-    bodies: HashMap<EntityId, (AnyDialog, DialogBody)>,
+    pub(super) bodies: HashMap<EntityId, (AnyDialog, DialogBody)>,
     return_focus: Option<FocusHandle>,
     covered_focus: HashMap<EntityId, Option<FocusHandle>>,
     surface: FocusHandle,

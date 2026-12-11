@@ -36,11 +36,25 @@ pub fn bind_keys(cx: &mut App) {
 pub struct DropItem {
     pub key: SharedString,
     pub label: SharedString,
+    /// A quieter second part after the label (an identity's email).
+    pub detail: Option<SharedString>,
+    /// A small icon before the label (the "new remote" row).
+    pub icon: Option<&'static str>,
 }
 
 impl DropItem {
     pub fn new(key: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
-        Self { key: key.into(), label: label.into() }
+        Self { key: key.into(), label: label.into(), detail: None, icon: None }
+    }
+
+    pub fn icon(mut self, icon: Option<&'static str>) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    pub fn detail(mut self, detail: Option<impl Into<SharedString>>) -> Self {
+        self.detail = detail.map(Into::into).filter(|detail| !detail.is_empty());
+        self
     }
 }
 
@@ -199,10 +213,13 @@ impl Render for Dropdown {
         let palette = *Palette::get(cx);
         let focused = self.focus.is_focused(window);
         let enabled = self.enabled;
-        let label = self
+        let (label, label_detail, label_icon) = self
             .selected_index()
-            .map(|index| self.items[index].label.clone())
-            .unwrap_or_else(|| self.placeholder.clone());
+            .map(|index| {
+                let item = &self.items[index];
+                (item.label.clone(), item.detail.clone(), item.icon)
+            })
+            .unwrap_or_else(|| (self.placeholder.clone(), None, None));
         let (bg, border, fg) = if !enabled {
             (palette.panel_alt_bg, palette.line, palette.text_disabled)
         } else if focused || self.open {
@@ -239,7 +256,13 @@ impl Render for Dropdown {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| this.choose(index, window, cx)))
+                    .children(
+                        item.icon.map(|path| div().flex_none().mr(px(6.)).child(icon(path, 13., palette.text_muted))),
+                    )
                     .child(div().truncate().child(item.label.clone()))
+                    .children(item.detail.clone().map(|detail| {
+                        div().ml(px(8.)).truncate().text_size(px(12.)).text_color(palette.text_muted).child(detail)
+                    }))
             });
             deferred(
                 anchored()
@@ -314,7 +337,20 @@ impl Render for Dropdown {
                             this.open_list(cx);
                         }
                     }))
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                    .children(
+                        label_icon.map(|path| div().flex_none().mr(px(-2.)).child(icon(path, 13., palette.text_muted))),
+                    )
+                    .child(div().truncate().child(label))
+                    .children(label_detail.map(|detail| {
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(detail)
+                    }))
+                    .child(div().flex_1())
                     .child(icon(
                         ic::CHEVRON_DOWN,
                         12.,

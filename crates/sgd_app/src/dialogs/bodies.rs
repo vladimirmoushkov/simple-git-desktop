@@ -7,12 +7,19 @@ use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
     PublishDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
 };
+use sgd_workspace::settings::{
+    GitHubAccountsDialog, IdentitiesDialog, IdentityFormDialog, RepositorySettingsDialog, SettingsDialog,
+};
 use sgd_workspace::workflow::{CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog};
 
 use super::cherry_pick_view::CherryPickView;
 use super::commit_editor_view::CommitEditorView;
 use super::form_view::form_body;
+use super::github_accounts_view::GitHubAccountsView;
 use super::host::{DialogBody, DialogHost};
+use super::identities_view::IdentitiesView;
+use super::repository_settings_view::RepositorySettingsView;
+use super::settings_view::SettingsView;
 use super::squash_view::SquashView;
 use super::standard_views::{FnBody, confirmation, message_body, undo_commit};
 use crate::palette::Palette;
@@ -35,6 +42,7 @@ pub fn build_body(dialog: &AnyDialog, _window: &mut gpui::Window, cx: &mut Conte
         PublishDialog,
         RewriteRemoteDialog,
         StashDialog,
+        IdentityFormDialog,
     );
     macro_rules! confirmations {
         ($($ty:ty),* $(,)?) => {$(
@@ -76,6 +84,22 @@ pub fn build_body(dialog: &AnyDialog, _window: &mut gpui::Window, cx: &mut Conte
     if let Some(model) = dialog.downcast::<CherryPickDialog>() {
         let view = cx.new(|cx| CherryPickView::new(model, cx));
         return Some(DialogBody::new(view, |view: &CherryPickView, _| view.first_focus()));
+    }
+    if let Some(model) = dialog.downcast::<SettingsDialog>() {
+        let view = cx.new(|cx| SettingsView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &SettingsView, cx| view.first_focus(cx)));
+    }
+    if let Some(model) = dialog.downcast::<RepositorySettingsDialog>() {
+        let view = cx.new(|cx| RepositorySettingsView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &RepositorySettingsView, cx| view.first_focus(cx)));
+    }
+    if let Some(model) = dialog.downcast::<IdentitiesDialog>() {
+        let view = cx.new(|cx| IdentitiesView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &IdentitiesView, _| view.first_focus()));
+    }
+    if let Some(model) = dialog.downcast::<GitHubAccountsDialog>() {
+        let view = cx.new(|cx| GitHubAccountsView::new(model, cx));
+        return Some(DialogBody::new(view, |view: &GitHubAccountsView, _| view.first_focus()));
     }
     None
 }

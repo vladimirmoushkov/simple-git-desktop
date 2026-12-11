@@ -245,6 +245,7 @@ impl Workspace {
         subscriptions.push(activation);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        cx.set_global(crate::dialogs::DialogCommands(commands.clone()));
         let dialog_host = {
             let service = shell.read(cx).dialogs().clone();
             cx.new(|cx| DialogHost::new(service, window, cx))

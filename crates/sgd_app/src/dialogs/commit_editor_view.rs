@@ -19,10 +19,7 @@ actions!(sg_commit_editor, [Commit]);
 
 /// Primary+Enter commits (Ctrl on Windows and Linux, Cmd on macOS).
 pub fn bind_keys(cx: &mut gpui::App) {
-    cx.bind_keys([
-        gpui::KeyBinding::new("ctrl-enter", Commit, Some("SgCommitEditor")),
-        gpui::KeyBinding::new("cmd-enter", Commit, Some("SgCommitEditor")),
-    ]);
+    cx.bind_keys([gpui::KeyBinding::new("secondary-enter", Commit, Some("SgCommitEditor"))]);
 }
 
 pub struct CommitEditorView {

@@ -46,6 +46,8 @@ pub struct Button {
     content: Option<AnyElement>,
     on_press: Option<PressHandler>,
     tooltip: Option<SharedString>,
+    accessible_name: Option<SharedString>,
+    compact: bool,
 }
 
 impl Button {
@@ -60,7 +62,15 @@ impl Button {
             content: None,
             on_press: None,
             tooltip: None,
+            accessible_name: None,
+            compact: false,
         }
+    }
+
+    /// The small button of an inline strip: 22 px high, 8 px padding, 12 px text.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn kind(mut self, kind: ButtonKind) -> Self {
@@ -92,6 +102,12 @@ impl Button {
 
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
+        self
+    }
+
+    /// The accessible name when it differs from the label ("Add Jane Doe" for "Add").
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
         self
     }
 
@@ -177,20 +193,20 @@ impl RenderOnce for Button {
             .id(self.id)
             .key_context("SgButton")
             .role(Role::Button)
-            .aria_label(label.clone())
+            .aria_label(self.accessible_name.clone().unwrap_or_else(|| label.clone()))
             .relative()
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
             .flex_none()
-            .h(px(28.))
+            .h(px(if self.compact { 22. } else { 28. }))
             .min_w(px(self.min_width))
-            .px(px(12.))
+            .px(px(if self.compact { 8. } else { 12. }))
             .rounded(px(6.))
             .bg(look.bg)
             .text_color(look.fg)
-            .text_size(px(13.))
+            .text_size(px(if self.compact { 12. } else { 13. }))
             .when(look.semibold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
             .when_some(look.border, |d, border| d.border_1().border_color(border))
             .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(look.hover)).active(move |s| s.bg(look.pressed)));

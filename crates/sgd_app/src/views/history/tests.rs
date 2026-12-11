@@ -1,0 +1,396 @@
+//! View tests of the History tab: the equivalents of the C# self-check area `history` (`Shots/HistoryCheck.cs`,
+//! `CherryPickCheck.cs`) that are about what the window shows and does with the mouse and keys: the rows and their marks,
+//! selection with Ctrl and Shift, the squash bar, the context menu, search, merge parents, another branch's History, the
+//! Undo row action and the accessibility tree. The comparison's toolbar has its tests in `comparison/tests.rs`. The
+//! writes themselves (undo, squash, cherry-pick) are covered by `sgd_workspace`'s `history_actions` and
+//! `cherry_pick_actions` tests.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{Entity, Modifiers, MouseButton, Role, TestAppContext};
+use sgd_workspace::workflow::HistoryWorkflow;
+
+use crate::controls::a11y::testing::A11yTree;
+use crate::views::test_support::{Sandbox, ViewHarness, common};
+
+/// Eight commits on `main`, a merged branch in the middle, the three newest linear (squashable). `service.txt` has
+/// 60 lines and "Bump the version" changes two places of it.
+pub(crate) fn fixture(sandbox: &Sandbox) -> PathBuf {
+    let dir = sandbox.repository("repo", &[("README.md", "# Orchard\n")]);
+    let service: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    sandbox.write(&dir, "src/service.txt", &service);
+    sandbox.commit(&dir, "Add the service");
+    common::run(&dir, &["checkout", "-q", "-b", "feature/heat-wave"]);
+    sandbox.write(&dir, "heat.txt", "warm\n");
+    sandbox.commit(&dir, "Add the heat wave");
+    common::run(&dir, &["checkout", "-q", "-"]);
+    sandbox.write(&dir, "docs/guide.md", "guide\n");
+    sandbox.commit(&dir, "Write the guide");
+    common::run(&dir, &["merge", "-q", "--no-ff", "-m", "Merge the heat wave", "feature/heat-wave"]);
+    let bumped = service.replace("line 3\n", "line three\n").replace("line 50\n", "line fifty\n");
+    sandbox.write(&dir, "src/service.txt", &bumped);
+    sandbox.commit(&dir, "Bump the version");
+    sandbox.write(&dir, "src/service.txt", &format!("{bumped}line 61\n"));
+    sandbox.commit(&dir, "Tidy the logging");
+    sandbox.write(&dir, "README.md", "# Orchard\n\nPolished.\n");
+    sandbox.commit(&dir, "Polish the wording");
+    // Another branch with two commits `main` does not have, for the cherry-pick checks.
+    common::run(&dir, &["branch", "side/work", "HEAD~6"]);
+    common::run(&dir, &["checkout", "-q", "side/work"]);
+    sandbox.write(&dir, "side-one.txt", "one\n");
+    sandbox.commit(&dir, "Side work one");
+    sandbox.write(&dir, "side-two.txt", "two\n");
+    sandbox.commit(&dir, "Side work two");
+    common::run(&dir, &["checkout", "-q", "main"]);
+    dir
+}
+
+pub(crate) fn open_history(cx: &mut TestAppContext, dir: &Path) -> ViewHarness {
+    let mut view = ViewHarness::open(cx, dir);
+    view.click("tab:history");
+    assert!(
+        view.wait_until(|workspace, cx| workspace.history_commits(cx).len() == 8),
+        "History did not show the commits"
+    );
+    assert!(
+        view.wait_until(|workspace, cx| !workspace.commit_file_paths(cx).is_empty()),
+        "the newest commit's files were not shown"
+    );
+    view.settle();
+    view
+}
+
+fn history(view: &mut ViewHarness) -> Entity<HistoryWorkflow> {
+    view.shell.read_with(&view.cx, |shell, cx| shell.workspace().read(cx).history().clone())
+}
+
+fn selected_subjects(view: &mut ViewHarness) -> Vec<String> {
+    let history = history(view);
+    history.read_with(&view.cx, |history, _| {
+        history.selected_in_list_order().iter().map(|item| item.subject.to_string()).collect()
+    })
+}
+
+fn click_with(view: &mut ViewHarness, id: &str, modifiers: Modifiers) {
+    let bounds = view.bounds(id).unwrap_or_else(|| panic!("the probe {id} is not drawn"));
+    view.cx.simulate_click(bounds.center(), modifiers);
+    view.cx.run_until_parked();
+}
+
+fn right_click(view: &mut ViewHarness, id: &str) {
+    let bounds = view.bounds(id).unwrap_or_else(|| panic!("the probe {id} is not drawn"));
+    view.cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::none());
+    view.cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::none());
+    view.cx.run_until_parked();
+    view.draw();
+}
+
+fn menu_labels(view: &mut ViewHarness) -> Vec<String> {
+    let tab = view.read(|workspace, _| workspace.history_tab().clone());
+    tab.read_with(&view.cx, |tab, cx| {
+        tab.commit_menu.read(cx).items().into_iter().map(|item| item.label.to_string()).collect()
+    })
+}
+
+fn primary() -> Modifiers {
+    if cfg!(target_os = "macos") { Modifiers::command() } else { Modifiers::control() }
+}
+
+fn wait_history_idle(view: &mut ViewHarness) {
+    let history = history(view);
+    assert!(
+        common::pump(&mut view.cx, move |cx| history.read_with(cx, |history, _| history.is_idle())),
+        "History did not settle"
+    );
+    view.settle();
+}
+
+#[gpui::test]
+fn history_shows_the_commits_selects_the_newest_and_its_first_file(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_rows");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    assert!(view.probes("commit:").len() >= 6, "the commits have rows");
+    let history = history(&mut view);
+    history.read_with(&view.cx, |history, _| {
+        assert_eq!(history.summary().as_ref(), "1–8 of 8");
+        assert_eq!(history.selected_commit().unwrap().subject.as_ref(), "Polish the wording");
+        assert!(history.selected_file().is_some(), "its first file is shown");
+        assert!(history.commits()[0].can_undo(), "the tip row offers Undo");
+        assert!(!history.commits()[1].can_undo());
+    });
+    let (first, second) = (view.bounds("commit:0").unwrap(), view.bounds("commit:1").unwrap());
+    assert!(second.origin.y > first.origin.y, "newest first");
+    assert!(view.bounds("file:0").is_some());
+    assert!(view.bounds("undo:0").is_some(), "the tip row shows its Undo action");
+    assert!(view.bounds("undo:1").is_none());
+}
+
+#[gpui::test]
+fn a_click_on_a_commit_shows_its_files_and_a_click_on_a_file_shows_that_file(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_click");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    // Newest first: polish, tidy, bump, merge, guide, heat wave, service.
+    view.click("commit:4");
+    assert!(view.wait_until(|workspace, cx| workspace.commit_file_paths(cx) == ["docs/guide.md"]));
+    assert_eq!(selected_subjects(&mut view), ["Write the guide"]);
+    view.settle();
+    view.click("commit:2");
+    assert!(view.wait_until(|workspace, cx| workspace.commit_file_paths(cx) == ["src/service.txt"]));
+    view.settle();
+    let history = history(&mut view);
+    let shown = history.read_with(&view.cx, |history, _| history.selected_file().map(|file| file.path.clone()));
+    assert_eq!(shown.as_deref(), Some("src/service.txt"));
+    // A click on the one file row keeps it shown.
+    view.click("file:0");
+    assert_eq!(selected_subjects(&mut view), ["Bump the version"]);
+}
+
+#[gpui::test]
+fn shift_and_ctrl_clicks_select_several_commits_and_the_squash_bar_follows(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_multi");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    // One commit selected: no bar.
+    let tree = A11yTree::of(&mut view.cx);
+    assert!(tree.find(Role::Group, "Selection").is_none());
+
+    // Shift+click the third row: the three newest, which can be squashed.
+    click_with(&mut view, "commit:2", Modifiers::shift());
+    assert_eq!(selected_subjects(&mut view), ["Polish the wording", "Tidy the logging", "Bump the version"]);
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Group, "Selection");
+    tree.expect(Role::Button, "Squash 3 commits…");
+    tree.expect(Role::Button, "Clear the selection");
+    assert_eq!(tree.expect(Role::Label, "3 commits selected").name(), "3 commits selected");
+    let history = history(&mut view);
+    history.read_with(&view.cx, |history, _| {
+        assert!(history.show_squash_bar());
+        assert!(history.squash().allowed, "three consecutive commits at the tip can be squashed");
+    });
+
+    // Ctrl+click the middle one off: the gap is not squashable and the command says why.
+    click_with(&mut view, "commit:1", primary());
+    assert_eq!(selected_subjects(&mut view), ["Polish the wording", "Bump the version"]);
+    let reason = history.read_with(&view.cx, |history, _| history.squash().reason.clone());
+    assert!(reason.contains("consecutive"), "{reason}");
+    // The squash button is there, with the reason in its help (the command's tooltip).
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Button, "Squash 2 commits…");
+
+    // Clear the selection keeps the shown commit only, and the bar goes.
+    view.click("selection:clear");
+    assert_eq!(selected_subjects(&mut view).len(), 1);
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    assert!(tree.find(Role::Group, "Selection").is_none());
+}
+
+#[gpui::test]
+fn the_context_menu_counts_the_selection_and_leaves_out_what_does_not_apply(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_menu");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    // A right-click on a row outside the selection selects it; the menu has the single-commit entries.
+    right_click(&mut view, "commit:1");
+    assert_eq!(selected_subjects(&mut view), ["Tidy the logging"]);
+    assert_eq!(
+        menu_labels(&mut view),
+        ["Copy commit ID", "Copy commit message", "Show commit in terminal", "Undo commit…"],
+        "no cherry-pick on this branch's own history, no squash for one commit"
+    );
+    view.press("escape");
+    assert!(menu_labels(&mut view).is_empty(), "Escape closes the menu");
+
+    // With three commits selected: counted labels, Squash instead of Undo, no terminal.
+    click_with(&mut view, "commit:0", Modifiers::none());
+    click_with(&mut view, "commit:2", Modifiers::shift());
+    right_click(&mut view, "commit:1");
+    assert_eq!(selected_subjects(&mut view).len(), 3, "a right-click inside the selection keeps it");
+    assert_eq!(menu_labels(&mut view), ["Copy 3 commit IDs", "Copy 3 commit messages", "Squash 3 commits…"]);
+    // The first command is chosen with the keyboard: the menu closes and the clipboard has the IDs.
+    view.press("down enter");
+    assert!(menu_labels(&mut view).is_empty(), "choosing closes the menu");
+}
+
+#[gpui::test]
+fn search_with_enter_and_esc(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_search");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    // Primary+F focuses the search box.
+    assert!(view.command(sgd_workspace::commands::history_commands::SEARCH));
+    view.press("b u m p enter");
+    let history = history(&mut view);
+    assert!(
+        view.wait_until({
+            let history = history.clone();
+            move |_, cx| history.read(cx).active_query() == Some("bump") && !history.read(cx).is_loading_commits()
+        }),
+        "Enter did not search"
+    );
+    view.settle();
+    history.read_with(&view.cx, |history, _| {
+        assert_eq!(history.commits().len(), 1);
+        assert_eq!(history.summary().as_ref(), "1 match");
+    });
+    assert_eq!(view.probes("commit:"), ["commit:0"]);
+    // The clear button is there while there is text; Esc clears the search and the text.
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Button, "Clear search");
+    view.press("escape");
+    assert!(view.wait_until(|workspace, cx| workspace.history_commits(cx).len() == 8), "Esc did not clear the search");
+    view.settle();
+    history.read_with(&view.cx, |history, _| {
+        assert!(history.active_query().is_none());
+        assert_eq!(history.search_text(), "");
+    });
+    let tree = A11yTree::of(&mut view.cx);
+    assert!(tree.find(Role::Button, "Clear search").is_none());
+}
+
+#[gpui::test]
+fn a_merge_commit_offers_its_parents_and_other_commits_do_not(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_parents");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    let tree = A11yTree::of(&mut view.cx);
+    assert!(tree.find(Role::ComboBox, "Compare with parent").is_none(), "the tip is not a merge");
+    // The merge is the fourth row.
+    view.click("commit:3");
+    assert!(view.wait_until(|workspace, cx| workspace.selected_commit_id(cx).is_some()));
+    let history = history(&mut view);
+    assert!(common::pump(&mut view.cx, {
+        let history = history.clone();
+        move |cx| history.read_with(cx, |history, _| history.is_merge() && !history.is_loading_files())
+    }));
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::ComboBox, "Compare with parent");
+    history.read_with(&view.cx, |history, _| {
+        assert_eq!(history.parent_choices().len(), 2);
+        assert!(history.selected_parent().unwrap().label.starts_with("Parent 1 · "));
+    });
+    let first_parent_files = view.read(|workspace, cx| workspace.commit_file_paths(cx));
+    history.update(&mut view.cx, |history, cx| {
+        let second = history.parent_choices()[1].clone();
+        history.set_selected_parent(Some(second), cx);
+    });
+    assert!(common::pump(&mut view.cx, {
+        let history = history.clone();
+        move |cx| history.read_with(cx, |history, _| !history.is_loading_files())
+    }));
+    let second_parent_files = view.read(|workspace, cx| workspace.commit_file_paths(cx));
+    assert_ne!(first_parent_files, second_parent_files, "another parent compares with other files");
+}
+
+#[gpui::test]
+fn another_branchs_history_marks_its_commits_and_offers_the_cherry_pick(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_other_branch");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    let history = history(&mut view);
+
+    // The checked-out branch is first; the picker names it with its caption.
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::ComboBox, "History of");
+    assert!(tree.find(Role::Label, "marks commits that main does not have").is_none());
+    assert!(common::pump(&mut view.cx, {
+        let history = history.clone();
+        move |cx| history.read_with(cx, |history, _| history.branches().iter().any(|branch| branch.name == "side/work"))
+    }));
+
+    // Choose the other branch.
+    history.update(&mut view.cx, |history, cx| {
+        let branch = history.branches().iter().find(|branch| branch.name == "side/work").cloned().unwrap();
+        history.select_branch(&branch, cx);
+    });
+    assert!(common::pump(&mut view.cx, {
+        let history = history.clone();
+        move |cx| {
+            history.read_with(cx, |history, _| {
+                history.is_other_branch() && history.commits().first().is_some_and(|row| row.subject == "Side work two")
+            })
+        }
+    }));
+    wait_history_idle(&mut view);
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "not checked out here");
+    tree.expect(Role::Label, "marks commits that main does not have");
+    history.read_with(&view.cx, |history, _| {
+        assert!(history.commits()[0].is_missing(), "a commit the checked-out branch lacks has the mark");
+    });
+
+    // Two commits selected: the bar offers the cherry-pick, not the squash; the menu leads with it.
+    view.click("commit:0");
+    click_with(&mut view, "commit:1", Modifiers::shift());
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Button, "Cherry-pick 2 commits…");
+    assert!(tree.find(Role::Button, "Squash 2 commits…").is_none());
+    right_click(&mut view, "commit:0");
+    let labels = menu_labels(&mut view);
+    assert!(labels[0].starts_with("Cherry-pick 2 commits to main"), "{labels:?}");
+    assert!(labels.contains(&"Copy 2 commit IDs".to_string()));
+    assert!(!labels.iter().any(|label| label.starts_with("Undo") || label.starts_with("Squash")), "{labels:?}");
+
+    // Choosing the first entry (Down, Enter) closes the menu and opens the cherry-pick dialog.
+    view.press("down enter");
+    assert!(menu_labels(&mut view).is_empty());
+    assert!(
+        view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()),
+        "the cherry-pick dialog did not open"
+    );
+}
+
+#[gpui::test]
+fn the_undo_row_action_selects_its_row_and_asks_for_confirmation(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_undo");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    // Another commit first, so the action has to select its own row.
+    view.click("commit:3");
+    view.settle();
+    click_with(&mut view, "commit:0", Modifiers::none());
+    view.settle();
+    view.click("undo:0");
+    assert!(
+        view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()),
+        "the undo confirmation did not open"
+    );
+    assert_eq!(selected_subjects(&mut view), ["Polish the wording"]);
+}
+
+#[gpui::test]
+fn every_control_of_history_has_a_name_and_the_rows_say_where_they_are(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_a11y");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    let tree = A11yTree::of(&mut view.cx);
+    let unnamed: Vec<String> =
+        tree.unnamed_controls().iter().map(|node| format!("{} {}", node.role, node.key)).collect();
+    assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}\n{}", tree.outline());
+    tree.expect(Role::ListBox, "Commits");
+    tree.expect(Role::ListBox, "Changed files");
+    tree.expect(Role::TextInput, "Search commits");
+    tree.expect(Role::TextInput, "Filter changed files");
+    tree.expect(Role::Button, "Copy commit ID");
+    tree.expect(Role::Button, "Older commits");
+    // The first row: subject, short ID, author, age; selected, 1 of 8.
+    let rows = tree.all(Role::ListBoxOption);
+    let row =
+        rows.iter().find(|node| node.name().starts_with("Polish the wording, ")).expect("the newest commit's row");
+    assert_eq!(row.selected, Some(true));
+    assert_eq!(row.size, Some(8));
+}

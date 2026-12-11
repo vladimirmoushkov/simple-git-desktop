@@ -151,6 +151,8 @@ impl Workspace {
         };
         let changes_workflow = changes.read(cx).comparison().clone();
         let history_workflow = history.read(cx).comparison().clone();
+        // One layout choice for every comparison pane, kept in the settings (C#: `ComparisonPane.OnLayoutPicked`).
+        crate::comparison::share_layout(shell.read(cx).settings().clone(), cx);
         let changes_comparison = cx.new(|cx| ComparisonPane::new(changes_workflow, cx));
         let history_comparison = cx.new(|cx| ComparisonPane::new(history_workflow, cx));
         let focus = cx.focus_handle();

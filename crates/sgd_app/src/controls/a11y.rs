@@ -179,10 +179,11 @@ impl A11y {
         Self::text(text).live(live)
     }
 
-    /// A heading (a dialog's title, a settings group). `level` starts at 1.
+    /// A heading (a dialog's title, a settings group). `level` starts at 1, as in HTML; AccessKit counts levels from 0
+    /// like positions (its Windows adapter adds one for UIA's `Level`), so the node gets `level - 1`.
     pub fn heading(text: impl Into<SharedString>, level: usize) -> Self {
         let mut spec = Self::new(Role::Heading, text);
-        spec.level = Some(level);
+        spec.level = Some(level.saturating_sub(1));
         spec
     }
 

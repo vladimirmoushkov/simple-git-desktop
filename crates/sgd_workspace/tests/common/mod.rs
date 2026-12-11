@@ -39,7 +39,7 @@ struct Environment {
 fn environment() -> &'static Environment {
     static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| {
-        let temp = std::env::temp_dir();
+        let temp = long_form(std::env::temp_dir());
         remove_stale_roots(&temp);
         let root = temp.join(format!("simplegit-workspace-tests-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("create the test root");
@@ -65,6 +65,18 @@ fn environment() -> &'static Environment {
         };
         Environment { root, git }
     })
+}
+
+/// The long form of a folder: `%TEMP%` can be an 8.3 short path (`VLADIM~1`) while Git reports long ones, and the
+/// registry compares paths as text (C#: `GitSandbox` takes `LocalApplicationData\Temp`).
+fn long_form(path: PathBuf) -> PathBuf {
+    match std::fs::canonicalize(&path) {
+        Ok(full) => match full.to_string_lossy().strip_prefix(r"\\?\") {
+            Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+            _ => path,
+        },
+        Err(_) => path,
+    }
 }
 
 /// Test runs that ended without cleaning up leave their root; remove the ones older than a day, so concurrent runs

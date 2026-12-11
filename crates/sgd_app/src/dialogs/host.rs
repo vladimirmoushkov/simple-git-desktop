@@ -16,12 +16,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, EntityId, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, actions, div, px,
+    AnyElement, AnyView, App, Context, Entity, EntityId, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, actions, div, px,
 };
 use sgd_workspace::dialogs::{AnyDialog, DialogDefault, DialogService, DialogServiceEvent};
 
+use super::ModalOpen;
 use crate::controls::{Button, ButtonKind, scroll_thumb};
 use crate::palette::Palette;
 
@@ -39,11 +40,13 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+type FirstFocus = Rc<dyn Fn(&App) -> Option<FocusHandle>>;
+
 /// The body of one dialog: its view and where focus starts.
 #[derive(Clone)]
 pub struct DialogBody {
     pub view: AnyView,
-    first_focus: Rc<dyn Fn(&App) -> Option<FocusHandle>>,
+    first_focus: FirstFocus,
 }
 
 impl DialogBody {
@@ -121,6 +124,7 @@ impl DialogHost {
             }
             _ => {}
         }
+        cx.set_global(ModalOpen(next.is_some()));
         self.shown = next.clone();
         self.bodies.retain(|_, (dialog, _)| !dialog.state(cx).is_closed());
         self.covered_focus.retain(|id, _| self.bodies.contains_key(id));
@@ -326,7 +330,11 @@ impl Render for DialogHost {
                     .children(subtitle.map(|text| div().text_size(px(12.)).text_color(palette.text_muted).child(text))),
             )
             // The gap under the header stays put; a hairline appears once the body has scrolled under it.
-            .child(div().flex_none().h(px(1.)).w_full().bg(if scrolled { palette.line } else { gpui::transparent_black() }))
+            .child(div().flex_none().h(px(1.)).w_full().bg(if scrolled {
+                palette.line
+            } else {
+                gpui::transparent_black()
+            }))
             .child(
                 div()
                     .relative()
@@ -359,12 +367,29 @@ impl Render for DialogHost {
                     .border_t_1()
                     .border_color(palette.line)
                     .child(status)
-                    .child(div().flex().flex_row().gap(px(8.)).flex_none().children(cancel).children(secondary).child(primary)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .flex_none()
+                            .children(cancel)
+                            .children(secondary)
+                            .child(primary),
+                    ),
             );
 
         // The scrim; clicks on it do nothing.
         div()
             .id("dialog-scrim")
+            // Whatever is clicked, focus stays in the dialog: the window's own focusable ancestors must not take it
+            // (a control that is clicked focuses itself in its own handler). A click on the scrim does nothing.
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                window.prevent_default();
+                if !this.surface.contains_focused(window, cx) {
+                    window.focus(&this.surface, cx);
+                }
+            }))
             .absolute()
             .top_0()
             .left_0()
@@ -377,5 +402,260 @@ impl Render for DialogHost {
             .p(px(24.))
             .child(card)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use sgd_workspace::dialogs::{ConfirmationDialog, DialogModel as _, FormModel as _};
+    use sgd_workspace::header::{NewBranchDialog, SwitchWithChangesDialog};
+
+    use super::*;
+
+    struct Fixture {
+        service: Entity<DialogService>,
+        host: Entity<DialogHost>,
+        cx: &'static mut VisualTestContext,
+    }
+
+    fn fixture(cx: &mut TestAppContext) -> Fixture {
+        cx.update(|cx| {
+            cx.set_global(Palette::light());
+            crate::text_input::bind_keys(cx);
+            crate::controls::bind_keys(cx);
+            crate::dialogs::bind_keys(cx);
+        });
+        let service = cx.new(|_| DialogService::new());
+        let shared = service.clone();
+        let (host, visual) = cx.add_window_view(move |window, cx| DialogHost::new(shared, window, cx));
+        // The window outlives the test body; the context is borrowed from it.
+        let visual: &'static mut VisualTestContext = Box::leak(Box::new(visual.clone()));
+        Fixture { service, host, cx: visual }
+    }
+
+    fn done(cx: &mut VisualTestContext, completion: sgd_workspace::dialogs::Completion) -> Rc<Cell<Option<bool>>> {
+        let result = Rc::new(Cell::new(None));
+        let slot = result.clone();
+        cx.update(|_, cx| cx.spawn(async move |_| slot.set(Some(completion.await))).detach());
+        result
+    }
+
+    fn new_branch(fixture: &mut Fixture) -> Entity<NewBranchDialog> {
+        let dialog = fixture.cx.new(|_| NewBranchDialog::new("demo", Some("0123456789abcdef"), HashSet::new()));
+        let service = fixture.service.clone();
+        let shown = dialog.clone();
+        fixture.cx.update(move |_, cx| {
+            service.update(cx, |service, cx| service.show(shown, cx));
+        });
+        dialog
+    }
+
+    fn focused_is(fixture: &mut Fixture, handle: &FocusHandle) -> bool {
+        fixture.cx.update(|window, _| handle.is_focused(window))
+    }
+
+    #[gpui::test]
+    fn a_dialog_is_in_the_window_in_the_update_that_opens_it(cx: &mut TestAppContext) {
+        let f = fixture(cx);
+        assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()));
+        let service = f.service.clone();
+        let host = f.host.clone();
+        f.cx.update(|_, cx| {
+            let dialog = cx.new(|_| NewBranchDialog::new("demo", None, HashSet::new()));
+            service.update(cx, |service, cx| service.show(dialog, cx));
+        });
+        // No frame and no executor turn in between: the host already has the dialog and its body.
+        host.read_with(f.cx, |host, _| {
+            assert!(host.shown().is_some());
+            assert_eq!(host.bodies.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn focus_starts_in_the_first_field_and_typing_reaches_it(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        let first = f.host.read_with(f.cx, |host, cx| {
+            let (_, body) = host.bodies.values().next().unwrap();
+            (body.first_focus)(cx).unwrap()
+        });
+        assert!(focused_is(&mut f, &first));
+        f.cx.simulate_input("feature/x");
+        assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.name_text()), "feature/x");
+    }
+
+    #[gpui::test]
+    fn enter_accepts_when_the_default_button_is_enabled(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        // Nothing typed: the primary button is disabled and Enter does nothing.
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert!(f.host.read_with(f.cx, |host, _| host.shown().is_some()));
+        f.cx.simulate_input("feature/x");
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()), "the dialog closes");
+        assert!(dialog.read_with(f.cx, |dialog, _| dialog.dialog().outcome().is_some()));
+    }
+
+    #[gpui::test]
+    fn enter_on_a_confirmation_accepts_and_escape_cancels(cx: &mut TestAppContext) {
+        let f = fixture(cx);
+        let service = f.service.clone();
+        let completion = f.cx.update(|_, cx| {
+            service.update(cx, |service, cx| service.confirm("Sync", "Pull now?", None, "Pull", false, cx))
+        });
+        let accepted = done(f.cx, completion);
+        f.cx.run_until_parked();
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert_eq!(accepted.get(), Some(true));
+
+        let completion = f.cx.update(|_, cx| {
+            service.update(cx, |service, cx| service.confirm("Sync", "Pull now?", None, "Pull", false, cx))
+        });
+        let cancelled = done(f.cx, completion);
+        f.cx.run_until_parked();
+        f.cx.simulate_keystrokes("escape");
+        f.cx.run_until_parked();
+        assert_eq!(cancelled.get(), Some(false));
+        assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()));
+    }
+
+    #[gpui::test]
+    fn a_destructive_dialog_starts_on_cancel(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let service = f.service.clone();
+        let completion = f.cx.update(|_, cx| {
+            service.update(cx, |service, cx| {
+                service.confirm("Delete", "Delete the worktree?", Some("C:/demo/wt".into()), "Delete", true, cx)
+            })
+        });
+        let result = done(f.cx, completion);
+        f.cx.run_until_parked();
+        let cancel = f.host.read_with(f.cx, |host, _| host.cancel_button.clone());
+        assert!(focused_is(&mut f, &cancel));
+        // Enter runs the default (Cancel), not the destructive primary.
+        f.cx.simulate_keystrokes("enter");
+        f.cx.run_until_parked();
+        assert_eq!(result.get(), Some(false));
+    }
+
+    #[gpui::test]
+    fn tab_moves_through_the_dialog_and_stays_inside(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let _dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        f.cx.simulate_input("feature/x");
+        let (field, cancel, primary) = f.host.read_with(f.cx, |host, cx| {
+            let (_, body) = host.bodies.values().next().unwrap();
+            ((body.first_focus)(cx).unwrap(), host.cancel_button.clone(), host.primary_button.clone())
+        });
+        assert!(focused_is(&mut f, &field));
+        f.cx.simulate_keystrokes("tab");
+        assert!(focused_is(&mut f, &cancel));
+        f.cx.simulate_keystrokes("tab");
+        assert!(focused_is(&mut f, &primary));
+        f.cx.simulate_keystrokes("tab");
+        assert!(focused_is(&mut f, &field), "Tab wraps around inside the dialog");
+        f.cx.simulate_keystrokes("shift-tab");
+        assert!(focused_is(&mut f, &primary), "Shift+Tab goes back");
+    }
+
+    #[gpui::test]
+    fn a_disabled_primary_button_is_skipped_by_tab(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let _dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        let (field, cancel) = f.host.read_with(f.cx, |host, cx| {
+            let (_, body) = host.bodies.values().next().unwrap();
+            ((body.first_focus)(cx).unwrap(), host.cancel_button.clone())
+        });
+        f.cx.simulate_keystrokes("tab");
+        assert!(focused_is(&mut f, &cancel));
+        f.cx.simulate_keystrokes("tab");
+        assert!(focused_is(&mut f, &field));
+    }
+
+    #[gpui::test]
+    fn a_dialog_over_another_returns_to_it_when_closed(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let service = f.service.clone();
+        let dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        f.cx.simulate_input("feature/x");
+        let field = f.host.read_with(f.cx, |host, cx| {
+            let (_, body) = host.bodies.values().next().unwrap();
+            (body.first_focus)(cx).unwrap()
+        });
+        let top = f.cx.update(|_, cx| {
+            let top = cx.new(|_| ConfirmationDialog::new("Discard", "Discard the name?", None, "Discard", false));
+            service.update(cx, |service, cx| service.show_over(top.clone(), cx));
+            top
+        });
+        f.cx.run_until_parked();
+        let shown = f.host.read_with(f.cx, |host, _| host.shown().unwrap().entity_id());
+        assert_eq!(shown, top.entity_id());
+        assert!(!focused_is(&mut f, &field));
+        f.cx.simulate_keystrokes("escape");
+        f.cx.run_until_parked();
+        let shown = f.host.read_with(f.cx, |host, _| host.shown().unwrap().entity_id());
+        assert_eq!(shown, dialog.entity_id(), "the dialog under it is back");
+        assert!(focused_is(&mut f, &field), "with its focus where it was");
+        assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.name_text()), "feature/x");
+        f.cx.simulate_keystrokes("escape");
+        f.cx.run_until_parked();
+        assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()));
+    }
+
+    #[gpui::test]
+    fn a_touched_field_shows_its_error(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let dialog = new_branch(&mut f);
+        f.cx.run_until_parked();
+        let untouched =
+            dialog.read_with(f.cx, |dialog, _| dialog.form().fields().all(|(_, field)| field.shown_error().is_none()));
+        assert!(untouched, "an untouched field shows no error");
+        f.cx.simulate_input("-bad");
+        f.cx.run_until_parked();
+        let error =
+            dialog.read_with(f.cx, |dialog, _| dialog.form().fields().find_map(|(_, field)| field.shown_error()));
+        assert!(error.is_some_and(|error| error.contains("cannot start with")));
+        // The primary button stays disabled while the field is invalid.
+        assert!(!dialog.read_with(f.cx, |dialog, cx| dialog.can_accept(cx)));
+    }
+
+    #[gpui::test]
+    fn a_dialog_with_a_secondary_button_has_three_tab_stops(cx: &mut TestAppContext) {
+        let f = fixture(cx);
+        let service = f.service.clone();
+        f.cx.update(|_, cx| {
+            let dialog = cx.new(|_| SwitchWithChangesDialog::new("main", "feature/x", 3));
+            service.update(cx, |service, cx| service.show(dialog, cx));
+        });
+        f.cx.run_until_parked();
+        let (cancel, secondary, primary) = f.host.read_with(f.cx, |host, _| {
+            (host.cancel_button.clone(), host.secondary_button.clone(), host.primary_button.clone())
+        });
+        let start = f
+            .cx
+            .update(|window, _| [&cancel, &secondary, &primary].iter().position(|handle| handle.is_focused(window)));
+        assert!(start.is_some(), "focus starts on one of the buttons");
+        let mut seen = HashSet::new();
+        for _ in 0..3 {
+            let current = f.cx.update(|window, _| {
+                [&cancel, &secondary, &primary].iter().position(|handle| handle.is_focused(window))
+            });
+            seen.insert(current.unwrap());
+            f.cx.simulate_keystrokes("tab");
+        }
+        assert_eq!(seen.len(), 3);
     }
 }

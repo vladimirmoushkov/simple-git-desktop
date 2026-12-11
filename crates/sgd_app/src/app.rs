@@ -2,7 +2,8 @@
 //! the start-up read begins before GPUI, the settings load on the main thread meanwhile, and the window hosts the
 //! shell (`sgd_workspace::shell::ShellViewModel`).
 //!
-//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
+//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810),
+//! `SGD_SHOW_DIALOG` and `SGD_RUN_COMMAND` (see `dialogs::samples`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -180,7 +181,9 @@ pub fn run() {
             {
                 updates.update(cx, |updates, cx| updates.enable(Arc::new(UreqFetcher), cx));
             }
+            let diagnostic_shell = shell.clone();
             let workspace = cx.new(|cx| Workspace::new(shell, repository, window, cx));
+            crate::dialogs::samples::run_from_environment(&diagnostic_shell, window, cx);
             sgd_workspace::latency::set_main_window(window);
             crate::bench::start(&workspace, window, cx);
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {

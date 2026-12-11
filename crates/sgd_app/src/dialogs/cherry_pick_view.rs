@@ -87,7 +87,12 @@ impl Render for CherryPickView {
                 .px(px(10.))
                 .py(px(7.))
                 .child(
-                    div().flex_none().min_w(px(12.)).mr(px(10.)).text_color(palette.text_muted).child(commit.number.to_string()),
+                    div()
+                        .flex_none()
+                        .min_w(px(12.))
+                        .mr(px(10.))
+                        .text_color(palette.text_muted)
+                        .child(commit.number.to_string()),
                 )
                 .child(div().flex_1().min_w(px(0.)).truncate().child(commit.subject.clone()))
                 .child(
@@ -203,15 +208,17 @@ impl Render for CherryPickView {
             .flex()
             .flex_col()
             .child(div().flex().flex_col().gap(px(6.)).children(rows))
-            .children(already_there.map(|note| {
-                div().mt(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(note)
-            }))
+            .children(
+                already_there
+                    .map(|note| div().mt(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(note)),
+            )
             .child(div().mt(px(8.)).text_size(px(12.)).text_color(palette.text_muted).child(trace))
             .child(div().mt(px(10.)).ml(px(-2.)).flex().flex_row().child(toggle))
             .when(expanded, |body| body.child(options))
-            .children(changes_note.map(|note| {
-                div().mt(px(12.)).text_size(px(12.)).text_color(palette.text_muted).child(note)
-            }))
+            .children(
+                changes_note
+                    .map(|note| div().mt(px(12.)).text_size(px(12.)).text_color(palette.text_muted).child(note)),
+            )
             .child(
                 div()
                     .mt(px(12.))

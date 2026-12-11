@@ -8,9 +8,9 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Style, Styled as _, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, point, prelude::*, px, relative, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Style, Styled as _, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -20,8 +20,23 @@ use crate::palette::Palette;
 actions!(
     sg_area,
     [
-        Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectUp, SelectDown, SelectAll, Home, End,
-        Paste, Cut, Copy, Newline
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectAll,
+        Home,
+        End,
+        Paste,
+        Cut,
+        Copy,
+        Newline
     ]
 );
 
@@ -290,8 +305,11 @@ impl TextArea {
     }
 
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
-        let target =
-            if self.selected_range.is_empty() { self.next_boundary(self.selected_range.end) } else { self.selected_range.end };
+        let target = if self.selected_range.is_empty() {
+            self.next_boundary(self.selected_range.end)
+        } else {
+            self.selected_range.end
+        };
         self.move_to(target, false, window, cx);
     }
 
@@ -392,6 +410,7 @@ impl TextArea {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
+        window.focus(&self.focus, cx);
         let offset = self.offset_at(self.text_position(event.position));
         if event.modifiers.shift {
             self.select_to(offset, false, window, cx);
@@ -631,8 +650,14 @@ fn shape(
     marked: Option<&Range<usize>>,
     width: Pixels,
 ) -> Vec<WrappedLine> {
-    let base =
-        TextRun { len: text.len(), font: font.clone(), color, background_color: None, underline: None, strikethrough: None };
+    let base = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
     let runs = match marked {
         Some(marked) if marked.end <= text.len() && marked.start < marked.end => vec![
             TextRun { len: marked.start, ..base.clone() },

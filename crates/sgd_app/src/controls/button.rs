@@ -193,9 +193,7 @@ impl RenderOnce for Button {
             .text_size(px(13.))
             .when(look.semibold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
             .when_some(look.border, |d, border| d.border_1().border_color(border))
-            .when(enabled, |d| {
-                d.cursor_pointer().hover(move |s| s.bg(look.hover)).active(move |s| s.bg(look.pressed))
-            });
+            .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(look.hover)).active(move |s| s.bg(look.pressed)));
         if let Some(focus) = &focus {
             button = button.track_focus(focus);
         }
@@ -204,7 +202,14 @@ impl RenderOnce for Button {
         }
         if enabled && let Some(handler) = on_press {
             let on_click = handler.clone();
-            button = button.on_click(move |_, window, cx| on_click(window, cx));
+            let click_focus = focus.clone();
+            button = button.on_click(move |_, window, cx| {
+                // A click moves focus to the button (as in Avalonia), then presses it.
+                if let Some(focus) = &click_focus {
+                    window.focus(focus, cx);
+                }
+                on_click(window, cx)
+            });
             let on_key = handler;
             button = button.on_action(move |_: &Press, window, cx| on_key(window, cx));
         }
@@ -275,7 +280,13 @@ pub fn icon_button(
     }
     if enabled {
         let on_click = on_press.clone();
-        button = button.on_click(move |_, window, cx| on_click(window, cx));
+        let click_focus = focus.clone();
+        button = button.on_click(move |_, window, cx| {
+            if let Some(focus) = &click_focus {
+                window.focus(focus, cx);
+            }
+            on_click(window, cx)
+        });
         button = button.on_action(move |_: &Press, window, cx| on_press(window, cx));
     }
     button

@@ -9,9 +9,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, prelude::*, px,
 };
 use sgd_workspace::dialogs::MessageDialog;
 use sgd_workspace::workflow::UndoCommitDialog;
@@ -20,9 +19,11 @@ use crate::controls::{Button, ButtonKind, icon_button};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
 
+type DrawBody = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
 /// A body drawn by a closure from the dialog's state; it redraws whenever the dialog notifies.
 pub struct FnBody {
-    render: Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>,
+    render: DrawBody,
     _subscription: Subscription,
 }
 
@@ -109,10 +110,12 @@ pub fn message_body(dialog: &Entity<MessageDialog>, window: &Window, cx: &App) -
                     )
                     .child("Details"),
             )
-            .on_press(move |_, cx| toggle_dialog.update(cx, |dialog, cx| {
-                dialog.toggle_details();
-                cx.notify();
-            }))
+            .on_press(move |_, cx| {
+                toggle_dialog.update(cx, |dialog, cx| {
+                    dialog.toggle_details();
+                    cx.notify();
+                })
+            })
     });
     div()
         .flex()
@@ -140,21 +143,16 @@ pub fn message_body(dialog: &Entity<MessageDialog>, window: &Window, cx: &App) -
         )
         .children(toggle.map(|toggle| div().flex().flex_row().child(toggle)))
         .children(details.filter(|_| show_details).map(|details| {
-            div()
-                .rounded(px(6.))
-                .bg(palette.panel_alt_bg)
-                .px(px(10.))
-                .py(px(8.))
-                .child(
-                    div()
-                        .id("message-details-text")
-                        .max_h(px(240.))
-                        .overflow_scroll()
-                        .font_family(crate::assets::MONO_FONT)
-                        .text_size(px(12.))
-                        .whitespace_nowrap()
-                        .child(details),
-                )
+            div().rounded(px(6.)).bg(palette.panel_alt_bg).px(px(10.)).py(px(8.)).child(
+                div()
+                    .id("message-details-text")
+                    .max_h(px(240.))
+                    .overflow_scroll()
+                    .font_family(crate::assets::MONO_FONT)
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .child(details),
+            )
         }))
         .into_any_element()
 }

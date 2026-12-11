@@ -63,7 +63,11 @@ impl CommitEditorView {
 
     /// The message box, or the preview when that is what shows.
     pub fn first_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
-        if self.dialog.read(cx).is_preview() { Some(self.preview.clone()) } else { Some(self.area.read(cx).focus_handle(cx)) }
+        if self.dialog.read(cx).is_preview() {
+            Some(self.preview.clone())
+        } else {
+            Some(self.area.read(cx).focus_handle(cx))
+        }
     }
 
     fn commit(&mut self, _: &Commit, _window: &mut Window, cx: &mut Context<Self>) {
@@ -112,7 +116,12 @@ impl Render for CommitEditorView {
         }
         let write_focus = self.write.clone().tab_stop(!is_preview);
         let preview_focus = self.preview.clone().tab_stop(is_preview);
-        let segment = |id: &'static str, label: &'static str, tip: &'static str, selected: bool, preview: bool, focus: &FocusHandle| {
+        let segment = |id: &'static str,
+                       label: &'static str,
+                       tip: &'static str,
+                       selected: bool,
+                       preview: bool,
+                       focus: &FocusHandle| {
             let target = preview;
             div()
                 .id(id)
@@ -196,7 +205,14 @@ impl Render for CommitEditorView {
                             .p(px(2.))
                             .rounded(px(6.))
                             .bg(palette.panel_alt_bg)
-                            .child(segment("segment-write", "Write", "Edit the message", !is_preview, false, &write_focus))
+                            .child(segment(
+                                "segment-write",
+                                "Write",
+                                "Edit the message",
+                                !is_preview,
+                                false,
+                                &write_focus,
+                            ))
                             .child(segment(
                                 "segment-preview",
                                 "Preview",
@@ -207,12 +223,11 @@ impl Render for CommitEditorView {
                             )),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(if is_preview { preview_frame.into_any_element() } else { self.area.clone().into_any_element() }),
-            )
+            .child(div().flex_1().min_h(px(0.)).child(if is_preview {
+                preview_frame.into_any_element()
+            } else {
+                self.area.clone().into_any_element()
+            }))
             .child(
                 div()
                     .flex_none()
@@ -222,9 +237,21 @@ impl Render for CommitEditorView {
                     .justify_between()
                     .mt(px(8.))
                     .text_size(px(12.))
-                    .child(div().flex_none().text_color(if long { palette.warning } else { palette.text_muted }).child(hint))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(if long { palette.warning } else { palette.text_muted })
+                            .child(hint),
+                    )
                     .children(blocked.map(|reason| {
-                        div().flex_1().min_w(px(0.)).ml(px(12.)).truncate().text_right().text_color(palette.text_muted).child(reason)
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .ml(px(12.))
+                            .truncate()
+                            .text_right()
+                            .text_color(palette.text_muted)
+                            .child(reason)
                     })),
             )
     }
@@ -267,7 +294,9 @@ fn render_block(block: &MarkdownBlock, palette: &Palette, window: &Window) -> An
             .py(px(6.))
             .font_family(MONO_FONT)
             .text_size(px(12.5))
-            .child(SharedString::from(block.text.clone().unwrap_or_default().trim_end_matches(['\r', '\n']).to_string()))
+            .child(SharedString::from(
+                block.text.clone().unwrap_or_default().trim_end_matches(['\r', '\n']).to_string(),
+            ))
             .into_any_element(),
         MarkdownBlockKind::Rule => div().my(px(4.)).h(px(1.)).w_full().bg(palette.line).into_any_element(),
         MarkdownBlockKind::Quote => div().into_any_element(),

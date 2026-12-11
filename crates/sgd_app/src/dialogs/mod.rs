@@ -17,6 +17,7 @@ pub mod cherry_pick_view;
 pub mod commit_editor_view;
 pub mod form_view;
 pub mod host;
+pub mod samples;
 pub mod squash_view;
 pub mod standard_views;
 
@@ -26,4 +27,15 @@ pub use host::{DialogBody, DialogHost};
 /// Key bindings of the host (the controls' own are in `controls::bind_keys`).
 pub fn bind_keys(cx: &mut gpui::App) {
     host::bind_keys(cx);
+}
+
+/// A dialog is open. Views that listen to the mouse on their own (the comparison's drawn diff reads raw mouse events
+/// by bounds, and the scrim's occlusion does not stop those) ask this and leave the click to the dialog.
+#[derive(Clone, Copy, Default)]
+pub struct ModalOpen(pub bool);
+
+impl gpui::Global for ModalOpen {}
+
+pub fn modal_open(cx: &gpui::App) -> bool {
+    cx.try_global::<ModalOpen>().is_some_and(|open| open.0)
 }

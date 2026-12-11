@@ -2,8 +2,8 @@
 //! (11.5 px, subtle, 4 px above; red as an error), the `TextBox` frame and the overlay scroll thumb.
 
 use gpui::{
-    AnyElement, App, Div, Entity, Hsla, IntoElement, ParentElement as _, ScrollHandle, SharedString, Styled as _, Window,
-    div, prelude::*, px,
+    AnyElement, App, Div, Entity, Hsla, IntoElement, ParentElement as _, ScrollHandle, SharedString, Styled as _,
+    Window, div, prelude::*, px,
 };
 
 use crate::palette::Palette;

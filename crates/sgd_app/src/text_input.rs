@@ -200,6 +200,8 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
+        // A click focuses the box itself (a focusable ancestor must not take the focus on the way).
+        window.focus(&self.focus_handle, cx);
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         } else {
@@ -517,12 +519,11 @@ impl gpui::Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
-        let (display_text, text_color) =
-            if content.is_empty() {
-                (input.placeholder.clone(), palette.text_subtle)
-            } else {
-                (content, if input.disabled { palette.text_disabled } else { palette.text })
-            };
+        let (display_text, text_color) = if content.is_empty() {
+            (input.placeholder.clone(), palette.text_subtle)
+        } else {
+            (content, if input.disabled { palette.text_disabled } else { palette.text })
+        };
 
         let run = TextRun {
             len: display_text.len(),

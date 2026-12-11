@@ -19,7 +19,8 @@ use sgd_workspace::dialogs::{DialogModel, FieldId, FieldKind, FormModel, PathPic
 use sgd_workspace::platform::FilePicker;
 
 use crate::controls::{
-    CheckBox, DropItem, Dropdown, DropdownEvent, TextArea, TextAreaEvent, field_label, hint_line, icon_button, text_field,
+    CheckBox, DropItem, Dropdown, DropdownEvent, TextArea, TextAreaEvent, field_label, hint_line, icon_button,
+    text_field,
 };
 use crate::kit::ic;
 use crate::palette::Palette;
@@ -34,7 +35,7 @@ pub struct DialogPlatform {
 impl Global for DialogPlatform {}
 
 enum Widget {
-    Text(Entity<TextInput>),
+    Text { input: Entity<TextInput>, mono: bool },
     Area(Entity<TextArea>),
     Path { input: Entity<TextInput>, browse: FocusHandle },
     Choice(Entity<Dropdown>),
@@ -52,8 +53,12 @@ impl<D: FormModel> FormView<D> {
     pub fn new(dialog: Entity<D>, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![cx.observe(&dialog, |_, _, cx| cx.notify())];
         let mut widgets = HashMap::new();
-        let fields: Vec<(FieldId, WidgetPlan)> =
-            dialog.read(cx).form().fields().map(|(id, field)| (id, WidgetPlan::of(field.kind(), field.label()))).collect();
+        let fields: Vec<(FieldId, WidgetPlan)> = dialog
+            .read(cx)
+            .form()
+            .fields()
+            .map(|(id, field)| (id, WidgetPlan::of(field.kind(), field.label())))
+            .collect();
         for (id, plan) in fields {
             let widget = match plan {
                 WidgetPlan::Text { placeholder, multiline, monospace } if multiline => {
@@ -67,9 +72,10 @@ impl<D: FormModel> FormView<D> {
                     }));
                     Widget::Area(area)
                 }
-                WidgetPlan::Text { placeholder, .. } => {
-                    Widget::Text(Self::new_input(id, placeholder.unwrap_or_default(), &mut subscriptions, cx))
-                }
+                WidgetPlan::Text { placeholder, monospace, .. } => Widget::Text {
+                    input: Self::new_input(id, placeholder.unwrap_or_default(), &mut subscriptions, cx),
+                    mono: monospace,
+                },
                 WidgetPlan::Path => Widget::Path {
                     input: Self::new_input(id, SharedString::default(), &mut subscriptions, cx),
                     browse: cx.focus_handle().tab_stop(true),
@@ -122,7 +128,9 @@ impl<D: FormModel> FormView<D> {
                 return None;
             }
             match self.widgets.get(&id)? {
-                Widget::Text(input) | Widget::Path { input, .. } => Some(input.read(cx).focus_handle_ref().clone()),
+                Widget::Text { input, .. } | Widget::Path { input, .. } => {
+                    Some(input.read(cx).focus_handle_ref().clone())
+                }
                 Widget::Area(area) => Some(gpui::Focusable::focus_handle(area.read(cx), cx)),
                 Widget::Choice(dropdown) => Some(gpui::Focusable::focus_handle(dropdown.read(cx), cx)),
                 Widget::Check(handle) => Some(handle.clone()),
@@ -245,7 +253,7 @@ impl<D: FormModel> Render for FormView<D> {
                 }
             };
             match self.widgets.get(&row.id) {
-                Some(Widget::Text(input)) | Some(Widget::Path { input, .. }) => input.update(cx, |input, cx| {
+                Some(Widget::Text { input, .. }) | Some(Widget::Path { input, .. }) => input.update(cx, |input, cx| {
                     input.sync_text(&text, cx);
                     input.set_disabled(!row.enabled, cx);
                 }),
@@ -266,9 +274,9 @@ impl<D: FormModel> Render for FormView<D> {
             let id = row.id;
             let hint = row.hint.clone().filter(|hint| !hint.is_empty());
             let element: AnyElement = match widget {
-                Widget::Text(input) => div()
+                Widget::Text { input, mono } => div()
                     .child(field_label(row.label.clone(), &palette))
-                    .child(text_field(input, false, window, cx))
+                    .child(text_field(input, *mono, window, cx))
                     .children(hint.map(|hint| hint_line(hint, row.has_error, false, &palette)))
                     .into_any_element(),
                 Widget::Area(area) => div()
@@ -319,7 +327,9 @@ impl<D: FormModel> Render for FormView<D> {
                                 .enabled(row.enabled)
                                 .focus(handle)
                                 .on_toggle(move |checked, _, cx| {
-                                    dialog.update(cx, |dialog, cx| edit(dialog, cx, |form| form.set_checked(id, checked)));
+                                    dialog.update(cx, |dialog, cx| {
+                                        edit(dialog, cx, |form| form.set_checked(id, checked))
+                                    });
                                 }),
                         )
                         .children(hint.map(|hint| hint_line(hint, false, true, &palette)))

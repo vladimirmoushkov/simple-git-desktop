@@ -105,7 +105,13 @@ impl RenderOnce for CheckBox {
         }
         if enabled && let Some(handler) = handler {
             let on_click = handler.clone();
-            row = row.on_click(move |_, window, cx| on_click(!checked, window, cx));
+            let click_focus = focus.clone();
+            row = row.on_click(move |_, window, cx| {
+                if let Some(focus) = &click_focus {
+                    window.focus(focus, cx);
+                }
+                on_click(!checked, window, cx)
+            });
             row = row.on_action(move |_: &Toggle, window, cx| handler(!checked, window, cx));
         }
         row.child(

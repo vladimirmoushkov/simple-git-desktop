@@ -59,30 +59,20 @@ impl Render for SquashView {
             .flex_col()
             .gap(px(10.))
             .child(target_box(range, &palette))
-            .child(
-                div()
-                    .id("squash-commits")
-                    .max_h(px(96.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(commits.into_iter().map(|commit| {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .py(px(1.))
-                            .text_size(px(11.))
-                            .text_color(palette.text_muted)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .mr(px(8.))
-                                    .font_family(crate::assets::MONO_FONT)
-                                    .child(commit.short_id),
-                            )
-                            .child(div().flex_1().min_w(px(0.)).truncate().child(commit.subject))
-                    })),
-            )
+            .child(div().id("squash-commits").max_h(px(96.)).overflow_y_scroll().flex().flex_col().children(
+                commits.into_iter().map(|commit| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .py(px(1.))
+                        .text_size(px(11.))
+                        .text_color(palette.text_muted)
+                        .child(
+                            div().flex_none().mr(px(8.)).font_family(crate::assets::MONO_FONT).child(commit.short_id),
+                        )
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(commit.subject))
+                }),
+            ))
             .child(
                 div()
                     .child(field_label("Commit message", &palette))

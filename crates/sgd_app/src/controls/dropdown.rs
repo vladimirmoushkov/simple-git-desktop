@@ -7,9 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, App, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, actions, anchored, canvas, deferred, div, point, prelude::*,
-    px,
+    IntoElement, ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
 use crate::kit::{ic, icon};
@@ -243,28 +242,32 @@ impl Render for Dropdown {
                     .child(div().truncate().child(item.label.clone()))
             });
             deferred(
-                anchored().anchor(Anchor::TopLeft).attach(bounds, Anchor::BottomLeft).offset(point(px(0.), px(2.))).child(
-                    div()
-                        .id("drop-list")
-                        .occlude()
-                        .w(bounds.size.width)
-                        .max_h(px(320.))
-                        .py(px(4.))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .rounded(px(8.))
-                        .bg(palette.raised_bg)
-                        .border_1()
-                        .border_color(palette.popup_line)
-                        .shadow_lg()
-                        .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            // A press on the box itself is its own toggle.
-                            if !bounds.contains(&event.position) {
-                                this.close_list(window, cx);
-                            }
-                        }))
-                        .children(rows),
-                ),
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .attach(bounds, Anchor::BottomLeft)
+                    .offset(point(px(0.), px(2.)))
+                    .child(
+                        div()
+                            .id("drop-list")
+                            .occlude()
+                            .w(bounds.size.width)
+                            .max_h(px(320.))
+                            .py(px(4.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .rounded(px(8.))
+                            .bg(palette.raised_bg)
+                            .border_1()
+                            .border_color(palette.popup_line)
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                // A press on the box itself is its own toggle.
+                                if !bounds.contains(&event.position) {
+                                    this.close_list(window, cx);
+                                }
+                            }))
+                            .children(rows),
+                    ),
             )
             .with_priority(1)
         });
@@ -312,12 +315,12 @@ impl Render for Dropdown {
                         }
                     }))
                     .child(div().flex_1().min_w(px(0.)).truncate().child(label))
-                    .child(icon(ic::CHEVRON_DOWN, 12., if enabled { palette.text_muted } else { palette.text_disabled }))
-                    .child(
-                        canvas(move |bounds, _, _| bounds_cell.set(bounds), |_, _, _, _| {})
-                            .absolute()
-                            .size_full(),
-                    ),
+                    .child(icon(
+                        ic::CHEVRON_DOWN,
+                        12.,
+                        if enabled { palette.text_muted } else { palette.text_disabled },
+                    ))
+                    .child(canvas(move |bounds, _, _| bounds_cell.set(bounds), |_, _, _, _| {}).absolute().size_full()),
             )
             .children(list)
     }

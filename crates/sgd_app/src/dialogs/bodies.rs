@@ -7,9 +7,7 @@ use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
     PublishDialog, RewriteRemoteDialog, SwitchWithChangesDialog,
 };
-use sgd_workspace::workflow::{
-    CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog,
-};
+use sgd_workspace::workflow::{CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog};
 
 use super::cherry_pick_view::CherryPickView;
 use super::commit_editor_view::CommitEditorView;
@@ -64,9 +62,7 @@ pub fn build_body(dialog: &AnyDialog, _window: &mut gpui::Window, cx: &mut Conte
     }
     if let Some(model) = dialog.downcast::<UndoCommitDialog>() {
         let reader = model.clone();
-        let view = cx.new(|cx| {
-            FnBody::new(&model, move |_, cx| undo_commit(reader.read(cx), Palette::get(cx)), cx)
-        });
+        let view = cx.new(|cx| FnBody::new(&model, move |_, cx| undo_commit(reader.read(cx), Palette::get(cx)), cx));
         return Some(DialogBody::plain(view));
     }
     if let Some(model) = dialog.downcast::<CommitEditorDialog>() {

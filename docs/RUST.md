@@ -83,6 +83,110 @@ diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the curre
 - Port the C# tests that cover what you port, keeping their names in snake_case, and say which ones you left out.
 - Test data uses fictional names and `example.com` addresses.
 
+## Views
+
+The window is `sgd_app::workspace::Workspace` (C#: `MainWindow`). It only composes: the layout, the tab switch, the
+dialog host, the window's keys and the bench's hooks. Every area of the C# window is a module under
+`crates/sgd_app/src/views/`, mirroring `src/SimpleGit.Desktop/Views/`.
+
+### Module map
+
+| Area | Rust | C# |
+| --- | --- | --- |
+| Window, layout, keys, bench hooks | `workspace.rs` | `MainWindow.axaml(.cs)` |
+| Title, chips, flyout, sync button, caption buttons, app icon | `views/title_bar/` (`mod.rs`, `chip.rs`, `selector.rs`, `sync_button.rs`, `sync_card.rs`, `caption.rs`, `app_icon.rs`) | `TitleBar.axaml`, `Controls/SelectorPanel.axaml`, `SyncCard.axaml` |
+| Status row | `views/status_bar/` (`mod.rs`, `location.rs`, `live.rs`, `notice.rs`, `back.rs`) | `StatusBar.axaml` |
+| Sidebar tab strip | `views/sidebar.rs` | `Sidebar.axaml` (top row) |
+| Changes tab | `views/changes/` (`mod.rs`, `lists.rs`, `conflicts.rs`, `composer.rs`, `identity_picker.rs`, `commit_button.rs`) | `Sidebar.axaml` (`ChangesPane`), `ChangesView.axaml`, `ComposerView.axaml` |
+| Stash | `views/stash/` (`stash_row.rs`, `stash_pane.rs`) | `Sidebar.axaml` (`StashRow`), `StashView.axaml` |
+| Submodules | `views/submodules/` (`submodules_row.rs`, `submodules_pane.rs`, `detail.rs`) | `Sidebar.axaml` (`SubmodulesRow`), `SubmodulesView.axaml`, `SubmoduleDetailView.axaml` |
+| Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
+| History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`) | `HistoryView.axaml` |
+| Comparison | `comparison/` (unchanged) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
+| Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
+| Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
+| Shared row pieces | `views/rows.rs` | the `StatusKind` brushes, `ViewState` overlay |
+| Command binding, bounds probes, test harness | `views/command.rs`, `views/probe.rs`, `views/test_support.rs` | `Input/CommandBinder.cs`, the self-checks' lookups |
+| Dialogs, controls, text box, drawing helpers | `dialogs/`, `controls/`, `text_input.rs`, `kit.rs` (unchanged) | `Views/Dialogs`, `Theme/Controls.axaml` |
+
+### Entities and components
+
+- **An area that changes on its own is an entity** (`Render`) that reads its view models while it renders. The
+  big ones are cached GPUI views, embedded with `views::area(&entity, Area::area_style())`: the status row
+  (`StatusBar`), the Changes tab (`ChangesTab`) and the History tab (`HistoryTab`). A cached view is drawn again only
+  when it, or a view inside it, is notified, or when its bounds change, so a frame that scrolls the diff or opens
+  a flyout does not render the lists. **A cached view does not follow the entities it reads by itself**: its
+  constructor calls `views::redraw_on(&model, cx)` for every view model it shows (the `ViewState`s and the command
+  registry included). Forgetting one leaves stale data on screen.
+- **The title bar is an entity but not cached**: GPUI does not replay a cached view's window control areas
+  (`window_control_area`: the drag region, the caption buttons), so a cached title would stop moving the window.
+- **Views with state of their own** (a flyout, a text box, a scroll position, focus) are entities too: `Selector`,
+  `StashPane`, `SubmodulesPane`, `SubmoduleDetailView`, `CherryPickBannerView`. Inside an area they are embedded
+  uncached (`.child(entity)`).
+- **Everything else is a component**: a `RenderOnce` struct (`SidebarTabs`) or a function returning an element
+  (rows, chips, the composer, the stash row). The area that draws it passes it the data.
+- **A view only reads view models and calls their methods or commands.** No Git, no rules, no formatting of its
+  own: if a view needs a decision, the view model gets a method (and a test in `sgd_workspace`).
+
+### Commands
+
+`views/command.rs` is the port of `CommandBinder`. `element.bind_command(id, cx)` gives a clickable element the
+command's tooltip (its description and gesture, or why it is disabled) and runs the command on click through
+`CommandRegistry::execute`, which checks `can_execute` again. `command::command(id, cx)` returns a `CommandView` (label,
+description, tooltip, gesture, enabled, visible) for controls that draw a state from it, such as the pager's muted
+chevrons; `command::execute(id, window, cx)` runs one from a mouse-down or a key handler. The registry is the window's
+global (`dialogs::DialogCommands`). When the accessibility layer lands, it sets the accessible name (label), help text
+(description) and accelerator key (gesture) in `bind_command`, so every bound control gets them. Hard-coded tooltips on
+command buttons are a bug.
+
+### Bounds probes
+
+`kit::probe(id)` (defined in `views/probe.rs`) records its parent's window bounds under `id` for the bench, the view
+tests and the self-checks: `tab:changes`, `tab:history`, `refresh`, `unstaged:<i>`, `staged:<i>`, `commit:<i>`,
+`file:<i>`, `diff:next`. Name new probes `<thing>` or `<list>:<index>` and keep the existing ones on the same targets
+(the bench clicks them). An area wraps its content in `probe_scope(cx.entity_id(), ...)`, and the window's render
+calls `UiBounds::begin_frame` with the areas it shows, so only what the latest frame drew is in the map even when a
+cached area was reused. Probes in an entity nested in an area belong to the area's scope; such an entity must not
+be cached itself.
+
+### Focus and keys
+
+The window's root owns the focus handle of the lists (`SgWorkspace` key context): Up and Down go to the shown tab's
+`move_selection`, and every other key reaches `CommandRegistry::dispatch_keystroke` (C#: `KeyboardShortcuts`),
+except while a dialog is open. F6 and Shift+F6 move focus between that handle and the shown comparison pane. A
+flyout returns focus to the root handle when it closes (`TitleBar::new` takes it); dialogs return focus themselves
+(`DialogHost`). A view's own keys are GPUI actions bound in its key context with a `bind_keys` called from
+`app::run` (see `title_bar::selector`).
+
+### Test harness
+
+`views/test_support.rs` (`#[cfg(test)]`) gives `ViewHarness::open(cx, &checkout)`: the real window over a real shell
+on a disposable checkout, in a `VisualTestContext`, with a private Git configuration (sgd_workspace's
+`tests/common`, included by path, with `Sandbox`), temporary settings with `CheckForUpdates` off, a `ManualClock`
+(`advance`) and no HTTP client. Helpers: `wait_until`, `settle`, `draw`, `read`, `bounds`, `probes`, `click` (the
+middle of a probe), `click_at`, `press` (GPUI keystrokes; `primary()` is "ctrl" or "cmd"), `command`. The test window
+draws after every change, so probes are those of the latest frame. `views/view_tests.rs` has two examples. Put an
+area's tests in `views/<area>/tests.rs` (`#[cfg(test)] mod tests;`), named after what the user sees, as the
+equivalents of that area's C# self-checks. Run them with
+`cargo test -p sgd_app --profile dev-opt --lib views::`.
+
+### Ownership for the view agents
+
+Each agent owns its files and touches `workspace.rs` and `views/mod.rs` for at most a line or two (a field and its
+place in the layout). Every stub starts with `//! TODO(port): <C# file>` and names the view model it binds; stubs draw
+nothing, so the window looks as before until they are ported.
+
+| Agent | Owns | Stubs to port (C#) |
+| --- | --- | --- |
+| A: title bar, selectors, sync card, window chrome | `views/title_bar/*` | `sync_card.rs` (`SyncCard.axaml`); the sync menu's commands and the chips' actions in `sync_button.rs`, `mod.rs`, `selector.rs` (`TitleBar.axaml`, `SelectorPanel.axaml`); the submodule's parent in the repository chip |
+| B: Changes, composer, conflicts | `views/changes/*`, `views/rows.rs` | `identity_picker.rs` (`ComposerView.axaml`'s identity flyout), `commit_button.rs` (`CommitButton` states), `conflicts.rs` (`Sidebar.axaml`'s `ConflictTools`, `CherryPickNote`; conflict rows in `lists.rs`, `ChangesView.axaml`), the message editor in `composer.rs` |
+| C: stash, submodules, cherry-pick banner | `views/stash/*`, `views/submodules/*`, `views/cherry_pick_banner.rs` | `stash_pane.rs` (`StashView.axaml`), `submodules_row.rs` (`SubmodulesRow`), `submodules_pane.rs` (`SubmodulesView.axaml`), `detail.rs` (`SubmoduleDetailView.axaml`), `cherry_pick_banner.rs` (`CherryPickBannerView.axaml`) |
+| D: History, comparison toolbar | `views/history/*`, `comparison/mod.rs` (header and toolbar; agree on `comparison/view.rs` with whoever owns the diff) | `search.rs` (`SearchBox`, Clear search, `MarksLegend`), `branch_row.rs` (`BranchRow`, `OtherBranchNote`), `selection_bar.rs` (`SquashBar`, the context menu); `ParentPicker` in `files.rs` |
+| E: status row, welcome, keyboard and focus | `views/status_bar/*`, `views/welcome.rs`, `views/sidebar.rs`, `views/splitter.rs`, the Keys section of `workspace.rs` | `notice.rs` (`NoticeButtons`), `back.rs` (`BackToSuperprojectButton`), `live.rs` (`Busy`, `Error` details), `welcome.rs` (`WelcomeView.axaml`), `splitter.rs` (`SidebarSplitter`), the tab order and focus rules (`KeyboardShortcuts`) |
+
+`views/command.rs`, `views/probe.rs`, `views/test_support.rs` and `views/mod.rs` are shared: change them in a commit of
+their own and say so in the report.
+
 ## Commands
 
 ```sh

@@ -121,7 +121,7 @@ pub fn run() {
         );
         cx.set_global(palette_for(cx));
         crate::text_input::bind_keys(cx);
-        crate::selector::bind_keys(cx);
+        crate::views::title_bar::selector::bind_keys(cx);
         crate::workspace::bind_keys(cx);
         crate::controls::bind_keys(cx);
         crate::dialogs::bind_keys(cx);

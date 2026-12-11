@@ -204,7 +204,18 @@ fn shape(window: &Window, text: &str, font_size: Pixels, font: &gpui::Font, colo
     window.text_system().shape_line(text, font_size, &[run(len, font, color)], None)
 }
 
-/// `text` cut in the middle ("long-na…me.rs") so that it fits `width`.
+/// Where a text too long for its width is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trim {
+    /// "long-na…me.rs": both ends stay (the end gets the extra character: extensions stay visible).
+    Middle,
+    /// "…\dev\orchard": the end stays.
+    Start,
+    /// "C:\Users…\orchard": the first `n` characters and the end stay (Avalonia's `PrefixCharacterEllipsis`).
+    Prefix(usize),
+}
+
+/// `text` cut so that it fits `width`.
 fn middle_trim(
     window: &Window,
     text: &str,
@@ -212,22 +223,24 @@ fn middle_trim(
     font_size: Pixels,
     font: &gpui::Font,
     color: Hsla,
-    start: bool,
+    trim: Trim,
 ) -> ShapedLine {
     let full = shape(window, text, font_size, font, color);
     if full.width <= width {
         return full;
     }
     let chars: Vec<char> = text.chars().collect();
-    // Keep `keep` characters, split between both ends (the end gets the extra one: extensions stay visible).
+    // Keep `keep` characters, split between both ends.
     let build = |keep: usize| -> String {
-        if start {
+        if trim == Trim::Start {
             let mut s = String::from("…");
             s.extend(chars[chars.len() - keep..].iter());
             return s;
         }
-        let tail = keep.div_ceil(2);
-        let head = keep - tail;
+        let (head, tail) = match trim {
+            Trim::Prefix(prefix) if keep > prefix => (prefix, keep - prefix),
+            _ => (keep / 2, keep.div_ceil(2)),
+        };
         let mut s: String = chars[..head].iter().collect();
         s.push('…');
         s.extend(chars[chars.len() - tail..].iter());
@@ -252,17 +265,22 @@ pub struct MiddleText {
     color: Hsla,
     font_size: f32,
     weight: gpui::FontWeight,
-    start: bool,
+    trim: Trim,
 }
 
 pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
-    MiddleText { text: text.into(), color, font_size: 13., weight: gpui::FontWeight::NORMAL, start: false }
+    MiddleText { text: text.into(), color, font_size: 13., weight: gpui::FontWeight::NORMAL, trim: Trim::Middle }
 }
 
 impl MiddleText {
     /// Trim at the start instead of the middle ("…\dev\orchard"), for paths.
     pub fn trim_start(mut self) -> Self {
-        self.start = true;
+        self.trim = Trim::Start;
+        self
+    }
+    /// Keep the first `n` characters and the end ("C:\Users…\orchard"), for paths in a list.
+    pub fn keep_head(mut self, n: usize) -> Self {
+        self.trim = Trim::Prefix(n);
         self
     }
     pub fn size(mut self, px_size: f32) -> Self {
@@ -339,8 +357,7 @@ impl Element for MiddleText {
         cx: &mut App,
     ) {
         let font = self.font();
-        let line =
-            middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.start);
+        let line = middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.trim);
         let line_height = px((self.font_size * 1.3).round());
         let _ = line.paint(bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
     }
@@ -419,7 +436,7 @@ impl Element for PathText {
         let name_line = if name_full.width <= width {
             name_full
         } else {
-            middle_trim(window, &self.name, width, name_size, &font, self.color, false)
+            middle_trim(window, &self.name, width, name_size, &font, self.color, Trim::Middle)
         };
         let name_width = name_line.width;
         let _ = name_line.paint(point(bounds.origin.x, y_name), line_height, gpui::TextAlign::Left, None, window, cx);

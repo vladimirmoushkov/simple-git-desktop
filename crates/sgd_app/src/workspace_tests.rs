@@ -79,6 +79,24 @@ fn f5_refreshes_and_a_shortcut_opens_its_dialog(cx: &mut TestAppContext) {
     assert!(open_after, "{} opens Settings", settings_commands::OPEN_SETTINGS);
 }
 
+#[gpui::test]
+fn the_view_tabs_are_a_named_tab_list_with_the_selected_one_marked_and_the_arrows_switch_them(cx: &mut TestAppContext) {
+    let (_sandbox, mut view) = open(cx, "keys_tabs");
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(gpui::Role::TabList, "Views");
+    assert_eq!(tree.expect(gpui::Role::Tab, "Changes").selected, Some(true));
+    assert_eq!(tree.expect(gpui::Role::Tab, "History").selected, Some(false));
+    assert!(tree.expect(gpui::Role::Tab, "History").description.is_some(), "a tab's help is its command's tooltip");
+    tree.expect(gpui::Role::Button, "Refresh");
+
+    let handle = view.read(|workspace, _| workspace.tabs_focus().clone());
+    view.cx.update(|window, cx| window.focus(&handle, cx));
+    view.press("right");
+    assert_eq!(view.read(|workspace, cx| workspace.current_tab(cx)), Tab::History);
+    view.press("left");
+    assert_eq!(view.read(|workspace, cx| workspace.current_tab(cx)), Tab::Changes);
+}
+
 // ------------------------------------------------------------------------------------------------ F6
 
 #[gpui::test]

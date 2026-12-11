@@ -59,6 +59,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", PreviousTabStop, Some("SgWorkspace")),
     ]);
     splitter::bind_keys(cx);
+    crate::views::sidebar::bind_keys(cx);
 }
 
 /// Timing events for the bench. `Workspace::render` decides that a frame shows something and schedules the event
@@ -133,6 +134,8 @@ pub struct Workspace {
     /// the sidebar and the comparison).
     title_scope: FocusHandle,
     comparison_scope: FocusHandle,
+    /// The tab strip's focus (one tab stop; Left and Right switch the tab).
+    tabs_focus: FocusHandle,
     /// The sidebar's width and its splitter (`views::splitter`); the width is kept in the settings once it stops moving.
     sidebar: Entity<SidebarWidth>,
     splitter: Entity<Splitter>,
@@ -268,6 +271,7 @@ impl Workspace {
             focus,
             title_scope: cx.focus_handle(),
             comparison_scope: cx.focus_handle(),
+            tabs_focus: cx.focus_handle().tab_stop(true),
             sidebar,
             splitter,
             save_width: Task::ready(()),
@@ -744,7 +748,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .bg(palette.panel_bg)
-                    .child(SidebarTabs { current: tab, changes_count })
+                    .child(SidebarTabs { current: tab, changes_count, focus: self.tabs_focus.clone() })
                     .child(shown),
             )
             .child(splitter::seam(palette))
@@ -840,6 +844,10 @@ impl Workspace {
             FocusPlace::Welcome => self.welcome.read(cx).tab_stops(cx).iter().any(|handle| handle.is_focused(window)),
             FocusPlace::Dialog => self.dialog_host.read(cx).surface().contains_focused(window, cx),
         }
+    }
+
+    pub(crate) fn tabs_focus(&self) -> &FocusHandle {
+        &self.tabs_focus
     }
 
     pub(crate) fn splitter(&self) -> &Entity<Splitter> {

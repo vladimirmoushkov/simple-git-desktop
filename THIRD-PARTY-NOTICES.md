@@ -1,26 +1,30 @@
 # Third-party notices
 
-Simple Git Desktop is licensed under the [GNU General Public License, version 3 or later](LICENSE) (GPL-3.0-or-later). The release packages include the components below, each under its own license. The license texts that the packages must carry are in the package's `licenses` folder (`app/licenses` on Linux, `Contents/MacOS/licenses` inside the macOS app, `licenses` on Windows).
+Simple Git Desktop is licensed under the [GNU General Public License, version 3 or later](LICENSE) (GPL-3.0-or-later). The release packages include the components below, each under its own license.
 
-## Components in the release packages
+There are two editions in this repository: the C# edition (Avalonia, `src/`) and the Rust edition (GPUI, `crates/`) that replaces it. The tables say which one a component belongs to: **C#**, **Rust**, or **both**.
 
-| Component | Used for | License | Source |
-| --- | --- | --- | --- |
-| .NET runtime 10 | Runtime, included in every package | MIT (with the third-party notices of the runtime) | [dotnet/runtime](https://github.com/dotnet/runtime) |
-| Avalonia 12.2 (Avalonia, Desktop, Themes.Fluent, Skia, HarfBuzz, Win32, X11, Native, FreeDesktop, Remote.Protocol, Headless) | User interface | MIT | [AvaloniaUI/Avalonia](https://github.com/AvaloniaUI/Avalonia) |
-| ANGLE (Avalonia.Angle.Windows.Natives) | OpenGL ES on Direct3D, Windows | BSD-3-Clause | [google/angle](https://github.com/google/angle) |
-| SkiaSharp 3.119 and Skia | 2D graphics | MIT (SkiaSharp), BSD-3-Clause (Skia) | [mono/SkiaSharp](https://github.com/mono/SkiaSharp) |
-| HarfBuzzSharp 8.3 and HarfBuzz | Text shaping | MIT (HarfBuzzSharp), MIT "Old MIT" (HarfBuzz) | [mono/SkiaSharp](https://github.com/mono/SkiaSharp), [harfbuzz/harfbuzz](https://github.com/harfbuzz/harfbuzz) |
-| MicroCom.Runtime 0.11 | COM interop used by Avalonia | MIT | [kekekeks/MicroCom](https://github.com/kekekeks/MicroCom) |
-| Tmds.DBus.Protocol 0.94 | D-Bus on Linux, used by Avalonia | MIT | [tmds/Tmds.DBus](https://github.com/tmds/Tmds.DBus) |
-| LibGit2Sharp 0.32 | In-process Git reads | MIT | [libgit2/libgit2sharp](https://github.com/libgit2/libgit2sharp) |
-| libgit2 (LibGit2Sharp.NativeBinaries 2.0.324) | Native Git library | GPL-2.0 with the linking exception | [libgit2/libgit2](https://github.com/libgit2/libgit2) |
-| TextMateSharp 2.0 and TextMateSharp.Grammars 2.0 | Syntax coloring in diffs | MIT; each bundled grammar keeps its own license, as listed in the TextMateSharp repository | [danipen/TextMateSharp](https://github.com/danipen/TextMateSharp) |
-| Onigwrap 1.0 and Oniguruma | Regular expressions for the grammars | MIT (Onigwrap), BSD-2-Clause (Oniguruma) | [aikawayataro/Onigwrap](https://github.com/aikawayataro/Onigwrap), [kkos/oniguruma](https://github.com/kkos/oniguruma) |
-| Markdig 1.6 | Markdown rendering | BSD-2-Clause | [xoofx/markdig](https://github.com/xoofx/markdig) |
-| Inter (Avalonia.Fonts.Inter) | Interface font | SIL Open Font License 1.1 | [rsms/inter](https://github.com/rsms/inter) |
-| JetBrains Mono | Diff and code font | SIL Open Font License 1.1 ([text](src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-OFL.txt)) | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) |
-| Lucide | Icon geometry (generated into the app by `design/generate_icons.py`) | ISC ([text](design/LUCIDE-LICENSE.txt)) | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) |
+**Every package carries these files in its `licenses` folder:** `LICENSE` (the GPL), `NOTICE` (the copyright and the warranty disclaimer), this file, the license texts of the fonts (and the icons, in the Rust edition), libgit2's license (a file of its own in the C# edition) and, in the Rust edition, `THIRD-PARTY-LICENSES.txt`: the generated list of every Rust crate in the build with its license and the full license and notice texts, libgit2's and the C code in the `-sys` crates included. The folder is `licenses` next to the executable on Windows (zip, MSI and MSIX), `Contents/Resources/licenses` in the macOS app (the C# edition also links it from `Contents/MacOS`), and `/opt/simple-git-desktop/app/licenses` on Linux (the Debian package's `copyright` file repeats the texts). Settings' About group names the license and says where to find it.
+
+## The C# edition: components in the release packages
+
+| Component | Used for | License | Source | Edition |
+| --- | --- | --- | --- | --- |
+| .NET runtime 10 | Runtime, included in every package | MIT (with the third-party notices of the runtime) | [dotnet/runtime](https://github.com/dotnet/runtime) | C# |
+| Avalonia 12.2 (Avalonia, Desktop, Themes.Fluent, Skia, HarfBuzz, Win32, X11, Native, FreeDesktop, Remote.Protocol, Headless) | User interface | MIT | [AvaloniaUI/Avalonia](https://github.com/AvaloniaUI/Avalonia) | C# |
+| ANGLE (Avalonia.Angle.Windows.Natives) | OpenGL ES on Direct3D, Windows | BSD-3-Clause | [google/angle](https://github.com/google/angle) | C# |
+| SkiaSharp 3.119 and Skia | 2D graphics | MIT (SkiaSharp), BSD-3-Clause (Skia) | [mono/SkiaSharp](https://github.com/mono/SkiaSharp) | C# |
+| HarfBuzzSharp 8.3 and HarfBuzz | Text shaping | MIT (HarfBuzzSharp), MIT "Old MIT" (HarfBuzz) | [mono/SkiaSharp](https://github.com/mono/SkiaSharp), [harfbuzz/harfbuzz](https://github.com/harfbuzz/harfbuzz) | C# |
+| MicroCom.Runtime 0.11 | COM interop used by Avalonia | MIT | [kekekeks/MicroCom](https://github.com/kekekeks/MicroCom) | C# |
+| Tmds.DBus.Protocol 0.94 | D-Bus on Linux, used by Avalonia | MIT | [tmds/Tmds.DBus](https://github.com/tmds/Tmds.DBus) | C# |
+| LibGit2Sharp 0.32 | In-process Git reads | MIT | [libgit2/libgit2sharp](https://github.com/libgit2/libgit2sharp) | C# |
+| libgit2 (LibGit2Sharp.NativeBinaries 2.0.324) | Native Git library | GPL-2.0 with the linking exception | [libgit2/libgit2](https://github.com/libgit2/libgit2) | C# and Rust |
+| TextMateSharp 2.0 and TextMateSharp.Grammars 2.0 | Syntax coloring in diffs | MIT; each bundled grammar keeps its own license, as listed in the TextMateSharp repository | [danipen/TextMateSharp](https://github.com/danipen/TextMateSharp) | C# |
+| Onigwrap 1.0 and Oniguruma | Regular expressions for the grammars | MIT (Onigwrap), BSD-2-Clause (Oniguruma) | [aikawayataro/Onigwrap](https://github.com/aikawayataro/Onigwrap), [kkos/oniguruma](https://github.com/kkos/oniguruma) | C# |
+| Markdig 1.6 | Markdown rendering | BSD-2-Clause | [xoofx/markdig](https://github.com/xoofx/markdig) | C# |
+| Inter (Avalonia.Fonts.Inter) | Interface font | SIL Open Font License 1.1 ([text](src/SimpleGit.Desktop/Assets/Fonts/Inter-OFL.txt)) | [rsms/inter](https://github.com/rsms/inter) | C# and Rust |
+| JetBrains Mono | Diff and code font | SIL Open Font License 1.1 ([text](src/SimpleGit.Desktop/Assets/Fonts/JetBrainsMono-OFL.txt)) | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) | C# and Rust |
+| Lucide | Icon geometry (generated into the app by `design/generate_icons.py`) | ISC ([text](design/LUCIDE-LICENSE.txt)) | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | C# and Rust |
 
 ## Source-only components
 
@@ -32,15 +36,28 @@ These are used by projects in this repository that are not part of the release p
 | xUnit v3 and the .NET test SDK | Tests | Apache-2.0 / MIT | [xunit/xunit](https://github.com/xunit/xunit), [microsoft/vstest](https://github.com/microsoft/vstest) |
 | Microsoft.Diagnostics.Tracing.TraceEvent | Benchmark tools in `tools/` | MIT | [microsoft/perfview](https://github.com/microsoft/perfview) |
 
-## The Rust edition (in development)
+## The Rust edition
 
-The GPUI edition in `crates/` is not in a release yet. Its full list is written with its packages; its main
-components so far:
+The GPUI edition in `crates/` is not in a release yet. The **complete list** is `licenses/THIRD-PARTY-LICENSES.txt`, generated by `python tools/gpui/licences.py generate` from `Cargo.lock` and the crates' own license files: 474 third-party crates across Windows, macOS and Linux, each with its name, version, license and the full license and notice texts. CI runs `python tools/gpui/licences.py check`, so the committed file always matches the lock file, and `python tools/gpui/licences.py audit` checks every license against the GPL (see `docs/RUST.md`). The main components:
 
-| Component | Used for | License | Source |
-| --- | --- | --- | --- |
-| GPUI | User interface framework | Apache-2.0 | [zed-industries/gpui](https://github.com/zed-industries/gpui) |
-| Zed's `ui`, `theme`, `icons` and `menu` crates | Interface components | GPL-3.0-or-later | [zed-industries/zed](https://github.com/zed-industries/zed) |
-| libgit2 (through the `git2` crate) | In-process Git reads | GPL-2.0 with the linking exception (libgit2), MIT or Apache-2.0 (`git2`) | [libgit2/libgit2](https://github.com/libgit2/libgit2), [rust-lang/git2-rs](https://github.com/rust-lang/git2-rs) |
-| tree-sitter and its grammars | Syntax colours | MIT | [tree-sitter/tree-sitter](https://github.com/tree-sitter/tree-sitter) |
-| ureq, rustls, ring, rustls-platform-verifier | The update check's HTTPS request | MIT or Apache-2.0 (ring: Apache-2.0 and ISC) | [algesten/ureq](https://github.com/algesten/ureq), [rustls/rustls](https://github.com/rustls/rustls) |
+| Component | Used for | License | Source | Edition |
+| --- | --- | --- | --- | --- |
+| GPUI (`gpui`, `gpui_platform` and its Windows, macOS and Linux platform crates, `collections`, `refineable`, `sum_tree`) | User interface framework | Apache-2.0 | [zed-industries/gpui](https://github.com/zed-industries/gpui) | Rust |
+| Zed's `ui`, `theme`, `icons`, `menu`, `component` and `syntax_theme` crates | Interface components | GPL-3.0-or-later | [zed-industries/zed](https://github.com/zed-industries/zed) | Rust |
+| taffy | Layout | MIT | [DioxusLabs/taffy](https://github.com/DioxusLabs/taffy) | Rust |
+| resvg, usvg, tiny-skia | Drawing the SVG icons | Apache-2.0 or MIT (resvg, usvg), BSD-3-Clause (tiny-skia) | [linebender/resvg](https://github.com/linebender/resvg) | Rust |
+| wgpu, naga, cosmic-text, swash, skrifa and read-fonts, harfrust, fontdb, Zed's font-kit fork | Rendering and text on Linux; text on macOS | MIT or Apache-2.0 (harfrust, fontdb, font-kit: MIT) | [gfx-rs/wgpu](https://github.com/gfx-rs/wgpu), [pop-os/cosmic-text](https://github.com/pop-os/cosmic-text), [googlefonts/fontations](https://github.com/googlefonts/fontations) | Rust |
+| windows (windows-rs) | Direct3D, DirectWrite and the Win32 API on Windows | MIT or Apache-2.0 | [microsoft/windows-rs](https://github.com/microsoft/windows-rs) | Rust |
+| objc2 and its framework crates, core-foundation, core-graphics, core-text | AppKit, Metal and Core Text on macOS | MIT (objc2), Zlib or Apache-2.0 or MIT (framework crates), MIT or Apache-2.0 (core-*) | [madsmtm/objc2](https://github.com/madsmtm/objc2), [servo/core-foundation-rs](https://github.com/servo/core-foundation-rs) | Rust |
+| wayland-client, x11rb, xkbcommon, ashpd, calloop and others | Windowing and portals on Linux | MIT | [Smithay/wayland-rs](https://github.com/Smithay/wayland-rs), [psychon/x11rb](https://github.com/psychon/x11rb) | Rust |
+| libgit2, through the `git2` and `libgit2-sys` crates (feature `vendored-libgit2`: no HTTPS or SSH) | In-process Git reads | GPL-2.0 with the libgit2 linking exception (libgit2, and the libraries it bundles), MIT or Apache-2.0 (`git2`) | [libgit2/libgit2](https://github.com/libgit2/libgit2), [rust-lang/git2-rs](https://github.com/rust-lang/git2-rs) | Rust (the C# edition has libgit2 too, above) |
+| tree-sitter, its runtime, and the grammars for C, C++, C#, CSS, Go, HTML, Java, JavaScript, JSON, Markdown, Python, Rust, TypeScript and XML | Syntax colours | MIT | [tree-sitter/tree-sitter](https://github.com/tree-sitter/tree-sitter) | Rust |
+| ureq, rustls, rustls-webpki, rustls-platform-verifier, ring | The update check's HTTPS request | MIT or Apache-2.0 (ureq, rustls, rustls-platform-verifier), ISC (rustls-webpki), Apache-2.0 and ISC with BoringSSL and fiat-crypto code (ring) | [algesten/ureq](https://github.com/algesten/ureq), [rustls/rustls](https://github.com/rustls/rustls), [briansmith/ring](https://github.com/briansmith/ring) | Rust |
+| zlib (`libz-sys`, in libgit2) and FreeType (`freetype-sys`, Linux builds only) | Compression; font rasterization | Zlib; FreeType License (FTL) | [rust-lang/libz-sys](https://github.com/rust-lang/libz-sys), [freetype.org](https://freetype.org) | Rust |
+| option-ext | Small helper of the `dirs` crate | MPL-2.0 (unmodified; source on [crates.io](https://crates.io/crates/option-ext)) | [soc/option-ext](https://github.com/soc/option-ext) | Rust |
+| serde, serde_json, chrono, url, regex, futures, unicode-segmentation and about 300 more | Data formats, text, async | MIT or Apache-2.0, and a few Unlicense, Zlib, BSD, Unicode-3.0 and ISC | [crates.io](https://crates.io) | Rust |
+| Inter 3.019 | Interface font, embedded in the app | SIL Open Font License 1.1 ([text](crates/sgd_app/assets/fonts/Inter-OFL.txt)) | [rsms/inter](https://github.com/rsms/inter) | C# and Rust |
+| JetBrains Mono 2.304 | Diff and code font, embedded in the app | SIL Open Font License 1.1 ([text](crates/sgd_app/assets/fonts/JetBrainsMono-OFL.txt)) | [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono) | C# and Rust |
+| Lucide | Icons (SVG files in `crates/sgd_app/assets/icons`) | ISC ([text](design/LUCIDE-LICENSE.txt)) | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | C# and Rust |
+
+Where a crate offers a choice ("MIT OR Apache-2.0"), the build uses the option with the fewest conditions, and the bundle says which. One crate offers GPL-2.0-only as an alternative (`self_cell`: Apache-2.0 OR GPL-2.0-only); it is used under Apache-2.0, because GPL-2.0-only cannot be combined with GPL-3.0-or-later. libgit2 is under GPL-2.0 with a linking exception that lets programs under other terms link it; this program (GPL-3.0-or-later) does, and does not change libgit2.

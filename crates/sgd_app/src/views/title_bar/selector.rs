@@ -1,269 +1,493 @@
-//! The flyout of the repository, worktree and branch chips (`Controls/SelectorPanel.axaml`): a search field that
-//! filters, two-line rows with tags and hover actions, an optional footer, keyboard Up/Down/Enter/Escape.
+//! The flyout of the repository, worktree and branch chips. Port of `Controls/SelectorPanel.axaml(.cs)` (`SelectorPanel`
+//! and `SelectorFlyout`) over `sgd_workspace::selectors::SelectorViewModel`: a filter field that has the focus (typing
+//! filters, Down and Up move the highlight, Page Down and Page Up eight rows, Enter accepts, Escape closes), rows with
+//! a title, a muted detail, tags and a secondary line, row actions on hover and on the highlighted row, labelled
+//! footer commands, and the empty, loading and error message.
+//!
+//! - Generic over the row type through `FlyoutRow` (what a row action runs on: `HeaderActions::run_row_action`).
+//! - Rows are fixed-height (35 px, 46 px with a second line) so the rows below one never move when its actions show,
+//!   and only the rows near the viewport are built (C#: the virtualized `ListBox`).
+//! - Deviations: the title, detail and tags share a row by flex shrink (C#'s `ShrinkPanel` narrows the longest
+//!   first); hover does not move the highlight (it does not in C# either: hover has its own surface).
+
+use std::sync::Arc;
 
 use gpui::{
-    Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, Styled, Window, actions, div, prelude::*, px,
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, actions, div, point, prelude::*, px,
 };
+use sgd_workspace::commands::CommandRegistry;
+use sgd_workspace::header::RowTarget;
+use sgd_workspace::selectors::{
+    BranchItem, RepositoryItem, SelectorEvent, SelectorItem, SelectorRow, SelectorViewModel, WorktreeItem,
+};
+use sgd_workspace::shell::TitleBarViewModel;
 
-use crate::kit::{self, icon, tag};
+use super::icons::icon_path;
+use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
+use crate::kit::{self, icon, middle_text, probe, tag, tip};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent, field_frame};
+use crate::views::command;
 
-actions!(sg_selector, [SelectNext, SelectPrev]);
+actions!(sg_selector, [SelectNext, SelectPrev, PageDown, PageUp]);
 
-pub fn bind_keys(cx: &mut gpui::App) {
+/// Binds the keys of the title bar's popups: the flyouts' list (here) and the sync menu.
+pub fn bind_keys(cx: &mut App) {
+    super::sync_menu::bind_keys(cx);
     cx.bind_keys([
         gpui::KeyBinding::new("down", SelectNext, Some("SgSelector")),
         gpui::KeyBinding::new("up", SelectPrev, Some("SgSelector")),
+        gpui::KeyBinding::new("pagedown", PageDown, Some("SgSelector")),
+        gpui::KeyBinding::new("pageup", PageUp, Some("SgSelector")),
     ]);
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct SelItem {
-    pub title: SharedString,
-    pub detail: Option<SharedString>,
-    pub subtitle: Option<SharedString>,
-    pub tags: Vec<&'static str>,
-    pub current: bool,
-    /// Row actions (icon path, tooltip), shown on hover and on the cursor row; inert.
-    pub actions: Vec<(&'static str, &'static str)>,
+/// A row type the flyout shows: what a row action of it runs on.
+pub trait FlyoutRow: SelectorRow {
+    fn target(item: Arc<Self>) -> RowTarget;
 }
 
-#[derive(Clone, Debug)]
-pub enum SelectorEvent {
-    /// The row with this index in the original item list was chosen.
-    Chosen(usize),
+impl FlyoutRow for RepositoryItem {
+    fn target(item: Arc<Self>) -> RowTarget {
+        RowTarget::Repository(item)
+    }
 }
 
-pub struct Selector {
-    items: Vec<SelItem>,
-    visible: Vec<usize>,
-    cursor: usize,
+impl FlyoutRow for WorktreeItem {
+    fn target(item: Arc<Self>) -> RowTarget {
+        RowTarget::Worktree(item)
+    }
+}
+
+impl FlyoutRow for BranchItem {
+    fn target(item: Arc<Self>) -> RowTarget {
+        RowTarget::Branch(item)
+    }
+}
+
+/// A one-line row: the title's line plus the padding the C# row has (5 + 6) and the 22 px minimum of the action buttons.
+pub const ROW_HEIGHT: f32 = 35.;
+/// A row with a second line (the path, where a branch is checked out).
+pub const TWO_LINE_ROW_HEIGHT: f32 = 46.;
+/// The most the flyout is high (C#: `MaxHeight` 420).
+pub const MAX_HEIGHT: f32 = 420.;
+/// How far past the viewport rows are built.
+const OVERDRAW: f32 = 140.;
+/// Page Up and Page Down.
+const PAGE: isize = 8;
+
+fn base<T: SelectorRow>(item: &Arc<T>) -> &SelectorItem {
+    (**item).as_ref()
+}
+
+fn row_height(item: &SelectorItem) -> f32 {
+    if item.has_subtitle() { TWO_LINE_ROW_HEIGHT } else { ROW_HEIGHT }
+}
+
+pub struct SelectorPanel<T: FlyoutRow> {
+    /// The probe prefix: `repository`, `worktree`, `branch`.
+    kind: &'static str,
+    model: Entity<SelectorViewModel<T>>,
+    title: Entity<TitleBarViewModel>,
     input: Entity<TextInput>,
-    footer: Vec<(&'static str, &'static str)>,
-    empty_message: &'static str,
     width: f32,
     scroll: ScrollHandle,
     focus: FocusHandle,
-    _subscription: gpui::Subscription,
+    /// The key of the row the list last scrolled to.
+    revealed: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<SelectorEvent> for Selector {}
-impl EventEmitter<DismissEvent> for Selector {}
+impl<T: FlyoutRow> EventEmitter<DismissEvent> for SelectorPanel<T> {}
 
-impl Focusable for Selector {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+impl<T: FlyoutRow> Focusable for SelectorPanel<T> {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 
-impl Selector {
+impl<T: FlyoutRow> SelectorPanel<T> {
+    /// The panel over `model`, which has been opened (`SelectorViewModel::opened`). The filter field takes the focus.
     pub fn new(
-        placeholder: &'static str,
-        items: Vec<SelItem>,
-        footer: Vec<(&'static str, &'static str)>,
-        empty_message: &'static str,
+        kind: &'static str,
+        model: Entity<SelectorViewModel<T>>,
+        title: Entity<TitleBarViewModel>,
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| TextInput::new(placeholder, cx));
-        let subscription = cx.subscribe(&input, |this, _input, event: &TextInputEvent, cx| match event {
-            TextInputEvent::Changed => this.refilter(cx),
-            TextInputEvent::Confirm => this.choose(cx),
-            TextInputEvent::Cancel => cx.emit(DismissEvent),
-        });
+        let placeholder = model.read(cx).placeholder().clone();
+        let input = cx.new(|cx| TextInput::new(placeholder.clone(), cx).label(placeholder).tab_stop(false));
+        let subscriptions = vec![
+            cx.subscribe(&input, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    this.model.update(cx, |model, cx| model.set_filter(&text, cx));
+                }
+                TextInputEvent::Confirm => SelectorViewModel::accept(&this.model, None, cx),
+                TextInputEvent::Cancel => cx.emit(DismissEvent),
+            }),
+            cx.observe(&model, |this, _, cx| {
+                this.reveal_highlight(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&model, |_, _, event: &SelectorEvent, cx| match event {
+                SelectorEvent::CloseRequested => cx.emit(DismissEvent),
+            }),
+            // Row actions follow the operations (a write disables them).
+            cx.observe(&title, |_, _, cx| cx.notify()),
+        ];
         let focus = cx.focus_handle();
         window.focus(&input.read(cx).focus_handle(cx), cx);
-        let mut this = Selector {
-            visible: (0..items.len()).collect(),
-            items,
-            cursor: 0,
+        let mut this = Self {
+            kind,
+            model,
+            title,
             input,
-            footer,
-            empty_message,
             width,
             scroll: ScrollHandle::new(),
             focus,
-            _subscription: subscription,
+            revealed: None,
+            _subscriptions: subscriptions,
         };
-        this.cursor = this.visible.iter().position(|&i| this.items[i].current).unwrap_or(0);
+        this.reveal_highlight(cx);
         this
     }
 
-    fn refilter(&mut self, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).text().trim().to_lowercase();
-        self.visible = (0..self.items.len())
-            .filter(|&i| {
-                query.is_empty() || {
-                    let item = &self.items[i];
-                    item.title.to_lowercase().contains(&query)
-                        || item.detail.as_ref().is_some_and(|d| d.to_lowercase().contains(&query))
-                        || item.subtitle.as_ref().is_some_and(|d| d.to_lowercase().contains(&query))
-                }
-            })
-            .collect();
-        self.cursor =
-            if query.is_empty() { self.visible.iter().position(|&i| self.items[i].current).unwrap_or(0) } else { 0 };
-        cx.notify();
+    /// The filter field's focus.
+    pub fn filter_focus(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
     }
 
-    fn choose(&mut self, cx: &mut Context<Self>) {
-        if let Some(&index) = self.visible.get(self.cursor) {
-            cx.emit(SelectorEvent::Chosen(index));
+    pub fn model(&self) -> &Entity<SelectorViewModel<T>> {
+        &self.model
+    }
+
+    /// Scrolls the highlighted row into view when the highlight moved to another row.
+    fn reveal_highlight(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let key = model.highlighted().map(|item| base(item).key.clone());
+        if key == self.revealed {
+            return;
         }
+        self.revealed = key;
+        let Some(index) = model.highlighted_index() else { return };
+        let (top, bottom) = {
+            let mut top = 0.;
+            for item in &model.visible()[..index] {
+                top += row_height(base(item));
+            }
+            (top, top + row_height(base(&model.visible()[index])))
+        };
+        let viewport = {
+            let height: f32 = self.scroll.bounds().size.height.into();
+            if height > 0. { height } else { MAX_HEIGHT - 80. }
+        };
+        let current = -f32::from(self.scroll.offset().y);
+        let target = if top < current {
+            top
+        } else if bottom > current + viewport {
+            bottom - viewport
+        } else {
+            return;
+        };
+        self.scroll.set_offset(point(px(0.), px(-target)));
     }
 
     fn select_next(&mut self, _: &SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.cursor + 1 < self.visible.len() {
-            self.cursor += 1;
-            self.scroll.scroll_to_item(self.cursor);
-            cx.notify();
-        }
+        self.model.update(cx, |model, cx| model.move_by(1, cx));
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-            self.scroll.scroll_to_item(self.cursor);
-            cx.notify();
-        }
+        self.model.update(cx, |model, cx| model.move_by(-1, cx));
     }
-}
 
-impl Render for Selector {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = *Palette::get(cx);
-        let cursor = self.cursor;
-        let rows = self.visible.iter().enumerate().map(|(position, &index)| {
-            let item = &self.items[index];
-            let selected = position == cursor;
-            let actions = item.actions.clone();
-            div()
-                .id(("selector-row", index))
-                .group("selector-row")
-                .relative()
-                .mx(px(4.))
-                .my(px(1.))
-                .rounded(px(4.))
-                .pl(px(12.))
-                .pr(px(6.))
-                .min_h(px(26.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .cursor_pointer()
-                .when(selected, |d| d.bg(palette.row_selected))
-                .when(!selected, |d| d.hover(move |s| s.bg(palette.row_hover)))
-                .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    if this.cursor != position {
-                        this.cursor = position;
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.cursor = position;
-                    this.choose(cx);
-                }))
-                .when(selected, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .top(px(5.))
-                            .bottom(px(5.))
-                            .w(px(2.))
-                            .rounded(px(1.))
-                            .bg(palette.accent),
-                    )
-                })
-                .child(
+    fn page_down(&mut self, _: &PageDown, _window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| model.move_by(PAGE, cx));
+    }
+
+    fn page_up(&mut self, _: &PageUp, _window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| model.move_by(-PAGE, cx));
+    }
+
+    /// One row. `position` is its place among the visible rows.
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        &self,
+        position: usize,
+        count: usize,
+        item: &Arc<T>,
+        highlighted: bool,
+        registry: Option<&Entity<CommandRegistry>>,
+        palette: &Palette,
+        cx: &App,
+    ) -> AnyElement {
+        let data = base(item);
+        let palette = *palette;
+        let height = row_height(data);
+        let model = self.model.clone();
+        let chosen = item.clone();
+        let muted_title = !data.is_enabled;
+        let actions: Vec<AnyElement> =
+            registry.map(|registry| self.row_actions(position, item, registry, &palette, cx)).unwrap_or_default();
+        let has_actions = !actions.is_empty();
+        let tooltip = data.tooltip.clone();
+        let row = div()
+            .id(("selector-row", position))
+            .a11y(A11y::option(data.accessible_name(), position, count, highlighted))
+            .when(highlighted, |d| d.aria_active_descendant())
+            .group("selector-row")
+            .relative()
+            .flex_none()
+            .h(px(height))
+            .mx(px(4.))
+            .rounded(px(4.))
+            .pl(px(if data.is_nested { 12. + 20. } else { 12. }))
+            .pr(px(6.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .cursor_pointer()
+            .when(highlighted, |d| d.bg(palette.row_selected))
+            .when(!highlighted, |d| d.hover(move |s| s.bg(palette.row_hover)))
+            .when_some(tooltip, |d, text| d.tooltip(tip(text)))
+            .on_click(move |_, _, cx| SelectorViewModel::accept(&model, Some(chosen.clone()), cx))
+            .when(highlighted, |d| {
+                d.child(
                     div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .py(px(5.))
-                        .min_h(px(22.))
-                        .justify_center()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .max_w(px(260.))
-                                        .truncate()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text)
-                                        .child(item.title.clone()),
-                                )
-                                .children(item.detail.clone().map(|detail| {
-                                    div()
-                                        .min_w(px(0.))
-                                        .max_w(px(200.))
-                                        .truncate()
-                                        .text_color(palette.text_muted)
-                                        .child(detail)
-                                }))
-                                .children(item.tags.iter().map(|text| tag(*text, &palette))),
-                        )
-                        .children(item.subtitle.clone().map(|subtitle| {
-                            // Paths trim at the start ("…\dev\orchard"): GPUI has no prefix ellipsis, so show the end of it.
-                            div()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(palette.text_muted)
-                                .child(subtitle)
-                        })),
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(5.))
+                        .bottom(px(5.))
+                        .w(px(2.))
+                        .rounded(px(1.))
+                        .bg(palette.accent),
                 )
-                .when(!actions.is_empty(), |d| {
-                    d.child(
+            })
+            .child(probe(format!("selector:{}:row:{position}", self.kind)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .justify_center()
+                    .child(
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(2.))
-                            .flex_none()
-                            .ml(px(8.))
-                            .invisible()
-                            .when(selected, |a| a.visible())
-                            .group_hover("selector-row", |a| a.visible())
-                            .children(actions.into_iter().enumerate().map(|(n, (path, text))| {
-                                kit::icon_button(
-                                    ("selector-action", n),
-                                    path,
-                                    14.,
-                                    22.,
-                                    palette.text_muted,
-                                    palette.row_selected_inactive,
-                                    palette.text,
-                                    4.,
-                                )
-                                .tooltip(kit::tip(text))
-                            })),
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .min_w(px(48.))
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if muted_title { palette.text_muted } else { palette.text })
+                                    .child(data.title.clone()),
+                            )
+                            .children(data.detail.clone().filter(|detail| !detail.is_empty()).map(|detail| {
+                                div()
+                                    .min_w(px(48.))
+                                    .max_w(px(200.))
+                                    .truncate()
+                                    .text_color(palette.text_muted)
+                                    .child(detail)
+                            }))
+                            .children(data.tags.iter().map(|text| tag(text.clone(), &palette))),
                     )
+                    .children(data.subtitle.clone().filter(|subtitle| !subtitle.is_empty()).map(|subtitle| {
+                        // A path trims at its start ("…\dev\orchard"), where the folder name is.
+                        div()
+                            .min_w(px(0.))
+                            .flex()
+                            .child(middle_text(subtitle, palette.text_muted).trim_start().size(11.))
+                    })),
+            )
+            .when(has_actions, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(2.))
+                        .flex_none()
+                        .ml(px(8.))
+                        .invisible()
+                        .when(highlighted, |a| a.visible())
+                        .group_hover("selector-row", |a| a.visible())
+                        .children(actions),
+                )
+            });
+        row.into_any_element()
+    }
+
+    /// The row's actions as buttons: named and with a tooltip, disabled where the command cannot run for the row.
+    fn row_actions(
+        &self,
+        position: usize,
+        item: &Arc<T>,
+        registry: &Entity<CommandRegistry>,
+        palette: &Palette,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        let data = base(item);
+        let registry = registry.read(cx);
+        let header = self.title.read(cx).actions().cloned();
+        let palette = *palette;
+        data.actions
+            .iter()
+            .enumerate()
+            .map(|(n, action)| {
+                let command_id = action.command.clone();
+                let name = action.accessible_name(registry);
+                let tooltip = action.tooltip(registry);
+                let path = action.icon(registry).and_then(|key| icon_path(&key)).unwrap_or("icons/ellipsis.svg");
+                let target = T::target(item.clone());
+                let enabled = header
+                    .as_ref()
+                    .is_some_and(|actions| actions.read(cx).gates().can_run(&command_id, Some(&target), cx));
+                let run = header.clone();
+                let (fg, hover_fg) = if enabled {
+                    (palette.text_muted, palette.text)
+                } else {
+                    (palette.text_disabled, palette.text_disabled)
+                };
+                kit::icon_button(
+                    ("selector-action", position * 8 + n),
+                    path,
+                    14.,
+                    22.,
+                    fg,
+                    if enabled { palette.row_selected_inactive } else { gpui::transparent_black() },
+                    hover_fg,
+                    4.,
+                )
+                .occlude()
+                .a11y(A11y::button(name).disabled(!enabled))
+                .tooltip(tip(tooltip))
+                .child(probe(format!("selector:{}:action:{position}:{n}", self.kind)))
+                .on_click(move |_, _, cx| {
+                    if enabled && let Some(actions) = &run {
+                        let (id, target) = (command_id.clone(), target.clone());
+                        actions.update(cx, |actions, cx| {
+                            actions.run_row_action(&id, target, cx);
+                        });
+                    }
                 })
-        });
-        let empty = self.visible.is_empty();
-        let footer = self.footer.clone();
+                .into_any_element()
+            })
+            .collect()
+    }
+}
+
+impl<T: FlyoutRow> Render for SelectorPanel<T> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let registry = command::registry(cx);
+        let model = self.model.read(cx);
+        let visible: Vec<Arc<T>> = model.visible().to_vec();
+        let highlighted = model.highlighted_index();
+        let message = model.message();
+        let footer: Vec<SharedString> = model.footer().to_vec();
+        let list_name = model.name().clone();
+        let count = visible.len();
+
+        // The rows near the viewport; the others are one spacer above and one below.
+        let heights: Vec<f32> = visible.iter().map(|item| row_height(base(item))).collect();
+        let total: f32 = heights.iter().sum();
+        let viewport = {
+            let height: f32 = self.scroll.bounds().size.height.into();
+            if height > 0. { height } else { MAX_HEIGHT }
+        };
+        let scrolled = -f32::from(self.scroll.offset().y);
+        let (mut first, mut last, mut above) = (0, count, 0.);
+        if total > viewport + 2. * OVERDRAW {
+            let (mut top, mut start) = (0., None);
+            for (index, height) in heights.iter().enumerate() {
+                if start.is_none() && top + height >= scrolled - OVERDRAW {
+                    start = Some((index, top));
+                }
+                if top > scrolled + viewport + OVERDRAW {
+                    last = index;
+                    break;
+                }
+                top += height;
+            }
+            (first, above) = start.unwrap_or((0, 0.));
+        }
+        let below = total - above - heights[first.min(count)..last.min(count)].iter().sum::<f32>();
+        let rows: Vec<AnyElement> = (first..last.min(count))
+            .map(|position| {
+                self.row(
+                    position,
+                    count,
+                    &visible[position],
+                    highlighted == Some(position),
+                    registry.as_ref(),
+                    &palette,
+                    cx,
+                )
+            })
+            .collect();
+
         let search = field_frame(&self.input, Some(kit::ic::SEARCH), window, cx);
+        let footer_buttons: Vec<AnyElement> = footer
+            .iter()
+            .enumerate()
+            .map(|(n, id)| {
+                let view = command::command(id, cx);
+                let (label, enabled) = (view.label.clone(), view.enabled);
+                let path = registry
+                    .as_ref()
+                    .and_then(|registry| registry.read(cx).get(id).and_then(|command| command.icon().cloned()))
+                    .and_then(|key| icon_path(&key))
+                    .unwrap_or("icons/plus.svg");
+                let id: SharedString = id.clone();
+                let a11y = registry
+                    .as_ref()
+                    .and_then(|registry| registry.read(cx).get(&id).map(|c| A11y::command(c, None)))
+                    .unwrap_or_else(|| A11y::button(label.clone()));
+                div()
+                    .id(("selector-footer", n))
+                    .a11y(a11y)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(palette.row_hover)))
+                    .text_color(if enabled { palette.text } else { palette.text_disabled })
+                    .tooltip(tip(view.tooltip.clone()))
+                    .child(probe(format!("selector:{}:footer:{n}", self.kind)))
+                    .child(icon(path, 15., if enabled { palette.text_muted } else { palette.text_disabled }))
+                    .child(label)
+                    .on_click(move |_, window, cx| {
+                        if enabled {
+                            command::execute(&id, window, cx);
+                        }
+                    })
+                    .into_any_element()
+            })
+            .collect();
 
         div()
             .key_context("SgSelector")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::page_down))
+            .on_action(cx.listener(Self::page_up))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .occlude()
             .w(px(self.width))
-            .max_h(px(420.))
+            .max_h(px(MAX_HEIGHT))
             .flex()
             .flex_col()
             .rounded(px(8.))
@@ -274,46 +498,45 @@ impl Render for Selector {
             .shadow_lg()
             .text_size(px(13.))
             .text_color(palette.text)
-            .child(div().flex_none().mx(px(8.)).mt(px(8.)).mb(px(6.)).child(search))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .mx(px(8.))
+                    .mt(px(8.))
+                    .mb(px(6.))
+                    .child(search)
+                    .child(probe(format!("selector:{}:filter", self.kind))),
+            )
             .child(
                 div()
                     .id("selector-rows")
+                    .a11y(A11y::list(list_name, count))
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .pb(px(4.))
+                    .child(div().h(px(above)).flex_none())
                     .children(rows)
-                    .when(empty, |d| {
-                        d.child(
-                            div()
-                                .p(px(16.))
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .flex()
-                                .justify_center()
-                                .child(self.empty_message),
-                        )
-                    }),
-            )
-            .when(!footer.is_empty(), |d| {
-                d.child(kit::hline(palette.line)).child(div().flex_none().p(px(4.)).children(
-                    footer.into_iter().enumerate().map(|(n, (path, label))| {
+                    .child(div().h(px(below.max(0.))).flex_none())
+                    .children(message.map(|text| {
                         div()
-                            .id(("selector-footer", n))
+                            .id("selector-message")
+                            .a11y(A11y::status(text.clone(), LiveSetting::Polite))
+                            .px(px(16.))
+                            .pt(px(14.))
+                            .pb(px(18.))
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .h(px(30.))
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(palette.row_hover))
-                            .child(icon(path, 15., palette.text_muted))
-                            .child(label)
-                    }),
-                ))
+                            .justify_center()
+                            .text_center()
+                            .child(text)
+                    })),
+            )
+            .when(!footer_buttons.is_empty(), |d| {
+                d.child(kit::hline(palette.line)).child(div().flex_none().p(px(4.)).children(footer_buttons))
             })
     }
 }

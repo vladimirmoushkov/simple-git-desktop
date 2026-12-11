@@ -1,143 +1,190 @@
 //! The sync split button (C#: `TitleBar.axaml`'s `SyncGroup`): the primary segment with the verb and its counts, and
-//! the chevron segment with the Fetch/Pull/Push menu. The commits card (`SyncCard.axaml`) is `sync_card.rs`.
+//! the chevron segment with the menu. The state is the view model's (`SyncViewModel`, from `SyncRules`): the verb is
+//! chosen from the status and the remotes, so this file only draws it.
+//!
+//! - The primary segment has no tooltip: resting the pointer on it (even while it is disabled: the pointer is tracked
+//!   on the transparent area around it) or keyboard focus on it opens the commits card (`sync_card.rs`); its name is
+//!   the verb and its help text the card in one sentence (`SyncState::summary`).
+//! - Down and Alt+Down on either segment open the menu (the split-button convention); a click on the primary segment
+//!   dismisses the card and runs the verb's command (`sync.primary`).
+//! - The chevron segment is bound to `sync.showMenu`: its tooltip says why it is disabled.
 
-use gpui::{Anchor, Context, IntoElement, ParentElement, Styled, anchored, deferred, div, point, prelude::*, px};
+use gpui::{
+    Anchor, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement, StatefulInteractiveElement as _,
+    Styled, Window, anchored, deferred, div, point, prelude::*, px,
+};
+use sgd_workspace::commands::repository_commands;
+use sgd_workspace::header::SyncState;
 
 use super::TitleBar;
-use crate::kit::{ic, icon, tip};
+use super::icons::icon_path;
+use super::layout::{sync_group_width, text_width};
+use super::sync_card::sync_card;
+use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::kit::{ic, icon, probe, tip};
 use crate::palette::Palette;
+use crate::views::command;
 
-/// What the primary segment of the sync button says (`Header/SyncRules.cs`, without the remotes the proof of
-/// concept does not read: a branch with an upstream has a remote).
-pub(super) struct SyncView {
-    label: &'static str,
-    icon: &'static str,
-    counts: String,
-    tooltip: String,
+/// What the title bar knows of the sync group when it lays the row out.
+pub(super) struct SyncLayout {
+    pub state: SyncState,
+    /// The group's width, margin excluded.
+    pub width: f32,
 }
 
-pub(super) fn sync_view(status: &sgd_core::RepositoryStatus) -> SyncView {
-    let has_upstream = status.upstream.is_some();
-    let diverged = status.ahead > 0 && status.behind > 0;
-    let counts = match (status.ahead, status.behind) {
-        _ if status.operation.is_some() => String::new(),
-        (a, b) if a > 0 && b > 0 => format!("↑{a} ↓{b}"),
-        (a, _) if a > 0 => format!("↑{a}"),
-        (_, b) if b > 0 => format!("↓{b}"),
-        _ => String::new(),
-    };
-    let upstream = status.upstream.clone().unwrap_or_default();
-    let (label, icon, tooltip) = if status.operation.is_some() || diverged {
-        ("Resolve", ic::TERMINAL, "Resolve it in a terminal".to_string())
-    } else if has_upstream && status.ahead > 0 {
-        (
-            "Push",
-            ic::PUSH,
-            format!("Push {} commit{} to {upstream}", status.ahead, if status.ahead == 1 { "" } else { "s" }),
-        )
-    } else if has_upstream && status.behind > 0 {
-        ("Pull", ic::PULL, "Fetch and fast-forward this branch".to_string())
-    } else if !has_upstream && status.branch.is_some() && status.head.is_some() {
-        (
-            "Publish",
-            "icons/cloud-upload.svg",
-            format!("Publish {} to a remote and track it", status.branch.clone().unwrap_or_default()),
-        )
-    } else {
-        ("Fetch", ic::FETCH, "Fetch from the branch's remote".to_string())
-    };
-    SyncView { label, icon, counts, tooltip }
+pub(super) fn sync_layout(state: SyncState, window: &Window) -> SyncLayout {
+    let label = text_width(window, &state.label, 13., FontWeight::SEMIBOLD);
+    let counts = text_width(window, &state.counts, 13., FontWeight::NORMAL);
+    let width = sync_group_width(label, counts);
+    SyncLayout { state, width }
 }
 
 impl TitleBar {
-    /// The sync split button: the verb with its counts, and the chevron segment with the Fetch/Pull/Push menu.
+    /// Down or Alt+Down on a segment opens the menu.
+    fn opens_menu(event: &gpui::KeyDownEvent) -> bool {
+        let stroke = &event.keystroke;
+        let m = stroke.modifiers;
+        stroke.key == "down" && !m.control && !m.platform && !m.shift && !m.function
+    }
+
+    /// The sync split button with its menu and card. `group_right` is the window x of the group's right edge.
     pub(super) fn render_sync(
         &mut self,
-        sync: &SyncView,
+        sync: &SyncLayout,
+        group_right: f32,
         palette: &Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let state = &sync.state;
         let (bg, hover, fg) = (palette.sync_bg, palette.sync_hover, palette.sync_text);
-        let menu_open = self.sync_menu;
-        let menu =
-            menu_open.then(|| {
-                let p = *palette;
-                let rows = [
-                    (ic::FETCH, "Fetch", "Fetch from the branch's remote"),
-                    (ic::PULL, "Pull", "Fetch and fast-forward this branch"),
-                    (ic::PUSH, "Push", "Push the commits to the upstream branch"),
-                ];
+        let primary = command::command(repository_commands::SYNC_PRIMARY, cx);
+        let menu_command = command::command(repository_commands::SHOW_SYNC_MENU, cx);
+        let card_model = self.title.read(cx).sync_card().clone();
+        let counts = state.counts.clone();
+        let (primary_bg, primary_fg, primary_hover) = if primary.enabled {
+            (bg, fg, hover)
+        } else {
+            (palette.selector_bg, palette.selector_muted, palette.selector_bg)
+        };
+        let (menu_bg, menu_fg, menu_hover) = if menu_command.enabled {
+            (bg, fg, hover)
+        } else {
+            (palette.selector_bg, palette.selector_muted, palette.selector_bg)
+        };
+        let menu_open = self.sync_menu.is_some();
+        let hover_model = card_model.clone();
+        let click_model = card_model.clone();
+        let focus_primary = self.primary_focus.clone();
+        let focus_menu = self.menu_focus.clone();
+        let verb_icon = icon_path(state.icon).unwrap_or(ic::FETCH);
+        let label = state.label.clone();
+        let summary = state.summary.clone();
+
+        // The menu and the card hang from a zero-size marker at the group's right edge, so their right edges align
+        // with it whatever the group's width.
+        let popups = div()
+            .relative()
+            .flex_none()
+            .w(px(0.))
+            .h(px(0.))
+            .children(self.sync_menu.as_ref().map(|menu| {
                 deferred(
                     anchored()
                         .anchor(Anchor::TopRight)
                         .snap_to_window_with_margin(px(8.))
                         .offset(point(px(0.), px(34.)))
-                        .child(
-                            div()
-                                .occlude()
-                                .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_sync_menu(cx)))
-                                .w(px(300.))
-                                .p(px(4.))
-                                .rounded(px(8.))
-                                .bg(p.raised_bg)
-                                .border_1()
-                                .border_color(p.popup_line)
-                                .shadow_lg()
-                                .text_color(p.text)
-                                .text_size(px(13.))
-                                .children(rows.into_iter().enumerate().map(|(n, (path, label, description))| {
-                                    div()
-                                        .id(("sync-item", n))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.))
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(p.row_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| this.close_sync_menu(cx)))
-                                        .child(icon(path, 15., p.text_muted))
-                                        .child(div().flex().flex_col().child(div().child(label)).child(
-                                            div().text_size(px(11.)).text_color(p.text_muted).child(description),
-                                        ))
-                                })),
-                        ),
+                        .child(menu.view.clone()),
                 )
                 .with_priority(1)
-            });
-        let counts = sync.counts.clone();
+            }))
+            .children(sync_card(&card_model, group_right, window, cx).map(|card| {
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopRight)
+                        .snap_to_window_with_margin(px(8.))
+                        .offset(point(px(0.), px(34.)))
+                        .child(card),
+                )
+                .with_priority(1)
+            }));
+
         div()
+            .id("sync-group")
             .relative()
             .flex_none()
             .mr(px(6.))
             .flex()
             .flex_row()
+            .child(probe("sync:group"))
             .child(
+                // The transparent area the pointer is tracked on, so the card also opens while the segment is disabled.
                 div()
-                    .id("sync-primary")
-                    .occlude()
+                    .id("sync-primary-area")
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded_l(px(6.))
-                    .bg(bg)
-                    .text_color(fg)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .tooltip(tip(sync.tooltip.clone()))
-                    .child(icon(sync.icon, 15., fg))
-                    .child(sync.label)
-                    .when(!counts.is_empty(), |d| d.child(div().font_weight(gpui::FontWeight::NORMAL).child(counts))),
+                    .on_hover(move |hovered, _, cx| {
+                        hover_model.update(cx, |card, cx| {
+                            if *hovered {
+                                card.pointer_entered_button(cx);
+                            } else {
+                                card.pointer_exited_button(cx);
+                            }
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("sync-primary")
+                            .key_context("SgSyncButton")
+                            .track_focus(&focus_primary)
+                            .a11y({
+                                let spec = A11y::button(label.clone()).help(summary).disabled(!primary.enabled);
+                                match &primary.gesture {
+                                    Some(gesture) => spec.shortcut(gesture.clone()),
+                                    None => spec,
+                                }
+                            })
+                            .occlude()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded_l(px(6.))
+                            .bg(primary_bg)
+                            .text_color(primary_fg)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(primary.enabled, |d| d.cursor_pointer().hover(move |s| s.bg(primary_hover)))
+                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                if Self::opens_menu(event) {
+                                    cx.stop_propagation();
+                                    this.open_sync_menu(window, cx);
+                                }
+                            }))
+                            .on_click(move |_, window, cx| {
+                                click_model.update(cx, |card, cx| card.dismiss(cx));
+                                command::execute(repository_commands::SYNC_PRIMARY, window, cx);
+                            })
+                            .child(probe("sync:primary"))
+                            .child(icon(verb_icon, 15., primary_fg))
+                            .child(label)
+                            .when(!counts.is_empty(), |d| d.child(div().font_weight(FontWeight::NORMAL).child(counts))),
+                    ),
             )
             .child(
                 div()
                     .id("sync-menu-button")
+                    .key_context("SgSyncButton")
+                    .track_focus(&focus_menu)
+                    .a11y({
+                        let spec =
+                            A11y::button("Sync options").help(menu_command.description.clone()).expanded(menu_open);
+                        let spec = match &menu_command.gesture {
+                            Some(gesture) => spec.shortcut(gesture.clone()),
+                            None => spec,
+                        };
+                        spec.disabled(!menu_command.enabled)
+                    })
                     .occlude()
                     .flex()
                     .items_center()
@@ -146,15 +193,24 @@ impl TitleBar {
                     .w(px(26.))
                     .h(px(30.))
                     .rounded_r(px(6.))
-                    .bg(bg)
-                    .text_color(fg)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .tooltip(tip("Sync options"))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sync_menu(cx)))
-                    .child(icon(ic::CHEVRON_DOWN, 14., fg)),
+                    .bg(menu_bg)
+                    .text_color(menu_fg)
+                    .when(menu_command.enabled, |d| d.cursor_pointer().hover(move |s| s.bg(menu_hover)))
+                    .tooltip(tip(menu_command.tooltip.clone()))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                        if Self::opens_menu(event) {
+                            cx.stop_propagation();
+                            this.open_sync_menu(window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if command::command(repository_commands::SHOW_SYNC_MENU, cx).enabled {
+                            this.toggle_sync_menu(window, cx);
+                        }
+                    }))
+                    .child(probe("sync:menu-button"))
+                    .child(icon(ic::CHEVRON_DOWN, 14., menu_fg)),
             )
-            .children(menu)
-            .children(super::sync_card::sync_card(cx))
+            .child(popups)
     }
 }

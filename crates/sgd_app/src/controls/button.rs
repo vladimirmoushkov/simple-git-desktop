@@ -1,0 +1,323 @@
+//! Buttons of the dialogs. C#: the `Button` control theme in `Theme/Controls.axaml` (secondary, `.primary`, `.danger`
+//! and `.icon`): 28 px high, 6 px radius, a hover and a pressed step, the disabled look by colour, a focus ring 2 px
+//! outside the button that shows for keyboard focus only.
+
+use gpui::{
+    AnyElement, App, ElementId, FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, actions, div, prelude::*, px,
+};
+
+use crate::kit::{icon, tip};
+use crate::palette::Palette;
+
+actions!(sg_button, [Press]);
+
+/// Enter and Space press the focused button (the host's Enter, which accepts the dialog, is shadowed by it).
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        gpui::KeyBinding::new("enter", Press, Some("SgButton")),
+        gpui::KeyBinding::new("space", Press, Some("SgButton")),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// The raised neutral button.
+    Secondary,
+    /// The one filled accent action of a view.
+    Primary,
+    /// A destructive action: danger text on the neutral button.
+    Danger,
+    /// No surface until hovered (`Button.quiet`): disclosure rows and small actions.
+    Quiet,
+}
+
+type PressHandler = Box<dyn Fn(&mut Window, &mut App) + 'static>;
+
+/// A text button. Build it per frame; the focus handle belongs to the view that owns the button.
+#[derive(IntoElement)]
+pub struct Button {
+    id: ElementId,
+    label: SharedString,
+    kind: ButtonKind,
+    enabled: bool,
+    focus: Option<FocusHandle>,
+    min_width: f32,
+    content: Option<AnyElement>,
+    on_press: Option<PressHandler>,
+    tooltip: Option<SharedString>,
+    accessible_name: Option<SharedString>,
+    compact: bool,
+}
+
+impl Button {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            kind: ButtonKind::Secondary,
+            enabled: true,
+            focus: None,
+            min_width: 0.,
+            content: None,
+            on_press: None,
+            tooltip: None,
+            accessible_name: None,
+            compact: false,
+        }
+    }
+
+    /// The small button of an inline strip: 22 px high, 8 px padding, 12 px text.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    pub fn kind(mut self, kind: ButtonKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// The button's focus handle (its tab stop follows `enabled`).
+    pub fn focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.min_width = width;
+        self
+    }
+
+    /// Replaces the label with other content (the accessible name stays the label).
+    pub fn content(mut self, content: impl IntoElement) -> Self {
+        self.content = Some(content.into_any_element());
+        self
+    }
+
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
+        self
+    }
+
+    /// The accessible name when it differs from the label ("Add Jane Doe" for "Add").
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
+
+    pub fn on_press(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_press = Some(Box::new(handler));
+        self
+    }
+}
+
+struct Look {
+    bg: Hsla,
+    hover: Hsla,
+    pressed: Hsla,
+    fg: Hsla,
+    border: Option<Hsla>,
+    semibold: bool,
+}
+
+fn look(kind: ButtonKind, enabled: bool, palette: &Palette) -> Look {
+    let transparent = gpui::transparent_black();
+    match (kind, enabled) {
+        (ButtonKind::Primary, true) => Look {
+            bg: palette.accent,
+            hover: palette.accent_hover,
+            pressed: palette.accent_pressed,
+            fg: palette.accent_text,
+            border: None,
+            semibold: true,
+        },
+        (ButtonKind::Primary, false) => Look {
+            bg: palette.panel_alt_bg,
+            hover: palette.panel_alt_bg,
+            pressed: palette.panel_alt_bg,
+            fg: palette.text_disabled,
+            border: None,
+            semibold: false,
+        },
+        (ButtonKind::Quiet, true) => Look {
+            bg: transparent,
+            hover: palette.row_hover,
+            pressed: palette.row_selected_inactive,
+            fg: palette.text,
+            border: None,
+            semibold: false,
+        },
+        (ButtonKind::Quiet, false) => Look {
+            bg: transparent,
+            hover: transparent,
+            pressed: transparent,
+            fg: palette.text_disabled,
+            border: None,
+            semibold: false,
+        },
+        (kind, true) => Look {
+            bg: palette.raised_bg,
+            hover: if kind == ButtonKind::Danger { palette.danger_soft } else { palette.row_hover },
+            pressed: palette.row_selected_inactive,
+            fg: if kind == ButtonKind::Danger { palette.danger } else { palette.text },
+            border: Some(palette.popup_line),
+            semibold: false,
+        },
+        (_, false) => Look {
+            bg: transparent,
+            hover: transparent,
+            pressed: transparent,
+            fg: palette.text_disabled,
+            border: Some(palette.line),
+            semibold: false,
+        },
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let look = look(self.kind, self.enabled, &palette);
+        let enabled = self.enabled;
+        let focus = self.focus.map(|focus| focus.tab_stop(enabled));
+        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
+        let on_press: Option<std::rc::Rc<PressHandler>> = self.on_press.map(std::rc::Rc::new);
+        let label = self.label.clone();
+        let mut button = div()
+            .id(self.id)
+            .key_context("SgButton")
+            .role(Role::Button)
+            .aria_label(self.accessible_name.clone().unwrap_or_else(|| label.clone()))
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .h(px(if self.compact { 22. } else { 28. }))
+            .min_w(px(self.min_width))
+            .px(px(if self.compact { 8. } else { 12. }))
+            .rounded(px(6.))
+            .bg(look.bg)
+            .text_color(look.fg)
+            .text_size(px(if self.compact { 12. } else { 13. }))
+            .when(look.semibold, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+            .when_some(look.border, |d, border| d.border_1().border_color(border))
+            .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(look.hover)).active(move |s| s.bg(look.pressed)));
+        if let Some(focus) = &focus {
+            button = button.track_focus(focus);
+        }
+        if let Some(text) = self.tooltip {
+            button = button.tooltip(tip(text));
+        }
+        if enabled && let Some(handler) = on_press {
+            let on_click = handler.clone();
+            let click_focus = focus.clone();
+            button = button.on_click(move |_, window, cx| {
+                // A click moves focus to the button (as in Avalonia), then presses it.
+                if let Some(focus) = &click_focus {
+                    window.focus(focus, cx);
+                }
+                on_click(window, cx)
+            });
+            let on_key = handler;
+            button = button.on_action(move |_: &Press, window, cx| on_key(window, cx));
+        }
+        button
+            .when(ring, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-3.))
+                        .left(px(-3.))
+                        .right(px(-3.))
+                        .bottom(px(-3.))
+                        .rounded(px(8.))
+                        .border(px(1.5))
+                        .border_color(palette.focus_ring),
+                )
+            })
+            .child(match self.content {
+                Some(content) => content,
+                None => div().flex_none().child(self.label).into_any_element(),
+            })
+    }
+}
+
+/// A square quiet button for one icon (`Button.icon`): 28 px by default, 22 px `small`. Always has a tooltip.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    path: &'static str,
+    tooltip: impl Into<SharedString>,
+    small: bool,
+    enabled: bool,
+    focus: Option<&FocusHandle>,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let palette = *Palette::get(cx);
+    let tooltip: SharedString = tooltip.into();
+    let size = if small { 22. } else { 28. };
+    let focus = focus.map(|focus| focus.clone().tab_stop(enabled));
+    let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
+    let on_press = std::rc::Rc::new(on_press);
+    let (fg, hover_bg, hover_fg) = if enabled {
+        (palette.text_muted, palette.row_hover, palette.text)
+    } else {
+        (palette.text_disabled, gpui::transparent_black(), palette.text_disabled)
+    };
+    let mut button = div()
+        .id(id)
+        .key_context("SgButton")
+        .role(Role::Button)
+        .aria_label(tooltip.clone())
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .size(px(size))
+        .rounded(px(if small { 4. } else { 6. }))
+        .group("icon-button")
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(move |s| s.bg(hover_bg)).active(move |s| s.bg(palette.row_selected_inactive))
+        })
+        .tooltip(tip(tooltip));
+    if let Some(focus) = &focus {
+        button = button.track_focus(focus);
+    }
+    if enabled {
+        let on_click = on_press.clone();
+        let click_focus = focus.clone();
+        button = button.on_click(move |_, window, cx| {
+            if let Some(focus) = &click_focus {
+                window.focus(focus, cx);
+            }
+            on_click(window, cx)
+        });
+        button = button.on_action(move |_: &Press, window, cx| on_press(window, cx));
+    }
+    button
+        .when(ring, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(-3.))
+                    .left(px(-3.))
+                    .right(px(-3.))
+                    .bottom(px(-3.))
+                    .rounded(px(8.))
+                    .border(px(1.5))
+                    .border_color(palette.focus_ring),
+            )
+        })
+        .child(icon(path, 15., fg).group_hover("icon-button", move |s| s.text_color(hover_fg)))
+}

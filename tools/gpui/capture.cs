@@ -6,7 +6,7 @@
 //
 // Coordinates are window client pixels (the PNG's pixels). Steps: wait <ms>, shot <png>, click <x> <y>,
 // rclick <x> <y>, move <x> <y>, key <name> (F5, Enter, Escape, Down, Up, Tab, Home, End, PageDown, PageUp, Space,
-// A-Z, 0-9, ctrl+<key>), type <text>, wheel <x> <y> <notches>. Exit code 0 = all shots written.
+// A-Z, 0-9, comma, period, backspace, delete; ctrl+/shift+/alt+ prefixes), type <text>, wheel <x> <y> <notches>. Exit code 0 = all shots written.
 #:property AllowUnsafeBlocks=true
 using System.ComponentModel;
 using System.Diagnostics;
@@ -14,6 +14,9 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 
+// The app is per-monitor DPI aware: without this the client rectangle is virtualised (1270 px for a 1905 px window)
+// and the shots are cropped. Shots are in physical pixels; click coordinates are too.
+N.SetProcessDPIAware();
 var exe = ""; var cwd = Environment.CurrentDirectory; var steps = "wait 2000; shot capture.png";
 var args2 = new List<string>(); var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) env[(string)e.Key] = (string)e.Value!;
@@ -89,6 +92,9 @@ try
                 {
                     var p = Ints(); var (down, up, mk) = verb == "click" ? (0x0201u, 0x0202u, 1) : (0x0204u, 0x0205u, 2);
                     N.PostMessageW(hwnd, 0x0200, 0, P(p[0], p[1]));
+                    // The app finds what is under the pointer when it draws after a move: a click posted at once would
+                    // hit what was under the old position (as no real pointer does).
+                    Thread.Sleep(150);
                     N.PostMessageW(hwnd, down, mk, P(p[0], p[1]));
                     N.PostMessageW(hwnd, up, 0, P(p[0], p[1]));
                     break;
@@ -124,20 +130,29 @@ static nint P(int x, int y) => (nint)((y << 16) | (x & 0xFFFF));
 
 static void Key(nint hwnd, string spec)
 {
-    var ctrl = spec.StartsWith("ctrl+", StringComparison.OrdinalIgnoreCase);
-    var name = ctrl ? spec[5..] : spec;
+    // Modifiers as prefixes in any order: ctrl+, shift+, alt+ (e.g. "ctrl+shift+s", "ctrl+comma").
+    var modifiers = new List<int>();
+    var name = spec;
+    while (true)
+    {
+        if (name.StartsWith("ctrl+", StringComparison.OrdinalIgnoreCase)) { modifiers.Add(0x11); name = name[5..]; }
+        else if (name.StartsWith("shift+", StringComparison.OrdinalIgnoreCase)) { modifiers.Add(0x10); name = name[6..]; }
+        else if (name.StartsWith("alt+", StringComparison.OrdinalIgnoreCase)) { modifiers.Add(0x12); name = name[4..]; }
+        else break;
+    }
     int vk = name.ToUpperInvariant() switch
     {
         "ENTER" => 0x0D, "ESCAPE" => 0x1B, "TAB" => 0x09, "SPACE" => 0x20, "UP" => 0x26, "DOWN" => 0x28,
         "LEFT" => 0x25, "RIGHT" => 0x27, "HOME" => 0x24, "END" => 0x23, "PAGEUP" => 0x21, "PAGEDOWN" => 0x22,
+        "COMMA" => 0xBC, "PERIOD" => 0xBE, "BACKSPACE" => 0x08, "DELETE" => 0x2E,
         var f when f.Length >= 2 && f[0] == 'F' && int.TryParse(f[1..], out var n) => 0x6F + n,
         var c when c.Length == 1 => c[0],
         _ => throw new ArgumentException($"unknown key {spec}"),
     };
-    if (ctrl) N.PostMessageW(hwnd, 0x0100, 0x11, 1);
+    foreach (var modifier in modifiers) N.PostMessageW(hwnd, 0x0100, modifier, 1);
     N.PostMessageW(hwnd, 0x0100, vk, 1);
     N.PostMessageW(hwnd, 0x0101, vk, unchecked((nint)0xC0000001));
-    if (ctrl) N.PostMessageW(hwnd, 0x0101, 0x11, unchecked((nint)0xC0000001));
+    for (var m = modifiers.Count - 1; m >= 0; m--) N.PostMessageW(hwnd, 0x0101, modifiers[m], unchecked((nint)0xC0000001));
 }
 
 static string? Shot(nint hwnd, string path)
@@ -226,6 +241,7 @@ static class N
         public nuint ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
     }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern nint CreateDesktopW(string n, nint d, nint m, uint f, uint a, nint s);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool CloseDesktop(nint d);
     [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(nint d, EnumProc p, nint l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint h, out int pid);

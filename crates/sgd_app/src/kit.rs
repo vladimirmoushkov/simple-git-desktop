@@ -17,6 +17,16 @@ pub mod ic {
     pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
     pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
     pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
+    pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
+    pub const CHECK: &str = "icons/check.svg";
+    pub const MONITOR: &str = "icons/monitor.svg";
+    pub const SUN: &str = "icons/sun.svg";
+    pub const MOON: &str = "icons/moon.svg";
+    pub const USER: &str = "icons/user.svg";
+    pub const GLOBE: &str = "icons/globe.svg";
+    pub const SUCCESS: &str = "icons/circle-check.svg";
+    pub const SPINNER: &str = "icons/loader-circle.svg";
+    pub const ERROR: &str = "icons/circle-alert.svg";
     pub const SETTINGS: &str = "icons/settings.svg";
     pub const REFRESH: &str = "icons/rotate-cw.svg";
     pub const PLUS: &str = "icons/plus.svg";

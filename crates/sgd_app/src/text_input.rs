@@ -60,6 +60,8 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    /// A disabled field shows its text in the disabled colour and takes no input and no focus by Tab.
+    disabled: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -76,6 +78,40 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            disabled: false,
+        }
+    }
+
+    /// A field in a dialog is reached by Tab (the window's own search boxes are not).
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.focus_handle = self.focus_handle.clone().tab_stop(tab_stop);
+        self
+    }
+
+    pub fn focus_handle_ref(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Disables or enables the field (a dialog's busy state and a field's `enabled` flag).
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.disabled != disabled {
+            self.disabled = disabled;
+            self.focus_handle = self.focus_handle.clone().tab_stop(!disabled);
+            cx.notify();
+        }
+    }
+
+    /// Puts `text` in the field without telling the owner (the owner changed its own model): the caret goes to the end.
+    pub fn sync_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.content.as_ref() != text {
+            self.content = text.to_string().into();
+            self.selected_range = self.content.len()..self.content.len();
+            self.marked_range = None;
+            cx.notify();
         }
     }
 
@@ -164,6 +200,8 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
+        // A click focuses the box itself (a focusable ancestor must not take the focus on the way).
+        window.focus(&self.focus_handle, cx);
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         } else {
@@ -331,6 +369,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -353,6 +394,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -475,8 +519,11 @@ impl gpui::Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
-        let (display_text, text_color) =
-            if content.is_empty() { (input.placeholder.clone(), palette.text_subtle) } else { (content, palette.text) };
+        let (display_text, text_color) = if content.is_empty() {
+            (input.placeholder.clone(), palette.text_subtle)
+        } else {
+            (content, if input.disabled { palette.text_disabled } else { palette.text })
+        };
 
         let run = TextRun {
             len: display_text.len(),

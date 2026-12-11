@@ -1,0 +1,83 @@
+//! The body of the squash dialog: the exact range, the commits it replaces and the combined message to edit. Port of
+//! `Views/Dialogs/SquashDialogView.axaml`. (The access key of "Commit _message" has no counterpart in GPUI.)
+
+use gpui::{
+    AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+};
+use sgd_workspace::workflow::SquashDialog;
+
+use super::standard_views::target_box;
+use crate::controls::text_area::AreaHeight;
+use crate::controls::{TextArea, TextAreaEvent, field_label, hint_line};
+use crate::palette::Palette;
+
+pub struct SquashView {
+    dialog: Entity<SquashDialog>,
+    area: Entity<TextArea>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SquashView {
+    pub fn new(dialog: Entity<SquashDialog>, cx: &mut Context<Self>) -> Self {
+        let area = cx.new(|cx| TextArea::new("", cx).mono().height(AreaHeight::Between(140., 260.)));
+        let subscriptions = vec![
+            cx.observe(&dialog, |_, _, cx| cx.notify()),
+            cx.subscribe(&area, |this, area, _: &TextAreaEvent, cx| {
+                let text = area.read(cx).text().to_string();
+                this.dialog.update(cx, |dialog, cx| dialog.set_message(&text, cx));
+            }),
+        ];
+        Self { dialog, area, _subscriptions: subscriptions }
+    }
+
+    pub fn first_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        Some(self.area.read(cx).focus_handle(cx))
+    }
+}
+
+impl Render for SquashView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let (range, commits, message, hint, missing, busy) = {
+            let dialog = self.dialog.read(cx);
+            (
+                dialog.range_text(),
+                dialog.commits.clone(),
+                dialog.message().to_string(),
+                dialog.message_hint(),
+                dialog.message_missing(),
+                sgd_workspace::dialogs::DialogModel::dialog(dialog).is_busy(),
+            )
+        };
+        self.area.update(cx, |area, cx| {
+            area.sync_text(&message, cx);
+            area.set_disabled(busy, cx);
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(target_box(range, &palette))
+            .child(div().id("squash-commits").max_h(px(96.)).overflow_y_scroll().flex().flex_col().children(
+                commits.into_iter().map(|commit| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .py(px(1.))
+                        .text_size(px(11.))
+                        .text_color(palette.text_muted)
+                        .child(
+                            div().flex_none().mr(px(8.)).font_family(crate::assets::MONO_FONT).child(commit.short_id),
+                        )
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(commit.subject))
+                }),
+            ))
+            .child(
+                div()
+                    .child(field_label("Commit message", &palette))
+                    .child(self.area.clone())
+                    .child(hint_line(hint, missing, false, &palette)),
+            )
+    }
+}

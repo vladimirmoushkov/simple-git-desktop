@@ -237,7 +237,14 @@ impl Rig {
         };
         let shell = cx.new(|cx| {
             ShellViewModel::new(
-                ShellOptions { discovery: git, watcher: None, settings, comparisons: None, os: OsInfo::current() },
+                ShellOptions {
+                    discovery: git,
+                    watcher: None,
+                    settings,
+                    comparisons: None,
+                    os: OsInfo::current(),
+                    clock: ManualClock::new(),
+                },
                 cx,
             )
         });
@@ -247,7 +254,6 @@ impl Rig {
                 SettingsOptions {
                     platform,
                     discovery,
-                    clock: ManualClock::new(),
                     running: sgd_workspace::settings::ReleaseVersion::parse("0.34.0"),
                     packaged: false,
                 },

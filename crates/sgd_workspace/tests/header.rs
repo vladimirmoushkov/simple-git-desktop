@@ -118,6 +118,7 @@ impl Header {
                     settings,
                     comparisons: None,
                     os: OsInfo::current(),
+                    clock: sgd_workspace::threading::ManualClock::new(),
                 },
                 cx,
             )

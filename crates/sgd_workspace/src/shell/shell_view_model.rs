@@ -4,19 +4,19 @@
 //! controller with its workflows, the title bar and the status row, and attaches the command handlers whose work
 //! exists. The window is a thin host over it: views read these entities and bind to the commands.
 //!
-//! Seams (C# members not ported yet; each later task plugs in here):
-//! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
-//! - `CherryPick` (`CherryPickBanner`) and `CherryPickActions`.
-//! - `HistoryActions` (copy message, show in terminal, undo, squash, the comparison's file commands).
-//!
 //! The header is ported: `dialogs()` is the `DialogService` (the window shows its current dialog), and
 //! `attach_header_actions` is `Title.AttachActions` (`HeaderActions`: the repository, worktree, branch and sync
-//! commands; `HeaderHooks` is the seam to the settings feature).
+//! commands; `HeaderHooks` is the seam to the settings feature). History's actions, cherry-pick (banner and actions)
+//! are ported too.
 //!
 //! The settings feature and the update check are `attach_settings` (they need the platform services, which
 //! `ShellOptions` does not carry): it creates `UpdateCheck` (`updates()`) and `SettingsFeature`
 //! (`settings_feature()`), registers the settings commands' handlers, and attaches the header actions with the
 //! feature as their `HeaderHooks`. `start` then makes the one-time speed-up offer and the update check's start.
+//! `ShellOptions::clock` is the C# `TimeProvider`: the workspace controller holds it for every timed wait.
+//!
+//! Seams (C# members not ported yet; each later task plugs in here):
+//! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
 //! - `Platform.Shell` (open folder, terminal, browser): those commands stay "Not available yet". History's actions
 //!   take the clipboard, the launcher, the editor and the file picker with `set_platform` (until the app hands the
 //!   shell its `PlatformServices`, the clipboard is GPUI's and the launches are off).
@@ -57,6 +57,9 @@ pub struct ShellOptions {
     pub settings: SettingsStore,
     pub comparisons: Option<Arc<ComparisonService>>,
     pub os: OsFamily,
+    /// Times the app's waits: `SystemClock` in the app, a `ManualClock` in tests (a real timer thread would wake
+    /// GPUI's test scheduler from outside). C#: `TimeProvider`.
+    pub clock: Arc<dyn Clock>,
 }
 
 /// What `attach_settings` needs besides the shell's own parts (C#: `PlatformServices`, the `UpdateCheck` constructor's
@@ -64,7 +67,6 @@ pub struct ShellOptions {
 pub struct SettingsOptions {
     pub platform: PlatformServices,
     pub discovery: Arc<ToolDiscovery>,
-    pub clock: Arc<dyn Clock>,
     /// The version of this process (`None` when it cannot be read: no update is offered then).
     pub running: Option<ReleaseVersion>,
     /// `PackagedApp::is_packaged()`: the Store edition never checks for updates.
@@ -98,7 +100,7 @@ pub struct ShellViewModel {
 
 impl ShellViewModel {
     pub fn new(options: ShellOptions, cx: &mut Context<Self>) -> Self {
-        let ShellOptions { discovery, watcher, settings, comparisons, os } = options;
+        let ShellOptions { discovery, watcher, settings, comparisons, os, clock } = options;
         let operations = cx.new(OperationTracker::new);
         let commands = cx.new(|_| {
             let mut registry = CommandRegistry::new(os);
@@ -114,7 +116,7 @@ impl ShellViewModel {
         let settings = cx.new(|_| settings);
         let workspace = {
             let (operations, settings) = (operations.clone(), settings.clone());
-            cx.new(|cx| WorkspaceController::new(discovery, operations, settings, comparisons, watcher, cx))
+            cx.new(|cx| WorkspaceController::new(discovery, operations, settings, comparisons, watcher, clock, cx))
         };
         let dialogs = cx.new(|_| DialogService::new());
         let title = {
@@ -279,7 +281,8 @@ impl ShellViewModel {
         if let Some(feature) = &self.settings_feature {
             return feature.clone();
         }
-        let SettingsOptions { platform, discovery, clock, running, packaged } = options;
+        let SettingsOptions { platform, discovery, running, packaged } = options;
+        let clock = self.workspace.read(cx).clock().clone();
         let updates = {
             let (settings, operations, shell, clock) =
                 (self.settings.clone(), self.operations.clone(), platform.shell.clone(), clock.clone());

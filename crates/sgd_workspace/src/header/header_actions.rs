@@ -44,7 +44,7 @@ use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
-use crate::threading::SystemClock;
+use crate::threading::Clock;
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
 pub const BLOCKED_BY_WRITE: &str = "Wait for the running Git operation to finish.";
@@ -383,6 +383,11 @@ impl HeaderActions {
         self.workspace.read(cx).session().cloned()
     }
 
+    /// The workspace's clock (C#: `_workspace.Time`), for a worker's progress.
+    pub(super) fn clock(&self, cx: &App) -> Arc<dyn Clock> {
+        self.workspace.read(cx).clock().clone()
+    }
+
     pub(super) fn is_writing(&self, cx: &App) -> bool {
         self.operations.read(cx).is_writing()
     }
@@ -611,6 +616,7 @@ impl HeaderActions {
     /// Runs a Core call with its progress shown on `handle` (Git's phase and percent). `transfer`: the operation moves
     /// data over the network (Cancel is offered until Core says it must finish). C#: `WithProgress`.
     pub(super) fn with_progress<R>(
+        clock: &dyn Clock,
         handle: OperationHandle,
         subject: &str,
         transfer: bool,
@@ -618,7 +624,7 @@ impl HeaderActions {
         work: impl FnOnce(&dyn Fn(Progress), &Cancel) -> anyhow::Result<R>,
     ) -> anyhow::Result<R> {
         let cancel = handle.cancel().clone();
-        let progress = GitOperationProgress::new(&SystemClock, handle, subject, transfer, may_prompt, None);
+        let progress = GitOperationProgress::new(clock, handle, subject, transfer, may_prompt, None);
         work(&|value| progress.report(value), &cancel)
     }
 }

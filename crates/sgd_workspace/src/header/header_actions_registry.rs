@@ -20,7 +20,6 @@ use crate::selectors::RepositoryItem;
 use crate::settings::{
     GitAuthentication, PathKeys, RecentRepository, RemoteAuthenticationStore, RepositoryPreferences,
 };
-use crate::threading::SystemClock;
 
 /// "Git was not found" (C#: `GitRequirement.NotFound`).
 pub const GIT_NOT_FOUND: &str = "Git was not found. Install Git 2.36 or later.";
@@ -195,11 +194,12 @@ impl HeaderActions {
                     return Err(anyhow!(BLOCKED_BY_WRITE));
                 }
                 let git = actions.workspace.update(cx, |workspace, cx| workspace.git(cx));
-                Ok((git, actions.operations.clone(), actions.settings.clone(), actions.hooks.clone()))
+                let clock = actions.clock(cx);
+                Ok((git, actions.operations.clone(), actions.settings.clone(), actions.hooks.clone(), clock))
             }) else {
                 return Ok(false);
             };
-            let (git, operations, settings, hooks) = prepared?;
+            let (git, operations, settings, hooks, clock) = prepared?;
             let Some(git) = git.await else { return Err(anyhow!(GIT_NOT_FOUND)) };
             let existed_before = {
                 let destination = destination.clone();
@@ -260,7 +260,7 @@ impl HeaderActions {
                         *phase.lock().expect("the phase is not poisoned") = Some(shown.to_string())
                     });
                     let progress = GitOperationProgress::new(
-                        &SystemClock,
+                        &*clock,
                         started,
                         &text_of(&destination),
                         true,

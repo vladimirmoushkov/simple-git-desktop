@@ -31,7 +31,7 @@ use crate::comparison::ComparisonService;
 use crate::operations::{OperationEvent, OperationHandle, OperationOptions, OperationTracker};
 use crate::platform::{FileWatcher, GitDiscovery};
 use crate::settings::{PathKeys, RecentRepository, SettingsStore};
-use crate::threading::unless_cancelled;
+use crate::threading::{Clock, unless_cancelled};
 
 /// C#: `WorkspaceView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,6 +148,8 @@ struct OpenRead {
 /// C#: `WorkspaceController`.
 pub struct WorkspaceController {
     discovery: Arc<dyn GitDiscovery>,
+    /// Times the app's waits (the sign-in hint of a transfer). C#: `Time`.
+    clock: Arc<dyn Clock>,
     operations: Entity<OperationTracker>,
     settings: Entity<SettingsStore>,
     comparisons: Arc<ComparisonService>,
@@ -189,6 +191,7 @@ impl WorkspaceController {
         settings: Entity<SettingsStore>,
         comparisons: Option<Arc<ComparisonService>>,
         watcher: Option<Arc<dyn FileWatcher>>,
+        clock: Arc<dyn Clock>,
         cx: &mut Context<Self>,
     ) -> Self {
         let comparisons = comparisons.unwrap_or_default();
@@ -221,6 +224,7 @@ impl WorkspaceController {
         ];
         WorkspaceController {
             discovery,
+            clock,
             operations,
             settings,
             comparisons,
@@ -395,6 +399,11 @@ impl WorkspaceController {
         {
             self.open(Path::new(&session.checkout_path()), cx);
         }
+    }
+
+    /// The clock of the app's waits (tests pass a manual one). C#: `Time`.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// C#: `GetGitAsync`. The Git client for actions that run without an open checkout (Initialize, Clone); discovery

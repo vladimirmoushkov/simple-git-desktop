@@ -36,12 +36,13 @@ impl HeaderActions {
         }
         let (git, location) = parts(&session);
         let subject = format!("Switching to {name}");
+        let clock = self.clock(cx);
         self.run_write(
             format!("Switching to {name}…"),
             Some(format!("Switched to {name}")),
             OperationOptions::UNCANCELLABLE_WRITE,
             move |handle| {
-                Self::with_progress(handle, &subject, false, false, |progress, cancel| {
+                Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
                     git.switch(&location, &name, Some(progress), cancel)
                 })
             },
@@ -127,12 +128,13 @@ impl HeaderActions {
                 }
                 let (git, location) = parts(&session);
                 let subject = format!("Merging {source} into {current}");
+                let clock = this.clock(cx);
                 this.run_write(
                     format!("{subject}…"),
                     Some(format!("Merged {source} into {current}")),
                     OperationOptions::UNCANCELLABLE_WRITE,
                     move |handle| {
-                        Self::with_progress(handle, &subject, false, false, |progress, cancel| {
+                        Self::with_progress(&*clock, handle, &subject, false, false, |progress, cancel| {
                             git.merge_branch(&location, &current, &head, &source, Some(progress), cancel)
                         })
                     },

@@ -77,6 +77,7 @@ impl HeaderActions {
         let message = Self::stash_message_before_switch(&target);
         let stashed = Arc::new(AtomicBool::new(false));
         let (git, location) = parts(&session);
+        let clock = self.clock(cx);
         let work = {
             let (stashed, target, message) = (stashed.clone(), target.clone(), message.clone());
             move |handle: crate::operations::OperationHandle| {
@@ -84,10 +85,14 @@ impl HeaderActions {
                 let pushed = git.stash(&location, Some(&message), true, handle.cancel())?;
                 stashed.store(pushed.created, Ordering::SeqCst);
                 reporter.report(Some(&format!("Switching to {target}…")), None);
-                let switched =
-                    Self::with_progress(handle, &format!("Switching to {target}"), false, false, |progress, cancel| {
-                        git.switch(&location, &target, Some(progress), cancel)
-                    });
+                let switched = Self::with_progress(
+                    &*clock,
+                    handle,
+                    &format!("Switching to {target}"),
+                    false,
+                    false,
+                    |progress, cancel| git.switch(&location, &target, Some(progress), cancel),
+                );
                 match switched {
                     // The explanation first, Git's output after a blank line: the status row shows the first paragraph.
                     Err(error) if stashed.load(Ordering::SeqCst) => Err(anyhow!(
@@ -130,13 +135,18 @@ impl HeaderActions {
     ) {
         let refused: Arc<Mutex<Option<String>>> = Arc::default();
         let (git, location) = parts(&session);
+        let clock = self.clock(cx);
         let work = {
             let (refused, target) = (refused.clone(), target.clone());
             move |handle: crate::operations::OperationHandle| {
-                let result =
-                    Self::with_progress(handle, &format!("Switching to {target}"), false, false, |progress, cancel| {
-                        git.switch(&location, &target, Some(progress), cancel)
-                    });
+                let result = Self::with_progress(
+                    &*clock,
+                    handle,
+                    &format!("Switching to {target}"),
+                    false,
+                    false,
+                    |progress, cancel| git.switch(&location, &target, Some(progress), cancel),
+                );
                 match result {
                     Err(error) if Self::would_be_overwritten(&error.to_string()) => {
                         *refused.lock().expect("the refusal is not poisoned") = Some(error.to_string());

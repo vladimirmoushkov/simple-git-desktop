@@ -92,3 +92,8 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# Dependencies without debug information: their debug data made every test binary's link large and slow, and
+# several agents linking at once ran the machine out of memory. Our own crates keep `limited`.
+[profile.dev-opt.package."*"]
+debug = false

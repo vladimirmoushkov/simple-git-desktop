@@ -8,9 +8,11 @@ everyone porting the rest. AGENTS.md still applies in full, in particular "Keep 
 
 ## Branches and worktrees
 
-- `gpui/main` is the integration branch (worktree `C:\dev\sgd-wt\main`). Only the lead merges into it.
-- Each task has its own branch `gpui/<topic>` from `gpui/main` and its own worktree `C:\dev\sgd-wt\<topic>`, with
-  its own `target\`. Use `CARGO_BUILD_JOBS=6`.
+- `gpui/main` is the integration branch, in a worktree of its own beside the checkout (for example
+  `../sgd-wt/main`). Only the lead merges into it.
+- Each task has its own branch `gpui/<topic>` from `gpui/main` and its own worktree (`../sgd-wt/<topic>`), with its
+  own `target\`. Several agents build at once: run `pwsh -NoProfile -File tools/gpui/wait-memory.ps1` before every
+  cargo command, use `CARGO_BUILD_JOBS=3` and one cargo command at a time.
 - `main` stays the C# release line until the Rust app reaches parity; then the C# projects are removed.
 - Nothing is pushed. The licence is GPL-3.0-or-later (Zed's crates are GPL); it is in place on `gpui/main`
   (37be653) and reaches `main` with this work.

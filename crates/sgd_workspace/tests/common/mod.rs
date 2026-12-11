@@ -72,7 +72,7 @@ fn environment() -> &'static Environment {
     })
 }
 
-/// The long form of a folder: `%TEMP%` can be an 8.3 short path (`VLADIM~1`) while Git reports long ones, and the
+/// The long form of a folder: `%TEMP%` can be an 8.3 short path (`RUNNER~1`) while Git reports long ones, and the
 /// registry compares paths as text (C#: `GitSandbox` takes `LocalApplicationData\Temp`).
 fn long_form(path: PathBuf) -> PathBuf {
     match std::fs::canonicalize(&path) {

@@ -37,6 +37,10 @@ pub(crate) struct RawChange {
     pub old_path: Option<String>,
 }
 
+/// Helper processes of this process that have not been stopped yet, across every `Git` instance (C#:
+/// `HelperRegistry.Count`).
+pub(crate) static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) struct DiffTreeHelper {
     child: Child,
     input: Option<ChildStdin>,
@@ -55,8 +59,12 @@ impl DiffTreeHelper {
         // Run inside the Git directory: object reads need no checkout, and a process whose working directory is inside
         // a linked worktree would keep that folder from being moved or removed.
         let mut child = git.inner.process.start_helper(directory, &args).ok()?;
-        let input = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
+        let (Some(input), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (sender, output) = channel();
         // Pipe reads cannot time out; a thread pumps the output so that the request can wait with a deadline.
         std::thread::spawn(move || {
@@ -197,6 +205,13 @@ impl DiffTreeHelper {
 
 impl Drop for DiffTreeHelper {
     fn drop(&mut self) {
+        self.stop();
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl DiffTreeHelper {
+    fn stop(&mut self) {
         if !self.broken {
             // Closing standard input ends the batch loop; Git exits by itself.
             drop(self.input.take());

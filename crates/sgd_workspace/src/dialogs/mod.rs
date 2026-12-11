@@ -1,5 +1,5 @@
 //! In-window dialogs, without rendering. Port of `Dialogs/DialogViewModel.cs`, `DialogService.cs` and
-//! `StandardDialogs.cs` (FormDialog follows with its fields).
+//! `StandardDialogs.cs`; `form` ports `FormDialog.cs`.
 //!
 //! A dialog is a GPUI entity whose type implements `DialogModel`: it embeds a `DialogState` (title, buttons, busy,
 //! error, the read behind it) and may validate on accept. `DialogService` shows one at a time (others wait, or
@@ -10,9 +10,14 @@
 //! Dialogs open in the same frame as their command: never await a Git read before showing one; open it with cached
 //! data and read the rest with `DialogModel::load_behind` (AGENTS.md, "Rules for changes").
 
+pub mod form;
 mod service;
 mod standard;
 
+pub use form::{
+    CheckField, ChoiceField, ChoiceItem, FieldId, FieldKind, Form, FormField, FormModel, PathField, PathPickMode,
+    TextField,
+};
 pub use service::{Completion, DialogService, DialogServiceEvent};
 pub use standard::{ConfirmationDialog, MessageDialog};
 

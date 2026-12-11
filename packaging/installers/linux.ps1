@@ -23,7 +23,7 @@
   Exits non-zero on any failure; a format that failed leaves no package behind.
 
 .PARAMETER License
-  The project licence as an SPDX expression for the package metadata. Default: Apache-2.0.
+  The project licence as an SPDX expression for the package metadata. Default: GPL-3.0-or-later.
 
 .PARAMETER LicenseFile
   The project licence text, only for an archive without app/licenses/LICENSE (the app's build puts the project's
@@ -42,7 +42,7 @@ param(
     [Parameter(Mandatory)] [string] $Archive,
     [Parameter(Mandatory)] [string] $OutputDirectory,
     [string[]] $Formats = @('deb', 'rpm', 'archlinux'),
-    [string] $License = 'Apache-2.0',
+    [string] $License = 'GPL-3.0-or-later',
     [string] $LicenseFile,
     [ValidatePattern('^\d+\.\d+(\.\d+)?$')] [string] $MinimumGitVersion = '2.36',
     [string] $Copyright = 'Vladimir Moushkov',

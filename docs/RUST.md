@@ -12,8 +12,8 @@ everyone porting the rest. AGENTS.md still applies in full, in particular "Keep 
 - Each task has its own branch `gpui/<topic>` from `gpui/main` and its own worktree `C:\dev\sgd-wt\<topic>`, with
   its own `target\`. Use `CARGO_BUILD_JOBS=6`.
 - `main` stays the C# release line until the Rust app reaches parity; then the C# projects are removed.
-- Nothing is pushed. The licence is GPL-3.0-or-later (Zed's crates are GPL) and must be in place on `main` before any
-  push of this work.
+- Nothing is pushed. The licence is GPL-3.0-or-later (Zed's crates are GPL); it is in place on `gpui/main`
+  (37be653) and reaches `main` with this work.
 
 ## Crates
 
@@ -75,6 +75,10 @@ cargo fmt --all --check                         # rustfmt.toml: 120 columns
 ```
 
 A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one heavy build or test run at a time.
+
+`.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--workspace
+--locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
+a dependency change commits the lock file with it.
 
 ## Commits
 

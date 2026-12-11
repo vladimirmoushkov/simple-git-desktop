@@ -10,7 +10,9 @@
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
 mod cancel;
+mod cherry_pick;
 mod conflicts;
+mod credentials;
 mod helper;
 mod history_search;
 mod index;
@@ -18,30 +20,56 @@ mod inventory;
 pub mod layout;
 pub mod locations;
 mod model;
+mod mutation;
 mod native;
 mod native_patch;
+mod network;
 pub mod operations;
 mod parse;
 mod patchformat;
 mod process;
+mod process_tree;
+mod progress;
 mod repository;
 mod revisions;
 mod settings;
+mod source_text;
+mod speed_up;
 mod stamp;
 mod startup;
+mod stash;
 mod state;
+mod submodule_details;
+mod submodule_update;
+mod submodules;
+mod sync_commits;
+mod tracked;
+mod transport;
 mod unpushed;
 
 #[cfg(test)]
+mod index_tests;
+#[cfg(test)]
 mod route_selector_tests;
+/// Lets the unit tests share the integration tests' harness, which names this crate `sgd_core`.
+#[cfg(test)]
+extern crate self as sgd_core;
 
-pub use cancel::{Cancel, Cancelled, Linked, Registration, is_cancelled};
+pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
+pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
-pub use process::GitError;
+pub use process::{GitError, GitResult, RunOptions, observer};
+pub use progress::Progress;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
 pub use settings::looks_like_commit_id;
+pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
 pub use startup::{StartupRead, StartupResult, start_read};
+pub use stash::STASH_LIST_CHANGED;
+pub use submodule_details::parse_declarations;
+pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
+pub use sync_commits::SYNC_COMMIT_LIMIT;
+pub use transport::{AuthenticationProfiles, GitAuthentication, GitAuthenticationKind};
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;
@@ -68,6 +96,31 @@ struct Inner {
     /// Write locks and the caches of the write side (`state.rs`).
     state: state::State,
     locations: OnceLock<locations::GitLocationResolver>,
+}
+
+/// The arguments of the checkout status, in one place: `status_command` reads with them, and the speed-up's warm-up
+/// runs exactly the same command so the untracked cache it stores is the one these reads use. C#: `StatusArguments`.
+///
+/// `--ignore-submodules=dirty`: a submodule whose recorded commit moved is still a change, but Git does not run a
+/// status inside each submodule (seconds per large submodule); `has_changes_inside` reads that afterwards.
+/// `status.showUntrackedFiles=all` (for this command only): Git uses the untracked cache for `--untracked-files=all`
+/// only when the configured mode is "all" too (dir.c, validate_untracked_cache). It is not set on the recursive read:
+/// Git passes `-c` options on to the status it runs inside each submodule.
+pub fn status_arguments(submodule_content: bool) -> &'static [&'static str] {
+    if submodule_content {
+        &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
+    } else {
+        &[
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+            "-z",
+        ]
+    }
 }
 
 /// "git version 2.46.2.windows.1" gives (2, 46, 2).
@@ -101,7 +154,15 @@ impl Git {
 
     /// Git at a known path (C#: `new GitRepository(executable)`).
     pub fn with_executable(executable: PathBuf) -> Git {
-        let process = GitProcess::new(executable.clone());
+        Git::with_environment(executable, [])
+    }
+
+    /// Git at a known path with variables every command of this instance gets, before the command's own and after
+    /// the process's (C#: `new GitRepository(executable, environment)`). The in-process routes honour them like the
+    /// command line does: a variable that changes what Git reads (`GIT_CONFIG_GLOBAL`, `HOME`, ...) is looked up here
+    /// first, and the routes that cannot follow it are left to Git.
+    pub fn with_environment(executable: PathBuf, variables: impl IntoIterator<Item = (String, String)>) -> Git {
+        let process = GitProcess::new(executable.clone(), variables.into_iter().collect());
         Git {
             executable: Arc::new(executable),
             inner: Arc::new(Inner {
@@ -169,14 +230,46 @@ impl Git {
         self.inner.helpers.started()
     }
 
+    /// A variable as Git will see it: this instance's environment first, then the process's (C#: `Variable`).
+    pub(crate) fn variable(&self, key: &str) -> Option<String> {
+        self.inner.process.variable(key)
+    }
+
+    /// Helper processes still running in this process, across every instance (tests; C#: `HelperRegistry.Count`).
+    pub fn helpers_running() -> usize {
+        helper::RUNNING.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// libgit2 handles this instance opened (tests; C#: `NativeHandlesOpened`).
+    pub fn native_handles_opened(&self) -> usize {
+        self.native().opened.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Git processes this instance started (tests; C#: `ProcessesStarted`).
+    pub fn processes_started(&self) -> usize {
+        self.inner.process.started()
+    }
+
+    pub(crate) fn process(&self) -> &GitProcess {
+        &self.inner.process
+    }
+
+    /// Runs Git once with this instance's environment and returns its output. `options` carries standard input
+    /// (`input`), a cancellation token (`cancel`: Git and its descendants are stopped, the error is `Cancelled`) and the
+    /// other switches of `RunOptions`. Does not fail on a non-zero exit: see `GitResult::ensure_success`.
+    pub fn run_git(&self, directory: &Path, args: &[&str], options: &RunOptions) -> Result<GitResult> {
+        self.inner.process.run(directory, args, options)
+    }
+
     /// Where this Git reads its configuration (the answer of `git var -l`; see `locations`). The resolver starts its
     /// background confirmation on the first `current()` or `confirmed()` call.
     pub fn locations(&self) -> &locations::GitLocationResolver {
         self.inner.locations.get_or_init(|| {
-            let process = GitProcess::new(self.executable.as_ref().clone());
+            let environment = self.inner.process.environment().to_vec();
+            let process = GitProcess::new(self.executable.as_ref().clone(), environment.clone());
             locations::GitLocationResolver::new(
                 self.executable.as_ref().clone(),
-                Default::default(),
+                environment.into_iter().collect(),
                 move |directory, args| {
                     let result = process.run(directory, args, &RunOptions::default()).ok()?;
                     (result.exit_code == 0).then_some(result.output)
@@ -187,6 +280,17 @@ impl Git {
 
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {
         self.inner.process.run(directory, args, &RunOptions::default())
+    }
+
+    /// A read that stops when `cancel` is cancelled (C#: `RunAsync(directory, args, token)`).
+    pub(crate) fn run_cancellable(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        cancel: Option<&Cancel>,
+    ) -> Result<GitResult> {
+        let options = RunOptions { cancel: cancel.cloned(), ..Default::default() };
+        self.inner.process.run(directory, args, &options)
     }
 
     pub(crate) fn run_with(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<GitResult> {
@@ -297,20 +401,7 @@ impl Git {
         // not grow with what lies inside them. Without `.gitmodules` there is nothing to leave out; with it, Git's
         // own answer is read in full (C#: CanLeaveSubmoduleContent also looks at the configuration).
         let leave_content = !worktree.join(".gitmodules").exists();
-        let args: &[&str] = if leave_content {
-            &[
-                "-c",
-                "status.showUntrackedFiles=all",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--untracked-files=all",
-                "--ignore-submodules=dirty",
-                "-z",
-            ]
-        } else {
-            &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
-        };
+        let args = status_arguments(!leave_content);
         let result = self.run(worktree, args)?;
         result.ensure_success(&[])?;
         parse_status(&result.output, operation(&location.git_directory))
@@ -562,23 +653,6 @@ impl Git {
         Ok(parse_patch(&split_patch_lines(&result.output, 1024 * 1024)))
     }
 
-    /// Stash entries, newest first, for the Stashes row. C#: the read part of `GitRepository.Stash.cs`. `date` is the
-    /// stash commit's committer date in ISO 8601 (`%cI`), `message` the text after "On <branch>: ".
-    pub fn stashes(&self, location: &RepositoryLocation) -> Result<Vec<StashEntry>> {
-        let Some(directory) = &location.worktree_path else { return Ok(vec![]) };
-        // Git lists the stash from its reflog; with the files backend and no reflog there is nothing to list, so no
-        // process is needed (the common case of a repository that never stashed).
-        if !location.common_directory.join("reftable").is_dir()
-            && !location.common_directory.join("logs").join("refs").join("stash").is_file()
-        {
-            return Ok(vec![]);
-        }
-        let result =
-            self.run(directory, &["stash", "list", "-z", "--no-show-signature", "--format=%H%x00%gs%x00%cI%x00%P"])?;
-        result.ensure_success(&[])?;
-        Ok(parse_stash_list(&result.output))
-    }
-
     /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity). None when
     /// neither is set. C#: `ReadConfiguredAuthorAsync`.
     pub fn identity(&self, location: &RepositoryLocation) -> Result<Option<Identity>> {
@@ -645,16 +719,17 @@ impl Git {
         if size.exit_code != 0 || bytes > SYNTAX_SOURCE_LIMIT {
             return Ok(None);
         }
-        let body = self.run_with(
+        let (exit_code, body, _) = self.inner.process.run_bytes(
             &request.directory,
             &["cat-file".to_string(), "blob".to_string(), spec],
             &RunOptions { output_limit: Some(SYNTAX_SOURCE_LIMIT as usize + 1), ..Default::default() },
         )?;
-        Ok(if body.exit_code == 0 && !body.output.contains('\0') { Some(body.output) } else { None })
+        Ok(if exit_code == 0 { source_text::syntax_source(&body) } else { None })
     }
 }
 
-/// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, UTF-8 (byte order mark honoured), no NUL.
+/// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, decoded like a `StreamReader` (byte order
+/// marks honoured, see `source_text`), no NUL.
 fn read_working_file(path: &Path, limit: u64) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > limit {
@@ -664,9 +739,7 @@ fn read_working_file(path: &Path, limit: u64) -> Option<String> {
     if bytes.len() as u64 > limit {
         return None;
     }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    if text.contains('\0') { None } else { Some(text) }
+    source_text::syntax_source(&bytes)
 }
 
 /// C#: `PatchArguments`.

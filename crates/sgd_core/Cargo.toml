@@ -9,3 +9,10 @@ license.workspace = true
 anyhow.workspace = true
 git2.workspace = true
 serde_json.workspace = true
+
+# Slows a Git transport stream for the fetch and push tests (port of tests/SimpleGit.Core.Tests.Throttle).
+[[bin]]
+name = "simplegit-throttle"
+path = "src/throttle/main.rs"
+test = false
+doctest = false

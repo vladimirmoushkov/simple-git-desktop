@@ -31,6 +31,11 @@ serde_json.workspace = true
 chrono.workspace = true
 raw-window-handle = "0.6"
 futures = "0.3"
+url = "2"
+
+[features]
+# Test doubles other crates' tests use (`platform::fake_probe`).
+test-support = []
 
 [dev-dependencies]
 tempfile.workspace = true

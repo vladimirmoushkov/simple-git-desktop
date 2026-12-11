@@ -12,9 +12,10 @@ use crate::process::full_path;
 use git2::{Delta, DiffOptions, FileMode, Oid, Repository};
 use std::path::{Path, PathBuf};
 
-/// Largest blob or working file (each side) whose patch is computed in-process (C#: `DefaultNativePatchByteLimit`).
-/// Above about 512 KiB a new `git diff` process is as fast as libgit2 plus the guards.
-pub(crate) const NATIVE_PATCH_BYTE_LIMIT: u64 = 512 * 1024;
+/// Largest blob or working file (each side) whose patch is computed in-process by default (C#:
+/// `DefaultNativePatchByteLimit`; `ReadOptions::native_patch_byte_limit`). Above about 512 KiB a new `git diff`
+/// process is as fast as libgit2 plus the guards; the patches stay byte-identical up to at least 4 MiB.
+pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 512 * 1024;
 const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
 
 /// The content when Git and libgit2 both treat it as plain text and the preview reader splits it into the same lines
@@ -134,7 +135,8 @@ pub(crate) fn try_small_working_patch(
     request: &DiffRequest,
 ) -> Option<String> {
     let system_files = git.standard_attribute_files()?;
-    let (file, length, write_time) = working_file(request, NATIVE_PATCH_BYTE_LIMIT)?;
+    let limit = git.read_options().native_patch_byte_limit;
+    let (file, length, write_time) = working_file(request, limit)?;
     let worktree = location.worktree_path.as_ref()?;
     let index_path = location.git_directory.join("index");
     let index_write = std::fs::metadata(&index_path).ok()?.modified().ok()?;
@@ -171,14 +173,14 @@ pub(crate) fn try_small_working_patch(
         return None;
     }
     let blob = repo.find_blob(Oid::from_bytes(&entry.id).ok()?).ok()?;
-    if blob.is_binary() || blob.size() as u64 > NATIVE_PATCH_BYTE_LIMIT {
+    if blob.is_binary() || blob.size() as u64 > limit {
         return None;
     }
     if !has_simple_attributes(&index, repo, location, &file, &system_files) {
         return None;
     }
     let working = std::fs::read(&file).ok()?;
-    if !is_plain_text(&working, NATIVE_PATCH_BYTE_LIMIT) || !is_plain_text(blob.content(), NATIVE_PATCH_BYTE_LIMIT) {
+    if !is_plain_text(&working, limit) || !is_plain_text(blob.content(), limit) {
         return None;
     }
     let old_content = blob.content().to_vec();
@@ -222,17 +224,19 @@ pub(crate) fn try_small_working_patch(
 }
 
 /// A regular, plain-text blob at `path` in `tree`, or no entry (C#: `IsPlainCommitText`). Outer None: not plain.
-fn plain_commit_entry(repo: &Repository, tree: Option<&git2::Tree>, path: &str) -> Option<Option<(Oid, Vec<u8>)>> {
+fn plain_commit_entry(
+    repo: &Repository,
+    tree: Option<&git2::Tree>,
+    path: &str,
+    limit: u64,
+) -> Option<Option<(Oid, Vec<u8>)>> {
     let Some(tree) = tree else { return Some(None) };
     let Ok(entry) = tree.get_path(Path::new(path)) else { return Some(None) };
     if entry.filemode_raw() != 0o100644 {
         return None;
     }
     let blob = repo.find_blob(entry.id()).ok()?;
-    if blob.is_binary()
-        || blob.size() as u64 > NATIVE_PATCH_BYTE_LIMIT
-        || !is_plain_text(blob.content(), NATIVE_PATCH_BYTE_LIMIT)
-    {
+    if blob.is_binary() || blob.size() as u64 > limit || !is_plain_text(blob.content(), limit) {
         return None;
     }
     Some(Some((entry.id(), blob.content().to_vec())))
@@ -250,6 +254,7 @@ pub(crate) fn try_small_commit_patch(
         return None;
     }
     let system_files = git.standard_attribute_files()?;
+    let limit = git.read_options().native_patch_byte_limit;
     let index_path = location.git_directory.join("index");
     let index = git.native().indexes.read(&index_path)?;
 
@@ -279,8 +284,8 @@ pub(crate) fn try_small_commit_patch(
     if relative != request.path || !has_simple_attributes(&index, repo, location, &path, &system_files) {
         return None;
     }
-    let old = plain_commit_entry(repo, before.as_ref(), &request.path)?;
-    let new = plain_commit_entry(repo, Some(&after), &request.path)?;
+    let old = plain_commit_entry(repo, before.as_ref(), &request.path, limit)?;
+    let new = plain_commit_entry(repo, Some(&after), &request.path, limit)?;
     if old.is_none() && new.is_none() {
         return None;
     }
@@ -346,13 +351,18 @@ pub(crate) fn try_blob_side(
         } else {
             revision.to_string()
         };
-        repo.revparse_single(&format!("{target}:{path}")).ok()?.id()
+        // The commit must resolve here; a path it does not hold is answered like `cat-file` answers it (no text),
+        // without a process. So is an entry that is not a file (a folder, a submodule's commit).
+        let tree = repo.revparse_single(&target).ok()?.peel_to_commit().ok()?.tree().ok()?;
+        let Ok(entry) = tree.get_path(Path::new(path)) else { return Some(None) };
+        if entry.kind() != Some(git2::ObjectType::Blob) {
+            return Some(None);
+        }
+        entry.id()
     };
     let blob = repo.find_blob(oid).ok()?;
-    if blob.size() as u64 > SYNTAX_SOURCE_LIMIT || blob.content().contains(&0) {
+    if blob.size() as u64 > SYNTAX_SOURCE_LIMIT {
         return Some(None);
     }
-    let bytes = blob.content();
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    Some(Some(String::from_utf8_lossy(bytes).into_owned()))
+    Some(crate::source_text::syntax_source(blob.content()))
 }

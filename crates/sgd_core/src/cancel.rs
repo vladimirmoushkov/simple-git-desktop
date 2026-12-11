@@ -133,6 +133,22 @@ pub fn is_cancelled(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<Cancelled>())
 }
 
+/// A caller's argument was refused before any work started (C#: `ArgumentException`). Added by the sync port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidArgument(pub String);
+
+impl std::fmt::Display for InvalidArgument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidArgument {}
+
+pub(crate) fn invalid_argument(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(InvalidArgument(message.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

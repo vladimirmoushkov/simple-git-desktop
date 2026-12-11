@@ -1,5 +1,4 @@
-//! Platform implementations of `sgd_workspace::platform` interfaces. Port of `Desktop/Platform/FileWatcher.cs`
-//! (C#: `FileSystemWatcher`).
+//! The checkout watch's file watcher. Port of `Desktop/Platform/FileSystemFileWatcher.cs` (C#: `FileSystemWatcher`).
 //!
 //! Windows: one thread per watched folder runs `ReadDirectoryChangesW` (recursive, overlapped, 64 KiB buffer) and
 //! waits on the read and a stop event; a lost buffer (overflow) reports `None`. Other systems have no watcher yet: the
@@ -9,7 +8,7 @@ use std::path::Path;
 
 use sgd_workspace::platform::{ChangedCallback, FileWatcher, WatchHandle};
 
-/// C#: `FileWatcher` (the platform's `IFileWatcher`).
+/// C#: `FileSystemFileWatcher` (the platform's `IFileWatcher`).
 pub struct PlatformFileWatcher;
 
 impl FileWatcher for PlatformFileWatcher {

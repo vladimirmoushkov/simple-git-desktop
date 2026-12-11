@@ -21,6 +21,11 @@ pub mod submodules;
 pub mod title_bar;
 pub mod welcome;
 
+#[cfg(test)]
+pub mod test_support;
+#[cfg(test)]
+mod view_tests;
+
 use std::cell::Cell;
 use std::rc::Rc;
 

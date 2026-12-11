@@ -107,7 +107,8 @@ impl RenderOnce for SidebarTabs {
                         palette.text,
                         6.,
                     )
-                    .bind_command(workspace_commands::REFRESH, cx),
+                    .bind_command(workspace_commands::REFRESH, cx)
+                    .child(probe("refresh")),
                 ),
             )
             .child(div().absolute().left(px(0.)).right(px(0.)).bottom(px(0.)).child(hline(palette.line)))

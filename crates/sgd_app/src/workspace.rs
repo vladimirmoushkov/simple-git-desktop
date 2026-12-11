@@ -160,7 +160,7 @@ impl Workspace {
         let title_bar = cx.new(|_| TitleBar::new(controller.clone(), title.clone(), focus.clone()));
         let status_bar = cx.new(|cx| StatusBar::new(status, cx));
         let changes_tab = cx
-            .new(|cx| ChangesTab::new(shell.clone(), controller.clone(), changes.clone(), selection_shown.clone(), cx));
+            .new(|cx| ChangesTab::new(shell.clone(), controller.clone(), changes.clone(), selection_shown.clone(), focus.clone(), cx));
         let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), cx));
         let cherry_pick_banner = {
             let banner = shell.read(cx).cherry_pick().clone();
@@ -388,6 +388,14 @@ impl Workspace {
     /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`).
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open(cx) {
+            return;
+        }
+        // The Changes lists' own keys (Shift+arrows, Ctrl+A, Space, Enter) while the lists hold the focus.
+        if self.tab(cx) == Tab::Changes
+            && self.focus.is_focused(window)
+            && self.changes_tab.update(cx, |changes, cx| changes.on_key(&event.keystroke, window, cx))
+        {
+            cx.stop_propagation();
             return;
         }
         let commands = self.commands.clone();

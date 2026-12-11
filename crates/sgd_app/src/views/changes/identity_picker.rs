@@ -1,5 +1,39 @@
-//! The composer's identity picker: the flyout of the identity chip (who the next commit is by).
-//!
-//! TODO(port): `Views/ComposerView.axaml` (`IdentityChip`'s flyout) over `ComposerViewModel`'s identity options
-//! (`IdentityOption`): the profiles, "Use for this repository", "Edit identities…" (`settings.editIdentities`). Open it
-//! from the chip in `composer.rs`, as `title_bar::selector` opens from a chip (a `deferred(anchored(..))` child).
+//! The composer's identity picker: the flyout of the identity chip (who the next commit is by). Port of
+//! `ComposerView.ShowIdentityPicker`: Automatic (with what Git resolves to), App default, the saved profiles, then
+//! Edit identities… (the settings feature's command). The current choice is checked. The menu itself is `menu.rs`;
+//! this builds its entries from `ComposerViewModel::identity_options`.
+
+use std::rc::Rc;
+
+use gpui::{App, Entity};
+use sgd_workspace::shell::ComposerViewModel;
+
+use super::menu::MenuEntry;
+
+pub(super) fn entries(composer: &Entity<ComposerViewModel>, cx: &App) -> Vec<MenuEntry> {
+    composer
+        .read(cx)
+        .identity_options(cx)
+        .into_iter()
+        .map(|option| {
+            if option.is_separator {
+                return MenuEntry::Separator;
+            }
+            if let Some(id) = option.command_id {
+                return MenuEntry::Command(id);
+            }
+            let choice = option.choice.clone();
+            let composer = composer.clone();
+            MenuEntry::Choice {
+                label: option.label.into(),
+                detail: option.detail.filter(|detail| !detail.is_empty()).map(Into::into),
+                checked: option.is_checked,
+                run: Rc::new(move |_, cx| {
+                    if let Some(choice) = choice.clone() {
+                        composer.update(cx, |composer, cx| composer.choose(choice, cx));
+                    }
+                }),
+            }
+        })
+        .collect()
+}

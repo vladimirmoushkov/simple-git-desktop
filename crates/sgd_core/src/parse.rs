@@ -140,7 +140,7 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
         }
         index += 1;
     }
-    Ok(RepositoryStatus { head, branch, upstream, ahead, behind, changes, operation })
+    Ok(RepositoryStatus { head, branch, upstream, ahead, behind, changes, operation, submodule_content: true })
 }
 
 /// C#: `Operation`: a merge, rebase, cherry-pick or revert in progress.

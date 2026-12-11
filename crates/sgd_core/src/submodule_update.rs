@@ -6,6 +6,7 @@
 use crate::Git;
 use crate::cancel::{Cancel, invalid_argument, is_cancelled};
 use crate::model::RepositoryLocation;
+use crate::network::remove_clone;
 use crate::process::full_path;
 use crate::progress::{Progress, TrackedOperation};
 use crate::repository::require_worktree;
@@ -113,10 +114,10 @@ impl Git {
             match self.run_tracked(checkout, &worktree, &args, progress, cancel) {
                 Err(error) if is_cancelled(&error) => {
                     if !modules_existed {
-                        remove_clone(&modules);
+                        remove_clone(&modules, false);
                     }
                     if !folder_existed {
-                        remove_clone(&folder);
+                        remove_clone(&folder, false);
                     }
                     Err(error)
                 }
@@ -148,40 +149,5 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         self.run_tracked_command(location, directory, args, TrackedOperation::Fetch, progress, Some(cancel), None)
-    }
-}
-
-/// C#: `RemoveClone(path, existed: false)`: deletes what a stopped clone made, clearing read-only attributes first
-/// (Git's object files are read-only) and trying again while another process holds a file.
-fn remove_clone(path: &Path) {
-    for _ in 0..10 {
-        if !path.is_dir() {
-            return;
-        }
-        clear_read_only(path);
-        if std::fs::remove_dir_all(path).is_ok() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
-
-fn clear_read_only(path: &Path) {
-    let Ok(entries) = std::fs::read_dir(path) else { return };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_symlink() {
-            continue;
-        }
-        if kind.is_dir() {
-            clear_read_only(&entry.path());
-        } else if let Ok(metadata) = entry.metadata() {
-            let mut permissions = metadata.permissions();
-            if permissions.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                let _ = std::fs::set_permissions(entry.path(), permissions);
-            }
-        }
     }
 }

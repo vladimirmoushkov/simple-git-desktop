@@ -8,9 +8,7 @@ use crate::cancel::Cancel;
 use crate::model::*;
 use crate::parse::{ensure_object_id, is_object_id, lines};
 use crate::process::{RunOptions, full_path};
-use crate::submodules::{
-    SUBMODULE_STATUS_ARGUMENTS, read_trimmed, submodule_git_directory, submodule_stamp, trim_separator,
-};
+use crate::submodules::{read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -96,23 +94,14 @@ impl Git {
 
     /// How many changes the submodule's checkout has (`SUBMODULE_STATUS_ARGUMENTS`: modified, staged, deleted and
     /// untracked entries, an untracked folder counting once), up to `limit`. Git collects the whole status before it
-    /// prints any of it, so counting costs what the yes-or-no answer costs. C#: `CountChangesInsideAsync`.
-    ///
-    /// TODO(stream): C# streams the output and stops Git once `limit` entries arrived; this runs Git to the end.
+    /// prints any of it, so counting costs what the yes-or-no answer costs; Git is stopped once `limit` entries
+    /// arrived. C#: `CountChangesInsideAsync`.
     pub fn count_changes_inside(&self, submodule: &SubmoduleCheckout, limit: usize, cancel: &Cancel) -> Result<usize> {
-        cancel.check()?;
-        let result = self.run_cancellable(&submodule.directory, &SUBMODULE_STATUS_ARGUMENTS, Some(cancel))?;
-        cancel.check()?;
         let mut count = 0;
-        for record in result.output.split('\0') {
-            if !record.is_empty() {
-                count += 1;
-                if count >= limit {
-                    return Ok(count);
-                }
-            }
-        }
-        result.ensure_success(&[])?;
+        self.stream_submodule_status(submodule, cancel, &mut |_| {
+            count += 1;
+            count < limit
+        })?;
         Ok(count)
     }
 

@@ -1,10 +1,9 @@
 //! Long operations with progress and phase-aware cancellation: port of `GitRepository.Operations.cs`.
 //!
 //! The local operations of that file (switch, merge, commit and add-worktree "with progress") are the functions of
-//! `repository.rs` and `revisions.rs`: in C# they differ from the plain ones only by reporting `GitProgress` and by
-//! the cancellation token that applies while waiting for another write. Both arrive with the process runner's
-//! tracked run (cancellation, progress), see the `TODO(progress)` and `TODO(cancel)` comments there. The transfers
-//! (fetch, pull, push, clone and the remote rewrite) belong to the transport module.
+//! `repository.rs` and `revisions.rs`: with a `progress` callback they run as `TrackedOperation::Local` on the tracked
+//! runner (`tracked.rs`) inside the write lock; the cancellation token applies only while waiting for the lock. The
+//! transfers (fetch, pull, push, clone and the remote rewrite) belong to the transport module.
 //!
 //! What a tracked run needs from here is `lock_residue`.
 

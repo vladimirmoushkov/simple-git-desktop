@@ -6,7 +6,7 @@ use crate::Git;
 use crate::cancel::Cancel;
 use crate::index::{index_stamp, read_index};
 use crate::model::{RepositoryLocation, SubmoduleCheckout};
-use crate::process::full_path;
+use crate::process::{StreamOptions, full_path};
 use crate::stamp::{file_stamp_of, includes};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -115,18 +115,30 @@ impl Git {
 
     /// Whether the submodule's checkout has modified or untracked files: what Git's recursive status reports as
     /// "modified content" or "untracked content" (it runs `git status --porcelain=2` inside the submodule; any entry
-    /// counts). Status and the index stay with Git. C#: `HasChangesInsideAsync`.
-    ///
-    /// TODO(stream): C# streams the output and stops Git at the first entry; this runs Git to the end.
+    /// counts). Git stops as soon as the first entry arrives. Status and the index stay with Git.
+    /// C#: `HasChangesInsideAsync`.
     pub fn has_changes_inside(&self, submodule: &SubmoduleCheckout, cancel: &Cancel) -> Result<bool> {
-        cancel.check()?;
-        let result = self.run_cancellable(&submodule.directory, &SUBMODULE_STATUS_ARGUMENTS, Some(cancel))?;
-        cancel.check()?;
-        if result.output.split('\0').any(|record| !record.is_empty()) {
-            return Ok(true);
-        }
-        result.ensure_success(&[])?;
-        Ok(false)
+        let mut found = false;
+        self.stream_submodule_status(submodule, cancel, &mut |_| {
+            found = true;
+            false
+        })?;
+        Ok(found)
+    }
+
+    /// Streams the entries of the status read inside a submodule (`SUBMODULE_STATUS_ARGUMENTS`; C#:
+    /// `StreamAsync(..., '\0', 4096, ...)`): `on_entry` gets each non-empty record and returns false to stop Git.
+    pub(crate) fn stream_submodule_status(
+        &self,
+        submodule: &SubmoduleCheckout,
+        cancel: &Cancel,
+        on_entry: &mut dyn FnMut(String) -> bool,
+    ) -> Result<()> {
+        let args: Vec<String> = SUBMODULE_STATUS_ARGUMENTS.iter().map(|argument| argument.to_string()).collect();
+        let options = StreamOptions { cancel: Some(cancel.clone()), ..Default::default() };
+        self.process().stream(&submodule.directory, &args, b'\0', 4096, &options, &mut |record| {
+            record.is_empty() || on_entry(record)
+        })
     }
 
     /// The workspace status may leave the submodules' content out: no configuration file Git reads for this checkout

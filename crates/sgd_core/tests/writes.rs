@@ -138,7 +138,7 @@ fn a_bare_repository_has_no_working_checkout_to_write_in() {
     };
     let error = git.stage(&location, &[file]).unwrap_err();
     assert_eq!(error.downcast_ref::<GitError>().unwrap().message, "Select a working checkout.");
-    assert!(git.switch(&location, "main", &Cancel::new()).is_err());
+    assert!(git.switch(&location, "main", None, &Cancel::new()).is_err());
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn commit_with_and_without_a_default_identity() {
     let location = open(&git, &repo);
     sandbox.write(&repo, "a.txt", "a\n");
     git.stage(&location, &[change(&git, &location, "a.txt")]).unwrap();
-    git.commit(&location, "Initial commit\n\nBody line", None, &Cancel::new()).unwrap();
+    git.commit(&location, "Initial commit\n\nBody line", None, None, &Cancel::new()).unwrap();
     assert_eq!(
         run(&repo, &["log", "-1", "--format=%an <%ae>%n%B"]).trim_end(),
         "Core Tests <core-tests@example.invalid>\nInitial commit\n\nBody line"
@@ -158,17 +158,17 @@ fn commit_with_and_without_a_default_identity() {
     sandbox.write(&repo, "b.txt", "b\n");
     git.stage(&location, &[change(&git, &location, "b.txt")]).unwrap();
     let identity = Identity { name: "Selected Author".into(), email: "selected@example.invalid".into() };
-    git.commit(&location, "Second", Some(&identity), &Cancel::new()).unwrap();
+    git.commit(&location, "Second", Some(&identity), None, &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["log", "-1", "--format=%an <%ae>"]).trim(), "Selected Author <selected@example.invalid>");
 
     // An incomplete identity is ignored, a blank message refused, and nothing staged is Git's own error.
     let incomplete = Identity { name: "Only A Name".into(), email: " ".into() };
     sandbox.write(&repo, "c.txt", "c\n");
     git.stage(&location, &[change(&git, &location, "c.txt")]).unwrap();
-    git.commit(&location, "Third", Some(&incomplete), &Cancel::new()).unwrap();
+    git.commit(&location, "Third", Some(&incomplete), None, &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["log", "-1", "--format=%an"]).trim(), "Core Tests");
-    assert!(git.commit(&location, "  ", None, &Cancel::new()).is_err());
-    assert!(is_git_failure(git.commit(&location, "Nothing staged", None, &Cancel::new())));
+    assert!(git.commit(&location, "  ", None, None, &Cancel::new()).is_err());
+    assert!(is_git_failure(git.commit(&location, "Nothing staged", None, None, &Cancel::new())));
     assert_eq!(git.count_commits(&location, &git.resolve_tip(&location).unwrap().unwrap()).unwrap(), 3);
 }
 
@@ -182,14 +182,14 @@ fn switch_create_and_delete_branches() {
 
     git.create_branch(&location, "feature/new").unwrap();
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "feature/new");
-    git.switch(&location, "main", &Cancel::new()).unwrap();
+    git.switch(&location, "main", None, &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "main");
     assert!(git.branches(&location).unwrap().iter().any(|b| b.name == "feature/new"));
 
     git.delete_branch(&location, "feature/new").unwrap();
     assert!(!git.branches(&location).unwrap().iter().any(|b| b.name == "feature/new"));
     assert!(is_git_failure(git.delete_branch(&location, "main")), "a checked-out branch is protected from deletion");
-    assert!(is_git_failure(git.switch(&location, "missing", &Cancel::new())));
+    assert!(is_git_failure(git.switch(&location, "missing", None, &Cancel::new())));
 }
 
 #[test]
@@ -200,14 +200,14 @@ fn worktrees_add_lock_move_and_remove() {
     add_and_commit(&sandbox, &main, "a.txt", "one");
     let location = open(&git, &main);
     let linked = sandbox.path(&["linked"]);
-    git.add_worktree(&location, &linked, "feature", Some("main"), &Cancel::new()).unwrap();
+    git.add_worktree(&location, &linked, "feature", Some("main"), None, &Cancel::new()).unwrap();
     let linked_location = open(&git, &linked);
 
     let branches = git.branches(&location).unwrap();
     let occupied = branches.iter().find(|b| b.name == "main").unwrap().worktree_path.clone().unwrap();
     assert!(same_path(&occupied, &main));
     assert!(
-        is_git_failure(git.switch(&linked_location, "main", &Cancel::new())),
+        is_git_failure(git.switch(&linked_location, "main", None, &Cancel::new())),
         "Git prevents a duplicate branch checkout"
     );
 
@@ -257,7 +257,7 @@ fn add_worktree_for_an_existing_branch() {
     add_and_commit(&sandbox, &main, "a.txt", "one");
     run(&main, &["branch", "existing"]);
     let location = open(&git, &main);
-    git.add_worktree(&location, &sandbox.path(&["checkout"]), "existing", None, &Cancel::new()).unwrap();
+    git.add_worktree(&location, &sandbox.path(&["checkout"]), "existing", None, None, &Cancel::new()).unwrap();
     assert_eq!(run(&sandbox.path(&["checkout"]), &["branch", "--show-current"]).trim(), "existing");
 }
 
@@ -464,12 +464,15 @@ fn merge_a_branch_fast_forward_into_the_checked_out_one() {
     let location = open(&git, &repo);
     let head = git.resolve_tip(&location).unwrap().unwrap();
     assert!(
-        git.merge_branch(&location, "other", &head, "feature", &Cancel::new()).is_err(),
+        git.merge_branch(&location, "other", &head, "feature", None, &Cancel::new()).is_err(),
         "the branch must be the checked-out one"
     );
-    git.merge_branch(&location, "main", &head, "feature", &Cancel::new()).unwrap();
+    git.merge_branch(&location, "main", &head, "feature", None, &Cancel::new()).unwrap();
     assert_eq!(git.resolve_tip(&location).unwrap().as_deref(), Some(feature.as_str()));
-    assert!(git.merge_branch(&location, "main", &head, "feature", &Cancel::new()).is_err(), "a stale head is refused");
+    assert!(
+        git.merge_branch(&location, "main", &head, "feature", None, &Cancel::new()).is_err(),
+        "a stale head is refused"
+    );
 }
 
 #[test]
@@ -668,12 +671,12 @@ fn a_cancelled_token_stops_a_write_before_it_starts() {
     // Cancelled before it starts: nothing runs, and the error is the cancellation.
     let cancelled = Cancel::new();
     cancelled.cancel();
-    let error = git.switch(&location, "other", &cancelled).unwrap_err();
+    let error = git.switch(&location, "other", None, &cancelled).unwrap_err();
     assert!(sgd_core::is_cancelled(&error), "{error}");
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "main");
     assert!(sgd_core::is_cancelled(&git.read_pending_tip(&location, &"0".repeat(40), false, &cancelled).unwrap_err()));
     assert!(sgd_core::is_cancelled(&git.read_messages(&location, &["0".repeat(40)], &cancelled).unwrap_err()));
 
-    git.switch(&location, "other", &Cancel::new()).unwrap();
+    git.switch(&location, "other", None, &Cancel::new()).unwrap();
     assert_eq!(run(&repo, &["branch", "--show-current"]).trim(), "other");
 }

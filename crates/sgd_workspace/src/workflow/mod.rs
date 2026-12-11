@@ -2,9 +2,12 @@
 //! stash workflows as GPUI entities, their items, and the pure rules and stores.
 
 mod change_selection;
+mod changes_actions;
 mod changes_workflow;
 mod checkout_watch;
 mod cherry_pick_rules;
+mod commit_editor_dialog;
+mod commit_identity;
 mod commit_markdown;
 mod comparison_workflow;
 mod conflict_kind;
@@ -13,13 +16,19 @@ mod history_rules;
 mod history_workflow;
 mod items;
 mod startup_read;
+mod stash_actions;
 mod stash_workflow;
+mod undo_commit_dialog;
 mod workspace_controller;
 
+pub(crate) use change_selection::group;
 pub use change_selection::{ChangeSection, ChangeSelection};
+pub use changes_actions::ChangesActions;
 pub use changes_workflow::{AfterWrite, ChangesEvent, ChangesWorkflow, FileList};
 pub use checkout_watch::{CheckoutWatch, Root};
 pub use cherry_pick_rules::{CherryPickPlan, CherryPickRules, MissingCommits};
+pub use commit_editor_dialog::CommitEditorDialog;
+pub use commit_identity::{CommitIdentity, ComposerIdentity};
 pub use commit_markdown::{CommitMarkdown, MarkdownBlock, MarkdownBlockKind, MarkdownRun};
 pub use comparison_workflow::{ComparisonDocument, ComparisonEvent, ComparisonWorkflow, Timings};
 pub use conflict_kind::ConflictKind;
@@ -28,5 +37,7 @@ pub use history_rules::{Eligibility, HistoryRules, SquashPlan};
 pub use history_workflow::{HistoryEvent, HistoryPage, HistoryPageKey, HistoryWorkflow, PAGE_SIZE, ParentChoice};
 pub use items::{CommitItem, FileItem, FileStatusKind};
 pub use startup_read::StartupRead;
-pub use stash_workflow::StashWorkflow;
+pub use stash_actions::{StashActions, StashDialog};
+pub use stash_workflow::{StashEvent, StashItem, StashNavigation, StashPage, StashWorkflow};
+pub use undo_commit_dialog::UndoCommitDialog;
 pub use workspace_controller::{WorkspaceController, WorkspaceEvent, WorkspaceSession, WorkspaceView, display};

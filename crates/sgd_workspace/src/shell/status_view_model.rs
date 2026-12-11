@@ -5,7 +5,8 @@
 //! so a refresh that finds nothing new (an operation that starts and ends within `PROGRESS_DELAY`) draws no frame.
 //!
 //! Deviation: the commands it exposes in C# (`Cancel`, `Details`, `Dismiss`, `OpenFolder`, `OpenTerminal`) are looked up
-//! in the registry by the view; "Back to the superproject" waits for the submodules port.
+//! in the registry by the view. "Back to the superproject" is `show_back` and `back_text`; the view runs the
+//! `submodules.back` command.
 
 use gpui::{Context, Entity, SharedString};
 
@@ -33,6 +34,8 @@ struct Shown {
     error_text: SharedString,
     error_tooltip: SharedString,
     notice_labels: Vec<SharedString>,
+    show_back: bool,
+    back_text: SharedString,
 }
 
 /// C#: `StatusViewModel`.
@@ -90,6 +93,17 @@ impl StatusViewModel {
     /// The idle text is a notice (muted), not the checkout path.
     pub fn has_notice(&self) -> bool {
         self.shown.has_notice
+    }
+
+    /// An open submodule: "‹ Back to platform" follows the idle text (the superproject opens again). Shown with the
+    /// path or a notice, not while Git works or an error shows.
+    pub fn show_back(&self) -> bool {
+        self.shown.show_back
+    }
+
+    /// "Back to platform".
+    pub fn back_text(&self) -> &SharedString {
+        &self.shown.back_text
     }
 
     pub fn busy_text(&self) -> &SharedString {
@@ -183,6 +197,11 @@ impl StatusViewModel {
             error_text: error.map(|error| SharedString::from(error.summary.clone())).unwrap_or_default(),
             error_tooltip: error.map(|error| SharedString::from(error.details.clone())).unwrap_or_default(),
             notice_labels: tracker.notice_actions().iter().map(|action| action.label.clone()).collect(),
+            show_back: mode == StatusMode::Idle && session.is_some_and(|session| session.superproject.is_some()),
+            back_text: match session.and_then(|session| session.superproject.as_ref()) {
+                Some(superproject) => format!("Back to {}", superproject.name()).into(),
+                None => "Back".into(),
+            },
         }
     }
 }

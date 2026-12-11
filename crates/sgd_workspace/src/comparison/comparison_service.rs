@@ -1,0 +1,159 @@
+//! Port of `Comparison/ComparisonService.cs` (`ComparisonKey`, `WorktreeStamp`, `FileStamp` and the cache of completed
+//! comparisons, 48 entries / 160 MB).
+//!
+//! Deviation: C# streams a document that fills in while Git writes the patch (`Start`); here `read` reads and builds
+//! the whole document on the calling worker (the proof of concept's measured route), and colours the rows from the
+//! patch text for documents up to `PATCH_COLOUR_ROWS` rows in the same pass.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use anyhow::Result;
+use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
+use sgd_model::{Document, MAX_SOURCE_ROWS};
+
+use crate::caching::LruCache;
+use crate::syntax::{self, Tokens};
+
+/// C#: `FileStamp`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    readonly: bool,
+}
+
+fn stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        readonly: meta.permissions().readonly(),
+    })
+}
+
+/// Inputs that change whenever an uncommitted comparison could change. C#: `WorktreeStamp`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorktreeStamp {
+    index: Option<FileStamp>,
+    file: Option<FileStamp>,
+    old_file: Option<FileStamp>,
+    head: Option<String>,
+}
+
+/// C#: `ComparisonKey`. Commit comparisons are immutable (object ids); the others carry a stamp so any edit, stage
+/// or commit produces a new key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ComparisonKey {
+    repository: PathBuf,
+    request: DiffRequest,
+    stamp: Option<WorktreeStamp>,
+}
+
+impl ComparisonKey {
+    /// A commit comparison: its document never changes.
+    pub fn is_immutable(&self) -> bool {
+        self.stamp.is_none()
+    }
+}
+
+/// What a read produced.
+pub struct Loaded {
+    pub document: Arc<Document>,
+    /// Colours from the patch text, for documents up to `PATCH_COLOUR_ROWS` rows.
+    pub tokens: Option<Arc<Tokens>>,
+    pub from_cache: bool,
+    pub read_ms: f64,
+}
+
+/// C#: `ComparisonService`. Shared by the Changes and History comparisons of one workspace.
+pub struct ComparisonService {
+    completed: LruCache<ComparisonKey, Arc<Document>>,
+}
+
+impl Default for ComparisonService {
+    fn default() -> Self {
+        Self::new(48, 160 * 1024 * 1024)
+    }
+}
+
+impl ComparisonService {
+    pub fn new(max_entries: usize, max_bytes: i64) -> Self {
+        ComparisonService {
+            completed: LruCache::with_limits(max_entries, max_bytes, |document: &Arc<Document>| {
+                document.estimated_bytes as i64
+            }),
+        }
+    }
+
+    pub fn cache(&self) -> &LruCache<ComparisonKey, Arc<Document>> {
+        &self.completed
+    }
+
+    /// Builds the key. Reads file metadata for uncommitted comparisons, so call it off the UI thread.
+    pub fn create_key(checkout: &RepositoryLocation, request: &DiffRequest, head: Option<&str>) -> ComparisonKey {
+        ComparisonKey {
+            repository: checkout.common_directory.clone(),
+            request: request.clone(),
+            stamp: (request.kind != DiffKind::Commit).then(|| Self::read_stamp(checkout, request, head)),
+        }
+    }
+
+    pub fn read_stamp(checkout: &RepositoryLocation, request: &DiffRequest, head: Option<&str>) -> WorktreeStamp {
+        let index = stamp(&checkout.git_directory.join("index"));
+        let head = head.map(str::to_string);
+        if request.kind == DiffKind::Index {
+            return WorktreeStamp { index, file: None, old_file: None, head };
+        }
+        WorktreeStamp {
+            index,
+            file: stamp(&request.directory.join(&request.path)),
+            old_file: request.old_path.as_ref().and_then(|old| stamp(&request.directory.join(old))),
+            head,
+        }
+    }
+
+    pub fn try_get_cached(&self, key: &ComparisonKey) -> Option<Arc<Document>> {
+        self.completed.try_get(key)
+    }
+
+    /// Reads and builds the comparison of `request` (blocking: call from a worker). A cached document is returned
+    /// when its inputs are unchanged; an uncommitted comparison is cached only if its inputs did not change during
+    /// the read.
+    pub fn read(
+        &self,
+        git: &Git,
+        checkout: &RepositoryLocation,
+        request: &DiffRequest,
+        head: Option<&str>,
+    ) -> Result<Loaded> {
+        let started = Instant::now();
+        let key = Self::create_key(checkout, request, head);
+        if let Some(document) = self.try_get_cached(&key) {
+            let tokens = patch_colours(&document, request);
+            return Ok(Loaded { document, tokens, from_cache: true, read_ms: elapsed_ms(started) });
+        }
+        let patch = git.patch(checkout, request)?;
+        let read_ms = elapsed_ms(started);
+        let document = Arc::new(Document::build(&patch, MAX_SOURCE_ROWS));
+        if key.stamp.is_none() || key.stamp.as_ref() == Some(&Self::read_stamp(checkout, request, head)) {
+            self.completed.set(key, document.clone());
+        }
+        let tokens = patch_colours(&document, request);
+        Ok(Loaded { document, tokens, from_cache: false, read_ms })
+    }
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
+fn patch_colours(document: &Document, request: &DiffRequest) -> Option<Arc<Tokens>> {
+    (document.source_count() <= syntax::PATCH_COLOUR_ROWS)
+        .then(|| syntax::colour_from_rows(document, &request.path, request.old_path.as_deref()))
+        .flatten()
+        .map(Arc::new)
+}

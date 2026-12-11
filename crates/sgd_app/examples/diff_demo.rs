@@ -16,6 +16,8 @@ use gpui_platform::application;
 use sgd_app::comparison::{self, ComparisonEvent, ComparisonPane, Layout};
 use sgd_app::palette::Palette;
 use sgd_core::{DiffKind, DiffRequest, Git};
+use sgd_workspace::comparison::ComparisonService;
+use sgd_workspace::workflow::ComparisonWorkflow;
 use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
 
 struct DemoFonts {
@@ -100,10 +102,12 @@ fn main() {
         cx.open_window(
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
             move |_, cx| {
-                let pane = cx.new(|cx| ComparisonPane::new(git, cx));
+                let workflow =
+                    cx.new(|cx| ComparisonWorkflow::new(std::sync::Arc::new(ComparisonService::default()), "", cx));
+                let pane = cx.new(|cx| ComparisonPane::new(workflow.clone(), cx));
                 cx.subscribe(&pane, move |pane, event: &ComparisonEvent, cx| match event {
                     ComparisonEvent::Shown { request, rows } => {
-                        let t = pane.read(cx).last_timings();
+                        let t = pane.read(cx).last_timings(cx);
                         log(&format!(
                             "shown {} rows={} after {:.1} ms (git+parse {:.1} ms, build {:.1} ms, cached {})",
                             request.path,
@@ -118,27 +122,25 @@ fn main() {
                         "complete {} after {:.1} ms (idle {}, rows {:?})",
                         request.path,
                         started.elapsed().as_secs_f64() * 1000.0,
-                        pane.read(cx).is_idle(),
-                        pane.read(cx).document_rows()
+                        pane.read(cx).is_idle(cx),
+                        pane.read(cx).document_rows(cx)
                     )),
                     ComparisonEvent::ViewportChanged => log("viewport changed"),
                     ComparisonEvent::Failed { request, message } => log(&format!("failed {}: {message}", request.path)),
                 })
                 .detach();
-                pane.update(cx, |pane, cx| {
-                    pane.set_layout(layout, cx);
-                    let request = DiffRequest {
-                        directory: location.command_directory().clone(),
-                        path,
-                        old_path,
-                        kind,
-                        commit,
-                        parent: None,
-                        ignore_whitespace: false,
-                        full_context: false,
-                    };
-                    pane.show(location, request, cx);
-                });
+                pane.update(cx, |pane, cx| pane.set_layout(layout, cx));
+                let request = DiffRequest {
+                    directory: location.command_directory().clone(),
+                    path,
+                    old_path,
+                    kind,
+                    commit,
+                    parent: None,
+                    ignore_whitespace: false,
+                    full_context: false,
+                };
+                workflow.update(cx, |workflow, cx| workflow.show(git, location, request, None, None, cx));
                 cx.new(|_| Demo { pane })
             },
         )

@@ -1,9 +1,10 @@
-//! Syntax colouring of the diff's rows (C#: `SyntaxService`, TextMate; here tree-sitter). The plain text is shown
-//! first; the colours arrive from a background task, one `Tokens` per document indexed by source row.
+//! Port of `Syntax/SyntaxService.cs` (and the token half of `ComparisonWorkflow.LoadSyntaxContext`).
 //!
-//! The full text of each side is parsed once and the syntax tree is walked once. A node is coloured by its kind
-//! (comment, string, number, type, keyword …) rather than by a per-language highlight query, so the same rules serve
-//! every grammar. Plain `.txt` and unknown extensions get no colouring.
+//! Syntax colouring of the diff's rows. The C# app tokenizes with TextMate grammars; here tree-sitter parses the full
+//! text of each side once and the syntax tree is walked once. A node is coloured by its kind (comment, string, number,
+//! type, keyword …) rather than by a per-language highlight query, so the same rules serve every grammar. Plain `.txt`
+//! and unknown extensions get no colouring. The plain text is shown first; the colours arrive from a background task,
+//! one `Tokens` per document indexed by source row. Token kinds live here; their colours stay with the views.
 
 use std::sync::Arc;
 

@@ -14,8 +14,8 @@
 //!   UI-thread traits: `ClipboardService` writes at once, `FilePicker` returns a GPUI `Task` that resolves when the
 //!   user has answered. They are held as `Rc<dyn …>`.
 //!
-//! Left out on purpose: `IFileWatcher` (the `ws-shell` branch adds its trait) and `IWindowChrome` (comes with the
-//! window); `PlatformServices` marks both seams.
+//! `IFileWatcher` is `FileWatcher` in `file_watcher.rs`. Left out on purpose: `IWindowChrome` (comes with the
+//! window); `PlatformServices` marks its seam.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use gpui::{App, Entity, Task};
 
-use super::{EditorLauncher, GitDiscovery, ThemeService};
+use super::{EditorLauncher, FileWatcher, GitDiscovery, ThemeService};
 
 /// Environment for credential helpers and SSH agents (`SSH_AUTH_SOCK`, GCM, askpass) passed to Git.
 /// C#: `ICredentialEnvironment`.
@@ -190,7 +190,9 @@ pub struct PlatformServices {
     pub files: Rc<dyn FilePicker>,
     pub theme: Entity<ThemeService>,
     // pub chrome: Rc<dyn WindowChrome>,         // `IWindowChrome`: comes with the window.
-    // pub watcher: Option<Arc<dyn FileWatcher>>, // `IFileWatcher`: added by the ws-shell branch.
+    /// `IFileWatcher`: what the checkout watch listens to (`None` where the OS has no watcher yet: every
+    /// activation then reads, as when a watch fails).
+    pub watcher: Option<Arc<dyn FileWatcher>>,
 }
 
 #[cfg(test)]

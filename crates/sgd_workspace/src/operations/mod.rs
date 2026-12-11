@@ -281,8 +281,10 @@ impl OperationHandle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationEvent {
-    /// Busy, writing, error or notice changed (command enable state follows it).
-    StateChanged,
+    /// Busy, writing, error or notice changed (command enable state follows it). `writing` is `is_writing` when it
+    /// was raised: GPUI delivers events after the update, when a write that started and ended in it is over (C#'s
+    /// event is synchronous and reads `IsWriting` then).
+    StateChanged { writing: bool },
 }
 
 /// One place that owns what is running: the status row shows `current` (after 150 ms), the error that stays until
@@ -691,7 +693,7 @@ impl OperationTracker {
     }
 
     fn raise_state(&mut self, cx: &mut Context<Self>) {
-        cx.emit(OperationEvent::StateChanged);
+        cx.emit(OperationEvent::StateChanged { writing: self.is_writing() });
         cx.notify();
     }
 }

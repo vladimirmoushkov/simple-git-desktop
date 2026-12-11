@@ -1,10 +1,9 @@
-//! Simple Git Desktop on GPUI: proof of concept (read-only).
+//! Simple Git Desktop on GPUI: the window and its views over `sgd_workspace`'s view models (read-only so far).
 
 pub mod app;
 pub mod assets;
 pub mod bench;
 pub mod comparison;
-pub mod format;
 pub mod items;
 pub mod kit;
 pub mod palette;

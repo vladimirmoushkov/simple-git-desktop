@@ -1,18 +1,18 @@
 //! Port of `Desktop/Platform/PlatformServicesFactory.cs`: builds the adapters for the running OS. Call on the UI
 //! thread after the application is created.
 //!
-//! The C# also passes the window chrome and a file watcher; those come with the window and the shell (see the seams
-//! in `PlatformServices`). The HTTP client is deliberately not here: the app's start hands `HttpFetcher` to
+//! The C# also passes the window chrome, which comes with the window (see the seam in `PlatformServices`). The HTTP client is deliberately not here: the app's start hands `HttpFetcher` to
 //! `UpdateCheck::enable` itself.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::App;
-use sgd_workspace::platform::{GitDiscovery, PlatformServices, ThemePreference};
+use sgd_workspace::platform::{FileWatcher, GitDiscovery, PlatformServices, ThemePreference};
 
 use super::clipboard::GpuiClipboard;
 use super::file_picker::GpuiFilePicker;
+use super::file_watcher::PlatformFileWatcher;
 use super::shell::PlannedShellLauncher;
 use super::system_git_discovery::SystemGitDiscovery;
 use super::theme_service::new_theme_service;
@@ -28,6 +28,7 @@ pub fn create(theme: ThemePreference, git: Option<Arc<dyn GitDiscovery>>, cx: &m
         clipboard: Rc::new(GpuiClipboard),
         files: Rc::new(GpuiFilePicker),
         theme: new_theme_service(theme, cx),
+        watcher: cfg!(windows).then(|| Arc::new(PlatformFileWatcher) as Arc<dyn FileWatcher>),
     }
 }
 

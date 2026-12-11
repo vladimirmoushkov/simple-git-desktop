@@ -173,18 +173,6 @@ fn shell_signal(event: &ShellEvent) -> Option<Signal> {
     })
 }
 
-fn pane_kind(workspace: &gpui::WeakEntity<Workspace>, pane: &Entity<ComparisonPane>, cx: &App) -> Option<Pane> {
-    let workspace = workspace.upgrade()?;
-    let workspace = workspace.read(cx);
-    if workspace.changes_comparison().is_some_and(|p| p.entity_id() == pane.entity_id()) {
-        Some(Pane::Changes)
-    } else if workspace.history_comparison().is_some_and(|p| p.entity_id() == pane.entity_id()) {
-        Some(Pane::History)
-    } else {
-        None
-    }
-}
-
 fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
@@ -284,13 +272,17 @@ pub fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
         }
     })
     .detach();
-    let weak = workspace.downgrade();
-    cx.observe_new(move |_: &mut ComparisonPane, _, cx: &mut gpui::Context<ComparisonPane>| {
-        let pane = cx.entity();
-        let weak = weak.clone();
-        let app: &mut App = cx;
-        app.subscribe(&pane, move |pane, event: &ComparisonEvent, cx| {
-            let Some(kind) = pane_kind(&weak, &pane, cx) else { return };
+    // The panes exist with the window (one per tab, retained).
+    let panes = {
+        let workspace = workspace.read(cx);
+        [
+            (Pane::Changes, workspace.changes_comparison().cloned()),
+            (Pane::History, workspace.history_comparison().cloned()),
+        ]
+    };
+    for (kind, pane) in panes {
+        let Some(pane) = pane else { continue };
+        cx.subscribe(&pane, move |_, event: &ComparisonEvent, _| {
             record(match event {
                 ComparisonEvent::Shown { .. } => Signal::Shown(kind),
                 ComparisonEvent::Complete { .. } => Signal::Complete(kind),
@@ -299,8 +291,7 @@ pub fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
             });
         })
         .detach();
-    })
-    .detach();
+    }
 
     // C#: `TraceProbes.Attach`. The first presented frame of the window, then the usable workspace.
     let first_frame = frame_waiter();
@@ -429,6 +420,17 @@ impl Driver {
         self.wait(cx, waiter, "the next frame").await
     }
 
+    /// `next_frame`, drawn at once (`draw_main_soon`) instead of at the vsync thread's next tick. The runner's
+    /// private desktop is never composed, so GPUI's `DwmFlush` wait returns only about every 100 ms there, and a
+    /// frame asked for with a bare notify waited that long. A retained tab switch that reads nothing has no read
+    /// result to draw it early, as the app draws every result it applies.
+    async fn drawn_now(&self, cx: &mut AsyncApp) -> Result<Frame> {
+        let waiter = frame_waiter();
+        self.workspace.update(cx, |_, cx| cx.notify());
+        sgd_workspace::latency::draw_main_soon();
+        self.wait(cx, waiter, "the next frame").await
+    }
+
     /// Writes the `action` event and returns its id and time (C#: `Inject` / `PerfTrace.Action`).
     fn action(&mut self, name: &str, utc: Option<f64>) -> (u32, f64) {
         self.next_id += 1;
@@ -543,7 +545,7 @@ impl Driver {
         let started = Instant::now();
         let mut quiet_since = Instant::now();
         while started.elapsed() < STEP_TIMEOUT {
-            let busy = !self.read(cx, |workspace, _| workspace.is_idle())
+            let busy = !self.read(cx, |workspace, cx| workspace.is_idle(cx))
                 || self.probe(cx, Pane::Changes).loading
                 || self.probe(cx, Pane::History).loading;
             if busy {
@@ -604,8 +606,9 @@ impl Driver {
             Either::Right(_) => bail!("the checkout could not be opened"),
             Either::Left((Err(_), _)) => bail!("usable: the wait was dropped"),
         }
-        let has_changes = self
-            .read(cx, |workspace, _| !workspace.unstaged_paths().is_empty() || !workspace.staged_paths().is_empty());
+        let has_changes = self.read(cx, |workspace, cx| {
+            !workspace.unstaged_paths(cx).is_empty() || !workspace.staged_paths(cx).is_empty()
+        });
         if !has_changes {
             sgd_trace::write("note", json!({ "text": "checkout has no changes; no first diff" }));
             return Ok(());
@@ -660,12 +663,14 @@ impl Driver {
         self.emit("ack", id, acked, None);
         // A retained comparison is drawn in the same frame as the tab; otherwise wait for its first rows.
         let probe = self.probe(cx, pane);
-        let retained = probe.rows.is_some() && !probe.loading;
+        // A revalidation of the kept document (Changes re-reads the shown file when it is revealed) still counts as
+        // retained: its rows are drawn with the tab.
+        let retained = probe.rows.is_some() && !probe.replacing;
         let first = if retained { acked } else { self.wait(cx, first_rows, "the diff's first rows").await? };
         self.emit("first", id, first, Some(if retained { "retained-diff" } else { "diff" }));
         let done = if retained {
             self.wait_idle(cx, pane).await;
-            self.next_frame(cx).await?
+            self.drawn_now(cx).await?
         } else {
             self.wait(cx, complete, "the diff's completion").await?
         };
@@ -677,7 +682,7 @@ impl Driver {
 
     /// Click other files in Changes, then in a commit's file list; first = first diff rows presented.
     async fn file_select(&mut self, cx: &mut AsyncApp) -> Result<()> {
-        let unstaged = self.read(cx, |workspace, _| workspace.unstaged_paths().len());
+        let unstaged = self.read(cx, |workspace, cx| workspace.unstaged_paths(cx).len());
         for index in 1..unstaged.min(11) {
             self.select_file("changes.selectFile", "unstaged", index, Pane::Changes, cx).await?;
         }
@@ -686,7 +691,7 @@ impl Driver {
         }
         self.switch_and_measure("history.enter", Tab::History, cx).await?;
         self.settle(cx, 400).await;
-        let files = self.read(cx, |workspace, _| workspace.commit_file_paths().len());
+        let files = self.read(cx, |workspace, cx| workspace.commit_file_paths(cx).len());
         for index in 1..files.min(11) {
             self.select_file("history.selectFile", "file", index, Pane::History, cx).await?;
         }
@@ -729,7 +734,7 @@ impl Driver {
     async fn refresh_unchanged(&mut self, cx: &mut AsyncApp) -> Result<()> {
         let repeat = sgd_trace::option("repeat").and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(5);
         self.wait_idle(cx, Pane::Changes).await;
-        if self.read(cx, |workspace, _| workspace.selection_key().is_none()) {
+        if self.read(cx, |workspace, cx| workspace.selection_key(cx).is_none()) {
             sgd_trace::write("note", json!({ "text": "no file selected: the refresh revalidates no comparison" }));
         }
         // Scroll the diff a third of the way, as R32's scenario does, so a lost viewport would show.
@@ -738,8 +743,8 @@ impl Driver {
         self.settle(cx, 400).await;
 
         for _ in 0..repeat {
-            let lists = self.read(cx, |workspace, _| workspace.lists_identity());
-            let selection = self.read(cx, |workspace, _| workspace.selection_key());
+            let lists = self.read(cx, |workspace, cx| workspace.lists_identity(cx));
+            let selection = self.read(cx, |workspace, cx| workspace.selection_key(cx));
             let before = self.probe(cx, Pane::Changes);
             let ack = on(Signal::RefreshShown);
             let refreshed = on(Signal::Refreshed);
@@ -754,8 +759,8 @@ impl Driver {
             }
             let state = sgd_trace::utc_now();
             let after = self.probe(cx, Pane::Changes);
-            let lists_kept = lists == self.read(cx, |workspace, _| workspace.lists_identity());
-            let selection_kept = selection == self.read(cx, |workspace, _| workspace.selection_key());
+            let lists_kept = lists == self.read(cx, |workspace, cx| workspace.lists_identity(cx));
+            let selection_kept = selection == self.read(cx, |workspace, cx| workspace.selection_key(cx));
             let document_kept = before.document == after.document;
             let viewport_kept = before.view.offset == after.view.offset;
             let unchanged = lists_kept && selection_kept && document_kept && viewport_kept;
@@ -781,13 +786,13 @@ impl Driver {
     // ----- history-large-diff -----
 
     async fn enter_history(&mut self, name: &str, cx: &mut AsyncApp) -> Result<()> {
-        if self.read(cx, |workspace, _| workspace.current_tab()) == Tab::History {
+        if self.read(cx, |workspace, cx| workspace.current_tab(cx)) == Tab::History {
             return Ok(());
         }
         let tab = self.bounds(cx, "tab:history").ok_or_else(|| anyhow!("the History tab is not drawn"))?;
         let ack = on(Signal::Tab(Tab::History));
         let first_row = on(Signal::HistoryRows);
-        let retained = self.read(cx, |workspace, _| !workspace.history_commits().is_empty());
+        let retained = self.read(cx, |workspace, cx| !workspace.history_commits(cx).is_empty());
         let (id, _) = self.action(name, None);
         self.click_in(tab, 0.5, 0.5);
         let acked = self.wait(cx, ack, "History's tab").await?;
@@ -834,15 +839,15 @@ impl Driver {
 
     fn write_document(&self, cx: &AsyncApp) {
         let entity = self.pane_entity(cx, Pane::History);
-        if let Some(info) = cx.update(|cx| entity.and_then(|entity| entity.read(cx).document_info())) {
+        if let Some(info) = cx.update(|cx| entity.and_then(|entity| entity.read(cx).document_info(cx))) {
             sgd_trace::write("document", info);
         }
     }
 
     /// Clicks the commit row (real input): ack = selection drawn, mark = first file row, first/done = the diff.
     async fn select_commit(&mut self, name: &str, subject: &str, cx: &mut AsyncApp) -> Result<bool> {
-        let index = self.read(cx, |workspace, _| {
-            workspace.history_commits().iter().position(|commit| commit.subject.starts_with(subject))
+        let index = self.read(cx, |workspace, cx| {
+            workspace.history_commits(cx).iter().position(|commit| commit.subject.starts_with(subject))
         });
         let Some(index) = index else {
             sgd_trace::write("error", json!({ "what": format!("{name}: no commit '{subject}' on the History page") }));

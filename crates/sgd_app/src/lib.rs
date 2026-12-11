@@ -2,6 +2,11 @@
 
 pub mod app;
 pub mod assets;
+#[cfg(windows)]
+pub mod bench;
+// The bench driver posts Win32 input; elsewhere its entry points do nothing.
+#[cfg(not(windows))]
+#[path = "bench_unsupported.rs"]
 pub mod bench;
 pub mod comparison;
 pub mod controls;

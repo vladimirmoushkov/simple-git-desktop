@@ -135,6 +135,19 @@ impl FileItem {
         self.change.as_ref().is_some_and(|change| change.is_submodule)
     }
 
+    /// A staged row can always be unstaged. An unstaged row can be staged unless it is a submodule whose only change
+    /// is inside its own checkout (Git has nothing to record for it in this repository; those changes are committed in
+    /// the submodule). Core's `Change` does not say that yet (the submodule scan is a later port), so every row can be
+    /// staged. C#: `CanStage`.
+    pub fn can_stage(&self) -> bool {
+        true
+    }
+
+    /// The disabled stage button's tooltip, and what Space or Enter on the row says. C#: `StageBlockedReason`.
+    pub fn stage_blocked_reason(&self) -> String {
+        format!("Nothing to stage: {}'s changes are inside the submodule. Open it to commit them there.", self.name)
+    }
+
     pub fn is_conflict(&self) -> bool {
         self.status_kind == FileStatusKind::Conflict
     }

@@ -26,7 +26,7 @@ use anyhow::anyhow;
 use gpui::{AppContext as _, Context, Entity, EventEmitter, Task};
 use sgd_core::{Git, RepositoryLocation, RepositoryStamp, RepositoryStatus};
 
-use super::{ChangesWorkflow, CheckoutWatch, HistoryWorkflow, StartupRead, StashWorkflow};
+use super::{ChangesWorkflow, CheckoutWatch, HistoryWorkflow, StartupRead, StashEvent, StashWorkflow};
 use crate::comparison::ComparisonService;
 use crate::operations::{OperationEvent, OperationHandle, OperationOptions, OperationTracker};
 use crate::platform::{FileWatcher, GitDiscovery};
@@ -198,15 +198,27 @@ impl WorkspaceController {
             let comparisons = comparisons.clone();
             cx.new(|cx| HistoryWorkflow::new(operations, comparisons, cx))
         };
-        let stashes = cx.new(|_| StashWorkflow::new());
+        let stashes = {
+            let (operations, changes, comparisons) = (operations.clone(), changes.clone(), comparisons.clone());
+            cx.new(|cx| StashWorkflow::new(operations, changes, comparisons, cx))
+        };
         let watch = CheckoutWatch::new(watcher);
         // Every write the app runs counts as a change, whatever the watcher has delivered yet.
-        let subscriptions = vec![cx.subscribe(&operations, |this, _, event, _| {
-            let OperationEvent::StateChanged { writing } = event;
-            if *writing {
-                this.watch.mark_changed();
-            }
-        })];
+        let subscriptions = vec![
+            cx.subscribe(&operations, |this, _, event, _| {
+                let OperationEvent::StateChanged { writing } = event;
+                if *writing {
+                    this.watch.mark_changed();
+                }
+            }),
+            // The stash pane takes the Changes lists' place: the active comparison follows it, and the stash list
+            // opened from History switches to the Changes view first.
+            cx.subscribe(&stashes, |this, _, event: &StashEvent, cx| match event {
+                StashEvent::ChangesViewRequested => this.set_view(WorkspaceView::Changes, cx),
+                StashEvent::PageChanged => cx.notify(),
+                _ => {}
+            }),
+        ];
         WorkspaceController {
             discovery,
             operations,
@@ -274,10 +286,12 @@ impl WorkspaceController {
         self.refreshes_skipped
     }
 
-    /// The comparison the user sees (C#: `ActiveComparison`; the stash pane's is a later port).
+    /// The comparison the user sees: History's, the open stash's (the stash pane covers the Changes lists), or the
+    /// Changes comparison (C#: `ActiveComparison`).
     pub fn active_comparison(&self, cx: &gpui::App) -> Entity<super::ComparisonWorkflow> {
         match self.view {
             WorkspaceView::History => self.history.read(cx).comparison().clone(),
+            WorkspaceView::Changes if self.stashes.read(cx).is_open() => self.stashes.read(cx).comparison().clone(),
             WorkspaceView::Changes => self.changes.read(cx).comparison().clone(),
         }
     }
@@ -718,13 +732,20 @@ impl WorkspaceController {
         cx.notify();
         let changes_view = view == WorkspaceView::Changes;
         self.changes.update(cx, |changes, _| changes.set_visible(changes_view));
+        self.stashes.update(cx, |stashes, _| stashes.set_changes_view(changes_view));
         if view == WorkspaceView::History {
             let comparison = self.changes.read(cx).comparison().clone();
             comparison.update(cx, |comparison, cx| comparison.suspend(ChangesWorkflow::COMPARISON_PLACEHOLDER, cx));
+            let comparison = self.stashes.read(cx).comparison().clone();
+            comparison.update(cx, |comparison, cx| comparison.suspend(StashWorkflow::FILE_PLACEHOLDER, cx));
             self.history.update(cx, |history, cx| history.enter(cx));
         } else {
             self.history.update(cx, |history, cx| history.leave(cx));
-            self.changes.update(cx, |changes, cx| changes.reveal(cx));
+            if self.stashes.read(cx).is_open() {
+                self.stashes.update(cx, |stashes, cx| stashes.reveal(cx));
+            } else {
+                self.changes.update(cx, |changes, cx| changes.reveal(cx));
+            }
         }
         cx.emit(WorkspaceEvent::ViewChanged(view));
     }

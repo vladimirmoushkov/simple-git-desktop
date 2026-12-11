@@ -32,6 +32,7 @@ chrono.workspace = true
 raw-window-handle = "0.6"
 futures = "0.3"
 url = "2"
+unicode-segmentation = "1"
 
 [features]
 # Test doubles other crates' tests use (`platform::fake_probe`).

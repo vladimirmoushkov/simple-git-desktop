@@ -12,17 +12,22 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use sgd_core::Git;
+use sgd_workspace::dialogs::{AnyDialog, DialogModel, DialogService};
 use sgd_workspace::operations::OperationTracker;
 use sgd_workspace::platform::{FileWatcher, GitDiscovery, OsInfo};
-use sgd_workspace::settings::{SettingsLocation, SettingsStore};
-use sgd_workspace::shell::{ShellOptions, ShellViewModel};
-use sgd_workspace::workflow::{ChangesWorkflow, FileItem, HistoryWorkflow, WorkspaceController, WorkspaceView};
+use sgd_workspace::settings::{AppSettings, SettingsLocation, SettingsStore};
+use sgd_workspace::shell::{ComposerViewModel, ShellOptions, ShellViewModel};
+use sgd_workspace::workflow::{
+    ChangesActions, ChangesWorkflow, FileItem, HistoryWorkflow, StashActions, StashWorkflow, WorkspaceController,
+    WorkspaceView,
+};
 
 struct Environment {
     root: PathBuf,
@@ -340,7 +345,13 @@ pub struct Harness {
     pub changes: Entity<ChangesWorkflow>,
     pub history: Entity<HistoryWorkflow>,
     pub operations: Entity<OperationTracker>,
-    _settings: Sandbox,
+    pub composer: Entity<ComposerViewModel>,
+    pub actions: Entity<ChangesActions>,
+    pub stash_actions: Entity<StashActions>,
+    pub stashes: Entity<StashWorkflow>,
+    pub dialogs: Entity<DialogService>,
+    pub settings: Entity<SettingsStore>,
+    pub settings_folder: Rc<Sandbox>,
 }
 
 impl Harness {
@@ -350,9 +361,35 @@ impl Harness {
 
     /// Opens `checkout` and waits until it is open and the reads after it have settled.
     pub fn open_with(cx: &mut TestAppContext, checkout: &Path, watcher: Option<Arc<dyn FileWatcher>>) -> Harness {
-        let settings_folder = Sandbox::new("settings");
+        Self::open_in(cx, checkout, watcher, Rc::new(Sandbox::new("settings")), |_| {})
+    }
+
+    /// As `open`, with `configure` applied to the loaded settings first (C#: `ChangesHarness.OpenAsync`'s `configure`).
+    pub fn open_configured(
+        cx: &mut TestAppContext,
+        checkout: &Path,
+        configure: impl FnOnce(&mut AppSettings),
+    ) -> Harness {
+        Self::open_in(cx, checkout, None, Rc::new(Sandbox::new("settings")), configure)
+    }
+
+    /// A new shell over the settings folder of an earlier one: a restart (drafts and choices are read from it).
+    pub fn restart(&self, cx: &mut TestAppContext, checkout: &Path) -> Harness {
+        self.composer.read_with(cx, |composer, _| composer.drafts().flush());
+        self.settings.read_with(cx, |settings, _| settings.flush());
+        Self::open_in(cx, checkout, None, self.settings_folder.clone(), |_| {})
+    }
+
+    fn open_in(
+        cx: &mut TestAppContext,
+        checkout: &Path,
+        watcher: Option<Arc<dyn FileWatcher>>,
+        settings_folder: Rc<Sandbox>,
+        configure: impl FnOnce(&mut AppSettings),
+    ) -> Harness {
         let mut settings = SettingsStore::new(SettingsLocation::new(settings_folder.path(&["settings.json"])));
         settings.load();
+        settings.update(configure);
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {
@@ -368,9 +405,32 @@ impl Harness {
         shell.update(cx, |shell, cx| shell.start(Some(checkout), cx));
         let (controller, operations) =
             shell.read_with(cx, |shell, _| (shell.workspace().clone(), shell.operations().clone()));
-        let (changes, history) =
-            controller.read_with(cx, |controller, _| (controller.changes().clone(), controller.history().clone()));
-        let harness = Harness { shell, controller, changes, history, operations, _settings: settings_folder };
+        let (changes, history, stashes) = controller.read_with(cx, |controller, _| {
+            (controller.changes().clone(), controller.history().clone(), controller.stashes().clone())
+        });
+        let (composer, actions, stash_actions, dialogs, settings) = shell.read_with(cx, |shell, _| {
+            (
+                shell.composer().clone(),
+                shell.changes_actions().clone(),
+                shell.stash_actions().clone(),
+                shell.dialogs().clone(),
+                shell.settings().clone(),
+            )
+        });
+        let harness = Harness {
+            shell,
+            controller,
+            changes,
+            history,
+            operations,
+            composer,
+            actions,
+            stash_actions,
+            stashes,
+            dialogs,
+            settings,
+            settings_folder,
+        };
         let opened = pump(cx, |cx| {
             harness.controller.read_with(cx, |c, _| !c.is_opening())
                 || harness.operations.read_with(cx, |o, _| o.has_error())
@@ -433,4 +493,92 @@ impl Harness {
     pub fn unstaged_paths(&self, cx: &mut TestAppContext) -> Vec<String> {
         self.changes.read_with(cx, |changes, _| changes.unstaged().iter().map(|item| item.path.clone()).collect())
     }
+}
+
+impl Harness {
+    /// The message of the composer's box.
+    pub fn message(&self, cx: &mut TestAppContext) -> String {
+        self.composer.read_with(cx, |composer, _| composer.message().to_string())
+    }
+
+    /// The user types a message.
+    pub fn type_message(&self, cx: &mut TestAppContext, text: &str) {
+        self.composer.update(cx, |composer, cx| composer.set_message(text, cx));
+    }
+
+    /// The paths of the staged list.
+    pub fn staged_paths(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.changes.read_with(cx, |changes, _| changes.staged().iter().map(|item| item.path.clone()).collect())
+    }
+
+    pub fn staged(&self, cx: &mut TestAppContext, path: &str) -> Arc<FileItem> {
+        self.changes.read_with(cx, |changes, _| {
+            changes.staged().iter().find(|item| item.path == path).cloned().expect("a staged file")
+        })
+    }
+
+    pub fn notice(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.operations.read_with(cx, |operations, _| operations.notice().map(|notice| notice.to_string()))
+    }
+
+    /// The open dialog, if it is a `D`.
+    pub fn dialog<D: DialogModel>(&self, cx: &mut TestAppContext) -> Option<Entity<D>> {
+        self.dialogs.read_with(cx, |dialogs, _| dialogs.current().and_then(AnyDialog::downcast::<D>))
+    }
+
+    /// Accepts the open dialog.
+    pub fn accept(&self, cx: &mut TestAppContext) {
+        let current = self.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("a dialog is open");
+        cx.update(|cx| current.accept(cx));
+    }
+
+    /// Waits for a dialog of type `D` to open.
+    pub fn wait_dialog<D: DialogModel>(&self, cx: &mut TestAppContext) -> Entity<D> {
+        assert!(pump(cx, |cx| self.dialog::<D>(cx).is_some()), "the dialog did not open");
+        self.dialog::<D>(cx).unwrap()
+    }
+
+    pub fn is_dialog_open(&self, cx: &mut TestAppContext) -> bool {
+        self.dialogs.read_with(cx, |dialogs, _| dialogs.is_open())
+    }
+}
+
+/// A slot a spawned task's result is written to; `wait` pumps until it is filled.
+pub struct Slot<T>(Rc<Cell<Option<T>>>);
+
+impl<T: 'static> Slot<T> {
+    pub fn of(task: gpui::Task<T>, cx: &mut TestAppContext) -> Slot<T> {
+        let slot = Rc::new(Cell::new(None));
+        let writer = slot.clone();
+        cx.update(|cx| cx.spawn(async move |_| writer.set(Some(task.await))).detach());
+        Slot(slot)
+    }
+
+    pub fn is_done(&self) -> bool {
+        let value = self.0.take();
+        let done = value.is_some();
+        self.0.set(value);
+        done
+    }
+
+    pub fn wait(self, cx: &mut TestAppContext) -> T {
+        assert!(pump(cx, |_| self.is_done()), "the task did not finish");
+        self.0.take().expect("the task finished")
+    }
+}
+
+/// `git status --porcelain -z` as (code, path) pairs, in Git's order (C#: `TestGit.Status`; a rename's old path is
+/// left out).
+pub fn status(directory: &Path) -> Vec<(String, String)> {
+    let output = run(directory, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+    let mut entries = Vec::new();
+    let mut fields = output.split(' ').filter(|field| !field.is_empty());
+    while let Some(field) = fields.next() {
+        let (code, path) = field.split_at(2);
+        if code.contains('R') || code.contains('C') {
+            fields.next();
+        }
+        entries.push((code.to_string(), path[1..].to_string()));
+    }
+    entries
 }

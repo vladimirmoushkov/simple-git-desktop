@@ -1,0 +1,735 @@
+//! Port of `Workflow/ChangesActions.cs`.
+//!
+//! The Changes writes and their commands: stage and unstage (one file, the selection, a whole section), commit, undo of
+//! the latest commit, the section selection commands, the expanded editor and the identity picker. Every write is one
+//! exclusive operation that must finish (no Cancel), is followed by a background refresh that never clears an error,
+//! and moves the selection to the next sensible file. UI thread.
+//!
+//! Deviations:
+//! - An entity, `ChangesActions`; each action returns the GPUI `Task` of the C# `Task<bool>` (`true`: the write
+//!   succeeded). A dialog opens in the same frame as its action; the rest follows when it closes.
+//! - Handlers take no parameter (`CommandHandler`), so the C# commands that read their parameter act on the
+//!   selection: Stage and Unstage ("the row's own button") on its primary file, and the section commands (Select all,
+//!   Clear selection, Invert selection) on the selection's section. The views call `stage`, `unstage` and the
+//!   workflow's `select_all(section)` … directly for the row buttons and the section menus, with `file_stage_reason`
+//!   and `section_*` for their tooltips and enabled states.
+//! - C# commits through Core's tracked overload with no progress sink; here that is `commit` with a sink that drops the
+//!   reports (the tracked path keeps a failing hook's output in the error's details).
+//! - `UndoCommitDialog` (History's dialog, shared) is ported with this file (`undo_commit_dialog.rs`). The messages
+//!   `BLOCKED_BY_WRITE` and `CHECKOUT_CHANGED` are `HeaderActions`' (`crate::header`).
+
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
+use sgd_core::{Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult};
+
+use super::{
+    AfterWrite, ChangeSection, ChangeSelection, ChangesEvent, ChangesWorkflow, CommitEditorDialog, FileItem,
+    UndoCommitDialog, WorkspaceController, WorkspaceSession, WorkspaceView,
+};
+use crate::commands::{CommandHandler, CommandRegistry, changes_commands};
+use crate::dialogs::DialogService;
+use crate::operations::{OperationOptions, OperationTracker};
+use crate::settings::PathKeys;
+use crate::shell::{ComposerEvent, ComposerViewModel};
+
+/// C#: `ChangesActions`.
+pub struct ChangesActions {
+    workspace: Entity<WorkspaceController>,
+    operations: Entity<OperationTracker>,
+    changes: Entity<ChangesWorkflow>,
+    composer: Entity<ComposerViewModel>,
+    commands: Entity<CommandRegistry>,
+    dialogs: Entity<DialogService>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ChangesActions {
+    pub fn new(
+        workspace: Entity<WorkspaceController>,
+        operations: Entity<OperationTracker>,
+        composer: Entity<ComposerViewModel>,
+        commands: Entity<CommandRegistry>,
+        dialogs: Entity<DialogService>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let changes = workspace.read(cx).changes().clone();
+        let subscriptions = vec![
+            cx.subscribe(&changes, |this, _, _: &ChangesEvent, cx| this.refresh_selection_commands(cx)),
+            cx.subscribe(&composer, |this, _, event: &ComposerEvent, cx| {
+                if *event == ComposerEvent::CommitStateChanged {
+                    this.refresh_commit_commands(cx);
+                }
+            }),
+        ];
+        let this = Self { workspace, operations, changes, composer, commands, dialogs, _subscriptions: subscriptions };
+        this.attach(cx);
+        this.refresh_selection_commands(cx);
+        this.refresh_commit_commands(cx);
+        this
+    }
+
+    // ------------------------------------------------------------------ staging
+
+    /// Stages `items` (unstaged rows: modified, untracked, deleted, renamed, conflicted).
+    pub fn stage(&mut self, items: &[Arc<FileItem>], cx: &mut Context<Self>) -> Task<bool> {
+        self.move_files(ChangeSection::Unstaged, items, cx)
+    }
+
+    /// Unstages `items` (staged rows; conflicts are never in the staged list).
+    pub fn unstage(&mut self, items: &[Arc<FileItem>], cx: &mut Context<Self>) -> Task<bool> {
+        self.move_files(ChangeSection::Staged, items, cx)
+    }
+
+    /// The changes a stage or unstage passes to Git (unique, conflicts excluded from an unstage, and a submodule whose
+    /// only change is inside its own checkout excluded from a stage: Git has nothing to record for it here).
+    pub fn changes_for(from: ChangeSection, items: &[Arc<FileItem>]) -> Vec<Change> {
+        let mut seen = HashSet::new();
+        items
+            .iter()
+            .filter(|item| {
+                item.change.is_some()
+                    && item.staged == (from == ChangeSection::Staged)
+                    && !(from == ChangeSection::Staged && item.is_conflict())
+                    && (from == ChangeSection::Staged || item.can_stage())
+            })
+            .filter_map(|item| item.change.clone())
+            .filter(|change| seen.insert(change.path.clone()))
+            .collect()
+    }
+
+    /// Why the unstaged `items` give Git nothing to stage, or `None` when some can be staged: only submodules with
+    /// changes inside them (or nothing at all, `empty`).
+    pub fn nothing_to_stage(items: &[Arc<FileItem>], empty: &str) -> Option<String> {
+        if items.is_empty() {
+            Some(empty.to_string())
+        } else if items.iter().any(|item| !item.staged && item.can_stage()) {
+            None
+        } else if items.len() == 1 {
+            Some(items[0].stage_blocked_reason())
+        } else {
+            Some(
+                "Nothing to stage: these submodules' changes are inside them. Open a submodule to commit its changes \
+                 there."
+                    .to_string(),
+            )
+        }
+    }
+
+    /// The row's own Stage button is disabled for this row (a submodule with only inner changes): the reason.
+    pub fn file_stage_reason(item: &FileItem) -> Option<String> {
+        (!item.staged && !item.can_stage()).then(|| item.stage_blocked_reason())
+    }
+
+    fn move_files(&mut self, from: ChangeSection, items: &[Arc<FileItem>], cx: &mut Context<Self>) -> Task<bool> {
+        let changes = Self::changes_for(from, items);
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
+        if changes.is_empty() || self.operations.read(cx).is_writing() {
+            return Task::ready(false);
+        }
+        let workflow = self.changes.read(cx);
+        let before = workflow.list_of(from).clone();
+        let moved: HashSet<String> = changes.iter().map(|change| change.path.clone()).collect();
+        let primary = workflow.selected().map(|item| item.path.clone());
+        let staging = from == ChangeSection::Unstaged;
+        let noun = match changes.as_slice() {
+            [only] => name(&only.path).to_string(),
+            _ => format!("{} files", super::group(changes.len())),
+        };
+        let text = if staging { format!("Staging {noun}…") } else { format!("Unstaging {noun}…") };
+        let select: AfterWrite = Box::new(move |unstaged, staged| {
+            ChangeSelection::after_move(from, &before, &moved, primary.as_deref(), unstaged, staged)
+        });
+        let write = self.write(
+            &session,
+            text,
+            move |git, location| {
+                if staging { git.stage(&location, &changes) } else { git.unstage(&location, &changes) }
+            },
+            Some(select),
+            cx,
+        );
+        cx.spawn(async move |_, _| write.await.is_some())
+    }
+
+    // ------------------------------------------------------------------ commit
+
+    /// Commits the staged files with the composer's message and identity. The draft is cleared only if it was not
+    /// edited while the commit ran; hook output of a failure is in the error's details.
+    pub fn commit(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
+        if !self.composer.read(cx).can_commit(cx) || self.operations.read(cx).is_writing() {
+            return Task::ready(false);
+        }
+        let key = session.location.git_directory.to_string_lossy().into_owned();
+        let (submitted, revision, identity) = {
+            let composer = self.composer.read(cx);
+            (
+                composer.message().to_string(),
+                composer.draft_revision(),
+                composer.identity().override_identity.clone().map(Identity::from),
+            )
+        };
+        let message = submitted.trim().to_string();
+        let selection = self.changes.read(cx).selection().clone();
+        // The button reads "Committing…" until the write is done.
+        self.composer.update(cx, |composer, cx| composer.set_committing(true, cx));
+        let select: AfterWrite = Box::new(move |unstaged, staged| {
+            if selection.section() == ChangeSection::Unstaged && !selection.is_empty() {
+                ChangeSelection::restore(&selection, unstaged, staged)
+            } else {
+                ChangeSelection::single(unstaged.first().or(staged.first()))
+            }
+        });
+        let write_message = message.clone();
+        let write = self.write(
+            &session,
+            "Committing…".to_string(),
+            move |git, location| {
+                // Core's tracked commit: a stopped Git's lock files are reported; no Cancel once it runs.
+                git.commit(&location, &write_message, identity.as_ref(), Some(&|_: Progress| {}), &Cancel::new())?;
+                git.resolve_tip(&location)
+            },
+            Some(select),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |this, cx| {
+                this.composer.update(cx, |composer, cx| composer.set_committing(false, cx));
+                let Some(tip) = result else { return false };
+                this.composer.update(cx, |composer, cx| composer.clear_submitted_draft(&key, &submitted, revision, cx));
+                let still_open = this.workspace.read(cx).session().is_some_and(|current| {
+                    PathKeys::same(Some(&current.location.git_directory.to_string_lossy()), Some(&key))
+                });
+                if let Some(tip) = tip.as_ref().filter(|_| still_open) {
+                    this.composer.update(cx, |composer, _| composer.set_recent_commit(Some(tip.clone())));
+                }
+                let summary = message.split('\n').next().unwrap_or("").trim();
+                let notice = match tip.as_deref() {
+                    Some(tip) if tip.len() >= 8 => format!("Committed {} · {summary}", &tip[..8]),
+                    _ => format!("Committed · {summary}"),
+                };
+                this.show_notice(notice, cx);
+                true
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    // ------------------------------------------------------------------ undo
+
+    /// Undoes the latest commit after a confirmation naming it: the working files are kept; with a clean index the
+    /// changes go to Unstaged, otherwise the existing staging is kept and the commit's changes join it. The message
+    /// returns to the composer (when it is empty).
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+        let composer = self.composer.read(cx);
+        let Some(commit) = composer.pending_commit().cloned() else { return Task::ready(false) };
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
+        let Some(branch) = session.status.branch.clone() else { return Task::ready(false) };
+        if !composer.can_undo(cx) {
+            return Task::ready(false);
+        }
+        let stays_staged = self.changes.read(cx).has_staged();
+        let key = session.location.git_directory.to_string_lossy().into_owned();
+        let keeps_draft = composer.has_draft(&key);
+        // The same confirmation as History's "Undo commit", with the exact placement (the composer knows the index).
+        let dialog = cx.new(|_| {
+            UndoCommitDialog::new(
+                commit.commit.clone(),
+                branch.clone(),
+                Some(format!(
+                    "The files in this checkout are not changed: {}",
+                    if stays_staged {
+                        "its changes are staged together with the files already staged."
+                    } else {
+                        "its changes return to Unstaged."
+                    }
+                )),
+                keeps_draft,
+            )
+        });
+        let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog, cx));
+        cx.spawn(async move |this, cx| {
+            let confirmed = completion.await;
+            let next = this
+                .update(cx, |this, cx| {
+                    let same_commit =
+                        this.composer.read(cx).pending_commit().is_some_and(|pending| Arc::ptr_eq(pending, &commit));
+                    let same_checkout = this
+                        .workspace
+                        .read(cx)
+                        .session()
+                        .is_some_and(|current| current.location.git_directory.to_string_lossy() == key.as_str());
+                    (confirmed && same_commit && same_checkout)
+                        .then(|| this.undo_commit(&session, branch, commit.commit.id.clone(), cx))
+                })
+                .ok()
+                .flatten();
+            match next {
+                Some(task) => task.await,
+                None => false,
+            }
+        })
+    }
+
+    /// The undo write itself, shared by the composer's strip and History's "Undo commit" (each confirms first): an
+    /// uncancellable write through the tracker, then the lists re-read with the undone changes selected, the message
+    /// back in the composer when it is empty, the Changes view, and the notice.
+    pub fn undo_commit(
+        &mut self,
+        session: &Rc<WorkspaceSession>,
+        branch: String,
+        commit_id: String,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let result: Arc<Mutex<Option<UndoCommitResult>>> = Arc::default();
+        let (work_result, select_result) = (result.clone(), result.clone());
+        let select: AfterWrite = Box::new(move |unstaged, staged| {
+            let landed = if select_result.lock().unwrap().as_ref().is_some_and(|result| result.staged) {
+                staged
+            } else {
+                unstaged
+            };
+            ChangeSelection::single(landed.first().or(unstaged.first()).or(staged.first()))
+        });
+        let key = session.location.git_directory.to_string_lossy().into_owned();
+        let write = self.write(
+            session,
+            "Undoing the latest commit…".to_string(),
+            move |git, location| {
+                let undone = git.undo_commit_with_placement(&location, &branch, &commit_id)?;
+                *work_result.lock().unwrap() = Some(undone);
+                Ok(())
+            },
+            Some(select),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let ok = write.await.is_some();
+            let Some(undone) = result.lock().unwrap().take().filter(|_| ok) else { return false };
+            this.update(cx, |this, cx| {
+                this.composer.update(cx, |composer, cx| {
+                    composer.set_recent_commit(None);
+                    composer.store_draft(&key, undone.message.trim_end(), true, cx);
+                });
+                if this.workspace.read(cx).view() != WorkspaceView::Changes {
+                    this.workspace.update(cx, |workspace, cx| workspace.set_view(WorkspaceView::Changes, cx));
+                }
+                this.show_notice(
+                    if undone.staged { "Commit undone · changes staged" } else { "Commit undone · changes unstaged" }
+                        .to_string(),
+                    cx,
+                );
+                this.composer.update(cx, |composer, cx| composer.request_message_focus(cx));
+                true
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    // ------------------------------------------------------------------ shared write path
+
+    /// One exclusive, uncancellable write through the tracker, then a background refresh (after failure too: a failed
+    /// write may have changed part of the index) that never clears an error or a notice. After success the next list
+    /// update picks the selection with `select_after`. Resolves to the work's value, `None` when it failed.
+    fn write<T: Send + 'static>(
+        &mut self,
+        session: &Rc<WorkspaceSession>,
+        text: String,
+        work: impl FnOnce(Git, RepositoryLocation) -> anyhow::Result<T> + Send + 'static,
+        select_after: Option<AfterWrite>,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<T>> {
+        let (git, location) = (session.git.clone(), session.location.clone());
+        let key = location.git_directory.to_string_lossy().into_owned();
+        let run = OperationTracker::run(
+            &self.operations,
+            text,
+            OperationOptions::UNCANCELLABLE_WRITE,
+            None,
+            cx,
+            move |handle| {
+                // Local writes are atomic: no Cancel once started (the tracker shows the text after 150 ms).
+                handle.enter_finishing(None);
+                async move { work(git, location) }
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                let current = this.workspace.read(cx).session().is_some_and(|current| {
+                    PathKeys::same(Some(&current.location.git_directory.to_string_lossy()), Some(&key))
+                });
+                if current {
+                    if result.is_some()
+                        && let Some(select) = select_after
+                    {
+                        this.changes.update(cx, |changes, _| changes.expect_after_write(select));
+                    }
+                    this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+                }
+            })
+            .ok();
+            result
+        })
+    }
+
+    fn show_notice(&self, notice: String, cx: &mut Context<Self>) {
+        self.operations.update(cx, |tracker, cx| tracker.show_notice(Some(SharedString::from(notice)), Vec::new(), cx));
+    }
+
+    // ------------------------------------------------------------------ commands
+
+    fn attach(&self, cx: &mut Context<Self>) {
+        let actions: WeakEntity<ChangesActions> = cx.weak_entity();
+        let (changes, composer) = (self.changes.clone(), self.composer.clone());
+        let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
+
+        // The row's own buttons act on the selection's primary file (see the module's deviations).
+        {
+            let (run, actions) = (changes.clone(), actions.clone());
+            handlers.push((
+                changes_commands::STAGE_FILE,
+                CommandHandler::new(move |_, cx| {
+                    let primary = run.read(cx).selected().cloned().filter(|item| !item.staged && item.can_stage());
+                    if let Some(item) = primary {
+                        actions.update(cx, |actions, cx| actions.stage(&[item], cx).detach()).ok();
+                    }
+                })
+                .when(|_| true),
+            ));
+        }
+        {
+            let (run, actions) = (changes.clone(), actions.clone());
+            handlers.push((
+                changes_commands::UNSTAGE_FILE,
+                CommandHandler::new(move |_, cx| {
+                    let primary = run.read(cx).selected().cloned().filter(|item| item.staged);
+                    if let Some(item) = primary {
+                        actions.update(cx, |actions, cx| actions.unstage(&[item], cx).detach()).ok();
+                    }
+                })
+                .when(|_| true),
+            ));
+        }
+        {
+            let (run, actions) = (changes.clone(), actions.clone());
+            let (when, reason) = (changes.clone(), changes.clone());
+            handlers.push((
+                changes_commands::STAGE_SELECTED,
+                CommandHandler::new(move |_, cx| {
+                    let items = run.read(cx).selection().items().to_vec();
+                    actions.update(cx, |actions, cx| actions.stage(&items, cx).detach()).ok();
+                })
+                .when(move |cx| {
+                    let selection = when.read(cx).selection();
+                    selection.section() == ChangeSection::Unstaged
+                        && !selection.is_empty()
+                        && Self::nothing_to_stage(selection.items(), "").is_none()
+                })
+                .disabled_reason(move |cx| {
+                    let selection = reason.read(cx).selection();
+                    if selection.section() == ChangeSection::Unstaged && !selection.is_empty() {
+                        Self::nothing_to_stage(selection.items(), "Select unstaged files")
+                    } else {
+                        Some("Select unstaged files".to_string())
+                    }
+                }),
+            ));
+        }
+        {
+            let (run, actions) = (changes.clone(), actions.clone());
+            let when = changes.clone();
+            handlers.push((
+                changes_commands::UNSTAGE_SELECTED,
+                CommandHandler::new(move |_, cx| {
+                    let items = run.read(cx).selection().items().to_vec();
+                    actions.update(cx, |actions, cx| actions.unstage(&items, cx).detach()).ok();
+                })
+                .when(move |cx| {
+                    let selection = when.read(cx).selection();
+                    selection.section() == ChangeSection::Staged && !selection.is_empty()
+                })
+                .disabled_reason(|_| Some("Select staged files".to_string())),
+            ));
+        }
+        {
+            let (run, actions) = (changes.clone(), actions.clone());
+            let (when, reason) = (changes.clone(), changes.clone());
+            handlers.push((
+                changes_commands::STAGE_ALL,
+                CommandHandler::new(move |_, cx| {
+                    let items = run.read(cx).unstaged().to_vec();
+                    actions.update(cx, |actions, cx| actions.stage(&items, cx).detach()).ok();
+                })
+                .when(move |cx| Self::nothing_to_stage(when.read(cx).unstaged(), "").is_none())
+                .disabled_reason(move |cx| Self::nothing_to_stage(reason.read(cx).unstaged(), "Nothing to stage")),
+            ));
+        }
+        {
+            let (run, actions) = (changes.clone(), actions.clone());
+            let when = changes.clone();
+            handlers.push((
+                changes_commands::UNSTAGE_ALL,
+                CommandHandler::new(move |_, cx| {
+                    let items = run.read(cx).staged().to_vec();
+                    actions.update(cx, |actions, cx| actions.unstage(&items, cx).detach()).ok();
+                })
+                .when(move |cx| when.read(cx).has_staged())
+                .disabled_reason(|_| Some("Nothing staged".to_string())),
+            ));
+        }
+
+        // The section commands act on the selection's section (the section menus call the workflow directly).
+        {
+            let (run, when) = (changes.clone(), changes.clone());
+            handlers.push((
+                changes_commands::SELECT_ALL,
+                CommandHandler::new(move |_, cx| {
+                    run.update(cx, |changes, cx| {
+                        let section = changes.selection().section();
+                        changes.select_all(section, cx)
+                    })
+                })
+                .when(move |cx| {
+                    let changes = when.read(cx);
+                    let section = changes.selection().section();
+                    ChangeSelection::can_select_all(section, changes.list_of(section), changes.selection())
+                }),
+            ));
+        }
+        {
+            let (run, when) = (changes.clone(), changes.clone());
+            handlers.push((
+                changes_commands::CLEAR_SELECTION,
+                CommandHandler::new(move |_, cx| {
+                    run.update(cx, |changes, cx| {
+                        let section = changes.selection().section();
+                        changes.clear_selection(section, cx)
+                    })
+                })
+                .when(move |cx| {
+                    let changes = when.read(cx);
+                    ChangeSelection::can_clear(changes.selection().section(), changes.selection())
+                }),
+            ));
+        }
+        {
+            let (run, when) = (changes.clone(), changes.clone());
+            handlers.push((
+                changes_commands::INVERT_SELECTION,
+                CommandHandler::new(move |_, cx| {
+                    run.update(cx, |changes, cx| {
+                        let section = changes.selection().section();
+                        changes.invert_selection(section, cx)
+                    })
+                })
+                .when(move |cx| {
+                    let changes = when.read(cx);
+                    !changes.list_of(changes.selection().section()).is_empty()
+                }),
+            ));
+        }
+
+        {
+            let (run, when, reason) = (actions.clone(), composer.clone(), composer.clone());
+            handlers.push((
+                changes_commands::COMMIT,
+                CommandHandler::new(move |_, cx| {
+                    run.update(cx, |actions, cx| actions.commit(cx).detach()).ok();
+                })
+                .when(move |cx| when.read(cx).can_commit(cx))
+                .disabled_reason(move |cx| reason.read(cx).commit_blocked_reason(cx)),
+            ));
+        }
+        {
+            let run = actions.clone();
+            handlers.push((
+                changes_commands::EXPAND_EDITOR,
+                CommandHandler::new(move |_, cx| {
+                    run.update(cx, |actions, cx| actions.show_editor(cx).detach()).ok();
+                }),
+            ));
+        }
+        {
+            let run = composer.clone();
+            handlers.push((
+                changes_commands::CHOOSE_IDENTITY,
+                CommandHandler::new(move |_, cx| {
+                    run.update(cx, |composer, cx| composer.request_identity_picker(cx));
+                }),
+            ));
+        }
+        {
+            let (run, when, reason) = (actions.clone(), composer.clone(), composer.clone());
+            handlers.push((
+                changes_commands::UNDO_LAST_COMMIT,
+                CommandHandler::new(move |_, cx| {
+                    run.update(cx, |actions, cx| actions.undo(cx).detach()).ok();
+                })
+                .when(move |cx| when.read(cx).can_undo(cx))
+                .disabled_reason(move |cx| {
+                    Some(
+                        if reason.read(cx).has_pending_commit() {
+                            "Wait for the running Git operation to finish"
+                        } else {
+                            "No local commit to undo"
+                        }
+                        .to_string(),
+                    )
+                }),
+            ));
+        }
+        self.commands.update(cx, |commands, cx| {
+            for (id, handler) in handlers {
+                commands.set_handler(id, handler, cx);
+            }
+        });
+    }
+
+    fn show_editor(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if self.workspace.read(cx).session().is_none() {
+            return Task::ready(());
+        }
+        let composer = self.composer.clone();
+        let dialog = cx.new(|cx| CommitEditorDialog::new(composer, cx));
+        let completion = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog, cx));
+        cx.spawn(async move |this, cx| {
+            if completion.await {
+                if let Ok(commit) = this.update(cx, |this, cx| this.commit(cx)) {
+                    commit.await;
+                }
+            } else {
+                this.update(cx, |this, cx| this.composer.update(cx, |composer, cx| composer.request_message_focus(cx)))
+                    .ok();
+            }
+        })
+    }
+
+    /// The Commit tooltip names the staged files and the branch; the Undo state follows the strip and the index.
+    fn refresh_commit_commands(&self, cx: &mut Context<Self>) {
+        let description = self.composer.read(cx).commit_description(cx);
+        self.commands.update(cx, |commands, cx| {
+            commands.set_description(changes_commands::COMMIT, &description, cx);
+            commands.refresh(changes_commands::COMMIT, cx);
+            commands.refresh(changes_commands::UNDO_LAST_COMMIT, cx);
+        });
+    }
+
+    fn refresh_selection_commands(&self, cx: &mut Context<Self>) {
+        let workflow = self.changes.read(cx);
+        let selection = workflow.selection();
+        let in_unstaged = if selection.section() == ChangeSection::Unstaged {
+            Self::changes_for(ChangeSection::Unstaged, selection.items()).len()
+        } else {
+            0
+        };
+        let in_staged = if selection.section() == ChangeSection::Staged {
+            Self::changes_for(ChangeSection::Staged, selection.items()).len()
+        } else {
+            0
+        };
+        let stage_label = ChangeSelection::count_label("Stage", in_unstaged);
+        let unstage_label = ChangeSelection::count_label("Unstage", in_staged);
+        // The shared context menu shows the action of the list the selection is in.
+        let stage_visible = selection.is_empty() || selection.section() == ChangeSection::Unstaged;
+        let unstage_visible = selection.is_empty() || selection.section() == ChangeSection::Staged;
+        self.commands.update(cx, |commands, cx| {
+            commands.set_label(changes_commands::STAGE_SELECTED, &stage_label, cx);
+            commands.set_label(changes_commands::UNSTAGE_SELECTED, &unstage_label, cx);
+            commands.set_visible(changes_commands::STAGE_SELECTED, stage_visible, cx);
+            commands.set_visible(changes_commands::UNSTAGE_SELECTED, unstage_visible, cx);
+            for id in [
+                changes_commands::STAGE_SELECTED,
+                changes_commands::UNSTAGE_SELECTED,
+                changes_commands::STAGE_ALL,
+                changes_commands::UNSTAGE_ALL,
+                changes_commands::SELECT_ALL,
+                changes_commands::CLEAR_SELECTION,
+                changes_commands::INVERT_SELECTION,
+                changes_commands::STAGE_FILE,
+                changes_commands::UNSTAGE_FILE,
+            ] {
+                commands.refresh(id, cx);
+            }
+        });
+    }
+}
+
+fn name(path: &str) -> &str {
+    &path[path.rfind('/').map_or(0, |slash| slash + 1)..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(path: &str, index: char, worktree: char, untracked: bool, unmerged: bool) -> Change {
+        Change {
+            path: path.into(),
+            old_path: None,
+            index_code: index,
+            worktree_code: worktree,
+            is_untracked: untracked,
+            is_unmerged: unmerged,
+            is_submodule: false,
+        }
+    }
+
+    fn u(path: &str) -> Arc<FileItem> {
+        Arc::new(FileItem::from_change(&change(path, '.', 'M', false, false), false))
+    }
+
+    fn s(path: &str) -> Arc<FileItem> {
+        Arc::new(FileItem::from_change(&change(path, 'M', '.', false, false), true))
+    }
+
+    fn paths(changes: &[Change]) -> Vec<&str> {
+        changes.iter().map(|change| change.path.as_str()).collect()
+    }
+
+    // C#: ChangeSelectionTests.Staging_passes_unique_changes_and_never_unstages_conflicts.
+    #[test]
+    fn staging_passes_unique_changes_and_never_unstages_conflicts() {
+        let conflict = Arc::new(FileItem::from_change(&change("c.txt", 'U', 'U', false, true), false));
+        let modified = u("m.txt");
+        let untracked = Arc::new(FileItem::from_change(&change("new file.txt", '?', '?', true, false), false));
+        let stage = ChangesActions::changes_for(
+            ChangeSection::Unstaged,
+            &[modified.clone(), untracked, conflict, modified.clone(), s("s.txt")],
+        );
+        assert_eq!(paths(&stage), ["m.txt", "new file.txt", "c.txt"]);
+
+        let staged_conflict = Arc::new(FileItem::from_change(&change("c.txt", 'U', 'U', false, true), true));
+        let unstage = ChangesActions::changes_for(ChangeSection::Staged, &[s("s.txt"), staged_conflict, modified]);
+        assert_eq!(paths(&unstage), ["s.txt"]);
+    }
+
+    // C#: ChangeSelectionTests.Menu_labels_count_exactly.
+    #[test]
+    fn menu_labels_count_exactly() {
+        for (verb, count, expected) in [
+            ("Stage", 0, "Stage selected files"),
+            ("Stage", 1, "Stage 1 file"),
+            ("Unstage", 3, "Unstage 3 files"),
+            ("Stage", 12, "Stage 12 files"),
+        ] {
+            assert_eq!(ChangeSelection::count_label(verb, count), expected);
+        }
+    }
+
+    #[test]
+    fn nothing_to_stage_says_why() {
+        assert_eq!(ChangesActions::nothing_to_stage(&[], "Nothing to stage"), Some("Nothing to stage".into()));
+        assert_eq!(ChangesActions::nothing_to_stage(&[u("a.txt")], "Nothing to stage"), None);
+    }
+
+    #[test]
+    fn file_names_are_the_part_after_the_last_slash() {
+        assert_eq!(name("docs/notes/README.md"), "README.md");
+        assert_eq!(name("README.md"), "README.md");
+    }
+}

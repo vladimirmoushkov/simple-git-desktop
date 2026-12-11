@@ -5,8 +5,6 @@
 //! exists. The window is a thin host over it: views read these entities and bind to the commands.
 //!
 //! Seams (C# members not ported yet; each later task plugs in here):
-//! - `Composer` (`ComposerViewModel`): the commit editor; `identity` below stands in for its identity chip.
-//! - `StashActions` (stash, apply, delete) and the stash pane: `WorkspaceController::stashes` reads the list only.
 //! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
 //! - `CherryPick` (`CherryPickBanner`) and `CherryPickActions`.
 //! - `Updates` (`UpdateCheck`) and `SettingsFeature` (settings, identities, remotes, authentication, speed-up).
@@ -28,8 +26,8 @@ use std::rc::Rc;
 use gpui::{AppContext as _, ClipboardItem, Context, Entity, Task, WeakEntity};
 use sgd_core::Identity;
 
-use super::{StatusViewModel, TitleBarViewModel};
-use crate::commands::{self, CommandHandler, CommandRegistry, changes_commands, history_commands, workspace_commands};
+use super::{ComposerEvent, ComposerViewModel, StatusViewModel, TitleBarViewModel};
+use crate::commands::{self, CommandHandler, CommandRegistry, history_commands, workspace_commands};
 use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
 use crate::header::{HeaderActions, HeaderHooks};
@@ -37,7 +35,7 @@ use crate::operations::OperationTracker;
 use crate::platform::{FilePicker, FileWatcher, GitDiscovery, OsFamily};
 use crate::settings::SettingsStore;
 use crate::workflow::{
-    ChangeSection, ChangesWorkflow, HistoryWorkflow, StartupRead, WorkspaceController, WorkspaceEvent, WorkspaceView,
+    ChangesActions, ChangesWorkflow, HistoryWorkflow, StartupRead, StashActions, WorkspaceController, WorkspaceView,
 };
 
 /// The Changes tab's tooltip in a bare repository.
@@ -64,10 +62,10 @@ pub struct ShellViewModel {
     title: Entity<TitleBarViewModel>,
     status: Entity<StatusViewModel>,
     os: OsFamily,
+    composer: Entity<ComposerViewModel>,
+    changes_actions: Entity<ChangesActions>,
+    stash_actions: Entity<StashActions>,
     starting: bool,
-    /// Composer seam: the identity commits would use, read after each open and refresh.
-    identity: Option<Identity>,
-    identity_task: Option<Task<()>>,
     activation_refresh: Option<Task<()>>,
     was_deactivated: bool,
     _subscriptions: Vec<gpui::Subscription>,
@@ -97,17 +95,28 @@ impl ShellViewModel {
             let (operations, workspace) = (operations.clone(), workspace.clone());
             cx.new(|cx| StatusViewModel::new(operations, workspace, cx))
         };
+        let composer = {
+            let (workspace, settings, operations) = (workspace.clone(), settings.clone(), operations.clone());
+            cx.new(|cx| ComposerViewModel::new(workspace, settings, operations, cx))
+        };
+        let changes_actions = {
+            let (workspace, operations, composer, commands, dialogs) =
+                (workspace.clone(), operations.clone(), composer.clone(), commands.clone(), dialogs.clone());
+            cx.new(|cx| ChangesActions::new(workspace, operations, composer, commands, dialogs, cx))
+        };
+        let stash_actions = {
+            let (workspace, operations, commands, dialogs) =
+                (workspace.clone(), operations.clone(), commands.clone(), dialogs.clone());
+            cx.new(|cx| StashActions::new(workspace, operations, commands, dialogs, cx))
+        };
         let subscriptions = vec![
             cx.observe(&operations, |this, _, cx| this.commands.update(cx, |commands, cx| commands.refresh_all(cx))),
             cx.observe(&workspace, |this, _, cx| {
                 this.commands.update(cx, |commands, cx| commands.refresh_all(cx));
                 cx.notify();
             }),
-            cx.subscribe(&workspace, |this, _, event: &WorkspaceEvent, cx| match event {
-                WorkspaceEvent::Opened => this.read_identity(true, cx),
-                WorkspaceEvent::Refreshed { .. } => this.read_identity(false, cx),
-                _ => {}
-            }),
+            // The chip, the Commit button and the strip follow the composer.
+            cx.subscribe(&composer, |_, _, _: &ComposerEvent, cx| cx.notify()),
         ];
         let this = ShellViewModel {
             operations,
@@ -118,9 +127,10 @@ impl ShellViewModel {
             title,
             status,
             os,
+            composer,
+            changes_actions,
+            stash_actions,
             starting: true,
-            identity: None,
-            identity_task: None,
             activation_refresh: None,
             was_deactivated: false,
             _subscriptions: subscriptions,
@@ -149,11 +159,6 @@ impl ShellViewModel {
         &self.title
     }
 
-    /// The dialogs the shell shows (C#: `Dialogs`).
-    pub fn dialogs(&self) -> &Entity<DialogService> {
-        &self.dialogs
-    }
-
     /// Connects the header's command handlers (repository registry, worktrees, branches, sync): C#
     /// `Title.AttachActions(dialogs, platform, settings)`. `files` is `PlatformServices.Files`; `hooks` reaches the
     /// settings feature (`NoHeaderHooks` until it is ported).
@@ -179,9 +184,27 @@ impl ShellViewModel {
         self.workspace.read(cx).history().clone()
     }
 
-    /// Composer seam: the identity the next commit would use.
-    pub fn identity(&self) -> Option<&Identity> {
-        self.identity.as_ref()
+    /// The dialogs the shell shows (C#: `Dialogs`).
+    pub fn dialogs(&self) -> &Entity<DialogService> {
+        &self.dialogs
+    }
+
+    pub fn composer(&self) -> &Entity<ComposerViewModel> {
+        &self.composer
+    }
+
+    pub fn changes_actions(&self) -> &Entity<ChangesActions> {
+        &self.changes_actions
+    }
+
+    pub fn stash_actions(&self) -> &Entity<StashActions> {
+        &self.stash_actions
+    }
+
+    /// The identity the next commit would use (`None` while it is unknown or unusable).
+    pub fn identity(&self, cx: &gpui::App) -> Option<Identity> {
+        let composer = self.composer.read(cx);
+        composer.identity().is_usable().then(|| composer.identity().identity.clone().map(Identity::from)).flatten()
     }
 
     /// Nothing is open and nothing is opening: the welcome state replaces the sidebar and comparison.
@@ -237,36 +260,12 @@ impl ShellViewModel {
         }));
     }
 
-    /// Composer seam: the commit identity (C#: the composer reads it with the status).
-    fn read_identity(&mut self, opened: bool, cx: &mut Context<Self>) {
-        let Some(session) = self.workspace.read(cx).session().cloned() else { return };
-        if opened && self.identity.take().is_some() {
-            cx.notify();
-        }
-        let (git, location) = (session.git.clone(), session.location.clone());
-        let read = cx.background_spawn(async move { git.identity(&location) });
-        self.identity_task = Some(cx.spawn(async move |this, cx| {
-            let identity = read.await;
-            crate::latency::draw_main_soon();
-            this.update(cx, |this, cx| match identity {
-                Ok(identity) if identity != this.identity => {
-                    this.identity = identity;
-                    cx.notify();
-                }
-                Ok(_) => {}
-                Err(error) => log::warn!("reading the identity failed: {error:#}"),
-            })
-            .ok();
-        }));
-    }
-
     /// C#: `AttachHandlers` (the handlers whose work is ported; views set the view-level ones: panes, search focus,
     /// the comparison's previous and next change, the selectors).
     fn attach_handlers(&self, cx: &mut Context<Self>) {
         let workspace = self.workspace.downgrade();
         let operations = self.operations.downgrade();
         let history = self.workspace.read(cx).history().downgrade();
-        let changes = self.workspace.read(cx).changes().downgrade();
         let read_workspace =
             |workspace: &WeakEntity<WorkspaceController>, cx: &gpui::App, f: &dyn Fn(&WorkspaceController) -> bool| {
                 workspace.upgrade().is_some_and(|workspace| f(workspace.read(cx)))
@@ -400,33 +399,6 @@ impl ShellViewModel {
                 .when(history_when(&history, |history| history.selected_commit().is_some())),
             ));
         }
-
-        // The Changes selection (the section of the current selection; the section menus pass theirs in C#).
-        let changes_run =
-            |changes: &WeakEntity<ChangesWorkflow>,
-             f: fn(&mut ChangesWorkflow, ChangeSection, &mut Context<ChangesWorkflow>)| {
-                let changes = changes.clone();
-                move |_: &mut gpui::Window, cx: &mut gpui::App| {
-                    changes
-                        .update(cx, |changes, cx| {
-                            let section = changes.selection().section();
-                            f(changes, section, cx)
-                        })
-                        .ok();
-                }
-            };
-        handlers.push((
-            changes_commands::SELECT_ALL,
-            CommandHandler::new(changes_run(&changes, |changes, section, cx| changes.select_all(section, cx))),
-        ));
-        handlers.push((
-            changes_commands::INVERT_SELECTION,
-            CommandHandler::new(changes_run(&changes, |changes, section, cx| changes.invert_selection(section, cx))),
-        ));
-        handlers.push((
-            changes_commands::CLEAR_SELECTION,
-            CommandHandler::new(changes_run(&changes, |changes, section, cx| changes.clear_selection(section, cx))),
-        ));
 
         let has_workspace = {
             let workspace = workspace.clone();

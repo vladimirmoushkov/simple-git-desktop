@@ -39,6 +39,7 @@ pub enum ChangesEvent {
 pub struct ChangesWorkflow {
     session: Option<Rc<WorkspaceSession>>,
     visible: bool,
+    covered: bool,
     unstaged: FileList,
     staged: FileList,
     selection: ChangeSelection,
@@ -58,6 +59,7 @@ impl ChangesWorkflow {
         ChangesWorkflow {
             session: None,
             visible: true,
+            covered: false,
             unstaged: FileList::default(),
             staged: FileList::default(),
             selection: ChangeSelection::none(),
@@ -152,6 +154,11 @@ impl ChangesWorkflow {
     /// revalidated when the lists show again (`reveal`).
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+    }
+
+    /// The stash pane covers the lists (it is open): the comparison is left alone until `reveal`.
+    pub fn set_covered(&mut self, covered: bool) {
+        self.covered = covered;
     }
 
     /// The checkout was closed.
@@ -309,7 +316,7 @@ impl ChangesWorkflow {
 
     fn show_selection(&mut self, cx: &mut Context<Self>) {
         // Hidden behind History: the comparison is revalidated when the lists show again (`reveal`).
-        if !self.visible {
+        if !self.visible || self.covered {
             return;
         }
         let selected = self.selected().cloned();

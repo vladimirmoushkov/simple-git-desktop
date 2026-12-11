@@ -1,0 +1,659 @@
+//! Port of the write side of `ChangesGitTests.cs` (the other tests of that file are in `changes.rs`) and of
+//! `CommitLabelTests.cs`: stage, unstage, commit and undo against real Git on disposable repositories, each outcome
+//! compared with the Git CLI.
+
+mod common;
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::TestAppContext;
+use sgd_workspace::commands::changes_commands;
+use sgd_workspace::dialogs::DialogDefault;
+use sgd_workspace::settings::GitIdentity;
+use sgd_workspace::workflow::{ChangeSection, FileItem, UndoCommitDialog, WorkspaceEvent};
+
+use common::{Harness, Sandbox, Slot, drain, pump, run, status};
+
+fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    entries.iter().map(|(code, path)| (code.to_string(), path.to_string())).collect()
+}
+
+fn sorted_by_path(mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    entries.sort_by(|a, b| a.1.cmp(&b.1));
+    entries
+}
+
+fn stage(app: &Harness, cx: &mut TestAppContext, items: &[Arc<FileItem>]) -> bool {
+    let task = app.actions.update(cx, |actions, cx| actions.stage(items, cx));
+    let result = Slot::of(task, cx).wait(cx);
+    app.when_idle(cx);
+    result
+}
+
+fn unstage(app: &Harness, cx: &mut TestAppContext, items: &[Arc<FileItem>]) -> bool {
+    let task = app.actions.update(cx, |actions, cx| actions.unstage(items, cx));
+    let result = Slot::of(task, cx).wait(cx);
+    app.when_idle(cx);
+    result
+}
+
+fn stage_all(app: &Harness, cx: &mut TestAppContext) -> bool {
+    let items = app.changes.read_with(cx, |changes, _| changes.unstaged().to_vec());
+    stage(app, cx, &items)
+}
+
+fn commit(app: &Harness, cx: &mut TestAppContext) -> bool {
+    let task = app.actions.update(cx, |actions, cx| actions.commit(cx));
+    Slot::of(task, cx).wait(cx)
+}
+
+/// The identity read from Git's configuration has arrived (Commit can be enabled).
+fn wait_identity(app: &Harness, cx: &mut TestAppContext) {
+    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.has_identity())), "no commit identity");
+}
+
+fn wait_pending(app: &Harness, cx: &mut TestAppContext, subject: &str) {
+    let found = pump(cx, |cx| {
+        app.composer.read_with(cx, |composer, _| composer.pending_commit().is_some_and(|c| c.subject == subject))
+    });
+    assert!(found, "the unpushed strip never showed {subject:?}");
+}
+
+fn open_checkout(app: &Harness, cx: &mut TestAppContext, checkout: &Path) {
+    app.controller.update(cx, |controller, cx| controller.open(checkout, cx));
+    let name = checkout.file_name().unwrap().to_string_lossy().into_owned();
+    let opened = pump(cx, |cx| {
+        app.controller.read_with(cx, |controller, _| {
+            !controller.is_opening()
+                && controller.session().is_some_and(|session| {
+                    Path::new(&session.checkout_path()).file_name().is_some_and(|n| n.to_string_lossy() == name)
+                })
+        })
+    });
+    assert!(opened, "the checkout did not open");
+    app.when_idle(cx);
+}
+
+/// The undo confirmation of the composer's strip: shared with History's, so destructive with Cancel as the default.
+fn undo(app: &Harness, cx: &mut TestAppContext) -> bool {
+    undo_inspecting(app, cx, |_| {})
+}
+
+fn undo_inspecting(app: &Harness, cx: &mut TestAppContext, inspect: impl FnOnce(String)) -> bool {
+    let task = app.actions.update(cx, |actions, cx| actions.undo(cx));
+    let result = Slot::of(task, cx);
+    let dialog = app.wait_dialog::<UndoCommitDialog>(cx);
+    dialog.read_with(cx, |dialog, _| {
+        use sgd_workspace::dialogs::DialogModel;
+        inspect(dialog.explanation());
+        assert!(dialog.dialog().destructive);
+        assert_eq!(dialog.dialog().default_button(), DialogDefault::Cancel);
+    });
+    app.accept(cx);
+    let result = result.wait(cx);
+    app.when_idle(cx);
+    result
+}
+
+// C#: ChangesGitTests.Staging_in_one_linked_worktree_leaves_the_other_untouched.
+#[gpui::test]
+fn staging_in_one_linked_worktree_leaves_the_other_untouched(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stage_linked");
+    let main = sandbox.repository("main", &[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    let linked = sandbox.path(&["linked"]);
+    run(&main, &["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()]);
+    sandbox.write(&main, "a.txt", "one changed in main\n");
+    sandbox.write(&linked, "a.txt", "one changed in linked\n");
+    sandbox.write(&linked, "b.txt", "two changed in linked\n");
+    run(&linked, &["add", "b.txt"]);
+
+    let app = Harness::open(cx, &main);
+    let a = app.unstaged(cx, "a.txt");
+    assert!(stage(&app, cx, &[a]));
+    assert_eq!(status(&main), pairs(&[("M ", "a.txt")]));
+    assert_eq!(sorted_by_path(status(&linked)), pairs(&[(" M", "a.txt"), ("M ", "b.txt")]));
+    assert_eq!(app.staged_paths(cx), ["a.txt"]);
+
+    // Open the linked worktree and unstage there: main keeps its staging.
+    open_checkout(&app, cx, &linked);
+    let staged = app.changes.read_with(cx, |changes, _| changes.staged().to_vec());
+    assert!(unstage(&app, cx, &staged));
+    assert_eq!(sorted_by_path(status(&linked)), pairs(&[(" M", "a.txt"), (" M", "b.txt")]));
+    assert_eq!(status(&main), pairs(&[("M ", "a.txt")]));
+}
+
+// C#: ChangesGitTests.Renames_stage_and_unstage_as_one_change.
+#[gpui::test]
+fn renames_stage_and_unstage_as_one_change(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("renames");
+    let repo =
+        sandbox.repository("renames", &[("old name.txt", "content that stays the same\nline two\nline three\n")]);
+    run(&repo, &["mv", "old name.txt", "new name.txt"]);
+    let app = Harness::open(cx, &repo);
+    let renamed = app.staged(cx, "new name.txt");
+    assert_eq!(renamed.old_path.as_deref(), Some("old name.txt"));
+    assert_eq!(renamed.status_kind, sgd_workspace::workflow::FileStatusKind::Renamed);
+
+    assert!(unstage(&app, cx, &[renamed]));
+    let mut entries = status(&repo);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(entries, pairs(&[(" D", "old name.txt"), ("??", "new name.txt")]));
+
+    // Stage the deletion and the new file together: Git records the rename again.
+    assert!(stage_all(&app, cx));
+    assert_eq!(status(&repo), pairs(&[("R ", "new name.txt")]));
+    app.changes.read_with(cx, |changes, _| {
+        assert_eq!(changes.selection().count(), 1);
+        assert_eq!(changes.selection().section(), ChangeSection::Staged);
+    });
+}
+
+// C#: ChangesGitTests.Paths_with_spaces_Unicode_and_glob_characters_stage_literally.
+#[gpui::test]
+fn paths_with_spaces_unicode_and_glob_characters_stage_literally(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("paths");
+    let repo = sandbox.repository("paths", &[("seed.txt", "seed\n")]);
+    sandbox.write(&repo, "dir with spaces/file name.txt", "spaces\n");
+    sandbox.write(&repo, "unicode/zażółć gęślą.txt", "unicode\n");
+    sandbox.write(&repo, "x[ab].txt", "brackets\n");
+    sandbox.write(&repo, "xa.txt", "must stay unstaged\n");
+    let app = Harness::open(cx, &repo);
+    let targets = [
+        app.unstaged(cx, "dir with spaces/file name.txt"),
+        app.unstaged(cx, "unicode/zażółć gęślą.txt"),
+        app.unstaged(cx, "x[ab].txt"),
+    ];
+    assert!(stage(&app, cx, &targets));
+    let status: std::collections::HashMap<_, _> = common::status(&repo).into_iter().map(|(c, p)| (p, c)).collect();
+    assert_eq!(status["dir with spaces/file name.txt"], "A ");
+    assert_eq!(status["unicode/zażółć gęślą.txt"], "A ");
+    assert_eq!(status["x[ab].txt"], "A ");
+    assert_eq!(status["xa.txt"], "??");
+}
+
+// C#: ChangesGitTests.Deletions_CRLF_LF_and_binary_files_stage_byte_for_byte.
+#[gpui::test]
+fn deletions_crlf_lf_and_binary_files_stage_byte_for_byte(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("content");
+    let repo = sandbox
+        .repository("content", &[("crlf.txt", "one\r\ntwo\r\n"), ("lf.txt", "one\ntwo\n"), ("gone.txt", "bye\n")]);
+    let ascending: Vec<u8> = (0..=255).collect();
+    let descending: Vec<u8> = (0..=255).rev().collect();
+    sandbox.write_bytes(&repo, "logo.bin", &ascending);
+    run(&repo, &["add", "logo.bin"]);
+    run(&repo, &["commit", "-q", "-m", "binary"]);
+    sandbox.write(&repo, "crlf.txt", "one\r\ntwo changed\r\n");
+    sandbox.write(&repo, "lf.txt", "one\ntwo changed\n");
+    std::fs::remove_file(repo.join("gone.txt")).unwrap();
+    sandbox.write_bytes(&repo, "logo.bin", &descending);
+    let app = Harness::open(cx, &repo);
+    assert_eq!(app.unstaged(cx, "gone.txt").status_kind, sgd_workspace::workflow::FileStatusKind::Deleted);
+    assert!(stage_all(&app, cx));
+    let mut entries = status(&repo);
+    entries.sort();
+    assert_eq!(entries, {
+        let mut expected = pairs(&[("D ", "gone.txt"), ("M ", "crlf.txt"), ("M ", "lf.txt"), ("M ", "logo.bin")]);
+        expected.sort();
+        expected
+    });
+    assert_eq!(run(&repo, &["show", ":crlf.txt"]), "one\r\ntwo changed\r\n");
+    assert_eq!(run(&repo, &["show", ":lf.txt"]), "one\ntwo changed\n");
+    assert_eq!(run(&repo, &["hash-object", "logo.bin"]).trim(), run(&repo, &["rev-parse", ":logo.bin"]).trim());
+}
+
+// C#: ChangesGitTests.Conflicts_are_marked_block_the_commit_and_stage_as_resolved.
+#[gpui::test]
+fn conflicts_are_marked_block_the_commit_and_stage_as_resolved(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("conflict");
+    let repo = sandbox.repository("conflict", &[("shared.txt", "base\n")]);
+    run(&repo, &["checkout", "-q", "-b", "other"]);
+    sandbox.write(&repo, "shared.txt", "other\n");
+    run(&repo, &["commit", "-q", "-am", "other"]);
+    run(&repo, &["checkout", "-q", "main"]);
+    sandbox.write(&repo, "shared.txt", "main\n");
+    run(&repo, &["commit", "-q", "-am", "main"]);
+    // The merge stops with a conflict (exit code 1).
+    let merge = std::process::Command::new(common::git_executable())
+        .current_dir(&repo)
+        .args(["merge", "other"])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+
+    let app = Harness::open(cx, &repo);
+    let conflict = app.unstaged(cx, "shared.txt");
+    assert!(conflict.is_conflict());
+    assert_eq!(conflict.letter.as_ref(), "!");
+    assert!(app.staged_paths(cx).is_empty());
+    wait_identity(&app, cx);
+    app.type_message(cx, "Merge other");
+    let reason = app.composer.read_with(cx, |composer, cx| composer.commit_blocked_reason(cx));
+    assert_eq!(reason.as_deref(), Some("Resolve the conflicts before committing"));
+    // The status row says what is in progress, as R32 did (PARITY §5).
+    let status_row = app.shell.read_with(cx, |shell, _| shell.status().clone());
+    assert!(pump(cx, |cx| {
+        status_row.read_with(cx, |status, _| status.idle_text().as_ref() == "Merge in progress. Continue in Terminal.")
+    }));
+
+    sandbox.write(&repo, "shared.txt", "resolved\n");
+    assert!(stage(&app, cx, &[conflict]));
+    assert_eq!(status(&repo), pairs(&[("M ", "shared.txt")]));
+    assert_eq!(app.composer.read_with(cx, |composer, cx| composer.commit_blocked_reason(cx)), None);
+}
+
+// C#: ChangesGitTests.The_first_commit_of_an_empty_repository_and_its_undo.
+#[gpui::test]
+fn the_first_commit_of_an_empty_repository_and_its_undo(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("first_commit");
+    let repo = sandbox.repository("empty", &[]);
+    sandbox.write(&repo, "first.txt", "first\n");
+    let app = Harness::open(cx, &repo);
+    assert!(stage_all(&app, cx));
+    wait_identity(&app, cx);
+    app.type_message(cx, "  First commit\n\nBody  ");
+    let commands = app.shell.read_with(cx, |shell, _| shell.commands().clone());
+    assert!(commands.read_with(cx, |commands, cx| commands.can_execute(changes_commands::COMMIT, cx)));
+    assert!(commit(&app, cx));
+    app.when_idle(cx);
+    assert_eq!(run(&repo, &["log", "-1", "--format=%B"]).trim(), "First commit\n\nBody");
+    assert_eq!(run(&repo, &["log", "-1", "--format=%an <%ae>"]).trim(), "Test Author <test@example.invalid>");
+    assert_eq!(app.message(cx), "");
+    wait_pending(&app, cx, "First commit");
+    assert!(app.composer.read_with(cx, |composer, cx| composer.pending_caption(cx)).contains("Not published"));
+
+    // Undo the root commit: the branch is unborn again, the file is untracked, the message is back.
+    assert!(undo(&app, cx));
+    assert_eq!(status(&repo), pairs(&[("??", "first.txt")]));
+    assert_eq!(app.message(cx), "First commit\n\nBody");
+    assert!(app.composer.read_with(cx, |composer, _| composer.pending_commit().is_none()));
+}
+
+// C#: ChangesGitTests.Undo_with_a_clean_index_returns_the_changes_to_Unstaged.
+#[gpui::test]
+fn undo_with_a_clean_index_returns_the_changes_to_unstaged(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo_clean");
+    let repo = sandbox.repository("undo-clean", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["commit", "-q", "-am", "Change a"]);
+    let app = Harness::open(cx, &repo);
+    wait_pending(&app, cx, "Change a");
+    assert!(app.composer.read_with(cx, |composer, cx| composer.undo_tooltip(cx)).contains("return to Unstaged"));
+    assert!(undo(&app, cx));
+    assert_eq!(status(&repo), pairs(&[(" M", "a.txt")]));
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "a changed\n");
+    assert_eq!(app.message(cx), "Change a");
+    assert_eq!(
+        app.changes.read_with(cx, |changes, _| changes.selected().map(|item| item.path.clone())).as_deref(),
+        Some("a.txt")
+    );
+    assert_eq!(app.notice(cx).as_deref(), Some("Commit undone · changes unstaged"));
+}
+
+// C#: ChangesGitTests.Undo_with_staged_changes_keeps_the_staging_and_adds_the_commit.
+#[gpui::test]
+fn undo_with_staged_changes_keeps_the_staging_and_adds_the_commit(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo_staged");
+    let repo = sandbox.repository("undo-staged", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["commit", "-q", "-am", "Change a"]);
+    sandbox.write(&repo, "b.txt", "b staged\n");
+    run(&repo, &["add", "b.txt"]);
+    let app = Harness::open(cx, &repo);
+    wait_pending(&app, cx, "Change a");
+    app.type_message(cx, "Existing draft");
+    assert!(
+        app.composer
+            .read_with(cx, |composer, cx| composer.undo_tooltip(cx))
+            .contains("staged together with the files already staged")
+    );
+    assert!(undo(&app, cx));
+    assert_eq!(sorted_by_path(status(&repo)), pairs(&[("M ", "a.txt"), ("M ", "b.txt")]));
+    // The composer had a draft: it is kept (the undone message is not lost: it is in the reflog and the notice).
+    assert_eq!(app.message(cx), "Existing draft");
+    assert_eq!(app.changes.read_with(cx, |changes, _| changes.selection().section()), ChangeSection::Staged);
+    assert_eq!(app.notice(cx).as_deref(), Some("Commit undone · changes staged"));
+}
+
+// C#: ChangesGitTests.A_detached_HEAD_commits_but_offers_no_strip_or_undo.
+#[gpui::test]
+fn a_detached_head_commits_but_offers_no_strip_or_undo(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("detached");
+    let repo = sandbox.repository("detached", &[("a.txt", "a\n")]);
+    run(&repo, &["checkout", "-q", "--detach"]);
+    sandbox.write(&repo, "a.txt", "a detached\n");
+    run(&repo, &["add", "a.txt"]);
+    let app = Harness::open(cx, &repo);
+    wait_identity(&app, cx);
+    app.type_message(cx, "Detached commit");
+    assert!(commit(&app, cx));
+    app.when_idle(cx);
+    assert_eq!(run(&repo, &["log", "-1", "--format=%s"]).trim(), "Detached commit");
+    app.composer.read_with(cx, |composer, cx| {
+        assert!(composer.pending_commit().is_none());
+        assert!(!composer.can_undo(cx));
+    });
+}
+
+// C#: ChangesGitTests.A_failing_hook_keeps_the_draft_and_its_output_is_in_the_details.
+#[gpui::test]
+fn a_failing_hook_keeps_the_draft_and_its_output_is_in_the_details(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("hook");
+    let repo = sandbox.repository("hook", &[("a.txt", "a\n")]);
+    let hook = sandbox.write(
+        &repo,
+        ".git/hooks/pre-commit",
+        "#!/bin/sh\necho 'lint: trailing whitespace in a.txt' >&2\nexit 1\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap(); // Git runs executable hooks only
+    }
+    let _ = hook;
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["add", "a.txt"]);
+    let app = Harness::open(cx, &repo);
+    wait_identity(&app, cx);
+    app.type_message(cx, "Rejected by the hook");
+    assert!(!commit(&app, cx));
+    app.when_idle(cx);
+    let error = app.operations.read_with(cx, |operations, _| operations.error().cloned()).expect("an error");
+    assert!(error.details.contains("lint: trailing whitespace in a.txt"), "{}", error.details);
+    assert_eq!(app.message(cx), "Rejected by the hook");
+    assert_eq!(status(&repo), pairs(&[("M ", "a.txt")]));
+}
+
+// C#: ChangesGitTests.An_explicit_identity_is_the_commit_author.
+#[gpui::test]
+fn an_explicit_identity_is_the_commit_author(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("identity");
+    let repo = sandbox.repository("identity", &[("a.txt", "a\n")]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["add", "a.txt"]);
+    let app = Harness::open_configured(cx, &repo, |settings| {
+        settings.author_profiles = vec![GitIdentity::new("Robin Example", "robin@example.invalid")];
+    });
+    let robin = app
+        .composer
+        .read_with(cx, |composer, cx| {
+            composer.identity_options(cx).into_iter().find(|option| option.label == "Robin Example")
+        })
+        .and_then(|option| option.choice)
+        .expect("Robin's profile is offered");
+    app.composer.update(cx, |composer, cx| composer.choose(robin, cx));
+    app.type_message(cx, "Authored by Robin");
+    wait_identity(&app, cx);
+    assert!(commit(&app, cx));
+    assert_eq!(run(&repo, &["log", "-1", "--format=%an <%ae>"]).trim(), "Robin Example <robin@example.invalid>");
+}
+
+// C#: ChangesGitTests.Drafts_are_kept_per_checkout_across_switches_and_restarts_until_committed.
+#[gpui::test]
+fn drafts_are_kept_per_checkout_across_switches_and_restarts_until_committed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("drafts");
+    let main = sandbox.repository("drafts", &[("a.txt", "a\n")]);
+    let linked = sandbox.path(&["drafts-linked"]);
+    run(&main, &["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()]);
+    sandbox.write(&main, "a.txt", "a changed\n");
+    run(&main, &["add", "a.txt"]);
+
+    let app = Harness::open(cx, &main);
+    app.type_message(cx, "Main draft");
+    open_checkout(&app, cx, &linked);
+    assert_eq!(app.message(cx), "");
+    app.type_message(cx, "Linked draft");
+    open_checkout(&app, cx, &main);
+    assert_eq!(app.message(cx), "Main draft");
+
+    // A restart (new shell, same settings location) restores the draft of the checkout it opens.
+    let restarted = app.restart(cx, &main);
+    assert!(pump(cx, |cx| restarted.message(cx) == "Main draft"));
+    restarted.when_idle(cx);
+    wait_identity(&restarted, cx);
+    assert!(commit(&restarted, cx));
+    assert_eq!(restarted.message(cx), "");
+
+    let again = restarted.restart(cx, &main);
+    drain(cx, 300);
+    assert_eq!(again.message(cx), "");
+    open_checkout(&again, cx, &linked);
+    assert_eq!(again.message(cx), "Linked draft");
+}
+
+// C#: ChangesGitTests.An_edit_during_the_commit_keeps_the_new_draft.
+#[gpui::test]
+fn an_edit_during_the_commit_keeps_the_new_draft(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("draft_race");
+    let repo = sandbox.repository("draft-race", &[("a.txt", "a\n")]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["add", "a.txt"]);
+    let app = Harness::open(cx, &repo);
+    wait_identity(&app, cx);
+    app.type_message(cx, "Submitted");
+    let task = app.actions.update(cx, |actions, cx| actions.commit(cx));
+    let result = Slot::of(task, cx);
+    app.type_message(cx, "Typed while committing");
+    assert!(result.wait(cx));
+    assert_eq!(run(&repo, &["log", "-1", "--format=%s"]).trim(), "Submitted");
+    assert_eq!(app.message(cx), "Typed while committing");
+}
+
+// C#: ChangesGitTests.A_selection_made_while_Git_reads_after_a_write_is_respected.
+#[gpui::test]
+fn a_selection_made_while_git_reads_after_a_write_is_respected(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("respect");
+    let repo = sandbox.repository("respect", &[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        sandbox.write(&repo, name, &format!("{} changed\n", &name[..1]));
+    }
+    let app = Harness::open(cx, &repo);
+    // The refresh that follows the write is still reading when it starts: the user picks c.txt.
+    let picked = Rc::new(Cell::new(false));
+    let _pick = {
+        let (changes, controller, picked) = (app.changes.clone(), app.controller.clone(), picked.clone());
+        cx.update(|cx| {
+            cx.subscribe(&controller, move |_, event: &WorkspaceEvent, cx| {
+                if matches!(event, WorkspaceEvent::RefreshStarted { .. }) && !picked.replace(true) {
+                    let c = changes.read(cx).unstaged().iter().find(|item| item.path == "c.txt").cloned();
+                    changes.update(cx, |changes, cx| changes.select(c.as_ref(), cx));
+                }
+            })
+        })
+    };
+    let a = app.unstaged(cx, "a.txt");
+    assert!(stage(&app, cx, &[a]));
+    assert!(picked.get());
+    app.changes.read_with(cx, |changes, cx| {
+        assert_eq!(changes.selected().map(|item| item.path.as_str()), Some("c.txt"));
+        assert_eq!(changes.comparison().read(cx).request().map(|request| request.path.as_str()), Some("c.txt"));
+    });
+
+    // Without the user's choice the selection moves to the file that took a.txt's place.
+    drop(_pick);
+    let c = app.unstaged(cx, "c.txt");
+    assert!(stage(&app, cx, &[c]));
+    assert_eq!(
+        app.changes.read_with(cx, |changes, _| changes.selected().map(|item| item.path.clone())).as_deref(),
+        Some("b.txt")
+    );
+}
+
+// C#: ChangesGitTests.The_unpushed_strip_leaves_once_the_commit_is_on_the_upstream.
+#[gpui::test]
+fn the_unpushed_strip_leaves_once_the_commit_is_on_the_upstream(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("strip");
+    // A clone of a bare origin with one pushed commit (QA Linux D1).
+    let seed = sandbox.repository("seed", &[("a.txt", "a\n")]);
+    let origin = sandbox.path(&["origin.git"]);
+    run(&sandbox.root, &["clone", "-q", "--bare", seed.to_str().unwrap(), origin.to_str().unwrap()]);
+    let work = sandbox.path(&["work"]);
+    run(&sandbox.root, &["clone", "-q", origin.to_str().unwrap(), work.to_str().unwrap()]);
+    sandbox.write(&work, "a.txt", "a changed\n");
+    let app = Harness::open(cx, &work);
+    assert!(stage_all(&app, cx));
+    wait_identity(&app, cx);
+    app.type_message(cx, "Change a");
+    assert!(commit(&app, cx));
+    app.when_idle(cx);
+    wait_pending(&app, cx, "Change a");
+    assert!(app.composer.read_with(cx, |composer, cx| composer.pending_caption(cx)).starts_with("Not pushed"));
+
+    // Pushed elsewhere (the CLI), then F5: the commit is on the upstream, so the strip leaves.
+    run(&work, &["push", "-q", "origin", "HEAD"]);
+    assert_eq!(run(&work, &["rev-list", "@{upstream}..HEAD"]).trim(), "");
+    app.refresh(cx);
+    assert!(pump(cx, |cx| app.composer.read_with(cx, |composer, _| composer.pending_commit().is_none())));
+    app.composer.read_with(cx, |composer, cx| {
+        assert!(!composer.has_pending_commit());
+        assert_eq!(composer.pending_caption(cx), "");
+    });
+}
+
+// C#: ChangesGitTests.The_undo_dialog_says_whether_the_message_comes_back_or_the_draft_stays.
+#[gpui::test]
+fn the_undo_dialog_says_whether_the_message_comes_back_or_the_draft_stays(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo_draft");
+    let repo = sandbox.repository("undo-draft", &[("a.txt", "a\n")]);
+    sandbox.write(&repo, "a.txt", "a changed\n");
+    run(&repo, &["commit", "-q", "-am", "Change a"]);
+    let app = Harness::open(cx, &repo);
+    wait_pending(&app, cx, "Change a");
+
+    // An empty box: the message goes back to it.
+    let explanation = Rc::new(std::cell::RefCell::new(String::new()));
+    let keep = explanation.clone();
+    assert!(undo_inspecting(&app, cx, move |text| *keep.borrow_mut() = text));
+    assert!(explanation.borrow().ends_with("The message goes back to the commit message box."));
+    assert_eq!(app.message(cx), "Change a");
+
+    // A draft in the box: it stays, and the dialog says the undone message is not restored (PARITY §6).
+    app.type_message(cx, "");
+    run(&repo, &["commit", "-q", "-am", "Change a again"]);
+    app.refresh(cx);
+    wait_pending(&app, cx, "Change a again");
+    app.type_message(cx, "Work in progress");
+    let keep = explanation.clone();
+    assert!(undo_inspecting(&app, cx, move |text| *keep.borrow_mut() = text));
+    let text = explanation.borrow().clone();
+    assert!(
+        text.ends_with("The draft in the commit message box stays; the undone commit's message is not restored."),
+        "{text}"
+    );
+    assert!(!text.contains("goes back"));
+    assert_eq!(app.message(cx), "Work in progress");
+}
+
+fn staged_count(app: &Harness, cx: &mut TestAppContext, count: usize) {
+    assert!(pump(cx, |cx| app.changes.read_with(cx, |changes, _| changes.staged().len() == count)));
+}
+
+// C#: CommitLabelTests.The_button_names_the_branch_and_its_tooltip_and_name_count_the_files.
+#[gpui::test]
+fn the_button_names_the_branch_and_its_tooltip_and_name_count_the_files(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("label");
+    let repo = sandbox.repository(
+        "label",
+        &[(
+            "seed.txt", "seed
+",
+        )],
+    );
+    run(&repo, &["checkout", "--quiet", "-b", "feature/x"]);
+    sandbox.write(
+        &repo, "one.txt", "1
+",
+    );
+    sandbox.write(
+        &repo, "two.txt", "2
+",
+    );
+    run(&repo, &["add", "one.txt", "two.txt"]);
+    let app = Harness::open(cx, &repo);
+    staged_count(&app, cx, 2);
+    app.composer.read_with(cx, |composer, cx| {
+        assert_eq!(composer.commit_text(cx), "Commit to feature/x");
+        assert_eq!(composer.commit_access_prefix(cx), "Co_mmit to");
+        assert_eq!(composer.commit_branch_text(cx), "feature/x");
+        assert_eq!(composer.commit_accessible_name(cx), "Commit 2 files to feature/x");
+        assert_eq!(composer.commit_files_text(cx), "Commit 2 files");
+    });
+
+    let commands = app.shell.read_with(cx, |shell, _| shell.commands().clone());
+    app.type_message(cx, "Add two files");
+    let enabled = |cx: &mut TestAppContext| {
+        commands.read_with(cx, |commands, cx| commands.can_execute(changes_commands::COMMIT, cx))
+    };
+    assert!(pump(cx, |cx| enabled(cx)), "{:?}", app.composer.read_with(cx, |c, cx| c.commit_blocked_reason(cx)));
+    let tooltip = |cx: &mut TestAppContext| {
+        commands.read_with(cx, |commands, _| {
+            commands.get(changes_commands::COMMIT).map(|command| {
+                (command.tooltip().to_string(), command.gesture_text().map(|g| g.to_string()).unwrap_or_default())
+            })
+        })
+    };
+    let (text, gesture) = tooltip(cx).expect("the Commit command");
+    assert_eq!(text, format!("Commit 2 staged files to feature/x ({gesture})"));
+    if cfg!(any(windows, target_os = "linux")) {
+        assert_eq!(text, "Commit 2 staged files to feature/x (Ctrl+Enter)");
+    }
+    // Disabled: the tooltip says why, the rule is unchanged.
+    app.type_message(cx, "");
+    drain(cx, 10);
+    let (text, _) = tooltip(cx).unwrap();
+    assert_eq!(text, "Write a commit message");
+
+    app.composer.update(cx, |composer, cx| composer.set_committing(true, cx));
+    app.composer.read_with(cx, |composer, cx| {
+        assert_eq!(composer.commit_text(cx), "Committing…");
+        assert_eq!(composer.commit_access_prefix(cx), "Co_mmitting…");
+        assert!(!composer.has_commit_branch_text(cx));
+    });
+    app.composer.update(cx, |composer, cx| composer.set_committing(false, cx));
+}
+
+// C#: CommitLabelTests.A_detached_head_and_an_unborn_branch.
+#[gpui::test]
+fn a_detached_head_and_an_unborn_branch(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("label_detached");
+    let repo = sandbox.repository(
+        "detached",
+        &[(
+            "seed.txt", "seed
+",
+        )],
+    );
+    run(&repo, &["checkout", "--quiet", "--detach"]);
+    sandbox.write(
+        &repo, "one.txt", "1
+",
+    );
+    run(&repo, &["add", "one.txt"]);
+    let app = Harness::open(cx, &repo);
+    staged_count(&app, cx, 1);
+    app.composer.read_with(cx, |composer, cx| {
+        assert_eq!(composer.commit_text(cx), "Commit (detached HEAD)");
+        assert_eq!(composer.commit_access_prefix(cx), "Co_mmit (detached HEAD)");
+        assert!(!composer.has_commit_branch_text(cx));
+        assert_eq!(composer.commit_accessible_name(cx), "Commit 1 file (detached HEAD)");
+        assert_eq!(composer.commit_description(cx), "Commit 1 staged file (detached HEAD)");
+    });
+
+    let unborn = sandbox.repository("unborn", &[]);
+    sandbox.write(
+        &unborn,
+        "first.txt",
+        "1
+",
+    );
+    run(&unborn, &["add", "first.txt"]);
+    open_checkout(&app, cx, &unborn);
+    staged_count(&app, cx, 1);
+    app.composer.read_with(cx, |composer, cx| {
+        assert_eq!(composer.commit_text(cx), "Commit to main");
+        assert_eq!(composer.commit_accessible_name(cx), "Commit 1 file to main");
+    });
+}

@@ -102,6 +102,22 @@ fn make_executable(path: &Path) {
 #[cfg(not(unix))]
 fn make_executable(_path: &Path) {}
 
+/// Starts a script the test has just written. Linux refuses to execute a file while any process still has it open for
+/// writing, and a test of another thread that forks at the wrong moment holds a copy of the write handle until its own
+/// exec (`ETXTBSY`, "Text file busy"): that is not what these tests check, so the start is repeated.
+fn start_when_not_busy(command: &mut Command) -> std::process::ExitStatus {
+    let mut attempts = 0;
+    loop {
+        match command.status() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 /// Runs a plan like the desktop launcher: the first step that starts (or, for checks, exits 0) wins.
 fn execute(plan: &LaunchPlan) -> Option<String> {
     for step in &plan.steps {
@@ -110,7 +126,7 @@ fn execute(plan: &LaunchPlan) -> Option<String> {
         if let Some(directory) = &step.working_directory {
             command.current_dir(directory);
         }
-        let status = command.status().unwrap();
+        let status = start_when_not_busy(&mut command);
         if step.mode != LaunchMode::StartAndCheck || status.success() {
             return Some(step.file_name.clone());
         }

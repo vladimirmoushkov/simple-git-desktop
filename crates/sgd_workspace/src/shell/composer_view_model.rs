@@ -10,8 +10,8 @@
 //!   `CommitStateChanged`, the shell re-evaluates the Commit and Undo commands (and the Commit tooltip) on
 //!   `CommitStateChanged`, and the view focuses the message field on `FocusMessageRequested` and opens the picker on
 //!   `IdentityPickerRequested`. Getters that read the workspace take `cx: &App`.
-//! - The cherry-pick banner is a later port: `set_cherry_pick_owns_commit` is its seam (`ShellViewModel.CherryPick.
-//!   OwnsCommit` and `Changed`).
+//! - The cherry-pick banner (`CherryPickBanner`) sets `set_cherry_pick_owns_commit`: the shell forwards the banner's
+//!   `OwnsCommit` whenever it raises `Changed`.
 //! - "Settings.Changed" is the settings entity's `SettingsChanged` event.
 //! - The drafts load on a worker and apply when done, as C#'s `LoadAsync().ContinueWith(OnDraftsLoaded)`.
 
@@ -469,7 +469,7 @@ impl ComposerViewModel {
         self.commit_blocked_reason(cx).is_none()
     }
 
-    /// The cherry-pick banner owns the commit while a cherry-pick without a commit waits (a later port's seam).
+    /// The cherry-pick banner owns the commit while a cherry-pick without a commit waits (the shell forwards the banner's `OwnsCommit`).
     pub fn set_cherry_pick_owns_commit(&mut self, owns: bool, cx: &mut Context<Self>) {
         if self.cherry_pick_owns_commit != owns {
             self.cherry_pick_owns_commit = owns;

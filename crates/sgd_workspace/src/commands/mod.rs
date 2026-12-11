@@ -4,6 +4,7 @@
 
 mod app_command;
 pub mod changes_commands;
+pub mod cherry_pick_commands;
 mod command_registry;
 mod gesture;
 pub mod history_commands;
@@ -24,5 +25,6 @@ pub fn register_all(registry: &mut CommandRegistry) -> anyhow::Result<()> {
     changes_commands::register(registry)?;
     stash_commands::register(registry)?;
     history_commands::register(registry)?;
+    cherry_pick_commands::register(registry)?;
     Ok(())
 }

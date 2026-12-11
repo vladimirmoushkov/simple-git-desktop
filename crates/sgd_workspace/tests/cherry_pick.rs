@@ -1,0 +1,828 @@
+//! Port of `CherryPickGitTests.cs`: cherry-pick through the real shell, its commands and dialogs over real Git on
+//! disposable repositories. History of another branch and its marks, the dialog (order, the left-out commits, -x and its
+//! warning, a merge commit's parent, uncommitted changes), and the banner's flows (conflict then continue, skip, abort,
+//! an empty commit, a state found at start).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use gpui::{AppContext as _, TestAppContext};
+use sgd_workspace::commands::{CommandRegistry, cherry_pick_commands as ids};
+use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel};
+use sgd_workspace::workflow::{
+    CherryPickBanner, CherryPickDialog, CherryPickStepKind, CommitItem, HistoryBranch, WorkspaceView,
+};
+
+use common::{Harness, Sandbox, pump, run};
+
+const LINES: &str = "a\nb\nc\nd\ne\nf\n";
+
+/// main: Initial commit, Base (f.txt), then "Log the sensor that timed out" (log.txt), "Retry sensor reads after a
+/// timeout" (edits f.txt line a) and "Add g.txt". feature (checked out, from Base): "Feature edits line a" (conflicts
+/// with the retry).
+fn repository(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let checkout = sandbox.init(name);
+    sandbox.write(
+        &checkout,
+        "README.md",
+        "# demo
+",
+    );
+    sandbox.commit(&checkout, "Initial commit");
+    sandbox.write(&checkout, "f.txt", LINES);
+    sandbox.commit(&checkout, "Base");
+    run(&checkout, &["branch", "feature"]);
+    sandbox.write(&checkout, "log.txt", "log the sensor\n");
+    sandbox.commit(&checkout, "Log the sensor that timed out");
+    sandbox.write(&checkout, "f.txt", &format!("a retry\n{}", &LINES[2..]));
+    sandbox.commit(&checkout, "Retry sensor reads after a timeout");
+    sandbox.write(&checkout, "g.txt", "g\n");
+    sandbox.commit(&checkout, "Add g.txt");
+    run(&checkout, &["switch", "--quiet", "feature"]);
+    sandbox.write(&checkout, "f.txt", &format!("a feature\n{}", &LINES[2..]));
+    sandbox.commit(&checkout, "Feature edits line a");
+    checkout
+}
+
+fn id(checkout: &Path, revision: &str) -> String {
+    run(checkout, &["rev-parse", revision]).trim().to_string()
+}
+
+fn subjects(checkout: &Path, count: usize) -> Vec<String> {
+    run(checkout, &["log", "--format=%s", &format!("-{count}")]).lines().map(str::to_string).collect()
+}
+
+fn status(checkout: &Path) -> String {
+    run(checkout, &["status", "--porcelain"]).trim().to_string()
+}
+
+fn message_of(checkout: &Path, revision: &str) -> String {
+    run(checkout, &["log", "-1", "--format=%B", revision]).trim_end().to_string()
+}
+
+/// Git run for its exit code (an expected failure).
+fn try_run(checkout: &Path, args: &[&str]) -> bool {
+    let mut command = Command::new(common::git_executable());
+    command.current_dir(checkout).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.status().expect("start git").success()
+}
+
+// ---------------------------------------------------------------------------------------------- helpers
+
+fn registry(h: &Harness, cx: &mut TestAppContext) -> gpui::Entity<CommandRegistry> {
+    h.shell.read_with(cx, |shell, _| shell.commands().clone())
+}
+
+fn execute(h: &Harness, cx: &mut TestAppContext, id: &str) -> bool {
+    let commands = registry(h, cx);
+    let window = cx.add_empty_window();
+    window.update(|window, cx| CommandRegistry::execute(&commands, id, window, cx))
+}
+
+fn command_text(h: &Harness, cx: &mut TestAppContext, id: &str) -> (String, String, bool, bool) {
+    registry(h, cx).read_with(cx, |commands, _| {
+        let command = commands.get(id).unwrap();
+        (command.label().to_string(), command.tooltip().to_string(), command.is_enabled(), command.is_visible())
+    })
+}
+
+fn banner(h: &Harness, cx: &mut TestAppContext) -> gpui::Entity<CherryPickBanner> {
+    h.shell.read_with(cx, |shell, _| shell.cherry_pick().clone())
+}
+
+fn banner_visible(h: &Harness, cx: &mut TestAppContext) -> bool {
+    banner(h, cx).read_with(cx, |banner, _| banner.is_visible())
+}
+
+fn show_history(h: &Harness, cx: &mut TestAppContext) {
+    h.controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::History, cx));
+}
+
+fn branch_named(h: &Harness, cx: &mut TestAppContext, name: &str) -> Option<HistoryBranch> {
+    h.history.read_with(cx, |history, _| history.branches().iter().find(|branch| branch.name == name).cloned())
+}
+
+/// Shows History of `branch` and waits for its rows and, unless `marks` is false, their marks.
+fn show_branch(h: &Harness, cx: &mut TestAppContext, branch: &str, marks: bool) {
+    show_history(h, cx);
+    assert!(
+        pump(cx, |cx| {
+            branch_named(h, cx, branch).is_some() && !h.history.read_with(cx, |history, _| history.is_loading_commits())
+        }),
+        "the branches were not read"
+    );
+    let target = branch_named(h, cx, branch).unwrap();
+    h.history.update(cx, |history, cx| history.select_branch(&target, cx));
+    if marks {
+        wait_marks(h, cx);
+    } else {
+        assert!(pump(cx, |cx| h.history.read_with(cx, |history, _| {
+            !history.is_loading_commits() && history.is_other_branch() && !history.commits().is_empty()
+        })));
+    }
+}
+
+fn wait_marks(h: &Harness, cx: &mut TestAppContext) {
+    assert!(
+        pump(cx, |cx| h.history.read_with(cx, |history, _| {
+            !history.is_loading_commits()
+                && !history.commits().is_empty()
+                && history.commits().iter().all(|row| row.is_missing() || row.is_present())
+        })),
+        "the marks were not read"
+    );
+}
+
+fn row(h: &Harness, cx: &mut TestAppContext, subject: &str) -> std::sync::Arc<CommitItem> {
+    h.history
+        .read_with(cx, |history, _| history.commits().iter().find(|row| row.subject == subject).cloned())
+        .unwrap_or_else(|| panic!("{subject} is not listed"))
+}
+
+/// Clicked in this order: the last one is the primary.
+fn select(h: &Harness, cx: &mut TestAppContext, subjects: &[&str]) {
+    let rows: Vec<_> = subjects.iter().map(|subject| row(h, cx, subject)).collect();
+    let primary = rows.last().cloned();
+    h.history.update(cx, |history, cx| history.set_selection(rows, primary, cx));
+}
+
+fn cherry_pick_reason(h: &Harness, cx: &mut TestAppContext) -> (bool, String) {
+    h.history.read_with(cx, |history, _| (history.cherry_pick().allowed, history.cherry_pick().reason.clone()))
+}
+
+fn wait_notice(h: &Harness, cx: &mut TestAppContext, text: &str) {
+    assert!(
+        pump(cx, |cx| h.notice(cx).as_deref() == Some(text)),
+        "no notice {text:?}; have {:?}, error {:?}",
+        h.notice(cx),
+        h.operations.read_with(cx, |operations, _| operations.error().map(|error| error.summary.to_string()))
+    );
+}
+
+fn wait_idle(h: &Harness, cx: &mut TestAppContext) {
+    assert!(pump(cx, |cx| h.operations.read_with(cx, |operations, _| !operations.is_busy())));
+    common::drain(cx, 20);
+}
+
+fn accept_open(h: &Harness, cx: &mut TestAppContext) {
+    h.accept(cx);
+}
+
+fn cancel_open(h: &Harness, cx: &mut TestAppContext) {
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("a dialog is open");
+    cx.update(|cx| current.cancel(cx));
+}
+
+fn accept_secondary_open(h: &Harness, cx: &mut TestAppContext) {
+    let current: AnyDialog =
+        h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("a dialog is open");
+    cx.update(|cx| current.accept_secondary(cx));
+}
+
+fn open_dialog(h: &Harness, cx: &mut TestAppContext) -> gpui::Entity<CherryPickDialog> {
+    assert!(execute(h, cx, ids::START));
+    h.wait_dialog::<CherryPickDialog>(cx)
+}
+
+fn refresh_and_wait(h: &Harness, cx: &mut TestAppContext) {
+    h.controller.update(cx, |controller, cx| controller.refresh(false, cx));
+    h.when_idle(cx);
+}
+
+// ---------------------------------------------------------------------------------------------- tests
+
+#[gpui::test]
+fn history_of_another_branch_marks_what_the_checkout_lacks_and_an_earlier_copy_counts_as_present(
+    cx: &mut TestAppContext,
+) {
+    let sandbox = Sandbox::new("cp_marks");
+    let checkout = repository(&sandbox, "marks");
+    run(&checkout, &["cherry-pick", &id(&checkout, "main")]);
+    let h = Harness::open(cx, &checkout);
+    show_history(&h, cx);
+    assert!(pump(cx, |cx| h
+        .history
+        .read_with(cx, |history, _| history.branches().len() == 2 && !history.is_loading_commits())));
+    let branches: Vec<_> = h.history.read_with(cx, |history, _| {
+        history.branches().iter().map(|branch| (branch.name.clone(), branch.is_current, branch.caption())).collect()
+    });
+    assert_eq!(branches, [("feature".to_string(), true, "checked out here"), ("main".to_string(), false, "")]);
+    h.history.read_with(cx, |history, _| {
+        assert_eq!(history.shown_branch().unwrap().name, "feature");
+        assert!(!history.is_other_branch());
+        assert_eq!(history.marks_note(), "");
+    });
+    assert_eq!(
+        cherry_pick_reason(&h, cx),
+        (false, "Choose another branch in History of… to cherry-pick its commits".to_string())
+    );
+
+    show_branch(&h, cx, "main", true);
+
+    h.history.read_with(cx, |history, _| {
+        assert_eq!(history.shown_branch().unwrap().name, "main");
+        assert!(history.is_other_branch());
+        assert_eq!(history.other_branch_note(), "not checked out here");
+        assert_eq!(history.marks_note(), "marks commits that feature does not have");
+        let rows: Vec<_> = history.commits().iter().map(|row| (row.subject.to_string(), row.is_missing())).collect();
+        assert_eq!(
+            rows,
+            [
+                ("Add g.txt".to_string(), false),
+                ("Retry sensor reads after a timeout".to_string(), true),
+                ("Log the sensor that timed out".to_string(), true),
+                ("Base".to_string(), false),
+                ("Initial commit".to_string(), false),
+            ]
+        );
+        assert!(history.summary().starts_with("1–5"), "{}", history.summary());
+    });
+    assert!(row(&h, cx, "Add g.txt").is_present());
+    assert!(
+        row(&h, cx, "Log the sensor that timed out").accessible_name().ends_with(", not on the checked-out branch")
+    );
+
+    // Undo and squash need this checkout's own history (and leave the menu); going back clears the marks.
+    h.history.read_with(cx, |history, _| {
+        assert_eq!(history.undo().reason, "Show this checkout's history to undo a commit");
+    });
+    select(&h, cx, &["Retry sensor reads after a timeout", "Log the sensor that timed out"]);
+    assert!(!command_text(&h, cx, sgd_workspace::commands::history_commands::SQUASH_COMMITS).3);
+    select(&h, cx, &["Log the sensor that timed out"]);
+    assert!(!command_text(&h, cx, sgd_workspace::commands::history_commands::UNDO_COMMIT).3);
+    let own = branch_named(&h, cx, "feature").unwrap();
+    h.history.update(cx, |history, cx| history.select_branch(&own, cx));
+    assert!(pump(cx, |cx| h.history.read_with(cx, |history, _| {
+        !history.is_loading_commits() && history.commits()[0].subject == "Add g.txt" && !history.is_other_branch()
+    })));
+    h.history.read_with(cx, |history, _| {
+        assert!(history.commits().iter().all(|row| !(row.is_missing() || row.is_present())));
+    });
+}
+
+#[gpui::test]
+fn the_dialog_applies_oldest_first_with_x_and_leaves_out_what_is_there(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_happy");
+    let checkout = repository(&sandbox, "happy");
+    run(&checkout, &["cherry-pick", &id(&checkout, "main")]);
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    // Clicked newest last, an already present commit among them.
+    select(&h, cx, &["Log the sensor that timed out", "Add g.txt"]);
+    assert!(cherry_pick_reason(&h, cx).0, "{:?}", cherry_pick_reason(&h, cx));
+    assert_eq!(command_text(&h, cx, ids::START).0, "Cherry-pick 1 commit to feature…");
+    select(&h, cx, &["Add g.txt"]);
+    assert_eq!(cherry_pick_reason(&h, cx), (false, "This commit is already on feature".to_string()));
+
+    run(&checkout, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    refresh_and_wait(&h, cx);
+    wait_marks(&h, cx);
+    select(&h, cx, &["Add g.txt", "Log the sensor that timed out"]);
+    assert_eq!(command_text(&h, cx, ids::START).0, "Cherry-pick 2 commits to feature…");
+    let gesture = registry(&h, cx)
+        .read_with(cx, |commands, _| commands.get(ids::START).unwrap().gesture_text().map(|text| text.to_string()));
+    assert_eq!(gesture.unwrap().replace("⇧⌘", "Ctrl+Shift+"), "Ctrl+Shift+C");
+
+    let dialog = open_dialog(&h, cx);
+    let log = id(&checkout, "main~2");
+    let add = id(&checkout, "main");
+    dialog.read_with(cx, |dialog, _| {
+        let state = dialog.dialog();
+        assert_eq!(state.title.as_ref(), "Cherry-pick 2 commits to feature");
+        assert_eq!(state.subtitle.as_deref(), Some("From main · applied oldest first, each as a new commit"));
+        let commits: Vec<_> = dialog
+            .commits
+            .iter()
+            .map(|commit| (commit.number, commit.subject.clone(), commit.short_id.clone()))
+            .collect();
+        assert_eq!(
+            commits,
+            [
+                (1, "Log the sensor that timed out".to_string(), log[..8].to_string()),
+                (2, "Add g.txt".to_string(), add[..8].to_string())
+            ]
+        );
+        assert_eq!(
+            dialog.trace_text(),
+            format!(
+                "Each new commit ends with “(cherry picked from commit {}…)”, so it can be traced back.",
+                &log[..8]
+            )
+        );
+        assert_eq!(dialog.command_line(), format!("git cherry-pick -x {} {}", &log[..8], &add[..8]));
+        assert_eq!(state.primary_text.as_ref(), "Cherry-pick 2 commits");
+        assert_eq!(state.secondary_text, None);
+        assert!(!dialog.options_expanded());
+        assert_eq!(dialog.options_label(), "Options");
+        assert!(!dialog.has_merge());
+        assert_eq!(dialog.already_there_note(), None);
+    });
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-picked 2 commits to feature");
+
+    assert_eq!(subjects(&checkout, 3), ["Add g.txt", "Log the sensor that timed out", "Feature edits line a"]);
+    assert!(message_of(&checkout, "HEAD").ends_with(&format!("(cherry picked from commit {add})")));
+    assert!(!banner_visible(&h, cx));
+    assert_eq!(status(&checkout), "");
+
+    // The notice's quiet Show button selects the new commits in this checkout's history (History of main is shown now).
+    let actions = h.operations.read_with(cx, |operations, _| operations.notice_actions().to_vec());
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        (actions[0].label.to_string(), actions[0].tooltip.as_ref().map(|tip| tip.to_string())),
+        ("Show".to_string(), Some("Select the 2 new commits in History".to_string()))
+    );
+    assert!(h.history.read_with(cx, |history, _| history.is_other_branch()));
+    let operations = h.operations.clone();
+    let window = cx.add_empty_window();
+    window.update(|window, cx| operations.update(cx, |tracker, cx| tracker.run_notice_action("Show", window, cx)));
+    assert_eq!(h.notice(cx), None);
+    assert!(pump(cx, |cx| h.history.read_with(cx, |history, _| {
+        !history.is_other_branch() && history.selection_count() == 2 && !history.is_loading_commits()
+    })));
+    let selected: Vec<String> = h.history.read_with(cx, |history, _| {
+        history.selected_in_list_order().iter().map(|row| row.subject.to_string()).collect()
+    });
+    assert_eq!(selected, ["Add g.txt", "Log the sensor that timed out"]);
+    assert_eq!(h.controller.read_with(cx, |controller, _| controller.view()), WorkspaceView::History);
+}
+
+#[gpui::test]
+fn a_commit_already_there_is_named_in_the_dialog_and_left_out(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_leftout");
+    let checkout = repository(&sandbox, "leftout");
+    run(&checkout, &["cherry-pick", &id(&checkout, "main")]);
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Add g.txt", "Log the sensor that timed out"]);
+
+    let dialog = open_dialog(&h, cx);
+    dialog.read_with(cx, |dialog, _| {
+        let state = dialog.dialog();
+        assert_eq!(state.title.as_ref(), "Cherry-pick 1 commit to feature");
+        assert_eq!(state.subtitle.as_deref(), Some("From main · applied as a new commit"));
+        assert_eq!(
+            dialog.already_there_note().as_deref(),
+            Some("1 selected commit is already on feature and is left out: “Add g.txt”.")
+        );
+        let picked: Vec<_> = dialog.commits.iter().map(|commit| commit.subject.clone()).collect();
+        assert_eq!(picked, ["Log the sensor that timed out"]);
+    });
+    cancel_open(&h, cx);
+    common::drain(cx, 50);
+    assert_eq!(subjects(&checkout, 1)[0], "Add g.txt");
+}
+
+#[gpui::test]
+fn turning_x_off_warns_shows_in_the_collapsed_link_and_is_not_remembered(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_nox");
+    let checkout = repository(&sandbox, "nox");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Log the sensor that timed out"]);
+
+    let dialog = open_dialog(&h, cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.record_origin()));
+    dialog.update(cx, |dialog, cx| {
+        dialog.set_options_expanded(true, cx);
+        dialog.set_record_origin(false, cx);
+    });
+    dialog.read_with(cx, |dialog, _| {
+        assert!(dialog.show_record_warning());
+        assert!(
+            dialog.record_warning().starts_with(
+                "Nothing will link the copies to the originals, so a later merge of main can bring the same change twice"
+            ),
+            "{}",
+            dialog.record_warning()
+        );
+        assert_eq!(dialog.options_label(), "Options");
+        assert_eq!(dialog.trace_text(), "The new commits will not say where they came from.");
+    });
+    dialog.update(cx, |dialog, cx| dialog.set_options_expanded(false, cx));
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.options_label(), "Options (source not recorded)");
+        assert_eq!(dialog.command_line(), format!("git cherry-pick {}", &id(&checkout, "main~2")[..8]));
+    });
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-picked 1 commit to feature");
+    assert_eq!(message_of(&checkout, "HEAD"), "Log the sensor that timed out");
+
+    // The next dialog opens with -x on again.
+    wait_marks(&h, cx);
+    select(&h, cx, &["Add g.txt"]);
+    let next = open_dialog(&h, cx);
+    next.read_with(cx, |dialog, _| {
+        assert!(dialog.record_origin());
+        assert!(!dialog.show_record_warning());
+        assert_eq!(dialog.options_label(), "Options");
+        assert!(dialog.command_line().starts_with("git cherry-pick -x "), "{}", dialog.command_line());
+    });
+    cancel_open(&h, cx);
+}
+
+#[gpui::test]
+fn staging_without_a_commit_says_so_on_the_button_and_stages_the_changes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_nocommit");
+    let checkout = repository(&sandbox, "nocommit");
+    let head = id(&checkout, "HEAD");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Add g.txt", "Log the sensor that timed out"]);
+
+    let dialog = open_dialog(&h, cx);
+    dialog.update(cx, |dialog, cx| dialog.set_no_commit(true, cx));
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.dialog().primary_text.as_ref(), "Stage 2 commits");
+        assert!(dialog.command_line().contains(" --no-commit "), "{}", dialog.command_line());
+    });
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Staged the changes to commit");
+    assert_eq!(id(&checkout, "HEAD"), head);
+    assert_eq!(status(&checkout), "A  g.txt\nA  log.txt");
+    // Nothing new to show in History.
+    assert!(h.operations.read_with(cx, |operations, _| operations.notice_actions().is_empty()));
+    assert!(!banner_visible(&h, cx));
+}
+
+#[gpui::test]
+fn a_conflict_shows_the_banner_and_the_tools_and_continue_finishes_with_the_original_message(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_conflict");
+    let checkout = repository(&sandbox, "conflict");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Add g.txt", "Retry sensor reads after a timeout", "Log the sensor that timed out"]);
+    let retry = id(&checkout, "main~1");
+
+    assert!(execute(&h, cx, ids::START));
+    h.wait_dialog::<CherryPickDialog>(cx);
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick stopped: 1 file has conflicts");
+    let banner = banner(&h, cx);
+    assert!(
+        pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible() && banner.conflicts().len() == 1)),
+        "the banner did not appear"
+    );
+
+    banner.read_with(cx, |banner, _| {
+        assert_eq!(banner.headline(), "Cherry-picking 2 of 3 stopped: 1 file has conflicts");
+        let steps: Vec<_> = banner.steps().iter().map(|step| (step.kind, step.text.clone())).collect();
+        assert_eq!(
+            steps,
+            [
+                (
+                    CherryPickStepKind::Applied,
+                    format!("Log the sensor that timed out · applied as {}", &id(&checkout, "HEAD")[..8])
+                ),
+                (CherryPickStepKind::Stopped, format!("Retry sensor reads after a timeout ({})", &retry[..8])),
+                (CherryPickStepKind::Remaining, "1 more after it".to_string()),
+            ]
+        );
+        assert!(!banner.can_continue());
+        assert_eq!(banner.continue_reason(), "Resolve and stage f.txt first");
+        assert!(!banner.skip_is_default());
+        assert_eq!(
+            banner.message_note().as_deref(),
+            Some(
+                format!(
+                    "Commit message: the original's, ending with “(cherry picked from commit {}…)”. Continue commits it.",
+                    &retry[..8]
+                )
+                .as_str()
+            )
+        );
+    });
+    assert_eq!(h.controller.read_with(cx, |controller, _| controller.view()), WorkspaceView::Changes);
+    let (_, tooltip, enabled, _) = command_text(&h, cx, ids::CONTINUE);
+    assert!(!enabled);
+    assert_eq!(tooltip, "Resolve and stage f.txt first");
+
+    let conflict = h.changes.read_with(cx, |changes, _| {
+        changes.unstaged().iter().find(|file| file.is_conflict()).cloned().expect("a conflicted file")
+    });
+    h.changes.update(cx, |changes, cx| changes.select(Some(&conflict), cx));
+    let ours = command_text(&h, cx, ids::USE_OURS);
+    let theirs = command_text(&h, cx, ids::USE_THEIRS);
+    assert_eq!(
+        (ours.0, theirs.0, theirs.2),
+        ("Use feature's version".to_string(), format!("Use {}'s version", &retry[..8]), true)
+    );
+    assert!(execute(&h, cx, ids::USE_THEIRS));
+    assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.can_continue())));
+    assert_eq!(
+        banner.read_with(cx, |banner, _| banner.headline()),
+        "Cherry-picking 2 of 3 stopped: conflicts resolved"
+    );
+    assert_eq!(status(&checkout), "M  f.txt");
+    wait_notice(&h, cx, "Resolved f.txt");
+    // Continue commits it: the composer steps aside, so a message typed there cannot replace the original's.
+    h.type_message(cx, "My own message");
+    assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.owns_commit())));
+    h.composer.read_with(cx, |composer, cx| {
+        assert!(!composer.can_commit(cx));
+        assert_eq!(
+            composer.commit_blocked_reason(cx).as_deref(),
+            Some("Continue the cherry-pick instead: it commits with the original message")
+        );
+    });
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("f.txt")).unwrap().replace("\r\n", "\n"),
+        format!("a retry\n{}", &LINES[2..])
+    );
+
+    assert!(execute(&h, cx, ids::CONTINUE));
+    wait_notice(&h, cx, "Cherry-picked 3 commits to feature");
+    assert!(pump(cx, |cx| !banner_visible(&h, cx)));
+    assert_eq!(
+        subjects(&checkout, 4),
+        ["Add g.txt", "Retry sensor reads after a timeout", "Log the sensor that timed out", "Feature edits line a"]
+    );
+    assert_eq!(
+        message_of(&checkout, "HEAD~1"),
+        format!("Retry sensor reads after a timeout\n\n(cherry picked from commit {retry})")
+    );
+    // Continue counts every commit the sequence made, so Show selects all three.
+    let actions = h.operations.read_with(cx, |operations, _| operations.notice_actions().to_vec());
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].label.as_ref(), "Show");
+    assert_eq!(actions[0].tooltip.as_ref().unwrap().as_ref(), "Select the 3 new commits in History");
+    assert_eq!(status(&checkout), "");
+    assert!(!banner.read_with(cx, |banner, _| banner.owns_commit()));
+}
+
+#[gpui::test]
+fn skip_leaves_the_stopped_commit_out_and_abort_returns_the_branch_after_confirming(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_skipabort");
+    let checkout = repository(&sandbox, "skipabort");
+    let original = id(&checkout, "HEAD");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    let banner = banner(&h, cx);
+
+    select(&h, cx, &["Retry sensor reads after a timeout", "Add g.txt"]);
+    assert!(execute(&h, cx, ids::START));
+    h.wait_dialog::<CherryPickDialog>(cx);
+    accept_open(&h, cx);
+    assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible() && banner.conflicts().len() == 1)));
+    wait_idle(&h, cx);
+    assert!(execute(&h, cx, ids::SKIP));
+    assert!(pump(cx, |cx| !banner_visible(&h, cx)));
+    wait_notice(&h, cx, "Cherry-picked 1 commit to feature");
+    assert_eq!(subjects(&checkout, 2), ["Add g.txt", "Feature edits line a"]);
+    let tip = h.operations.read_with(cx, |operations, _| operations.notice_actions()[0].tooltip.clone().unwrap());
+    assert_eq!(tip.as_ref(), "Select the new commit in History");
+
+    run(&checkout, &["reset", "--quiet", "--hard", &original]);
+    refresh_and_wait(&h, cx);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Log the sensor that timed out", "Retry sensor reads after a timeout"]);
+    assert!(execute(&h, cx, ids::START));
+    h.wait_dialog::<CherryPickDialog>(cx);
+    accept_open(&h, cx);
+    assert!(pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible() && banner.conflicts().len() == 1)));
+    wait_idle(&h, cx);
+    assert!(execute(&h, cx, ids::ABORT));
+    let confirm = h.wait_dialog::<ConfirmationDialog>(cx);
+    confirm.read_with(cx, |confirm, _| {
+        let state = confirm.dialog();
+        assert_eq!(state.title.as_ref(), "Abort the cherry-pick?");
+        assert_eq!(state.primary_text.as_ref(), "Abort cherry-pick");
+        assert!(state.destructive);
+        assert_eq!(
+            confirm.message.as_ref(),
+            "This returns feature to where it was before the cherry-pick: the 1 commit it applied and any conflict resolution are removed."
+        );
+    });
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-pick aborted · feature is back where it was");
+    assert!(pump(cx, |cx| !banner_visible(&h, cx)));
+    assert_eq!(id(&checkout, "HEAD"), original);
+    assert_eq!(status(&checkout), "");
+}
+
+#[gpui::test]
+fn a_cherry_pick_found_at_start_shows_the_banner_and_an_empty_commit_offers_skip(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_found");
+    let checkout = repository(&sandbox, "found");
+    let log = id(&checkout, "main~2");
+    run(&checkout, &["cherry-pick", &log]);
+    // Started in a terminal: the same change again stops as empty ("The previous cherry-pick is now empty").
+    assert!(!try_run(&checkout, &["cherry-pick", &log, &id(&checkout, "main")]));
+    let h = Harness::open(cx, &checkout);
+    let banner = banner(&h, cx);
+    assert!(
+        pump(cx, |cx| banner.read_with(cx, |banner, _| banner.is_visible())),
+        "the banner did not appear for the state found at start"
+    );
+
+    banner.read_with(cx, |banner, _| {
+        assert_eq!(banner.headline(), "Cherry-picking 1 of 2 stopped: feature already has this change");
+        assert!(banner.is_empty());
+        assert!(banner.skip_is_default());
+        assert!(!banner.can_continue());
+        assert_eq!(
+            banner.explanation().as_deref(),
+            Some("Nothing is left to commit: feature already has this change, so the copy would be empty. Skip it to go on.")
+        );
+        assert_eq!(banner.message_note(), None);
+    });
+    assert_eq!(
+        command_text(&h, cx, ids::CONTINUE).1,
+        "Nothing to commit: feature already has this change. Skip this commit instead"
+    );
+    // History can't start another cherry-pick meanwhile.
+    show_branch(&h, cx, "main", false);
+    select(&h, cx, &["Retry sensor reads after a timeout"]);
+    assert_eq!(cherry_pick_reason(&h, cx).1, "Finish the cherry-pick in progress first");
+
+    assert!(execute(&h, cx, ids::SKIP));
+    assert!(pump(cx, |cx| !banner_visible(&h, cx)));
+    assert_eq!(subjects(&checkout, 2), ["Add g.txt", "Log the sensor that timed out"]);
+}
+
+#[gpui::test]
+fn a_merge_commit_is_picked_against_the_parent_chosen_and_names_the_parents(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_merge");
+    let checkout = repository(&sandbox, "merge");
+    run(&checkout, &["switch", "--quiet", "-c", "side", "main~3"]);
+    sandbox.write(&checkout, "side.txt", "side\n");
+    sandbox.commit(&checkout, "Side work");
+    run(&checkout, &["switch", "--quiet", "main"]);
+    run(&checkout, &["merge", "--quiet", "--no-ff", "-m", "Merge side", "side"]);
+    run(&checkout, &["switch", "--quiet", "feature"]);
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Merge side"]);
+
+    let dialog = open_dialog(&h, cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.has_merge()));
+    assert!(
+        pump(cx, |cx| dialog.read_with(cx, |dialog, _| {
+            dialog.parent_choices().len() == 2 && dialog.parent_choices()[0].label.ends_with("Add g.txt")
+        })),
+        "the parents were not named"
+    );
+    dialog.read_with(cx, |dialog, _| {
+        let labels: Vec<_> = dialog.parent_choices().iter().map(|choice| choice.label.clone()).collect();
+        assert_eq!(labels, ["Parent 1 (mainline) · Add g.txt", "Parent 2 · Side work"]);
+        assert_eq!(dialog.selected_parent().unwrap().number, 1);
+        assert!(dialog.command_line().contains(" -x -m 1 "), "{}", dialog.command_line());
+    });
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-picked 1 commit to feature");
+    assert_eq!(subjects(&checkout, 1)[0], "Merge side");
+    assert!(checkout.join("side.txt").exists());
+    assert_eq!(run(&checkout, &["log", "-1", "--format=%P"]).trim().split(' ').count(), 1);
+}
+
+#[gpui::test]
+fn uncommitted_changes_are_stashed_first_or_kept_and_staged_ones_must_be_stashed(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_dirty");
+    let checkout = repository(&sandbox, "dirty");
+    sandbox.write(&checkout, "README.md", "# work in progress\n");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Log the sensor that timed out"]);
+
+    let dialog = open_dialog(&h, cx);
+    dialog.read_with(cx, |dialog, _| {
+        let state = dialog.dialog();
+        assert_eq!(state.primary_text.as_ref(), "Stash and cherry-pick 1 commit");
+        assert_eq!(state.secondary_text.as_deref(), Some("Keep changes"));
+        assert_eq!(
+            dialog.changes_note().as_deref(),
+            Some("1 changed file uncommitted on feature. Stash it so the cherry-pick starts clean, or keep it if the commits don't touch it.")
+        );
+    });
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-picked 1 commit to feature · changes stashed");
+    assert_eq!(subjects(&checkout, 1)[0], "Log the sensor that timed out");
+    assert_eq!(status(&checkout), "");
+    assert_eq!(
+        run(&checkout, &["stash", "list"]).trim(),
+        "stash@{0}: On feature: Before cherry-picking 1 commit from main"
+    );
+
+    // Kept: a change the commit doesn't touch stays where it is.
+    sandbox.write(&checkout, "README.md", "# more work\n");
+    refresh_and_wait(&h, cx);
+    wait_marks(&h, cx);
+    select(&h, cx, &["Add g.txt"]);
+    let dialog = open_dialog(&h, cx);
+    accept_secondary_open(&h, cx);
+    assert!(!dialog.read_with(cx, |dialog, _| dialog.stash_first()));
+    wait_notice(&h, cx, "Cherry-picked 1 commit to feature");
+    assert_eq!(subjects(&checkout, 1)[0], "Add g.txt");
+    assert_eq!(status(&checkout), "M README.md");
+
+    // Staged changes: Git refuses over them, so there is no "Keep changes".
+    run(&checkout, &["add", "README.md"]);
+    refresh_and_wait(&h, cx);
+    wait_marks(&h, cx);
+    select(&h, cx, &["Retry sensor reads after a timeout"]);
+    let dialog = open_dialog(&h, cx);
+    dialog.read_with(cx, |dialog, _| {
+        assert!(!dialog.can_keep_changes());
+        assert_eq!(dialog.dialog().secondary_text, None);
+        assert_eq!(
+            dialog.changes_note().as_deref(),
+            Some("1 changed file uncommitted on feature, staged. Git cherry-picks only over a clean index, so it is stashed first.")
+        );
+    });
+    dialog.update(cx, |dialog, cx| dialog.set_no_commit(true, cx));
+    dialog.read_with(cx, |dialog, _| {
+        assert!(dialog.can_keep_changes());
+        assert_eq!(dialog.dialog().secondary_text.as_deref(), Some("Keep changes"));
+    });
+    cancel_open(&h, cx);
+}
+
+#[gpui::test]
+fn an_untracked_file_in_the_way_offers_the_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_untracked");
+    let checkout = repository(&sandbox, "untracked");
+    let h = Harness::open(cx, &checkout);
+    show_branch(&h, cx, "main", true);
+    select(&h, cx, &["Add g.txt"]);
+    // Created after the dialog read the status: Git finds it in the way.
+    let dialog = open_dialog(&h, cx);
+    let _ = dialog;
+    sandbox.write(&checkout, "g.txt", "mine\n");
+    accept_open(&h, cx);
+    let offer = h.wait_dialog::<ConfirmationDialog>(cx);
+    offer.read_with(cx, |offer, _| {
+        assert_eq!(offer.dialog().title.as_ref(), "Git did not cherry-pick to feature");
+        assert_eq!(offer.target.as_deref(), Some("g.txt"));
+        assert_eq!(offer.dialog().primary_text.as_ref(), "Stash and cherry-pick");
+    });
+    accept_open(&h, cx);
+    wait_notice(&h, cx, "Cherry-picked 1 commit to feature · changes stashed");
+    assert_eq!(subjects(&checkout, 1)[0], "Add g.txt");
+    assert_eq!(std::fs::read_to_string(checkout.join("g.txt")).unwrap().replace("\r\n", "\n"), "g\n");
+    assert_eq!(
+        run(&checkout, &["stash", "list"]).trim(),
+        "stash@{0}: On feature: Before cherry-picking 1 commit from main"
+    );
+    assert!(!banner_visible(&h, cx));
+}
+
+#[gpui::test]
+fn the_start_command_is_off_in_this_checkouts_own_history_and_says_why(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cp_own");
+    let checkout = repository(&sandbox, "own");
+    let h = Harness::open(cx, &checkout);
+    h.enter_history(cx);
+    assert!(pump(cx, |cx| !h.history.read_with(cx, |history, _| history.branches().is_empty())));
+    let (_, tooltip, enabled, visible) = command_text(&h, cx, ids::START);
+    assert!(!enabled && !visible);
+    assert_eq!(tooltip, "Choose another branch in History of… to cherry-pick its commits");
+    assert!(!execute(&h, cx, ids::START));
+    // The banner's commands are off, with their reasons, while nothing is in progress.
+    for command in [ids::CONTINUE, ids::SKIP, ids::ABORT] {
+        assert!(!command_text(&h, cx, command).2, "{command}");
+    }
+    assert_eq!(command_text(&h, cx, ids::SKIP).1, "No cherry-pick is in progress");
+    assert_eq!(command_text(&h, cx, ids::USE_OURS).1, "Select a file with a conflict");
+    assert_eq!(command_text(&h, cx, ids::USE_OURS).0, "Use this checkout's version");
+}
+
+// C#: CherryPickGitTests.Parent_two_with_ordinary_commits_is_refused_in_the_dialog.
+#[gpui::test]
+fn parent_two_with_ordinary_commits_is_refused_in_the_dialog(cx: &mut TestAppContext) {
+    use sgd_core::Commit;
+    use sgd_workspace::workflow::CherryPickPlan;
+    let make = |id: char, parents: &[char], subject: &str| Commit {
+        id: id.to_string().repeat(40),
+        parents: parents.iter().map(|parent| parent.to_string().repeat(40)).collect(),
+        author: "Sam Lee".into(),
+        date: "2026-01-05T09:00:00+00:00".into(),
+        subject: subject.into(),
+    };
+    let merge = make('a', &['b', 'c'], "Merge side");
+    let plain = make('d', &['b'], "Plain");
+    let plan = CherryPickPlan {
+        oldest_first: vec![plain, merge],
+        already_there: Vec::new(),
+        source: "main".into(),
+        target: "feature".into(),
+        expected_head: "e".repeat(40),
+    };
+    let dialog = cx.new(|_| CherryPickDialog::new(plan, 0, false));
+    assert!(dialog.read_with(cx, |dialog, cx| dialog.can_accept(cx)));
+    dialog.update(cx, |dialog, cx| dialog.set_selected_parent(2, cx));
+    dialog.read_with(cx, |dialog, cx| {
+        assert!(!dialog.can_accept(cx));
+        assert_eq!(
+            dialog.parent_problem().as_deref(),
+            Some("Parent 2 applies to every commit, and not every selected commit has one. Cherry-pick the merge commit on its own.")
+        );
+        assert_eq!(dialog.command_line(), "git cherry-pick -x -m 2 dddddddd aaaaaaaa");
+    });
+}

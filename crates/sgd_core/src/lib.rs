@@ -69,7 +69,7 @@ pub use stash::STASH_LIST_CHANGED;
 pub use submodule_details::parse_declarations;
 pub use submodules::{SUBMODULE_STATUS_ARGUMENTS, submodule_path};
 pub use sync_commits::SYNC_COMMIT_LIMIT;
-pub use transport::{AuthenticationProfiles, GitAuthentication, GitAuthenticationKind};
+pub use transport::{AuthenticationProfiles, GitAuthentication, GitAuthenticationKind, url_scheme_and_host};
 pub use unpushed::UNPUSHED_COMMIT_LIMIT;
 
 use anyhow::Result;

@@ -1,9 +1,10 @@
 //! Git's version, the configured identity, remotes' configuration and the History search arguments. Port of
 //! `GitRepository.Settings.cs`.
 //!
-//! `CheckRemoteAsync` (`git ls-remote`) belongs to the transport module.
+//! `check_remote` (C#: `CheckRemoteAsync`, `git ls-remote`) is here too: it runs through the transport runner.
 
 use crate::Git;
+use crate::cancel::Cancel;
 use crate::model::*;
 use crate::process::git_error;
 use anyhow::Result;
@@ -122,6 +123,22 @@ impl Git {
         let url = remote_url_with_account(&remote.url, &remote.account)?;
         let args = ["remote", if add { "add" } else { "set-url" }, "--", &remote.name, &url];
         self.mutate(location, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false, false, None)
+    }
+
+    /// Asks the remote for its HEAD (`git ls-remote -- <name> HEAD`) with the remote's authentication: the connection
+    /// check of Repository settings. Read-only; credential prompts are allowed (the caller's `cancel` stops them).
+    /// C#: `CheckRemoteAsync`.
+    pub fn check_remote(
+        &self,
+        location: &RepositoryLocation,
+        name: &str,
+        cancel: &Cancel,
+        authentication: Option<&crate::GitAuthentication>,
+    ) -> Result<()> {
+        let args: Vec<String> = ["ls-remote", "--", name, "HEAD"].map(String::from).into();
+        let result =
+            self.run_transport(location.command_directory(), &args, Some(cancel), authentication, true, false, None)?;
+        result.ensure_success(&[])
     }
 
     /// The `git log` selection of the History search: the tip alone, a commit ID, or the terms as `--grep`

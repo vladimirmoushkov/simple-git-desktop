@@ -134,3 +134,31 @@ fn an_authentication_profile_that_cannot_work_is_refused_before_git_runs() {
     assert_eq!(error.to_string(), "Choose an installed SSH client program.");
     assert!(!is_cancelled(&error));
 }
+
+#[test]
+fn check_remote_reaches_a_remote_and_reports_one_that_is_missing() {
+    let sandbox = Sandbox::new("check_remote_reaches_a_remote_and_reports_one_that_is_missing");
+    let (_remote, local) = setup(&sandbox);
+    let git = common::git();
+    let location = git.open(&local).unwrap();
+    git.check_remote(&location, "origin", &Cancel::new(), None).unwrap();
+
+    let error = git.check_remote(&location, "nowhere", &Cancel::new(), None).unwrap_err();
+    assert!(!error.to_string().is_empty());
+
+    // A remote whose folder is gone fails with Git's message, not silently.
+    common::run(&local, &["remote", "add", "gone", sandbox.path(&["not-there.git"]).to_str().unwrap()]);
+    assert!(git.check_remote(&location, "gone", &Cancel::new(), None).is_err());
+}
+
+#[test]
+fn check_remote_stops_when_cancelled_first() {
+    let sandbox = Sandbox::new("check_remote_stops_when_cancelled_first");
+    let (_remote, local) = setup(&sandbox);
+    let git = common::git();
+    let location = git.open(&local).unwrap();
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let error = git.check_remote(&location, "origin", &cancel, None).unwrap_err();
+    assert!(is_cancelled(&error));
+}

@@ -207,6 +207,13 @@ pub(crate) fn try_get_https_url(text: &str) -> bool {
     Url::parse(text).is_some_and(|url| url.scheme == "https")
 }
 
+/// The scheme and host (both lower case) of an absolute `scheme://host/...` URL, as .NET's `Uri.TryCreate` reads it
+/// for the schemes the transport code looks at; the host is empty for a scheme without one (`ssh:///x`). The
+/// workspace's `RemoteUrls` uses it (C#: `Uri.TryCreate(url, UriKind.Absolute, ...)` and `.Scheme`, `.Host`).
+pub fn url_scheme_and_host(text: &str) -> Option<(String, String)> {
+    Url::parse(text).map(|url| (url.scheme, url.host))
+}
+
 /// C#: `IsSshUrl`.
 fn is_ssh_url(url: &str) -> bool {
     if let Some(uri) = Url::parse(url)

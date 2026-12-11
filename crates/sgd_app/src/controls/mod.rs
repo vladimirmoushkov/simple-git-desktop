@@ -10,6 +10,7 @@ pub mod combo_text;
 pub mod dropdown;
 pub mod field;
 pub mod list_box;
+pub mod menu;
 pub mod text_area;
 pub mod widgets;
 
@@ -20,6 +21,7 @@ pub use combo_text::{ComboText, ComboTextEvent};
 pub use dropdown::{DropItem, Dropdown, DropdownEvent};
 pub use field::{field_label, hint_line, live_hint_line, scroll_thumb, text_field};
 pub use list_box::ListBox;
+pub use menu::{CommandMenu, MenuEntry, MenuEvent};
 pub use text_area::{TextArea, TextAreaEvent};
 pub use widgets::{Segment, detection_panel, group_heading, segments, spinner, status_strip};
 
@@ -30,5 +32,6 @@ pub fn bind_keys(cx: &mut gpui::App) {
     combo_text::bind_keys(cx);
     dropdown::bind_keys(cx);
     list_box::bind_keys(cx);
+    menu::bind_keys(cx);
     text_area::bind_keys(cx);
 }

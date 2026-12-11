@@ -278,6 +278,7 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - After a release is published, check the **Release smoke test** run (see "Continuous integration").
 - Do not run `packaging/build.ps1` (20-40 minutes, needs Docker) or the MSI install test in
   `packaging/windows/INSTALLER.md` (it installs into the current user's profile) unless the machine's owner asks.
+- **Licences:** every package carries `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md` and the font licences in its `licenses` folder, and the Rust edition's also `THIRD-PARTY-LICENSES.txt` (generated, committed, `python tools/gpui/licences.py check` in CI; see `docs/RUST.md`, "Licences"). A change to `Cargo.lock` regenerates it. A new dependency with a license the audit rejects is not added.
 - Release packages need a clean tree with LF line endings. On Windows, `* text=auto` checks text out with CRLF, so set
   `git config core.eol lf` and check the files out again first.
 - The version is `<Version>` in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj`.

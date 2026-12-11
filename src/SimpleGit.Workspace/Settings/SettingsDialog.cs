@@ -150,6 +150,18 @@ public sealed class SettingsDialog : DialogViewModel
     /// <summary>"Simple Git Desktop 0.34.0" in the About group.</summary>
     public string AboutText { get; }
 
+    /// <summary>
+    /// The legal notices in the About group (GPL-3.0 section 5(d)): the copyright, that the program is free software under
+    /// the GPL version 3 or later without a warranty, and where to read the license and the notices of the included software.
+    /// The Rust edition shows the same text (<c>SettingsDialog::LICENCE_TEXT</c>).
+    /// </summary>
+    public const string CopyrightText = "Copyright \u00a9 2026 Vladimir Moushkov";
+
+    public const string LicenseText = "Free software under the GNU General Public License, version 3 or later. This program comes with no warranty.";
+
+    public static readonly string LicenseWhereText =
+        $"The license text and the notices of the included software are in the licenses folder of the installation, and at github.com/{UpdateCheck.ProjectSlug}.";
+
     /// <summary>The edition beside it: "Windows MSI or zip", "Microsoft Store package", "macOS", "Linux".</summary>
     public string EditionText { get; }
 

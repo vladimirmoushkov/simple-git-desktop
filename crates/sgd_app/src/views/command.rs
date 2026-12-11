@@ -16,6 +16,7 @@
 use gpui::{App, ClickEvent, Entity, SharedString, StatefulInteractiveElement, Window};
 use sgd_workspace::commands::CommandRegistry;
 
+use crate::controls::a11y::A11y;
 use crate::kit::tip;
 
 /// A command as a control shows it.
@@ -33,6 +34,20 @@ pub struct CommandView {
     /// The command can execute now.
     pub enabled: bool,
     pub visible: bool,
+}
+
+impl CommandView {
+    /// What a screen reader gets from a button bound to this command, as C#'s `CommandBinder` sets it: the label as
+    /// the name, the description as the help text, the gesture as the shortcut, unavailable while it cannot run.
+    /// Chain it after `bind_command` (`.a11y(command.a11y())`); a control that says more passes its own name through
+    /// `A11y::button(..)` instead.
+    pub fn a11y(&self) -> A11y {
+        let mut spec = A11y::button(self.label.clone()).help(self.description.clone());
+        if let Some(gesture) = &self.gesture {
+            spec = spec.shortcut(gesture.clone());
+        }
+        spec.disabled(!self.enabled)
+    }
 }
 
 /// The window's command registry, if one is set.

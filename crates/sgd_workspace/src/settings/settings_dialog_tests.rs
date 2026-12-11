@@ -367,15 +367,24 @@ async fn settings_has_check_for_updates_on_by_default_and_save_keeps_the_choice(
     assert!(!host.current_settings(cx).check_for_updates);
 }
 
-/// The one intended difference from the C# About group: the app is GPL-3.0-or-later.
+/// The legal notices (GPL-3.0 section 5(d)) are in the About group of every edition, and say the same as the C# app's.
 #[gpui::test]
-async fn the_about_group_names_the_licence_in_every_edition(cx: &mut TestAppContext) {
+async fn the_about_group_carries_the_legal_notices_in_every_edition(cx: &mut TestAppContext) {
     for packaged in [false, true] {
         let host = TestHost::with(|_| {}, packaged, cx);
         no_tools(&host);
         let (dialog, _shown) = open_settings(&host, cx);
         dialog.read_with(cx, |dialog, _| {
-            assert_eq!(dialog.licence_text(), "Licence: GNU General Public License, version 3 or later");
+            let lines: Vec<&str> = dialog.licence_text().split('\n').collect();
+            assert_eq!(
+                lines,
+                [SettingsDialog::COPYRIGHT_TEXT, SettingsDialog::LICENSE_TEXT, SettingsDialog::LICENSE_WHERE_TEXT]
+            );
+            assert_eq!(lines[0], "Copyright \u{a9} 2026 Vladimir Moushkov");
+            assert!(lines[1].contains("GNU General Public License, version 3 or later"));
+            assert!(lines[1].contains("no warranty"));
+            assert!(lines[2].contains("licenses folder"));
+            assert!(lines[2].contains(&format!("github.com/{}", crate::settings::UpdateCheck::PROJECT_SLUG)));
             assert!(dialog.about_text().starts_with("Simple Git Desktop "));
         });
         cx.update(|cx| dialog.cancel(cx));

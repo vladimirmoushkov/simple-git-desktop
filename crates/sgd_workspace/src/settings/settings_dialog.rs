@@ -257,9 +257,21 @@ impl SettingsDialog {
         &self.about_text
     }
 
-    /// The licence line in the About group. Plain text, like the rest of the group (C#'s About group has no links).
-    /// The only deliberate difference from the C# group: the app is GPL-3.0-or-later now.
-    pub const LICENCE_TEXT: &'static str = "Licence: GNU General Public License, version 3 or later";
+    /// The legal notices in the About group (GPL-3.0 section 5(d), "Appropriate Legal Notices"): the copyright, that the
+    /// program is free software under the GPL version 3 or later and has no warranty, and where to read the license and
+    /// the notices of the included software. Plain text, like the rest of the group, and word for word the text of the
+    /// C# app's About group (`SettingsDialog.CopyrightText`, `LicenseText`, `LicenseWhereText`).
+    pub const COPYRIGHT_TEXT: &'static str = "Copyright \u{a9} 2026 Vladimir Moushkov";
+    pub const LICENSE_TEXT: &'static str =
+        "Free software under the GNU General Public License, version 3 or later. This program comes with no warranty.";
+    pub const LICENSE_WHERE_TEXT: &'static str = "The license text and the notices of the included software are in the \
+         licenses folder of the installation, and at github.com/vladimirmoushkov/simple-git-desktop.";
+
+    /// The three lines above, one per line, as the view draws them (checked equal by a test).
+    pub const LICENCE_TEXT: &'static str = "Copyright \u{a9} 2026 Vladimir Moushkov\n\
+         Free software under the GNU General Public License, version 3 or later. This program comes with no warranty.\n\
+         The license text and the notices of the included software are in the licenses folder of the installation, \
+         and at github.com/vladimirmoushkov/simple-git-desktop.";
 
     pub fn licence_text(&self) -> &'static str {
         Self::LICENCE_TEXT

@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
+using Avalonia.Media;
 using Avalonia.VisualTree;
 using SimpleGit.Workspace.Commands;
 using SimpleGit.Workspace.Platform;
@@ -43,6 +44,17 @@ internal static class UpdatesCheck
         var about = Find<TextBlock>(layer, "AboutText");
         check($"Settings names the version in its About group (“{about?.Text}”)",
             about?.Text is { } version && version.StartsWith("Simple Git Desktop ", StringComparison.Ordinal) && !version.Contains("unknown", StringComparison.Ordinal));
+        // GPL-3.0 section 5(d): the About group shows the copyright, the license and no warranty, and where the license is.
+        TextBlock?[] legal = [Find<TextBlock>(layer, "CopyrightText"), Find<TextBlock>(layer, "LicenseText"), Find<TextBlock>(layer, "LicenseWhereText")];
+        var aboutGroup = Find<StackPanel>(layer, "AboutGroup");
+        check($"the About group shows the legal notices (“{legal[0]?.Text}” / “{legal[1]?.Text}” / “{legal[2]?.Text}”)",
+            legal[0]?.Text == SettingsDialog.CopyrightText && legal[1]?.Text == SettingsDialog.LicenseText && legal[2]?.Text == SettingsDialog.LicenseWhereText &&
+            legal[0]!.Text!.Contains("Copyright", StringComparison.Ordinal) && legal[1]!.Text!.Contains("General Public License, version 3 or later", StringComparison.Ordinal) &&
+            legal[1]!.Text!.Contains("no warranty", StringComparison.Ordinal) && legal[2]!.Text!.Contains("licenses folder", StringComparison.Ordinal) &&
+            legal[2]!.Text!.Contains(UpdateCheck.ProjectSlug, StringComparison.Ordinal));
+        check("the legal notices are drawn whole: visible, wrapped inside the group, none cut off",
+            aboutGroup != null && legal.All(text => text is { IsEffectivelyVisible: true, TextWrapping: TextWrapping.Wrap } && text.TextTrimming == TextTrimming.None &&
+                text.Bounds.Height >= 10 && text.Bounds.Width > 40 && text.Bounds.Width <= aboutGroup.Bounds.Width + 0.5));
         check("Copy diagnostics is there, named, with its tooltip and access key Alt+C", copy is { IsEffectivelyEnabled: true, IsEffectivelyVisible: true } &&
             AutomationProperties.GetName(copy) == "Copy diagnostics" && ToolTip.GetTip(copy) is string { Length: > 0 } &&
             AccessibilityProbe.AccessKeyOf(copy) == "Alt+C");

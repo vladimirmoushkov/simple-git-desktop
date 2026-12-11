@@ -5,6 +5,8 @@
 ### Changed
 
 - **Licence: GNU General Public License, version 3 or later** (GPL-3.0-or-later), the licence of the Zed components the next version is built on. Versions 0.34.3 and earlier stay available under the Apache License 2.0.
+- **Settings' About group shows the legal notices**: the copyright, that the program is free software under the GPL version 3 or later without a warranty, and that the license and the notices of the included software are in the installation's `licenses` folder and on the project page.
+- **Every package carries the license texts**: `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md` and the licenses of the Inter and JetBrains Mono fonts (the Inter license text was missing), and in the Rust edition the generated list of every crate with its license (`THIRD-PARTY-LICENSES.txt`).
 
 ## 0.34.3 — 2026-12-09
 

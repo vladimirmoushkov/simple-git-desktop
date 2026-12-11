@@ -213,9 +213,11 @@ them. Settings stay in `SimpleGitDesktop` (the Rust app reads the same file), so
 What the .NET app keeps beside its executable and the Rust app does not need: the runtime (`SimpleGit.Desktop.dll`,
 `*.so`, `*.dylib`, `*.json`; 238 files on Windows), `Shots/New-ChangesFixture.ps1` (test only, not packaged), the native
 libraries of SkiaSharp, HarfBuzz and libgit2. The Rust executable embeds its fonts and icons (`assets.rs`) and links
-libgit2 statically, so a Rust package holds **one executable plus `licenses/`**: `LICENSE`, `NOTICE`,
-`THIRD-PARTY-NOTICES.md`, `JetBrainsMono-OFL.txt` and `THIRD-PARTY-RUST.md`, the crate inventory that
-`packaging/rust/Get-CrateLicenses.ps1` writes from `cargo metadata` for the target system.
+libgit2 statically, so a Rust package holds **one executable plus `licenses/`**, staged by
+`python tools/gpui/licences.py stage <folder>` (Python 3 and the repository, no Cargo): `LICENSE`, `NOTICE`,
+`THIRD-PARTY-NOTICES.md`, `THIRD-PARTY-LICENSES.txt` (every crate with its licence text, about 1 MB), `Inter-OFL.txt`,
+`JetBrainsMono-OFL.txt` and `Lucide-LICENSE.txt`. The Debian `copyright` file inlines the small texts and names
+`THIRD-PARTY-LICENSES.txt` with its installed path instead of copying it.
 
 ### The executable as a product
 
@@ -312,9 +314,6 @@ first Rust release is tagged.
 
 - **Signing.** None of the Rust packages is signed, as for .NET: SignPath declined for now and there is no Apple
   notarisation (AGENTS.md, "Releases"). Only the Store's MSIX is signed, by Microsoft.
-- **Third-party notices.** `THIRD-PARTY-RUST.md` lists crates, versions, licence expressions and sources, not the
-  licence texts. Inter's OFL text is not in the repository (`crates/sgd_app/assets/fonts` has JetBrains Mono's), and
-  libgit2's licence (`libgit2-sys` ships it) is not copied into `licenses/`.
 - **Store.** A Store submission needs a version above the last submitted one (each needs a higher version); the
   MSIX of a Rust build is made the same way and has not been installed (the install test needs the owner's OK).
 
@@ -330,7 +329,7 @@ From commit `875d219` on Windows 11 (build 26300), rustc 1.100.0, `pwsh packagin
 | `SimpleGitDesktop-0.34.3-win-x64.msix` | 14.2 MB | 47 (7 and 40 Store files) | `dd4c28c3fd592e4a21b5f021e02a0238d25c8eeb10b4c6cbe029fa893a496546` |
 
 (The .NET 0.34.1 files: zip 68.4 MB, MSI 55.2 MB, MSIX 70.9 MB, 238 files each.) The executable is 48.2 MB; the zip's
-seven files are `SimpleGitDesktop.exe`, `README.txt` and five licence files. The checks that passed:
+seven files were `SimpleGitDesktop.exe`, `README.txt` and five licence files; with the staged licences there are ten (the licence folder holds seven). The checks that passed:
 
 - the MSI's ICE validation (the same two accepted warnings as before) and its administrative unpack (`msiexec /a`,
   nothing installed) holding exactly the zip's files, byte for byte; the MSIX's `makeappx pack` validation, unpack and

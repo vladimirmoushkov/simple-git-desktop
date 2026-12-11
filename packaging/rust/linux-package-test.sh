@@ -52,7 +52,7 @@ case "$format" in
   *) licence=/usr/share/licenses/simple-git-desktop/LICENSE ;;
 esac
 [ -s "$licence" ] && pass "licence $licence" || fail "$licence is missing"
-[ -s /opt/simple-git-desktop/app/licenses/THIRD-PARTY-RUST.md ] && pass "third-party list THIRD-PARTY-RUST.md" || fail "THIRD-PARTY-RUST.md is missing"
+for f in THIRD-PARTY-LICENSES.txt Inter-OFL.txt JetBrainsMono-OFL.txt Lucide-LICENSE.txt; do [ -s "/opt/simple-git-desktop/app/licenses/$f" ] || fail "app/licenses/$f is missing"; done
 grep -q '^StartupWMClass=simple-git-desktop$' "$desktop" && pass "StartupWMClass matches the app id (simple-git-desktop)" || fail "StartupWMClass is not simple-git-desktop"
 grep -q '^Icon=simple-git-desktop$' "$desktop" && grep -q '^Exec=simple-git-desktop ' "$desktop" && pass "menu entry names the command and the icon" || fail "menu entry Exec or Icon"
 

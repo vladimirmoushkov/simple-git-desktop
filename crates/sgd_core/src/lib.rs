@@ -663,6 +663,25 @@ impl Git {
         Ok(parse_patch(&split_patch_lines(&result.output, 1024 * 1024)))
     }
 
+    /// Writes the full patch of `request` (Git's own output, no limits) to `destination` while Git runs. Untracked
+    /// files compare with `/dev/null`, where Git's exit code 1 means "different". Cancelling stops Git. C#:
+    /// `ExportDiffAsync`.
+    pub fn export_diff(
+        &self,
+        request: &DiffRequest,
+        destination: &mut dyn std::io::Write,
+        cancel: Option<&Cancel>,
+    ) -> Result<()> {
+        let args = patch_arguments(request)?;
+        self.process().copy_output(
+            &request.directory,
+            &args,
+            destination,
+            request.kind == DiffKind::Untracked,
+            cancel,
+        )
+    }
+
     /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity). None when
     /// neither is set. C#: `ReadConfiguredAuthorAsync`.
     pub fn identity(&self, location: &RepositoryLocation) -> Result<Option<Identity>> {

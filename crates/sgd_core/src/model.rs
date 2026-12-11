@@ -69,11 +69,7 @@ impl Change {
     /// The unstaged side is something `git add` records: anything but a submodule whose only change is inside its own
     /// checkout (modified or untracked files there are committed in the submodule, not staged here). C#: `CanStage`.
     pub fn can_stage(&self) -> bool {
-        self.is_untracked
-            || self.is_unmerged
-            || !self.is_submodule
-            || self.worktree_code != 'M'
-            || self.commit_moved
+        self.is_untracked || self.is_unmerged || !self.is_submodule || self.worktree_code != 'M' || self.commit_moved
     }
 
     pub fn is_staged(&self) -> bool {

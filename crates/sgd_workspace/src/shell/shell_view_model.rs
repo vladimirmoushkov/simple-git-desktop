@@ -35,7 +35,8 @@ use crate::operations::OperationTracker;
 use crate::platform::{FilePicker, FileWatcher, GitDiscovery, OsFamily};
 use crate::settings::SettingsStore;
 use crate::workflow::{
-    ChangesActions, ChangesWorkflow, HistoryWorkflow, StartupRead, StashActions, WorkspaceController, WorkspaceView,
+    ChangesActions, ChangesWorkflow, HistoryWorkflow, StartupRead, StashActions, SubmoduleActions, WorkspaceController,
+    WorkspaceView,
 };
 
 /// The Changes tab's tooltip in a bare repository.
@@ -65,6 +66,7 @@ pub struct ShellViewModel {
     composer: Entity<ComposerViewModel>,
     changes_actions: Entity<ChangesActions>,
     stash_actions: Entity<StashActions>,
+    submodule_actions: Entity<SubmoduleActions>,
     starting: bool,
     activation_refresh: Option<Task<()>>,
     was_deactivated: bool,
@@ -109,6 +111,11 @@ impl ShellViewModel {
                 (workspace.clone(), operations.clone(), commands.clone(), dialogs.clone());
             cx.new(|cx| StashActions::new(workspace, operations, commands, dialogs, cx))
         };
+        let submodule_actions = {
+            let (workspace, operations, changes_actions, commands, dialogs) =
+                (workspace.clone(), operations.clone(), changes_actions.clone(), commands.clone(), dialogs.clone());
+            cx.new(|cx| SubmoduleActions::new(workspace, operations, changes_actions, commands, dialogs, cx))
+        };
         let subscriptions = vec![
             cx.observe(&operations, |this, _, cx| this.commands.update(cx, |commands, cx| commands.refresh_all(cx))),
             cx.observe(&workspace, |this, _, cx| {
@@ -130,6 +137,7 @@ impl ShellViewModel {
             composer,
             changes_actions,
             stash_actions,
+            submodule_actions,
             starting: true,
             activation_refresh: None,
             was_deactivated: false,
@@ -199,6 +207,10 @@ impl ShellViewModel {
 
     pub fn stash_actions(&self) -> &Entity<StashActions> {
         &self.stash_actions
+    }
+
+    pub fn submodule_actions(&self) -> &Entity<SubmoduleActions> {
+        &self.submodule_actions
     }
 
     /// The identity the next commit would use (`None` while it is unknown or unusable).

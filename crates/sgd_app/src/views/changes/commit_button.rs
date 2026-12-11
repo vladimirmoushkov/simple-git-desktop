@@ -7,7 +7,10 @@
 //! the shortcut while it can run, otherwise why it cannot (`commit_blocked_reason`). The accessible name is
 //! `commit_accessible_name` ("Commit 4 files to feature/x").
 
-use gpui::{App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, prelude::*, px};
+use gpui::{
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
+    Styled as _, div, prelude::*, px,
+};
 use sgd_workspace::commands::changes_commands;
 use sgd_workspace::shell::ComposerViewModel;
 
@@ -16,11 +19,19 @@ use crate::kit::{middle_text, tip};
 use crate::palette::Palette;
 use crate::views::command::{command, execute};
 
-pub(super) fn commit_button(composer: &Entity<ComposerViewModel>, palette: &Palette, cx: &App) -> impl IntoElement + use<> {
+pub(super) fn commit_button(
+    composer: &Entity<ComposerViewModel>,
+    palette: &Palette,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let palette = *palette;
     let (prefix, branch, name) = {
         let composer = composer.read(cx);
-        (composer.commit_access_prefix(cx).replace('_', ""), composer.commit_branch_text(cx), composer.commit_accessible_name(cx))
+        (
+            composer.commit_access_prefix(cx).replace('_', ""),
+            composer.commit_branch_text(cx),
+            composer.commit_accessible_name(cx),
+        )
     };
     let commit = command(changes_commands::COMMIT, cx);
     let enabled = commit.enabled;
@@ -47,13 +58,10 @@ pub(super) fn commit_button(composer: &Entity<ComposerViewModel>, palette: &Pale
         .bg(bg)
         .text_color(fg)
         .when(enabled, |d| {
-            d.font_weight(gpui::FontWeight::SEMIBOLD)
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .active({
-                    let pressed = palette.accent_pressed;
-                    move |s| s.bg(pressed)
-                })
+            d.font_weight(gpui::FontWeight::SEMIBOLD).cursor_pointer().hover(move |s| s.bg(hover)).active({
+                let pressed = palette.accent_pressed;
+                move |s| s.bg(pressed)
+            })
         })
         .px(px(8.))
         .tooltip(tip(commit.tooltip.clone()))

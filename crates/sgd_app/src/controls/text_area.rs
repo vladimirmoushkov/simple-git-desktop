@@ -914,18 +914,13 @@ impl Render for TextArea {
                 AreaHeight::Fill => d.h_full(),
             })
             .child(
-                div()
-                    .id("text-area-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .child(
-                        div()
-                            .pl(px(horizontal))
-                            .pr(px(self.padding_right.unwrap_or(horizontal)))
-                            .py(px(vertical))
-                            .child(AreaElement { area: cx.entity() }),
-                    ),
+                div().id("text-area-scroll").size_full().overflow_y_scroll().track_scroll(&scroll).child(
+                    div()
+                        .pl(px(horizontal))
+                        .pr(px(self.padding_right.unwrap_or(horizontal)))
+                        .py(px(vertical))
+                        .child(AreaElement { area: cx.entity() }),
+                ),
             )
             .children(
                 crate::controls::field::scroll_thumb(&self.scroll, &palette)

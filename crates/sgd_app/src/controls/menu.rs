@@ -18,8 +18,8 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    actions, anchored, deferred, div, point, prelude::*, px,
+    ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
@@ -49,6 +49,9 @@ pub enum MenuEntry {
     Separator,
 }
 
+/// What an item runs.
+pub type MenuRun = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// An item that is not a command: its own action, an optional caption under the label and, for the radio items of a
 /// picker, whether it is the current choice (`checked`: `Some`; every item of such a menu keeps room for the check).
 #[derive(Clone)]
@@ -59,7 +62,7 @@ pub struct MenuItemSpec {
     pub tooltip: SharedString,
     pub enabled: bool,
     pub checked: Option<bool>,
-    pub run: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub run: MenuRun,
 }
 
 /// What `open_custom` shows: commands, separators and items with their own action.
@@ -83,7 +86,7 @@ enum Row {
         detail: Option<SharedString>,
         checked: Option<bool>,
         /// Its own action; a command's row has none.
-        run: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+        run: Option<MenuRun>,
     },
     Separator,
 }
@@ -148,7 +151,13 @@ impl CommandMenu {
     }
 
     /// Opens with the top-left corner at `position` (window coordinates).
-    pub fn open_at(&mut self, position: Point<Pixels>, entries: &[MenuEntry], window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_at(
+        &mut self,
+        position: Point<Pixels>,
+        entries: &[MenuEntry],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.show(position, Anchor::TopLeft, entries, window, cx);
     }
 
@@ -168,7 +177,14 @@ impl CommandMenu {
         }
     }
 
-    fn show(&mut self, position: Point<Pixels>, anchor: Anchor, entries: &[MenuEntry], window: &mut Window, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        position: Point<Pixels>,
+        anchor: Anchor,
+        entries: &[MenuEntry],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let choices: Vec<MenuChoice> = entries
             .iter()
             .map(|entry| match *entry {
@@ -258,14 +274,16 @@ impl CommandMenu {
     /// Chooses the item `id` as a click on it does (false when it is not in the menu or cannot run).
     pub fn choose(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(open) = &self.open else { return false };
-        let Some(index) = open.rows.iter().position(|row| matches!(row, Row::Item { id: item, .. } if item == id)) else {
+        let Some(index) = open.rows.iter().position(|row| matches!(row, Row::Item { id: item, .. } if item == id))
+        else {
             return false;
         };
         self.activate(index, window, cx)
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(Row::Item { id, enabled, run, .. }) = self.open.as_ref().and_then(|open| open.rows.get(index)).cloned()
+        let Some(Row::Item { id, enabled, run, .. }) =
+            self.open.as_ref().and_then(|open| open.rows.get(index)).cloned()
         else {
             return false;
         };
@@ -403,12 +421,10 @@ impl Render for CommandMenu {
                         this.activate(index, window, cx);
                     }))
                     .when(gutter, |d| {
-                        d.child(div().w(px(16.)).flex_none().when(*checked == Some(true), |d| {
-                            d.child(crate::kit::icon(
-                                crate::kit::ic::CHECK,
-                                14.,
-                                if enabled { palette.text } else { palette.text_disabled },
-                            ))
+                        // The radio's dot (Avalonia's `MenuItemToggleType.Radio`), in the icon column.
+                        let color = if enabled { palette.text } else { palette.text_disabled };
+                        d.child(div().w(px(51.)).flex_none().flex().items_center().when(*checked == Some(true), |d| {
+                            d.child(div().ml(px(8.)).size(px(6.)).rounded_full().bg(color))
                         }))
                     })
                     .child(

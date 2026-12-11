@@ -9,7 +9,7 @@
 
 use gpui::{AnyElement, App, Entity, IntoElement, ParentElement as _, Styled as _, div, prelude::*, px};
 use sgd_workspace::commands::{cherry_pick_commands, history_commands};
-use sgd_workspace::workflow::{CherryPickBanner, ChangesWorkflow};
+use sgd_workspace::workflow::{ChangesWorkflow, CherryPickBanner};
 
 use crate::controls::a11y;
 use crate::controls::button::ButtonKind;
@@ -23,12 +23,15 @@ fn tool(
     kind: ButtonKind,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    div().relative().w_full().child(
-        command_button(id, command_id, &text, cx)
-            .kind(kind)
-            .accessible_name(text.clone())
-            .content(div().w_full().min_w(px(0.)).truncate().child(text)),
-    )
+    div()
+        .relative()
+        .w_full()
+        .child(
+            command_button(id, command_id, &text, cx)
+                .kind(kind)
+                .accessible_name(text.clone())
+                .content(div().w_full().min_w(px(0.)).truncate().child(text)),
+        )
         .child(super::corner_probe(format!("conflict:{id}")))
 }
 

@@ -30,17 +30,17 @@ use std::sync::Arc;
 
 use gpui::{
     AppContext as _, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle, Window,
-    div, prelude::*, px,
+    ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle, Window, div,
+    prelude::*, px,
 };
 use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::workflow::{
-    CherryPickBanner, ChangeSection, ChangeSelection, ChangesWorkflow, FileItem, WorkspaceController,
+    ChangeSection, ChangeSelection, ChangesWorkflow, CherryPickBanner, FileItem, WorkspaceController,
 };
 
 use self::composer::ComposerView;
-use crate::controls::menu::CommandMenu;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::menu::CommandMenu;
 use crate::palette::Palette;
 use crate::views::probe::{UiBounds, probe_scope};
 use crate::views::rows::{state_message, state_overlay};
@@ -162,7 +162,14 @@ impl ChangesTab {
 
     /// The entries of the open identity picker (tests).
     pub fn picker_items(&self, cx: &gpui::App) -> Vec<(String, bool)> {
-        self.composer.read(cx).picker().read(cx).items().into_iter().map(|item| (item.label.to_string(), item.enabled)).collect()
+        self.composer
+            .read(cx)
+            .picker()
+            .read(cx)
+            .items()
+            .into_iter()
+            .map(|item| (item.label.to_string(), item.enabled))
+            .collect()
     }
 
     /// The layout the window gives the cached area.
@@ -304,8 +311,9 @@ impl Render for ChangesTab {
         let min = if both { SECTION_MIN } else { 0. };
         let unstaged_section =
             has_unstaged.then(|| self.render_section(ChangeSection::Unstaged, share, min, &palette, window, cx));
-        let staged_section =
-            has_staged.then(|| self.render_section(ChangeSection::Staged, if both { 1. - share } else { 1. }, min, &palette, window, cx));
+        let staged_section = has_staged.then(|| {
+            self.render_section(ChangeSection::Staged, if both { 1. - share } else { 1. }, min, &palette, window, cx)
+        });
         let splitter = both.then(|| {
             div()
                 .id("sections-splitter")
@@ -364,7 +372,6 @@ impl Render for ChangesTab {
                 })
                 .child(self.composer.clone())
                 .child(self.menu.clone()),
-
         )
     }
 }

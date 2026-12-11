@@ -73,13 +73,14 @@ fn right_click(view: &mut ViewHarness, probe: &str) {
 fn wait_idle(view: &mut ViewHarness) {
     view.settle();
     let shell = view.shell.clone();
-    assert!(common::pump(&mut view.cx, move |cx| !shell.read_with(cx, |shell, cx| shell.operations().read(cx).is_busy())));
+    assert!(
+        common::pump(&mut view.cx, move |cx| !shell.read_with(cx, |shell, cx| shell.operations().read(cx).is_busy()))
+    );
     view.settle();
 }
 
 fn menu_items(view: &mut ViewHarness) -> Vec<(String, bool)> {
-    let items = view.workspace.read_with(&view.cx, |workspace, cx| workspace.changes_tab().read(cx).menu_items(cx));
-    items
+    view.workspace.read_with(&view.cx, |workspace, cx| workspace.changes_tab().read(cx).menu_items(cx))
 }
 
 fn choose(view: &mut ViewHarness, id: &str) {
@@ -139,9 +140,8 @@ fn shift_arrows_extend_the_selection_and_the_comparison_follows(cx: &mut TestApp
     assert_eq!(selected.len(), 3);
     assert_eq!(primary.as_deref(), Some(items[2].path.as_str()));
     // The comparison shows the most recently added file.
-    let shown = changes(&mut view).read_with(&view.cx, |changes, cx| {
-        changes.comparison().read(cx).request().map(|request| request.path.clone())
-    });
+    let shown = changes(&mut view)
+        .read_with(&view.cx, |changes, cx| changes.comparison().read(cx).request().map(|request| request.path.clone()));
     assert_eq!(shown.as_deref(), Some(items[2].path.as_str()));
     // The context menu counts the selection.
     let stage = view.shell.read_with(&view.cx, |shell, cx| {
@@ -184,13 +184,21 @@ fn ctrl_a_ctrl_click_and_the_section_menu_commands(cx: &mut TestAppContext) {
     view.press(&format!("{}-a", primary()));
     assert_eq!(selection(&mut view).1.len(), 8, "Ctrl+A selects every unstaged file");
     view.click("unstaged:1");
-    click_with(&mut view, "unstaged:3", Modifiers { control: !cfg!(target_os = "macos"), platform: cfg!(target_os = "macos"), ..Modifiers::none() });
+    click_with(
+        &mut view,
+        "unstaged:3",
+        Modifiers { control: !cfg!(target_os = "macos"), platform: cfg!(target_os = "macos"), ..Modifiers::none() },
+    );
     assert_eq!(selection(&mut view).1.len(), 2, "Ctrl+click adds to the selection");
     // Selecting in Staged clears Unstaged and the other way round.
     view.click("staged:0");
     assert_eq!(selection(&mut view).0, ChangeSection::Staged);
     view.click("unstaged:1");
-    click_with(&mut view, "unstaged:3", Modifiers { control: !cfg!(target_os = "macos"), platform: cfg!(target_os = "macos"), ..Modifiers::none() });
+    click_with(
+        &mut view,
+        "unstaged:3",
+        Modifiers { control: !cfg!(target_os = "macos"), platform: cfg!(target_os = "macos"), ..Modifiers::none() },
+    );
     // The Unstaged section's More menu: Invert selection, then Clear selection.
     view.click("more:unstaged");
     let labels: Vec<String> = menu_items(&mut view).into_iter().map(|(label, _)| label).collect();
@@ -300,7 +308,10 @@ fn primary_enter_commits_from_the_message_box_and_undo_returns_the_message(cx: &
     view.settle();
     view.cx.simulate_input("Commit from the view test");
     view.cx.run_until_parked();
-    assert_eq!(composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Commit from the view test");
+    assert_eq!(
+        composer_model.read_with(&view.cx, |composer, _| composer.message().to_string()),
+        "Commit from the view test"
+    );
     assert!(composer_model.read_with(&view.cx, |composer, cx| composer.can_commit(cx)));
 
     view.press(&format!("{}-enter", primary()));
@@ -331,7 +342,11 @@ fn the_identity_picker_opens_with_the_choices_and_chooses_from_the_keyboard(cx: 
     assert!(items.iter().any(|(label, _)| label == "Automatic"), "{items:?}");
     assert!(items.iter().any(|(label, _)| label.starts_with("Edit identities")), "{items:?}");
     view.press("escape");
-    assert!(view.workspace.read_with(&view.cx, |workspace, cx| workspace.changes_tab().read(cx).picker_items(cx)).is_empty());
+    assert!(
+        view.workspace
+            .read_with(&view.cx, |workspace, cx| workspace.changes_tab().read(cx).picker_items(cx))
+            .is_empty()
+    );
 }
 
 /// A merge stopped with conflicts in four files (both modified, added by both, deleted on either side).
@@ -351,10 +366,8 @@ fn conflict_checkout(sandbox: &Sandbox) -> PathBuf {
     sandbox.commit_staged(&checkout, "theirs");
     common::run(&checkout, &["checkout", "-q", "-"]);
     // The merge stops with conflicts: Git exits 1.
-    let _ = std::process::Command::new(common::git_executable())
-        .current_dir(&checkout)
-        .args(["merge", "other"])
-        .output();
+    let _ =
+        std::process::Command::new(common::git_executable()).current_dir(&checkout).args(["merge", "other"]).output();
     checkout
 }
 
@@ -375,8 +388,11 @@ fn conflicted_files_show_the_tag_and_the_tools_for_the_selected_one(cx: &mut Tes
     view.click(&format!("unstaged:{index}"));
     view.settle();
     let tree = tree(&mut view);
-    let names: Vec<String> = tree.all(gpui::accesskit::Role::Button).iter().map(|node| node.name().to_string()).collect();
-    for expected in ["Use this checkout's version", "Use the other side's version", "Open in editor", "Mark resolved and stage"] {
+    let names: Vec<String> =
+        tree.all(gpui::accesskit::Role::Button).iter().map(|node| node.name().to_string()).collect();
+    for expected in
+        ["Use this checkout's version", "Use the other side's version", "Open in editor", "Mark resolved and stage"]
+    {
         assert!(names.iter().any(|name| name == expected), "{expected} in {names:?}");
     }
     let row = unstaged(&mut view)[index].clone();
@@ -389,7 +405,6 @@ fn conflicted_files_show_the_tag_and_the_tools_for_the_selected_one(cx: &mut Tes
     assert!(staged(&mut view).iter().any(|item| item.path == "both.txt"));
 }
 
-
 #[gpui::test]
 fn the_row_action_follows_the_pointer(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_hover");
@@ -400,7 +415,8 @@ fn the_row_action_follows_the_pointer(cx: &mut TestAppContext) {
     view.cx.simulate_mouse_move(row.center(), None, Modifiers::none());
     view.cx.run_until_parked();
     let tree = tree(&mut view);
-    let buttons: Vec<String> = tree.all(gpui::accesskit::Role::Button).iter().map(|node| node.name().to_string()).collect();
+    let buttons: Vec<String> =
+        tree.all(gpui::accesskit::Role::Button).iter().map(|node| node.name().to_string()).collect();
     assert!(buttons.contains(&format!("Stage {}", names[3])), "the hovered row shows its action: {buttons:?}");
     assert!(buttons.contains(&format!("Stage {}", names[0])), "the selected row keeps it");
     assert!(!buttons.contains(&format!("Stage {}", names[1])));
@@ -415,9 +431,21 @@ fn dragging_the_splitter_resizes_the_sections(cx: &mut TestAppContext) {
     let splitter = view.bounds("changes:splitter").unwrap();
     let start = splitter.center();
     view.cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
-    view.cx.simulate_mouse_move(gpui::point(start.x, start.y - gpui::px(60.)), Some(gpui::MouseButton::Left), Modifiers::none());
-    view.cx.simulate_mouse_move(gpui::point(start.x, start.y - gpui::px(120.)), Some(gpui::MouseButton::Left), Modifiers::none());
-    view.cx.simulate_mouse_up(gpui::point(start.x, start.y - gpui::px(120.)), gpui::MouseButton::Left, Modifiers::none());
+    view.cx.simulate_mouse_move(
+        gpui::point(start.x, start.y - gpui::px(60.)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::none(),
+    );
+    view.cx.simulate_mouse_move(
+        gpui::point(start.x, start.y - gpui::px(120.)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::none(),
+    );
+    view.cx.simulate_mouse_up(
+        gpui::point(start.x, start.y - gpui::px(120.)),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
     view.settle();
     let after = view.bounds("staged:0").unwrap();
     assert!(after.origin.y < before.origin.y - gpui::px(50.), "{:?} -> {:?}", before.origin, after.origin);
@@ -444,14 +472,26 @@ fn a_draft_survives_a_view_switch_and_belongs_to_its_checkout(cx: &mut TestAppCo
     let controller = view.shell.read_with(&view.cx, |shell, _| shell.workspace().clone());
     controller.update(&mut view.cx, |controller, cx| controller.open(&linked, cx));
     assert!(view.wait_until(|workspace, cx| {
-        workspace.shell().read(cx).workspace().read(cx).session().is_some_and(|session| session.checkout_path().ends_with("linked"))
+        workspace
+            .shell()
+            .read(cx)
+            .workspace()
+            .read(cx)
+            .session()
+            .is_some_and(|session| session.checkout_path().ends_with("linked"))
     }));
     view.settle();
     assert_eq!(model.read_with(&view.cx, |composer, _| composer.message().to_string()), "");
     model.update(&mut view.cx, |composer, cx| composer.set_message("Draft of the linked worktree", cx));
     controller.update(&mut view.cx, |controller, cx| controller.open(&checkout, cx));
     assert!(view.wait_until(|workspace, cx| {
-        workspace.shell().read(cx).workspace().read(cx).session().is_some_and(|session| session.checkout_path().ends_with("repo"))
+        workspace
+            .shell()
+            .read(cx)
+            .workspace()
+            .read(cx)
+            .session()
+            .is_some_and(|session| session.checkout_path().ends_with("repo"))
     }));
     view.settle();
     assert_eq!(model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Draft kept across views");
@@ -497,7 +537,8 @@ fn f5_after_an_edit_rereads_the_shown_file_and_keeps_its_viewport(cx: &mut TestA
     let sandbox = Sandbox::new("changes_viewport");
     let lines: String = (0..600).map(|n| format!("    var line{n} = {n};\n")).collect();
     let checkout = sandbox.repository("repo", &[("Large.cs", &lines), ("b.txt", "one\n")]);
-    let edited: String = (0..600).map(|n| format!("    var line{n} = {};\n", if n % 2 == 0 { n + 1 } else { n })).collect();
+    let edited: String =
+        (0..600).map(|n| format!("    var line{n} = {};\n", if n % 2 == 0 { n + 1 } else { n })).collect();
     sandbox.write(&checkout, "Large.cs", &edited);
     sandbox.write(&checkout, "b.txt", "two\n");
     let mut view = ViewHarness::open(cx, &checkout);
@@ -529,4 +570,97 @@ fn f5_after_an_edit_rereads_the_shown_file_and_keeps_its_viewport(cx: &mut TestA
     let kept = pane.read_with(&view.cx, |pane, cx| pane.probe(cx).view.offset.1);
     assert!((kept - offset).abs() < 1., "the viewport moved from {offset} to {kept}");
     assert_eq!(selection(&mut view).2.as_deref(), Some("Large.cs"));
+}
+
+#[gpui::test]
+fn the_changes_area_is_in_the_accessibility_tree_with_names(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_a11y");
+    let checkout = fixture(&sandbox, "repo");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let ready = composer(&mut view);
+    assert!(common::pump(&mut view.cx, move |cx| ready.read_with(cx, |composer, _| composer.has_identity())));
+    view.settle();
+    let tree = tree(&mut view);
+    eprintln!("{}", tree.outline());
+    use gpui::accesskit::Role;
+    for (role, name) in [
+        (Role::Button, "Stage all"),
+        (Role::Button, "Unstage all"),
+        (Role::Button, "More Unstaged actions"),
+        (Role::Button, "Staged selection"),
+        (Role::Button, "Expand the commit editor"),
+        (Role::Button, "Commit identity"),
+        (Role::MultilineTextInput, "Commit message"),
+    ] {
+        let found = tree.all(role).iter().any(|node| node.name().starts_with(name) || node.name().contains(name));
+        assert!(found, "{role:?} {name:?} is not in the tree");
+    }
+    let unnamed: Vec<_> = tree.unnamed_controls().iter().map(|node| format!("{} {:?}", node.role, node.key)).collect();
+    assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}");
+}
+
+#[gpui::test]
+fn a_stopped_cherry_pick_names_the_sides_adds_the_note_and_hides_the_composer(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_cherry");
+    let checkout = sandbox.repository("repo", &[("a.txt", "base\n")]);
+    common::run(&checkout, &["branch", "other"]);
+    sandbox.write(&checkout, "a.txt", "ours\n");
+    sandbox.commit(&checkout, "ours");
+    common::run(&checkout, &["checkout", "-q", "other"]);
+    sandbox.write(&checkout, "a.txt", "theirs\n");
+    let picked = sandbox.commit(&checkout, "theirs");
+    common::run(&checkout, &["checkout", "-q", "-"]);
+    let _ = std::process::Command::new(common::git_executable())
+        .current_dir(&checkout)
+        .args(["cherry-pick", "-x", &picked])
+        .output();
+    let mut view = ViewHarness::open(cx, &checkout);
+    let index = unstaged(&mut view).iter().position(|item| item.path == "a.txt").unwrap();
+    view.click(&format!("unstaged:{index}"));
+    view.settle();
+    use gpui::accesskit::Role;
+    let tree = tree(&mut view);
+    let short = &picked[..8];
+    let buttons: Vec<String> = tree.all(Role::Button).iter().map(|node| node.name().to_string()).collect();
+    assert!(buttons.contains(&"Use main's version".to_string()), "{buttons:?}");
+    assert!(buttons.contains(&format!("Use {short}'s version")), "{buttons:?}");
+    let note = tree.all(Role::Label).iter().map(|node| node.name().to_string()).find(|name| name.starts_with("Commit message: the original's"));
+    assert!(note.is_some_and(|note| note.contains("(cherry picked from commit")), "the note is shown");
+    assert!(tree.all(Role::MultilineTextInput).is_empty(), "the composer steps aside");
+}
+
+#[gpui::test]
+fn a_submodule_changed_only_inside_has_a_disabled_stage_button_with_its_reason(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("changes_submodule");
+    let library = sandbox.repository("library", &[("lib.txt", "one\n")]);
+    let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    let add = std::process::Command::new(common::git_executable())
+        .current_dir(&checkout)
+        .args(["-c", "protocol.file.allow=always", "submodule", "add", "-q"])
+        .arg(&library)
+        .arg("libs/library")
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+    common::run(&checkout, &["add", "-A"]);
+    sandbox.commit_staged(&checkout, "Add the library");
+    // A change inside the submodule only.
+    sandbox.write(&checkout.join("libs").join("library"), "lib.txt", "two\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    let index = unstaged(&mut view).iter().position(|item| item.is_submodule()).expect("the submodule row");
+    view.click(&format!("unstaged:{index}"));
+    view.settle();
+    let item = unstaged(&mut view)[index].clone();
+    assert!(!item.can_stage(), "nothing to stage in the superproject");
+    let reason = item.stage_blocked_reason();
+    let tree = tree(&mut view);
+    let button = tree.find(gpui::accesskit::Role::Button, "Stage library").expect("the row's button");
+    assert_eq!(button.description.as_deref(), Some(reason.as_str()));
+    // Space says why in the status row instead of staging.
+    view.press("space");
+    wait_idle(&mut view);
+    let notice = view.shell.read_with(&view.cx, |shell, cx| {
+        shell.operations().read(cx).notice().map(|notice| notice.to_string())
+    });
+    assert_eq!(notice.as_deref(), Some(reason.as_str()));
 }

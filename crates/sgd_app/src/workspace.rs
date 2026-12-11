@@ -159,8 +159,16 @@ impl Workspace {
         cx.set_global(crate::dialogs::DialogCommands(commands.clone()));
         let title_bar = cx.new(|_| TitleBar::new(controller.clone(), title.clone(), focus.clone()));
         let status_bar = cx.new(|cx| StatusBar::new(status, cx));
-        let changes_tab = cx
-            .new(|cx| ChangesTab::new(shell.clone(), controller.clone(), changes.clone(), selection_shown.clone(), focus.clone(), cx));
+        let changes_tab = cx.new(|cx| {
+            ChangesTab::new(
+                shell.clone(),
+                controller.clone(),
+                changes.clone(),
+                selection_shown.clone(),
+                focus.clone(),
+                cx,
+            )
+        });
         let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), cx));
         let cherry_pick_banner = {
             let banner = shell.read(cx).cherry_pick().clone();

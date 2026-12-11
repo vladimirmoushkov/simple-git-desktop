@@ -111,10 +111,19 @@ impl ChangesTab {
             .child(
                 // The probe comes first: an absolute child without insets sits where the flow would put it.
                 div().relative().flex_none().child(super::corner_probe(format!("more:{name}"))).child(
-                    icon_button(("more", sid), ic::MORE, 14., 22., palette.text_muted, palette.row_hover, palette.text, 4.)
-                        .a11y(A11y::button(more_name).expanded(false))
-                        .tooltip(tip(more_tip))
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_section_menu(section, window, cx))),
+                    icon_button(
+                        ("more", sid),
+                        ic::MORE,
+                        14.,
+                        22.,
+                        palette.text_muted,
+                        palette.row_hover,
+                        palette.text,
+                        4.,
+                    )
+                    .a11y(A11y::button(more_name).expanded(false))
+                    .tooltip(tip(more_tip))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_section_menu(section, window, cx))),
                 ),
             );
         let list = uniform_list(
@@ -151,28 +160,23 @@ impl ChangesTab {
         .track_scroll(&handle);
         let bar = kit::scrollbar(&handle, &palette);
         let _ = focused;
-        let mut container = div()
-            .flex()
-            .flex_col()
-            .min_h(px(min_height))
-            .child(header)
-            .child(
-                div()
-                    .id(("changes-list", sid))
-                    .a11y(A11y::list(
-                        match section {
-                            ChangeSection::Unstaged => "Unstaged files",
-                            ChangeSection::Staged => "Staged files",
-                        },
-                        count,
-                    ))
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_hidden()
-                    .child(list)
-                    .children(bar),
-            );
+        let mut container = div().flex().flex_col().min_h(px(min_height)).child(header).child(
+            div()
+                .id(("changes-list", sid))
+                .a11y(A11y::list(
+                    match section {
+                        ChangeSection::Unstaged => "Unstaged files",
+                        ChangeSection::Staged => "Staged files",
+                    },
+                    count,
+                ))
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .child(list)
+                .children(bar),
+        );
         container.style().flex_basis = Some(gpui::relative(0.).into());
         container.style().flex_grow = Some(grow);
         container
@@ -239,7 +243,8 @@ impl ChangesTab {
         }
         sort_by_list(&mut selected, &list);
         self.selection_shown.mark();
-        self.changes.update(cx, |changes, cx| changes.set_selection(ChangeSelection::new(section, selected, primary), cx));
+        self.changes
+            .update(cx, |changes, cx| changes.set_selection(ChangeSelection::new(section, selected, primary), cx));
     }
 
     /// A right click: an unselected row is selected alone (a selected one keeps the selection), then the shared file
@@ -329,11 +334,11 @@ impl ChangesTab {
     pub fn on_key(&mut self, keystroke: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let modifiers = &keystroke.modifiers;
         match keystroke.key.as_str() {
-            "down" | "up" if modifiers.shift && !secondary(&modifiers) && !modifiers.alt => {
+            "down" | "up" if modifiers.shift && !secondary(modifiers) && !modifiers.alt => {
                 self.extend_selection(if keystroke.key == "down" { 1 } else { -1 }, cx);
                 true
             }
-            "a" if secondary(&modifiers) && !modifiers.shift && !modifiers.alt => {
+            "a" if secondary(modifiers) && !modifiers.shift && !modifiers.alt => {
                 let changes = self.changes.read(cx);
                 let section = if changes.selection().is_empty() {
                     if changes.has_unstaged() { ChangeSection::Unstaged } else { ChangeSection::Staged }
@@ -443,11 +448,8 @@ fn file_row(
     let RowState { selected, primary, hovered, list_focused, keyboard } = state;
     let prefix = probe_prefix(section);
     let can_stage = row.can_stage();
-    let (action_icon, action_command) = if row.staged {
-        (ic::MINUS, changes_commands::UNSTAGE_FILE)
-    } else {
-        (ic::PLUS, changes_commands::STAGE_FILE)
-    };
+    let (action_icon, action_command) =
+        if row.staged { (ic::MINUS, changes_commands::UNSTAGE_FILE) } else { (ic::PLUS, changes_commands::STAGE_FILE) };
     let reason = (!can_stage).then(|| row.stage_blocked_reason());
     let tip_text = reason.clone().unwrap_or_else(|| command(action_command, cx).description.to_string());
     let action_name = row.stage_action_name();
@@ -547,17 +549,14 @@ fn file_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .when(selected, |d| d.bg(if list_focused { palette.row_selected } else { palette.row_selected_inactive }))
+                .when(selected, |d| {
+                    d.bg(if list_focused { palette.row_selected } else { palette.row_selected_inactive })
+                })
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                 .when(selected, |d| d.child(selection_bar(&palette)))
                 .when(selected && primary && list_focused && keyboard, |d| {
                     d.child(
-                        div()
-                            .absolute()
-                            .size_full()
-                            .rounded(px(4.))
-                            .border(px(1.5))
-                            .border_color(palette.focus_ring),
+                        div().absolute().size_full().rounded(px(4.)).border(px(1.5)).border_color(palette.focus_ring),
                     )
                 })
                 .child(path_text(row.name.clone(), row.directory.clone(), palette.text, palette.text_muted))

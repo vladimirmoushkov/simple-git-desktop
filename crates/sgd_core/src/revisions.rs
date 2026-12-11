@@ -451,7 +451,6 @@ impl Git {
     /// checkout is on the rewrite's branch at its local commit, the upstream is still what was prepared, and the
     /// difference is small. Returns the checkout's folder. The push itself, `git push --force-with-lease=<ref>:<id>
     /// -- <remote> <commit>:<ref>`, belongs to the transport module.
-    #[allow(dead_code)] // the transport module's remote rewrite calls it
     pub(crate) fn verify_remote_rewrite(
         &self,
         location: &RepositoryLocation,

@@ -25,11 +25,18 @@ pub struct FieldId(usize);
 #[derive(Default)]
 pub struct Form {
     fields: Vec<FormField>,
+    /// Fields the view changed since `edit` last told the dialog (see `FormModel::field_changed`).
+    changed: Vec<FieldId>,
 }
 
 impl Form {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The fields changed since the last call (in order); `edit` hands them to `FormModel::field_changed`.
+    fn take_changed(&mut self) -> Vec<FieldId> {
+        std::mem::take(&mut self.changed)
     }
 
     /// Adds a field (C#: `Add`).
@@ -78,6 +85,7 @@ impl Form {
         }
         *target = text;
         field.touched = true;
+        self.changed.push(id);
         true
     }
 
@@ -100,6 +108,7 @@ impl Form {
         }
         choice.selected = key;
         field.touched = true;
+        self.changed.push(id);
         true
     }
 
@@ -132,6 +141,7 @@ impl Form {
         }
         check.checked = checked;
         field.touched = true;
+        self.changed.push(id);
         true
     }
 }
@@ -146,6 +156,10 @@ pub trait FormModel: DialogModel {
         None
     }
 
+    /// A field was changed by the view (C#: a field's `PropertyChanged` handlers, which a dialog uses to follow one
+    /// field with another: a suggested folder, a hint). Changes the dialog makes itself here do not call it again.
+    fn field_changed(&mut self, _field: FieldId, _cx: &mut Context<Self>) {}
+
     /// C#: `FormDialog.CanAccept`: not busy, every field valid, and the cross-field check passes. Call it from
     /// `DialogModel::can_accept`.
     fn form_can_accept(&self, cx: &App) -> bool {
@@ -155,7 +169,13 @@ pub trait FormModel: DialogModel {
 
 /// Changes the form from the view: the dialog's error goes and the view redraws (C#: `OnFieldChanged`).
 pub fn edit<D: FormModel, R>(dialog: &mut D, cx: &mut Context<D>, change: impl FnOnce(&mut Form) -> R) -> R {
+    dialog.form_mut().take_changed();
     let result = change(dialog.form_mut());
+    for field in dialog.form_mut().take_changed() {
+        dialog.field_changed(field, cx);
+    }
+    // What the dialog changed in its own hooks is not the view's change.
+    dialog.form_mut().take_changed();
     dialog.dialog_mut().error = None;
     cx.notify();
     result

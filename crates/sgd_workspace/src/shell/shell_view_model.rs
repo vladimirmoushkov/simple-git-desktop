@@ -52,6 +52,9 @@ use crate::workflow::{
 /// The Changes tab's tooltip in a bare repository.
 pub const BARE_HAS_NO_CHANGES: &str = "A bare repository has no working files";
 
+/// A launch that runs on a worker with the platform's launcher.
+type LaunchWork = Box<dyn FnOnce(&dyn ShellLauncher) -> Result<(), ShellLaunchError> + Send>;
+
 /// What the shell is built from (C#: the constructor's arguments and `PlatformServices`).
 pub struct ShellOptions {
     pub discovery: Arc<dyn GitDiscovery>,
@@ -559,10 +562,7 @@ impl ShellViewModel {
             (self.workspace.downgrade(), self.operations.downgrade(), self.dialogs.downgrade(), self.os);
         let launch = {
             let operations = operations.clone();
-            move |label: &'static str,
-                  launcher: Arc<dyn ShellLauncher>,
-                  work: Box<dyn FnOnce(&dyn ShellLauncher) -> Result<(), ShellLaunchError> + Send>,
-                  cx: &mut gpui::App| {
+            move |label: &'static str, launcher: Arc<dyn ShellLauncher>, work: LaunchWork, cx: &mut gpui::App| {
                 let operations = operations.clone();
                 cx.spawn(async move |cx| {
                     let result = cx.background_spawn(async move { work(launcher.as_ref()) }).await;
@@ -613,7 +613,7 @@ impl ShellViewModel {
                     else {
                         return;
                     };
-                    let work: Box<dyn FnOnce(&dyn ShellLauncher) -> Result<(), ShellLaunchError> + Send> = if terminal {
+                    let work: LaunchWork = if terminal {
                         Box::new(move |shell| shell.open_terminal(&path))
                     } else {
                         Box::new(move |shell| shell.open_folder(&path))
@@ -636,13 +636,13 @@ impl ShellViewModel {
                     if let Some(dialogs) = dialogs.upgrade() {
                         dialogs.update(cx, |dialogs, cx| {
                             // Nothing waits for the answer: the dialog only informs.
-                            let _ = dialogs.show_message(
+                            drop(dialogs.show_message(
                                 title,
                                 error.summary.clone(),
                                 Some(error.details.as_str()),
                                 true,
                                 cx,
-                            );
+                            ));
                         });
                     }
                 })

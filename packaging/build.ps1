@@ -108,7 +108,10 @@ $out = (Resolve-Path $out).Path
 function Invoke-Native([string] $File, [string[]] $Arguments, [string] $Log) {
     if ($Log) { & $File @Arguments 2>&1 | Tee-Object -FilePath $Log -Append | Out-Null }
     else { & $File @Arguments }
-    if ($LASTEXITCODE -ne 0) { throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE$(if ($Log) { " (see $Log)" })" }
+    if ($LASTEXITCODE -ne 0) {
+        if ($Log -and (Test-Path -LiteralPath $Log)) { Write-Host "---- last lines of ${Log}:"; Get-Content -LiteralPath $Log -Tail 40 | ForEach-Object { Write-Host "  | $_" } }
+        throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE$(if ($Log) { " (see $Log)" })"
+    }
 }
 
 # ---------------------------------------------------------------- source facts
@@ -357,7 +360,12 @@ foreach ($rid in $runtimes) {
                 # bundle is finished where it was built, without Docker.
                 $facts['signature'] = 'ad-hoc (codesign), not notarized'
                 Write-Host "[$rid] sign, zip"
+                $env:SGD_TRACE = '1'
                 Invoke-Native 'sh' @((Join-Path $PSScriptRoot 'rust/macos-sign-and-zip.sh'), $stage, $package, "$epoch", (Join-Path $out $report)) $log
+                if (-not (Test-Path -LiteralPath $package)) {
+                    Write-Host "---- $log"; Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  | $_" }
+                    throw "[$rid] macos-sign-and-zip.sh ended without writing $package"
+                }
             } else {
                 $facts['signature'] = 'ad-hoc (rcodesign), not notarized'
                 Write-Host "[$rid] thin, sign, zip"
@@ -386,7 +394,9 @@ if (-not $NoInstallers) {
             Write-Host '[osx-arm64] disk image (rust/macos-dmg.sh)'
             $dmg = Join-Path $out ("SimpleGitDesktop-$Version-osx-arm64.dmg")
             Remove-Item -LiteralPath $dmg, "$dmg.manifest.json" -ErrorAction SilentlyContinue
+            $env:SGD_TRACE = '1'
             Invoke-Native 'sh' @((Join-Path $PSScriptRoot 'rust/macos-dmg.sh'), $item.Package, $dmg, "$epoch", 'Simple Git Desktop', "$dmg.verify.txt") (Join-Path $out 'build-osx-arm64.log')
+            if (-not (Test-Path -LiteralPath $dmg)) { throw "[osx-arm64] macos-dmg.sh ended without writing $dmg" }
             $sidecar = [ordered]@{
                 schema = 'simplegit-package-manifest/1'; product = 'Simple Git Desktop'; edition = 'rust'; version = $Version; runtime = 'osx-arm64'
                 commit = $commit; commitDirty = $dirty; format = 'UDIF read-only, zlib-compressed (UDZO), HFS+'

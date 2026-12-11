@@ -1,5 +1,5 @@
 //! Port of the read side of `HistoryGitTests.cs`: History against real Git in disposable repositories, compared with
-//! the Git command line. Squash, undo and the copy commands (`HistoryActions`) are not ported yet.
+//! the Git command line. Squash, undo and the copy commands (`HistoryActions`) are in `history_actions.rs`.
 
 mod common;
 

@@ -157,7 +157,7 @@ impl Workspace {
         let selection_shown = SelectionShown::default();
         // The registry first: the areas observe it (their bound commands).
         cx.set_global(crate::dialogs::DialogCommands(commands.clone()));
-        let title_bar = cx.new(|_| TitleBar::new(controller.clone(), title.clone(), focus.clone()));
+        let title_bar = cx.new(|cx| TitleBar::new(controller.clone(), title.clone(), focus.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBar::new(status, cx));
         let changes_tab = cx
             .new(|cx| ChangesTab::new(shell.clone(), controller.clone(), changes.clone(), selection_shown.clone(), cx));
@@ -317,7 +317,9 @@ impl Workspace {
             (repository_commands::SHOW_BRANCHES, flyout(FlyoutKind::Branch)),
             (
                 repository_commands::SHOW_SYNC_MENU,
-                view(|this, _, cx| this.title_bar.update(cx, |title_bar, cx| title_bar.toggle_sync_menu(cx))),
+                view(|this, window, cx| {
+                    this.title_bar.update(cx, |title_bar, cx| title_bar.open_sync_menu(window, cx))
+                }),
             ),
         ];
         self.commands.update(cx, |commands, cx| {
@@ -622,7 +624,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab(cx);
         // The probes of the cached areas this frame shows stay; everything else is drawn again (views::probe).
         let shown_tab = match tab {
@@ -668,7 +670,11 @@ impl Render for Workspace {
             .child(self.cherry_pick_banner.clone())
             // Level 3: sidebar, seam, comparison.
             .child(self.render_body(tab, &palette, cx))
-            .child(crate::views::title_bar::app_icon(&palette))
+            .children(crate::views::title_bar::app_icon(&palette, cx))
+            .children(crate::views::title_bar::chrome::resize_edges(
+                crate::views::title_bar::chrome::Chrome::current(),
+                window,
+            ))
             .child(self.dialog_host.clone())
             .child(self.frame_marker(cx))
     }

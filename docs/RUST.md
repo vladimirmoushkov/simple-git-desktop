@@ -28,6 +28,10 @@ everyone porting the rest. AGENTS.md still applies in full, in particular "Keep 
 Rules of thumb: a type that a view only displays lives in `sgd_workspace`; anything that draws lives in `sgd_app`;
 anything that runs Git lives in `sgd_core`. `sgd_workspace` never imports `ui`, `theme` or a `Render` impl.
 
+The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version, the same as `<Version>`
+in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj` while both apps exist: the update check, About and Copy
+diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the current release as an update.
+
 ## Porting
 
 - Port faithfully: the same behaviour, Git arguments, messages, limits, guards and order of steps as the C# file.

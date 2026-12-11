@@ -9,6 +9,7 @@
 //! a small checkout, the first History commits, the commit's file list), under the same conditions, and falls back
 //! to the command route whenever a condition fails. `ReadOptions` forces one route (the `dump` example does).
 
+mod branch_details;
 mod cancel;
 mod cherry_pick;
 mod conflicts;
@@ -55,6 +56,7 @@ mod route_selector_tests;
 #[cfg(test)]
 extern crate self as sgd_core;
 
+pub use branch_details::{BranchDetails, BranchTracking};
 pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 pub use model::*;

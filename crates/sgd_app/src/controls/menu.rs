@@ -16,8 +16,8 @@
 
 use gpui::{
     Anchor, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    actions, anchored, deferred, div, point, prelude::*, px,
+    ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
@@ -50,7 +50,14 @@ pub enum MenuEntry {
 /// A row as the open menu shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
-    Item { id: SharedString, label: SharedString, description: SharedString, tooltip: SharedString, gesture: Option<SharedString>, enabled: bool },
+    Item {
+        id: SharedString,
+        label: SharedString,
+        description: SharedString,
+        tooltip: SharedString,
+        gesture: Option<SharedString>,
+        enabled: bool,
+    },
     Separator,
 }
 
@@ -114,7 +121,13 @@ impl CommandMenu {
     }
 
     /// Opens with the top-left corner at `position` (window coordinates).
-    pub fn open_at(&mut self, position: Point<Pixels>, entries: &[MenuEntry], window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_at(
+        &mut self,
+        position: Point<Pixels>,
+        entries: &[MenuEntry],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.show(position, Anchor::TopLeft, entries, window, cx);
     }
 
@@ -134,7 +147,14 @@ impl CommandMenu {
         }
     }
 
-    fn show(&mut self, position: Point<Pixels>, anchor: Anchor, entries: &[MenuEntry], window: &mut Window, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        position: Point<Pixels>,
+        anchor: Anchor,
+        entries: &[MenuEntry],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut rows: Vec<Row> = Vec::new();
         for entry in entries {
             match *entry {
@@ -189,14 +209,16 @@ impl CommandMenu {
     /// Chooses the item `id` as a click on it does (false when it is not in the menu or cannot run).
     pub fn choose(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(open) = &self.open else { return false };
-        let Some(index) = open.rows.iter().position(|row| matches!(row, Row::Item { id: item, .. } if item == id)) else {
+        let Some(index) = open.rows.iter().position(|row| matches!(row, Row::Item { id: item, .. } if item == id))
+        else {
             return false;
         };
         self.activate(index, window, cx)
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(Row::Item { id, enabled, .. }) = self.open.as_ref().and_then(|open| open.rows.get(index)).cloned() else {
+        let Some(Row::Item { id, enabled, .. }) = self.open.as_ref().and_then(|open| open.rows.get(index)).cloned()
+        else {
             return false;
         };
         if !enabled {
@@ -287,7 +309,8 @@ impl Render for CommandMenu {
                 item_index += 1;
                 let highlighted = open.highlighted == Some(index);
                 let enabled = *enabled;
-                let mut a11y = A11y::new(Role::MenuItem, label.clone()).help(description.clone()).position(position, count);
+                let mut a11y =
+                    A11y::new(Role::MenuItem, label.clone()).help(description.clone()).position(position, count);
                 if let Some(gesture) = gesture {
                     a11y = a11y.shortcut(gesture.clone());
                 }

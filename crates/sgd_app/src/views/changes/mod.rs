@@ -284,7 +284,7 @@ impl Render for ChangesTab {
         if (measured - self.sections_height).abs() > 0.5 {
             self.sections_height = measured;
             let this = cx.entity();
-            window.on_next_frame(move |_, cx| this.update(cx, |_, cx| cx.notify()));
+            cx.defer(move |cx| this.update(cx, |_, cx| cx.notify()));
         }
         let both = has_unstaged && has_staged;
         let share = if both { self.shares(unstaged_count, staged_count) } else { 1. };

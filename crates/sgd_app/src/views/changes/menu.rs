@@ -341,16 +341,12 @@ impl Render for PopupMenu {
             })
             .collect();
         let close = cx.weak_entity();
-        let (anchor, attach) = match placement {
-            Placement::At(point) => (Anchored::At(point), Anchor::TopLeft),
-            Placement::BelowRight(target) => (Anchored::Attach(target, Anchor::BottomRight), Anchor::TopRight),
-            Placement::AboveLeft(target) => (Anchored::Attach(target, Anchor::TopLeft), Anchor::BottomLeft),
+        let (position, corner) = match placement {
+            Placement::At(point) => (point, Anchor::TopLeft),
+            Placement::BelowRight(target) => (target.bottom_right(), Anchor::TopRight),
+            Placement::AboveLeft(target) => (target.origin, Anchor::BottomLeft),
         };
-        let popup = anchored().anchor(attach).snap_to_window_with_margin(px(8.));
-        let popup = match anchor {
-            Anchored::At(point) => popup.position(point),
-            Anchored::Attach(target, corner) => popup.attach(target, corner),
-        };
+        let popup = anchored().anchor(corner).position(position).snap_to_window_with_margin(px(8.));
         deferred(
             popup.child(
                 div()
@@ -382,9 +378,4 @@ impl Render for PopupMenu {
         .with_priority(2)
         .into_any_element()
     }
-}
-
-enum Anchored {
-    At(Point<Pixels>),
-    Attach(Bounds<Pixels>, Anchor),
 }

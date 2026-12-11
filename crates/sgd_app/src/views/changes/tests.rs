@@ -376,7 +376,14 @@ fn conflicted_files_show_the_tag_and_the_tools_for_the_selected_one(cx: &mut Tes
     // The row's option carries the same name.
     tree.expect(gpui::accesskit::Role::ListBoxOption, "both.txt, Conflict, both modified");
     // Mark resolved and stage moves it to Staged.
+    eprintln!("selected {:?}", selection(&mut view));
+    eprintln!("bounds {:?}", view.bounds("conflict:mark-resolved"));
+    eprintln!("enabled {}", view.cx.update(|_, cx| crate::views::command::command("conflict.markResolved", cx).enabled));
     view.click("conflict:mark-resolved");
+    eprintln!("clicked: staged {:?}", staged(&mut view).len());
+    eprintln!("ran {}", view.command("conflict.markResolved"));
     wait_idle(&mut view);
+    eprintln!("after {:?} staged {:?}", selection(&mut view), staged(&mut view).iter().map(|i| i.path.clone()).collect::<Vec<_>>());
+    eprintln!("git {}", common::run(&checkout, &["status", "--short"]));
     assert!(staged(&mut view).iter().any(|item| item.path == "both.txt"));
 }

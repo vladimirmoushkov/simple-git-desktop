@@ -128,9 +128,9 @@ impl Render for ComposerView {
             window.focus(&handle, cx);
         }
         if std::mem::take(&mut self.picker_requested) {
-            // The chip's bounds are those of the last frame: open after this one has drawn.
+            // The chip's bounds are those of the last frame: open once this frame's update is done.
             let this = cx.entity();
-            window.on_next_frame(move |_, cx| {
+            cx.defer(move |cx| {
                 this.update(cx, |this, cx| this.open_picker(false, cx));
             });
         }

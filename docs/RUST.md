@@ -50,6 +50,12 @@ anything that runs Git lives in `sgd_core`. `sgd_workspace` never imports `ui`, 
   check is the only network access and never runs in tests or in the Store edition.
 - Settings use the same JSON file and folder as the C# app (`SimpleGitDesktop`, `SIMPLE_GIT_DESKTOP_SETTINGS_PATH`),
   so users keep their settings.
+- Views take every colour from `sgd_app::palette::Palette` (`Palette::get(cx)`), never a literal. `palette.rs` is
+  generated with the C# theme by `python design/generate_palette.py` from `design/palette.json`: a new colour is a new
+  token there (and a pair in `design/contrast-checks.json`, checked by `design/check_contrast.py`), then regenerate.
+- Views match the C# app: the same layout, spacing (4/8/12/16 px), texts, tooltips, accessible names and states,
+  as `docs/DESIGN.md` describes and the C# `.axaml` files implement. Look at your renders (light and dark, the
+  minimum window 1040 × 608, long names) with `tools/gpui/capture.cs`, which runs the app on a private desktop.
 
 ## Tests
 

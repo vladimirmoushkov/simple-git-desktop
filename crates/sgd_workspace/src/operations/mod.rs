@@ -14,6 +14,10 @@
 //! })
 //! ```
 
+mod git_operation_progress;
+
+pub use git_operation_progress::{GitOperationProgress, Mirror, SIGN_IN_DELAY, SIGN_IN_TEXT, SignInWatch};
+
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, Window};
@@ -591,6 +595,21 @@ impl OperationTracker {
     /// Cancels the current operation if it offers Cancel. Acknowledged synchronously (text "Cancelling…").
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.current else { return false };
+        let Some(operation) = self.running.iter_mut().find(|o| o.id == id) else { return false };
+        if !operation.can_cancel() {
+            return false;
+        }
+        operation.state = OperationState::Cancelling;
+        operation.text = "Cancelling…".into();
+        let token = operation.cancel.clone();
+        token.cancel();
+        self.raise_state(cx);
+        true
+    }
+
+    /// Cancels the operation `id` if it offers Cancel (C#: `Operation.RequestCancel`; the close guard cancels every
+    /// cancellable operation). Acknowledged synchronously (text "Cancelling…").
+    pub fn request_cancel(&mut self, id: OperationId, cx: &mut Context<Self>) -> bool {
         let Some(operation) = self.running.iter_mut().find(|o| o.id == id) else { return false };
         if !operation.can_cancel() {
             return false;

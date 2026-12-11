@@ -348,6 +348,15 @@ impl WorkspaceController {
         }));
     }
 
+    /// C#: `GetGitAsync`. The Git client for actions that run without an open checkout (Initialize, Clone); discovery
+    /// runs on a worker and is shared with `open`. `None`: Git was not found.
+    pub fn git(&mut self, cx: &mut Context<Self>) -> Task<Option<Git>> {
+        self.prepare(cx);
+        let slot = self.git.clone().unwrap_or_default();
+        let discovery = self.discovery.clone();
+        cx.background_spawn(async move { slot.get_or_init(|| discover(discovery.as_ref())).clone() })
+    }
+
     /// Opens a checkout (latest request wins). Cancel in the status row stops it.
     pub fn open(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.prepare(cx);

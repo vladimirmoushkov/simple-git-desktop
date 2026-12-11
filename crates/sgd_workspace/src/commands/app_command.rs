@@ -25,12 +25,14 @@ pub const NOT_AVAILABLE: &str = "Not available yet";
 type ExecuteFn = Rc<dyn Fn(&mut Window, &mut App) -> anyhow::Result<()>>;
 type CanExecuteFn = Rc<dyn Fn(&App) -> bool>;
 type DisabledReasonFn = Rc<dyn Fn(&App) -> Option<String>>;
+type DelegateFn = Rc<dyn Fn(&App) -> Option<SharedString>>;
 
 #[derive(Clone)]
 pub struct CommandHandler {
     pub(crate) execute: ExecuteFn,
     pub(crate) can_execute: Option<CanExecuteFn>,
     pub(crate) disabled_reason: Option<DisabledReasonFn>,
+    pub(crate) delegate: Option<DelegateFn>,
 }
 
 impl CommandHandler {
@@ -44,13 +46,24 @@ impl CommandHandler {
 
     /// A handler whose `Err` goes to the registry's `CommandFailed` event (C#: the exception to `Failed`).
     pub fn fallible(execute: impl Fn(&mut Window, &mut App) -> anyhow::Result<()> + 'static) -> Self {
-        Self { execute: Rc::new(execute), can_execute: None, disabled_reason: None }
+        Self { execute: Rc::new(execute), can_execute: None, disabled_reason: None, delegate: None }
     }
 
     /// An extra condition for the command to be enabled.
     pub fn when(mut self, can_execute: impl Fn(&App) -> bool + 'static) -> Self {
         self.can_execute = Some(Rc::new(can_execute));
         self
+    }
+
+    /// The command runs another command (the sync button's primary segment runs its verb's command). `target` names
+    /// it, or `None` when there is none right now. The command is enabled while the target can execute (and `when`
+    /// holds), runs the target, and shows the target's tooltip while disabled unless `disabled_reason` says more.
+    /// C#: `SyncViewModel`'s handler, which reads the registry; a closure here cannot (the registry is leased while it
+    /// evaluates), so the registry resolves the target itself.
+    pub fn delegating(target: impl Fn(&App) -> Option<SharedString> + 'static) -> Self {
+        let mut handler = Self::new(|_, _| {});
+        handler.delegate = Some(Rc::new(target));
+        handler
     }
 
     /// Why the command is disabled right now (shown as its tooltip); `None` for the default tooltip.

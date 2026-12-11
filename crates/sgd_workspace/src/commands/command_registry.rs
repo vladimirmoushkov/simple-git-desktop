@@ -372,6 +372,18 @@ impl CommandRegistry {
 
     fn evaluate_can_execute(&self, command: &AppCommand, cx: &App) -> bool {
         let Some(handler) = &command.handler else { return false };
+        if let Some(delegate) = &handler.delegate {
+            let target = delegate(cx);
+            // A command cannot delegate to itself or to a command that delegates.
+            let allowed = target.as_ref().and_then(|id| self.get(id)).is_some_and(|target| {
+                target.id != command.id
+                    && target.handler.as_ref().is_some_and(|handler| handler.delegate.is_none())
+                    && self.evaluate_can_execute(target, cx)
+            });
+            if !allowed {
+                return false;
+            }
+        }
         handler.can_execute.as_ref().is_none_or(|can_execute| can_execute(cx))
             && self.evaluate_blocked_reason(command, cx).is_none()
     }
@@ -391,7 +403,12 @@ impl CommandRegistry {
         let Some(handler) = &command.handler else { return NOT_AVAILABLE.into() };
         if !enabled {
             let custom = handler.disabled_reason.as_ref().and_then(|reason| reason(cx));
-            let reason = custom.or_else(|| self.evaluate_blocked_reason(command, cx));
+            let delegated = || {
+                let target = handler.delegate.as_ref()?(cx)?;
+                let target = self.get(&target)?;
+                Some(self.evaluate_tooltip(target, self.evaluate_can_execute(target, cx), cx).to_string())
+            };
+            let reason = custom.or_else(delegated).or_else(|| self.evaluate_blocked_reason(command, cx));
             if let Some(reason) = reason.filter(|reason| !reason.is_empty()) {
                 return reason.into();
             }
@@ -412,6 +429,10 @@ impl CommandRegistry {
             let Some(command) = this.get(id) else { return false };
             if !this.evaluate_can_execute(command, cx) {
                 return false;
+            }
+            let delegated = command.handler.as_ref().and_then(|handler| handler.delegate.as_ref()).and_then(|f| f(cx));
+            if let Some(target) = delegated {
+                return Self::execute(registry, &target, window, cx);
             }
             (command.id.clone(), command.handler.clone())
         };

@@ -392,6 +392,26 @@ mod tests {
         assert_eq!(parse_stash_subject("On main"), (None, "On main".into(), false));
     }
 
+    // C#: StashTests.Stash_subjects_name_the_branch_and_the_message (the theory's six cases).
+    #[test]
+    fn stash_subjects_name_the_branch_and_the_message() {
+        let cases: [(&str, Option<&str>, &str, bool); 6] = [
+            ("On main: Fix the login form", Some("main"), "Fix the login form", false),
+            ("WIP on feature/x: 1a2b3c4 Add the table", Some("feature/x"), "1a2b3c4 Add the table", true),
+            ("On (no branch): Try the parser", None, "Try the parser", false),
+            ("WIP on (no branch): 1a2b3c4 Base", None, "1a2b3c4 Base", true),
+            ("On main: Note: with a colon", Some("main"), "Note: with a colon", false),
+            ("stored by a script", None, "stored by a script", false),
+        ];
+        for (subject, branch, message, automatic) in cases {
+            assert_eq!(
+                parse_stash_subject(subject),
+                (branch.map(String::from), message.to_string(), automatic),
+                "{subject}"
+            );
+        }
+    }
+
     #[test]
     fn a_stash_list_is_parsed_and_foreign_entries_are_skipped() {
         let id = |c: char| c.to_string().repeat(40);

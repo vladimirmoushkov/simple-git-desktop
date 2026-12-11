@@ -135,6 +135,10 @@ fn a_bare_repository_has_no_working_checkout_to_write_in() {
         is_untracked: true,
         is_unmerged: false,
         is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
     };
     let error = git.stage(&location, &[file]).unwrap_err();
     assert_eq!(error.downcast_ref::<GitError>().unwrap().message, "Select a working checkout.");

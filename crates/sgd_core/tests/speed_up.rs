@@ -620,6 +620,10 @@ fn a_commit_that_waits_behind_a_speed_up_is_counted_until_the_speed_up_ends() {
                 is_untracked: false,
                 is_unmerged: false,
                 is_submodule: false,
+                changed_inside: false,
+                commit_moved: false,
+                head_object: None,
+                index_object: None,
             };
             git.stage(&location, &[change]).unwrap();
             git.commit(&location, "Change a", None, None, &Cancel::new()).unwrap();

@@ -51,10 +51,31 @@ pub struct Change {
     pub worktree_code: char,
     pub is_untracked: bool,
     pub is_unmerged: bool,
+    /// The path is a submodule (a gitlink in the index or HEAD).
     pub is_submodule: bool,
+    /// A submodule whose own checkout has modified or untracked files (Git's "modified content" or "untracked
+    /// content"): from the status record's `<sub>` field, or from the workspace's submodule scan.
+    pub changed_inside: bool,
+    /// A submodule whose checked-out commit differs from the one the index records (porcelain v2's "SC..": the
+    /// unstaged change Git can stage). A submodule listed only for `changed_inside` has nothing to stage here.
+    pub commit_moved: bool,
+    /// For a submodule: the commit HEAD records (`None` when HEAD has none).
+    pub head_object: Option<String>,
+    /// For a submodule: the commit the index records (`None` when the index has none).
+    pub index_object: Option<String>,
 }
 
 impl Change {
+    /// The unstaged side is something `git add` records: anything but a submodule whose only change is inside its own
+    /// checkout (modified or untracked files there are committed in the submodule, not staged here). C#: `CanStage`.
+    pub fn can_stage(&self) -> bool {
+        self.is_untracked
+            || self.is_unmerged
+            || !self.is_submodule
+            || self.worktree_code != 'M'
+            || self.commit_moved
+    }
+
     pub fn is_staged(&self) -> bool {
         !self.is_untracked && (self.index_code != '.' || self.is_unmerged)
     }

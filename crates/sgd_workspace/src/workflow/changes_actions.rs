@@ -16,7 +16,7 @@
 //! - C# commits through Core's tracked overload with no progress sink; here that is `commit` with a sink that drops the
 //!   reports (the tracked path keeps a failing hook's output in the error's details).
 //! - `UndoCommitDialog` (History's dialog, shared) is ported with this file (`undo_commit_dialog.rs`). The messages
-//!   `BLOCKED_BY_WRITE` and `CHECKOUT_CHANGED` are `HeaderActions`' (that port will own them).
+//!   `BLOCKED_BY_WRITE` and `CHECKOUT_CHANGED` are `HeaderActions`' (`crate::header`).
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -34,11 +34,6 @@ use crate::dialogs::DialogService;
 use crate::operations::{OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::{ComposerEvent, ComposerViewModel};
-
-/// C#: `HeaderActions.BlockedByWrite`.
-pub const BLOCKED_BY_WRITE: &str = "Wait for the running Git operation to finish.";
-/// C#: `HeaderActions.CheckoutChanged`.
-pub const CHECKOUT_CHANGED: &str = "The checkout changed meanwhile. Try again.";
 
 /// C#: `ChangesActions`.
 pub struct ChangesActions {

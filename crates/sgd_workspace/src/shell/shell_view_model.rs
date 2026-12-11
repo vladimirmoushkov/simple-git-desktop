@@ -7,8 +7,11 @@
 //! Seams (C# members not ported yet; each later task plugs in here):
 //! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
 //! - `Updates` (`UpdateCheck`) and `SettingsFeature` (settings, identities, remotes, authentication, speed-up).
-//! - `Title.AttachActions` (`HeaderActions`: the repository, worktree, branch and sync
-//!   commands).
+//!
+//! The header is ported: `dialogs()` is the `DialogService` (the window shows its current dialog), and
+//! `attach_header_actions` is `Title.AttachActions` (`HeaderActions`: the repository, worktree, branch and sync
+//! commands, `HeaderHooks` is the seam to the settings feature). The app does not call it until a dialog host
+//! exists.
 //! - `Platform.Shell` (open folder, terminal, browser): those commands stay "Not available yet". History's actions
 //!   take the clipboard, the launcher, the editor and the file picker with `set_platform` (until the app hands the
 //!   shell its `PlatformServices`, the clipboard is GPUI's and the launches are off).
@@ -18,6 +21,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::rc::Rc;
+
 use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
 use sgd_core::Identity;
 
@@ -25,8 +30,9 @@ use super::{ComposerEvent, ComposerViewModel, StatusViewModel, TitleBarViewModel
 use crate::commands::{self, CommandHandler, CommandRegistry, workspace_commands};
 use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
+use crate::header::{HeaderActions, HeaderHooks};
 use crate::operations::OperationTracker;
-use crate::platform::{FileWatcher, GitDiscovery, OsFamily, PlatformServices};
+use crate::platform::{FilePicker, FileWatcher, GitDiscovery, OsFamily, PlatformServices};
 use crate::settings::SettingsStore;
 use crate::workflow::{
     ChangesActions, ChangesWorkflow, CherryPickActions, CherryPickBanner, CherryPickEvent, HistoryActions,
@@ -53,9 +59,10 @@ pub struct ShellViewModel {
     commands: Entity<CommandRegistry>,
     settings: Entity<SettingsStore>,
     workspace: Entity<WorkspaceController>,
+    dialogs: Entity<DialogService>,
     title: Entity<TitleBarViewModel>,
     status: Entity<StatusViewModel>,
-    dialogs: Entity<DialogService>,
+    os: OsFamily,
     composer: Entity<ComposerViewModel>,
     changes_actions: Entity<ChangesActions>,
     stash_actions: Entity<StashActions>,
@@ -82,15 +89,16 @@ impl ShellViewModel {
             let (operations, settings) = (operations.clone(), settings.clone());
             cx.new(|cx| WorkspaceController::new(discovery, operations, settings, comparisons, watcher, cx))
         };
+        let dialogs = cx.new(|_| DialogService::new());
         let title = {
-            let (workspace, commands) = (workspace.clone(), commands.clone());
-            cx.new(|cx| TitleBarViewModel::new(workspace, commands, cx))
+            let (workspace, commands, operations, settings) =
+                (workspace.clone(), commands.clone(), operations.clone(), settings.clone());
+            cx.new(|cx| TitleBarViewModel::new(workspace, commands, operations, settings, cx))
         };
         let status = {
             let (operations, workspace) = (operations.clone(), workspace.clone());
             cx.new(|cx| StatusViewModel::new(operations, workspace, cx))
         };
-        let dialogs = cx.new(|_| DialogService::new());
         let composer = {
             let (workspace, settings, operations) = (workspace.clone(), settings.clone(), operations.clone());
             cx.new(|cx| ComposerViewModel::new(workspace, settings, operations, cx))
@@ -147,9 +155,10 @@ impl ShellViewModel {
             commands,
             settings,
             workspace,
+            dialogs,
             title,
             status,
-            dialogs,
+            os,
             composer,
             changes_actions,
             stash_actions,
@@ -204,6 +213,19 @@ impl ShellViewModel {
         &self.title
     }
 
+    /// Connects the header's command handlers (repository registry, worktrees, branches, sync): C#
+    /// `Title.AttachActions(dialogs, platform, settings)`. `files` is `PlatformServices.Files`; `hooks` reaches the
+    /// settings feature (`NoHeaderHooks` until it is ported).
+    pub fn attach_header_actions(
+        &self,
+        files: Rc<dyn FilePicker>,
+        hooks: Rc<dyn HeaderHooks>,
+        cx: &mut Context<Self>,
+    ) -> Entity<HeaderActions> {
+        let (dialogs, os) = (self.dialogs.clone(), self.os);
+        self.title.update(cx, |title, cx| title.attach_actions(dialogs, files, hooks, os, cx))
+    }
+
     pub fn status(&self) -> &Entity<StatusViewModel> {
         &self.status
     }
@@ -216,6 +238,7 @@ impl ShellViewModel {
         self.workspace.read(cx).history().clone()
     }
 
+    /// The dialogs the shell shows (C#: `Dialogs`).
     pub fn dialogs(&self) -> &Entity<DialogService> {
         &self.dialogs
     }

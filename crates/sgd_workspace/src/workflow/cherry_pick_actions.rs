@@ -19,13 +19,13 @@ use sgd_core::{
     Cancel, CherryPickOptions, CherryPickResult, CherryPickStop, ConflictSide, GitError, Progress, StashPushResult,
 };
 
-use super::changes_actions::CHECKOUT_CHANGED;
 use super::{
     AfterWrite, ChangeSelection, ChangesWorkflow, CherryPickBanner, CherryPickDialog, CherryPickPlan, CherryPickRules,
     HistoryWorkflow, WorkspaceController, WorkspaceSession, WorkspaceView, group,
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands, cherry_pick_commands as ids};
 use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
+use crate::header::CHECKOUT_CHANGED;
 use crate::operations::{NoticeAction, OperationError, OperationHandle, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 

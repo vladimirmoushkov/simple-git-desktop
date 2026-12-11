@@ -15,7 +15,6 @@ use std::rc::Rc;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{Cancel, Git, RepositoryLocation, StashApplyResult, StashPushResult};
 
-use super::changes_actions::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED};
 use super::{
     AfterWrite, ChangeSelection, ChangesEvent, ChangesWorkflow, StashEvent, StashItem, StashWorkflow,
     WorkspaceController, WorkspaceSession,
@@ -25,6 +24,7 @@ use crate::dialogs::{
     CheckField, ConfirmationDialog, DialogEvent, DialogModel, DialogService, DialogState, FieldId, Form, FormModel,
     TextField,
 };
+use crate::header::{BLOCKED_BY_WRITE, CHECKOUT_CHANGED};
 use crate::operations::{OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 

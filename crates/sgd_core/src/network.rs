@@ -7,7 +7,7 @@
 
 use crate::Git;
 use crate::cancel::{Cancel, Cancelled, invalid_argument};
-use crate::model::RepositoryLocation;
+use crate::model::{RemoteRewrite, RepositoryLocation};
 use crate::mutation::Mutation;
 use crate::parse::lines;
 use crate::process::{full_path, git_error};
@@ -194,6 +194,44 @@ impl Git {
             args.extend(["--set-upstream", "--", first_remote, &refspec]);
             let profile = authentication_for(authentication, Some(first_remote));
             self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Push, cancel, profile)
+        })
+    }
+
+    /// Replaces the remote branch with the local one (`git push --force-with-lease=<ref>:<id> -- <remote>
+    /// <commit>:<ref>`), with progress. C#: `RewriteRemoteAsync(repository, rewrite, progress, token, authentication)`.
+    /// The checks (checkout, upstream, push URL, divergence) run first under the write lock and honour `cancel`; the
+    /// push is cancellable until every object is written. A stopped push changes neither repository, and the prepared
+    /// rewrite stays valid for a later attempt.
+    pub fn rewrite_remote(
+        &self,
+        location: &RepositoryLocation,
+        rewrite: &RemoteRewrite,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&GitAuthentication>,
+    ) -> Result<()> {
+        self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            cancel.check()?;
+            let directory = self.verify_remote_rewrite(location, rewrite)?;
+            cancel.check()?;
+            let args: Vec<String> = [
+                "push".to_string(),
+                "--progress".to_string(),
+                format!("--force-with-lease={}:{}", rewrite.remote_ref, rewrite.expected_remote_commit),
+                "--".to_string(),
+                rewrite.remote.clone(),
+                format!("{}:{}", rewrite.local_commit, rewrite.remote_ref),
+            ]
+            .into();
+            self.run_tracked_command(
+                location,
+                &directory,
+                &args,
+                TrackedOperation::Push,
+                progress,
+                Some(cancel),
+                authentication,
+            )
         })
     }
 

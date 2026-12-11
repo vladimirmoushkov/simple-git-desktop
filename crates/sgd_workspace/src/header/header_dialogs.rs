@@ -238,6 +238,8 @@ impl FormModel for CloneDialog {
             self.suggest_destination();
         } else if field == self.destination {
             self.destination_edited = true;
+        } else if let Some(choice) = self.authentication.as_mut() {
+            choice.field_changed(field, &mut self.form);
         }
     }
 }

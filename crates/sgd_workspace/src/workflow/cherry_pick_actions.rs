@@ -233,6 +233,7 @@ impl CherryPickActions {
         let operation_text =
             if stash { "Stashing changes before the cherry-pick…".to_string() } else { text.clone() };
         let (git, location, ids) = (session.git.clone(), session.location.clone(), plan.ids());
+        let clock = self.workspace.read(cx).clock().clone();
         let work_options = options;
         let run = OperationTracker::run(
             &self.operations,
@@ -248,7 +249,8 @@ impl CherryPickActions {
                     stashed = created;
                     handle.report(Some(&text), None);
                 }
-                let progress = GitOperationProgress::new(handle.clone(), text.trim_end_matches('…'), true, false, None);
+                let progress =
+                    GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
                 match git.cherry_pick(&location, &ids, &work_options, Some(&report), handle.cancel()) {
                     Ok(result) => Ok(Outcome::Done { result: Box::new(result), stashed }),
@@ -437,6 +439,7 @@ impl CherryPickActions {
         let no_commit = banner.state().is_some_and(|state| state.no_commit);
         let text = if skip { "Skipping the commit…" } else { "Continuing the cherry-pick…" };
         let (git, location) = (session.git.clone(), session.location.clone());
+        let clock = self.workspace.read(cx).clock().clone();
         let run = OperationTracker::run(
             &self.operations,
             text,
@@ -444,7 +447,8 @@ impl CherryPickActions {
             None,
             cx,
             move |handle| async move {
-                let progress = GitOperationProgress::new(handle.clone(), text.trim_end_matches('…'), true, false, None);
+                let progress =
+                    GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
                 if skip {
                     git.skip_cherry_pick(&location, Some(&report), handle.cancel())

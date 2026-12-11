@@ -398,6 +398,7 @@ impl Harness {
                     settings,
                     comparisons: None,
                     os: OsInfo::current(),
+                    clock: sgd_workspace::threading::ManualClock::new(),
                 },
                 cx,
             )
@@ -572,7 +573,7 @@ impl<T: 'static> Slot<T> {
 pub fn status(directory: &Path) -> Vec<(String, String)> {
     let output = run(directory, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     let mut entries = Vec::new();
-    let mut fields = output.split(' ').filter(|field| !field.is_empty());
+    let mut fields = output.split('\0').filter(|field| !field.is_empty());
     while let Some(field) = fields.next() {
         let (code, path) = field.split_at(2);
         if code.contains('R') || code.contains('C') {

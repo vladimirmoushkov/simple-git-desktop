@@ -5378,6 +5378,7 @@ dependencies = [
  "serde_json",
  "sgd_core",
  "sgd_model",
+ "sgd_workspace",
  "tempfile",
  "tree-sitter",
  "tree-sitter-c",

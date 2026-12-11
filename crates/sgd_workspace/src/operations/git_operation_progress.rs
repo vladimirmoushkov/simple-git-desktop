@@ -1,4 +1,4 @@
-//! Port of `Operations/GitOperationProgress.cs` and `Settings/SignInWatch.cs`.
+//! Port of `Operations/GitOperationProgress.cs`. The sign-in hint is `settings::SignInWatch` (`Settings/SignInWatch.cs`).
 //!
 //! Shows Core's `Progress` for a long Git operation in the status row: Git's phase and percent while data moves
 //! ("Fetching origin · Receiving objects" 45%), "Waiting for sign-in…" when a transfer that may prompt has not started
@@ -8,67 +8,15 @@
 //! `OperationHandle` coalesces them per frame. Pass `report` as the `progress` argument of Core's functions
 //! (`&|p| progress.report(p)`); drop it when the operation ends.
 //!
-//! Deviation: the sign-in hint waits on a thread of its own with the real clock (C# takes the shell's `TimeProvider`),
-//! and `transfer` (C#: `operation.Options.CanCancel`) is an argument, because the handle does not carry the options.
+//! Deviation: `transfer` (C#: `operation.Options.CanCancel`) is an argument, because the handle does not carry the options.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use sgd_core::Progress;
 
 use super::OperationHandle;
-use crate::threading::Signal;
-
-/// The sign-in hint's delay.
-pub const SIGN_IN_DELAY: Duration = Duration::from_secs(2);
-/// C#: `SignInWatch.Text`.
-pub const SIGN_IN_TEXT: &str = "Waiting for sign-in…";
-
-/// Text mirrored to a second place (the clone dialog). Called on any thread.
-pub type Mirror = Arc<dyn Fn(&str) + Send + Sync>;
-
-/// For a remote command that can open a credential prompt (a browser sign-in, a passphrase, a security-key touch):
-/// when it has not finished after `SIGN_IN_DELAY`, the operation text becomes "Waiting for sign-in…" so the user knows
-/// the window is not stuck, and Cancel stays available. It cannot know whether a prompt is really open, so it says
-/// what is likely; dropping it (the transfer started) stops the hint. C#: `SignInWatch`.
-pub struct SignInWatch {
-    stop: Option<Arc<Signal>>,
-}
-
-impl SignInWatch {
-    /// `may_prompt` false: a watch that does nothing.
-    pub fn start(operation: &OperationHandle, may_prompt: bool, mirror: Option<Mirror>) -> Self {
-        if !may_prompt {
-            return Self { stop: None };
-        }
-        let stop = Arc::new(Signal::new());
-        let (signal, operation) = (stop.clone(), operation.clone());
-        let spawned = std::thread::Builder::new().name("sgd-sign-in".into()).spawn(move || {
-            if signal.wait_timeout(SIGN_IN_DELAY) || operation.is_cancelled() {
-                return;
-            }
-            operation.report(Some(SIGN_IN_TEXT), None);
-            if let Some(mirror) = mirror {
-                mirror(SIGN_IN_TEXT);
-            }
-        });
-        Self { stop: spawned.ok().map(|_| stop) }
-    }
-
-    /// Stops the hint.
-    pub fn stop(&self) {
-        if let Some(stop) = &self.stop {
-            stop.set();
-        }
-    }
-}
-
-impl Drop for SignInWatch {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+use crate::settings::{Mirror, SignInWatch};
+use crate::threading::Clock;
 
 /// C#: `GitOperationProgress`.
 pub struct GitOperationProgress {
@@ -87,15 +35,17 @@ impl GitOperationProgress {
 
     /// `operation`: the tracked operation. `subject`: what runs, without an ellipsis ("Fetching", "Pushing main").
     /// `transfer`: the operation offers Cancel (a network transfer). `may_prompt`: the transport can open a
-    /// credential prompt (`AuthenticationRules::may_prompt`). `mirror`: also receives each text.
+    /// credential prompt (`AuthenticationRules::may_prompt`). `mirror`: also receives each text. `clock` times the
+    /// sign-in hint (C#: the shell's `TimeProvider`).
     pub fn new(
+        clock: &dyn Clock,
         operation: OperationHandle,
         subject: &str,
         transfer: bool,
         may_prompt: bool,
         mirror: Option<Mirror>,
     ) -> Self {
-        let sign_in = SignInWatch::start(&operation, may_prompt && transfer, mirror.clone());
+        let sign_in = SignInWatch::start(&operation, clock, may_prompt && transfer, mirror.clone());
         Self {
             operation,
             subject: subject.trim_end_matches(['…', '.', ' ']).to_string(),

@@ -1,0 +1,1106 @@
+//! Port of `SpeedUpGitTests.cs` (what needs the shell), the shell-needing cases of `SettingsDialogTests.cs`
+//! (`Repository_settings_open_once…`, the identities command, the editor launch) and `DiagnosticsTests.cs`
+//! (`Copy_diagnostics…`, `DiagnosticsGitTests`): the real shell over a real checkout with the settings feature
+//! attached (`ShellViewModel::attach_settings`), the settings commands and the header's hooks.
+//!
+//! Git's speed-ups are a recorder in most tests (the real ones start file monitor daemons); the one test that turns
+//! them on for real stops the daemon it started. Authentication is not exercised against any transport: the clone
+//! dialog's authentication fields are checked offline (a mode that does not fit the URL). Nothing here reaches a
+//! network or the user's credentials. The GitHub accounts command is only checked for being registered and enabled:
+//! running it would read the machine's Git Credential Manager.
+//!
+//! Left out: `The_offer_…` reload of the saved settings file (`SettingsStore` persistence is tested in its module).
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use gpui::{App, AppContext as _, Entity, Task, TestAppContext};
+use sgd_core::{Git, GitSpeedUpResult, RepositoryLocation};
+use sgd_workspace::commands::{CommandRegistry, repository_commands, settings_commands};
+use sgd_workspace::dialogs::{AnyDialog, DialogModel, DialogService};
+use sgd_workspace::header::{CloneDialog, RowTarget};
+use sgd_workspace::operations::{OperationOptions, OperationTracker};
+use sgd_workspace::platform::fake_probe::FakeProbe;
+use sgd_workspace::platform::{
+    ClipboardService, EditorLauncher, FileFilter, FilePicker, GitDiscovery, OsFamily, OsInfo, PlatformServices,
+    ShellLaunchError, ShellLauncher, ThemePreference, ThemeService, ToolDiscovery,
+};
+use sgd_workspace::selectors::RepositoryItem;
+use sgd_workspace::settings::{
+    AppSettings, GitAuthentication, GitAuthenticationKind, GitIdentity, IdentitiesDialog, PathKeys, RecentRepository,
+    RepositorySettingsDialog, SettingsDialog, SettingsFeature, SettingsLocation, SettingsStore, SpeedUpFeature,
+    SpeedUpGit, WaitingWatch,
+};
+use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel, TitleBarViewModel};
+use sgd_workspace::threading::ManualClock;
+use sgd_workspace::workflow::WorkspaceController;
+
+use common::{Sandbox, TestDiscovery, drain, git_executable, pump, run};
+
+// ---------------------------------------------------------------------------------------------- fakes
+
+/// Records what it was asked to open; the editor and shell launcher in one.
+#[derive(Default)]
+struct Launcher {
+    calls: Mutex<Vec<String>>,
+}
+
+impl Launcher {
+    fn record(&self, call: String) -> Result<(), ShellLaunchError> {
+        self.calls.lock().unwrap().push(call);
+        Ok(())
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ShellLauncher for Launcher {
+    fn open_folder(&self, path: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("folder {path}"))
+    }
+    fn reveal_file(&self, path: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("reveal {path}"))
+    }
+    fn open_terminal(&self, directory: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("terminal {directory}"))
+    }
+    fn open_file(&self, path: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("file {path}"))
+    }
+    fn open_uri(&self, uri: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("uri {uri}"))
+    }
+}
+
+impl EditorLauncher for Launcher {
+    fn open_in_editor(&self, editor_path: Option<&str>, file: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("editor {} {file}", editor_path.unwrap_or("(default)")))
+    }
+}
+
+#[derive(Default)]
+struct Clipboard {
+    copied: RefCell<Option<String>>,
+}
+
+impl ClipboardService for Clipboard {
+    fn set_text(&self, text: &str, _cx: &mut App) -> anyhow::Result<()> {
+        *self.copied.borrow_mut() = Some(text.to_string());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Files {
+    folders: RefCell<VecDeque<Option<String>>>,
+}
+
+impl FilePicker for Files {
+    fn pick_folder(&self, _title: &str, _start: Option<&str>, _cx: &mut App) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(self.folders.borrow_mut().pop_front().flatten()))
+    }
+
+    fn pick_file(
+        &self,
+        _title: &str,
+        _start: Option<&str>,
+        _filters: &[FileFilter],
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(None))
+    }
+
+    fn pick_save_file(
+        &self,
+        _title: &str,
+        _suggested: Option<&str>,
+        _start: Option<&str>,
+        _filters: &[FileFilter],
+        _cx: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(None))
+    }
+}
+
+struct NoGit;
+
+impl GitDiscovery for NoGit {
+    fn find_git(&self) -> Option<String> {
+        None
+    }
+    fn candidates(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Records the speed-up calls instead of running Git. C#: `RecordingSpeedUpGit` (without the gate: a test's
+/// background work cannot wait for the test thread).
+#[derive(Default)]
+struct Recorder {
+    applied: Mutex<Vec<String>>,
+    removed: Mutex<Vec<String>>,
+    fail_in: Mutex<Option<String>>,
+    waiting: AtomicUsize,
+}
+
+impl Recorder {
+    fn applied(&self) -> Vec<String> {
+        self.applied.lock().unwrap().clone()
+    }
+
+    fn removed(&self) -> Vec<String> {
+        self.removed.lock().unwrap().clone()
+    }
+
+    fn directory(location: &RepositoryLocation) -> String {
+        location.command_directory().to_string_lossy().into_owned()
+    }
+}
+
+impl SpeedUpGit for Recorder {
+    fn apply(&self, _git: &Git, location: &RepositoryLocation) -> anyhow::Result<GitSpeedUpResult> {
+        let path = Self::directory(location);
+        if self.fail_in.lock().unwrap().as_deref().is_some_and(|fail| PathKeys::same(Some(&path), Some(fail))) {
+            anyhow::bail!("error: could not lock config file .git/config: File exists");
+        }
+        self.applied.lock().unwrap().push(path);
+        Ok(GitSpeedUpResult { file_monitor: true, untracked_cache: true, submodules: 0 })
+    }
+
+    fn remove(&self, _git: &Git, location: &RepositoryLocation) -> anyhow::Result<()> {
+        self.removed.lock().unwrap().push(Self::directory(location));
+        Ok(())
+    }
+
+    fn writes_waiting_behind(&self, _git: &Git, _location: &RepositoryLocation) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- the rig
+
+/// C#: `HeaderHarness` with the settings feature: the real shell over real Git, the feature attached, the speed-up
+/// calls recorded, throwaway settings.
+struct Rig {
+    shell: Entity<ShellViewModel>,
+    controller: Entity<WorkspaceController>,
+    operations: Entity<OperationTracker>,
+    settings: Entity<SettingsStore>,
+    commands: Entity<CommandRegistry>,
+    dialogs: Entity<DialogService>,
+    title: Entity<TitleBarViewModel>,
+    feature: Rc<SettingsFeature>,
+    files: Rc<Files>,
+    launcher: Arc<Launcher>,
+    clipboard: Rc<Clipboard>,
+    recorder: Arc<Recorder>,
+    _folder: Sandbox,
+}
+
+impl Rig {
+    /// A shell that has not started: `configure` edits the settings first (the offer, the list). Git speed-ups are
+    /// recorded.
+    fn new(cx: &mut TestAppContext, configure: impl FnOnce(&mut AppSettings)) -> Rig {
+        Self::with_git(cx, Arc::new(TestDiscovery), configure)
+    }
+
+    fn with_git(cx: &mut TestAppContext, git: Arc<dyn GitDiscovery>, configure: impl FnOnce(&mut AppSettings)) -> Rig {
+        let folder = Sandbox::new("settings-shell");
+        let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
+        settings.load();
+        settings.update(|settings| {
+            // Nothing is offered unless a test asks.
+            settings.speed_up_git_offered = true;
+            configure(settings);
+        });
+        let launcher = Arc::new(Launcher::default());
+        let clipboard = Rc::new(Clipboard::default());
+        let files = Rc::new(Files::default());
+        let theme = cx.new(|_| ThemeService::new(ThemePreference::System, false));
+        let platform = PlatformServices {
+            git: git.clone(),
+            shell: launcher.clone(),
+            editor: launcher.clone(),
+            clipboard: clipboard.clone(),
+            files: files.clone(),
+            theme,
+            watcher: None,
+        };
+        let shell = cx.new(|cx| {
+            ShellViewModel::new(
+                ShellOptions {
+                    discovery: git,
+                    watcher: None,
+                    settings,
+                    comparisons: None,
+                    os: OsInfo::current(),
+                    clock: ManualClock::new(),
+                },
+                cx,
+            )
+        });
+        let discovery = Arc::new(ToolDiscovery::new(Arc::new(FakeProbe::new(OsInfo::current()))));
+        let feature = shell.update(cx, |shell, cx| {
+            shell.attach_settings(
+                SettingsOptions {
+                    platform,
+                    discovery,
+                    running: sgd_workspace::settings::ReleaseVersion::parse("0.34.0"),
+                    packaged: false,
+                },
+                cx,
+            )
+        });
+        let recorder = Arc::new(Recorder::default());
+        feature.speed_up().update(cx, |speed_up, _| speed_up.use_git_calls(recorder.clone()));
+        let (controller, operations, settings, commands, dialogs, title) = shell.read_with(cx, |shell, _| {
+            (
+                shell.workspace().clone(),
+                shell.operations().clone(),
+                shell.settings().clone(),
+                shell.commands().clone(),
+                shell.dialogs().clone(),
+                shell.title().clone(),
+            )
+        });
+        Rig {
+            shell,
+            controller,
+            operations,
+            settings,
+            commands,
+            dialogs,
+            title,
+            feature,
+            files,
+            launcher,
+            clipboard,
+            recorder,
+            _folder: folder,
+        }
+    }
+
+    /// C#: `HeaderHarness.Open`: starts the shell on `path` and waits for it.
+    fn start(&self, cx: &mut TestAppContext, path: Option<&Path>) {
+        self.shell.update(cx, |shell, cx| shell.start(path, cx));
+        if let Some(path) = path {
+            self.wait_for_checkout(cx, path);
+        }
+        drain(cx, 50);
+    }
+
+    fn open(&self, cx: &mut TestAppContext, path: &Path) {
+        self.controller.update(cx, |controller, cx| controller.open(path, cx));
+        self.wait_for_checkout(cx, path);
+    }
+
+    fn wait_for_checkout(&self, cx: &mut TestAppContext, path: &Path) {
+        let wanted = name_of(path);
+        let opened = pump(cx, |cx| {
+            self.controller.read_with(cx, |c, _| {
+                c.session().is_some_and(|session| name_of(Path::new(&session.checkout_path())) == wanted)
+                    && !c.is_opening()
+            }) && self.title.read_with(cx, |title, cx| title.remotes(cx).is_some())
+        });
+        assert!(opened, "{} did not open: {:?}", path.display(), self.error_details(cx));
+    }
+
+    fn execute(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        let registry = self.commands.clone();
+        let window = cx.add_empty_window();
+        window.update(|window, cx| CommandRegistry::execute(&registry, id, window, cx))
+    }
+
+    fn can_execute(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        self.commands.read_with(cx, |registry, cx| registry.can_execute(id, cx))
+    }
+
+    fn current_dialog(&self, cx: &mut TestAppContext) -> Option<AnyDialog> {
+        self.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned())
+    }
+
+    fn dialog<D: DialogModel>(&self, cx: &mut TestAppContext) -> Entity<D> {
+        let found = pump(cx, |cx| self.current_dialog(cx).and_then(|dialog| dialog.downcast::<D>()).is_some());
+        assert!(found, "expected {}", std::any::type_name::<D>());
+        self.current_dialog(cx).and_then(|dialog| dialog.downcast::<D>()).unwrap()
+    }
+
+    fn accept<D: DialogModel>(&self, cx: &mut TestAppContext, dialog: &Entity<D>) {
+        let any = self.current_dialog(cx).expect("a dialog is open");
+        assert_eq!(any.entity_id(), dialog.entity_id(), "another dialog is on top");
+        let (can, error) = dialog.read_with(cx, |d, cx| (d.can_accept(cx), d.dialog().error.clone()));
+        assert!(can, "the dialog cannot be accepted: {error:?}");
+        cx.update(|cx| any.accept(cx));
+        pump(cx, |cx| {
+            dialog.read_with(cx, |d, _| d.dialog().is_closed() || (d.dialog().has_error() && !d.dialog().is_busy()))
+        });
+    }
+
+    fn cancel<D: DialogModel>(&self, cx: &mut TestAppContext, dialog: &Entity<D>) {
+        let any = self.current_dialog(cx).expect("a dialog is open");
+        assert_eq!(any.entity_id(), dialog.entity_id());
+        cx.update(|cx| any.cancel(cx));
+        cx.run_until_parked();
+    }
+
+    fn notice(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.operations.read_with(cx, |o, _| o.notice().map(ToString::to_string))
+    }
+
+    fn notice_buttons(&self, cx: &mut TestAppContext) -> Vec<(String, Option<String>)> {
+        self.operations.read_with(cx, |o, _| {
+            o.notice_actions()
+                .iter()
+                .map(|action| (action.label.to_string(), action.tooltip.as_ref().map(ToString::to_string)))
+                .collect()
+        })
+    }
+
+    /// Presses a notice button (the status row's quiet buttons).
+    fn press(&self, cx: &mut TestAppContext, label: &str) {
+        let operations = self.operations.clone();
+        let window = cx.add_empty_window();
+        window.update(|window, cx| operations.update(cx, |tracker, cx| tracker.run_notice_action(label, window, cx)));
+    }
+
+    fn wait_notice(&self, cx: &mut TestAppContext, text: &str) {
+        let reached = pump(cx, |cx| self.notice(cx).as_deref() == Some(text));
+        assert!(reached, "notice {:?}, wanted {text:?}; error {:?}", self.notice(cx), self.error_details(cx));
+    }
+
+    fn error_details(&self, cx: &mut TestAppContext) -> String {
+        self.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone()).unwrap_or_default())
+    }
+
+    fn current_settings(&self, cx: &mut TestAppContext) -> AppSettings {
+        self.settings.read_with(cx, |store, _| store.current().clone())
+    }
+
+    fn update_settings(&self, cx: &mut TestAppContext, change: impl FnOnce(&mut AppSettings)) {
+        self.settings.update(cx, |store, cx| store.update_in(cx, change));
+    }
+
+    fn common_directory(&self, cx: &mut TestAppContext) -> String {
+        self.controller
+            .read_with(cx, |c, _| c.session().unwrap().location.common_directory.to_string_lossy().into_owned())
+    }
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn text_of(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn recent(directory: &Path) -> RecentRepository {
+    let text = text_of(directory);
+    RecentRepository::new(text_of(&directory.join(".git")), text.clone(), text, None)
+}
+
+fn repository(sandbox: &Sandbox, name: &str) -> PathBuf {
+    sandbox.repository(name, &[("README.md", &format!("# {name}\n"))])
+}
+
+/// A bare origin with main, and the repository that published it.
+fn published(sandbox: &Sandbox, name: &str) -> (PathBuf, PathBuf) {
+    let source = repository(sandbox, name);
+    let origin = sandbox.path(&[&format!("{name}-origin.git")]);
+    run(&sandbox.root, &["init", "--bare", "--quiet", "--initial-branch=main", &text_of(&origin)]);
+    run(&source, &["remote", "add", "origin", &text_of(&origin)]);
+    run(&source, &["push", "--quiet", "-u", "origin", "main"]);
+    (origin, source)
+}
+
+/// `git config --local --get key`, or `None` when it is not set.
+fn local(directory: &Path, key: &str) -> Option<String> {
+    let output = Command::new(git_executable())
+        .args(["config", "--local", "--get", key])
+        .current_dir(directory)
+        .output()
+        .expect("git runs");
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Stops the file monitor a real speed-up started, also when the test fails.
+struct StopDaemon(PathBuf);
+
+impl Drop for StopDaemon {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = Command::new(git_executable()).args(["fsmonitor--daemon", "stop"]).current_dir(&self.0).output();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- labels and defaults
+
+#[test]
+fn labels_and_hints_name_what_each_platform_turns_on() {
+    assert_eq!(SpeedUpFeature::CHECK_LABEL, "Speed up Git for this repository");
+    assert_eq!(SpeedUpFeature::SETTING_LABEL, "Speed up Git");
+    let both = "Turns on Git's file monitor and untracked-files cache. Other Git tools use them too.";
+    assert_eq!(SpeedUpFeature::hint(OsFamily::Windows), both);
+    assert_eq!(SpeedUpFeature::hint(OsFamily::MacOs), both);
+    assert_eq!(
+        SpeedUpFeature::hint(OsFamily::Linux),
+        "Turns on Git's untracked-files cache. Other Git tools use it too."
+    );
+}
+
+#[gpui::test]
+fn the_clone_checkbox_is_ticked_by_default_and_follows_the_last_answer(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    rig.start(cx, None);
+    let speed_up = rig.feature.speed_up().clone();
+    assert!(speed_up.read_with(cx, |feature, cx| feature.default_choice(cx)));
+
+    assert!(rig.execute(cx, repository_commands::CLONE));
+    let dialog = rig.dialog::<CloneDialog>(cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.speed_up_checked()));
+    rig.cancel(cx, &dialog);
+
+    speed_up.update(cx, |feature, cx| feature.remember_choice(false, cx));
+    assert!(!speed_up.read_with(cx, |feature, cx| feature.default_choice(cx)));
+    assert_eq!(rig.current_settings(cx).speed_up_git, Some(false));
+    assert!(rig.execute(cx, repository_commands::CLONE));
+    let dialog = rig.dialog::<CloneDialog>(cx);
+    assert!(!dialog.read_with(cx, |dialog, _| dialog.speed_up_checked()));
+    rig.cancel(cx, &dialog);
+}
+
+// ---------------------------------------------------------------------------------------------- adding a repository
+
+#[gpui::test]
+fn add_existing_speeds_up_a_new_repository_with_undo_and_undo_turns_it_off_with_real_git(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("speed-real");
+    let repo = repository(&sandbox, "added");
+    let _stop = StopDaemon(repo.clone());
+    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    // Core's own calls: the one test that turns the speed-ups on for real.
+    rig.feature
+        .speed_up()
+        .update(cx, |speed_up, _| speed_up.use_git_calls(Arc::new(sgd_workspace::settings::CoreSpeedUpGit)));
+    rig.start(cx, None);
+    rig.files.folders.borrow_mut().push_back(Some(text_of(&repo)));
+    assert!(rig.execute(cx, repository_commands::ADD_EXISTING));
+    rig.wait_for_checkout(cx, &repo);
+    rig.wait_notice(cx, "Git speed-ups turned on for added");
+    assert_eq!(local(&repo, "core.untrackedCache").as_deref(), Some("true"));
+    assert_eq!(
+        local(&repo, "core.fsmonitor").as_deref(),
+        if cfg!(any(windows, target_os = "macos")) { Some("true") } else { None }
+    );
+    assert_eq!(
+        rig.notice_buttons(cx),
+        [("Undo".to_string(), Some("Turn Git's speed-ups off again for added".to_string()))]
+    );
+
+    rig.press(cx, "Undo");
+    rig.wait_notice(cx, "Git speed-ups turned off for added");
+    assert_eq!(local(&repo, "core.untrackedCache"), None);
+    assert_eq!(local(&repo, "core.fsmonitor"), None);
+    assert!(rig.notice_buttons(cx).is_empty());
+    // Undo is an answer: the next add asks with the box unticked.
+    assert_eq!(rig.current_settings(cx).speed_up_git, Some(false));
+}
+
+#[gpui::test]
+fn add_existing_leaves_a_listed_repository_alone_and_follows_a_no(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("speed-listed");
+    let listed = repository(&sandbox, "listed");
+    let fresh = repository(&sandbox, "fresh");
+    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    rig.start(cx, Some(&listed));
+    assert!(pump(cx, |cx| rig.settings.read_with(cx, |s, _| s.current().recent.len() == 1)));
+    rig.open(cx, &fresh);
+
+    // Already in the list: opening it again through Add existing changes nothing.
+    rig.files.folders.borrow_mut().push_back(Some(text_of(&listed)));
+    assert!(rig.execute(cx, repository_commands::ADD_EXISTING));
+    rig.wait_for_checkout(cx, &listed);
+    drain(cx, 300);
+    assert!(rig.recorder.applied().is_empty());
+
+    // A new one while the answer is no: nothing either.
+    rig.update_settings(cx, |settings| settings.speed_up_git = Some(false));
+    let other = repository(&sandbox, "other");
+    rig.files.folders.borrow_mut().push_back(Some(text_of(&other)));
+    assert!(rig.execute(cx, repository_commands::ADD_EXISTING));
+    rig.wait_for_checkout(cx, &other);
+    drain(cx, 300);
+    assert!(rig.recorder.applied().is_empty());
+}
+
+#[gpui::test]
+fn initialize_speeds_up_the_new_repository_silently_with_undo(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("speed-init");
+    let folder = sandbox.path(&["seedling"]);
+    std::fs::create_dir_all(&folder).unwrap();
+    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    rig.start(cx, None);
+    rig.files.folders.borrow_mut().push_back(Some(text_of(&folder)));
+    assert!(rig.execute(cx, repository_commands::INITIALIZE));
+    rig.wait_for_checkout(cx, &folder);
+    rig.wait_notice(cx, "Git speed-ups turned on for seedling");
+    let applied = rig.recorder.applied();
+    assert_eq!(applied.len(), 1);
+    assert!(PathKeys::same(Some(&applied[0]), Some(&text_of(&folder))), "{applied:?}");
+    let labels: Vec<String> = rig.notice_buttons(cx).into_iter().map(|(label, _)| label).collect();
+    assert_eq!(labels, ["Undo"]);
+
+    // Undo goes through the recorder too.
+    rig.press(cx, "Undo");
+    rig.wait_notice(cx, "Git speed-ups turned off for seedling");
+    assert_eq!(rig.recorder.removed().len(), 1);
+    assert_eq!(rig.current_settings(cx).speed_up_git, Some(false));
+}
+
+#[gpui::test]
+fn clone_speeds_up_when_ticked_without_undo_and_unticked_remembers_no(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("speed-clone");
+    let (origin, _) = published(&sandbox, "orchard");
+    let parent = sandbox.path(&["clones"]);
+    std::fs::create_dir_all(&parent).unwrap();
+    let rig = Rig::new(cx, |settings| settings.speed_up_git = None);
+    rig.start(cx, None);
+
+    assert!(rig.execute(cx, repository_commands::CLONE));
+    let dialog = rig.dialog::<CloneDialog>(cx);
+    let (url, destination) = dialog.read_with(cx, |d, _| (d.url, d.destination));
+    set_text(cx, &dialog, url, &text_of(&origin));
+    set_text(cx, &dialog, destination, &text_of(&parent.join("ticked")));
+    rig.accept(cx, &dialog);
+    rig.wait_for_checkout(cx, &parent.join("ticked"));
+    rig.wait_notice(cx, "Git speed-ups turned on for ticked");
+    assert_eq!(rig.recorder.applied().len(), 1);
+    assert!(rig.notice_buttons(cx).is_empty());
+    assert_eq!(rig.current_settings(cx).speed_up_git, Some(true));
+
+    assert!(rig.execute(cx, repository_commands::CLONE));
+    let dialog = rig.dialog::<CloneDialog>(cx);
+    assert!(dialog.read_with(cx, |d, _| d.speed_up_checked()));
+    let (url, destination, speed_up) = dialog.read_with(cx, |d, _| (d.url, d.destination, d.speed_up));
+    dialog.update(cx, |dialog, cx| {
+        sgd_workspace::dialogs::form::edit(dialog, cx, |form| form.set_checked(speed_up, false));
+    });
+    set_text(cx, &dialog, url, &text_of(&origin));
+    set_text(cx, &dialog, destination, &text_of(&parent.join("unticked")));
+    rig.accept(cx, &dialog);
+    rig.wait_for_checkout(cx, &parent.join("unticked"));
+    drain(cx, 300);
+    assert_eq!(rig.notice(cx).as_deref(), Some("Repository cloned"));
+    assert_eq!(rig.recorder.applied().len(), 1);
+    assert_eq!(rig.current_settings(cx).speed_up_git, Some(false));
+}
+
+fn set_text<D: sgd_workspace::dialogs::FormModel>(
+    cx: &mut TestAppContext,
+    dialog: &Entity<D>,
+    field: sgd_workspace::dialogs::FieldId,
+    text: &str,
+) {
+    dialog.update(cx, |dialog, cx| {
+        sgd_workspace::dialogs::form::edit(dialog, cx, |form| form.set_text(field, text));
+    });
+}
+
+// ---------------------------------------------------------------------------------------------- Repository settings
+
+#[gpui::test]
+fn repository_settings_open_once_apply_the_speed_up_and_remotes_need_a_checkout(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-settings");
+    let repo = repository(&sandbox, "tended");
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    // "Add remote…" and Repository settings need a checkout.
+    assert!(!rig.can_execute(cx, settings_commands::CONFIGURE_REMOTE));
+    assert!(!rig.can_execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    rig.open(cx, &repo);
+    assert!(rig.can_execute(cx, settings_commands::CONFIGURE_REMOTE));
+    assert!(rig.can_execute(cx, repository_commands::REPOSITORY_SETTINGS));
+
+    assert!(rig.execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+    // One at a time: both commands are off while it is open, and a second request does nothing.
+    cx.run_until_parked();
+    assert!(!rig.can_execute(cx, settings_commands::CONFIGURE_REMOTE));
+    assert!(!rig.can_execute(cx, repository_commands::REPOSITORY_SETTINGS));
+    assert!(cx.update(|cx| rig.feature.open_repository_settings(None, cx)).is_none());
+    assert_eq!(rig.dialogs.read_with(cx, |dialogs, _| dialogs.pending()), 0);
+
+    assert!(pump(cx, |cx| dialog.read_with(cx, |dialog, _| dialog.can_change_speed_up())));
+    assert!(!dialog.read_with(cx, |dialog, _| dialog.speed_up()));
+    dialog.update(cx, |dialog, cx| dialog.set_speed_up(true, cx));
+    rig.accept(cx, &dialog);
+    rig.wait_notice(cx, "Git speed-ups turned on for tended");
+    assert_eq!(rig.recorder.applied().len(), 1);
+    assert!(rig.notice_buttons(cx).is_empty());
+    // Closed: it can open again.
+    assert!(rig.can_execute(cx, settings_commands::CONFIGURE_REMOTE));
+}
+
+#[gpui::test]
+fn saving_repository_settings_rereads_the_remotes_and_refreshes_the_idle_checkout(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("repository-saved");
+    let repo = repository(&sandbox, "remoted");
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    assert_eq!(rig.title.read_with(cx, |title, cx| title.remotes(cx).map(|remotes| remotes.len())), Some(0));
+    run(&repo, &["remote", "add", "origin", "https://git.example.com/team/remoted.git"]);
+    let common = rig.common_directory(cx);
+    let generation = rig.controller.read_with(cx, |c, _| c.generation());
+    cx.update(|cx| rig.feature.host().shell.repository_saved(&common, cx));
+    assert!(pump(cx, |cx| {
+        rig.title.read_with(cx, |title, cx| title.remotes(cx).is_some_and(|remotes| remotes.len() == 1))
+    }));
+    assert!(pump(cx, |cx| rig.controller.read_with(cx, |c, _| c.generation() > generation && !c.is_opening())));
+
+    // Another repository: nothing is read.
+    let before = rig.controller.read_with(cx, |c, _| c.generation());
+    cx.update(|cx| rig.feature.host().shell.repository_saved(&text_of(&sandbox.path(&["elsewhere", ".git"])), cx));
+    drain(cx, 200);
+    assert_eq!(rig.controller.read_with(cx, |c, _| c.generation()), before);
+}
+
+#[gpui::test]
+fn a_repository_that_is_not_open_opens_its_settings_from_the_flyout_row(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("row-settings");
+    let listed = repository(&sandbox, "listed");
+    let other = repository(&sandbox, "other");
+    let rig = Rig::new(cx, |settings| settings.recent.push(recent(&other)));
+    rig.start(cx, None);
+    rig.open(cx, &listed);
+    let item = RepositoryItem::new(recent(&other), false, Some(text_of(&other)), false, None);
+    let actions = rig.title.read_with(cx, |title, _| title.actions().cloned()).expect("attached");
+    assert!(actions.update(cx, |actions, cx| actions.run_row_action(
+        repository_commands::REPOSITORY_SETTINGS,
+        RowTarget::Repository(Arc::new(item)),
+        cx
+    )));
+    let dialog = rig.dialog::<RepositorySettingsDialog>(cx);
+    assert_eq!(
+        dialog.read_with(cx, |dialog, _| dialog.entry().main_path.clone()),
+        text_of(&other),
+        "the row's repository, not the open one"
+    );
+    rig.cancel(cx, &dialog);
+}
+
+// ---------------------------------------------------------------------------------------------- Settings and identities
+
+#[gpui::test]
+fn the_settings_command_opens_the_dialog_once_and_the_identities_command_saves_at_once(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    assert!(rig.can_execute(cx, settings_commands::OPEN_SETTINGS));
+    assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    let settings = rig.dialog::<SettingsDialog>(cx);
+    cx.run_until_parked();
+    // Disabled while a dialog is open.
+    assert!(!rig.can_execute(cx, settings_commands::OPEN_SETTINGS));
+    assert!(!rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    rig.cancel(cx, &settings);
+    assert!(rig.can_execute(cx, settings_commands::OPEN_SETTINGS));
+
+    // The identities command is its own save and cancel unit: Save writes the profiles at once.
+    assert!(rig.execute(cx, settings_commands::EDIT_IDENTITIES));
+    let identities = rig.dialog::<IdentitiesDialog>(cx);
+    assert!(!identities.read_with(cx, |dialog, _| dialog.is_deferred()));
+    identities.update(cx, |dialog, _| {
+        dialog
+            .editor
+            .add(&GitIdentity { name: "Mira Okafor".into(), email: "mira@example.com".into() })
+            .expect("a complete identity");
+    });
+    rig.accept(cx, &identities);
+    drain(cx, 50);
+    let profiles = rig.current_settings(cx).author_profiles;
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].email, "mira@example.com");
+
+    // GitHub accounts: registered and enabled (running it would read the machine's credential manager).
+    assert!(rig.can_execute(cx, settings_commands::GITHUB_ACCOUNTS));
+}
+
+#[gpui::test]
+fn the_settings_commands_are_registered_with_their_labels(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |_| {});
+    let label = |id: &str, cx: &mut TestAppContext| {
+        rig.commands.read_with(cx, |registry, _| registry.get(id).map(|c| (c.label().to_string(), c.is_implemented())))
+    };
+    assert_eq!(label(settings_commands::OPEN_SETTINGS, cx), Some(("Settings".into(), true)));
+    assert_eq!(label(settings_commands::EDIT_IDENTITIES, cx), Some(("Edit identities…".into(), true)));
+    assert_eq!(label(settings_commands::GITHUB_ACCOUNTS, cx), Some(("GitHub accounts…".into(), true)));
+    assert_eq!(label(settings_commands::CONFIGURE_REMOTE, cx), Some(("Add remote…".into(), true)));
+    assert_eq!(label(settings_commands::COPY_DIAGNOSTICS, cx), Some(("Copy diagnostics".into(), true)));
+    assert_eq!(label(repository_commands::REPOSITORY_SETTINGS, cx), Some(("Repository settings".into(), true)));
+}
+
+#[gpui::test]
+fn the_editor_chosen_in_settings_opens_files_else_the_default(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |_| {});
+    let default = cx.update(|cx| rig.feature.open_in_editor("a.txt", cx));
+    cx.run_until_parked();
+    drop(default);
+    rig.update_settings(cx, |settings| settings.editor_path = Some("/opt/ed/edit".into()));
+    let chosen = cx.update(|cx| rig.feature.open_in_editor("b.txt", cx));
+    cx.run_until_parked();
+    drop(chosen);
+    assert_eq!(rig.launcher.calls(), ["editor (default) a.txt", "editor /opt/ed/edit b.txt"]);
+}
+
+#[gpui::test]
+fn choosing_another_git_reopens_the_open_checkout_with_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("use-git");
+    let repo = repository(&sandbox, "reopened");
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    let generation = rig.controller.read_with(cx, |c, _| c.generation());
+    // The same executable by another spelling is still "another choice": the checkout is read again.
+    let chosen = git_executable().display().to_string();
+    cx.update(|cx| rig.feature.host().use_git(Some(chosen.clone()), cx));
+    assert!(pump(cx, |cx| rig.controller.read_with(cx, |c, _| c.generation() > generation && !c.is_opening())));
+    let used = rig.controller.read_with(cx, |c, _| c.session().unwrap().git.executable.display().to_string());
+    assert_eq!(used, chosen);
+    assert_eq!(rig.feature.host().saved_git.current().as_deref(), Some(chosen.as_str()));
+}
+
+// ---------------------------------------------------------------------------------------------- Copy diagnostics
+
+#[gpui::test]
+fn copy_diagnostics_without_a_repository_says_none_is_open_and_says_so_in_the_status_row(cx: &mut TestAppContext) {
+    let rig = Rig::with_git(cx, Arc::new(NoGit), |_| {});
+    rig.start(cx, None);
+    let text = pump_task(cx, |cx| rig.feature.collect_diagnostics(cx));
+    assert!(text.starts_with("Simple Git Desktop "), "{text}");
+    assert!(text.contains("\nGit: not found\n"), "{text}");
+    assert!(text.ends_with("\nRepository: none open\n"), "{text}");
+
+    assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    let settings = rig.dialog::<SettingsDialog>(cx);
+    assert!(rig.can_execute(cx, settings_commands::COPY_DIAGNOSTICS));
+    assert!(rig.execute(cx, settings_commands::COPY_DIAGNOSTICS));
+    assert!(pump(cx, |_| rig.clipboard.copied.borrow().is_some()));
+    rig.wait_notice(cx, "Diagnostics copied. Paste them into your bug report.");
+    assert!(!rig.operations.read_with(cx, |o, _| o.has_error()));
+    assert_eq!(
+        settings.read_with(cx, |dialog, _| dialog.diagnostics_hint().to_string()),
+        SettingsDialog::DIAGNOSTICS_COPIED_TEXT
+    );
+    rig.cancel(cx, &settings);
+}
+
+#[gpui::test]
+fn copy_diagnostics_reports_counts_and_never_names_the_user_or_the_repository(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("diagnostics");
+    let checkout = repository(&sandbox, "orchard-secret");
+    run(&checkout, &["remote", "add", "origin", "https://git.example.com/mira-okafor/orchard-secret.git"]);
+    run(&checkout, &["config", "user.name", "Mira Okafor"]);
+    run(&checkout, &["config", "user.email", "mira.okafor@example.com"]);
+    run(&checkout, &["switch", "--quiet", "-c", "feature/hidden-branch-name"]);
+    let linked = sandbox.path(&["orchard-secret-linked"]);
+    run(&checkout, &["worktree", "add", "--quiet", "-b", "other-secret-branch", &text_of(&linked)]);
+
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &checkout);
+    assert!(rig.execute(cx, settings_commands::COPY_DIAGNOSTICS));
+    assert!(pump(cx, |_| rig.clipboard.copied.borrow().is_some()), "nothing was copied");
+    let text = rig.clipboard.copied.borrow().clone().unwrap();
+
+    assert!(text.starts_with("Simple Git Desktop "), "{text}");
+    assert!(text.contains("\nGit: git version "), "{text}");
+    assert!(
+        text.contains("\nRepository: open\n  Worktrees: 2\n  Submodules (initialized): 0\n  Remotes: 1\n"),
+        "{text}"
+    );
+    assert!(text.contains("\n  core.untrackedCache: off\n"), "{text}");
+    assert_eq!(rig.notice(cx).as_deref(), Some("Diagnostics copied. Paste them into your bug report."));
+
+    let lower = text.to_lowercase();
+    for secret in [
+        "orchard-secret",
+        "hidden-branch-name",
+        "other-secret-branch",
+        "example.com",
+        "mira",
+        "okafor",
+        &text_of(&checkout).to_lowercase(),
+        &text_of(&linked).to_lowercase(),
+        &text_of(&sandbox.root).to_lowercase(),
+    ] {
+        assert!(!lower.contains(secret), "{secret:?} is in the text:\n{text}");
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+        && home.len() > 3
+    {
+        assert!(!lower.contains(&home.to_lowercase()), "the home folder is in the text:\n{text}");
+    }
+    if let Ok(user) = std::env::var("USERNAME").or_else(|_| std::env::var("USER"))
+        && user.len() >= 3
+    {
+        assert!(!lower.contains(&user.to_lowercase()), "the user name is in the text:\n{text}");
+    }
+}
+
+/// Runs a task the app made and waits for its value.
+fn pump_task<T: 'static>(cx: &mut TestAppContext, make: impl FnOnce(&mut App) -> Task<T>) -> T {
+    let slot = Rc::new(RefCell::new(None));
+    let task = cx.update(make);
+    let sink = slot.clone();
+    cx.update(|cx| {
+        cx.spawn(async move |_| {
+            *sink.borrow_mut() = Some(task.await);
+        })
+        .detach()
+    });
+    assert!(pump(cx, |_| slot.borrow().is_some()), "the task did not finish");
+    slot.borrow_mut().take().unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------- the clone dialog's authentication
+
+#[gpui::test]
+fn the_clone_dialog_has_authentication_fields_and_refuses_a_mode_that_does_not_fit_the_url(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("clone-auth");
+    let parent = sandbox.path(&["clones"]);
+    std::fs::create_dir_all(&parent).unwrap();
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    assert!(rig.execute(cx, repository_commands::CLONE));
+    let dialog = rig.dialog::<CloneDialog>(cx);
+    let (url, destination) = dialog.read_with(cx, |d, _| (d.url, d.destination));
+    // Git defaults: no authentication chosen.
+    assert_eq!(dialog.read_with(cx, |d, _| d.authentication()), None);
+    // The fields follow the dialog's own: after the URL and the destination, before "Speed up Git…".
+    let labels: Vec<String> = dialog.read_with(cx, |d, _| {
+        sgd_workspace::dialogs::FormModel::form(d).fields().map(|(_, field)| field.label().to_string()).collect()
+    });
+    assert_eq!(
+        labels,
+        [
+            "Repository URL",
+            "Destination folder",
+            "Authentication",
+            "SSH client",
+            "Private key file",
+            "Speed up Git for this repository"
+        ]
+    );
+    let mode = dialog.read_with(cx, |d, _| {
+        sgd_workspace::dialogs::FormModel::form(d)
+            .fields()
+            .find(|(_, field)| field.label().as_ref() == "Authentication")
+            .map(|(id, _)| id)
+            .unwrap()
+    });
+    // HTTPS · Git Credential Manager for a local path: refused before Git runs.
+    dialog.update(cx, |dialog, cx| {
+        sgd_workspace::dialogs::form::edit(dialog, cx, |form| form.select(mode, Some("1")));
+    });
+    assert_eq!(
+        dialog.read_with(cx, |d, _| d.authentication().map(|a| a.kind)),
+        Some(sgd_core::GitAuthenticationKind::HttpsGcm)
+    );
+    set_text(cx, &dialog, url, &text_of(&sandbox.path(&["nowhere.git"])));
+    set_text(cx, &dialog, destination, &text_of(&parent.join("never")));
+    rig.accept(cx, &dialog);
+    let error = dialog.read_with(cx, |d, _| d.dialog().error.clone());
+    assert_eq!(error.as_deref(), Some("Choose an HTTPS URL for Git Credential Manager."));
+    assert!(!parent.join("never").exists());
+    rig.cancel(cx, &dialog);
+}
+
+// ---------------------------------------------------------------------------------------------- removal
+
+#[gpui::test]
+fn removing_a_repository_forgets_its_identity_and_remote_authentication(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("forget");
+    let (_, clone) = published(&sandbox, "forgotten");
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &clone);
+    let common = rig.common_directory(cx);
+    assert!(pump(cx, |cx| rig.settings.read_with(cx, |s, _| s.current().recent.len() == 1)));
+    rig.update_settings(cx, |settings| {
+        settings.remote_authentications.push(sgd_workspace::settings::SavedRemoteAuthentication {
+            common_directory: common.clone(),
+            remote: "origin".into(),
+            authentication: GitAuthentication {
+                kind: GitAuthenticationKind::HttpsGcm,
+                client_path: None,
+                key_path: None,
+            },
+        });
+        sgd_workspace::settings::CommitIdentities::set_choice(
+            settings,
+            &common,
+            sgd_workspace::settings::RepositoryIdentityChoice::profile(GitIdentity {
+                name: "Mira Okafor".into(),
+                email: "mira@example.com".into(),
+            }),
+        );
+    });
+    assert!(cx.update(|cx| rig.feature.authentication_for_remote(&common, "origin", cx)).is_some());
+    assert_eq!(cx.update(|cx| rig.feature.authentication_for(&common, cx)).len(), 1);
+    assert!(rig.execute(cx, repository_commands::REMOVE_REPOSITORY));
+    let confirm = rig.current_dialog(cx).expect("asks first");
+    cx.update(|cx| confirm.accept(cx));
+    assert!(pump(cx, |cx| rig.settings.read_with(cx, |s, _| s.current().recent.is_empty())));
+    let after = rig.current_settings(cx);
+    assert!(after.remote_authentications.is_empty());
+    assert!(after.author_by_repository.is_empty(), "{:?}", after.author_by_repository);
+}
+
+// ---------------------------------------------------------------------------------------------- the one-time offer
+
+#[gpui::test]
+fn the_offer_asks_once_after_the_startup_open_and_counts_folders_that_exist(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("offer");
+    let first = repository(&sandbox, "first");
+    let second = repository(&sandbox, "second");
+    let gone = sandbox.path(&["gone"]);
+    let rig = Rig::new(cx, |settings| {
+        settings.speed_up_git_offered = false;
+        settings.recent.extend([recent(&first), recent(&second), recent(&gone)]);
+    });
+    rig.start(cx, Some(&first));
+    assert!(pump(cx, |cx| rig.notice(cx).is_some()), "no question was asked");
+    assert_eq!(rig.notice(cx).as_deref(), Some("Speed up Git for 2 repositories in your list?"));
+    let buttons = rig.notice_buttons(cx);
+    assert_eq!(buttons.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["Speed up", "Not now"]);
+    assert_eq!(buttons[1].1.as_deref(), Some("Keep Git as it is. Repository settings can turn it on later."));
+    assert!(rig.current_settings(cx).speed_up_git_offered);
+
+    rig.press(cx, "Not now");
+    assert_eq!(rig.notice(cx), None);
+    assert!(rig.notice_buttons(cx).is_empty());
+    assert!(!rig.operations.read_with(cx, |o, _| o.is_busy()));
+    assert!(rig.recorder.applied().is_empty());
+}
+
+#[gpui::test]
+fn an_empty_list_is_never_asked_about(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |settings| settings.speed_up_git_offered = false);
+    rig.start(cx, None);
+    assert!(pump(cx, |cx| rig.settings.read_with(cx, |s, _| s.current().speed_up_git_offered)));
+    assert_eq!(rig.notice(cx), None);
+
+    // A repository opened during that first start is not counted either.
+    let sandbox = Sandbox::new("offer-opened");
+    let repo = repository(&sandbox, "opened");
+    let started = Rig::new(cx, |settings| settings.speed_up_git_offered = false);
+    started.start(cx, Some(&repo));
+    drain(cx, 300);
+    assert!(started.current_settings(cx).speed_up_git_offered);
+    assert_eq!(started.notice(cx), None);
+}
+
+#[gpui::test]
+fn speed_up_goes_through_the_list_one_at_a_time_and_skips_missing_folders_and_bare_repositories(
+    cx: &mut TestAppContext,
+) {
+    let sandbox = Sandbox::new("offer-all");
+    let first = repository(&sandbox, "first");
+    let second = repository(&sandbox, "second");
+    let gone = sandbox.path(&["gone"]);
+    let bare = sandbox.path(&["bare.git"]);
+    run(&sandbox.root, &["init", "--bare", "--quiet", &text_of(&bare)]);
+    let rig = Rig::new(cx, |settings| {
+        settings.speed_up_git_offered = false;
+        settings.recent.extend([
+            recent(&first),
+            recent(&gone),
+            RecentRepository::new(text_of(&bare), text_of(&bare), text_of(&bare), None),
+            recent(&second),
+        ]);
+    });
+    rig.start(cx, Some(&first));
+    assert!(pump(cx, |cx| rig.notice_buttons(cx).len() == 2));
+    assert_eq!(rig.notice(cx).as_deref(), Some("Speed up Git for 3 repositories in your list?"));
+
+    rig.press(cx, "Speed up");
+    assert!(pump(cx, |cx| !rig.operations.read_with(cx, |o, _| o.is_busy())));
+    let applied = rig.recorder.applied();
+    assert_eq!(applied.len(), 2, "{applied:?}");
+    assert!(PathKeys::same(Some(&applied[0]), Some(&text_of(&first))));
+    assert!(PathKeys::same(Some(&applied[1]), Some(&text_of(&second))));
+    // The missing folder was never counted; the bare repository has no working files.
+    assert_eq!(
+        rig.notice(cx).as_deref(),
+        Some("Git speed-ups turned on for 2 repositories · 1 bare repository skipped")
+    );
+}
+
+#[gpui::test]
+fn a_failed_repository_is_reported_with_details_and_the_others_still_run(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("offer-failed");
+    let first = repository(&sandbox, "first");
+    let second = repository(&sandbox, "second");
+    let rig = Rig::new(cx, |settings| {
+        settings.speed_up_git_offered = false;
+        settings.recent.extend([recent(&first), recent(&second)]);
+    });
+    *rig.recorder.fail_in.lock().unwrap() = Some(text_of(&first));
+    rig.start(cx, Some(&first));
+    assert!(pump(cx, |cx| rig.notice_buttons(cx).len() == 2));
+    rig.press(cx, "Speed up");
+    assert!(pump(cx, |cx| { rig.operations.read_with(cx, |o, _| !o.is_busy() && o.has_error()) }));
+    let (summary, details, operation) = rig.operations.read_with(cx, |o, _| {
+        let error = o.error().unwrap();
+        (error.summary.clone(), error.details.clone(), error.operation.clone())
+    });
+    assert_eq!(summary, "Git speed-ups could not be turned on for 1 of 2 repositories");
+    assert_eq!(details, "first: error: could not lock config file .git/config: File exists");
+    assert_eq!(operation.as_deref(), Some("Speed up Git"));
+    let applied = rig.recorder.applied();
+    assert_eq!(applied.len(), 1);
+    assert!(PathKeys::same(Some(&applied[0]), Some(&text_of(&second))));
+}
+
+#[gpui::test]
+fn a_write_waiting_behind_a_speed_up_names_it_after_300_ms_and_gets_its_text_back(cx: &mut TestAppContext) {
+    // The speed-up itself finishes at once here (a test's background work cannot wait for its thread), so the watch
+    // is driven alone: it is what `SpeedUpFeature` starts around every apply.
+    let sandbox = Sandbox::new("waiting");
+    let repo = repository(&sandbox, "orchard");
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    rig.open(cx, &repo);
+    let (git, location) = rig.controller.read_with(cx, |c, _| {
+        let session = c.session().unwrap();
+        (session.git.clone(), session.location.clone())
+    });
+    let commit = rig
+        .operations
+        .update(cx, |tracker, cx| tracker.start("Committing…", OperationOptions::UNCANCELLABLE_WRITE, cx))
+        .unwrap();
+    let text =
+        |cx: &mut TestAppContext| rig.operations.read_with(cx, |o, _| o.get(commit.id()).unwrap().text().to_string());
+    rig.recorder.waiting.store(1, Ordering::SeqCst);
+    let calls: Arc<dyn SpeedUpGit> = rig.recorder.clone();
+    let watch = cx.update(|cx| WaitingWatch::start(&rig.operations, &calls, &git, &location, "orchard", cx));
+    drain(cx, 150);
+    assert_eq!(text(cx), "Committing…", "not named before 300 ms");
+
+    drain(cx, 400);
+    assert_eq!(text(cx), "Waiting for Git speed-ups on orchard…");
+    assert_eq!(rig.operations.read_with(cx, |o, _| o.current().map(|operation| operation.id())), Some(commit.id()));
+    rig.recorder.waiting.store(0, Ordering::SeqCst);
+    cx.update(|cx| watch.end(cx));
+    assert_eq!(text(cx), "Committing…");
+    rig.operations.update(cx, |tracker, cx| tracker.complete(commit.id(), None, Vec::new(), cx));
+}

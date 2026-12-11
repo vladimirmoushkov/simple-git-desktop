@@ -108,6 +108,7 @@ impl HeaderActions {
         let remote = remote.or_else(|| self.default_remote(session));
         let plan = self.plan_transport(session, remote.as_deref(), cx);
         let (git, location) = parts(session);
+        let clock = self.clock(cx);
         self.run_write(
             text,
             Some(notice),
@@ -115,7 +116,7 @@ impl HeaderActions {
             move |handle| {
                 let transport = plan?;
                 let may_prompt = transport.may_prompt;
-                Self::with_progress(handle, &subject, true, may_prompt, |progress, cancel| {
+                Self::with_progress(&*clock, handle, &subject, true, may_prompt, |progress, cancel| {
                     work(&git, &location, &transport, progress, cancel)
                 })
             },

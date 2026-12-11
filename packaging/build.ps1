@@ -361,6 +361,9 @@ foreach ($rid in $runtimes) {
                 $facts['signature'] = 'ad-hoc (codesign), not notarized'
                 Write-Host "[$rid] sign, zip"
                 $env:SGD_TRACE = '1'
+                # A syntax check first: macOS's sh is bash 3.2, which rejects some forms newer shells accept, and a script
+                # that does not parse ends with a status the EXIT trap cannot always report.
+                Invoke-Native 'sh' @('-n', (Join-Path $PSScriptRoot 'rust/macos-sign-and-zip.sh'))
                 Invoke-Native 'sh' @((Join-Path $PSScriptRoot 'rust/macos-sign-and-zip.sh'), $stage, $package, "$epoch", (Join-Path $out $report)) $log
                 if (-not (Test-Path -LiteralPath $package)) {
                     Write-Host "---- $log"; Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  | $_" }
@@ -395,6 +398,7 @@ if (-not $NoInstallers) {
             $dmg = Join-Path $out ("SimpleGitDesktop-$Version-osx-arm64.dmg")
             Remove-Item -LiteralPath $dmg, "$dmg.manifest.json" -ErrorAction SilentlyContinue
             $env:SGD_TRACE = '1'
+            Invoke-Native 'sh' @('-n', (Join-Path $PSScriptRoot 'rust/macos-dmg.sh'))
             Invoke-Native 'sh' @((Join-Path $PSScriptRoot 'rust/macos-dmg.sh'), $item.Package, $dmg, "$epoch", 'Simple Git Desktop', "$dmg.verify.txt") (Join-Path $out 'build-osx-arm64.log')
             if (-not (Test-Path -LiteralPath $dmg)) { throw "[osx-arm64] macos-dmg.sh ended without writing $dmg" }
             $sidecar = [ordered]@{

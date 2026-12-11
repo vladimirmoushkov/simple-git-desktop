@@ -771,7 +771,7 @@ impl ComparisonPane {
                     .child(icons::icon(icons::MORE, palette.text_muted, 15.0))
                     .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().size_full())
                     .child(crate::kit::probe("toolbar:more"))
-                    .tooltip(Tooltip::text("More actions for this file"))
+                    .when(!self.menu.read(cx).is_open(), |d| d.tooltip(Tooltip::text("More actions for this file")))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_more_menu(window, cx))),
             );
 

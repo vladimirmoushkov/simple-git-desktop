@@ -305,11 +305,12 @@ impl Render for HistoryTab {
                 let history = this.history.read(cx);
                 let files = history.visible_files().clone();
                 let shown = history.selected_file().cloned();
+                let tooltips = !this.file_menu.read(cx).is_open();
                 range
                     .filter_map(|index| {
                         let row = files.get(index)?;
                         let selected = shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, row));
-                        Some(files::commit_file_row(index, files.len(), row, selected, &palette, cx))
+                        Some(files::commit_file_row(index, files.len(), row, selected, tooltips, &palette, cx))
                     })
                     .collect::<Vec<_>>()
             }),

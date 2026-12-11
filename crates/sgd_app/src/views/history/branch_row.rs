@@ -41,8 +41,9 @@ impl HistoryTab {
             .and_then(|key| items.iter().find(|item| &item.key == key))
             .map(|item| {
                 let name = item.label.chars().count() as f32 * 7.;
-                let caption = item.detail.as_ref().map_or(0., |detail| 8. + detail.chars().count() as f32 * 6.);
-                (8. + 13. + 8. + name + caption + 8. + 12. + 10. + 2.).clamp(96., 230.)
+                let caption = item.detail.as_ref().map_or(0., |detail| 8. + detail.chars().count() as f32 * 6.2);
+                // Padding, icon, the gaps, the spacer, the chevron and the border.
+                (8. + 13. + 8. + name + caption + 8. + 8. + 12. + 10. + 2.).clamp(96., 230.)
             })
             .unwrap_or(120.);
         self.branch_picker.update(cx, |picker, cx| picker.sync(&items, selected.as_ref(), !items.is_empty(), cx));
@@ -62,7 +63,7 @@ impl HistoryTab {
                     .text_color(palette.text_muted)
                     .child(crate::controls::a11y::text("history-of", "History of")),
             )
-            .child(picker_frame(&self.branch_picker, width))
+            .child(picker_frame(&self.branch_picker, width, self.branch_picker.read(cx).is_open()))
             .child(
                 div()
                     .flex_1()
@@ -77,6 +78,12 @@ impl HistoryTab {
 }
 
 /// The picker, at most 230 px wide, with its tooltip.
-fn picker_frame(picker: &Entity<Dropdown>, width: f32) -> impl IntoElement + use<> {
-    div().id("branch-picker").w(px(width)).max_w(px(230.)).min_w(px(0.)).tooltip(tip(PICKER_TIP)).child(picker.clone())
+fn picker_frame(picker: &Entity<Dropdown>, width: f32, open: bool) -> impl IntoElement + use<> {
+    div()
+        .id("branch-picker")
+        .w(px(width))
+        .max_w(px(230.))
+        .min_w(px(0.))
+        .when(!open, |d| d.tooltip(tip(PICKER_TIP)))
+        .child(picker.clone())
 }

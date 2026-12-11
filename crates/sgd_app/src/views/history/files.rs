@@ -169,6 +169,7 @@ pub(super) fn commit_file_row(
     count: usize,
     row: &Arc<FileItem>,
     selected: bool,
+    tooltips: bool,
     palette: &Palette,
     cx: &mut Context<HistoryTab>,
 ) -> Stateful<Div> {
@@ -194,7 +195,7 @@ pub(super) fn commit_file_row(
                 this.file_menu.update(cx, |menu, cx| menu.open_at(event.position, FILE_MENU, window, cx))
             }),
         )
-        .tooltip(tip(row.tooltip.clone()))
+        .when(tooltips, |d| d.tooltip(tip(row.tooltip.clone())))
         .child(kit::probe(format!("file:{view_index}")))
         .child(
             div()

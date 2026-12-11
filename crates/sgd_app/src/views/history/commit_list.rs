@@ -75,6 +75,8 @@ impl HistoryTab {
         // A commit the checked-out branch already has (or its change) is muted.
         let subject_color = if row.is_present() { palette.text_muted } else { palette.text };
         let can_undo = row.can_undo();
+        // A menu over the row has the pointer's attention: no tooltip behind it.
+        let tooltips = !self.commit_menu.read(cx).is_open();
         Some(
             div()
                 .id(("commit", view_index))
@@ -103,7 +105,7 @@ impl HistoryTab {
                         this.open_commit_menu(event.position, window, cx)
                     }),
                 )
-                .tooltip(tip(row.tooltip.clone()))
+                .when(tooltips, |d| d.tooltip(tip(row.tooltip.clone())))
                 .child(kit::probe(format!("commit:{view_index}")))
                 .child(
                     div()

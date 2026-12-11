@@ -734,16 +734,13 @@ impl SubmodulesWorkflow {
             .entries
             .iter()
             .map(|entry| {
-                let inside: Option<i32> = if let Some(count) = counts.get(&entry.path) {
-                    Some(*count as i32)
-                } else if let Some(status) = status.filter(|status| status.submodule_content) {
-                    Some(if status.changes.iter().any(|change| change.path == entry.path && change.changed_inside) {
-                        1
-                    } else {
-                        0
-                    })
-                } else {
-                    None
+                let inside: Option<i32> = match counts.get(&entry.path) {
+                    Some(count) => Some(*count as i32),
+                    None => status.filter(|status| status.submodule_content).map(|status| {
+                        i32::from(
+                            status.changes.iter().any(|change| change.path == entry.path && change.changed_inside),
+                        )
+                    }),
                 };
                 let checking = entry.is_initialized()
                     && inside.is_none()

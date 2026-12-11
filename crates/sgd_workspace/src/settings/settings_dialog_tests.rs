@@ -2,11 +2,8 @@
 //! `DiagnosticsTests`, and the two Repository settings tests of `SpeedUpGitTests`. GPUI's test executor plays the C#
 //! `WaitFor` loops (`run_until_parked`); a `TestHost` plays `TestShell`.
 //!
-//! Not ported, because they test `SettingsFeature` (the lead's): the `OpenSettingsAsync` entry itself, the "open in
-//! editor" check at the end of `Save_stores_theme_editor_and_default_identity`, the commands the identities test
-//! opens through, `Repository_settings_open_once_*`'s "a second request does nothing" half (the rest is covered by
-//! `repository_settings_save_alias_and_app_default_without_git`), `Nested_dialogs_*` (covered by
-//! `dialogs/tests.rs`) and the Copy diagnostics command's notice.
+//! The cases that need the shell (`SettingsFeature`: the commands, the open-once rule, the editor launch, the Copy
+//! diagnostics command) are in `tests/settings_shell.rs`; `Nested_dialogs_*` is covered by `dialogs/tests.rs`.
 
 use futures::FutureExt as _;
 use gpui::{AppContext as _, Entity, TestAppContext};
@@ -368,6 +365,22 @@ async fn settings_has_check_for_updates_on_by_default_and_save_keeps_the_choice(
     cx.update(|cx| dialog.accept(cx));
     assert!(shown.await);
     assert!(!host.current_settings(cx).check_for_updates);
+}
+
+/// The one intended difference from the C# About group: the app is GPL-3.0-or-later.
+#[gpui::test]
+async fn the_about_group_names_the_licence_in_every_edition(cx: &mut TestAppContext) {
+    for packaged in [false, true] {
+        let host = TestHost::with(|_| {}, packaged, cx);
+        no_tools(&host);
+        let (dialog, _shown) = open_settings(&host, cx);
+        dialog.read_with(cx, |dialog, _| {
+            assert_eq!(dialog.licence_text(), "Licence: GNU General Public License, version 3 or later");
+            assert!(dialog.about_text().starts_with("Simple Git Desktop "));
+        });
+        cx.update(|cx| dialog.cancel(cx));
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]

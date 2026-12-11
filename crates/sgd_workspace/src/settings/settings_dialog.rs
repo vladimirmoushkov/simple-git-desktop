@@ -257,6 +257,14 @@ impl SettingsDialog {
         &self.about_text
     }
 
+    /// The licence line in the About group. Plain text, like the rest of the group (C#'s About group has no links).
+    /// The only deliberate difference from the C# group: the app is GPL-3.0-or-later now.
+    pub const LICENCE_TEXT: &'static str = "Licence: GNU General Public License, version 3 or later";
+
+    pub fn licence_text(&self) -> &'static str {
+        Self::LICENCE_TEXT
+    }
+
     /// The edition beside it: "Windows MSI or zip", "Microsoft Store package", "macOS", "Linux".
     pub fn edition_text(&self) -> &str {
         &self.edition_text

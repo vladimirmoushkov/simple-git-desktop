@@ -189,6 +189,163 @@ test), and nothing written to the install folder (code read). Not covered: the k
 banned APIs and debug builds of DLLs: the packages are Release builds) and its launch-and-close timing on a clean
 machine.
 
+## The Rust edition
+
+The GPUI app in `crates/` (docs/RUST.md) ships in the same packages as the .NET app: the same file names, identities,
+icon and layout, so a user upgrades in place. This section says what is the same, what differs, how to build and
+where CI does it. Until the .NET app is removed both editions build from one set of scripts.
+
+### What the .NET release ships, and what the Rust edition keeps
+
+| Package | Name | Identity that must not change |
+| --- | --- | --- |
+| Windows zip | `SimpleGitDesktop-<v>-win-x64.zip`: `SimpleGitDesktop-<v>-win-x64/` with `SimpleGitDesktop.exe`, `licenses/`, `README.txt` | executable name `SimpleGitDesktop.exe` |
+| Windows MSI | `SimpleGitDesktop-<v>-win-x64.msi`, per user, `%LOCALAPPDATA%\Programs\Simple Git Desktop` | UpgradeCode `{581FE9CD-B57B-46A2-9B2E-85FF2C05DDF8}`; registry `HKCU\Software\SimpleGitDesktop`; Start menu entry "Simple Git Desktop" |
+| Windows MSIX (Store) | `SimpleGitDesktop-<v>-win-x64.msix` | Identity `VladimirMoushkov.SimpleGitDesktop`, publisher `CN=BFF2600A-C6FB-4F41-AD04-E5641B8CC5D9`, application Id `SimpleGitDesktop`, alias `SimpleGitDesktop.exe`, product `9P031ZHR6D4R`, `runFullTrust` |
+| macOS zip, DMG | `SimpleGitDesktop-<v>-osx-arm64.zip` (`SimpleGitDesktop-<v>-osx-arm64/Simple Git Desktop.app` and `README.txt`), `.dmg` | bundle id `io.github.vladimirmoushkov.simplegitdesktop`, `CFBundleExecutable` `SimpleGitDesktop`, `SimpleGitDesktop.icns`, volume "Simple Git Desktop" |
+| Linux tar.gz | `SimpleGitDesktop-<v>-linux-x64.tar.gz`: `app/SimpleGitDesktop`, launcher `simple-git-desktop`, `share/applications/simple-git-desktop.desktop`, `share/icons/hicolor/<n>x<n>/apps/simple-git-desktop.png`, `install.sh`, `uninstall.sh`, `README.txt` | command, menu entry and icon name `simple-git-desktop` |
+| Linux packages | `simple-git-desktop_<v>_amd64.deb`, `simple-git-desktop-<v>-1.x86_64.rpm`, `simple-git-desktop-<v>-1-x86_64.pkg.tar.zst` | package name `simple-git-desktop`; `/opt/simple-git-desktop`, `/usr/bin/simple-git-desktop` |
+
+The icon is `packaging/windows/SimpleGitDesktop.ico` (the C# project's copy has the same bytes) and
+`packaging/macos/SimpleGitDesktop.icns`; both editions build their Windows executable, MSI, MSIX and Linux icons from
+them. Settings stay in `SimpleGitDesktop` (the Rust app reads the same file), so nothing moves on an upgrade.
+
+What the .NET app keeps beside its executable and the Rust app does not need: the runtime (`SimpleGit.Desktop.dll`,
+`*.so`, `*.dylib`, `*.json`; 238 files on Windows), `Shots/New-ChangesFixture.ps1` (test only, not packaged), the native
+libraries of SkiaSharp, HarfBuzz and libgit2. The Rust executable embeds its fonts and icons (`assets.rs`) and links
+libgit2 statically, so a Rust package holds **one executable plus `licenses/`**: `LICENSE`, `NOTICE`,
+`THIRD-PARTY-NOTICES.md`, `JetBrainsMono-OFL.txt` and `THIRD-PARTY-RUST.md`, the crate inventory that
+`packaging/rust/Get-CrateLicenses.ps1` writes from `cargo metadata` for the target system.
+
+### The executable as a product
+
+- **Name.** Cargo's binary is `simple-git-desktop`; `build.ps1` renames it to `SimpleGitDesktop(.exe)` in the package
+  (so `cargo run` and the bench scripts keep working).
+- **Profile `dist`** (`Cargo.toml`): `release` (thin LTO, one code generation unit, so the speed is the one the benches
+  measure) without debug information and without symbols. `release` keeps `debug = "limited"`, which on Linux and macOS
+  would put DWARF into the executable.
+- **Windows resources** (`crates/sgd_app/build.rs`, `rc.exe` from the Windows SDK, through the `embed-resource` crate
+  that GPUI already uses): the icon as resource 1 (GPUI loads that one for the window class, so the title bar and the
+  taskbar show it), and version information: product and description "Simple Git Desktop", file version
+  `major.minor.patch.0`, product version `<version>+<commit>` (`SGD_COMMIT`, set by `build.ps1`), company, copyright,
+  original file name. The application manifest (per-monitor DPI v2, Common Controls 6, Windows 10, segment heap) is
+  GPUI's own: its build script links it into the binary, so a second one here would be a duplicate resource. It has
+  no `longPathAware`; Rust's file functions add the `\\?\` prefix themselves, and Git has its own handling.
+- **GUI subsystem and the console.** The release executable is a GUI-subsystem program (as the C# one), so it opens no
+  console window. The C# app never attached to a console; the Rust app does, for the modes that print: `main.rs`
+  calls `cli::attach_parent_console()` when the first argument starts with `-`. It attaches to the parent's console
+  (`AttachConsole`) and points only the standard handles that were not redirected at it, so a redirection to a file or
+  pipe (the smoke tests) is kept and a terminal shows the text. The future self-check calls it too.
+- **`--version` / `-V`** prints `Simple Git Desktop <version> (<commit>)` and exits 0 before GPUI starts (instant, no
+  display needed). `--help` prints the usage. Any other argument is the checkout to open, as before.
+- **Linux app id.** `WindowOptions.app_id` is `simple-git-desktop`: the X11 class and the Wayland app id, so the menu
+  entry (`StartupWMClass=simple-git-desktop`, file name `simple-git-desktop.desktop`) and the window match. (The C#
+  app's class was `SimpleGit.Desktop`.)
+- **macOS** needs only the bundle files: `Info.plist` and `.icns` from `packaging/macos/`, the executable (arm64 only;
+  `LSMinimumSystemVersion` is its `minos`). **Linux** needs the `.desktop` file and icons and the runtime libraries
+  below.
+
+### The scripts
+
+`packaging/build.ps1` has a parameter `-Edition csharp|rust` (default `csharp`: the .NET path is unchanged). One script
+with a branch, rather than a second script, because everything after "publish" is shared: the layout of each package,
+the deterministic zip and tar.gz, the manifest (`edition: rust`, `rustVersion`, `cargoProfile` instead of the .NET
+facts), SHA256SUMS and the installers, which read the portable package and its manifest and so did not need to know
+the edition (the Linux installer picks `packaging/rust/nfpm.yaml` for the dependency lists and a text without .NET).
+
+```powershell
+pwsh packaging/build.ps1 -Edition rust                    # the system's own package(s), into artifacts/packages/<version>/
+pwsh packaging/build.ps1 -Edition rust -Runtime linux-x64 -Binary target/dist/simple-git-desktop -NoDocker
+pwsh packaging/build.ps1 -Edition rust -NoInstallers      # only the portable package
+```
+
+The Rust app cannot be cross-compiled (GPUI links the system's graphics and windowing libraries), so `-Runtime all`
+means the system the script runs on, and another `-Runtime` is refused unless `-Binary` names a finished executable.
+The version is `[workspace.package] version` in `Cargo.toml`. The build is
+`cargo build --profile dist --locked -p sgd_app` with `SGD_COMMIT` and path remapping
+(`--remap-path-prefix` of the checkout and of `CARGO_HOME`, so no build machine's folder is in the executable).
+
+| System | Built | Tools |
+| --- | --- | --- |
+| Windows | zip (`Write-DeterministicZip`), MSI (`installers/windows.ps1`: WiX 5.0.2 from `.config/dotnet-tools.json`, ICE validation, administrative unpack compared with the zip), MSIX (`windows/msix/build-msix.ps1`: makeappx and makepri from the NuGet package) | the same as for .NET; nothing is installed |
+| Linux | tar.gz, then `.deb`, `.rpm` and Arch package with nFPM in Docker (`installers/linux.ps1`, `build-packages.sh`: each package unpacked with its own tool and compared file by file) | the executable is built in a `debian:12` container (`packaging/rust/linux-build.sh`) so it needs glibc 2.36 at most |
+| macOS | `packaging/rust/macos-sign-and-zip.sh`: one arm64 Mach-O, ad-hoc `codesign`, verified, zipped, unzipped and started with `--version`; `packaging/rust/macos-dmg.sh`: `hdiutil` image with an Applications link and the volume icon, attached read-only, verified and started with `--version` | the Mac's own tools, no Docker, no rcodesign |
+
+Differences from the .NET macOS path: no thinning, no `Contents/Resources/app` symlinks (those existed for the .NET
+host, which resolves the main assembly's symlink), licences in `Contents/Resources/licenses`, signing with Apple's
+`codesign` instead of `rcodesign` and `check-seal.py`, and a DMG without a window layout (`.DS_Store` needs Finder's
+scripting): it opens as a plain list.
+
+The Linux runtime libraries (`packaging/rust/runtime-packages.txt`, `nfpm.yaml`): glibc, libgcc, fontconfig, FreeType,
+libxkbcommon (and its X11 part), libxcb, libX11-xcb, the Wayland client library and the Vulkan loader (`libvulkan1`;
+Mesa's Vulkan drivers recommended). The first two groups are linked, the last two are loaded at run time. These are the
+best list from reading GPUI's crates: `packaging/rust/linux-package-test.sh` installs each package in a clean container
+of its distribution and fails when `ldd` finds a missing library or a run-time library is not installed, so the first CI
+run corrects the list.
+
+### CI
+
+`.github/workflows/rust-packages.yml` (manual, version tags, and pull requests that touch `packaging/`) builds the
+packages of each system on its runner and uploads them as artifacts (`rust-packages-<system>`, 14 days):
+
+- **Windows**: `build.ps1 -Edition rust` (dist build, zip, MSI, MSIX), then `smoke-windows.ps1 -Edition rust` on the zip.
+- **Linux**: the executable in Debian 12 (`linux-build.sh`), `build.ps1 -Edition rust -Binary ... -NoDocker` (tar.gz and
+  the three packages), the install test of each package in `ubuntu:24.04`, `debian:12`, `fedora:45` and
+  `archlinux:latest`, then `smoke-linux.sh --edition rust` on Xvfb with Mesa's software Vulkan driver.
+- **macOS**: `build.ps1 -Edition rust` (which starts the unzipped bundle and the one inside the DMG with `--version`),
+  then `smoke-macos.sh --edition rust` on the zip and the DMG (including one cold-launch start on the runner's desktop).
+
+### Smoke tests
+
+`smoke-windows.ps1`, `smoke-linux.sh` and `smoke-macos.sh` take Rust packages (the edition comes from the manifest, the
+files, or `-Edition` / `--edition`). Steps 1 to 3 (package against manifest or SHA256SUMS, every file, resources or
+bundle, `ldd`, signature) are shared. For the Rust edition the rest is: `--version` (exit 0, the package's version),
+the licences present, nothing else beside the executable, and one start of the `cold-launch` bench scenario on a
+disposable repository (private desktop on Windows, Xvfb on Linux, the desktop of a Mac) that must reach `usable` and
+`end` in the trace. The **self-check and the render are marked `WAIT`** (neither is a failure): the Rust app has no
+`--selfcheck` or `--shots` yet. When it has, run the scripts with `-WithSelfCheck` / `--with-selfcheck`, and fill the
+`--shots` step (a `WAIT` line in each script marks the place). The release workflow (`release-smoke.yml`) still
+downloads the C# fixture script from the tag's sources and runs the .NET steps; switch it to the Rust steps when the
+first Rust release is tagged.
+
+### Not done yet
+
+- **Signing.** None of the Rust packages is signed: SignPath for the Windows files and Apple notarisation are as for
+  .NET (AGENTS.md, "Releases").
+- **Third-party notices.** `THIRD-PARTY-RUST.md` lists crates, versions, licence expressions and sources, not the
+  licence texts. Inter's OFL text is not in the repository (`crates/sgd_app/assets/fonts` has JetBrains Mono's), and
+  libgit2's licence (`libgit2-sys` ships it) is not copied into `licenses/`.
+- **Store.** A Store submission needs a version above the last submitted one (each needs a higher version); the
+  MSIX of a Rust build is made the same way and has not been installed (the install test needs the owner's OK).
+
+### Built and checked on Windows (2026-12-11)
+
+From commit `875d219` on Windows 11 (build 26300), rustc 1.100.0, `pwsh packaging/build.ps1 -Edition rust -Runtime win-x64`
+(the dist build took about 20 minutes with two jobs on a busy machine):
+
+| File | Size | Files | SHA-256 |
+| --- | ---: | ---: | --- |
+| `SimpleGitDesktop-0.34.3-win-x64.zip` | 13.5 MB | 7 | `2372e311b8e9f33fdd1885d8eb773e9c704f08a5a928ede4be4a1e81d0e3422f` |
+| `SimpleGitDesktop-0.34.3-win-x64.msi` | 11.7 MB | 7 | `085716bfbf3879d4778aac74551566d96e5e73bae0ddacfe2f7f5d2b42d6f0a1` |
+| `SimpleGitDesktop-0.34.3-win-x64.msix` | 14.2 MB | 47 (7 and 40 Store files) | `dd4c28c3fd592e4a21b5f021e02a0238d25c8eeb10b4c6cbe029fa893a496546` |
+
+(The .NET 0.34.1 files: zip 68.4 MB, MSI 55.2 MB, MSIX 70.9 MB, 238 files each.) The executable is 48.2 MB; the zip's
+seven files are `SimpleGitDesktop.exe`, `README.txt` and five licence files. The checks that passed:
+
+- the MSI's ICE validation (the same two accepted warnings as before) and its administrative unpack (`msiexec /a`,
+  nothing installed) holding exactly the zip's files, byte for byte; the MSIX's `makeappx pack` validation, unpack and
+  comparison, and its identity (`VladimirMoushkov.SimpleGitDesktop`, version `0.34.3.0`);
+- `smoke-windows.ps1 -Edition rust` on the zip: manifest, resources (product "Simple Git Desktop", version
+  `0.34.3+875d219dfc`, icon), `--version`, licences, one executable, and a `cold-launch` start on a private desktop
+  that reached `usable` and exited 0; the self-check and the render are `WAIT`;
+- the executable holds no build-machine path: no user folder, checkout or `.cargo` string, in ASCII or UTF-16. (The
+  first build had `C:\Users\...\.cargo\...` in the C code of libgit2 and tree-sitter, `__FILE__` in assertions;
+  `/d1trimfile` through `CFLAGS` removed them, `-ffile-prefix-map` does the same on Linux and macOS.)
+
+Not run on this machine: the Linux and macOS packages (they need Linux and a Mac; CI builds them), an MSI or MSIX
+install (needs the owner's OK), the console attach of `--version` in a real terminal (the smoke test redirects the
+output, which the code keeps).
+
 ## Published release (0.34.1)
 
 The files on the GitHub release `v0.34.1` (the latest release), built by `packaging/build.ps1` from commit `9436f2f`

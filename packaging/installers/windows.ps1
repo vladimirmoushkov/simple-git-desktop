@@ -64,7 +64,7 @@ $ExeName = 'SimpleGitDesktop.exe'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $sources = Join-Path $root 'packaging/windows/installer'
-$iconPath = Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico'
+$iconPath = Join-Path $root 'packaging/windows/SimpleGitDesktop.ico'   # the app icon (the C# project's copy has the same bytes)
 $licensePath = Join-Path $sources 'License.rtf'
 
 function Invoke-Tool([string] $File, [string[]] $Arguments, [string] $Log, [string] $WorkingDirectory) {

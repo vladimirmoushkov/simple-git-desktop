@@ -255,7 +255,9 @@ mod os {
     use super::Member;
 
     unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
+        /// The C library's `kill(2)` (named apart from this module's `kill`).
+        #[link_name = "kill"]
+        fn sys_kill(pid: i32, signal: i32) -> i32;
     }
 
     const SIGKILL: i32 = 9;
@@ -272,9 +274,9 @@ mod os {
     pub fn kill_verified(_member: Member) {}
 
     fn send(pid: i32) {
-        // SAFETY: `kill` takes plain integers; a process or group that is gone only makes it fail.
+        // SAFETY: `kill(2)` takes plain integers; a process or group that is gone only makes it fail.
         unsafe {
-            kill(pid, SIGKILL);
+            sys_kill(pid, SIGKILL);
         }
     }
 

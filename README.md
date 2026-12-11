@@ -68,7 +68,10 @@ It stays responsive on large repositories. Every Git read runs off the UI thread
 
 ## Download
 
-Get the latest version from the [Releases page](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest). Every package includes the .NET runtime; you only need [Git](https://git-scm.com/downloads) 2.36 or later.
+On Windows, the easiest way is the [Microsoft Store](https://apps.microsoft.com/detail/9P031ZHR6D4R): Microsoft signs
+that package, it installs without a SmartScreen prompt, and the Store keeps it up to date.
+
+Or get the latest version from the [Releases page](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest). Every package includes the .NET runtime; you only need [Git](https://git-scm.com/downloads) 2.36 or later.
 
 | System | Installer | Portable |
 | --- | --- | --- |
@@ -78,7 +81,7 @@ Get the latest version from the [Releases page](https://github.com/vladimirmoush
 | Fedora, RHEL 9 family, openSUSE | `simple-git-desktop-<version>-1.x86_64.rpm` | ″ |
 | Arch Linux | `simple-git-desktop-<version>-1-x86_64.pkg.tar.zst` | ″ |
 
-The packages are not code-signed or notarized yet, so Windows SmartScreen and macOS Gatekeeper ask before the first start. The [install guide](docs/INSTALL.md) has the exact steps for each system, how to verify the `SHA256SUMS`, and how to uninstall.
+The packages on the Releases page are not code-signed or notarized, so Windows SmartScreen and macOS Gatekeeper ask before the first start. The [install guide](docs/INSTALL.md) has the exact steps for each system, how to verify the `SHA256SUMS`, and how to uninstall.
 
 ## Performance
 

@@ -56,6 +56,8 @@ enum Row {
         description: SharedString,
         tooltip: SharedString,
         gesture: Option<SharedString>,
+        /// The command's icon key (`IconCopy`), drawn when the menu knows it.
+        icon: Option<SharedString>,
         enabled: bool,
     },
     Separator,
@@ -169,6 +171,8 @@ impl CommandMenu {
                         description: command.description,
                         tooltip: command.tooltip,
                         gesture: command.gesture,
+                        icon: command::registry(cx)
+                            .and_then(|registry| registry.read(cx).get(id).and_then(|command| command.icon().cloned())),
                         enabled: command.enabled,
                     });
                 }
@@ -302,11 +306,10 @@ impl Render for CommandMenu {
             .unwrap_or_default();
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
-            Row::Item { label, description, tooltip, gesture, enabled, .. } => {
+            Row::Item { label, description, tooltip, gesture, icon, enabled, .. } => {
                 let highlighted = open.highlighted == Some(index);
                 let enabled = *enabled;
-                let mut a11y =
-                    A11y::new(Role::MenuItem, label.clone()).help(description.clone());
+                let mut a11y = A11y::new(Role::MenuItem, label.clone()).help(description.clone());
                 if let Some(gesture) = gesture {
                     a11y = a11y.shortcut(gesture.clone());
                 }
@@ -337,7 +340,18 @@ impl Render for CommandMenu {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate(index, window, cx);
                     }))
-                    .child(div().flex_1().whitespace_nowrap().child(label.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_none().size(px(15.)).children(icon.as_deref().and_then(menu_icon).map(
+                                |glyph| glyph.draw(if enabled { palette.text_muted } else { palette.text_disabled }),
+                            )))
+                            .child(div().flex_1().whitespace_nowrap().child(label.clone())),
+                    )
                     .children(gesture.clone().map(|gesture| {
                         div()
                             .flex_none()
@@ -377,4 +391,39 @@ impl Render for CommandMenu {
         .with_priority(2)
         .into_any_element()
     }
+}
+
+/// An icon the menu draws: an embedded Lucide file, or path data (`Theme/Icons.axaml`) for those the app has no file
+/// of.
+enum MenuIcon {
+    File(&'static str),
+    Path(&'static str),
+}
+
+impl MenuIcon {
+    fn draw(&self, color: gpui::Hsla) -> gpui::AnyElement {
+        match self {
+            MenuIcon::File(path) => crate::kit::icon(path, 15., color).into_any_element(),
+            MenuIcon::Path(data) => crate::comparison::icons::icon(data, color, 15.).into_any_element(),
+        }
+    }
+}
+
+/// The command icon keys of the menus, as C#'s `CommandBinder` draws them in `MenuItem.Icon`.
+fn menu_icon(key: &str) -> Option<MenuIcon> {
+    Some(match key {
+        "IconCopy" => MenuIcon::File("icons/copy.svg"),
+        "IconTerminal" => MenuIcon::File("icons/square-terminal.svg"),
+        "IconFolderOpen" => MenuIcon::File("icons/folder-open.svg"),
+        "IconUndo" => MenuIcon::File("icons/undo-2.svg"),
+        "IconSquash" => MenuIcon::Path(crate::comparison::icons::SQUASH),
+        "IconCommit" => MenuIcon::Path(crate::comparison::icons::COMMIT),
+        "IconOpenExternal" => MenuIcon::Path(
+            "M15 3 h6 v6 M10 14 L21 3 M18 13 v6 a2 2 0 0 1 -2 2 H5 a2 2 0 0 1 -2 -2 V8 a2 2 0 0 1 2 -2 h6",
+        ),
+        "IconEdit" => MenuIcon::Path(
+            "M21.174 6.812 a1 1 0 0 0 -3.986 -3.987 L3.842 16.174 a2 2 0 0 0 -0.5 0.83 l-1.321 4.352 a0.5 0.5 0 0 0 0.623 0.622 l4.353 -1.32 a2 2 0 0 0 0.83 -0.497 Z M15 5 l4 4",
+        ),
+        _ => return None,
+    })
 }

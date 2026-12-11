@@ -196,7 +196,6 @@ fn endpoints(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette) -
 /// "3 commits ahead of the recorded commit:", the commits between them and "and 12 more".
 fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + use<> {
     let palette = *palette;
-    let count = detail.commits.len();
     div()
         .flex()
         .flex_col()
@@ -213,9 +212,7 @@ fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + u
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .children(
-                        detail.commits.iter().enumerate().map(|(ix, commit)| commit_row(ix, count, commit, &palette)),
-                    ),
+                    .children(detail.commits.iter().enumerate().map(|(ix, commit)| commit_row(ix, commit, &palette))),
             )
         })
         .when(detail.has_more(), |d| {
@@ -230,10 +227,10 @@ fn distance(detail: &SubmoduleDetail, palette: &Palette) -> impl IntoElement + u
 }
 
 /// One commit of the list: the subject and under it the byline; a hairline below.
-fn commit_row(ix: usize, count: usize, commit: &Arc<CommitItem>, palette: &Palette) -> impl IntoElement + use<> {
+fn commit_row(ix: usize, commit: &Arc<CommitItem>, palette: &Palette) -> impl IntoElement + use<> {
     div()
         .id(("submodule-commit", ix))
-        .a11y(A11y::new(Role::ListItem, commit.accessible_name()).position(ix, count))
+        .a11y(A11y::new(Role::ListItem, commit.accessible_name()))
         .px(px(12.))
         .py(px(7.))
         .border_b_1()

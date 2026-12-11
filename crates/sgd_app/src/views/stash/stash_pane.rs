@@ -249,8 +249,9 @@ impl StashPane {
                         .text_size(px(11.))
                         .text_color(palette.text_muted)
                         .child(
+                            // The branch gives way first when the line is too long.
                             div()
-                                .flex_none()
+                                .min_w(px(0.))
                                 .max_w(px(180.))
                                 .truncate()
                                 .text_color(accent_or_muted(shown.is_current_branch))

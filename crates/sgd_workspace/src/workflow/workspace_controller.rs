@@ -159,18 +159,24 @@ pub enum WorkspaceEvent {
     ViewChanged(WorkspaceView),
 }
 
-/// The state a status read started from: the watcher's sequence and the repository stamp (HEAD, index, references,
-/// configuration, worktrees, FETCH_HEAD). C#: `Baseline` (which also holds the stash stamp).
+/// The state a status read started from: the watcher's sequence, the repository stamp (HEAD, index, references,
+/// configuration, worktrees, FETCH_HEAD) and the stash stamp. C#: `Baseline`.
 #[derive(Debug, Clone, PartialEq)]
 struct Baseline {
     git_directory: PathBuf,
     sequence: u64,
     stamp: RepositoryStamp,
+    stash: String,
 }
 
 impl Baseline {
     fn read(git: &Git, location: &RepositoryLocation, sequence: u64) -> Baseline {
-        Baseline { git_directory: location.git_directory.clone(), sequence, stamp: git.read_repository_stamp(location) }
+        Baseline {
+            git_directory: location.git_directory.clone(),
+            sequence,
+            stamp: git.read_repository_stamp(location),
+            stash: git.read_stash_stamp(location),
+        }
     }
 }
 

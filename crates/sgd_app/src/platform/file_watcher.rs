@@ -1,8 +1,8 @@
 //! The checkout watch's file watcher. Port of `Desktop/Platform/FileSystemFileWatcher.cs` (C#: `FileSystemWatcher`).
 //!
 //! Windows: one thread per watched folder runs `ReadDirectoryChangesW` (recursive, overlapped, 64 KiB buffer) and
-//! waits on the read and a stop event; a lost buffer (overflow) reports `None`. Other systems have no watcher yet: the
-//! checkout then counts as possibly changed on every activation, which is correct, only slower.
+//! waits on the read and a stop event; a lost buffer (overflow) reports `None`. Linux and macOS use `notify_watcher`
+//! (inotify and FSEvents).
 
 use std::path::Path;
 
@@ -232,7 +232,7 @@ mod imp {
 
     use sgd_workspace::platform::{ChangedCallback, WatchHandle};
 
-    pub fn watch(folder: &Path, _changed: ChangedCallback) -> anyhow::Result<WatchHandle> {
-        anyhow::bail!("no file watcher on this system yet ({})", folder.display())
+    pub fn watch(folder: &Path, changed: ChangedCallback) -> anyhow::Result<WatchHandle> {
+        super::super::notify_watcher::watch(folder, changed)
     }
 }

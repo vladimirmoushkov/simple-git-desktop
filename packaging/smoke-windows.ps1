@@ -15,6 +15,12 @@
      nothing appears on the interactive desktop), SIMPLE_GIT_DESKTOP_COMPOSITION=redirection; the trace must reach usable and end.
   Writes are only made under the working folder; Git uses a private global configuration there.
 
+  The Rust edition (a package whose manifest says "edition": "rust", or that holds licenses\THIRD-PARTY-RUST.md; force
+  it with -Edition rust) has its own steps 3-6: the same resources check, then `--version` (exit 0, the package's
+  version), the self-check and the render marked WAIT until the Rust app has those modes (-WithSelfCheck runs the
+  self-check once it has), and a start on a private desktop of one cold-launch bench scenario on a disposable
+  repository, which must reach "usable" and "end" in the trace (docs/PACKAGING.md, "The Rust edition").
+
 .EXAMPLE
   pwsh packaging/smoke-windows.ps1 artifacts/packages/0.33.0/SimpleGitDesktop-0.33.0-win-x64.zip
   pwsh packaging/smoke-windows.ps1 downloads/SimpleGitDesktop-0.33.0-win-x64.zip -Sha256Sums downloads/SHA256SUMS
@@ -29,7 +35,9 @@ param(
     [string] $BenchRunner = (Join-Path $PSScriptRoot '../src/SimpleGit.Desktop/Bench/Run-PrivateDesktop.ps1'),
     [string] $Scenario = 'cold-launch',
     [int] $TimeoutMinutes = 30,
-    [switch] $Keep
+    [switch] $Keep,
+    [ValidateSet('auto', 'csharp', 'rust')] [string] $Edition = 'auto',
+    [switch] $WithSelfCheck
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -39,6 +47,7 @@ $failures = 0
 function Pass([string] $text) { Write-Host "PASS  $text" }
 function Fail([string] $text) { Write-Host "FAIL  $text"; $script:failures++ }
 function Info([string] $text) { Write-Host "INFO  $text" }
+function Wait-For([string] $text) { Write-Host "WAIT  $text" }   # not a failure: the step cannot run yet
 function Finish {
     if ($failures -eq 0 -and -not $Keep) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
     else { Write-Host "working folder kept: $work" }
@@ -118,6 +127,62 @@ $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
 if ($info.ProductName -eq 'Simple Git Desktop' -and $info.ProductVersion -like "$($facts.version)*" -and $icon) {
     Pass "SimpleGitDesktop.exe: '$($info.FileDescription)' $($info.ProductVersion), file version $($info.FileVersion), icon present"
 } else { Fail "resources: product '$($info.ProductName)', version '$($info.ProductVersion)', icon $([bool]$icon)" }
+
+# The Rust edition's steps. The headless modes do not exist in the Rust app yet: those steps say so (WAIT).
+$isRust = switch ($Edition) {
+    'rust' { $true }
+    'csharp' { $false }
+    default { ($hasManifest -and $facts.PSObject.Properties['edition']?.Value -eq 'rust') -or (Test-Path -LiteralPath (Join-Path $appDir 'licenses/THIRD-PARTY-RUST.md')) }
+}
+if ($isRust) {
+    $code = Invoke-App $exe @('--version') @{} (Join-Path $work 'version.log') 2
+    $text = (Get-Content (Join-Path $work 'version.log') -Raw).Trim()
+    if ($code -eq 0 -and $text -like "Simple Git Desktop $($facts.version)*") { Pass "--version: $text" }
+    else { Fail "--version: exit $code, printed '$text'" }
+    $licenseFiles = @('LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES.md', 'THIRD-PARTY-RUST.md', 'JetBrainsMono-OFL.txt') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $appDir "licenses/$_")) }
+    if ($licenseFiles) { Fail "licenses\ lacks: $($licenseFiles -join ', ')" } else { Pass 'licenses\: LICENSE, NOTICE, THIRD-PARTY-NOTICES.md, THIRD-PARTY-RUST.md, JetBrainsMono-OFL.txt' }
+    $stray = @(Get-ChildItem -LiteralPath $appDir -File | Where-Object { $_.Name -notin 'SimpleGitDesktop.exe', 'README.txt' })
+    if ($stray) { Fail "unexpected files beside the executable: $($stray.Name -join ', ')" } else { Pass 'the app is one executable (plus README.txt and licenses\)' }
+
+    if ($WithSelfCheck) {
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $code = Invoke-App $exe @('--selfcheck', '--area', 'all') @{} (Join-Path $work 'selfcheck.log') $TimeoutMinutes
+        if ($code -eq 0) { Pass "--selfcheck --area all ($([int]$clock.Elapsed.TotalSeconds) s)" }
+        else { Fail "--selfcheck --area all exit $code"; Get-Content (Join-Path $work 'selfcheck.log') -Tail 15 | ForEach-Object { "  | $_" } }
+    } else { Wait-For '--selfcheck --area all: waiting for the Rust app''s self-check mode (run with -WithSelfCheck once it exists)' }
+    Wait-For '--shots: waiting for the Rust app''s render mode'
+
+    # A disposable repository (fictional names), and the start on a private desktop: nothing is shown on the desktop.
+    $fixtureRoot = Join-Path $work 'fixture'
+    $checkout = Join-Path $fixtureRoot 'work'
+    New-Item -ItemType Directory -Force $checkout | Out-Null
+    $gitEnv = @{ GIT_CONFIG_GLOBAL = (Join-Path $fixtureRoot 'gitconfig'); GIT_CONFIG_NOSYSTEM = '1'; GIT_TERMINAL_PROMPT = '0' }
+    Set-Content -LiteralPath $gitEnv.GIT_CONFIG_GLOBAL -Value "[user]`n`tname = Smoke Test`n`temail = smoke@example.com`n[init]`n`tdefaultBranch = main`n"
+    foreach ($key in $gitEnv.Keys) { Set-Item "Env:$key" $gitEnv[$key] }
+    & git -C $checkout init -q
+    Set-Content -LiteralPath (Join-Path $checkout 'README.md') -Value "smoke`n"
+    & git -C $checkout add -A
+    & git -C $checkout commit -q -m 'Initial commit'
+    Set-Content -LiteralPath (Join-Path $checkout 'README.md') -Value "smoke`nchanged`n"
+    $benchOut = Join-Path $work 'bench'
+    New-Item -ItemType Directory -Force $benchOut | Out-Null
+    $trace = Join-Path $benchOut "$Scenario-rust.jsonl"
+    $environment = $gitEnv.Clone()
+    $environment['SIMPLE_GIT_DESKTOP_BENCH_TRACE'] = $trace
+    $environment['SIMPLE_GIT_DESKTOP_BENCH_SCENARIO'] = $Scenario
+    & $BenchRunner -Exe $exe -Repo $checkout -Scenario $Scenario -Runs 1 -WarmupRuns 0 -Out $benchOut -TimeoutSeconds 300 -Environment $environment *> (Join-Path $work 'bench.log')
+    $events = if (Test-Path $trace) { @(Get-Content $trace | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() }
+    $launch = $events | Where-Object ev -eq 'launch' | Select-Object -First 1
+    $usable = $events | Where-Object ev -eq 'usable' | Select-Object -First 1
+    $end = $events | Where-Object ev -eq 'end' | Select-Object -First 1
+    if ($usable -and $end -and $end.exit -eq 0) {
+        Pass ("started on a private desktop ({0}): usable{1}, exit 0 (one run, not a measurement)" -f $Scenario, $(if ($launch) { ' {0:N0} ms after launch' -f ($usable.utc - $launch.utc) } else { '' }))
+    } else {
+        Fail "start on a private desktop: events $(($events.ev | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ')"
+        Get-Content (Join-Path $work 'bench.log') -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { "  | $_" }
+    }
+    Finish
+}
 
 # 4. Headless checks
 if (-not (Test-Path -LiteralPath $FixtureScript)) { Fail "fixture script not found: $FixtureScript"; Finish }

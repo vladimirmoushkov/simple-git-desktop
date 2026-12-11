@@ -404,6 +404,7 @@ impl Card {
             worktree_name: "r".into(),
             branch_name: "feature/x".into(),
             main_path: folder.into(),
+            superproject: None,
         })
     }
 

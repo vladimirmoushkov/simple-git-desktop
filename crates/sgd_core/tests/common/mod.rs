@@ -25,7 +25,9 @@ struct Environment {
 fn environment() -> &'static Environment {
     static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| {
+        // Links resolved outside Windows (macOS: `/var` is a link to `/private/var`, and Git reports the latter).
         let temp = std::env::temp_dir();
+        let temp = if cfg!(windows) { temp } else { std::fs::canonicalize(&temp).unwrap_or(temp) };
         remove_stale_roots(&temp);
         let root = temp.join(format!("simplegit-core-tests-{}", std::process::id()));
         let home = root.join("home");

@@ -118,6 +118,12 @@ impl ChangesActions {
         }
     }
 
+    /// Space or Enter on a row the Stage button is disabled for: the notice says why. C#: `ExplainNothingToStage`
+    /// (on `ChangesWorkflow`; here with the actions, which own the operation tracker).
+    pub fn explain_nothing_to_stage(&self, item: &FileItem, cx: &mut Context<Self>) {
+        self.show_notice(item.stage_blocked_reason(), cx);
+    }
+
     /// The row's own Stage button is disabled for this row (a submodule with only inner changes): the reason.
     pub fn file_stage_reason(item: &FileItem) -> Option<String> {
         (!item.staged && !item.can_stage()).then(|| item.stage_blocked_reason())
@@ -676,6 +682,10 @@ mod tests {
             is_untracked: untracked,
             is_unmerged: unmerged,
             is_submodule: false,
+            changed_inside: false,
+            commit_moved: false,
+            head_object: None,
+            index_object: None,
         }
     }
 

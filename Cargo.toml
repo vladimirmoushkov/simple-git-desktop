@@ -87,6 +87,14 @@ debug = "limited"
 lto = "thin"
 codegen-units = 1
 
+# What the packages ship (packaging/build.ps1 -Edition rust): `release`'s optimisation settings, so the speed is the
+# one the benches measure, without debug information (on Linux and macOS it would be embedded in the executable) and
+# without the symbol table.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = "symbols"
+
 [profile.dev-opt]
 inherits = "release"
 lto = false

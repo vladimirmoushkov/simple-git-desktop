@@ -21,6 +21,10 @@ fn change(path: &str, index: char, worktree: char, untracked: bool, unmerged: bo
         is_untracked: untracked,
         is_unmerged: unmerged,
         is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
     }
 }
 

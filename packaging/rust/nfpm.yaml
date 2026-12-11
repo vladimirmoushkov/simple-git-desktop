@@ -1,0 +1,173 @@
+# nFPM configuration for the Linux installer packages (.deb, .rpm, Arch .pkg.tar.zst) of the Rust edition, one for all
+# three formats. It is packaging/linux/nfpm.yaml with the Rust edition's dependencies (the C# edition needs .NET's).
+# packaging/installers/linux.ps1 fills in the tokens in double braces once per format and runs nFPM in the simplegit-nfpm
+# image (packaging/linux/build-packages.sh). Paths under /work are inside that container:
+#   /work/payload      the portable package (SimpleGitDesktop-<version>-linux-x64.tar.gz) unpacked, root folder removed
+#   /work/payload-deb  the same files with the shared libraries 0644 instead of 0755 (Debian policy 8.1), for the .deb
+#   /work/gen          files linux.ps1 and build-packages.sh write: copyright, man page, changelogs
+# Every file of the portable package is installed except install.sh, uninstall.sh and README.txt (the per-user
+# installer and its notes); see packaging/linux/INSTALLER.md.
+name: simple-git-desktop
+arch: amd64
+platform: linux
+# Exact per format (linux.ps1 maps a pre-release 1.2.0-rc.1 to 1.2.0~rc.1 for deb and rpm, 1.2.0rc.1 for Arch).
+version: "{{VERSION}}"
+version_schema: none
+release: "{{RELEASE}}"
+section: devel
+priority: optional
+maintainer: "{{MAINTAINER}}"
+vendor: "{{VENDOR}}"
+homepage: "{{HOMEPAGE}}"
+license: "{{LICENSE}}"
+# Every file and directory gets the commit time, so the same input gives the same package.
+mtime: "{{MTIME}}"
+description: |-
+{{DESCRIPTION}}
+# RPM: one %changelog entry for this build. Debian: linux.ps1 writes the changelog itself (nFPM would name it
+# changelog.Debian.gz, which is for packages with a Debian revision). Arch packages have none.
+{{CHANGELOG}}
+
+# Runtime dependencies. The application is one native executable (the Rust edition). It links glibc, libgcc_s,
+# fontconfig, FreeType, libxkbcommon and libxcb, and loads the Vulkan loader and the Wayland client library at run
+# time (dlopen), so no packaging tool could find those two; they are listed by hand. The first run of a package in a
+# clean container (packaging/rust/linux-package-test.sh) checks that nothing the executable links is missing.
+# Git: the oldest version the app works with ("git worktree list --porcelain -z" needs Git 2.36), from linux.ps1.
+overrides:
+  deb:
+    depends:
+      - "libc6 (>= {{GLIBC}})"
+      - libgcc-s1
+      # Debian and Ubuntu version Git with epoch 1; without it any packaged Git would satisfy the bound.
+      - "git (>= 1:{{GIT_MIN}})"
+      - libfontconfig1
+      - libfreetype6
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libxcb1
+      - libx11-xcb1
+      - libwayland-client0
+      # The interface is drawn with wgpu: Vulkan, or OpenGL ES where there is no Vulkan driver.
+      - libvulkan1
+    recommends:
+      - mesa-vulkan-drivers
+    suggests:
+      - fonts-noto-cjk
+      - fonts-noto-color-emoji
+  rpm:
+    # Library sonames instead of package names: the same requirement resolves on Fedora, RHEL and its rebuilds, and
+    # openSUSE (which name the packages differently).
+    depends:
+      - "libc.so.6(GLIBC_{{GLIBC}})(64bit)"
+      - "libgcc_s.so.1()(64bit)"
+      - "git-core >= {{GIT_MIN}}"
+      - "libfontconfig.so.1()(64bit)"
+      - "libfreetype.so.6()(64bit)"
+      - "libxkbcommon.so.0()(64bit)"
+      - "libxkbcommon-x11.so.0()(64bit)"
+      - "libxcb.so.1()(64bit)"
+      - "libX11-xcb.so.1()(64bit)"
+      - "libwayland-client.so.0()(64bit)"
+      - "libvulkan.so.1()(64bit)"
+      # Owns the hicolor icon directories the icons go into (Fedora guideline); versioned because openSUSE treats it
+      # as a branding package (rpmlint: branding-requires-unversioned).
+      - "hicolor-icon-theme >= 0.17"
+      # The launcher is a shell script.
+      - /bin/sh
+    recommends:
+      - mesa-vulkan-drivers
+    suggests:
+      - google-noto-sans-cjk-fonts
+      - google-noto-color-emoji-fonts
+  archlinux:
+    depends:
+      - "glibc>={{GLIBC}}"
+      # libgcc_s (Arch split it out of gcc-libs).
+      - libgcc
+      # The launcher is a shell script.
+      - bash
+      - "git>={{GIT_MIN}}"
+      - fontconfig
+      - freetype2
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libxcb
+      - wayland
+      - vulkan-icd-loader
+      # Owns the hicolor icon directories (namcap).
+      - hicolor-icon-theme
+    suggests:
+      - "vulkan-radeon: Vulkan driver for AMD GPUs (or vulkan-intel, nvidia-utils)"
+      - "noto-fonts-cjk: Chinese, Japanese and Korean text"
+      - "noto-fonts-emoji: emoji"
+
+rpm:
+  summary: "{{SUMMARY}}"
+  group: Development/Tools
+  packager: "{{MAINTAINER}}"
+  buildhost: simplegit-nfpm
+  compression: xz
+deb:
+  compression: xz
+archlinux:
+  packager: "{{MAINTAINER}}"
+
+# Every source path below is literal (linux.ps1 lists each file of the archive's app/ folder).
+disable_globbing: true
+
+contents:
+  # The application: the portable package's app/ folder, file by file with its directories (nFPM's "tree" type
+  # writes directory modes into the Arch .MTREE that pacman -Qkk reports as wrong), and its launcher.
+  - dst: /opt/simple-git-desktop
+    type: dir
+    file_info: { mode: 0755 }
+{{APP}}
+  - src: {{PAYLOAD}}/simple-git-desktop
+    dst: /opt/simple-git-desktop/simple-git-desktop
+    file_info: { mode: 0755 }
+  # The command (the launcher follows symlinks to find app/). Absolute: it points into another top-level directory.
+  - src: /opt/simple-git-desktop/simple-git-desktop
+    dst: /usr/bin/simple-git-desktop
+    type: symlink
+    file_info: { mode: 0777 }
+  # Menu entry (Exec=simple-git-desktop %f, found on PATH) and icons.
+  - src: {{PAYLOAD}}/share/applications/simple-git-desktop.desktop
+    dst: /usr/share/applications/simple-git-desktop.desktop
+    file_info: { mode: 0644 }
+{{ICONS}}
+  # Man page (marked as documentation in the RPM, as rpmbuild would).
+  - src: /work/gen/simple-git-desktop.1.gz
+    dst: /usr/share/man/man1/simple-git-desktop.1.gz
+    file_info: { mode: 0644 }
+    packager: deb
+  - src: /work/gen/simple-git-desktop.1.gz
+    dst: /usr/share/man/man1/simple-git-desktop.1.gz
+    type: doc
+    file_info: { mode: 0644 }
+    packager: rpm
+  - src: /work/gen/simple-git-desktop.1.gz
+    dst: /usr/share/man/man1/simple-git-desktop.1.gz
+    file_info: { mode: 0644 }
+    packager: archlinux
+  # Licences. Debian: everything in /usr/share/doc/<package>/copyright. RPM and Arch: /usr/share/licenses/<package>/.
+  - dst: /usr/share/doc/simple-git-desktop
+    type: dir
+    file_info: { mode: 0755 }
+    packager: deb
+  - src: /work/gen/copyright
+    dst: /usr/share/doc/simple-git-desktop/copyright
+    file_info: { mode: 0644 }
+    packager: deb
+  - src: /work/gen/changelog.gz
+    dst: /usr/share/doc/simple-git-desktop/changelog.gz
+    file_info: { mode: 0644 }
+    packager: deb
+  - dst: /usr/share/licenses/simple-git-desktop
+    type: dir
+    file_info: { mode: 0755 }
+    packager: rpm
+  - dst: /usr/share/licenses/simple-git-desktop
+    type: dir
+    file_info: { mode: 0755 }
+    packager: archlinux
+{{LICENSE_FILES}}

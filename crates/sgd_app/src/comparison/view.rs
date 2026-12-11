@@ -1253,7 +1253,8 @@ impl DiffView {
         window.on_mouse_event({
             let view = view.clone();
             move |event: &ScrollEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || !bounds.contains(&event.position) {
+                if phase != DispatchPhase::Bubble || !bounds.contains(&event.position) || crate::dialogs::modal_open(cx)
+                {
                     return;
                 }
                 view.update(cx, |view, cx| view.wheel(event, cx));
@@ -1265,6 +1266,7 @@ impl DiffView {
                 if phase != DispatchPhase::Bubble
                     || event.button != MouseButton::Left
                     || !bounds.contains(&event.position)
+                    || crate::dialogs::modal_open(cx)
                 {
                     return;
                 }

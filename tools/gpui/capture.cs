@@ -6,7 +6,9 @@
 //
 // Coordinates are window client pixels (the PNG's pixels). Steps: wait <ms>, shot <png>, click <x> <y>,
 // rclick <x> <y>, move <x> <y>, key <name> (F5, Enter, Escape, Down, Up, Tab, Home, End, PageDown, PageUp, Space,
-// A-Z, 0-9, ctrl+<key>), type <text>, wheel <x> <y> <notches>. Exit code 0 = all shots written.
+// A-Z, 0-9, comma, period, backspace, delete; ctrl+/shift+/alt+ prefixes), type <text>, wheel <x> <y> <notches>,
+// uia <txt> (the window's UI Automation tree as a screen reader on the same desktop reads it: see Uia below).
+// Exit code 0 = all shots and dumps written.
 #:property AllowUnsafeBlocks=true
 using System.ComponentModel;
 using System.Diagnostics;
@@ -14,6 +16,9 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 
+// The app is per-monitor DPI aware: without this the client rectangle is virtualised (1270 px for a 1905 px window)
+// and the shots are cropped. Shots are in physical pixels; click coordinates are too.
+N.SetProcessDPIAware();
 var exe = ""; var cwd = Environment.CurrentDirectory; var steps = "wait 2000; shot capture.png";
 var args2 = new List<string>(); var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) env[(string)e.Key] = (string)e.Value!;
@@ -89,6 +94,9 @@ try
                 {
                     var p = Ints(); var (down, up, mk) = verb == "click" ? (0x0201u, 0x0202u, 1) : (0x0204u, 0x0205u, 2);
                     N.PostMessageW(hwnd, 0x0200, 0, P(p[0], p[1]));
+                    // The app finds what is under the pointer when it draws after a move: a click posted at once would
+                    // hit what was under the old position (as no real pointer does).
+                    Thread.Sleep(150);
                     N.PostMessageW(hwnd, down, mk, P(p[0], p[1]));
                     N.PostMessageW(hwnd, up, 0, P(p[0], p[1]));
                     break;
@@ -104,6 +112,10 @@ try
             case "shot":
                 Thread.Sleep(50);
                 if (Shot(hwnd, Path.GetFullPath(rest, cwd)) is { } error) { failures++; Console.Error.WriteLine($"shot {rest}: {error}"); }
+                else Console.WriteLine($"wrote {rest}");
+                break;
+            case "uia":
+                if (Uia.Dump(hwnd, desktop, Path.GetFullPath(rest, cwd)) is { } uiaError) { failures++; Console.Error.WriteLine($"uia {rest}: {uiaError}"); }
                 else Console.WriteLine($"wrote {rest}");
                 break;
             default: Console.Error.WriteLine($"unknown step: {raw}"); failures++; break;
@@ -124,20 +136,29 @@ static nint P(int x, int y) => (nint)((y << 16) | (x & 0xFFFF));
 
 static void Key(nint hwnd, string spec)
 {
-    var ctrl = spec.StartsWith("ctrl+", StringComparison.OrdinalIgnoreCase);
-    var name = ctrl ? spec[5..] : spec;
+    // Modifiers as prefixes in any order: ctrl+, shift+, alt+ (e.g. "ctrl+shift+s", "ctrl+comma").
+    var modifiers = new List<int>();
+    var name = spec;
+    while (true)
+    {
+        if (name.StartsWith("ctrl+", StringComparison.OrdinalIgnoreCase)) { modifiers.Add(0x11); name = name[5..]; }
+        else if (name.StartsWith("shift+", StringComparison.OrdinalIgnoreCase)) { modifiers.Add(0x10); name = name[6..]; }
+        else if (name.StartsWith("alt+", StringComparison.OrdinalIgnoreCase)) { modifiers.Add(0x12); name = name[4..]; }
+        else break;
+    }
     int vk = name.ToUpperInvariant() switch
     {
         "ENTER" => 0x0D, "ESCAPE" => 0x1B, "TAB" => 0x09, "SPACE" => 0x20, "UP" => 0x26, "DOWN" => 0x28,
         "LEFT" => 0x25, "RIGHT" => 0x27, "HOME" => 0x24, "END" => 0x23, "PAGEUP" => 0x21, "PAGEDOWN" => 0x22,
+        "COMMA" => 0xBC, "PERIOD" => 0xBE, "BACKSPACE" => 0x08, "DELETE" => 0x2E,
         var f when f.Length >= 2 && f[0] == 'F' && int.TryParse(f[1..], out var n) => 0x6F + n,
         var c when c.Length == 1 => c[0],
         _ => throw new ArgumentException($"unknown key {spec}"),
     };
-    if (ctrl) N.PostMessageW(hwnd, 0x0100, 0x11, 1);
+    foreach (var modifier in modifiers) N.PostMessageW(hwnd, 0x0100, modifier, 1);
     N.PostMessageW(hwnd, 0x0100, vk, 1);
     N.PostMessageW(hwnd, 0x0101, vk, unchecked((nint)0xC0000001));
-    if (ctrl) N.PostMessageW(hwnd, 0x0101, 0x11, unchecked((nint)0xC0000001));
+    for (var m = modifiers.Count - 1; m >= 0; m--) N.PostMessageW(hwnd, 0x0101, modifiers[m], unchecked((nint)0xC0000001));
 }
 
 static string? Shot(nint hwnd, string path)
@@ -193,6 +214,179 @@ static void Chunk(Stream s, string type, byte[] data)
 
 static string Quote(string a) => a.Length > 0 && a.IndexOfAny([' ', '\t', '"']) < 0 ? a : "\"" + a.Replace("\"", "\\\"") + "\"";
 
+// The window's UI Automation tree (raw view), read the way a screen reader on the same desktop reads it, through the
+// UIAutomationClient COM interfaces on a thread moved to the private desktop. One line per element: control type and
+// name, then what is set of automation id, help text, full description (AccessKit's description), value, accelerator,
+// states (disabled, focused, dialog, modal, toggle, expanded, selected), place in a list ("3 of 7", 1-based as UIA
+// reports it), heading level and live setting, and the bounds in client pixels (the PNG's). A summary follows: the
+// count and the controls without a name. GPUI builds its tree only after an assistive client's first WM_GETOBJECT, so
+// the step asks, waits for the tree to settle (at most 5 s) and reads it then.
+static unsafe class Uia
+{
+    static readonly string[] Types =
+    [
+        "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List", "Menu", "MenuBar",
+        "MenuItem", "ProgressBar", "RadioButton", "ScrollBar", "Slider", "Spinner", "StatusBar", "Tab", "TabItem", "Text",
+        "ToolBar", "ToolTip", "Tree", "TreeItem", "Custom", "Group", "Thumb", "DataGrid", "DataItem", "Document",
+        "SplitButton", "Window", "Pane", "Header", "HeaderItem", "Table", "TitleBar", "Separator", "SemanticZoom", "AppBar",
+    ];
+    // What a screen reader user operates: these need a name.
+    static readonly HashSet<string> Controls =
+        ["Button", "CheckBox", "ComboBox", "Edit", "Hyperlink", "ListItem", "MenuItem", "RadioButton", "Slider", "Spinner", "TabItem", "TreeItem", "SplitButton", "List"];
+
+    public static string? Dump(nint hwnd, nint desktop, string path)
+    {
+        string? error = null;
+        var thread = new Thread(() =>
+        {
+            try { error = Run(hwnd, desktop, path); }
+            catch (Exception e) { error = e.Message; }
+        });
+        thread.Start();
+        return thread.Join(60000) ? error : "no answer after 60 s";
+    }
+
+    static string? Run(nint hwnd, nint desktop, string path)
+    {
+        if (!N.SetThreadDesktop(desktop)) return $"SetThreadDesktop failed ({Marshal.GetLastWin32Error()})";
+        N.CoInitializeEx(0, 0 /* COINIT_MULTITHREADED */);
+        try
+        {
+            var clsid = new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"); // CUIAutomation
+            var iid = new Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"); // IUIAutomation
+            var hr = N.CoCreateInstance(ref clsid, 0, 1 /* CLSCTX_INPROC_SERVER */, ref iid, out var uia);
+            if (hr < 0) return $"CoCreateInstance(CUIAutomation) failed: 0x{hr:X8}";
+            try
+            {
+                var origin = new N.POINT(); N.ClientToScreen(hwnd, ref origin);
+                var watch = Stopwatch.StartNew();
+                List<(int Depth, string Type, string Line, bool Unnamed)> nodes = [];
+                var previous = -1;
+                while (true)
+                {
+                    nodes = Read(uia, hwnd, origin);
+                    if (nodes.Count > 1 && nodes.Count == previous) break;
+                    if (watch.ElapsedMilliseconds > 5000) break;
+                    previous = nodes.Count;
+                    Thread.Sleep(300);
+                }
+                if (nodes.Count <= 1) return "no accessibility tree after 5 s (only the window)";
+                var text = new StringBuilder();
+                text.AppendLine("# UI Automation tree (raw view): control type \"name\", then what is set; bounds in client pixels");
+                foreach (var node in nodes) text.Append(' ', node.Depth * 2).AppendLine(node.Line);
+                var unnamed = nodes.Where(node => node.Unnamed).ToList();
+                text.AppendLine().AppendLine($"# {nodes.Count} elements; controls without a name: {unnamed.Count}");
+                foreach (var node in unnamed) text.Append("#   ").AppendLine(node.Line);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, text.ToString());
+                return null;
+            }
+            finally { Release(uia); }
+        }
+        finally { N.CoUninitialize(); }
+    }
+
+    static List<(int, string, string, bool)> Read(nint uia, nint hwnd, N.POINT origin)
+    {
+        var nodes = new List<(int, string, string, bool)>();
+        nint root = 0, walker = 0;
+        if (Call(uia, 6 /* ElementFromHandle */, hwnd, &root) < 0 || root == 0) return nodes;
+        if (Call(uia, 16 /* get_RawViewWalker */, &walker) < 0 || walker == 0) { Release(root); return nodes; }
+        try { Walk(walker, root, 0, origin, nodes); }
+        finally { Release(walker); Release(root); }
+        return nodes;
+    }
+
+    static void Walk(nint walker, nint element, int depth, N.POINT origin, List<(int, string, string, bool)> nodes)
+    {
+        if (depth > 60 || nodes.Count >= 5000) return;
+        nodes.Add(Describe(element, depth, origin));
+        nint child = 0;
+        Call(walker, 4 /* GetFirstChildElement */, element, &child);
+        while (child != 0)
+        {
+            Walk(walker, child, depth + 1, origin, nodes);
+            nint next = 0;
+            Call(walker, 6 /* GetNextSiblingElement */, child, &next);
+            Release(child);
+            child = next;
+        }
+    }
+
+    static (int, string, string, bool) Describe(nint e, int depth, N.POINT origin)
+    {
+        var type = Prop(e, 30003) is int t && t >= 50000 && t - 50000 < Types.Length ? Types[t - 50000] : "?";
+        var name = Prop(e, 30005) as string ?? "";
+        var line = new StringBuilder(type).Append(" \"").Append(Escape(name)).Append('"');
+        void Text(string label, int id) { if (Prop(e, id) is string s && s.Length > 0) line.Append(' ').Append(label).Append("=\"").Append(Escape(s)).Append('"'); }
+        Text("id", 30011);
+        Text("help", 30013);
+        Text("description", 30159);
+        Text("value", 30045);
+        Text("key", 30006);
+        if (Prop(e, 30004) is string localized && localized.Length > 0 && !string.Equals(localized, type, StringComparison.OrdinalIgnoreCase))
+            line.Append(" (").Append(localized).Append(')');
+        if (Prop(e, 30010) is false) line.Append(" disabled");
+        if (Prop(e, 30008) is true) line.Append(" focused");
+        if (Prop(e, 30174) is true) line.Append(" dialog");
+        // Pattern properties: without "ignore defaults" UIA reports a default (Indeterminate, LeafNode) for every element.
+        if (Prop(e, 30077, true) is true) line.Append(" modal");
+        if (Prop(e, 30086, true) is int toggle) line.Append(toggle switch { 0 => " off", 1 => " on", _ => " mixed" });
+        if (Prop(e, 30070, true) is int state && state < 3) line.Append(state == 0 ? " collapsed" : " expanded");
+        if (Prop(e, 30079, true) is true) line.Append(" selected");
+        if (Prop(e, 30152) is int position && position > 0) line.Append($" {position} of {(Prop(e, 30153) is int size ? size : 0)}");
+        if (Prop(e, 30154) is int level && level > 0) line.Append($" level {level}");
+        if (Prop(e, 30135) is int live && live > 0) line.Append(live == 1 ? " live=polite" : " live=assertive");
+        if (Prop(e, 30001) is double[] { Length: 4 } r) line.Append($" [{r[0] - origin.X:0},{r[1] - origin.Y:0} {r[2]:0}x{r[3]:0}]");
+        return (depth, type, line.ToString(), Controls.Contains(type) && name.Trim().Length == 0);
+    }
+
+    static string Escape(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+
+    // GetCurrentPropertyValue(Ex), decoded by hand (built-in COM marshalling is off in file-based apps): null when the
+    // element does not support the property (with ignoreDefault, also when the provider does not set it).
+    static object? Prop(nint e, int id, bool ignoreDefault = false)
+    {
+        var v = stackalloc byte[24];
+        new Span<byte>(v, 24).Clear();
+        var hr = ignoreDefault
+            ? ((delegate* unmanaged<nint, int, int, byte*, int>)Slot(e, 11))(e, id, 1, v)
+            : ((delegate* unmanaged<nint, int, byte*, int>)Slot(e, 10))(e, id, v);
+        if (hr < 0) return null;
+        try
+        {
+            var data = v + 8;
+            return *(ushort*)v switch
+            {
+                3 => *(int*)data,                                    // VT_I4
+                5 => *(double*)data,                                 // VT_R8
+                8 => *(nint*)data == 0 ? "" : Marshal.PtrToStringBSTR(*(nint*)data), // VT_BSTR (null: empty)
+                11 => *(short*)data != 0,                            // VT_BOOL
+                0x2005 => Doubles(*(nint*)data),                     // VT_ARRAY | VT_R8
+                _ => null,                                           // VT_EMPTY, VT_UNKNOWN (not supported), ...
+            };
+        }
+        finally { N.VariantClear((nint)v); }
+    }
+
+    static double[] Doubles(nint array)
+    {
+        N.SafeArrayGetLBound(array, 1, out var lower); N.SafeArrayGetUBound(array, 1, out var upper);
+        var result = new double[upper - lower + 1];
+        if (result.Length > 0 && N.SafeArrayAccessData(array, out var data) >= 0)
+        {
+            new Span<double>((void*)data, result.Length).CopyTo(result);
+            N.SafeArrayUnaccessData(array);
+        }
+        return result;
+    }
+
+    static nint Slot(nint o, int slot) => (*(nint**)o)[slot];
+    static int Call(nint o, int slot, nint* result) => ((delegate* unmanaged<nint, nint*, int>)Slot(o, slot))(o, result);
+    static int Call(nint o, int slot, nint arg, nint* result) => ((delegate* unmanaged<nint, nint, nint*, int>)Slot(o, slot))(o, arg, result);
+    static void Release(nint o) { if (o != 0) ((delegate* unmanaged<nint, uint>)Slot(o, 2))(o); }
+}
+
 static class N
 {
     public delegate bool EnumProc(nint h, nint l);
@@ -226,6 +420,7 @@ static class N
         public nuint ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
     }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern nint CreateDesktopW(string n, nint d, nint m, uint f, uint a, nint s);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool CloseDesktop(nint d);
     [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(nint d, EnumProc p, nint l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint h, out int pid);
@@ -252,4 +447,13 @@ static class N
     [DllImport("kernel32.dll")] public static extern uint ResumeThread(nint t);
     [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(nint h, uint ms);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(nint h);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetThreadDesktop(nint d);
+    [DllImport("ole32.dll")] public static extern int CoInitializeEx(nint r, uint c);
+    [DllImport("ole32.dll")] public static extern void CoUninitialize();
+    [DllImport("ole32.dll")] public static extern int CoCreateInstance(ref Guid clsid, nint outer, uint context, ref Guid iid, out nint o);
+    [DllImport("oleaut32.dll")] public static extern int VariantClear(nint v);
+    [DllImport("oleaut32.dll")] public static extern int SafeArrayGetLBound(nint a, uint dim, out int bound);
+    [DllImport("oleaut32.dll")] public static extern int SafeArrayGetUBound(nint a, uint dim, out int bound);
+    [DllImport("oleaut32.dll")] public static extern int SafeArrayAccessData(nint a, out nint data);
+    [DllImport("oleaut32.dll")] public static extern int SafeArrayUnaccessData(nint a);
 }

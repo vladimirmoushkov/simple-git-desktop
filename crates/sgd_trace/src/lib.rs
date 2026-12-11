@@ -192,7 +192,38 @@ fn process_memory() -> (f64, f64) {
     (counters.working_set_size as f64 / MB, counters.private_usage as f64 / MB)
 }
 
-#[cfg(not(windows))]
+/// Linux: resident set size and its anonymous part (what the process itself allocated) from `/proc/self/status`.
+#[cfg(target_os = "linux")]
+fn process_memory() -> (f64, f64) {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return (0.0, 0.0) };
+    (status_megabytes(&status, "VmRSS"), status_megabytes(&status, "RssAnon"))
+}
+
+/// The value of a `Name:   12345 kB` line of `/proc/self/status` in megabytes (0 when absent).
+#[cfg(any(target_os = "linux", test))]
+fn status_megabytes(status: &str, name: &str) -> f64 {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':')?.trim().strip_suffix("kB"))
+        .and_then(|kilobytes| kilobytes.trim().parse::<f64>().ok())
+        .map_or(0.0, |kilobytes| kilobytes / 1024.0)
+}
+
+/// Other systems: not measured.
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_memory() -> (f64, f64) {
     (0.0, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_line_is_read_in_megabytes() {
+        let status = "Name:\tsimple-git-desktop\nVmRSS:\t  204800 kB\nRssAnon:\t  102400 kB\nRssAnonX:\t 5 kB\n";
+        assert_eq!(status_megabytes(status, "VmRSS"), 200.0);
+        assert_eq!(status_megabytes(status, "RssAnon"), 100.0);
+        assert_eq!(status_megabytes(status, "VmSwap"), 0.0);
+    }
 }

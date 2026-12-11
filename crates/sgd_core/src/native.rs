@@ -802,6 +802,10 @@ fn workspace_change(path: &str, state: git2::Status) -> Option<Change> {
             is_untracked: true,
             is_unmerged: false,
             is_submodule: false,
+            changed_inside: false,
+            commit_moved: false,
+            head_object: None,
+            index_object: None,
         });
     }
     let index_changes = S::INDEX_NEW | S::INDEX_MODIFIED | S::INDEX_DELETED;
@@ -830,6 +834,10 @@ fn workspace_change(path: &str, state: git2::Status) -> Option<Change> {
         is_untracked: false,
         is_unmerged: false,
         is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
     })
 }
 

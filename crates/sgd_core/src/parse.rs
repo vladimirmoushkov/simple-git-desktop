@@ -109,6 +109,10 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
                 is_untracked: true,
                 is_unmerged: false,
                 is_submodule: false,
+                changed_inside: false,
+                commit_moved: false,
+                head_object: None,
+                index_object: None,
             });
         } else if matches!(entry.chars().next(), Some('1' | '2' | 'u')) {
             let kind = entry.chars().next().unwrap();
@@ -128,6 +132,19 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
                 None
             };
             let mut codes = fields[1].chars();
+            // <sub>: "N..." for a file; "S<c><m><u>" for a submodule (commit moved, modified, untracked content).
+            let flags: Vec<char> = fields[2].chars().collect();
+            let (moved, modified, untracked) = match flags.as_slice() {
+                ['S', moved, modified, untracked] => (*moved, *modified, *untracked),
+                _ => ('.', '.', '.'),
+            };
+            let is_submodule = fields[2].starts_with('S');
+            // "1 XY sub mH mI mW hH hI path": the commits HEAD and the index record (all zeros when absent).
+            let (head_object, index_object) = if is_submodule && kind == '1' {
+                (object_or_none(fields[6]), object_or_none(fields[7]))
+            } else {
+                (None, None)
+            };
             changes.push(Change {
                 path: fields[fields.len() - 1].to_string(),
                 old_path,
@@ -135,12 +152,21 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
                 worktree_code: codes.next().unwrap(),
                 is_untracked: false,
                 is_unmerged: kind == 'u',
-                is_submodule: fields[2].starts_with('S'),
+                is_submodule,
+                changed_inside: modified == 'M' || untracked == 'U',
+                commit_moved: moved == 'C',
+                head_object,
+                index_object,
             });
         }
         index += 1;
     }
     Ok(RepositoryStatus { head, branch, upstream, ahead, behind, changes, operation, submodule_content: true })
+}
+
+/// An object ID from a status record, or `None` for Git's all-zeros "none". C#: `ObjectOrNull`.
+fn object_or_none(id: &str) -> Option<String> {
+    (matches!(id.len(), 40 | 64) && id.chars().any(|c| c != '0')).then(|| id.to_string())
 }
 
 /// C#: `Operation`: a merge, rebase, cherry-pick or revert in progress.

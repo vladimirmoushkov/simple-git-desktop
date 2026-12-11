@@ -187,36 +187,101 @@ fn intern(name: &str) -> &'static str {
 // Win32 input (C#: `InputInjector.Win32Injector`): posted to the window, so it works on a private desktop and never
 // moves the user's cursor.
 
-#[repr(C)]
-struct Point32 {
-    x: i32,
-    y: i32,
+#[cfg(windows)]
+mod win32 {
+    use super::Window;
+
+    #[repr(C)]
+    struct Point32 {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn ClientToScreen(hwnd: isize, point: *mut Point32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(
+            process: isize,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    /// Posts a message to our own window handle.
+    pub fn post_message(hwnd: isize, message: u32, wparam: usize, lparam: isize) {
+        // SAFETY: posting a message to our own window handle.
+        unsafe { PostMessageW(hwnd, message, wparam, lparam) };
+    }
+
+    /// A client point of our own window in screen coordinates.
+    pub fn client_to_screen(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
+        let mut screen = Point32 { x, y };
+        // SAFETY: a valid POINT for our own window.
+        unsafe { ClientToScreen(hwnd, &mut screen) };
+        (screen.x, screen.y)
+    }
+
+    /// The process's start (C#: `Process.StartTime`), Unix milliseconds.
+    pub fn process_start_utc() -> f64 {
+        let (mut creation, mut exit, mut kernel, mut user) =
+            (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+        // SAFETY: valid out-pointers to FILETIME-sized structs; the pseudo-handle needs no closing.
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
+        if ok == 0 {
+            return sgd_trace::utc_now();
+        }
+        let ticks = ((creation.high as u64) << 32) | creation.low as u64;
+        (ticks.saturating_sub(116_444_736_000_000_000)) as f64 / 10_000.0
+    }
+
+    /// The native window handle (0 when the window is not a Win32 one).
+    pub fn window_hwnd(window: &Window) -> isize {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        // GPUI's own `Window::window_handle` (its handle type) shadows the trait method.
+        match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+            _ => 0,
+        }
+    }
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct FileTime {
-    low: u32,
-    high: u32,
+/// The bench's input injection is Win32 messages only (the bench runner is Windows-only, as the C# one is): on the
+/// other systems nothing is posted, and scenarios that need input would time out, which no runner asks for there.
+#[cfg(not(windows))]
+mod win32 {
+    use super::Window;
+
+    pub fn post_message(_hwnd: isize, _message: u32, _wparam: usize, _lparam: isize) {}
+
+    pub fn client_to_screen(_hwnd: isize, x: i32, y: i32) -> (i32, i32) {
+        (x, y)
+    }
+
+    pub fn process_start_utc() -> f64 {
+        sgd_trace::utc_now()
+    }
+
+    pub fn window_hwnd(_window: &Window) -> isize {
+        0
+    }
 }
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn PostMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> i32;
-    fn ClientToScreen(hwnd: isize, point: *mut Point32) -> i32;
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentProcess() -> isize;
-    fn GetProcessTimes(
-        process: isize,
-        creation: *mut FileTime,
-        exit: *mut FileTime,
-        kernel: *mut FileTime,
-        user: *mut FileTime,
-    ) -> i32;
-}
+use win32::{client_to_screen, post_message, process_start_utc, window_hwnd};
 
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -229,28 +294,6 @@ const MK_LBUTTON: usize = 0x0001;
 
 fn make_lparam(x: i32, y: i32) -> isize {
     ((y << 16) | (x & 0xFFFF)) as isize
-}
-
-/// The process's start (C#: `Process.StartTime`), Unix milliseconds.
-fn process_start_utc() -> f64 {
-    let (mut creation, mut exit, mut kernel, mut user) =
-        (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
-    // SAFETY: valid out-pointers to FILETIME-sized structs; the pseudo-handle needs no closing.
-    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut creation, &mut exit, &mut kernel, &mut user) };
-    if ok == 0 {
-        return sgd_trace::utc_now();
-    }
-    let ticks = ((creation.high as u64) << 32) | creation.low as u64;
-    (ticks.saturating_sub(116_444_736_000_000_000)) as f64 / 10_000.0
-}
-
-fn window_hwnd(window: &Window) -> isize {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    // GPUI's own `Window::window_handle` (its handle type) shadows the trait method.
-    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
-        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
-        _ => 0,
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -460,8 +503,7 @@ impl Driver {
     }
 
     fn post(&self, message: u32, wparam: usize, lparam: isize) {
-        // SAFETY: posting a message to our own window handle.
-        unsafe { PostMessageW(self.hwnd, message, wparam, lparam) };
+        post_message(self.hwnd, message, wparam, lparam);
     }
 
     fn client(&self, x: f32, y: f32) -> (i32, i32) {
@@ -498,12 +540,10 @@ impl Driver {
         let y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.0;
         let (cx_, cy) = self.client(x, y);
         self.post(WM_MOUSEMOVE, 0, make_lparam(cx_, cy));
-        let mut screen = Point32 { x: cx_, y: cy };
-        // SAFETY: a valid POINT for our own window.
-        unsafe { ClientToScreen(self.hwnd, &mut screen) };
+        let screen = client_to_screen(self.hwnd, cx_, cy);
         let delta = (notches * 120.0).round() as i32;
         let wparam = ((delta & 0xFFFF) as usize) << 16;
-        self.post(if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL }, wparam, make_lparam(screen.x, screen.y));
+        self.post(if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL }, wparam, make_lparam(screen.0, screen.1));
     }
 
     fn bounds(&self, cx: &AsyncApp, id: &str) -> Option<Bounds<Pixels>> {

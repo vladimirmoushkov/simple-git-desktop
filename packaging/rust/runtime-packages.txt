@@ -1,0 +1,5 @@
+# Packages the Linux package of the Rust edition needs at run time, per tested distribution (the README lists them).
+# Verified by packaging/rust/linux-package-test.sh in a container of each package format (ldd finds no missing library).
+ubuntu-24.04: git libfontconfig1 libfreetype6 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-xcb1 libwayland-client0 libvulkan1 mesa-vulkan-drivers
+debian-12: git libfontconfig1 libfreetype6 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-xcb1 libwayland-client0 libvulkan1 mesa-vulkan-drivers
+fedora-42: git-core fontconfig freetype libxkbcommon libxkbcommon-x11 libxcb libX11-xcb libwayland-client vulkan-loader mesa-vulkan-drivers

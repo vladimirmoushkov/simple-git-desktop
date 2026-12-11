@@ -1,0 +1,313 @@
+//! View tests of the stash row and pane: the equivalents of C#'s `StashSelfCheck.Changes` (the `changes` area), on a
+//! disposable repository with three stashes. The checks of focus moving (Tab reaches the row, focus on the first stash)
+//! belong to the keyboard and focus work (docs/RUST.md, "Focus and keys": the window's root owns the lists' focus).
+
+use std::path::PathBuf;
+
+use gpui::{Entity, MouseButton, Role, TestAppContext};
+use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogDefault, DialogModel as _};
+use sgd_workspace::workflow::{StashItem, StashPage, StashWorkflow};
+
+use crate::controls::a11y::testing::A11yTree;
+use crate::views::test_support::{Sandbox, ViewHarness, common::run};
+
+/// main with src/app/Login.cs and src/settings/Parser.cs. Stashes, oldest first: "Try a faster parser for the settings
+/// file" and Git's automatic one, both on main; "Fix the login form validation" on feature/login, with an untracked
+/// file. Newest first: Fix the login form validation, Work in progress, Try a faster parser (2 from this branch).
+fn repository(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let main = sandbox.repository(
+        name,
+        &[
+            ("README.md", "# Orchard\n"),
+            ("src/app/Login.cs", "class Login\n{\n    bool Check() => true;\n}\n"),
+            ("src/settings/Parser.cs", "class Parser\n{\n    string[] Lines(string t) => t.Split('\\n');\n}\n"),
+        ],
+    );
+    sandbox.write(&main, "src/settings/Parser.cs", "class Parser\n{\n    string[] Lines(string t) => t.Split(\"\\n\");\n}\n");
+    run(&main, &["stash", "push", "--quiet", "-m", "Try a faster parser for the settings file"]);
+    sandbox.write(&main, "README.md", "# Orchard\n\nWork in progress.\n");
+    run(&main, &["stash", "push", "--quiet"]);
+    run(&main, &["switch", "--quiet", "-c", "feature/login"]);
+    sandbox.write(&main, "src/app/Login.cs", "class Login\n{\n    bool Check() => Valid();\n    bool Valid() => true;\n}\n");
+    sandbox.write(&main, "src/app/LoginRules.md", "# Rules\n");
+    run(&main, &["stash", "push", "--quiet", "--include-untracked", "-m", "Fix the login form validation"]);
+    run(&main, &["switch", "--quiet", "main"]);
+    main
+}
+
+fn stashes(view: &mut ViewHarness) -> Entity<StashWorkflow> {
+    view.read(|workspace, cx| workspace.shell().read(cx).workspace().read(cx).stashes().clone())
+}
+
+fn page(view: &mut ViewHarness) -> StashPage {
+    let stashes = stashes(view);
+    stashes.read_with(&view.cx, |stashes, _| stashes.page())
+}
+
+fn open_with_stashes(cx: &mut TestAppContext, name: &str) -> (Sandbox, PathBuf, ViewHarness) {
+    let sandbox = Sandbox::new(name);
+    let main = repository(&sandbox, "orchard");
+    let mut view = ViewHarness::open(cx, &main);
+    // A clean checkout opens in History: show Changes, where the stash row is.
+    view.click("tab:changes");
+    let list = stashes(&mut view);
+    assert!(view.wait_until(|_, cx| list.read(cx).count() == 3), "the stashes were not read");
+    view.settle();
+    (sandbox, main, view)
+}
+
+fn wait_page(view: &mut ViewHarness, wanted: StashPage) {
+    let list = stashes(view);
+    assert!(view.wait_until(|_, cx| list.read(cx).page() == wanted), "the stash pane did not reach {wanted:?}");
+    view.settle();
+}
+
+fn wait_files(view: &mut ViewHarness, count: usize) {
+    let list = stashes(view);
+    assert!(
+        view.wait_until(|_, cx| {
+            let list = list.read(cx);
+            list.files().len() == count && list.selected_file().is_some() && list.comparison().read(cx).request().is_some()
+        }),
+        "the stash's files were not read"
+    );
+    view.settle();
+}
+
+fn notice(view: &mut ViewHarness) -> Option<String> {
+    view.shell.read_with(&view.cx, |shell, cx| shell.operations().read(cx).notice().map(|notice| notice.to_string()))
+}
+
+fn wait_idle(view: &mut ViewHarness) {
+    view.settle();
+}
+
+fn open_dialog(view: &mut ViewHarness) -> Option<AnyDialog> {
+    view.shell.read_with(&view.cx, |shell, cx| shell.dialogs().read(cx).current().cloned())
+}
+
+fn wait_dialog(view: &mut ViewHarness) {
+    assert!(
+        view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).current().is_some()),
+        "no dialog opened"
+    );
+    view.settle();
+}
+
+fn selected_path(view: &mut ViewHarness) -> Option<String> {
+    let list = stashes(view);
+    list.read_with(&view.cx, |list, _| list.selected_file().map(|file| file.path.clone()))
+}
+
+fn request_path(view: &mut ViewHarness) -> Option<String> {
+    let list = stashes(view);
+    list.read_with(&view.cx, |list, cx| list.comparison().read(cx).request().map(|request| request.path.clone()))
+}
+
+// C#: StashSelfCheck.Changes, "the row under the lists".
+#[gpui::test]
+fn the_stash_row_counts_the_stashes_and_names_those_from_this_branch(cx: &mut TestAppContext) {
+    let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_row_view");
+    let row = view.bounds("stash-row").expect("the stash row is drawn");
+    // A 32 px full-width row (the sidebar is 382 px wide).
+    assert!((row.size.height.as_f32() - 32.).abs() < 1.5, "{row:?}");
+    assert!((row.size.width.as_f32() - 382.).abs() < 1., "{row:?}");
+    let list = stashes(&mut view);
+    list.read_with(&view.cx, |list, _| assert_eq!(list.row_caption(), "2 from this branch"));
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Button, "Stashes, 3, 2 from this branch");
+    // The composer is right below it: the row sits above the composer's top.
+    assert!(view.bounds("stash-row").unwrap().origin.y.as_f32() > 100.);
+}
+
+// C#: "Enter on the stash row opens the list in the Changes tab", the list's rows, names and keys.
+#[gpui::test]
+fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut TestAppContext) {
+    let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_list_view");
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+
+    // The Changes lists are replaced; three rows of the commit-row height, newest first.
+    assert!(view.probes("unstaged:").is_empty() && view.probes("staged:").is_empty());
+    assert_eq!(view.probes("stash:"), ["stash:0", "stash:1", "stash:2"]);
+    let titles = stashes(&mut view)
+        .read_with(&view.cx, |list, _| list.items().iter().map(|item| item.title.clone()).collect::<Vec<_>>());
+    assert_eq!(
+        titles,
+        ["Fix the login form validation", StashItem::WORK_IN_PROGRESS, "Try a faster parser for the settings file"]
+    );
+    let first = view.bounds("stash:0").unwrap();
+    assert!((first.size.height.as_f32() - 46.).abs() < 0.5, "{first:?}");
+    // The stash comparison takes the Changes comparison's place (the placeholder of the list).
+    assert!(view.read(|workspace, cx| workspace.stash_comparison().is_some() && workspace.shell().read(cx).workspace().read(cx).stashes().read(cx).is_open()));
+
+    // Names a screen reader reads: the back and add buttons, the rows with their help text.
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Button, "Back to Changes");
+    tree.expect(Role::Button, "Stash changes…");
+    tree.expect(Role::ListBox, "Stashes");
+    let row = tree
+        .all(Role::ListBoxOption)
+        .into_iter()
+        .find(|node| node.name().starts_with("Work in progress, main, this branch, "))
+        .expect("the automatic stash's row is named by its text");
+    assert!(row.description.as_deref().is_some_and(|help| !help.is_empty()), "the absolute date is the help text");
+    assert_eq!(row.size, Some(3));
+    assert!(tree.unnamed_controls().iter().all(|node| node.role != "ListBoxOption"));
+
+    // Down moves to the next stash without opening it.
+    let list = stashes(&mut view);
+    let selected = |view: &mut ViewHarness| {
+        list.read_with(&view.cx, |list, _| {
+            list.list_selection().and_then(|s| list.items().iter().position(|i| std::sync::Arc::ptr_eq(i, s)))
+        })
+    };
+    assert_eq!(selected(&mut view), Some(0));
+    view.press("down");
+    assert_eq!((selected(&mut view), page(&mut view)), (Some(1), StashPage::List));
+    // Esc goes back to Changes: the lists and the Changes comparison are back.
+    view.press("escape");
+    wait_page(&mut view, StashPage::None);
+    assert!(view.bounds("stash-row").is_some());
+
+    // The list again; Up and Enter open the first stash with its files, the first one selected and compared.
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.press("down");
+    view.press("up");
+    view.press("enter");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 2);
+    assert_eq!(selected_path(&mut view).as_deref(), Some("src/app/Login.cs"));
+    assert_eq!(request_path(&mut view).as_deref(), Some("src/app/Login.cs"));
+    let files = list.read_with(&view.cx, |list, _| {
+        list.files().iter().map(|file| (file.path.clone(), file.letter.to_string())).collect::<Vec<_>>()
+    });
+    assert_eq!(
+        files,
+        [("src/app/Login.cs".to_string(), "M".to_string()), ("src/app/LoginRules.md".to_string(), "A".to_string())]
+    );
+    // 26 px file rows like the Changes rows; the detail's header names its stash.
+    assert_eq!(view.probes("stash-file:"), ["stash-file:0", "stash-file:1"]);
+    assert!((view.bounds("stash-file:0").unwrap().size.height.as_f32() - 26.).abs() < 0.5);
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Button, "Back to stashes");
+    tree.expect(Role::Button, "More stash actions");
+    tree.expect(Role::Button, "Apply");
+    tree.expect(Role::Button, "Delete");
+    tree.expect(Role::ListBox, "Files in this stash");
+    assert!(tree.find(Role::Label, "2 changed files").is_some(), "{}", tree.outline());
+    assert!(tree.all(Role::ListBoxOption).iter().any(|node| node.name().starts_with("Modified: src/app/Login.cs")
+        || node.name().contains("src/app/Login.cs")));
+
+    // Down shows the next file's comparison; a press on a file selects it.
+    view.press("down");
+    assert_eq!(selected_path(&mut view).as_deref(), Some("src/app/LoginRules.md"));
+    assert!(view.wait_until(|_, cx| {
+        list.read(cx).comparison().read(cx).request().is_some_and(|r| r.path == "src/app/LoginRules.md")
+    }));
+    view.click("stash-file:0");
+    assert_eq!(selected_path(&mut view).as_deref(), Some("src/app/Login.cs"));
+
+    // Backspace goes back to the list, then Alt+Left back to Changes.
+    view.press("backspace");
+    wait_page(&mut view, StashPage::List);
+    assert_eq!(
+        list.read_with(&view.cx, |list, _| list.list_selection().map(|item| item.title.clone())).as_deref(),
+        Some("Fix the login form validation")
+    );
+    view.press("alt-left");
+    wait_page(&mut view, StashPage::None);
+}
+
+// C#: "Apply (the button)", "Apply and delete (the … menu)" and "Delete asks first".
+#[gpui::test]
+fn apply_apply_and_delete_and_delete_work_from_the_stash_pane(cx: &mut TestAppContext) {
+    let (_sandbox, main, mut view) = open_with_stashes(cx, "stash_actions_view");
+    let list = stashes(&mut view);
+    let open = |view: &mut ViewHarness, title: &str| {
+        view.click("stash-row");
+        wait_page(view, StashPage::List);
+        let index = list
+            .read_with(&view.cx, |list, _| list.items().iter().position(|item| item.title == title))
+            .expect("the stash is listed");
+        view.click(&format!("stash:{index}"));
+        wait_page(view, StashPage::Detail);
+        wait_files(view, if title == "Fix the login form validation" { 2 } else { 1 });
+    };
+
+    // Apply keeps the stash and goes back to Changes with the applied files.
+    open(&mut view, "Fix the login form validation");
+    view.click("stash:apply");
+    wait_page(&mut view, StashPage::None);
+    wait_idle(&mut view);
+    assert_eq!(notice(&mut view).as_deref(), Some("Applied “Fix the login form validation”"));
+    assert_eq!(list.read_with(&view.cx, |list, _| list.count()), 3);
+    assert!(view.read(|workspace, cx| workspace.unstaged_paths(cx)).iter().any(|path| path == "src/app/Login.cs"));
+    run(&main, &["checkout", "--quiet", "--", "."]);
+    run(&main, &["clean", "--quiet", "-f"]);
+
+    // The "More stash actions" menu holds Apply and delete; Esc closes it; a press runs it.
+    open(&mut view, "Work in progress");
+    view.click("stash:more");
+    assert_eq!(view.probes("stash-menu:"), ["stash-menu:0"]);
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Menu, "More stash actions");
+    tree.expect(Role::MenuItem, "Apply and delete");
+    view.press("escape");
+    assert!(view.probes("stash-menu:").is_empty());
+    assert_eq!(page(&mut view), StashPage::Detail, "Esc closed the menu first");
+    view.click("stash:more");
+    view.click("stash-menu:0");
+    wait_idle(&mut view);
+    assert_eq!(notice(&mut view).as_deref(), Some("Applied and deleted “Work in progress”"));
+    assert_eq!(list.read_with(&view.cx, |list, _| list.count()), 2);
+    run(&main, &["checkout", "--quiet", "--", "."]);
+
+    // Delete asks first, naming the stash; Cancel is the default and keeps it.
+    open(&mut view, "Try a faster parser for the settings file");
+    view.click("stash:delete");
+    wait_dialog(&mut view);
+    let dialog = open_dialog(&mut view).and_then(|dialog| dialog.downcast::<ConfirmationDialog>()).unwrap();
+    dialog.read_with(&view.cx, |dialog, _| {
+        assert_eq!(dialog.dialog().title.as_ref(), "Delete this stash?");
+        assert!(dialog.dialog().destructive);
+        assert_eq!(dialog.dialog().default_button(), DialogDefault::Cancel);
+    });
+    let current = open_dialog(&mut view).unwrap();
+    view.cx.update(|_, cx| current.cancel(cx));
+    view.settle();
+    assert_eq!(list.read_with(&view.cx, |list, _| list.count()), 2);
+    assert_eq!(page(&mut view), StashPage::Detail);
+    view.click("stash:delete");
+    wait_dialog(&mut view);
+    let current = open_dialog(&mut view).unwrap();
+    view.cx.update(|_, cx| current.accept(cx));
+    wait_idle(&mut view);
+    assert_eq!(notice(&mut view).as_deref(), Some("Stash deleted"));
+    assert_eq!(list.read_with(&view.cx, |list, _| (list.count(), list.page())), (1, StashPage::List));
+}
+
+// C#: the file list's context menu (Reveal in the file manager, Open terminal here, Copy path).
+#[gpui::test]
+fn a_right_click_on_a_stash_file_selects_it_and_opens_its_menu(cx: &mut TestAppContext) {
+    let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_menu_view");
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.press("enter");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 2);
+    let second = view.bounds("stash-file:1").unwrap().center();
+    view.cx.simulate_mouse_down(second, MouseButton::Right, gpui::Modifiers::none());
+    view.cx.simulate_mouse_up(second, MouseButton::Right, gpui::Modifiers::none());
+    view.cx.run_until_parked();
+    assert_eq!(selected_path(&mut view).as_deref(), Some("src/app/LoginRules.md"));
+    assert_eq!(view.probes("stash-file-menu:").len(), 3);
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::MenuItem, "Reveal in the file manager");
+    tree.expect(Role::MenuItem, "Open terminal here");
+    tree.expect(Role::MenuItem, "Copy path");
+    view.press("escape");
+    assert!(view.probes("stash-file-menu:").is_empty());
+    assert_eq!(page(&mut view), StashPage::Detail);
+}

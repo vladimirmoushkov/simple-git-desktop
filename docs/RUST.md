@@ -60,7 +60,7 @@ diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the curre
   generated with the C# theme by `python design/generate_palette.py` from `design/palette.json`: a new colour is a new
   token there (and a pair in `design/contrast-checks.json`, checked by `design/check_contrast.py`), then regenerate.
 - Views match the C# app: the same layout, spacing (4/8/12/16 px), texts, tooltips, accessible names and states,
-  as `docs/DESIGN.md` describes and the C# `.axaml` files implement. Look at your renders (light and dark, the
+  as `docs/DESIGN.md` describes and the C# `.axaml` files implement (accessibility: see "Accessibility" below). Look at your renders (light and dark, the
   minimum window 1040 × 608, long names) with `tools/gpui/capture.cs`, which runs the app on a private desktop.
 - To render a dialog without clicking: `SGD_SHOW_DIALOG=<name>[,<name>]` opens a sample dialog (`dialogs/samples.rs`
   lists the names: `clone`, `new-worktree`, `confirm-destructive`, `commit-editor`, `cherry-pick`, ...), and
@@ -68,6 +68,87 @@ diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the curre
   `settings.githubAccounts`), both 1.5 s after the window opens. `capture.cs` posts keys without real modifiers on
   Windows (the app reads Ctrl and Shift with `GetKeyState`), so open dialogs that need a shortcut this way; put a
   `wait` between a `click` and the `type` that follows it.
+
+## Accessibility
+
+Screen readers (Narrator and NVDA on Windows, VoiceOver on macOS, Orca on Linux) must hear what they hear in the C#
+app: the same names, roles, help texts, states and announcements. GPUI builds an AccessKit tree, but only of
+elements that have **both an id and a role**, and only while an assistive client is connected. A bare string, or a
+`div` without an id and a role, is not in the tree.
+
+The rule for every view:
+
+- Every element a user operates has an id, a role and a name. Icon buttons also have a tooltip, and the tooltip is
+  the name.
+- Texts a screen reader should reach (messages, hints, field labels, notes, a dialog's subtitle) are text nodes:
+  `a11y::text(id, text)` instead of a bare string.
+- Ids are unique in the window: GPUI panics on a duplicate in debug builds and drops the node silently in release
+  (and `dev-opt`). In a loop use `(name, index)`; for a text, `a11y::text_id(kind, &text)`.
+- Take the names from the `.axaml` file you port: `AutomationProperties.Name` is the name, `HelpText` the help text,
+  `LiveSetting` a live region. A command-bound control takes them from its command, as C#'s `CommandBinder` does.
+
+Helpers, in `sgd_app::controls::a11y` (its module doc has the full C# → AccessKit → UIA table):
+
+| Helper | Use |
+| --- | --- |
+| `A11y` and `.a11y(spec)` on any `Stateful<Div>` | One value per element. The constructors take the role and the name: `button`, `check_box`, `radio`, `text_input`, `text_area`, `combo_box`, `list`, `option`, `text`, `status`, `heading`, `dialog`, `group`, `new(role, name)`. Builders add `help`, `shortcut`, `value`, `placeholder`, `selected`, `toggled`, `expanded`, `position(index, count)`, `live`, `disabled`, `modal`, `read_only`, `required`, `busy`. |
+| `A11y::command(&command, name)` | A command-bound control: the label as name, the description as help text, the gesture as shortcut, disabled when it cannot run. `dialogs::command_button` builds the whole button. |
+| `controls::{Button, icon_button, CheckBox, Segment, segments, Dropdown, ComboText, ListBox, TextArea}`, `TextInput` | Accessible already; give them C#'s names: `Button::accessible_name` / `help` / `expanded`, `CheckBox::help`, `Segment::accessible_name`, `segments(id, group_name, ..)`, `ListBox::new(.., name_of_row, row)`, `TextArea::new(label, ..)`, `TextInput::label` (without a label the placeholder is the name). |
+| `kit::icon_button_named` | The kit's icon button with its name and tooltip. `kit::icon_button` has no name; it stays only until its callers (title bar, sidebar, selectors) move. |
+| `field_label`, `hint_line`, `live_hint_line`, `group_heading`, `status_strip`, `detection_panel` | Labels and hints as text nodes, group headings as level-2 headings, status strips and detection panels as polite live regions. |
+
+- Positions count from 0 (`A11y::option(name, index, count, selected)`): AccessKit adds one for UIA. (GPUI's own
+  example passes `i + 1` and is one off.) `A11y::heading(text, level)` takes the level from 1 and writes `level - 1`
+  for the same reason.
+- A list keeps the keyboard focus and its selected row is the active descendant, so the screen reader reads the row
+  (`ListBox` does this).
+- A live region is a text node with `.live(..)` (`A11y::status`): Windows raises LiveRegionChanged when its name
+  changes, macOS announces its value, Orca its name; `A11y::status` sets both.
+- `.a11y()` sets the flags GPUI has no setter for (live, disabled, modal, read-only, required, busy) through the
+  element's `a11y_synthetic_children` hook. An element has one hook: don't add another where those flags are set.
+
+How to check:
+
+- In tests, `controls::a11y::testing::A11yTree::of(cx)` (a `VisualTestContext`) connects a client and reads the tree
+  GPUI built: `expect(role, name)`, `find`, `all`, `focused()` (the focused node or the active descendant),
+  `descendants`, `unnamed_controls()`, `outline()`. Examples: `dialogs/host.rs`, `dialogs/settings_views_tests.rs`.
+  GPUI's debug tree has no live, disabled, modal or busy flags; `A11y`'s unit tests and the dump below cover those.
+- On Windows, the `uia <txt>` step of `tools/gpui/capture.cs` reads the real UI Automation tree from the app's
+  private desktop, as Narrator would, and lists the controls without a name. Keep the dumps in `target\a11y\`
+  (they contain the fixture's paths). Focus does not show there: a window on a private desktop never has the system
+  focus, so the tests check focus.
+
+  ```text
+  Window "New branch" (dialog) dialog modal [415,311 440x187]
+    Text "New branch" (heading) level 1 [436,330 398x20]
+    Edit "Branch name" help="feature/name" [445,407 380x18]
+    Button "Create branch" disabled [722,457 112x28]
+  ```
+
+Support at our GPUI pin (72729192), read from its code and AccessKit's:
+
+- **Windows** (`accesskit_windows`, started by the first `WM_GETOBJECT`): name, control type, AutomationId, value
+  (with SetValue), toggle, expand/collapse, selection, position and size of set, level, enabled, dialog and modal
+  window, live setting with LiveRegionChanged, focus. Our help text arrives as **FullDescription** (C# set UIA
+  HelpText); UIA HelpText carries the placeholder. Not mapped: the shortcut (AcceleratorKey), HeadingLevel (a
+  heading is Text with the localized type "heading", so heading navigation does not find it), and text patterns
+  (caret, selection and words in our text boxes are not read; GPUI has no text runs for custom inputs).
+- **macOS** (`accesskit_macos`): the help text is AXHelp; announcements use the live node's value; modal and
+  disabled are mapped. Not run here (no Mac at hand).
+- **Linux** (`accesskit_unix`, AT-SPI over D-Bus, in both the `wayland` and `x11` features): announcements use the
+  name; the level is not mapped. Not run here.
+
+Open, needing GPUI changes: setters for live, disabled, modal, read-only, required and busy (and more than one
+synthetic-children hook); popups drawn with `deferred(anchored(..))` lose their place in the tree, so an open
+drop-down's list is parented to the window and cannot be the active descendant (our drop-downs report the
+highlighted item as the combo box's value while open instead); text runs for custom text inputs; the shortcut and
+heading level in UIA.
+
+Today only dialogs are in the tree. The main window's views need the same: the title bar, sidebar and selectors
+switch to `kit::icon_button_named`; search and filter boxes get `TextInput::label`; the status row becomes
+`A11y::status(announcement, LiveSetting::Polite)` (C#'s `Live` element); file, commit, stash and worktree rows
+become `A11y::option(row.accessible_name, index, count, selected)` with the list's active descendant; command buttons
+use `A11y::command`.
 
 ## Tests
 

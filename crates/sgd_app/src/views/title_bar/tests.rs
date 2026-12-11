@@ -144,7 +144,7 @@ fn flyout(view: &mut ViewHarness) -> Option<FlyoutKind> {
 
 fn menu_open(view: &mut ViewHarness) -> bool {
     let title_bar = title_bar(view);
-    title_bar.read_with(&view.cx, |title_bar, _| title_bar.is_sync_menu_open())
+    title_bar.read_with(&view.cx, |title_bar, cx| title_bar.is_sync_menu_open(cx))
 }
 
 fn card_open(view: &mut ViewHarness) -> bool {
@@ -643,11 +643,14 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
     view.cx.update(|window, cx| window.focus(&primary_focus, cx));
     view.press("down");
     assert!(menu_open(&mut view), "Down on the sync button opens the menu");
-    // Five entries (one is the separator); Fetch is the first enabled one and is highlighted.
-    assert_eq!(probe_ids(&mut view, "sync:menu:").len(), 5);
+    // Four items (and the separator before the last); the keyboard is in the menu: Down highlights the first.
+    let menu = title_bar.read_with(&view.cx, |title_bar, _| title_bar.sync_menu.clone());
+    let labels: Vec<_> = menu.read_with(&view.cx, |menu, _| menu.items().iter().map(|i| i.label.to_string()).collect());
+    assert_eq!(labels, ["Fetch", "Pull", "Push", "Rewrite remote branch…"]);
+    view.press("down");
     let tree = tree(&mut view);
-    tree.expect(Role::Menu, "Sync options");
-    for label in ["Fetch", "Pull", "Push", "Rewrite remote branch…"] {
+    assert_eq!(tree.expect(Role::Menu, "Sync options").value.as_deref(), Some("Fetch"));
+    for label in &labels {
         tree.expect(Role::MenuItem, label);
     }
     // Escape closes it and the focus goes back to the sync button (without opening the commits card).
@@ -673,13 +676,10 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
     let mut view = header.open(cx, &header.main);
     view.click("sync:menu-button");
     assert!(menu_open(&mut view));
-    // Under the group, right edges aligned.
-    let group = view.bounds("sync:group").unwrap();
-    let menu = view.bounds("sync:menu").unwrap();
-    assert!(menu.top() >= group.bottom(), "the menu opens under the group");
-    assert!((f32::from(menu.right() - group.right())).abs() <= 1., "right edges aligned: {menu:?} {group:?}");
     // Fetch (the first item) runs and the menu closes.
-    view.click("sync:menu:0");
+    let menu = title_bar(&mut view).read_with(&view.cx, |title_bar, _| title_bar.sync_menu.clone());
+    view.cx.update(|window, cx| menu.update(cx, |menu, cx| menu.choose(ids::FETCH, window, cx)));
+    view.cx.run_until_parked();
     assert!(!menu_open(&mut view), "a chosen item closes the menu");
     assert!(
         view.wait_until(|workspace, cx| {

@@ -14,7 +14,7 @@
 //! | `Button.chip` (repository, worktree, branch) | `chip.rs` |
 //! | `Controls/SelectorPanel.axaml`, `SelectorFlyout` | `selector.rs` |
 //! | the sync split button | `sync_button.rs` |
-//! | the sync `MenuFlyout` | `sync_menu.rs` |
+//! | the sync `MenuFlyout` | `controls::CommandMenu` (opened here) |
 //! | `SyncCard.axaml` and the card's flyout | `sync_card.rs` |
 //! | `MainWindow`'s caption buttons | `caption.rs` |
 //! | `WindowChrome*.cs` | `chrome.rs` |
@@ -35,7 +35,6 @@ pub mod layout;
 pub mod selector;
 mod sync_button;
 mod sync_card;
-mod sync_menu;
 
 #[cfg(test)]
 mod tests;
@@ -50,7 +49,7 @@ use gpui::{
 use sgd_workspace::commands::settings_commands;
 use sgd_workspace::header::CloseGuard;
 use sgd_workspace::selectors::{BranchItem, RepositoryItem, SelectorViewModel, WorktreeItem};
-use sgd_workspace::shell::{SyncCardEvent, TitleBarViewModel};
+use sgd_workspace::shell::{SyncCardEvent, SyncViewModel, TitleBarViewModel};
 use sgd_workspace::workflow::WorkspaceController;
 
 pub use self::app_icon::app_icon;
@@ -62,11 +61,12 @@ use self::layout::{
 };
 use self::selector::SelectorPanel;
 use self::sync_button::sync_layout;
-use self::sync_menu::SyncMenu;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::{CommandMenu, MenuEntry, MenuEvent};
 use crate::kit::{ic, icon_button, probe};
 use crate::palette::Palette;
 use crate::views::command::{self, BindCommand as _};
+use crate::views::probe::UiBounds;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FlyoutKind {
@@ -108,11 +108,6 @@ pub struct Flyout {
     _dismiss: Subscription,
 }
 
-pub(crate) struct OpenMenu {
-    view: Entity<SyncMenu>,
-    _dismiss: Subscription,
-}
-
 /// A flyout dismissed by an outside press this recently is not opened again by the click that dismissed it (the press
 /// is on the chip that opened it).
 const REOPEN_GUARD: Duration = Duration::from_millis(200);
@@ -128,7 +123,8 @@ pub struct TitleBar {
     /// The sidebar's width, which the repository chip's column follows (C#: `TitleBar.SidebarWidth`).
     sidebar_width: f32,
     flyout: Option<Flyout>,
-    sync_menu: Option<OpenMenu>,
+    /// The sync menu (`controls::CommandMenu`): Fetch, Pull, Push, a separator and Rewrite remote branch….
+    sync_menu: Entity<CommandMenu>,
     last_dismiss: Option<(FlyoutKind, Instant)>,
     last_menu_dismiss: Option<Instant>,
     focus_handed_back: Option<Instant>,
@@ -195,6 +191,8 @@ impl TitleBar {
                 }
             }),
         ];
+        let sync_menu = cx.new(|cx| CommandMenu::new("Sync options", cx));
+        subscriptions.push(cx.subscribe(&sync_menu, |this, _, _: &MenuEvent, cx| this.sync_menu_closed(cx)));
         if let Some(registry) = command::registry(cx) {
             subscriptions.push(cx.observe(&registry, |_, _, cx| cx.notify()));
         }
@@ -210,7 +208,7 @@ impl TitleBar {
             chrome: Chrome::current(),
             sidebar_width: 382.,
             flyout: None,
-            sync_menu: None,
+            sync_menu,
             last_dismiss: None,
             last_menu_dismiss: None,
             focus_handed_back: None,
@@ -240,8 +238,8 @@ impl TitleBar {
         self.flyout.as_ref().map(|flyout| flyout.kind)
     }
 
-    pub fn is_sync_menu_open(&self) -> bool {
-        self.sync_menu.is_some()
+    pub fn is_sync_menu_open(&self, cx: &App) -> bool {
+        self.sync_menu.read(cx).is_open()
     }
 
     // ------------------------------------------------------------------ the selector flyouts
@@ -275,7 +273,7 @@ impl TitleBar {
             return;
         }
         self.close_flyout(window, cx);
-        self.close_sync_menu(window, cx, false);
+        self.sync_menu.update(cx, |menu, cx| menu.close(window, cx));
         self.open_flyout(kind, window, cx);
     }
 
@@ -332,44 +330,43 @@ impl TitleBar {
 
     // ------------------------------------------------------------------ the sync menu and card
 
-    /// The sync menu's command (`sync.showMenu`), Down on a segment: opens the menu under the sync group.
+    /// The sync menu's command (`sync.showMenu`), Down on a segment: opens the menu under the sync group, right edges
+    /// aligned.
     pub fn open_sync_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync_menu.is_some() || !self.title.read(cx).sync().is_visible() {
+        if self.sync_menu.read(cx).is_open() || !self.title.read(cx).sync().is_visible() {
             return;
         }
+        let Some(group) = UiBounds::of(cx).get("sync:group") else { return };
         self.close_flyout(window, cx);
-        let card = self.title.read(cx).sync_card().clone();
-        let view = cx.new(|cx| SyncMenu::new(window, cx));
-        let dismiss = cx.subscribe_in(&view, window, |this, _, _: &DismissEvent, window, cx| {
-            this.close_sync_menu(window, cx, true);
-        });
-        self.sync_menu = Some(OpenMenu { view, _dismiss: dismiss });
-        // The card closes and stays closed while the menu is open.
-        card.update(cx, |card, cx| card.menu_opened(cx));
+        let entries: Vec<MenuEntry> = SyncViewModel::menu_items()
+            .into_iter()
+            .map(|item| item.map_or(MenuEntry::Separator, MenuEntry::Command))
+            .collect();
+        self.sync_menu.update(cx, |menu, cx| menu.open_below(group, true, &entries, window, cx));
+        if self.sync_menu.read(cx).is_open() {
+            // The card closes and stays closed while the menu is open.
+            let card = self.title.read(cx).sync_card().clone();
+            card.update(cx, |card, cx| card.menu_opened(cx));
+        }
         cx.notify();
     }
 
     /// The chevron segment's click: opens the menu, or closes it when open.
     pub fn toggle_sync_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync_menu.is_some() {
-            self.close_sync_menu(window, cx, true);
+        if self.sync_menu.read(cx).is_open() {
+            self.sync_menu.update(cx, |menu, cx| menu.close(window, cx));
         } else if !self.last_menu_dismiss.is_some_and(|at| at.elapsed() < REOPEN_GUARD) {
             self.open_sync_menu(window, cx);
         }
     }
 
-    /// Closes the menu; focus goes back to the sync button the menu came from (keyboard users keep their place).
-    fn close_sync_menu(&mut self, window: &mut Window, cx: &mut Context<Self>, hand_back: bool) {
-        if self.sync_menu.take().is_none() {
-            return;
-        }
+    /// The menu closed (a choice, Escape, a press outside): the commits card may open again, and the focus the menu
+    /// hands back to the sync button is not a visit to it.
+    fn sync_menu_closed(&mut self, cx: &mut Context<Self>) {
         self.last_menu_dismiss = Some(Instant::now());
+        self.focus_handed_back = Some(Instant::now());
         let card = self.title.read(cx).sync_card().clone();
         card.update(cx, |card, cx| card.menu_closed(cx));
-        if hand_back {
-            self.focus_handed_back = Some(Instant::now());
-            window.focus(&self.primary_focus, cx);
-        }
         cx.notify();
     }
 }

@@ -33,9 +33,8 @@ use crate::views::command;
 
 actions!(sg_selector, [SelectNext, SelectPrev, PageDown, PageUp]);
 
-/// Binds the keys of the title bar's popups: the flyouts' list (here) and the sync menu.
+/// Binds the keys of the flyouts' list.
 pub fn bind_keys(cx: &mut App) {
-    super::sync_menu::bind_keys(cx);
     cx.bind_keys([
         gpui::KeyBinding::new("down", SelectNext, Some("SgSelector")),
         gpui::KeyBinding::new("up", SelectPrev, Some("SgSelector")),

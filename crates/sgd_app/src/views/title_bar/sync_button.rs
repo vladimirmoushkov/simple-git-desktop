@@ -72,7 +72,7 @@ impl TitleBar {
         } else {
             (palette.selector_bg, palette.selector_muted, palette.selector_bg)
         };
-        let menu_open = self.sync_menu.is_some();
+        let menu_open = self.sync_menu.read(cx).is_open();
         let hover_model = card_model.clone();
         let click_model = card_model.clone();
         let focus_primary = self.primary_focus.clone();
@@ -83,22 +83,8 @@ impl TitleBar {
 
         // The menu and the card hang from a zero-size marker at the group's right edge, so their right edges align
         // with it whatever the group's width.
-        let popups = div()
-            .relative()
-            .flex_none()
-            .w(px(0.))
-            .h(px(0.))
-            .children(self.sync_menu.as_ref().map(|menu| {
-                deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .snap_to_window_with_margin(px(8.))
-                        .offset(point(px(0.), px(34.)))
-                        .child(menu.view.clone()),
-                )
-                .with_priority(1)
-            }))
-            .children(sync_card(&card_model, group_right, window, cx).map(|card| {
+        let popups = div().relative().flex_none().w(px(0.)).h(px(0.)).child(self.sync_menu.clone()).children(
+            sync_card(&card_model, group_right, window, cx).map(|card| {
                 deferred(
                     anchored()
                         .anchor(Anchor::TopRight)
@@ -107,7 +93,8 @@ impl TitleBar {
                         .child(card),
                 )
                 .with_priority(1)
-            }));
+            }),
+        );
 
         div()
             .id("sync-group")

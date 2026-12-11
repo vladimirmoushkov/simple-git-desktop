@@ -286,6 +286,14 @@ A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one
 --locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
 a dependency change commits the lock file with it.
 
+## Packages
+
+`pwsh packaging/build.ps1 -Edition rust` builds the packages of the system it runs on (zip, MSI and MSIX on Windows;
+tar.gz, deb, rpm and Arch on Linux; zip and DMG on macOS) with the names and identities of the C# release, from
+`cargo build --profile dist`; `.github/workflows/rust-packages.yml` does it on the three runners. The executable
+prints its version with `--version` before GPUI starts. Details: `docs/PACKAGING.md`, "The Rust edition". The
+packaging scripts must not run on a loaded machine (a dist build is a full thin-LTO build): ask the lead.
+
 ## Commits
 
 One topic per commit, subject in the AGENTS.md style with the area first (`Core: stash list and apply`). Agents end

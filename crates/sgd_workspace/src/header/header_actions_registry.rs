@@ -17,7 +17,9 @@ use super::repository_registry::RepositoryRegistry;
 use crate::dialogs::DialogModel;
 use crate::operations::{GitOperationProgress, OperationError, OperationOptions, OperationTracker};
 use crate::selectors::RepositoryItem;
-use crate::settings::{GitAuthentication, PathKeys, RecentRepository, SavedRemoteAuthentication};
+use crate::settings::{
+    GitAuthentication, PathKeys, RecentRepository, RemoteAuthenticationStore, RepositoryPreferences,
+};
 
 /// "Git was not found" (C#: `GitRequirement.NotFound`).
 pub const GIT_NOT_FOUND: &str = "Git was not found. Install Git 2.36 or later.";
@@ -192,11 +194,12 @@ impl HeaderActions {
                     return Err(anyhow!(BLOCKED_BY_WRITE));
                 }
                 let git = actions.workspace.update(cx, |workspace, cx| workspace.git(cx));
-                Ok((git, actions.operations.clone(), actions.settings.clone(), actions.hooks.clone()))
+                let clock = actions.clock(cx);
+                Ok((git, actions.operations.clone(), actions.settings.clone(), actions.hooks.clone(), clock))
             }) else {
                 return Ok(false);
             };
-            let (git, operations, settings, hooks) = prepared?;
+            let (git, operations, settings, hooks, clock) = prepared?;
             let Some(git) = git.await else { return Err(anyhow!(GIT_NOT_FOUND)) };
             let existed_before = {
                 let destination = destination.clone();
@@ -253,11 +256,17 @@ impl HeaderActions {
                 let (url, destination, authentication, phase, started) =
                     (url.clone(), destination.clone(), authentication.clone(), phase.clone(), started.clone());
                 cx.background_spawn(async move {
-                    let mirror: crate::operations::Mirror = Arc::new(move |shown: &str| {
+                    let mirror: crate::settings::Mirror = Arc::new(move |shown: &str| {
                         *phase.lock().expect("the phase is not poisoned") = Some(shown.to_string())
                     });
-                    let progress =
-                        GitOperationProgress::new(started, &text_of(&destination), true, may_prompt, Some(mirror));
+                    let progress = GitOperationProgress::new(
+                        &*clock,
+                        started,
+                        &text_of(&destination),
+                        true,
+                        may_prompt,
+                        Some(mirror),
+                    );
                     let location = git.clone_repository_with_progress(
                         &url,
                         &destination,
@@ -293,10 +302,14 @@ impl HeaderActions {
             match result {
                 Ok(save) => {
                     if let Some((common, remote, authentication)) = save {
-                        settings.update(cx, |store, cx| {
-                            store.update_in(cx, |settings| {
-                                save_authentication(settings, &common, &remote, &authentication)
-                            })
+                        cx.update(|cx| {
+                            RemoteAuthenticationStore::save(
+                                &settings,
+                                &common,
+                                &remote,
+                                Some(&GitAuthentication::from_core(&authentication)),
+                                cx,
+                            )
                         });
                     }
                     operations.update(cx, |tracker, cx| {
@@ -389,9 +402,7 @@ impl HeaderActions {
                 this.settings.update(cx, |store, cx| {
                     store.update_in(cx, |settings| {
                         RepositoryRegistry::remove_entry(settings, &common);
-                        settings
-                            .remote_authentications
-                            .retain(|saved| !PathKeys::same(Some(&saved.common_directory), Some(&common)));
+                        RepositoryPreferences::forget_in(settings, &common);
                     })
                 });
                 this.hooks.forget_repository(&common, cx);
@@ -412,43 +423,6 @@ impl HeaderActions {
 fn text_of(path: &Path) -> String {
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     format!("Cloning {name}")
-}
-
-/// Stores a mode (for example after a clone). C#: `RemoteAuthenticationStore.Set`.
-pub fn save_authentication(
-    settings: &mut crate::settings::AppSettings,
-    common_directory: &str,
-    remote: &str,
-    authentication: &sgd_core::GitAuthentication,
-) {
-    settings.remote_authentications.retain(|item| {
-        !(PathKeys::same(Some(&item.common_directory), Some(common_directory)) && item.remote == remote)
-    });
-    if authentication.kind != GitAuthenticationKind::GitDefaults {
-        settings.remote_authentications.push(SavedRemoteAuthentication {
-            common_directory: PathKeys::normalize(common_directory),
-            remote: remote.to_string(),
-            authentication: GitAuthentication::from_core(&normalize_authentication(authentication)),
-        });
-    }
-}
-
-/// Keeps only the fields the mode uses (no stale key path after switching to the agent). C#:
-/// `RemoteAuthenticationStore.Normalize`.
-fn normalize_authentication(authentication: &sgd_core::GitAuthentication) -> sgd_core::GitAuthentication {
-    match authentication.kind {
-        GitAuthenticationKind::OpenSshKey => sgd_core::GitAuthentication {
-            kind: authentication.kind,
-            client_path: authentication.client_path.clone(),
-            key_path: authentication.key_path.clone(),
-        },
-        GitAuthenticationKind::OpenSshAgent | GitAuthenticationKind::Pageant => sgd_core::GitAuthentication {
-            kind: authentication.kind,
-            client_path: authentication.client_path.clone(),
-            key_path: None,
-        },
-        _ => sgd_core::GitAuthentication::new(authentication.kind),
-    }
 }
 
 /// After a cancelled clone: removes what Git wrote. A folder that did not exist before is deleted; a folder that

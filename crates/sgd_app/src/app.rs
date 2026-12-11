@@ -146,6 +146,7 @@ pub fn run() {
                         settings,
                         comparisons: None,
                         os: OsInfo::current(),
+                        clock: Arc::new(sgd_workspace::threading::SystemClock),
                     },
                     cx,
                 );

@@ -71,6 +71,7 @@ impl Header {
                     watcher: None,
                     settings,
                     comparisons: None,
+                    clock: sgd_workspace::threading::ManualClock::new(),
                     os: OsInfo::current(),
                 },
                 cx,

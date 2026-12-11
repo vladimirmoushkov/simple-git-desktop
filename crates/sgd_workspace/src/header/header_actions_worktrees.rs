@@ -134,13 +134,14 @@ impl HeaderActions {
                 let (git, location) = parts(&session);
                 let opened = folder_text.clone();
                 let work_folder = folder.clone();
+                let clock = this.clock(cx);
                 this.run_write(
                     "Creating worktree…",
                     None,
                     OperationOptions::UNCANCELLABLE_WRITE,
                     move |handle: OperationHandle| {
                         let reporter = handle.clone();
-                        Self::with_progress(handle, "Creating worktree", false, false, |progress, cancel| {
+                        Self::with_progress(&*clock, handle, "Creating worktree", false, false, |progress, cancel| {
                             git.add_worktree(&location, &work_folder, &name, start.as_deref(), Some(progress), cancel)
                         })?;
                         if lock_after {

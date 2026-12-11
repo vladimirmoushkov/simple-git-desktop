@@ -18,7 +18,8 @@
 //!   names its superproject. `SubmodulesWorkflow` never reads another entity, so the controller pushes the view and
 //!   the stash pane's state to it (`view_changed`) and handles its `OpenListRequested` and `Closed` events (C#: the
 //!   list called `_owner` directly).
-//! - Not ported yet (seams): `UseGit` with retired instances (Settings' Git choice), reopening a remembered workspace (`ReopenWorkspaceAsync`), the
+//! - Not ported yet (seams): `UseGit`'s retired
+//!   instances (the old Git is dropped), reopening a remembered workspace (`ReopenWorkspaceAsync`), the
 //!   Changes comparison's prefetch, the alias follow-up on a settings change, and the stash stamp in the refresh
 //!   baseline (Core has no `ReadStashStamp` yet; a stash made elsewhere shows at the next F5 or watched change).
 
@@ -42,7 +43,7 @@ use crate::comparison::ComparisonService;
 use crate::operations::{OperationEvent, OperationHandle, OperationOptions, OperationTracker};
 use crate::platform::{FileWatcher, GitDiscovery};
 use crate::settings::{PathKeys, RecentRepository, SettingsStore};
-use crate::threading::unless_cancelled;
+use crate::threading::{Clock, unless_cancelled};
 
 /// C#: `WorkspaceView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -189,6 +190,8 @@ struct OpenRead {
 /// C#: `WorkspaceController`.
 pub struct WorkspaceController {
     discovery: Arc<dyn GitDiscovery>,
+    /// Times the app's waits (the sign-in hint of a transfer). C#: `Time`.
+    clock: Arc<dyn Clock>,
     operations: Entity<OperationTracker>,
     settings: Entity<SettingsStore>,
     comparisons: Arc<ComparisonService>,
@@ -232,6 +235,7 @@ impl WorkspaceController {
         settings: Entity<SettingsStore>,
         comparisons: Option<Arc<ComparisonService>>,
         watcher: Option<Arc<dyn FileWatcher>>,
+        clock: Arc<dyn Clock>,
         cx: &mut Context<Self>,
     ) -> Self {
         let comparisons = comparisons.unwrap_or_default();
@@ -308,6 +312,7 @@ impl WorkspaceController {
         ];
         WorkspaceController {
             discovery,
+            clock,
             operations,
             settings,
             comparisons,
@@ -461,6 +466,46 @@ impl WorkspaceController {
             })
             .ok();
         }));
+    }
+
+    /// Settings chose another Git executable (`None`: back to discovery): later reads use it, and the open checkout is
+    /// reopened with it (R32 recreated its Git instance on Save). C#: `UseGit`. The previous instance is dropped, not
+    /// retired: Core's helpers stop with the last clone of it.
+    pub fn use_git(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        let slot: GitSlot = Arc::default();
+        self.git = Some(slot.clone());
+        self.startup = None;
+        let discovery = self.discovery.clone();
+        let found = cx.background_spawn({
+            let slot = slot.clone();
+            async move {
+                slot.get_or_init(|| match path {
+                    Some(path) => Some(Git::with_executable(PathBuf::from(path))),
+                    None => discover(discovery.as_ref()),
+                })
+                .is_none()
+            }
+        });
+        self.discovery_task = Some(cx.spawn(async move |this, cx| {
+            let missing = found.await;
+            this.update(cx, |this, cx| {
+                if this.git.as_ref().is_some_and(|current| Arc::ptr_eq(current, &slot)) && this.git_missing != missing {
+                    this.git_missing = missing;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        if let Some(session) = self.session.clone()
+            && !self.is_opening
+        {
+            self.open(Path::new(&session.checkout_path()), cx);
+        }
+    }
+
+    /// The clock of the app's waits (tests pass a manual one). C#: `Time`.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// C#: `GetGitAsync`. The Git client for actions that run without an open checkout (Initialize, Clone); discovery

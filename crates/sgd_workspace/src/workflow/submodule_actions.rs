@@ -800,6 +800,7 @@ impl SubmoduleActions {
         let (git, location) = (session.git.clone(), session.location.clone());
         let session = session.clone();
         let options = if may_prompt { OperationOptions::WRITE } else { OperationOptions::UNCANCELLABLE_WRITE };
+        let clock = self.handles.workspace.read(cx).clock().clone();
         let run = OperationTracker::run(
             &self.operations,
             text,
@@ -812,7 +813,7 @@ impl SubmoduleActions {
                 }
                 async move {
                     let cancel = handle.cancel().clone();
-                    let progress = GitOperationProgress::new(handle, &subject, may_prompt, may_prompt, None);
+                    let progress = GitOperationProgress::new(&*clock, handle, &subject, may_prompt, may_prompt, None);
                     work(&git, &location, Some(&|value| progress.report(value)), &cancel)
                 }
             },

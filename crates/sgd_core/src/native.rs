@@ -6,12 +6,12 @@
 use crate::Git;
 use crate::model::*;
 use crate::parse::operation;
-use crate::process::{full_path, windows_root};
+use crate::process::full_path;
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How a read is performed (C#: `ReadRoute`).
@@ -79,7 +79,6 @@ pub(crate) struct RecentHistory {
 pub(crate) struct Native {
     pub routes: RouteSelector,
     pool: Pool,
-    search: OnceLock<bool>,
     pub indexes: crate::index::IndexCache,
     pub abbreviations: crate::patchformat::AbbreviationCache,
     /// libgit2 handles opened so far (tests; C#: `NativeHandlesOpened`).
@@ -102,7 +101,6 @@ impl Native {
         Native {
             routes: RouteSelector::new(100.0),
             pool: Pool::default(),
-            search: OnceLock::new(),
             indexes: Default::default(),
             abbreviations: Default::default(),
             opened: AtomicUsize::new(0),
@@ -194,38 +192,8 @@ pub(crate) use crate::index::{IndexEntry, IndexFile, index_stamp, read_index_hea
 // ---------------------------------------------------------------------------------------------------------------
 // Where Git reads its configuration (GitProcess.StandardAttributeFiles, GitLocations, LibGit2Search)
 
-#[derive(Debug, Clone)]
-struct Locations {
-    attributes_system: PathBuf,
-    attributes_global: PathBuf,
-    config_system: PathBuf,
-    config_global: Vec<PathBuf>,
-    system_directory: PathBuf,
-    home_directory: PathBuf,
-    xdg_directory: PathBuf,
-}
-
 fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
-}
-
-/// Git for Windows' layout without a process (C#: `GitLocationResolver.Predicted`). Other systems read the
-/// locations from `git var -l` in C#; this port leaves the in-process route to Windows.
-fn predicted_locations(git: &Git) -> Option<Locations> {
-    let root = windows_root(&git.executable)?;
-    // The instance's variables first (C#: `GitLocationResolver.Variable`).
-    let variable = |key: &str| git.variable(key).filter(|v| !v.is_empty());
-    let home = variable("HOME").map(PathBuf::from).or_else(|| env("USERPROFILE").map(PathBuf::from))?;
-    let xdg = variable("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-    Some(Locations {
-        attributes_system: root.join("etc").join("gitattributes"),
-        attributes_global: xdg.join("git").join("attributes"),
-        config_system: root.join("etc").join("gitconfig"),
-        config_global: vec![xdg.join("git").join("config"), home.join(".gitconfig")],
-        system_directory: root.join("etc"),
-        home_directory: home,
-        xdg_directory: xdg.join("git"),
-    })
 }
 
 impl Git {
@@ -271,11 +239,15 @@ impl Git {
         {
             return None; // Read by one implementation and not necessarily the other.
         }
-        let locations = predicted_locations(self)?;
-        if !self.native().align_search_paths(&locations) {
+        // Known from `git var -l` (or its cache file, or Git for Windows' layout) on every system; until then the
+        // command line answers (C#: `_locations.Current`).
+        let locations = self.locations().current()?;
+        let system = locations.attributes_system.clone()?;
+        if !align_search_paths(&locations) {
             return None;
         }
-        let mut files = vec![locations.attributes_system.clone(), locations.attributes_global.clone()];
+        let mut files = vec![system];
+        files.extend(locations.attributes_global.clone());
         // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
         if let Some(client) = self.local_client_path()
             && let Some(mingw) = client.parent().and_then(|bin| bin.parent())
@@ -285,11 +257,12 @@ impl Git {
         Some(files)
     }
 
+    /// The configuration files every repository's handle and helper depend on (C#: `SharedConfigFiles`).
     pub(crate) fn shared_config_files(&self) -> Vec<PathBuf> {
-        match predicted_locations(self) {
+        match self.locations().current() {
             Some(locations) => {
                 let mut files = locations.config_global.clone();
-                files.push(locations.config_system.clone());
+                files.push(locations.config_system.clone().unwrap_or_default());
                 files
             }
             None => vec![],
@@ -297,16 +270,43 @@ impl Git {
     }
 }
 
-impl Native {
-    /// Keeps libgit2's process-wide configuration search paths equal to the selected Git's (C#: `LibGit2Search`).
-    fn align_search_paths(&self, locations: &Locations) -> bool {
-        *self.search.get_or_init(|| unsafe {
-            use git2::{ConfigLevel, opts::set_search_path};
-            set_search_path(ConfigLevel::System, &locations.system_directory).is_ok()
-                && set_search_path(ConfigLevel::Global, &locations.home_directory).is_ok()
-                && set_search_path(ConfigLevel::XDG, &locations.xdg_directory).is_ok()
-        })
+/// Keeps libgit2's process-wide configuration search paths equal to the selected Git's (C#: `LibGit2Search.TryAlign`):
+/// the system file is named `gitconfig` and the global files are exactly `<home>/.gitconfig` and
+/// `<xdg>/git/config`. A second Git that needs other folders is refused: the first one stays.
+fn align_search_paths(locations: &crate::locations::GitLocations) -> bool {
+    static ALIGNED: Mutex<Option<(PathBuf, PathBuf, PathBuf)>> = Mutex::new(None);
+    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
+    let Some(system) = locations.config_system.as_deref().filter(|path| name(path).as_deref() == Some("gitconfig"))
+    else {
+        return false;
+    };
+    let home = locations.config_global.iter().find(|path| name(path).as_deref() == Some(".gitconfig"));
+    let xdg = locations.config_global.iter().find(|path| {
+        name(path).as_deref() == Some("config")
+            && path.parent().and_then(|parent| parent.file_name()).is_some_and(|folder| folder == "git")
+    });
+    let (Some(home), Some(xdg)) = (home, xdg) else { return false };
+    if locations.config_global.len() != 2 {
+        return false;
     }
+    let (Some(system), Some(home), Some(xdg)) = (system.parent(), home.parent(), xdg.parent()) else { return false };
+    let wanted = (system.to_path_buf(), home.to_path_buf(), xdg.to_path_buf());
+    let mut aligned = ALIGNED.lock().unwrap();
+    if let Some(current) = aligned.as_ref() {
+        return *current == wanted;
+    }
+    // SAFETY: libgit2's search paths are process-wide; this runs under the lock, once, before the first handle is
+    // opened with them.
+    let set = unsafe {
+        use git2::{ConfigLevel, opts::set_search_path};
+        set_search_path(ConfigLevel::System, &wanted.0).is_ok()
+            && set_search_path(ConfigLevel::Global, &wanted.1).is_ok()
+            && set_search_path(ConfigLevel::XDG, &wanted.2).is_ok()
+    };
+    if set {
+        *aligned = Some(wanted);
+    }
+    set
 }
 
 // ---------------------------------------------------------------------------------------------------------------

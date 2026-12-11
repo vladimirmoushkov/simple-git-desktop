@@ -13,7 +13,7 @@ mod window_sizing;
 pub use composer_view_model::{
     ComposerEvent, ComposerViewModel, EDIT_IDENTITIES_COMMAND, IdentityOption, SUMMARY_LIMIT,
 };
-pub use shell_view_model::{BARE_HAS_NO_CHANGES, ShellOptions, ShellViewModel};
+pub use shell_view_model::{BARE_HAS_NO_CHANGES, SettingsOptions, ShellOptions, ShellViewModel};
 pub use status_view_model::{StatusMode, StatusViewModel};
 pub use sync_card_view_model::{
     CLOSE_DELAY, FOCUS_DELAY, HOVER_DELAY, MENU_RETURN, READING_DELAY, SyncCardEvent, SyncCardReader, SyncCardViewModel,

@@ -7,13 +7,16 @@
 //! Seams (C# members not ported yet; each later task plugs in here):
 //! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
 //! - `CherryPick` (`CherryPickBanner`) and `CherryPickActions`.
-//! - `Updates` (`UpdateCheck`) and `SettingsFeature` (settings, identities, remotes, authentication, speed-up).
 //! - `HistoryActions` (copy message, show in terminal, undo, squash, the comparison's file commands).
 //!
 //! The header is ported: `dialogs()` is the `DialogService` (the window shows its current dialog), and
 //! `attach_header_actions` is `Title.AttachActions` (`HeaderActions`: the repository, worktree, branch and sync
-//! commands, `HeaderHooks` is the seam to the settings feature). The app does not call it until a dialog host
-//! exists.
+//! commands; `HeaderHooks` is the seam to the settings feature).
+//!
+//! The settings feature and the update check are `attach_settings` (they need the platform services, which
+//! `ShellOptions` does not carry): it creates `UpdateCheck` (`updates()`) and `SettingsFeature`
+//! (`settings_feature()`), registers the settings commands' handlers, and attaches the header actions with the
+//! feature as their `HeaderHooks`. `start` then makes the one-time speed-up offer and the update check's start.
 //! - `Platform.Shell` (open folder, terminal, browser): those commands stay "Not available yet".
 //! - The start without a path (the first existing recent checkout) and the settings problem report.
 
@@ -32,8 +35,9 @@ use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
 use crate::header::{HeaderActions, HeaderHooks};
 use crate::operations::OperationTracker;
-use crate::platform::{FilePicker, FileWatcher, GitDiscovery, OsFamily};
-use crate::settings::SettingsStore;
+use crate::platform::{FilePicker, FileWatcher, GitDiscovery, OsFamily, PlatformServices, ToolDiscovery};
+use crate::settings::{ReleaseVersion, SavedGitDiscovery, SettingsFeature, SettingsParts, SettingsStore, UpdateCheck};
+use crate::threading::{Clock, Signal};
 use crate::workflow::{
     ChangesActions, ChangesWorkflow, HistoryWorkflow, StartupRead, StashActions, WorkspaceController, WorkspaceView,
 };
@@ -52,6 +56,18 @@ pub struct ShellOptions {
     pub os: OsFamily,
 }
 
+/// What `attach_settings` needs besides the shell's own parts (C#: `PlatformServices`, the `UpdateCheck` constructor's
+/// arguments and `ToolDiscovery`).
+pub struct SettingsOptions {
+    pub platform: PlatformServices,
+    pub discovery: Arc<ToolDiscovery>,
+    pub clock: Arc<dyn Clock>,
+    /// The version of this process (`None` when it cannot be read: no update is offered then).
+    pub running: Option<ReleaseVersion>,
+    /// `PackagedApp::is_packaged()`: the Store edition never checks for updates.
+    pub packaged: bool,
+}
+
 /// C#: `ShellViewModel`.
 pub struct ShellViewModel {
     operations: Entity<OperationTracker>,
@@ -65,6 +81,9 @@ pub struct ShellViewModel {
     composer: Entity<ComposerViewModel>,
     changes_actions: Entity<ChangesActions>,
     stash_actions: Entity<StashActions>,
+    saved_git: Arc<SavedGitDiscovery>,
+    updates: Option<Entity<UpdateCheck>>,
+    settings_feature: Option<Rc<SettingsFeature>>,
     starting: bool,
     activation_refresh: Option<Task<()>>,
     was_deactivated: bool,
@@ -80,6 +99,12 @@ impl ShellViewModel {
             commands::register_all(&mut registry).expect("the shell's command registrations are valid");
             registry
         });
+        // The Git the app uses: the one saved in Settings when it still exists, else the platform's discovery.
+        let saved_git = {
+            let saved = settings.current().git_path.clone();
+            Arc::new(SavedGitDiscovery::new(discovery, move || saved.clone(), Arc::new(Signal::completed())))
+        };
+        let discovery: Arc<dyn GitDiscovery> = saved_git.clone();
         let settings = cx.new(|_| settings);
         let workspace = {
             let (operations, settings) = (operations.clone(), settings.clone());
@@ -130,6 +155,9 @@ impl ShellViewModel {
             composer,
             changes_actions,
             stash_actions,
+            saved_git,
+            updates: None,
+            settings_feature: None,
             starting: true,
             activation_refresh: None,
             was_deactivated: false,
@@ -170,6 +198,66 @@ impl ShellViewModel {
     ) -> Entity<HeaderActions> {
         let (dialogs, os) = (self.dialogs.clone(), self.os);
         self.title.update(cx, |title, cx| title.attach_actions(dialogs, files, hooks, os, cx))
+    }
+
+    /// The settings feature, once `attach_settings` made it (C#: `SettingsFeature`).
+    pub fn settings_feature(&self) -> Option<&Rc<SettingsFeature>> {
+        self.settings_feature.as_ref()
+    }
+
+    /// The update check, once `attach_settings` made it (C#: `Updates`). The desktop app's own start hands it the
+    /// HTTP client (`UpdateCheck::enable`) before `start`.
+    pub fn updates(&self) -> Option<&Entity<UpdateCheck>> {
+        self.updates.as_ref()
+    }
+
+    /// The Git the app uses (what the workspace discovers with).
+    pub fn saved_git(&self) -> &Arc<SavedGitDiscovery> {
+        &self.saved_git
+    }
+
+    /// Creates the update check and the settings feature, registers the settings commands and attaches the header's
+    /// actions with the feature as their hooks. Call once, before `start`. C#: the constructor's
+    /// `new UpdateCheck(...)`, `new SettingsFeature(...)` and `Title.AttachActions(Dialogs, Platform, SettingsFeature)`.
+    pub fn attach_settings(&mut self, options: SettingsOptions, cx: &mut Context<Self>) -> Rc<SettingsFeature> {
+        if let Some(feature) = &self.settings_feature {
+            return feature.clone();
+        }
+        let SettingsOptions { platform, discovery, clock, running, packaged } = options;
+        let updates = {
+            let (settings, operations, shell, clock) =
+                (self.settings.clone(), self.operations.clone(), platform.shell.clone(), clock.clone());
+            cx.new(|cx| UpdateCheck::new(settings, operations, shell, clock, running, packaged, cx))
+        };
+        let files = platform.files.clone();
+        let feature = SettingsFeature::new(
+            SettingsParts {
+                settings: self.settings.clone(),
+                dialogs: self.dialogs.clone(),
+                operations: self.operations.clone(),
+                workspace: self.workspace.clone(),
+                title: self.title.downgrade(),
+                commands: self.commands.clone(),
+                updates: updates.clone(),
+                platform,
+                discovery,
+                clock,
+                saved_git: self.saved_git.clone(),
+            },
+            cx,
+        );
+        feature.attach_commands(cx);
+        // The update check starts after the first checkout's reads: it follows the workspace's opening.
+        let follow = updates.clone();
+        self._subscriptions.push(cx.observe(&self.workspace, move |this, workspace, cx| {
+            let opening = workspace.read(cx).is_opening();
+            let _ = this;
+            follow.update(cx, |check, cx| check.set_workspace_opening(opening, cx));
+        }));
+        self.updates = Some(updates);
+        self.settings_feature = Some(feature.clone());
+        self.attach_header_actions(files, feature.clone(), cx);
+        feature
     }
 
     pub fn status(&self) -> &Entity<StatusViewModel> {
@@ -227,6 +315,8 @@ impl ShellViewModel {
 
     /// Opens `path`, or shows the welcome state (C#: `Start`; the recent-checkout fallback is a seam).
     pub fn start(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
+        // The list as loaded, before this start's open adds its checkout: what the one-time speed-up offer counts.
+        let listed = self.settings.read(cx).current().recent.clone();
         if let Some(path) = path {
             self.workspace.update(cx, |workspace, cx| workspace.open(path, cx));
         } else {
@@ -234,6 +324,14 @@ impl ShellViewModel {
         }
         self.starting = false;
         cx.notify();
+        if let Some(feature) = self.settings_feature.clone() {
+            feature.speed_up().update(cx, |speed_up, cx| speed_up.offer_once(listed, cx));
+        }
+        if let Some(updates) = self.updates.clone() {
+            // After the startup open's reads, never in their way; nothing unless the desktop app enabled it.
+            let opening = self.workspace.read(cx).is_opening();
+            updates.update(cx, |check, cx| check.start_after_startup(opening, cx));
+        }
     }
 
     /// The window lost activation: the next activation refreshes (R32's focus refresh).

@@ -4,13 +4,24 @@
 //! The file is the C# app's: the same folder, name, JSON shape and write behaviour (see `app_settings`).
 
 mod app_settings;
+mod authentication_fields;
+mod authentication_form_field;
 mod commit_identities;
+mod diagnostics_report;
+mod github_accounts_dialog;
+mod identities_dialog;
+mod identity_editor;
 pub(crate) mod json;
 mod path_keys;
 mod release_version;
+mod remote_authentication;
+mod repository_settings_dialog;
 mod saved_git_discovery;
+mod settings_dialog;
+mod settings_host;
 mod settings_location;
 mod settings_store;
+mod sign_in_watch;
 #[cfg(test)]
 mod test_fixtures;
 mod update_check;
@@ -29,3 +40,23 @@ pub use saved_git_discovery::SavedGitDiscovery;
 pub use settings_location::{SettingsLocation, SettingsProblem};
 pub use settings_store::{SettingsChanged, SettingsStore};
 pub use update_check::{AvailableUpdate, ReleaseInfo, UpdateCheck, UpdateCheckOutcome, UpdateChecked};
+
+pub use authentication_fields::{AuthenticationFields, AuthenticationFieldsChanged};
+pub use authentication_form_field::{AuthenticationFormField, SettingsAuthenticationChoice};
+pub use diagnostics_report::{DiagnosticsFacts, DiagnosticsReport, ProcessFacts, RepositoryDiagnostics};
+pub use github_accounts_dialog::{GitCredentialManagerAccounts, GitHubAccounts, GitHubAccountsDialog};
+pub use identities_dialog::{IdentitiesDialog, IdentityFormDialog};
+pub use identity_editor::{IdentityEditor, IdentityEntry};
+pub use remote_authentication::{
+    AuthenticationMode, AuthenticationRules, RemoteAuthenticationStore, RemoteUrls, RepositoryPreferences,
+    TransportRoute, TransportSetup,
+};
+pub use repository_settings_dialog::{
+    RemoteChoice, RepositorySettingsDialog, SPEED_UP_LABEL, WorkContext, speed_up_hint,
+};
+pub use settings_dialog::{IdentityChoice, SettingsDialog};
+pub use settings_host::{
+    CoreSpeedUpRead, DiagnosticsCopied, DiagnosticsSignal, OpenCheckout, SettingsHost, SettingsShell, SharedFuture,
+    SpeedUpRead, ready_shared,
+};
+pub use sign_in_watch::SignInWatch;

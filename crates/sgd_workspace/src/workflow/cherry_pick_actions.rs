@@ -6,13 +6,12 @@
 //! Deviations:
 //! - An entity (`CherryPickActions`) instead of a static `Attach`. Command conditions read the History workflow, the
 //!   banner and Changes, never this entity (a command refreshes while it is being updated).
-//! - `GitOperationProgress` is `StatusProgress` here (the same texts; this write never prompts, so no sign-in hint). The
-//!   header port has its own in `operations/git_operation_progress.rs`; after both merge, this one can go.
+//! - Progress is the shared `GitOperationProgress` with `may_prompt` false: a cherry-pick never prompts, so there is no
+//!   sign-in hint.
 //! - "Show" selects the commits through `HistoryWorkflow::show_commits`, `WorkspaceController::set_view` (or `enter`
 //!   when History is showing) and `select_pending`, in the order C#'s `ShowCommits` does them.
 
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
 use sgd_core::{
@@ -26,7 +25,7 @@ use super::{
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands, cherry_pick_commands as ids};
 use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
 use crate::header::CHECKOUT_CHANGED;
-use crate::operations::{NoticeAction, OperationError, OperationHandle, OperationOptions, OperationTracker};
+use crate::operations::{GitOperationProgress, NoticeAction, OperationError, OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 
 /// How a write ended once the tracker is done with it.
@@ -249,7 +248,7 @@ impl CherryPickActions {
                     stashed = created;
                     handle.report(Some(&text), None);
                 }
-                let progress = StatusProgress::new(handle.clone(), text.trim_end_matches('…'), true);
+                let progress = GitOperationProgress::new(handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
                 match git.cherry_pick(&location, &ids, &work_options, Some(&report), handle.cancel()) {
                     Ok(result) => Ok(Outcome::Done { result: Box::new(result), stashed }),
@@ -445,7 +444,7 @@ impl CherryPickActions {
             None,
             cx,
             move |handle| async move {
-                let progress = StatusProgress::new(handle.clone(), text.trim_end_matches('…'), true);
+                let progress = GitOperationProgress::new(handle.clone(), text.trim_end_matches('…'), true, false, None);
                 let report = |value: Progress| progress.report(value);
                 if skip {
                     git.skip_cherry_pick(&location, Some(&report), handle.cancel())
@@ -647,77 +646,6 @@ impl CherryPickActions {
                 commands.set_handler(id, handler, cx);
             }
         });
-    }
-}
-
-/// C#: `GitOperationProgress` for a write that never prompts: Git's phase and percent after what runs ("Cherry-picking 2
-/// commits to main · Updating files" 45%), and "Finishing…" without Cancel once Core says the operation must run to
-/// completion. Reports arrive on Git's reader threads.
-struct StatusProgress {
-    handle: OperationHandle,
-    subject: String,
-    transfer: bool,
-    finishing: AtomicBool,
-}
-
-impl StatusProgress {
-    const WAITING: &'static str = "Waiting for another Git operation on this repository…";
-    const FINISHING: &'static str = "Finishing…";
-
-    /// `transfer`: the operation offered Cancel (the tracker's `can_cancel`).
-    fn new(handle: OperationHandle, subject: &str, transfer: bool) -> Self {
-        Self {
-            handle,
-            subject: subject.trim_end_matches(['…', '.', ' ']).to_string(),
-            transfer,
-            finishing: AtomicBool::new(false),
-        }
-    }
-
-    fn is_finishing(&self) -> bool {
-        self.finishing.load(Ordering::Acquire)
-    }
-
-    fn report(&self, value: Progress) {
-        if !value.can_cancel && !self.finishing.swap(true, Ordering::AcqRel) {
-            if self.transfer {
-                self.handle.enter_finishing(Some(Self::FINISHING));
-            } else {
-                self.handle.enter_finishing(None);
-            }
-        }
-        let text = match value.phase.as_str() {
-            Progress::WAITING => Some(Self::WAITING.to_string()),
-            // Keep the operation's own text.
-            Progress::CONNECTING => return,
-            Progress::FINISHING => (self.is_finishing() && self.transfer).then(|| Self::FINISHING.to_string()),
-            _ => Some(self.describe(&value)),
-        };
-        let Some(text) = text else { return };
-        match value.percent {
-            Some(percent) => self.handle.report(Some(&text), Some(f64::from(percent) / 100.0)),
-            None => {
-                self.handle.report(Some(&text), None);
-                self.handle.clear_progress();
-            }
-        }
-    }
-
-    /// "Cherry-picking 2 commits to main · Updating files" or "Fetching · Remote: counting objects".
-    fn describe(&self, value: &Progress) -> String {
-        let phase = if value.is_remote {
-            let name = value.phase.strip_prefix("remote: ").unwrap_or(&value.phase);
-            let mut chars = name.chars();
-            let lowered = chars.next().map(|first| first.to_lowercase().collect::<String>() + chars.as_str());
-            format!("Remote: {}", lowered.unwrap_or_default())
-        } else {
-            value.phase.clone()
-        };
-        if self.is_finishing() && self.transfer && !value.is_remote {
-            format!("Finishing · {phase}")
-        } else {
-            format!("{} · {phase}", self.subject)
-        }
     }
 }
 

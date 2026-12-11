@@ -122,7 +122,8 @@ fn row(path: &str, changed_inside: bool, letter: &str) -> (String, bool, String)
 #[gpui::test]
 fn the_caption_arrives_after_the_status_and_matches_gits_recursive_answer(cx: &mut TestAppContext) {
     let scan = open(cx);
-    let session_status = scan.app.controller.read_with(cx, |controller, _| controller.session().unwrap().status.clone());
+    let session_status =
+        scan.app.controller.read_with(cx, |controller, _| controller.session().unwrap().status.clone());
     assert!(!session_status.submodule_content);
     assert!(!session_status.changes.iter().any(|change| change.path == "libs/lib-a"));
 
@@ -159,8 +160,10 @@ fn an_activation_reads_only_the_submodule_the_watcher_saw_change(cx: &mut TestAp
     let scanner = scan.app.controller.read_with(cx, |controller, _| controller.submodules().clone());
     let seen = pump(cx, |cx| scanner.read_with(cx, |scan, _| scan.changed_inside().contains("libs/lib-b")));
     if !seen {
-        let (now, skipped) =
-            scan.app.controller.read_with(cx, |controller, _| (controller.generation(), controller.refreshes_skipped()));
+        let (now, skipped) = scan
+            .app
+            .controller
+            .read_with(cx, |controller, _| (controller.generation(), controller.refreshes_skipped()));
         panic!(
             "generation {generation} -> {now}, skipped {skipped}, reads {reads} -> {}, watched {:?}",
             scan.reads_started(cx),
@@ -240,5 +243,8 @@ fn a_staged_submodule_commit_with_changes_inside_also_shows_unstaged() {
     let staged = Change { index_code: 'M', worktree_code: '.', ..tracked("libs/a", true) };
     let merged = ChangesWorkflow::with_changed_inside(&[staged], &set(&["libs/a"]));
     assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0], Change { index_code: 'M', worktree_code: 'M', changed_inside: true, ..tracked("libs/a", true) });
+    assert_eq!(
+        merged[0],
+        Change { index_code: 'M', worktree_code: 'M', changed_inside: true, ..tracked("libs/a", true) }
+    );
 }

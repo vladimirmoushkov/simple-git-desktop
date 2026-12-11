@@ -550,7 +550,8 @@ fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &
     let tree = tree(&mut view);
     tree.expect(Role::Dialog, "New branch");
     view.press("escape");
-    open_flyout(&mut view, "t", FlyoutKind::Worktree);
+    view.click("chip:worktree");
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Worktree));
     view.click("selector:worktree:footer:0");
     assert_eq!(flyout(&mut view), None);
     self::tree(&mut view).expect(Role::Dialog, "New worktree");
@@ -599,7 +600,7 @@ fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut Test
     }
     view.click(&format!("selector:worktree:action:{position}:0"));
     assert_eq!(flyout(&mut view), None, "the action closes the flyout for its dialog");
-    self::tree(&mut view).expect(Role::Dialog, "Lock worktree");
+    self::tree(&mut view).expect(Role::Dialog, "Lock worktree orchard-redirects");
     view.cx.simulate_input("On a removable drive");
     view.press("enter");
     assert!(
@@ -727,7 +728,6 @@ fn resting_on_the_sync_button_opens_the_card_under_the_group_and_leaving_closes_
     // It did not take the focus, and its texts are in the accessibility tree.
     let tree = tree(&mut view);
     assert!(tree.focused().is_none_or(|node| !node.name().contains("commit")), "the card has no focus");
-    tree.expect(Role::Label, "");
     let texts: Vec<_> = tree.all(Role::Label).iter().filter_map(|node| node.value.clone()).collect();
     assert!(texts.iter().any(|t| t == "1 commit to push to origin/main"), "{texts:?}");
     assert!(texts.iter().any(|t| t.starts_with("Link the redirect notes")), "{texts:?}");

@@ -55,7 +55,9 @@ fn columns(window: &Window, section: &SyncCardSection) -> Columns {
         columns.id = columns.id.max(mono_width(window, row.short_id.as_deref().unwrap_or(""), 11.));
         columns.age = columns.age.max(text_width(window, &row.age_part(), 11., FontWeight::NORMAL));
     }
-    columns
+    // Whole pixels with one to spare: the layout rounds, and a caption a fraction too wide for its column wraps.
+    let whole = |width: f32| if width > 0. { width.ceil() + 1. } else { 0. };
+    Columns { author: whole(columns.author), id: whole(columns.id), age: whole(columns.age) }
 }
 
 fn row(row: &SyncCardRow, index: usize, columns: &Columns, palette: &Palette) -> AnyElement {
@@ -69,6 +71,7 @@ fn row(row: &SyncCardRow, index: usize, columns: &Columns, palette: &Palette) ->
                 div()
                     .w(px(columns.author))
                     .flex_none()
+                    .whitespace_nowrap()
                     .truncate()
                     .flex()
                     .justify_end()
@@ -80,6 +83,7 @@ fn row(row: &SyncCardRow, index: usize, columns: &Columns, palette: &Palette) ->
                 div()
                     .w(px(columns.id))
                     .flex_none()
+                    .whitespace_nowrap()
                     .font_family(crate::assets::MONO_FONT)
                     .text_size(px(11.))
                     .text_color(palette.text_muted)
@@ -89,6 +93,7 @@ fn row(row: &SyncCardRow, index: usize, columns: &Columns, palette: &Palette) ->
                 div()
                     .w(px(columns.age))
                     .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(11.))
                     .text_color(palette.text_muted)
                     .child(row.age_part()),

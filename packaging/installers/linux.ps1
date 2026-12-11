@@ -77,6 +77,8 @@ if ($source.package.file -ne (Split-Path $Archive -Leaf)) { throw "$sourceManife
 $problems = Test-PackageAgainstManifest -Package $Archive -ManifestPath $sourceManifestPath
 if ($problems.Count) { throw "$(Split-Path $Archive -Leaf) does not match its manifest: $($problems -join '; ')" }
 $root = ($source.executable -split '/')[0]   # the archive's root folder
+# "rust" for the GPUI edition (packaging/build.ps1 -Edition rust); older manifests have no edition and are the C# app.
+$edition = $source.PSObject.Properties['edition']?.Value ?? 'csharp'
 $paths = @($source.files | ForEach-Object { $_.path })
 foreach ($required in 'app/SimpleGitDesktop', 'simple-git-desktop', 'share/applications/simple-git-desktop.desktop') {
     if ("$root/$required" -notin $paths) { throw "The archive has no $root/$required" }
@@ -152,6 +154,13 @@ $body = @(
     '/opt/simple-git-desktop. It is an X11 client; on Wayland it runs through'
     'Xwayland.'
 )
+if ($edition -eq 'rust') {
+    $body = @(
+        $body[0..4]
+        'The app is one native executable, installed in /opt/simple-git-desktop. It'
+        'draws on the GPU (Vulkan) and runs natively on Wayland and X11.'
+    )
+}
 function Format-YamlBlock([string[]] $Lines) { ($Lines | ForEach-Object { if ($_) { "  $_" } else { '' } }) -join "`n" }
 function ConvertTo-YamlString([string] $Value) { $Value | ConvertTo-Json -Compress }
 
@@ -208,7 +217,7 @@ if ($LicenseFile) {
     $licenceLines += Get-LicenceContent '/work/gen/LICENSE' 'LICENSE'
 }
 
-$template = Join-Path $packaging 'linux/nfpm.yaml'
+$template = Join-Path $packaging $(if ($edition -eq 'rust') { 'rust/nfpm.yaml' } else { 'linux/nfpm.yaml' })
 foreach ($format in $Formats) {
     $target = $targets[$format]
     $description = switch ($format) {
@@ -319,8 +328,9 @@ $built = foreach ($format in $Formats) {
         buildHost = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
         builtWith = "nFPM $nfpmVersion in Docker ($Image, packaging/docker/nfpm.Dockerfile)"
         source = [ordered]@{ file = $source.package.file; size = $source.package.size; sha256 = $source.package.sha256 }
-        dotnetRuntimeVersion = $source.dotnetRuntimeVersion
-        avaloniaVersion = $source.avaloniaVersion
+        dotnetRuntimeVersion = $source.PSObject.Properties['dotnetRuntimeVersion']?.Value
+        avaloniaVersion = $source.PSObject.Properties['avaloniaVersion']?.Value
+        edition = $edition
         glibcFloor = $glibc
         license = $License
         depends = & $read 'depends'
@@ -331,6 +341,8 @@ $built = foreach ($format in $Formats) {
         unpackedSize = [long](($entries | ForEach-Object { $_.size } | Measure-Object -Sum).Sum)
         files = '__FILES__'
     }
+    # The .NET facts exist only for the C# edition.
+    foreach ($key in 'dotnetRuntimeVersion', 'avaloniaVersion') { if ($null -eq $header[$key]) { $header.Remove($key) } }
     $lines = foreach ($item in $entries) { '    ' + ($item | ConvertTo-Json -Compress) }
     $json = ($header | ConvertTo-Json -Depth 6).Replace('"__FILES__"', "[`n" + ($lines -join ",`n") + "`n  ]")
     $manifest = Get-ManifestPath $out $target.File

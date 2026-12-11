@@ -5396,6 +5396,7 @@ version = "0.34.3"
 dependencies = [
  "anyhow",
  "chrono",
+ "embed-resource",
  "futures",
  "gpui",
  "gpui_platform",

@@ -270,8 +270,11 @@ $licenceSection = "Licence: $License"
 if ($licenceTexts.Contains('NOTICE')) { $licenceSection += "`n`n$($licenceTexts['NOTICE'])" }
 $licenceSection += if ($projectLicence) { "`n`n$projectLicence" } else { "`n`nSee $Homepage for the licence text." }
 $thirdPartyNames = @($licenceTexts.Keys | Where-Object { $_ -notin $projectNames })
-$thirdPartyList = ($thirdPartyNames | ForEach-Object { "  $_" }) -join "`n"
-$thirdPartyTexts = ($thirdPartyNames | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
+# The Rust edition's THIRD-PARTY-LICENSES.txt (every crate with its licence text, about 1 MB) is named with its
+# installed path instead of being copied into this file; the small texts are inlined.
+$largeLicences = @('THIRD-PARTY-LICENSES.txt')
+$thirdPartyList = ($thirdPartyNames | ForEach-Object { if ($_ -in $largeLicences) { "  $_ (in full: /opt/simple-git-desktop/app/licenses/$_)" } else { "  $_" } }) -join "`n"
+$thirdPartyTexts = ($thirdPartyNames | Where-Object { $_ -notin $largeLicences } | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
 Copy-TextTemplate (Join-Path $packaging 'linux/copyright') (Join-Path $stage 'copyright') @{
     VERSION = $version; HOMEPAGE = $Homepage; ARCHIVE = (Split-Path $Archive -Leaf); COMMIT = $source.commit
     COPYRIGHT = "$($commitTime.Year) $Copyright"; LICENSE_SECTION = $licenceSection

@@ -163,8 +163,7 @@ function Invoke-PackagerOutput([hashtable] $Mounts, [string[]] $Command) {
 
 <#
 The Rust edition's "publish folder": SimpleGitDesktop(.exe) (built with `cargo build --profile dist`, or the -Binary
-given) and licenses/ (the project's LICENSE and NOTICE, THIRD-PARTY-NOTICES.md, the fonts' licence and the generated
-list of the Rust crates). The app embeds its fonts and icons, so nothing else ships beside the executable.
+given) and licenses/ (staged by tools/gpui/licences.py: the project's licence and notices, every crate's licence text, the fonts' and icons' licences). The app embeds its fonts and icons, so nothing else ships beside the executable.
 #>
 function Publish-RustApp([string] $Rid, [string] $Publish, [string] $Log) {
     New-Item -ItemType Directory -Force $Publish | Out-Null
@@ -187,13 +186,11 @@ function Publish-RustApp([string] $Rid, [string] $Publish, [string] $Log) {
     if (-not (Test-Path -LiteralPath $source)) { throw "[$Rid] the executable $source is missing" }
     Copy-Item -LiteralPath $source -Destination (Join-Path $Publish "$exeName$suffix")
 
-    $licenses = Join-Path $Publish 'licenses'
-    New-Item -ItemType Directory -Force $licenses | Out-Null
-    foreach ($file in 'LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES.md') { Copy-Item -LiteralPath (Join-Path $root $file) -Destination $licenses }
-    Copy-Item -LiteralPath (Join-Path $root 'crates/sgd_app/assets/fonts/JetBrainsMono-OFL.txt') -Destination $licenses
-    $triple = @{ 'win-x64' = 'x86_64-pc-windows-msvc'; 'linux-x64' = 'x86_64-unknown-linux-gnu'; 'osx-arm64' = 'aarch64-apple-darwin' }[$Rid]
-    & (Join-Path $PSScriptRoot 'rust/Get-CrateLicenses.ps1') -Output (Join-Path $licenses 'THIRD-PARTY-RUST.md') -Root $root -Triple $triple
-    if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { throw "[$Rid] Get-CrateLicenses.ps1 failed" }
+    # The licence folder comes from tools/gpui/licences.py (Python 3 and the repository only): LICENSE, NOTICE,
+    # THIRD-PARTY-NOTICES.md, THIRD-PARTY-LICENSES.txt (every crate with its licence text), and the font and icon licences.
+    $python = (Get-Command @($(if ($IsWindows) { 'python', 'python3' } else { 'python3', 'python' })) -ErrorAction SilentlyContinue | Select-Object -First 1)?.Source
+    if (-not $python) { throw "[$Rid] Python 3 is needed to stage the licences (tools/gpui/licences.py)" }
+    Invoke-Native $python @((Join-Path $root 'tools/gpui/licences.py'), 'stage', (Join-Path $Publish 'licenses')) $Log
 }
 
 # ---------------------------------------------------------------- per runtime

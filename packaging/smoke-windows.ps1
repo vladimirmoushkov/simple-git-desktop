@@ -15,7 +15,7 @@
      nothing appears on the interactive desktop), SIMPLE_GIT_DESKTOP_COMPOSITION=redirection; the trace must reach usable and end.
   Writes are only made under the working folder; Git uses a private global configuration there.
 
-  The Rust edition (a package whose manifest says "edition": "rust", or that holds licenses\THIRD-PARTY-RUST.md; force
+  The Rust edition (a package whose manifest says "edition": "rust", or that holds licenses\THIRD-PARTY-LICENSES.txt; force
   it with -Edition rust) has its own steps 3-6: the same resources check, then `--version` (exit 0, the package's
   version), the self-check and the render marked WAIT until the Rust app has those modes (-WithSelfCheck runs the
   self-check once it has), and a start on a private desktop of one cold-launch bench scenario on a disposable
@@ -132,15 +132,15 @@ if ($info.ProductName -eq 'Simple Git Desktop' -and $info.ProductVersion -like "
 $isRust = switch ($Edition) {
     'rust' { $true }
     'csharp' { $false }
-    default { ($hasManifest -and $facts.PSObject.Properties['edition']?.Value -eq 'rust') -or (Test-Path -LiteralPath (Join-Path $appDir 'licenses/THIRD-PARTY-RUST.md')) }
+    default { ($hasManifest -and $facts.PSObject.Properties['edition']?.Value -eq 'rust') -or (Test-Path -LiteralPath (Join-Path $appDir 'licenses/THIRD-PARTY-LICENSES.txt')) }
 }
 if ($isRust) {
     $code = Invoke-App $exe @('--version') @{} (Join-Path $work 'version.log') 2
     $text = (Get-Content (Join-Path $work 'version.log') -Raw).Trim()
     if ($code -eq 0 -and $text -like "Simple Git Desktop $($facts.version)*") { Pass "--version: $text" }
     else { Fail "--version: exit $code, printed '$text'" }
-    $licenseFiles = @('LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES.md', 'THIRD-PARTY-RUST.md', 'JetBrainsMono-OFL.txt') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $appDir "licenses/$_")) }
-    if ($licenseFiles) { Fail "licenses\ lacks: $($licenseFiles -join ', ')" } else { Pass 'licenses\: LICENSE, NOTICE, THIRD-PARTY-NOTICES.md, THIRD-PARTY-RUST.md, JetBrainsMono-OFL.txt' }
+    $licenseFiles = @('LICENSE', 'NOTICE', 'THIRD-PARTY-NOTICES.md', 'THIRD-PARTY-LICENSES.txt', 'Inter-OFL.txt', 'JetBrainsMono-OFL.txt', 'Lucide-LICENSE.txt') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $appDir "licenses/$_")) }
+    if ($licenseFiles) { Fail "licenses\ lacks: $($licenseFiles -join ', ')" } else { Pass 'licenses\: the project and third-party licences (7 files)' }
     $stray = @(Get-ChildItem -LiteralPath $appDir -File | Where-Object { $_.Name -notin 'SimpleGitDesktop.exe', 'README.txt' })
     if ($stray) { Fail "unexpected files beside the executable: $($stray.Name -join ', ')" } else { Pass 'the app is one executable (plus README.txt and licenses\)' }
 

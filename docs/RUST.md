@@ -175,7 +175,7 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Area | Rust | C# |
 | --- | --- | --- |
 | Window, layout, keys, bench hooks | `workspace.rs` | `MainWindow.axaml(.cs)` |
-| Title, chips, flyout, sync button, caption buttons, app icon | `views/title_bar/` (`mod.rs`, `chip.rs`, `selector.rs`, `sync_button.rs`, `sync_card.rs`, `caption.rs`, `app_icon.rs`) | `TitleBar.axaml`, `Controls/SelectorPanel.axaml`, `SyncCard.axaml` |
+| Title, chips, flyout, sync button and menu, commits card, caption buttons, window chrome, app icon | `views/title_bar/` (`mod.rs`, `chip.rs`, `selector.rs`, `sync_button.rs`, `sync_card.rs`, `caption.rs`, `chrome.rs`, `layout.rs`, `icons.rs`, `app_icon.rs`; the sync menu is `controls::CommandMenu`) | `TitleBar.axaml`, `Controls/SelectorPanel.axaml`, `SyncCard.axaml`, `Platform/WindowChrome*.cs` |
 | Status row | `views/status_bar/` (`mod.rs`, `location.rs`, `live.rs`, `notice.rs`, `back.rs`) | `StatusBar.axaml` |
 | Sidebar tab strip | `views/sidebar.rs` | `Sidebar.axaml` (top row) |
 | Changes tab | `views/changes/` (`mod.rs`, `lists.rs`, `conflicts.rs`, `composer.rs`, `identity_picker.rs`, `commit_button.rs`) | `Sidebar.axaml` (`ChangesPane`), `ChangesView.axaml`, `ComposerView.axaml` |

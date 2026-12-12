@@ -46,7 +46,7 @@ use crate::views::{SelectionShown, area};
 pub use crate::views::sidebar::Tab;
 pub use crate::views::title_bar::FlyoutKind;
 
-actions!(sg_workspace, [SelectNextRow, SelectPrevRow, NextTabStop, PreviousTabStop]);
+actions!(sg_workspace, [SelectNextRow, SelectPrevRow, ExtendNextRow, ExtendPrevRow, NextTabStop, PreviousTabStop]);
 
 /// Up and down move the selection of the shown list (the lists' own keys in C#); Tab and Shift+Tab move through the
 /// window's tab stops (a dialog's own bindings, in its deeper context, win while one is open). Every other shortcut is
@@ -56,6 +56,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("down", SelectNextRow, Some("SgWorkspace")),
         KeyBinding::new("up", SelectPrevRow, Some("SgWorkspace")),
+        KeyBinding::new("shift-down", ExtendNextRow, Some("SgWorkspace")),
+        KeyBinding::new("shift-up", ExtendPrevRow, Some("SgWorkspace")),
         KeyBinding::new("tab", NextTabStop, Some("SgWorkspace")),
         KeyBinding::new("shift-tab", PreviousTabStop, Some("SgWorkspace")),
     ]);
@@ -512,6 +514,22 @@ impl Workspace {
         }
     }
 
+    /// Shift+Down and Shift+Up grow the commit selection of History's list (C#: the list's own extend-selection keys).
+    fn extend_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
+        if self.dialog_open(cx) || self.tab(cx) != Tab::History || !self.focus.contains_focused(window, cx) {
+            return;
+        }
+        self.history_tab.update(cx, |history, cx| history.extend_selection(delta, cx));
+    }
+
+    fn on_extend_next(&mut self, _: &ExtendNextRow, window: &mut Window, cx: &mut Context<Self>) {
+        self.extend_selection(1, window, cx);
+    }
+
+    fn on_extend_prev(&mut self, _: &ExtendPrevRow, window: &mut Window, cx: &mut Context<Self>) {
+        self.extend_selection(-1, window, cx);
+    }
+
     fn on_next_row(&mut self, _: &SelectNextRow, _window: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(1, cx);
     }
@@ -827,6 +845,8 @@ impl Render for Workspace {
             .key_context("SgWorkspace")
             .on_action(cx.listener(Self::on_next_row))
             .on_action(cx.listener(Self::on_prev_row))
+            .on_action(cx.listener(Self::on_extend_next))
+            .on_action(cx.listener(Self::on_extend_prev))
             // The access keys show while Alt is held.
             .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
                 if std::mem::replace(&mut this.alt_down, event.modifiers.alt) != event.modifiers.alt {
@@ -890,6 +910,11 @@ impl Workspace {
             FocusPlace::Welcome => self.welcome.read(cx).tab_stops(cx).iter().any(|handle| handle.is_focused(window)),
             FocusPlace::Dialog => self.dialog_host.read(cx).surface().contains_focused(window, cx),
         }
+    }
+
+    /// How many commits of History's list are selected.
+    pub(crate) fn history_selected_count(&self, cx: &App) -> usize {
+        self.history.read(cx).selected_in_list_order().len()
     }
 
     pub(crate) fn tabs_focus(&self) -> &FocusHandle {

@@ -637,6 +637,10 @@ fn a_cherry_pick_found_at_start_shows_the_banner_and_an_empty_commit_offers_skip
         command_text(&h, cx, ids::CONTINUE).1,
         "Nothing to commit: feature already has this change. Skip this commit instead"
     );
+    // The banner owns the state: the status row shows the checkout's path, not "Continue in Terminal" (C#: `IdleText`).
+    let status_row = h.shell.read_with(cx, |shell, _| shell.status().clone());
+    let text = status_row.read_with(cx, |status, _| status.idle_text().to_string());
+    assert!(text.ends_with("found"), "the status row says {text:?}");
     // History can't start another cherry-pick meanwhile.
     show_branch(&h, cx, "main", false);
     select(&h, cx, &["Retry sensor reads after a timeout"]);

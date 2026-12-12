@@ -299,7 +299,7 @@ pub(crate) fn parse_patch(lines: &[String]) -> Vec<PatchLine> {
 }
 
 /// `^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`
-fn hunk_header(line: &str) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
+pub(crate) fn hunk_header(line: &str) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
     let rest = line.strip_prefix("@@ -")?;
     let (old_start, rest) = number(rest)?;
     let (old_count, rest) = match rest.strip_prefix(',') {

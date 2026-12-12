@@ -5395,7 +5395,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_app"
-version = "0.34.3"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5427,7 +5427,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_core"
-version = "0.34.3"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "git2",
@@ -5436,7 +5436,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_model"
-version = "0.34.3"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "sgd_core",
@@ -5444,7 +5444,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_selfcheck_macros"
-version = "0.34.3"
+version = "1.0.0-rc.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5453,7 +5453,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_trace"
-version = "0.34.3"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -5462,7 +5462,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_workspace"
-version = "0.34.3"
+version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
  "chrono",

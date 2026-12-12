@@ -19,6 +19,15 @@ pub const COMMIT: &str = "changes.commit";
 pub const EXPAND_EDITOR: &str = "changes.expandEditor";
 pub const CHOOSE_IDENTITY: &str = "changes.chooseIdentity";
 pub const UNDO_LAST_COMMIT: &str = "changes.undoLastCommit";
+/// The lines picked in the comparison of an unstaged file (Enter in the comparison).
+pub const STAGE_LINES: &str = "changes.stageLines";
+/// The lines picked in the comparison of a staged file (Enter in the comparison).
+pub const UNSTAGE_LINES: &str = "changes.unstageLines";
+/// The comparison's hunk under the pointer, at the keyboard's line or where its menu opened.
+pub const STAGE_HUNK: &str = "changes.stageHunk";
+pub const UNSTAGE_HUNK: &str = "changes.unstageHunk";
+/// Unpicks the comparison's lines (Esc in the comparison).
+pub const CLEAR_LINES: &str = "changes.clearLines";
 
 pub fn register(registry: &mut CommandRegistry) -> Result<()> {
     let (write, needs) = (CommandFlags::WRITE, CommandFlags::NEEDS_WORKSPACE);
@@ -73,5 +82,37 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
     )?;
     registry
         .register(CommandSpec::new(UNDO_LAST_COMMIT, "Undo the latest local commit").icon("IconUndo").flags(write))?;
+    // Line staging: Space, Enter and Esc in the comparison are its keys (reserved for lists and dialogs elsewhere, so
+    // the comparison handles them itself and the descriptions name them).
+    registry.register(
+        CommandSpec::new(STAGE_LINES, "Stage selected lines")
+            .description("Stage the lines selected in the comparison (Enter)")
+            .icon("IconPlus")
+            .flags(write),
+    )?;
+    registry.register(
+        CommandSpec::new(UNSTAGE_LINES, "Unstage selected lines")
+            .description("Unstage the lines selected in the comparison (Enter)")
+            .icon("IconMinus")
+            .flags(write),
+    )?;
+    registry.register(
+        CommandSpec::new(STAGE_HUNK, "Stage hunk")
+            .description("Stage every change of this hunk")
+            .icon("IconPlus")
+            .flags(write),
+    )?;
+    registry.register(
+        CommandSpec::new(UNSTAGE_HUNK, "Unstage hunk")
+            .description("Unstage every change of this hunk")
+            .icon("IconMinus")
+            .flags(write),
+    )?;
+    registry.register(
+        CommandSpec::new(CLEAR_LINES, "Clear line selection")
+            .description("Deselect the lines selected in the comparison (Esc)")
+            .icon("IconClose")
+            .flags(needs),
+    )?;
     Ok(())
 }

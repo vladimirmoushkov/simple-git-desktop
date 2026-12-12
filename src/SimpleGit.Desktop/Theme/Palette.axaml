@@ -129,6 +129,10 @@
       <SolidColorBrush x:Key="SgDiffGutterBg" Color="#F7F8FB" />
       <Color x:Key="SgDiffLineNumberColor">#565F75</Color>
       <SolidColorBrush x:Key="SgDiffLineNumber" Color="#565F75" />
+      <Color x:Key="SgDiffLinePickedGutterColor">#D3DAFA</Color>
+      <SolidColorBrush x:Key="SgDiffLinePickedGutter" Color="#D3DAFA" />
+      <Color x:Key="SgDiffLineHoverGutterColor">#E4E7EF</Color>
+      <SolidColorBrush x:Key="SgDiffLineHoverGutter" Color="#E4E7EF" />
       <Color x:Key="SgCodeTextColor">#1C2233</Color>
       <SolidColorBrush x:Key="SgCodeText" Color="#1C2233" />
       <Color x:Key="SgCodeCommentColor">#5F6B7A</Color>
@@ -438,6 +442,10 @@
       <SolidColorBrush x:Key="SgDiffGutterBg" Color="#191C26" />
       <Color x:Key="SgDiffLineNumberColor">#929BAF</Color>
       <SolidColorBrush x:Key="SgDiffLineNumber" Color="#929BAF" />
+      <Color x:Key="SgDiffLinePickedGutterColor">#2B3461</Color>
+      <SolidColorBrush x:Key="SgDiffLinePickedGutter" Color="#2B3461" />
+      <Color x:Key="SgDiffLineHoverGutterColor">#262B3A</Color>
+      <SolidColorBrush x:Key="SgDiffLineHoverGutter" Color="#262B3A" />
       <Color x:Key="SgCodeTextColor">#E6E9F2</Color>
       <SolidColorBrush x:Key="SgCodeText" Color="#E6E9F2" />
       <Color x:Key="SgCodeCommentColor">#9CA6B9</Color>

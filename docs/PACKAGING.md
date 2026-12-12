@@ -309,9 +309,76 @@ tests' own steps, on GPUI's test platform with real Git: no window, temporary se
 docs/RUST.md, "Headless self-checks and renders") and, on Windows and macOS, `--shots --area shell` (PNG files of
 windows that are never shown; a missing PNG fails the step). On Linux the render is skipped with a note: GPUI at its
 pin cannot read a Linux window back as an image. `-WithSelfCheck` / `--with-selfcheck` are accepted and do nothing
-(the self-check always runs; `--quick` on Linux skips it). The release workflow (`release-smoke.yml`) still
-downloads the C# fixture script from the tag's sources and runs the .NET steps; switch it to the Rust steps when the
-first Rust release is tagged.
+(the self-check always runs; `--quick` on Linux skips it). The release workflow (`release-smoke.yml`) runs these
+steps on a published Rust release (see "Publishing a release").
+
+### Publishing a release
+
+A Rust release is made by hand from the artifacts of the tag's `rust-packages.yml` run (nothing is published by a
+workflow), as a **pre-release** first; `release-smoke.yml` then tests the published files.
+
+**Names for 1.0.0-rc.1.** `packaging/build.ps1` and `installers/linux.ps1` keep a pre-release's suffix, and the Debian,
+RPM and Arch versions spell it their own way (`~` sorts a pre-release before the release in Debian and RPM; pacman has no
+`~`, so the suffix follows the digits). The release carries eight packages and a `SHA256SUMS`:
+
+| Package | File on the release |
+| --- | --- |
+| Windows zip, MSI | `SimpleGitDesktop-1.0.0-rc.1-win-x64.zip`, `SimpleGitDesktop-1.0.0-rc.1-win-x64.msi` |
+| Linux tar.gz | `SimpleGitDesktop-1.0.0-rc.1-linux-x64.tar.gz` |
+| Debian, Ubuntu | `simple-git-desktop_1.0.0.rc.1_amd64.deb` (built as `…1.0.0~rc.1_amd64.deb`) |
+| Fedora | `simple-git-desktop-1.0.0.rc.1-1.x86_64.rpm` (built as `…1.0.0~rc.1-1.x86_64.rpm`) |
+| Arch | `simple-git-desktop-1.0.0rc.1-1-x86_64.pkg.tar.zst` |
+| macOS zip, DMG | `SimpleGitDesktop-1.0.0-rc.1-osx-arm64.zip`, `SimpleGitDesktop-1.0.0-rc.1-osx-arm64.dmg` |
+| Checksums | `SHA256SUMS`: one line per file above, `<sha256>  <name>`, LF |
+
+GitHub changes characters it does not accept in an asset name (a `~` becomes `.`), which would leave the `SHA256SUMS` line
+and the asset with different names. So `publish-release.ps1` names those two files with the `.` itself and writes the
+`SHA256SUMS` over the names the release has; a package manager does not read the version from the file name. The
+Microsoft Store's MSIX (`SimpleGitDesktop-1.0.0-rc.1-win-x64.msix`) is **not** on the release: it is unsigned until the
+Store signs it. The script puts it in `<output>/store/` for Partner Center. The `.manifest.json` files are not on the
+release either (the smoke tests take the `SHA256SUMS` instead).
+
+**Steps** (the maintainer runs them; GitHub keeps the workflow's artifacts 14 days):
+
+1. On `main` with the version in `Cargo.toml` (and the `CHANGELOG.md` entry) committed, and the push of `main` done by
+   the owner: tag the commit and push the tag (`git tag -a v1.0.0-rc.1 -m "Simple Git Desktop 1.0.0-rc.1"`, then
+   `git push origin v1.0.0-rc.1`). The tag starts `rust-packages.yml` on the three systems (20 to 40 minutes each).
+2. Wait for that run to succeed (`gh run list --workflow rust-packages.yml --branch v1.0.0-rc.1`). It built the packages
+   and ran the zip, tar.gz, deb, rpm, Arch, macOS zip and DMG checks; it did not install the MSI.
+3. Write the release notes (a Markdown file; start from the `CHANGELOG.md` entry).
+4. Assemble and check, without creating anything:
+   `pwsh packaging/publish-release.ps1 -Tag v1.0.0-rc.1 -NotesFile <notes.md>`.
+   It finds the run, checks its commit against the tag, downloads the three artifacts, checks every package against its
+   artifact's `SHA256SUMS`, copies the eight files and writes the release's `SHA256SUMS` into
+   `artifacts/release/v1.0.0-rc.1/files`, then prints the `gh release create` command.
+5. Create the pre-release: the same command with `-Create`
+   (`gh release create v1.0.0-rc.1 --prerelease --verify-tag --title ... --notes-file ... <files> SHA256SUMS`). The default title of an `rc.N` of a `X.Y.0` version is "Simple Git Desktop 1.0 RC1"; `-Title` overrides it.
+6. Publishing it starts **Release smoke test** (`release: published` includes pre-releases). Look at all of its jobs
+   (Windows: zip and MSI; Linux: tar.gz and the deb on Ubuntu 24.04 and Debian 12, rpm on Fedora 45, Arch; macOS: zip and
+   DMG). To run it again: `gh workflow run release-smoke.yml -f tag=v1.0.0-rc.1` (a tag is required: the latest-release
+   default ignores pre-releases).
+7. When it passes, mark the release the latest: `gh release edit v1.0.0-rc.1 --prerelease=false --latest`. If a package
+   turns out broken, delete that asset, put a note at the top of the release notes and fix it in a patch release; never
+   move or reuse a tag (AGENTS.md, "Releases").
+8. Submit the MSIX in `store/` to Partner Center, with a version above the last submission.
+
+**What the release smoke test does for a Rust release.** The `release` job tells the editions apart: 1.0.0 and later, pre-releases included, is
+Rust, and the tag's sources must agree (a `Cargo.toml` at the root; a disagreement stops the run, and `-f edition=rust` or
+`csharp` chooses by hand). For Rust there is no fixture script download, the smoke scripts run with `-Edition rust` /
+`--edition rust`, and:
+
+- **Windows:** `smoke-windows.ps1 -Edition rust` on the zip; then the MSI installed per user (`msiexec /i /qn`), the
+  installed `SimpleGitDesktop.exe` with `--version` and `--selfcheck --area all` (no `Shots` folder), and `msiexec /x`, after
+  which the install folder, `HKCU\Software\SimpleGitDesktop`, the Start menu entry and the Apps list entry must be gone.
+- **Linux:** `smoke-linux.sh --edition rust --display xvfb` on the tar.gz (after installing Xvfb and the Ubuntu 24.04
+  library list of `packaging/rust/runtime-packages.txt`), and `rust/linux-package-test.sh` for the deb (Ubuntu 24.04,
+  Debian 12), rpm (Fedora 45) and Arch package, each in a clean container.
+- **macOS:** `smoke-macos.sh --edition rust` on the zip and on the DMG (no PowerShell needed).
+
+The .NET editions (0.34.x and earlier) keep their steps, for a run on an older tag. Known limits: the Windows zip's
+cold-launch step uses the bench runner from the checkout's `src/SimpleGit.Desktop/Bench`, so the C# sources must stay in
+the tree until `smoke-windows.ps1` has its own; and the first run is the first time the MSI is installed and started
+by a script.
 
 ### Not done yet
 

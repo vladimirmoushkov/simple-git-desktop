@@ -30,9 +30,10 @@ everyone porting the rest. AGENTS.md still applies in full, in particular "Keep 
 Rules of thumb: a type that a view only displays lives in `sgd_workspace`; anything that draws lives in `sgd_app`;
 anything that runs Git lives in `sgd_core`. `sgd_workspace` never imports `ui`, `theme` or a `Render` impl.
 
-The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version, the same as `<Version>`
-in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj` while both apps exist: the update check, About and Copy
-diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the current release as an update.
+The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version: the update check, About,
+Copy diagnostics and the packages read it (`CARGO_PKG_VERSION`). The Rust edition is version 1.0 (pre-releases
+`1.0.0-rc.N`, written `rc.N` so that rc.10 sorts after rc.2, and ordered before 1.0.0 as Semantic Versioning orders
+them); the C# app stays at 0.34.3 and gets no further release.
 
 ## Porting
 
@@ -184,7 +185,7 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
 | Row under the lists, list rows, command buttons, menu flyout (stash and Submodules panes) | `views/sidebar_pane.rs` | `Button.stash-row`, `MenuFlyout` with `CommandBinder` |
 | History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`, `state.rs`) | `HistoryView.axaml`, `Controls/EmptyState.axaml` |
-| Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu, the diff's Copy / Select all context menu; `view.rs`: the drawn diff with its text selection; `selection.rs`: the selection and the text it copies) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
+| Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu, the diff's Copy / Select all context menu; `view.rs`: the drawn diff with its text selection and line staging's gutter, keys and Stage hunk button; `selection.rs`: the selection and the text it copies; `line_bar.rs`: line staging's header bar and menu items, over `sgd_workspace::workflow::LineStaging`) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
 | Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
 | Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
 | Shared row pieces | `views/rows.rs` | the `StatusKind` brushes, `ViewState` overlay |

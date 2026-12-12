@@ -20,6 +20,7 @@ mod history_dialogs;
 mod history_rules;
 mod history_workflow;
 mod items;
+mod line_staging;
 mod startup_read;
 mod stash_actions;
 mod stash_workflow;
@@ -52,6 +53,9 @@ pub use history_workflow::{
     HistoryBranch, HistoryEvent, HistoryPage, HistoryPageKey, HistoryWorkflow, PAGE_SIZE, ParentChoice,
 };
 pub use items::{CommitItem, FileItem, FileStatusKind};
+pub use line_staging::{
+    LineAction, LineStaging, LineStagingEvent, RowPick, action_for, band_rows, hunk_of, hunk_rows, pick_of, row_ids,
+};
 pub use startup_read::StartupRead;
 pub use stash_actions::{StashActions, StashDialog};
 pub use stash_workflow::{StashEvent, StashItem, StashNavigation, StashPage, StashWorkflow};

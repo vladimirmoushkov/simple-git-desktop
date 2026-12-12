@@ -138,6 +138,11 @@ impl LineStaging {
         self.count
     }
 
+    /// The picked source rows as bits (64 per word), for a painter that keeps its own copy.
+    pub fn picked_words(&self) -> &[u64] {
+        &self.picked
+    }
+
     /// Whether the source row `id` is picked (the painter's per-row test).
     pub fn is_picked(&self, id: u32) -> bool {
         id != FILLER && bit(&self.picked, id)

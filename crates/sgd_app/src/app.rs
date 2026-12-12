@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, TitlebarOptions, WindowAppearance,
-    WindowBounds, WindowOptions, font, px, size,
+    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, WindowAppearance, WindowBounds, WindowOptions,
+    font, px, size,
 };
 use gpui_platform::application;
 use sgd_workspace::platform::{OsInfo, PackagedApp, ToolDiscovery};
@@ -128,13 +128,12 @@ pub fn run() {
 
         let (width, height) = window_size();
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        // The title row over the system's frame: per OS (`views::title_bar::chrome`, C#: `WindowChrome`).
+        let chrome = crate::views::title_bar::chrome::Chrome::current();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Simple Git Desktop".into()),
-                appears_transparent: true,
-                ..Default::default()
-            }),
+            titlebar: Some(chrome.titlebar_options()),
+            window_decorations: chrome.decorations(),
             window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
             // Linux: the Wayland application ID and the X11 window class, which the desktop entry's `StartupWMClass`
             // names so the launcher groups the window under the app's icon (the entry is `simple-git-desktop.desktop`).

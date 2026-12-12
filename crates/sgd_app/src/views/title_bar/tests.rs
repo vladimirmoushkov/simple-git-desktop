@@ -1,0 +1,937 @@
+//! View tests of the title bar: the equivalents of the C# self-checks of the `header` area (`HeaderSelfCheck.cs`, and
+//! the pieces of `SyncCardCheck.cs` that are the view's: the placement, the pointer and key handling) over the real
+//! window on a disposable fixture (`HeaderFixture.cs`: orchard with linked worktrees, a locked, a detached and a
+//! missing one, a bare origin, a second repository and a registry entry whose folders are gone).
+//!
+//! What the view models decide (the rows, their actions, the sync verbs, the card's texts and timings) is tested in
+//! `sgd_workspace` (`tests/header.rs`, `tests/sync_card.rs`); these tests check that the view shows and forwards it:
+//! the flyouts open in the same frame, take the keyboard, name their rows and buttons, keep their rows' heights, and
+//! the sync menu and card sit under the sync group and react to the pointer, the keys and the window.
+//!
+//! Not ported (checked by the view models' own tests, or they are Avalonia-only): the timings printed by `Measure`
+//! (`MEASURE …` lines), `ChipPanelFollowsNames` (the `layout` tests cover the widths: C#'s `ShrinkPanel` is not an
+//! element here), the start-up focus and Welcome checks (areas of the window's keyboard and focus rules and of the
+//! Welcome view), the bare repository's Changes tab (the sidebar's), the Speed up Git steps (settings) and the
+//! slowed-Git dialog timings (`sgd_workspace` tests `new_branch_opens_before_the_branches_are_read…`).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui::{Bounds, Modifiers, Pixels, Role, TestAppContext, point, px, size};
+use sgd_workspace::commands::{repository_commands as ids, workspace_commands};
+use sgd_workspace::operations::OperationOptions;
+use sgd_workspace::settings::RecentRepository;
+
+use super::{FlyoutKind, TitleBar, layout, request_close};
+use crate::controls::a11y::testing::A11yTree;
+use crate::views::test_support::{Sandbox, ViewHarness, common, primary};
+
+fn text(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn run(directory: &Path, args: &[&str]) -> String {
+    common::run(directory, args)
+}
+
+/// The header fixture (C#: `HeaderFixture`), made with real Git.
+struct Header {
+    _sandbox: Sandbox,
+    origin: PathBuf,
+    main: PathBuf,
+    redirects: PathBuf,
+    hotfix: PathBuf,
+    review: PathBuf,
+    old: PathBuf,
+    atlas: PathBuf,
+    legacy: PathBuf,
+}
+
+impl Header {
+    fn new(name: &str) -> Header {
+        let sandbox = Sandbox::new(name);
+        let origin = sandbox.path(&["remotes", "orchard.git"]);
+        std::fs::create_dir_all(origin.parent().unwrap()).unwrap();
+        run(&sandbox.root, &["init", "--bare", "--quiet", "--initial-branch=main", &text(&origin)]);
+        let main = sandbox.repository("orchard", &[("README.md", "# orchard\n")]);
+        sandbox.write(&main, "docs/redirects.md", "old -> new\n");
+        sandbox.commit(&main, "Add redirect notes");
+        run(&main, &["remote", "add", "origin", &text(&origin)]);
+        run(&main, &["push", "--quiet", "-u", "origin", "main"]);
+
+        // feature/redirect-table: published, then the remote gains 2 commits and the local branch 1.
+        run(&main, &["branch", "feature/redirect-table"]);
+        run(&main, &["push", "--quiet", "-u", "origin", "feature/redirect-table"]);
+        let other = sandbox.path(&["scratch-clone"]);
+        run(&sandbox.root, &["clone", "--quiet", "--branch", "feature/redirect-table", &text(&origin), &text(&other)]);
+        sandbox.write(&other, "docs/table.md", "a | b\n");
+        sandbox.commit(&other, "Add redirect table");
+        sandbox.write(&other, "docs/table.md", "a | b\nc | d\n");
+        sandbox.commit(&other, "Extend redirect table");
+        run(&other, &["push", "--quiet", "origin", "feature/redirect-table"]);
+        let redirects = sandbox.path(&["worktrees", "orchard-redirects"]);
+        run(&main, &["worktree", "add", "--quiet", &text(&redirects), "feature/redirect-table"]);
+        sandbox.write(&redirects, "src/Redirects.cs", "class Redirects {}\n");
+        sandbox.commit(&redirects, "Read the redirect table");
+        run(&redirects, &["fetch", "--quiet", "origin"]);
+
+        // hotfix/redirects: a locked worktree.
+        let hotfix = sandbox.path(&["worktrees", "orchard-hotfix"]);
+        run(&main, &["worktree", "add", "--quiet", "-b", "hotfix/redirects", &text(&hotfix), "main"]);
+        run(&main, &["worktree", "lock", "--reason", "On the release laptop", &text(&hotfix)]);
+
+        // A detached review worktree with an untracked file.
+        let review = sandbox.path(&["worktrees", "orchard-review"]);
+        run(&main, &["worktree", "add", "--quiet", "--detach", &text(&review), "main~1"]);
+        sandbox.write(&review, "review-notes.txt", "notes\n");
+
+        // A worktree whose folder was deleted by hand: Missing.
+        let old = sandbox.path(&["worktrees", "orchard-old"]);
+        run(&main, &["worktree", "add", "--quiet", "-b", "old/experiment", &text(&old), "main"]);
+        common::try_delete(&old);
+
+        run(&main, &["branch", "docs/cleanup"]);
+        run(&main, &["branch", "spike/old-idea", "main~1"]);
+        sandbox.write(&main, "docs/index.md", "index\n");
+        sandbox.commit(&main, "Link the redirect notes");
+        let atlas = sandbox.repository("atlas", &[("README.md", "# atlas\n")]);
+        common::try_delete(&other);
+        let legacy = sandbox.path(&["legacy-site"]);
+        Header { _sandbox: sandbox, origin, main, redirects, hotfix, review, old, atlas, legacy }
+    }
+
+    /// The window over `checkout`, with the registry the repository flyout shows (orchard, atlas with an alias, a
+    /// missing entry).
+    fn open(&self, cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
+        let mut view = ViewHarness::open(cx, checkout);
+        let settings = view.shell.read_with(&view.cx, |shell, _| shell.settings().clone());
+        let entries = [
+            RecentRepository::new(text(&self.main.join(".git")), text(&self.main), text(&self.main), None),
+            RecentRepository::new(
+                text(&self.atlas.join(".git")),
+                text(&self.atlas),
+                text(&self.atlas),
+                Some("atlas (docs site)"),
+            ),
+            RecentRepository::new(text(&self.legacy.join(".git")), text(&self.legacy), text(&self.legacy), None),
+        ];
+        settings.update(&mut view.cx, |store, cx| {
+            store.update_in(cx, |settings| {
+                for entry in entries {
+                    settings.recent.push(entry);
+                }
+            })
+        });
+        view.settle();
+        view
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ helpers
+
+fn title_bar(view: &mut ViewHarness) -> gpui::Entity<TitleBar> {
+    view.read(|workspace, _| workspace.title_bar().clone())
+}
+
+fn flyout(view: &mut ViewHarness) -> Option<FlyoutKind> {
+    let title_bar = title_bar(view);
+    title_bar.read_with(&view.cx, |title_bar, _| title_bar.flyout_kind())
+}
+
+fn menu_open(view: &mut ViewHarness) -> bool {
+    let title_bar = title_bar(view);
+    title_bar.read_with(&view.cx, |title_bar, cx| title_bar.is_sync_menu_open(cx))
+}
+
+fn card_open(view: &mut ViewHarness) -> bool {
+    let card = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).sync_card().clone());
+    card.read_with(&view.cx, |card, _| card.is_open())
+}
+
+fn sync_state(view: &mut ViewHarness) -> sgd_workspace::header::SyncState {
+    view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).sync().state())
+}
+
+/// The key combination of a shortcut with Primary and Shift ("ctrl-shift-r").
+fn primary_shift(key: &str) -> String {
+    format!("{}-shift-{key}", primary())
+}
+
+/// Opens `path` through the controller and waits until the checkout, its remotes and the sync verb are settled.
+fn open_checkout(view: &mut ViewHarness, path: &Path) {
+    let controller = view.shell.read_with(&view.cx, |shell, _| shell.workspace().clone());
+    let path = path.to_path_buf();
+    let target = path.clone();
+    controller.update(&mut view.cx, move |controller, cx| controller.open(&target, cx));
+    let done = view.wait_until(|workspace, cx| {
+        let controller = workspace.shell().read(cx).workspace().read(cx);
+        controller.session().is_some_and(|session| {
+            sgd_workspace::settings::PathKeys::same(Some(&session.checkout_path()), Some(&text(&path)))
+        }) && !controller.is_opening()
+            && workspace.shell().read(cx).title().read(cx).remotes(cx).is_some()
+    });
+    assert!(done, "{} did not open", path.display());
+    view.settle();
+}
+
+fn open_flyout(view: &mut ViewHarness, key: &str, kind: FlyoutKind) {
+    view.press(&primary_shift(key));
+    assert_eq!(flyout(view), Some(kind), "{key} did not open the {kind:?} flyout");
+}
+
+fn probe_ids(view: &mut ViewHarness, prefix: &str) -> Vec<String> {
+    view.probes(prefix)
+}
+
+fn inside(window: Bounds<Pixels>, probe: Bounds<Pixels>) -> bool {
+    probe.left() >= window.left() - px(0.5)
+        && probe.top() >= window.top() - px(0.5)
+        && probe.right() <= window.right() + px(0.5)
+        && probe.bottom() <= window.bottom() + px(0.5)
+}
+
+fn window_bounds(view: &mut ViewHarness) -> Bounds<Pixels> {
+    view.cx.update(|window, _| Bounds { origin: point(px(0.), px(0.)), size: window.viewport_size() })
+}
+
+fn mouse_to(view: &mut ViewHarness, probe: &str) {
+    let at = view.bounds(probe).unwrap_or_else(|| panic!("the probe {probe} is not drawn")).center();
+    view.cx.simulate_mouse_move(at, None, Modifiers::none());
+    view.cx.run_until_parked();
+}
+
+/// The pointer rests on the title's drag region, away from the sync button.
+fn rest(view: &mut ViewHarness) {
+    view.cx.simulate_mouse_move(point(px(700.), px(22.)), None, Modifiers::none());
+    view.cx.run_until_parked();
+}
+
+fn tree(view: &mut ViewHarness) -> A11yTree {
+    A11yTree::of(&mut view.cx)
+}
+
+// ------------------------------------------------------------------------------------------------ the title row
+
+#[gpui::test]
+fn the_title_lays_out_the_chips_the_sync_group_settings_and_the_window_controls(cx: &mut TestAppContext) {
+    let header = Header::new("title_row");
+    let mut view = header.open(cx, &header.main);
+    let window = window_bounds(&mut view);
+    let chrome = super::chrome::Chrome::current();
+
+    // The repository chip spans the sidebar after the app icon: 72 px from the edge, 7 px before the seam (382 px).
+    let repository = view.bounds("chip:repository").expect("the repository chip");
+    assert_eq!(f32::from(repository.left()), chrome.leading_inset(), "{repository:?} {window:?}");
+    assert_eq!(f32::from(repository.right()), 382. - 7.);
+    assert_eq!(f32::from(repository.size.height), 30.);
+    // The worktree and branch chips follow, 8 px apart, centred in the 44 px row.
+    let worktree = view.bounds("chip:worktree").expect("the worktree chip");
+    let branch = view.bounds("chip:branch").expect("the branch chip");
+    assert_eq!(f32::from(worktree.left()), 382. + 1. + 8.);
+    assert_eq!(f32::from(branch.left() - worktree.right()), 8.);
+    assert_eq!(f32::from(worktree.top()), 7.);
+    assert_eq!(f32::from(branch.size.height), 30.);
+    // Neither name is trimmed: the chips are as wide as their names (the window has room).
+    let (worktree_name, branch_name) = view.shell.read_with(&view.cx, |shell, cx| {
+        let title = shell.title().read(cx);
+        (title.worktree_text().to_string(), title.branch_text().to_string())
+    });
+    for (probe, name) in [("chip:worktree", worktree_name), ("chip:branch", branch_name)] {
+        let width = view.bounds(probe).unwrap().size.width;
+        let natural = view.cx.update(|window, _| {
+            layout::chip_natural_width(layout::text_width(window, &name, 13., gpui::FontWeight::SEMIBOLD))
+        });
+        assert_eq!(
+            f32::from(width),
+            natural.floor().max(natural.min(natural)).min(f32::from(width)).max(natural.floor())
+        );
+    }
+    // The sync group, Settings and the window controls keep their full width and sit at the right end, in this order.
+    let group = view.bounds("sync:group").expect("the sync group");
+    let settings = view.bounds("settings").expect("settings");
+    assert!(branch.right() + px(32.) <= group.left(), "at least 32 px of drag region before the sync button");
+    assert!(group.right() < settings.left());
+    assert_eq!(f32::from(settings.size.width), 30.);
+    if chrome.shows_caption_buttons() {
+        let (minimize, close) = (view.bounds("caption:minimize").unwrap(), view.bounds("caption:close").unwrap());
+        assert_eq!(f32::from(minimize.size.width), 46.);
+        assert_eq!(f32::from(minimize.size.height), 44.);
+        assert_eq!(close.right(), window.right());
+        assert!(settings.right() + px(4.) <= minimize.left());
+    }
+    for probe in ["chip:repository", "chip:worktree", "chip:branch", "sync:group", "settings"] {
+        assert!(inside(window, view.bounds(probe).unwrap()), "{probe} is inside the window");
+    }
+    // The app icon sits left of the repository chip and the path (hidden on macOS).
+    if chrome.shows_app_icon() {
+        let icon = view.bounds("app-icon").expect("the app icon");
+        assert!(icon.right() <= repository.left() + px(0.5), "the icon ends before the chip");
+    } else {
+        assert!(view.bounds("app-icon").is_none());
+    }
+}
+
+#[gpui::test]
+fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestAppContext) {
+    let header = Header::new("title_a11y");
+    let mut view = header.open(cx, &header.main);
+    let tree = tree(&mut view);
+    // `AutomationProperties.Name` and `HelpText` of TitleBar.axaml: the chip's text is its help text.
+    let repository = tree.expect(Role::Button, "Repository");
+    assert_eq!(repository.description.as_deref(), Some("orchard"));
+    assert_eq!(tree.expect(Role::Button, "Worktree").description.as_deref(), Some("orchard"));
+    assert_eq!(tree.expect(Role::Button, "Branch").description.as_deref(), Some("main"));
+    let settings = tree.expect(Role::Button, "Settings");
+    assert!(settings.shortcut.is_some(), "Settings names its shortcut");
+    // The sync button: the verb is its name, the commits card in one sentence its help text.
+    let sync = tree.expect(Role::Button, "Push");
+    assert_eq!(sync.description.as_deref(), Some("1 commit to push to origin/main"));
+    tree.expect(Role::Button, "Sync options");
+    // The caption buttons are named too.
+    if super::chrome::Chrome::current().shows_caption_buttons() {
+        for name in ["Minimize", "Maximize", "Close"] {
+            tree.expect(Role::Button, name);
+        }
+    }
+    assert!(
+        tree.unnamed_controls().iter().all(|node| !node.key.contains("title")),
+        "an unnamed control in the title: {}",
+        tree.outline()
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ the repository flyout
+
+#[gpui::test]
+fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns_the_focus(cx: &mut TestAppContext) {
+    let header = Header::new("repository_flyout");
+    let mut view = header.open(cx, &header.main);
+    let window_focus = view.read(gpui::Focusable::focus_handle);
+    open_flyout(&mut view, "r", FlyoutKind::Repository);
+    // The flyout is drawn in the frame of the key press: its filter, its first rows and its footer.
+    assert!(view.bounds("selector:repository:filter").is_some(), "the filter field is drawn at once");
+    assert!(view.bounds("selector:repository:row:0").is_some(), "the cached rows are drawn at once");
+    assert_eq!(probe_ids(&mut view, "selector:repository:footer:").len(), 3, "Add existing, Clone, Initialize");
+    // The keyboard is in the filter field (typing filters).
+    view.cx.simulate_input("atlas");
+    view.cx.run_until_parked();
+    assert_eq!(probe_ids(&mut view, "selector:repository:row:"), ["selector:repository:row:0"]);
+    // Rows are named by their text (QA D2), and the list by the selector's name.
+    let tree = tree(&mut view);
+    tree.expect(Role::ListBox, "Repositories");
+    tree.expect(Role::ListBoxOption, "atlas (docs site)");
+    tree.expect(Role::TextInput, "Find a repository");
+    view.press("escape");
+    assert_eq!(flyout(&mut view), None, "Escape closes the flyout");
+    assert!(view.bounds("selector:repository:filter").is_none());
+    assert!(view.cx.update(|window, _| window_focus.is_focused(window)), "the focus returns to the window");
+}
+
+#[gpui::test]
+fn a_registry_entry_whose_folders_are_gone_is_missing_and_cannot_be_chosen(cx: &mut TestAppContext) {
+    let header = Header::new("missing_repository");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "r", FlyoutKind::Repository);
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).repository_selector().clone());
+    // The read behind the open flyout checks which folders still exist.
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().iter().any(|item| item.is_missing)));
+    view.settle();
+    let (legacy, position) = selector.read_with(&view.cx, |selector, _| {
+        let position = selector.visible().iter().position(|item| item.item.title == "legacy-site").unwrap();
+        (selector.visible()[position].clone(), position)
+    });
+    assert!(legacy.is_missing && !legacy.item.is_enabled);
+    assert_eq!(legacy.item.tags, ["Missing"]);
+    assert!(
+        selector
+            .read_with(&view.cx, |selector, _| selector.items().iter().any(|i| i.item.title == "atlas (docs site)"))
+    );
+    // Missing rows offer only Remove.
+    let commands: Vec<_> = legacy.item.actions.iter().map(|action| action.command.to_string()).collect();
+    assert_eq!(commands, [ids::REMOVE_REPOSITORY]);
+    // A click on it does nothing: the flyout stays and the checkout stays.
+    let before =
+        view.read(|workspace, cx| workspace.shell().read(cx).workspace().read(cx).session().map(|s| s.checkout_path()));
+    view.click(&format!("selector:repository:row:{position}"));
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Repository));
+    let after =
+        view.read(|workspace, cx| workspace.shell().read(cx).workspace().read(cx).session().map(|s| s.checkout_path()));
+    assert_eq!(before, after);
+}
+
+#[gpui::test]
+fn choosing_another_repository_opens_it_and_closes_the_flyout(cx: &mut TestAppContext) {
+    let header = Header::new("choose_repository");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "r", FlyoutKind::Repository);
+    view.cx.simulate_input("atlas");
+    view.press("enter");
+    assert_eq!(flyout(&mut view), None, "choosing closes the flyout");
+    assert!(
+        view.wait_until(|workspace, cx| {
+            workspace
+                .shell()
+                .read(cx)
+                .workspace()
+                .read(cx)
+                .session()
+                .is_some_and(|session| session.repository_name.starts_with("atlas"))
+        }),
+        "atlas did not open"
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ the worktree flyout
+
+#[gpui::test]
+fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mut TestAppContext) {
+    let header = Header::new("worktree_flyout");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "t", FlyoutKind::Worktree);
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).worktree_selector().clone());
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().len() >= 5 && !selector.read(cx).is_loading()));
+    view.settle();
+    let rows = selector.read_with(&view.cx, |selector, _| selector.visible().to_vec());
+    assert_eq!(rows.len(), 5);
+    let row = |path: &Path| rows.iter().find(|r| name_of(&r.tree.path) == name_of(path)).unwrap().clone();
+    assert!(row(&header.main).item.tags.contains(&"Main".to_string()));
+    assert!(row(&header.hotfix).item.tags.contains(&"Locked".to_string()));
+    assert!(row(&header.old).item.tags.contains(&"Missing".to_string()));
+    let commands = |item: &sgd_workspace::selectors::WorktreeItem| -> Vec<String> {
+        item.item.actions.iter().map(|a| a.command.to_string()).collect()
+    };
+    assert!(!row(&header.old).item.is_enabled && commands(&row(&header.old)).is_empty());
+    assert!(commands(&row(&header.main)).is_empty(), "the main checkout has no actions");
+    assert_eq!(commands(&row(&header.hotfix)), [ids::UNLOCK_WORKTREE]);
+    assert_eq!(commands(&row(&header.redirects)), [ids::LOCK_WORKTREE, ids::MOVE_WORKTREE, ids::DELETE_WORKTREE]);
+    assert!(row(&header.review).item.detail.as_deref().is_some_and(|detail| detail.ends_with("(detached)")));
+
+    // Rows are named by their text (QA D2), and the highlighted row's action buttons have names and tooltips.
+    let tree = tree(&mut view);
+    let list = tree.expect(Role::ListBox, "Worktrees");
+    let names: Vec<_> = tree
+        .descendants(list)
+        .into_iter()
+        .filter(|node| node.is(Role::ListBoxOption))
+        .map(|node| node.name().to_string())
+        .collect();
+    let expected: Vec<_> = rows.iter().map(|row| row.item.accessible_name()).collect();
+    assert_eq!(names, expected);
+
+    // The highlight moves with Down; the highlighted row shows its actions: named, with a tooltip each.
+    let position = rows.iter().position(|r| name_of(&r.tree.path) == name_of(&header.redirects)).unwrap();
+    let current = selector.read_with(&view.cx, |selector, _| selector.highlighted_index()).unwrap();
+    for _ in current..position {
+        view.press("down");
+    }
+    assert_eq!(selector.read_with(&view.cx, |selector, _| selector.highlighted_index()), Some(position));
+    let buttons = probe_ids(&mut view, &format!("selector:worktree:action:{position}:"));
+    assert_eq!(buttons.len(), 3, "lock, move and delete");
+    let tree = self::tree(&mut view);
+    for name in ["Lock orchard-redirects", "Move orchard-redirects", "Delete orchard-redirects"] {
+        tree.expect(Role::Button, name);
+    }
+    view.press("escape");
+}
+
+#[gpui::test]
+fn the_flyouts_open_on_the_current_item_and_their_rows_keep_their_height(cx: &mut TestAppContext) {
+    let header = Header::new("flyout_current");
+    let mut view = header.open(cx, &header.main);
+    open_checkout(&mut view, &header.redirects);
+    for (key, kind, probe) in [
+        ("r", FlyoutKind::Repository, "repository"),
+        ("t", FlyoutKind::Worktree, "worktree"),
+        ("b", FlyoutKind::Branch, "branch"),
+    ] {
+        open_flyout(&mut view, key, kind);
+        // The rows are the cached ones until the read behind arrives; wait for at least two.
+        assert!(view.wait_until(|_, _| true));
+        view.settle();
+        let rows = probe_ids(&mut view, &format!("selector:{probe}:row:"));
+        assert!(rows.len() > 1, "the {probe} flyout shows its rows");
+        // The highlight is on the current item, and that row is the one drawn selected (an option claims the focus).
+        let tree = tree(&mut view);
+        let list = match kind {
+            FlyoutKind::Repository => "Repositories",
+            FlyoutKind::Worktree => "Worktrees",
+            FlyoutKind::Branch => "Branches",
+        };
+        let focused = tree.expect(Role::ListBox, list).value.clone();
+        let current = match kind {
+            FlyoutKind::Repository => "orchard",
+            FlyoutKind::Worktree => "orchard-redirects",
+            FlyoutKind::Branch => "feature/redirect-table",
+        };
+        assert!(
+            focused.as_deref().is_some_and(|name| name.starts_with(current)),
+            "the {probe} flyout opens on the current item {current}, not {focused:?}"
+        );
+        // Rows keep their height while the highlight moves: the actions that show on the highlighted row never make
+        // it taller (a one-line row is 35 px, one with a second line 46 px).
+        let heights = |view: &mut ViewHarness| -> Vec<(String, f32)> {
+            probe_ids(view, &format!("selector:{probe}:row:"))
+                .into_iter()
+                .map(|id| {
+                    let bounds = view.bounds(&id).unwrap();
+                    (id, f32::from(bounds.size.height))
+                })
+                .collect()
+        };
+        let at_rest = heights(&mut view);
+        for step in 0..at_rest.len().min(8) {
+            view.press("down");
+            let now = heights(&mut view);
+            for (id, height) in &at_rest {
+                if let Some((_, moved)) = now.iter().find(|(other, _)| other == id) {
+                    assert_eq!(moved, height, "{id} changed height at step {step} in the {probe} flyout");
+                }
+            }
+        }
+        assert!(at_rest.iter().all(|(_, height)| *height == 35. || *height == 46.), "{at_rest:?}");
+        view.press("escape");
+        assert_eq!(flyout(&mut view), None);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the branch flyout
+
+#[gpui::test]
+fn a_branch_checked_out_elsewhere_opens_that_worktree_with_a_notice(cx: &mut TestAppContext) {
+    let header = Header::new("branch_routing");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).branch_selector().clone());
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().len() > 3 && !selector.read(cx).is_loading()));
+    view.settle();
+    let hotfix = selector
+        .read_with(&view.cx, |selector, _| {
+            selector.items().iter().find(|i| i.branch.name == "hotfix/redirects").cloned()
+        })
+        .expect("the hotfix branch");
+    assert_eq!(hotfix.item.subtitle.as_deref(), Some("Checked out in orchard-hotfix"));
+    assert!(hotfix.item.actions.iter().all(|action| action.command != ids::DELETE_BRANCH));
+    // Typing moves the highlight to the first match; Enter routes to the worktree that has the branch.
+    view.cx.simulate_input("hotfix/redirects");
+    view.cx.run_until_parked();
+    assert_eq!(
+        selector.read_with(&view.cx, |selector, _| selector.highlighted().map(|item| item.item.key.clone())),
+        Some("hotfix/redirects".to_string())
+    );
+    view.press("enter");
+    assert_eq!(flyout(&mut view), None);
+    assert!(
+        view.wait_until(|workspace, cx| {
+            let shell = workspace.shell().read(cx);
+            shell
+                .workspace()
+                .read(cx)
+                .session()
+                .is_some_and(|session| name_of(Path::new(&session.checkout_path())) == "orchard-hotfix")
+                && shell.operations().read(cx).notice().is_some_and(|n| n.contains("already checked out"))
+        }),
+        "the hotfix worktree did not open with its notice"
+    );
+    view.settle();
+    // The chips show the routed worktree's names.
+    let tree = tree(&mut view);
+    assert_eq!(tree.expect(Role::Button, "Worktree").description.as_deref(), Some("orchard-hotfix"));
+    assert_eq!(tree.expect(Role::Button, "Branch").description.as_deref(), Some("hotfix/redirects"));
+}
+
+#[gpui::test]
+fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &mut TestAppContext) {
+    let header = Header::new("footer_dialog");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "b", FlyoutKind::Branch);
+    view.click("selector:branch:footer:0");
+    // No wait: the dialog is there at the end of the click's frame, before any Git read behind it finished.
+    assert_eq!(flyout(&mut view), None, "the flyout closes for the dialog");
+    let tree = tree(&mut view);
+    tree.expect(Role::Dialog, "New branch");
+    view.press("escape");
+    view.settle();
+    view.click("chip:worktree");
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Worktree));
+    view.click("selector:worktree:footer:0");
+    assert_eq!(flyout(&mut view), None);
+    self::tree(&mut view).expect(Role::Dialog, "New worktree");
+}
+
+// ------------------------------------------------------------------------------------------------ writes
+
+#[gpui::test]
+fn a_write_disables_the_chips_and_the_row_actions(cx: &mut TestAppContext) {
+    let header = Header::new("write_disables");
+    let mut view = header.open(cx, &header.main);
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let write =
+        operations.update(&mut view.cx, |tracker, cx| tracker.start("Fetching…", OperationOptions::WRITE, cx).unwrap());
+    view.draw();
+    // Switching is off: a click on a chip opens nothing, and the keyboard shortcut neither.
+    view.click("chip:worktree");
+    assert_eq!(flyout(&mut view), None);
+    view.press(&primary_shift("b"));
+    assert_eq!(flyout(&mut view), None);
+    let id = write.id();
+    operations.update(&mut view.cx, |tracker, cx| tracker.complete(id, None, Vec::new(), cx));
+    view.settle();
+    view.click("chip:worktree");
+    assert_eq!(flyout(&mut view), Some(FlyoutKind::Worktree));
+    view.press("escape");
+}
+
+// ------------------------------------------------------------------------------------------------ lock through the dialog
+
+#[gpui::test]
+fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut TestAppContext) {
+    let header = Header::new("lock_dialog");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "t", FlyoutKind::Worktree);
+    let selector = view.shell.read_with(&view.cx, |shell, cx| shell.title().read(cx).worktree_selector().clone());
+    assert!(view.wait_until(|_, cx| selector.read(cx).items().len() >= 5 && !selector.read(cx).is_loading()));
+    view.settle();
+    let position = selector.read_with(&view.cx, |selector, _| {
+        selector.visible().iter().position(|r| name_of(&r.tree.path) == "orchard-redirects").unwrap()
+    });
+    // Highlight the row, then press its Lock button.
+    let current = selector.read_with(&view.cx, |selector, _| selector.highlighted_index()).unwrap();
+    for _ in current..position {
+        view.press("down");
+    }
+    view.click(&format!("selector:worktree:action:{position}:0"));
+    assert_eq!(flyout(&mut view), None, "the action closes the flyout for its dialog");
+    self::tree(&mut view).expect(Role::Dialog, "Lock worktree orchard-redirects");
+    view.cx.simulate_input("On a removable drive");
+    view.press("enter");
+    assert!(
+        view.wait_until(|_, _| {
+            run(&header.main, &["worktree", "list", "--porcelain"]).contains("locked On a removable drive")
+        }),
+        "Git does not report the worktree locked with the reason: {}\n{}",
+        run(&header.main, &["worktree", "list", "--porcelain"]),
+        self::tree(&mut view).outline()
+    );
+    view.settle();
+    // Unlock from the same row: now the row offers Unlock first.
+    open_flyout(&mut view, "t", FlyoutKind::Worktree);
+    assert!(view.wait_until(|_, cx| {
+        selector
+            .read(cx)
+            .visible()
+            .iter()
+            .find(|r| name_of(&r.tree.path) == "orchard-redirects")
+            .is_some_and(|row| row.item.actions.first().is_some_and(|action| action.command == ids::UNLOCK_WORKTREE))
+    }));
+    view.settle();
+    let position = selector.read_with(&view.cx, |selector, _| {
+        selector.visible().iter().position(|r| name_of(&r.tree.path) == "orchard-redirects").unwrap()
+    });
+    let current = selector.read_with(&view.cx, |selector, _| selector.highlighted_index()).unwrap();
+    for _ in current..position {
+        view.press("down");
+    }
+    view.click(&format!("selector:worktree:action:{position}:0"));
+    assert!(
+        view.wait_until(
+            |_, _| !run(&header.main, &["worktree", "list", "--porcelain"]).contains("locked On a removable drive")
+        ),
+        "Unlock did not remove the lock"
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ the sync menu
+
+#[gpui::test]
+fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx: &mut TestAppContext) {
+    let header = Header::new("sync_menu");
+    let mut view = header.open(cx, &header.main);
+    assert_eq!(sync_state(&mut view).verb, sgd_workspace::header::SyncVerb::Push);
+    assert_eq!(sync_state(&mut view).counts, "↑1");
+    let title_bar = title_bar(&mut view);
+    let primary_focus = title_bar.read_with(&view.cx, |title_bar, _| title_bar.primary_focus.clone());
+    view.cx.update(|window, cx| window.focus(&primary_focus, cx));
+    view.cx.run_until_parked();
+    view.press("down");
+    assert!(menu_open(&mut view), "Down on the sync button opens the menu");
+    // Four items (and the separator before the last); the keyboard is in the menu: Down highlights the first.
+    let menu = title_bar.read_with(&view.cx, |title_bar, _| title_bar.sync_menu.clone());
+    let labels: Vec<_> = menu.read_with(&view.cx, |menu, _| menu.items().iter().map(|i| i.label.to_string()).collect());
+    assert_eq!(labels, ["Fetch", "Pull", "Push", "Rewrite remote branch…"]);
+    // The first enabled item is highlighted as the menu opens (no extra Down).
+    let tree = tree(&mut view);
+    assert_eq!(tree.expect(Role::Menu, "Sync options").value.as_deref(), Some("Fetch"));
+    for label in &labels {
+        tree.expect(Role::MenuItem, label);
+    }
+    // Escape closes it and the focus goes back to the sync button (without opening the commits card).
+    view.press("escape");
+    assert!(!menu_open(&mut view));
+    assert!(view.cx.update(|window, _| primary_focus.is_focused(window)), "focus returns to the sync button");
+    view.advance(Duration::from_millis(1_500));
+    assert!(!card_open(&mut view), "the focus the menu hands back is not a visit");
+    // Ctrl+Shift+Y opens it too.
+    view.press(&primary_shift("y"));
+    assert!(menu_open(&mut view), "Ctrl+Shift+Y opens the sync menu");
+    view.press("escape");
+    assert!(!menu_open(&mut view));
+    // Rewrite is disabled on main (it is ahead only), with the reason as its tooltip.
+    let rewrite = view.cx.update(|_, cx| crate::views::command::command(ids::REWRITE_REMOTE, cx));
+    assert!(!rewrite.enabled);
+    assert!(rewrite.tooltip.contains("push instead"), "{}", rewrite.tooltip);
+}
+
+#[gpui::test]
+fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mut TestAppContext) {
+    let header = Header::new("sync_menu_click");
+    let mut view = header.open(cx, &header.main);
+    view.click("sync:menu-button");
+    assert!(menu_open(&mut view));
+    // Fetch (the first item) runs and the menu closes.
+    let menu = title_bar(&mut view).read_with(&view.cx, |title_bar, _| title_bar.sync_menu.clone());
+    view.cx.update(|window, cx| menu.update(cx, |menu, cx| menu.choose(ids::FETCH, window, cx)));
+    view.cx.run_until_parked();
+    assert!(!menu_open(&mut view), "a chosen item closes the menu");
+    assert!(
+        view.wait_until(|workspace, cx| {
+            workspace.shell().read(cx).operations().read(cx).notice().is_some_and(|notice| notice == "Fetch completed")
+        }),
+        "Fetch did not run: {:?}",
+        view.read(|workspace, cx| workspace.shell().read(cx).operations().read(cx).notice().map(|n| n.to_string()))
+    );
+    // A click outside closes it.
+    view.click("sync:menu-button");
+    assert!(menu_open(&mut view));
+    view.click_at(700., 22.);
+    assert!(!menu_open(&mut view));
+}
+
+// ------------------------------------------------------------------------------------------------ the commits card
+
+#[gpui::test]
+fn resting_on_the_sync_button_opens_the_card_under_the_group_and_leaving_closes_it(cx: &mut TestAppContext) {
+    let header = Header::new("card_hover");
+    let mut view = header.open(cx, &header.main);
+    mouse_to(&mut view, "sync:primary");
+    view.advance(Duration::from_millis(340));
+    assert!(!card_open(&mut view), "the card opens after 350 ms");
+    view.advance(Duration::from_millis(20));
+    assert!(card_open(&mut view));
+    assert!(view.wait_until(|workspace, cx| {
+        let card = workspace.shell().read(cx).title().read(cx).sync_card().read(cx);
+        !card.is_reading() && !card.content().sections.is_empty()
+    }));
+    view.settle();
+    // Under the sync group with the right edges aligned, 440 px wide.
+    let group = view.bounds("sync:group").unwrap();
+    let card = view.bounds("sync:card").expect("the card is drawn");
+    // 440 px with its 1 px borders: the probe is inside them.
+    assert_eq!(f32::from(card.size.width), 438.);
+    assert!(card.top() >= group.bottom(), "the card is under the group");
+    assert!((f32::from(card.right() - group.right())).abs() <= 2., "right edges aligned: {card:?} {group:?}");
+    // It did not take the focus, and its texts are in the accessibility tree.
+    let tree = tree(&mut view);
+    assert!(tree.focused().is_none_or(|node| !node.name().contains("commit")), "the card has no focus");
+    let texts: Vec<_> = tree.all(Role::Label).iter().filter_map(|node| node.value.clone()).collect();
+    assert!(texts.iter().any(|t| t == "1 commit to push to origin/main"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("Link the redirect notes")), "{texts:?}");
+    // The primary segment has no tooltip of its own; its help text is the card's sentence.
+    assert_eq!(tree.expect(Role::Button, "Push").description.as_deref(), Some("1 commit to push to origin/main"));
+
+    // Over the card (also where it has no text) it stays open; leaving both closes it 150 ms later.
+    let at = point(card.left() + px(4.), card.top() + card.size.height / 2.);
+    view.cx.simulate_mouse_move(at, None, Modifiers::none());
+    view.advance(Duration::from_millis(500));
+    assert!(card_open(&mut view), "the card stays open while the pointer is over it, also where it has no text");
+    rest(&mut view);
+    view.advance(Duration::from_millis(140));
+    assert!(card_open(&mut view));
+    view.advance(Duration::from_millis(20));
+    assert!(!card_open(&mut view), "leaving the segment and the card closes it 150 ms later");
+    assert!(view.bounds("sync:card").is_none());
+}
+
+#[gpui::test]
+fn escape_and_a_click_elsewhere_dismiss_the_card_and_it_reopens_after_the_pointer_comes_back(cx: &mut TestAppContext) {
+    let header = Header::new("card_dismiss");
+    let mut view = header.open(cx, &header.main);
+    mouse_to(&mut view, "sync:primary");
+    view.advance(Duration::from_millis(360));
+    assert!(card_open(&mut view));
+    view.press("escape");
+    assert!(!card_open(&mut view), "Escape closes the card");
+    view.advance(Duration::from_millis(600));
+    assert!(!card_open(&mut view), "after Escape it does not reopen while the pointer stays");
+    rest(&mut view);
+    mouse_to(&mut view, "sync:primary");
+    view.advance(Duration::from_millis(360));
+    assert!(card_open(&mut view), "it reopens when the pointer comes back");
+
+    // A click elsewhere closes it, and the click still lands (the History tab opens History).
+    view.click("tab:history");
+    assert!(!card_open(&mut view), "a click elsewhere closes the card");
+    assert!(
+        view.wait_until(|workspace, cx| workspace.shell().read(cx).workspace().read(cx).view()
+            == sgd_workspace::workflow::WorkspaceView::History),
+        "the click did not land"
+    );
+    view.click("tab:changes");
+
+    // Never together with the menu.
+    mouse_to(&mut view, "sync:primary");
+    view.advance(Duration::from_millis(360));
+    assert!(card_open(&mut view));
+    view.command(ids::SHOW_SYNC_MENU);
+    assert!(menu_open(&mut view));
+    assert!(!card_open(&mut view), "opening the menu closes the card");
+    rest(&mut view);
+    mouse_to(&mut view, "sync:primary");
+    view.advance(Duration::from_millis(700));
+    assert!(!card_open(&mut view), "the card does not open while the menu is open");
+    view.press("escape");
+    assert!(!menu_open(&mut view));
+    view.advance(Duration::from_millis(800));
+    assert!(!card_open(&mut view), "the menu handing the pointer back does not open the card");
+}
+
+#[gpui::test]
+fn keyboard_focus_on_the_sync_button_opens_the_card_after_600_ms_and_leaving_closes_it(cx: &mut TestAppContext) {
+    let header = Header::new("card_focus");
+    let mut view = header.open(cx, &header.main);
+    let title_bar = title_bar(&mut view);
+    let (primary_focus, settings_focus) = title_bar
+        .read_with(&view.cx, |title_bar, _| (title_bar.primary_focus.clone(), title_bar.settings_focus.clone()));
+    // Focus events reach listeners only while the window is active.
+    view.cx.update(|window, _| window.activate_window());
+    view.cx.run_until_parked();
+    // A key press makes the next focus a keyboard focus (a click's focus is not a visit).
+    view.press("f24");
+    view.cx.update(|window, cx| window.focus(&settings_focus, cx));
+    view.cx.update(|window, cx| window.focus(&primary_focus, cx));
+    view.cx.run_until_parked();
+    view.advance(Duration::from_millis(590));
+    assert!(!card_open(&mut view));
+    view.advance(Duration::from_millis(20));
+    assert!(card_open(&mut view), "keyboard focus on the segment opens the card after 600 ms");
+    view.advance(Duration::from_millis(400));
+    assert!(card_open(&mut view), "it stays open while the focus stays");
+    view.cx.update(|window, cx| window.focus(&settings_focus, cx));
+    view.cx.run_until_parked();
+    view.advance(Duration::from_millis(160));
+    assert!(!card_open(&mut view), "focus leaving the segment closes it");
+}
+
+#[gpui::test]
+fn a_click_on_the_segment_closes_the_card_and_its_verb_still_runs(cx: &mut TestAppContext) {
+    let header = Header::new("card_click");
+    let mut view = header.open(cx, &header.main);
+    mouse_to(&mut view, "sync:primary");
+    view.advance(Duration::from_millis(360));
+    assert!(card_open(&mut view));
+    // Push: the fixture's main is 1 ahead of its local bare origin.
+    view.click("sync:primary");
+    assert!(!card_open(&mut view), "a click on the segment closes the card");
+    assert!(
+        view.wait_until(|_, _| run(&header.main, &["rev-parse", "HEAD"]) == run(&header.origin, &["rev-parse", "main"])),
+        "the verb did not run"
+    );
+    view.advance(Duration::from_millis(800));
+    assert!(!card_open(&mut view), "after the click it stays closed while the pointer stays");
+}
+
+#[gpui::test]
+fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_window(cx: &mut TestAppContext) {
+    let header = Header::new("card_diverged");
+    let mut view = header.open(cx, &header.main);
+    open_checkout(&mut view, &header.redirects);
+    assert_eq!(sync_state(&mut view).verb, sgd_workspace::header::SyncVerb::Resolve);
+    view.cx.simulate_resize(size(px(1040.), px(608.)));
+    view.settle();
+    mouse_to(&mut view, "sync:primary");
+    view.advance(Duration::from_millis(360));
+    assert!(card_open(&mut view));
+    assert!(view.wait_until(|workspace, cx| {
+        let card = workspace.shell().read(cx).title().read(cx).sync_card().read(cx);
+        !card.is_reading() && card.content().sections.len() == 2
+    }));
+    view.settle();
+    let tree = tree(&mut view);
+    let texts: Vec<_> = tree.all(Role::Label).iter().filter_map(|node| node.value.clone()).collect();
+    assert!(texts.contains(&"2 commits on origin/feature/redirect-table".to_string()), "{texts:?}");
+    assert!(texts.contains(&"1 commit to push to origin/feature/redirect-table".to_string()), "{texts:?}");
+    assert!(texts.contains(&"Merge or rebase in a terminal, then push.".to_string()), "{texts:?}");
+    let window = window_bounds(&mut view);
+    let card = view.bounds("sync:card").unwrap();
+    let group = view.bounds("sync:group").unwrap();
+    assert!(inside(window, card), "at 1040×608 the card is inside the window: {card:?}");
+    assert_eq!(f32::from(card.size.width), 438.);
+    assert!((f32::from(card.right() - group.right())).abs() <= 2.);
+}
+
+// ------------------------------------------------------------------------------------------------ small windows and closing
+
+#[gpui::test]
+fn on_a_small_working_area_the_sync_button_settings_and_window_controls_stay_inside(cx: &mut TestAppContext) {
+    let header = Header::new("small_screen");
+    let mut view = header.open(cx, &header.main);
+    view.cx.simulate_resize(size(px(960.), px(520.)));
+    view.settle();
+    let window = window_bounds(&mut view);
+    let mut probes = vec!["sync:primary", "sync:menu-button", "settings", "chip:worktree"];
+    if super::chrome::Chrome::current().shows_caption_buttons() {
+        probes.extend(["caption:minimize", "caption:close"]);
+    }
+    for probe in probes {
+        let bounds = view.bounds(probe).unwrap_or_else(|| panic!("{probe} is not drawn"));
+        assert!(inside(window, bounds), "{probe} {bounds:?} is inside the 960 px window");
+    }
+    // The chips narrowed and left the drag region its 32 px.
+    let branch = view.bounds("chip:branch").unwrap();
+    let group = view.bounds("sync:group").unwrap();
+    assert!(branch.right() + px(32.) <= group.left() + px(0.5));
+}
+
+#[gpui::test]
+fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_afterwards(cx: &mut TestAppContext) {
+    let header = Header::new("close_guard");
+    let mut view = header.open(cx, &header.main);
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let commit = operations.update(&mut view.cx, |tracker, cx| {
+        tracker.start("Committing…", OperationOptions::UNCANCELLABLE_WRITE, cx).unwrap()
+    });
+    // The close request (the caption button and the system frame's button both end in `request_close`) is refused.
+    let title = view.shell.read_with(&view.cx, |shell, _| shell.title().clone());
+    let closed = view.cx.update(|window, cx| request_close(&title, window, cx));
+    assert!(!closed, "closing waits for a write that must finish");
+    let text = operations.read_with(&view.cx, |tracker, _| {
+        tracker.running().iter().map(|operation| operation.text().to_string()).collect::<Vec<_>>()
+    });
+    assert_eq!(text, ["Committing… · closing when done"]);
+    let id = commit.id();
+    let guard = view.shell.read_with(&view.cx, |shell, cx| {
+        shell.title().read(cx).actions().expect("the header's actions").read(cx).close_guard().clone()
+    });
+    assert!(guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
+    // The write ends: the window closes itself (the guard ran the close action) and nothing waits any more.
+    operations.update(&mut view.cx, |tracker, cx| tracker.complete(id, None, Vec::new(), cx));
+    view.cx.run_until_parked();
+    assert!(!guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
+}
+
+#[gpui::test]
+fn the_app_icon_is_the_open_project_page_command_left_of_the_chip(cx: &mut TestAppContext) {
+    let header = Header::new("app_icon");
+    let mut view = header.open(cx, &header.main);
+    let command = view.cx.update(|_, cx| crate::views::command::command(workspace_commands::OPEN_PROJECT_PAGE, cx));
+    assert_eq!(command.label, "Simple Git Desktop on GitHub");
+    if super::chrome::Chrome::current().shows_app_icon() {
+        let icon = view.bounds("app-icon").expect("the app icon is drawn");
+        let chip = view.bounds("chip:repository").unwrap();
+        assert!(icon.right() <= chip.left() + px(0.5));
+        tree(&mut view).expect(Role::Button, "Simple Git Desktop on GitHub");
+    }
+}

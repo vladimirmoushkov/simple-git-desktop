@@ -203,7 +203,7 @@ impl Workspace {
         cx.set_global(SidebarLayout(sidebar.clone()));
         let splitter = cx.new(|cx| Splitter::new(sidebar.clone(), cx));
         let welcome = cx.new(|cx| WelcomeView::new(shell.clone(), cx));
-        let title_bar = cx.new(|_| TitleBar::new(controller.clone(), title.clone(), focus.clone()));
+        let title_bar = cx.new(|cx| TitleBar::new(controller.clone(), title.clone(), focus.clone(), window, cx));
         let operations = shell.read(cx).operations().clone();
         let status_bar = cx.new(|cx| StatusBar::new(status, operations, cx));
         let changes_tab = cx
@@ -352,13 +352,13 @@ impl Workspace {
                 this.update(cx, |workspace, cx| f(workspace, window, cx)).ok();
             })
         };
+        // The selectors' commands update the title bar only, never the window: a shortcut runs them while the window
+        // is being updated (its key handler), where updating it again would panic.
+        let title_bar = self.title_bar.clone();
         let flyout = |kind: FlyoutKind| {
-            let this = this.clone();
+            let title_bar = title_bar.clone();
             CommandHandler::new(move |window, cx| {
-                this.update(cx, |workspace, cx| {
-                    workspace.title_bar.update(cx, |title_bar, cx| title_bar.toggle_flyout(kind, window, cx))
-                })
-                .ok();
+                title_bar.update(cx, |title_bar, cx| title_bar.toggle_flyout(kind, window, cx));
             })
         };
         let handlers = [
@@ -376,10 +376,12 @@ impl Workspace {
             (repository_commands::SHOW_REPOSITORIES, flyout(FlyoutKind::Repository)),
             (repository_commands::SHOW_WORKTREES, flyout(FlyoutKind::Worktree)),
             (repository_commands::SHOW_BRANCHES, flyout(FlyoutKind::Branch)),
-            (
-                repository_commands::SHOW_SYNC_MENU,
-                view(|this, _, cx| this.title_bar.update(cx, |title_bar, cx| title_bar.toggle_sync_menu(cx))),
-            ),
+            (repository_commands::SHOW_SYNC_MENU, {
+                let title_bar = title_bar.clone();
+                CommandHandler::new(move |window, cx| {
+                    title_bar.update(cx, |title_bar, cx| title_bar.open_sync_menu(window, cx));
+                })
+            }),
         ];
         self.commands.update(cx, |commands, cx| {
             for (id, handler) in handlers {
@@ -543,6 +545,15 @@ impl Workspace {
             return;
         }
         if dialog.is_some() {
+            return;
+        }
+        // Escape dismisses the sync button's commits card (it is not on the focus path).
+        let title_bar = this.read(cx).title_bar.clone();
+        if event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.modified()
+            && title_bar.update(cx, |title_bar, cx| title_bar.dismiss_card(cx))
+        {
+            cx.stop_propagation();
             return;
         }
         // Esc, Backspace, Alt+Left and Enter in the stash pane and the Submodules list (agent C).
@@ -874,7 +885,11 @@ impl Render for Workspace {
             .child(div().flex_none().w_full().child(self.cherry_pick_banner.clone()))
             // Level 3: sidebar, seam, comparison.
             .child(self.render_body(tab, &palette, cx))
-            .child(crate::views::title_bar::app_icon(&palette))
+            .children(crate::views::title_bar::app_icon(&palette, cx))
+            .children(crate::views::title_bar::chrome::resize_edges(
+                crate::views::title_bar::chrome::Chrome::current(),
+                window,
+            ))
             .child(self.dialog_host.clone())
             .child(self.frame_marker(cx))
     }

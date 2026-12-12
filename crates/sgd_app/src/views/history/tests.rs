@@ -426,3 +426,45 @@ fn the_menu_highlights_its_first_item_and_keys_move_and_choose(cx: &mut TestAppC
     view.press("escape");
     assert!(menu_labels(&mut view).is_empty());
 }
+
+// C#: the picker is as wide as its chosen item (auto width), so "not checked out here" keeps the rest of the row.
+// (The test window's fallback font is wider than Inter, so the widths are compared with the measured name.)
+#[gpui::test]
+fn the_branch_chip_hugs_its_content_and_the_note_beside_it_is_whole(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_chip");
+    let dir = fixture(&sandbox);
+    let long = "feature/a-really-long-branch-name-for-the-sensor-retry-rewrite-2026";
+    common::run(&dir, &["branch", long, "HEAD~6"]);
+    let mut view = open_history(cx, &dir);
+    let history = history(&mut view);
+    for (name, whole_note) in [("feature/heat-wave", true), (long, false)] {
+        assert!(common::pump(&mut view.cx, {
+            let history = history.clone();
+            move |cx| history.read_with(cx, |history, _| history.branches().iter().any(|branch| branch.name == name))
+        }));
+        history.update(&mut view.cx, |history, cx| {
+            let branch = history.branches().iter().find(|branch| branch.name == name).cloned().unwrap();
+            history.select_branch(&branch, cx);
+        });
+        assert!(common::pump(&mut view.cx, {
+            let history = history.clone();
+            move |cx| history.read_with(cx, |history, _| history.is_other_branch())
+        }));
+        wait_history_idle(&mut view);
+        view.settle();
+        let chip = view.bounds("history:branch-picker").expect("the chip is drawn");
+        let note = view.bounds("history:other-branch-note").expect("the note is drawn");
+        let name_px = view.cx.update(|window, _| {
+            crate::views::title_bar::layout::text_width(window, name, 13., gpui::FontWeight::NORMAL)
+        });
+        assert!(chip.size.width.as_f32() <= 230.5, "{name}: {chip:?}");
+        if whole_note {
+            // The chip is the name and what its padding, icon and chevron need (about 70 px), nothing more.
+            assert!(chip.size.width.as_f32() <= name_px + 75., "{name}: {chip:?} for a name {name_px} wide");
+            // The note starts 8 px after the chip: no room is held back for the hidden "checked out here" caption.
+            assert!((note.origin.x.as_f32() - chip.right().as_f32() - 8.).abs() <= 0.5, "{note:?} {chip:?}");
+        } else {
+            assert!(chip.size.width.as_f32() >= 229.5, "{name}: a long name takes the whole 230: {chip:?}");
+        }
+    }
+}

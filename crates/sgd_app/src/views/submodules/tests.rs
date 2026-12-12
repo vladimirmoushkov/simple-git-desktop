@@ -318,6 +318,38 @@ fn focused(view: &mut ViewHarness) -> Option<(String, String)> {
     tree.focused().map(|node| (node.role.clone(), node.name().to_string()))
 }
 
+// C#: the Submodules row is a `Button`; `Sidebar.OnSubmodulesPageChanged` puts focus on the list when it opens and
+// back on the row when it closes.
+#[gpui::test]
+fn the_submodules_row_is_a_tab_stop_that_enter_presses_and_focus_follows_the_list(cx: &mut TestAppContext) {
+    let (_fixture, mut view, list) = open(cx, "sm_row_keys");
+    let mut reached = false;
+    for _ in 0..8 {
+        view.press("tab");
+        if focused(&mut view).is_some_and(|(_, name)| name.starts_with("Submodules, 4")) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches the Submodules row: {:?}", focused(&mut view));
+    view.press("enter");
+    assert!(view.wait_until(|_, cx| list.read(cx).is_open()), "Enter opened the list");
+    view.settle();
+    let name = focused(&mut view).map(|(_, name)| name).unwrap_or_default();
+    assert!(name.contains("libs/api") || name.contains("api"), "the highlighted submodule is focused: {name}");
+    view.press("down");
+    let moved = focused(&mut view).map(|(_, name)| name).unwrap_or_default();
+    assert_ne!(moved, name, "Down moves the active descendant");
+    view.press("escape");
+    assert!(view.wait_until(|_, cx| !list.read(cx).is_open()), "Esc closed the list");
+    view.settle();
+    assert!(
+        focused(&mut view).is_some_and(|(_, name)| name.starts_with("Submodules, 4")),
+        "focus returned to the row: {:?}",
+        focused(&mut view)
+    );
+}
+
 // C#: `MovePaneFocus` takes `SubmoduleDetail.FocusTarget` (its first action, the primary one first) in the comparison's place.
 #[gpui::test]
 fn f6_reaches_a_submodules_detail_on_its_primary_action(cx: &mut TestAppContext) {

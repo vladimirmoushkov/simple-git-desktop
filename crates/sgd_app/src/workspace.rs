@@ -24,10 +24,12 @@ use sgd_workspace::commands::{
 };
 use sgd_workspace::shell::{ShellViewModel, TitleBarViewModel};
 use sgd_workspace::workflow::{
-    ChangeSection, ChangesWorkflow, HistoryEvent, HistoryWorkflow, WorkspaceController, WorkspaceEvent, WorkspaceView,
+    ChangeSection, ChangesWorkflow, HistoryEvent, HistoryWorkflow, StashPage, WorkspaceController, WorkspaceEvent,
+    WorkspaceView,
 };
 
 use crate::comparison::ComparisonPane;
+use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::access_keys::AccessKeys;
 use crate::dialogs::DialogHost;
 use crate::kit::UiBounds;
@@ -799,6 +801,19 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------------------------
     // Layout
 
+    /// What the sidebar's focus holder is called while the keyboard is in its lists (C#: the focused list's name).
+    fn sidebar_name(&self, tab: Tab, cx: &App) -> &'static str {
+        match tab {
+            Tab::History => "Commits",
+            Tab::Changes => match self.controller.read(cx).stashes().read(cx).page() {
+                StashPage::List => "Stashes",
+                StashPage::Detail => "Files in this stash",
+                StashPage::None if self.controller.read(cx).submodule_list().read(cx).is_open() => "Submodules",
+                StashPage::None => "Changes",
+            },
+        }
+    }
+
     /// The body under the chrome: the sidebar (tab strip over the shown tab), the seam with its splitter, the comparison
     /// column; or the welcome view over all of it while nothing is open.
     fn render_body(&self, tab: Tab, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -822,6 +837,7 @@ impl Workspace {
             Tab::History => area(&self.history_tab, HistoryTab::area_style()).into_any_element(),
         };
         let width = self.sidebar.read(cx).width();
+        let sidebar_name = self.sidebar_name(tab, cx);
         div()
             .relative()
             .flex_1()
@@ -837,6 +853,9 @@ impl Workspace {
             .child(
                 div()
                     .id("sidebar")
+                    // The element that holds the lists' focus needs a role, or the selected row's active descendant
+                    // (the list's own convention, `aria_active_descendant`) has no focused ancestor to replace.
+                    .a11y(A11y::group(sidebar_name))
                     .track_focus(&self.focus)
                     .w(px(width))
                     .flex_none()

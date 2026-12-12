@@ -272,6 +272,12 @@ A view's own keys are GPUI actions bound in its key context with a `bind_keys` c
 `title_bar::selector`; the window's own are in `workspace::bind_keys`).
 The stash pane and the Submodules list have no focus handle of their own: their Esc, Backspace, Alt+Left and Enter go through
 `Workspace::on_key_down` to `ChangesTab::handle_key`, and Up and Down through `ChangesTab::move_selection`.
+The stash row and the Submodules row are buttons (C#): each has a focus handle (a tab stop, a ring for keyboard focus) and
+Enter or Space press it (`sidebar_row`, the `SgButton` context). `ChangesTab::follow_pane_focus` moves the keyboard with the
+pane, as `Sidebar.OnStashPageChanged` and `OnSubmodulesPageChanged` do: an opened pane takes it in the lists (the sidebar's
+handle), a pane closed with Back (a Submodules list: any way) returns it to its row. The sidebar's handle is an accessible
+group named for what it holds ("Changes", "Commits", "Stashes"), and the selected row of the shown list claims the active
+descendant, so a screen reader reads that row.
 
 ### Test harness
 

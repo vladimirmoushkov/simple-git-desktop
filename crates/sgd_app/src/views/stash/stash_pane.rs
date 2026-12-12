@@ -428,6 +428,8 @@ fn stash_item_row(
         );
     list_row(("stash-item", ix), format!("stash:{ix}"), 46., 6., selected, &palette, content)
         .a11y(A11y::option(item.accessible_name(), ix, count, selected).help(item.absolute_date.clone()))
+        // The sidebar's handle keeps the focus: the highlighted stash is the list's active descendant.
+        .when(selected, |d| d.aria_active_descendant())
         .tooltip(tip(item.tooltip.clone()))
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open(ix, cx)))
 }
@@ -463,6 +465,7 @@ fn stash_file_row(
         div().flex().flex_1().min_w(px(0.)).items_center().child(name).child(letter),
     )
     .a11y(A11y::option(file.accessible_name(), ix, count, selected))
+    .when(selected, |d| d.aria_active_descendant())
     .tooltip(tip(file.tooltip.clone()))
     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(ix, cx)))
     // The menu opens on release, like a platform's: a press moves focus to the window's root, which would take it

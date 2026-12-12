@@ -234,6 +234,7 @@ impl Render for Dropdown {
                 (item.label.clone(), item.detail.clone(), item.icon)
             })
             .unwrap_or_else(|| (self.placeholder.clone(), None, None));
+        let label_detail_none = label_detail.is_none();
         let (bg, border, fg) = if !enabled {
             (palette.panel_alt_bg, palette.line, palette.text_disabled)
         } else if focused || self.open {
@@ -368,7 +369,8 @@ impl Render for Dropdown {
                             .text_color(palette.text_muted)
                             .child(detail)
                     }))
-                    .child(div().flex_1())
+                    // The detail takes the spare room itself; without one a spacer keeps the chevron at the right.
+                    .when(label_detail_none, |d| d.child(div().flex_1()))
                     .child(icon(
                         ic::CHEVRON_DOWN,
                         12.,

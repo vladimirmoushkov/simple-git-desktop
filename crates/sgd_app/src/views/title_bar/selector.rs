@@ -98,6 +98,9 @@ pub struct SelectorPanel<T: FlyoutRow> {
     focus: FocusHandle,
     /// The key of the row the list last scrolled to.
     revealed: Option<String>,
+    /// The row under the pointer: its action buttons show, and only then are they in the accessibility tree (C#: the
+    /// row-actions button is `IsVisible` on hover and highlight only).
+    hovered: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -151,6 +154,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             scroll: ScrollHandle::new(),
             focus,
             revealed: None,
+            hovered: None,
             _subscriptions: subscriptions,
         };
         this.reveal_highlight(cx);
@@ -223,7 +227,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         highlighted: bool,
         registry: Option<&Entity<CommandRegistry>>,
         palette: &Palette,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let data = base(item);
         let palette = *palette;
@@ -231,8 +235,12 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         let model = self.model.clone();
         let chosen = item.clone();
         let muted_title = !data.is_enabled;
-        let actions: Vec<AnyElement> =
-            registry.map(|registry| self.row_actions(position, item, registry, &palette, cx)).unwrap_or_default();
+        // The buttons are laid out (so the row keeps its height and width) but known to a screen reader only while the
+        // row is highlighted or hovered.
+        let announced = highlighted || self.hovered == Some(position);
+        let actions: Vec<AnyElement> = registry
+            .map(|registry| self.row_actions(position, item, registry, announced, &palette, cx))
+            .unwrap_or_default();
         let has_actions = !actions.is_empty();
         let tooltip = data.tooltip.clone();
         let row = div()
@@ -256,6 +264,19 @@ impl<T: FlyoutRow> SelectorPanel<T> {
             .when(!highlighted, |d| d.hover(move |s| s.bg(palette.row_hover)))
             .when_some(tooltip, |d, text| d.tooltip(tip(text)))
             .on_click(move |_, _, cx| SelectorViewModel::accept(&model, Some(chosen.clone()), cx))
+            .on_hover(cx.listener(move |this, hover: &bool, _, cx| {
+                let now = if *hover {
+                    Some(position)
+                } else if this.hovered == Some(position) {
+                    None
+                } else {
+                    this.hovered
+                };
+                if now != this.hovered {
+                    this.hovered = now;
+                    cx.notify();
+                }
+            }))
             .when(highlighted, |d| {
                 d.child(
                     div()
@@ -334,6 +355,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
         position: usize,
         item: &Arc<T>,
         registry: &Entity<CommandRegistry>,
+        announced: bool,
         palette: &Palette,
         cx: &App,
     ) -> Vec<AnyElement> {
@@ -370,7 +392,7 @@ impl<T: FlyoutRow> SelectorPanel<T> {
                     4.,
                 )
                 .occlude()
-                .a11y(A11y::button(name).disabled(!enabled))
+                .when(announced, |d| d.a11y(A11y::button(name).disabled(!enabled)))
                 .tooltip(tip(tooltip))
                 .child(probe(format!("selector:{}:action:{position}:{n}", self.kind)))
                 .on_click(move |_, _, cx| {

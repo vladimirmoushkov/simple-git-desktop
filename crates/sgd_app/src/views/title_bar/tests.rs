@@ -435,6 +435,25 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
     for name in ["Lock orchard-redirects", "Move orchard-redirects", "Delete orchard-redirects"] {
         tree.expect(Role::Button, name);
     }
+    // C#: a row's action buttons are visible (so in the tree) only while the row is highlighted or hovered: the other
+    // rows' buttons are laid out but not announced; the pointer on a row announces its buttons.
+    let announced = |tree: &crate::controls::a11y::testing::A11yTree| -> Vec<String> {
+        tree.all(Role::Button)
+            .into_iter()
+            .map(|node| node.name().to_string())
+            .filter(|name| ["Lock ", "Unlock ", "Move ", "Delete "].iter().any(|prefix| name.starts_with(prefix)))
+            .collect()
+    };
+    assert_eq!(announced(&tree).len(), 3, "only the highlighted row's actions are announced: {:?}", announced(&tree));
+    let hotfix = rows.iter().position(|r| name_of(&r.tree.path) == name_of(&header.hotfix)).unwrap();
+    mouse_to(&mut view, &format!("selector:worktree:row:{hotfix}"));
+    view.draw();
+    let hovered = self::tree(&mut view);
+    hovered.expect(Role::Button, &format!("Unlock {}", name_of(&header.hotfix)));
+    assert_eq!(announced(&hovered).len(), 4, "the hovered row's button joins them: {:?}", announced(&hovered));
+    rest(&mut view);
+    view.draw();
+    assert_eq!(announced(&self::tree(&mut view)).len(), 3, "and leaves with the pointer");
     view.press("escape");
 }
 

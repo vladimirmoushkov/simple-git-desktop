@@ -176,3 +176,31 @@ fn abort_asks_first_and_returns_the_branch_to_where_it_was(cx: &mut TestAppConte
     assert_eq!(run(&checkout, &["rev-parse", "HEAD"]).trim(), tip);
     assert!(run(&checkout, &["status", "--porcelain"]).trim().is_empty());
 }
+
+// DESIGN: "the status row then shows the path, not Continue in Terminal"; the conflicted row and the comparison's header
+// carry their Conflict tags. C#: `StatusViewModel.IdleText` and the `tag conflict` row.
+#[gpui::test]
+fn the_status_row_shows_the_path_and_the_conflict_tags_show_while_the_banner_owns_the_state(cx: &mut TestAppContext) {
+    let (_sandbox, checkout, _tip) = stopped("cp_status_view");
+    let (mut view, banner) = open(cx, &checkout);
+    assert!(banner.read_with(&view.cx, |banner, _| banner.is_visible()));
+
+    let status = view.read(|workspace, cx| workspace.shell().read(cx).status().read(cx).idle_text().to_string());
+    assert!(!status.contains("Continue in Terminal"), "{status:?}");
+    assert!(status.ends_with("found"), "the status row says {status:?}");
+
+    // The conflicted row has its tag, and the comparison's header names the unmerged state, at both window sizes.
+    assert!(view.wait_until(|workspace, cx| workspace.shell().read(cx).changes(cx).read(cx).unstaged().len() == 1));
+    view.settle();
+    assert!(view.bounds("conflict-tag:0").is_some(), "the conflicted row has no Conflict tag");
+    view.click("unstaged:0");
+    view.settle();
+    for width in [1270., 1040.] {
+        view.cx.simulate_resize(size(px(width), px(608.)));
+        view.settle();
+        let tag = view.bounds("header:tag").expect("the header's state tag is drawn");
+        let segments = view.bounds("layout:unified").expect("the layout segments are drawn");
+        assert!(tag.right().as_f32() + 8. <= segments.origin.x.as_f32() - 2. + 0.5, "{width}: {tag:?} {segments:?}");
+        A11yTree::of(&mut view.cx).expect(Role::Label, "Conflict · both modified");
+    }
+}

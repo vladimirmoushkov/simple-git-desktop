@@ -19,6 +19,7 @@ mod history_search;
 mod index;
 mod inventory;
 pub mod layout;
+mod line_staging;
 pub mod locations;
 mod model;
 mod mutation;
@@ -59,6 +60,7 @@ extern crate self as sgd_core;
 pub use branch_details::{BranchDetails, BranchTracking};
 pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
+pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use process::{GitError, GitResult, RunOptions, observer};
@@ -768,7 +770,7 @@ fn read_working_file(path: &Path, limit: u64) -> Option<String> {
 }
 
 /// C#: `PatchArguments`.
-fn patch_arguments(request: &DiffRequest) -> Result<Vec<String>> {
+pub(crate) fn patch_arguments(request: &DiffRequest) -> Result<Vec<String>> {
     let mut flags: Vec<String> = [
         "--no-color",
         "--no-ext-diff",

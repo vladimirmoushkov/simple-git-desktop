@@ -290,7 +290,7 @@ descendant, so a screen reader reads that row.
   to the window's root, which takes it from the menu; the menu returns focus to the handle when it closes). The menu key and
   Shift+F10 (`ShowContextMenu`, bound in `SgWorkspace`) open it by the selected row while the lists hold the focus:
   `ChangesTab::open_context_menu` (a Changes file, or the open stash's file), `HistoryTab::open_context_menu` (the shown
-  commit). A new context menu must do the same; the diff's (C#: `DiffView`) is not ported yet.
+  commit). With the diff focused the key opens the diff's own menu (`ComparisonPane::open_context_menu_by_key`). A new context menu must do the same.
 - **Text fields per OS** (`text_input::bindings`, `controls::text_area::bindings`, unit-tested for both): Select all and the
   clipboard are Ctrl+A, C, V and X on Windows and Linux, and Cmd+A, C, V and X on macOS, where Ctrl+A is the line start and
   Ctrl+E the line end (Cocoa). Primary+Enter (the composer's Commit) is Cmd+Enter on the Mac through the command registry's

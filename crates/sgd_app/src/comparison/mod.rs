@@ -147,6 +147,7 @@ const MORE_MENU: &[MenuEntry] = &[
     MenuEntry::Command(history_commands::REVEAL_FILE),
     MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
     MenuEntry::Command(history_commands::COPY_PATH),
+    MenuEntry::Command(history_commands::COPY_RELATIVE_PATH),
     MenuEntry::Command(history_commands::OPEN_IN_EDITOR),
     MenuEntry::Command(history_commands::OPEN_FILE_EXTERNALLY),
     MenuEntry::Separator,
@@ -240,8 +241,8 @@ impl ComparisonPane {
         };
         let pane = cx.weak_entity();
         this.diff.update(cx, |diff, _| {
-            diff.set_context_menu_handler(Box::new(move |position, has_selection, window, cx| {
-                pane.update(cx, |pane, cx| pane.open_context_menu(position, has_selection, window, cx)).ok();
+            diff.set_context_menu_handler(Box::new(move |position, side, has_selection, window, cx| {
+                pane.update(cx, |pane, cx| pane.open_context_menu(position, side, has_selection, window, cx)).ok();
             }));
         });
         this.sync_document(false, cx);
@@ -266,6 +267,7 @@ impl ComparisonPane {
     fn open_context_menu(
         &mut self,
         position: Point<Pixels>,
+        side: Option<usize>,
         has_selection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -277,6 +279,7 @@ impl ComparisonPane {
             MenuChoice::Item(MenuItemSpec {
                 id: "diff:copy".into(),
                 label: "Copy".into(),
+                gesture: Some(format!("{primary}C").into()),
                 detail: None,
                 tooltip: if has_selection {
                     format!("Copy the selected text ({primary}C)").into()
@@ -291,11 +294,12 @@ impl ComparisonPane {
         let select_all = MenuChoice::Item(MenuItemSpec {
             id: "diff:select-all".into(),
             label: "Select all".into(),
+            gesture: Some(format!("{primary}A").into()),
             detail: None,
             tooltip: format!("Select all the text of this side ({primary}A)").into(),
             enabled: true,
             checked: None,
-            run: Rc::new(move |_, cx| diff.update(cx, |diff, cx| diff.select_all(cx))),
+            run: Rc::new(move |_, cx| diff.update(cx, |diff, cx| diff.select_all(side, cx))),
         });
         let mut entries = vec![copy, select_all];
         entries.extend(line_bar::menu_entries(self.lines.as_ref(), cx));
@@ -309,7 +313,7 @@ impl ComparisonPane {
         let Some(bounds) = diff.probe().bounds else { return false };
         let has_selection = diff.has_selection();
         let at = Point { x: bounds.left() + px(48.), y: bounds.top() + px(48.) };
-        self.open_context_menu(at, has_selection, window, cx);
+        self.open_context_menu(at, None, has_selection, window, cx);
         true
     }
 

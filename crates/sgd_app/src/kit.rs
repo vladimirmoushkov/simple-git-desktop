@@ -127,6 +127,11 @@ pub fn popup_bounds(owner: EntityId) -> impl IntoElement {
     .size_full()
 }
 
+/// Window-level input handlers must leave the menu's target alone while the pointer moves to an item.
+pub(crate) fn popup_open(cx: &App) -> bool {
+    cx.try_global::<OpenPopups>().is_some_and(|open| !open.popups.is_empty())
+}
+
 /// Whether a tooltip is hidden now: a popup is open and the pointer is not over one.
 pub(crate) fn popup_hides_tooltip(pointer: gpui::Point<Pixels>, cx: &App) -> bool {
     let Some(popups) = cx.try_global::<OpenPopups>() else { return false };

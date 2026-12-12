@@ -264,6 +264,8 @@ fn the_hunk_under_the_pointer_offers_stage_hunk(cx: &mut TestAppContext) {
     let top_row = row_of(&mut view, 1, "line 47");
     let first = gutter(&mut view, 1, top_row);
     assert!((f32::from(button.center().y) - f32::from(first.y)).abs() < 2.0, "{button:?} vs {first:?}");
+    let (end, track) = diff(&mut view).read_with(&view.cx, |diff, _| diff.code_and_scrollbar_edges());
+    assert!(button.left() >= end && button.right() <= track, "the action is outside the code: {button:?}");
     let tree = A11yTree::of(&mut view.cx);
     let action = tree.expect(Role::Button, "Stage hunk");
     assert_eq!(action.description.as_deref(), Some("Stage every change of this hunk"));
@@ -301,11 +303,8 @@ fn the_context_menu_offers_the_line_commands_for_the_hunk_it_was_opened_on(cx: &
             ("Clear line selection".to_string(), false),
         ]
     );
-    view.cx.update(|window, cx| {
-        pane.update(cx, |pane, cx| {
-            pane.context_menu.update(cx, |menu, cx| menu.choose(changes_commands::STAGE_HUNK, window, cx))
-        })
-    });
+    // Move down the menu to the actual button. The row behind it belongs to a different hunk.
+    view.click(&format!("menu:{}", changes_commands::STAGE_HUNK));
     wait_written(&mut view);
     assert_eq!(index(&checkout), base.replace("line 3\n", "line three\n"));
 }

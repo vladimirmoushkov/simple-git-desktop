@@ -69,6 +69,8 @@ pub struct MenuItemSpec {
     pub id: SharedString,
     pub label: SharedString,
     pub detail: Option<SharedString>,
+    /// A focused control's own shortcut (for example Copy in the comparison).
+    pub gesture: Option<SharedString>,
     pub tooltip: SharedString,
     pub enabled: bool,
     pub checked: Option<bool>,
@@ -242,9 +244,9 @@ impl CommandMenu {
                 MenuChoice::Item(item) => rows.push(Row::Item {
                     id: item.id.clone(),
                     label: item.label.clone(),
-                    description: SharedString::default(),
+                    description: item.tooltip.clone(),
                     tooltip: item.tooltip.clone(),
-                    gesture: None,
+                    gesture: item.gesture.clone(),
                     icon: None,
                     enabled: item.enabled,
                     detail: item.detail.clone(),
@@ -443,7 +445,7 @@ impl Render for CommandMenu {
         let gutter = open.rows.iter().any(|row| matches!(row, Row::Item { checked: Some(_), .. }));
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
-            Row::Item { label, description, tooltip, gesture, icon, enabled, detail, checked, access, .. } => {
+            Row::Item { id, label, description, tooltip, gesture, icon, enabled, detail, checked, access, .. } => {
                 let highlighted = open.highlighted == Some(index);
                 let enabled = *enabled;
                 let name: SharedString = match detail {
@@ -466,6 +468,7 @@ impl Render for CommandMenu {
                 }
                 div()
                     .id(("menu-item", index))
+                    .child(crate::kit::probe(format!("menu:{id}")))
                     .a11y(a11y.disabled(!enabled))
                     .flex()
                     .flex_row()
@@ -636,6 +639,7 @@ mod tests {
             id: id.into(),
             label: id.into(),
             detail: None,
+            gesture: None,
             tooltip: SharedString::default(),
             enabled: true,
             checked: None,

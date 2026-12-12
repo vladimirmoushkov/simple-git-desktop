@@ -112,6 +112,11 @@ pub fn of_area(area: &str) -> Vec<Scene> {
             let mut scenes: Vec<Scene> =
                 ["confirm", "confirm-destructive", "message", "error"].into_iter().map(dialog).collect();
             scenes.push(scene("commit-editor", vec![Step::Sample("commit-editor"), Step::Shot("")]));
+            scenes.push(scene(
+                "line-selection",
+                vec![Step::Keys("f6 space"), Step::Shot("picked"), Step::Keys("shift-f10"), Step::Shot("menu")],
+            ));
+            scenes.push(scene("file-actions", vec![Step::Click("toolbar:more"), Step::Shot("")]));
             scenes
         }
         "history" => vec![
@@ -130,7 +135,21 @@ pub fn of_area(area: &str) -> Vec<Scene> {
             command("github-accounts", settings::GITHUB_ACCOUNTS),
         ],
         // C#: `StashShots`: the Changes view of a checkout with two stash entries.
-        "stash" => vec![Scene { name: "changes", fixture: Some(FixtureKind::Stash), steps: vec![Step::Shot("")] }],
+        "stash" => vec![
+            Scene { name: "changes", fixture: Some(FixtureKind::Stash), steps: vec![Step::Shot("")] },
+            Scene {
+                name: "comparison",
+                fixture: Some(FixtureKind::Stash),
+                steps: vec![
+                    Step::Click("stash-row"),
+                    Step::Click("stash:0"),
+                    // Wait for this stash's files before toggling its comparison.
+                    Step::Click("stash-file:0"),
+                    Step::Click("toolbar:fullcontext"),
+                    Step::Shot("full"),
+                ],
+            },
+        ],
         // C#: `SubmoduleShots`: the Changes view of a checkout with a submodule.
         "submodules" => {
             vec![Scene { name: "changes", fixture: Some(FixtureKind::Submodule), steps: vec![Step::Shot("")] }]

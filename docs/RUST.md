@@ -151,11 +151,9 @@ drop-down's list is parented to the window and cannot be the active descendant (
 highlighted item as the combo box's value while open instead); text runs for custom text inputs; the shortcut and
 heading level in UIA.
 
-Today only dialogs are in the tree. The main window's views need the same: the title bar, sidebar and selectors
-switch to `kit::icon_button_named`; search and filter boxes get `TextInput::label`; the status row becomes
-`A11y::status(announcement, LiveSetting::Polite)` (C#'s `Live` element); file, commit, stash and worktree rows
-become `A11y::option(row.accessible_name, index, count, selected)` with the list's active descendant; command buttons
-use `A11y::command`.
+The main window uses the same helpers as dialogs. The drawn diff exposes a focusable Comparison group with the
+selected side and the range in display rows and columns. It does not construct the selected text on each frame.
+Picking changed lines has a separate polite status node. GPUI still lacks text runs for individual diff characters.
 
 ## Tests
 
@@ -299,6 +297,9 @@ descendant, so a screen reader reads that row.
   Shift+F10 (`ShowContextMenu`, bound in `SgWorkspace`) open it by the selected row while the lists hold the focus:
   `ChangesTab::open_context_menu` (a Changes file, or the open stash's file), `HistoryTab::open_context_menu` (the shown
   commit). With the diff focused the key opens the diff's own menu (`ComparisonPane::open_context_menu_by_key`). A new context menu must do the same.
+  The diff registers pointer listeners on the window. While a command menu is open, `kit::popup_open` keeps those
+  listeners from changing the selection or hunk under the menu. Use the `menu:<id>` probe to exercise real clicks.
+  `MenuItemSpec::gesture` displays shortcuts local to the focused control and exposes them through AccessKit.
 - **Text fields per OS** (`text_input::bindings`, `controls::text_area::bindings`, unit-tested for both): Select all and the
   clipboard are Ctrl+A, C, V and X on Windows and Linux, and Cmd+A, C, V and X on macOS, where Ctrl+A is the line start and
   Ctrl+E the line end (Cocoa). Primary+Enter (the composer's Commit) is Cmd+Enter on the Mac through the command registry's

@@ -127,6 +127,7 @@ fn the_more_menu_lists_the_files_commands(cx: &mut TestAppContext) {
             "Reveal in the file manager",
             "Open terminal here",
             "Copy path",
+            "Copy relative path",
             "Open in editor",
             "Open with the default app",
             "Export patch…"
@@ -358,6 +359,11 @@ mod selection_tests {
         // The menu is a menu for a screen reader, named for the diff.
         let tree = crate::controls::a11y::testing::A11yTree::of(&mut view.cx);
         tree.expect(gpui::Role::Menu, "Comparison");
+        let primary = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+        for (name, key) in [("Copy", "C"), ("Select all", "A")] {
+            let item = tree.expect(gpui::Role::MenuItem, name);
+            assert_eq!(item.shortcut.as_deref(), Some(format!("{primary}{key}").as_str()));
+        }
         // Choosing Select all closes the menu and selects, and focus is back in the diff.
         view.cx.update(|window, cx| {
             pane.update(cx, |pane, cx| {
@@ -377,11 +383,33 @@ mod selection_tests {
         });
         view.cx.run_until_parked();
         let copied = clipboard(&mut view).unwrap();
-        // No selection existed, so Select all took the first pane: the before side.
-        assert!(
-            copied.starts_with("line 1") && copied.contains("line 3") && !copied.contains("line three"),
-            "{copied:?}"
-        );
+        // The menu was opened on the after side, even though no selection existed.
+        assert!(copied.starts_with("line 1") && copied.contains("line three"), "{copied:?}");
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn clicking_copy_in_the_menu_keeps_the_selected_range(cx: &mut TestAppContext) {
+        let (_sandbox, mut view) = open_bump(cx, "view_cmp_click_copy");
+        let row = row_of(&mut view, 1, "line three");
+        let at = cell(&mut view, 1, row, 2);
+        click(&mut view, at, Modifiers::none(), 2);
+        let before = selection(&mut view);
+        let tree = crate::controls::a11y::testing::A11yTree::of(&mut view.cx);
+        let group = tree.expect(gpui::Role::Group, "Comparison");
+        assert!(group.value.as_deref().is_some_and(|text| text.starts_with("After, selected from row ")));
+        set_clipboard(&mut view, "before");
+        view.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        view.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        view.cx.run_until_parked();
+        view.draw();
+        view.click("menu:diff:copy");
+        assert_eq!(clipboard(&mut view).as_deref(), Some("line three"));
+        assert_eq!(selection(&mut view), before);
+        let tree = crate::controls::a11y::testing::A11yTree::of(&mut view.cx);
+        assert_eq!(tree.focused().map(|node| node.name()), Some("Comparison"));
+        view.press("escape");
+        let tree = crate::controls::a11y::testing::A11yTree::of(&mut view.cx);
+        assert!(tree.expect(gpui::Role::Group, "Comparison").value.is_none());
     }
 
     #[sgd_selfcheck_macros::view_test]

@@ -390,6 +390,42 @@ fn the_stash_row_is_a_tab_stop_that_enter_and_space_press_and_focus_follows_the_
     assert!(focused(&mut view).is_some_and(|(_, name)| name.starts_with("Stashes, 3")), "{:?}", focused(&mut view));
 }
 
+/// Toolbar options must re-read the stash revision, even if the working file is different.
+#[sgd_selfcheck_macros::view_test]
+fn the_comparison_options_reread_the_open_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stash_comparison_options");
+    let base = "start\n1\n2\n3\n4\n5\n6\n7\nend\n";
+    let main = sandbox.repository("orchard", &[("src/notes.txt", base)]);
+    sandbox.write(&main, "src/notes.txt", &base.replace("end", "  end"));
+    run(&main, &["stash", "push", "--quiet", "-m", "Indent the last line"]);
+    sandbox.write(&main, "src/notes.txt", "working copy\n");
+    let mut view = ViewHarness::open(cx, &main);
+    let list = stashes(&mut view);
+    assert!(view.wait_until(|_, cx| list.read(cx).count() == 1));
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.press("enter");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 1);
+    let comparison = list.read_with(&view.cx, |list, _| list.comparison().clone());
+    let shown = |view: &ViewHarness| comparison.read_with(&view.cx, |workflow, _| workflow.document().unwrap().clone());
+    let original = shown(&view);
+    assert_eq!(original.document.additions, 1);
+    view.click("toolbar:fullcontext");
+    view.settle();
+    let full = shown(&view);
+    assert!(full.request.full_context);
+    assert_eq!(full.request.commit, original.request.commit);
+    assert!(full.document.source_count() > original.document.source_count());
+    view.click("toolbar:whitespace");
+    view.settle();
+    let ignored = shown(&view);
+    assert!(ignored.request.ignore_whitespace && ignored.request.full_context);
+    assert_eq!(ignored.request.commit, original.request.commit);
+    assert_eq!((ignored.document.additions, ignored.document.removals), (0, 0));
+    assert_eq!(selected_path(&mut view).as_deref(), Some("src/notes.txt"));
+}
+
 // C#: `MovePaneFocus` visits the title, the sidebar and `ActiveComparison.Diff`, which is the stash's while a stash is open.
 #[sgd_selfcheck_macros::view_test]
 fn f6_reaches_the_stash_comparison_while_the_stash_pane_is_open(cx: &mut TestAppContext) {

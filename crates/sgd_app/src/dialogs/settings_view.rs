@@ -216,7 +216,7 @@ impl Render for SettingsView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w(px(0.)).child(self.identity.clone()))
                     .child(
-                        Button::new("edit-identities", "Edit identities…")
+                        Button::marked("edit-identities", "E_dit identities…")
                             .focus(&self.edit_identities)
                             .tooltip("Add, edit or remove commit identity profiles")
                             .on_press(move |_, cx| {
@@ -302,12 +302,16 @@ impl Render for SettingsView {
                 let dialog = self.dialog.clone();
                 div()
                     .child(
-                        CheckBox::new("check-for-updates", updates_label, updates_on)
-                            .help(updates_hint)
-                            .focus(&self.updates)
-                            .on_toggle(move |on, _, cx| {
-                                dialog.update(cx, |dialog, cx| dialog.set_check_for_updates(on, cx))
-                            }),
+                        CheckBox::marked(
+                            "check-for-updates",
+                            &updates_label.replace("updates", "_updates"),
+                            updates_on,
+                        )
+                        .help(updates_hint)
+                        .focus(&self.updates)
+                        .on_toggle(move |on, _, cx| {
+                            dialog.update(cx, |dialog, cx| dialog.set_check_for_updates(on, cx))
+                        }),
                     )
                     .child(hint_line(updates_hint, false, true, &palette))
             }))

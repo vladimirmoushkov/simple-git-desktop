@@ -658,7 +658,7 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
     let menu = title_bar.read_with(&view.cx, |title_bar, _| title_bar.sync_menu.clone());
     let labels: Vec<_> = menu.read_with(&view.cx, |menu, _| menu.items().iter().map(|i| i.label.to_string()).collect());
     assert_eq!(labels, ["Fetch", "Pull", "Push", "Rewrite remote branch…"]);
-    view.press("down");
+    // The first enabled item is highlighted as the menu opens (no extra Down).
     let tree = tree(&mut view);
     assert_eq!(tree.expect(Role::Menu, "Sync options").value.as_deref(), Some("Fetch"));
     for label in &labels {

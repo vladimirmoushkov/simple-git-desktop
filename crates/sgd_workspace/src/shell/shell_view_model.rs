@@ -17,9 +17,10 @@
 //!
 //! Seams (C# members not ported yet; each later task plugs in here):
 //! - `SubmoduleActions` and `Submodules` (`SubmodulesWorkflow`).
-//! - `Platform.Shell` (open folder, terminal, browser): those commands stay "Not available yet". History's actions
-//!   take the clipboard, the launcher, the editor and the file picker with `set_platform` (until the app hands the
-//!   shell its `PlatformServices`, the clipboard is GPUI's and the launches are off).
+//! - `Platform.Shell`: `attach_settings` hands the launcher to the handlers of the project's page, Get Git…, the
+//!   checkout's folder and terminal and the error's details; until then those commands are "Not available yet".
+//!   History's actions take the clipboard, the launcher, the editor and the file picker with `set_platform` (until the
+//!   app hands the shell its `PlatformServices`, the clipboard is GPUI's and the launches are off).
 //! - The start without a path (the first existing recent checkout) and the settings problem report.
 
 use std::path::Path;
@@ -32,12 +33,15 @@ use gpui::{AppContext as _, Context, Entity, Task, WeakEntity};
 use sgd_core::Identity;
 
 use super::{ComposerEvent, ComposerViewModel, StatusViewModel, TitleBarViewModel};
-use crate::commands::{self, CommandHandler, CommandRegistry, workspace_commands};
+use crate::commands::{self, CommandFailed, CommandHandler, CommandRegistry, workspace_commands};
 use crate::comparison::ComparisonService;
 use crate::dialogs::DialogService;
 use crate::header::{HeaderActions, HeaderHooks};
-use crate::operations::OperationTracker;
-use crate::platform::{FilePicker, FileWatcher, GitDiscovery, OsFamily, PlatformServices, ToolDiscovery};
+use crate::operations::{OperationError, OperationTracker};
+use crate::platform::{
+    FilePicker, FileWatcher, GitDiscovery, GitRequirement, OsFamily, PlatformServices, ShellLaunchError, ShellLauncher,
+    ToolDiscovery,
+};
 use crate::settings::{ReleaseVersion, SavedGitDiscovery, SettingsFeature, SettingsParts, SettingsStore, UpdateCheck};
 use crate::threading::{Clock, Signal};
 use crate::workflow::{
@@ -47,6 +51,9 @@ use crate::workflow::{
 
 /// The Changes tab's tooltip in a bare repository.
 pub const BARE_HAS_NO_CHANGES: &str = "A bare repository has no working files";
+
+/// A launch that runs on a worker with the platform's launcher.
+type LaunchWork = Box<dyn FnOnce(&dyn ShellLauncher) -> Result<(), ShellLaunchError> + Send>;
 
 /// What the shell is built from (C#: the constructor's arguments and `PlatformServices`).
 pub struct ShellOptions {
@@ -184,6 +191,17 @@ impl ShellViewModel {
             }),
             // The chip, the Commit button and the strip follow the composer.
             cx.subscribe(&composer, |_, _, _: &ComposerEvent, cx| cx.notify()),
+            // C#: `Commands.Failed`: a handler that failed shows in the status row under the command's label.
+            cx.subscribe(&commands, |this, _, failed: &CommandFailed, cx| {
+                let label = this
+                    .commands
+                    .read(cx)
+                    .get(&failed.id)
+                    .map(|command| command.label().to_string())
+                    .unwrap_or_else(|| failed.id.to_string());
+                let error = OperationError::from_error(&failed.error, Some(&label));
+                this.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
+            }),
         ];
         let this = ShellViewModel {
             operations,
@@ -289,6 +307,7 @@ impl ShellViewModel {
             return feature.clone();
         }
         let SettingsOptions { platform, discovery, running, packaged } = options;
+        self.attach_platform_commands(platform.shell.clone(), cx);
         let clock = self.workspace.read(cx).clock().clone();
         let updates = {
             let (settings, operations, shell, clock) =
@@ -330,6 +349,11 @@ impl ShellViewModel {
 
     pub fn status(&self) -> &Entity<StatusViewModel> {
         &self.status
+    }
+
+    /// The Welcome view's text when no Git was found (C#: `GitMissingNotice`).
+    pub fn git_missing_notice(&self) -> String {
+        GitRequirement::notice(self.os)
     }
 
     pub fn changes(&self, cx: &gpui::App) -> Entity<ChangesWorkflow> {
@@ -526,6 +550,109 @@ impl ShellViewModel {
                 commands.set_handler(id, handler, cx);
             }
             commands.set_context(has_workspace, is_writing, cx);
+        });
+    }
+
+    /// The handlers that need the platform's launcher (C#: `AttachHandlers`' `Platform.Shell` ones): the project's page
+    /// (the app icon), the Git download page (the Welcome view's Get Git…), the checkout's folder and a terminal in it
+    /// (the status row), and the error's details dialog. A launch that fails is shown in the status row under the
+    /// command's label.
+    fn attach_platform_commands(&self, launcher: Arc<dyn ShellLauncher>, cx: &mut Context<Self>) {
+        let (workspace, operations, dialogs, os) =
+            (self.workspace.downgrade(), self.operations.downgrade(), self.dialogs.downgrade(), self.os);
+        let launch = {
+            let operations = operations.clone();
+            move |label: &'static str, launcher: Arc<dyn ShellLauncher>, work: LaunchWork, cx: &mut gpui::App| {
+                let operations = operations.clone();
+                cx.spawn(async move |cx| {
+                    let result = cx.background_spawn(async move { work(launcher.as_ref()) }).await;
+                    if let Err(error) = result {
+                        let error = OperationError::from_text(error.message(), Some(label));
+                        operations.update(cx, |tracker, cx| tracker.report_error(error, cx)).ok();
+                    }
+                })
+                .detach();
+            }
+        };
+        let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
+        {
+            let (launcher, launch) = (launcher.clone(), launch.clone());
+            handlers.push((
+                workspace_commands::GET_GIT,
+                CommandHandler::new(move |_, cx| {
+                    let page = GitRequirement::download_page(os);
+                    launch("Get Git…", launcher.clone(), Box::new(move |shell| shell.open_uri(page)), cx);
+                }),
+            ));
+        }
+        {
+            let (launcher, launch) = (launcher.clone(), launch.clone());
+            handlers.push((
+                workspace_commands::OPEN_PROJECT_PAGE,
+                CommandHandler::new(move |_, cx| {
+                    launch(
+                        "Simple Git Desktop on GitHub",
+                        launcher.clone(),
+                        Box::new(|shell| shell.open_uri(UpdateCheck::PROJECT_PAGE)),
+                        cx,
+                    );
+                }),
+            ));
+        }
+        for (id, label, terminal) in [
+            (workspace_commands::OPEN_FOLDER, "Open the checkout folder", false),
+            (workspace_commands::OPEN_TERMINAL, "Open a terminal in the checkout", true),
+        ] {
+            let (launcher, launch, workspace) = (launcher.clone(), launch.clone(), workspace.clone());
+            handlers.push((
+                id,
+                CommandHandler::new(move |_, cx| {
+                    let Some(path) = workspace
+                        .upgrade()
+                        .and_then(|workspace| workspace.read(cx).session().map(|session| session.checkout_path()))
+                    else {
+                        return;
+                    };
+                    let work: LaunchWork = if terminal {
+                        Box::new(move |shell| shell.open_terminal(&path))
+                    } else {
+                        Box::new(move |shell| shell.open_folder(&path))
+                    };
+                    launch(label, launcher.clone(), work, cx);
+                }),
+            ));
+        }
+        {
+            let (run, when) = (operations.clone(), operations.clone());
+            handlers.push((
+                workspace_commands::SHOW_ERROR_DETAILS,
+                CommandHandler::new(move |_, cx| {
+                    let Some(tracker) = run.upgrade() else { return };
+                    let Some(error) = tracker.read(cx).error().cloned() else { return };
+                    let title = match error.operation.as_deref() {
+                        Some(operation) if !operation.is_empty() => operation.trim_end_matches('…').to_string(),
+                        _ => "Operation details".to_string(),
+                    };
+                    if let Some(dialogs) = dialogs.upgrade() {
+                        dialogs.update(cx, |dialogs, cx| {
+                            // Nothing waits for the answer: the dialog only informs.
+                            drop(dialogs.show_message(
+                                title,
+                                error.summary.clone(),
+                                Some(error.details.as_str()),
+                                true,
+                                cx,
+                            ));
+                        });
+                    }
+                })
+                .when(move |cx| when.upgrade().is_some_and(|tracker| tracker.read(cx).has_error())),
+            ));
+        }
+        self.commands.update(cx, |commands, cx| {
+            for (id, handler) in handlers {
+                commands.set_handler(id, handler, cx);
+            }
         });
     }
 

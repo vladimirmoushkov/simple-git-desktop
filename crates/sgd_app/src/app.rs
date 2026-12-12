@@ -189,6 +189,7 @@ pub fn run() {
             let diagnostic_shell = shell.clone();
             let workspace = cx.new(|cx| Workspace::new(shell, repository, window, cx));
             crate::dialogs::samples::run_from_environment(&diagnostic_shell, window, cx);
+            crate::views::status_bar::demo::run_from_environment(&diagnostic_shell, window, cx);
             sgd_workspace::latency::set_main_window(window);
             crate::bench::start(&workspace, window, cx);
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {

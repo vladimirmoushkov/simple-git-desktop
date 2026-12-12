@@ -46,7 +46,7 @@ use gpui::{
     AnyView, App, Context, DismissEvent, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement, Render, Styled, Subscription, Window, WindowControlArea, div, prelude::*, px,
 };
-use sgd_workspace::commands::settings_commands;
+use sgd_workspace::commands::{repository_commands, settings_commands};
 use sgd_workspace::header::CloseGuard;
 use sgd_workspace::selectors::{BranchItem, RepositoryItem, SelectorViewModel, WorktreeItem};
 use sgd_workspace::shell::{SyncCardEvent, SyncViewModel, TitleBarViewModel};
@@ -130,7 +130,7 @@ pub struct TitleBar {
     /// Where the keyboard goes when a flyout closes (the window's own focus).
     return_focus: FocusHandle,
     chrome: Chrome,
-    /// The sidebar's width, which the repository chip's column follows (C#: `TitleBar.SidebarWidth`).
+    /// The sidebar's width as the last render read it from the splitter (the repository chip's column follows it).
     sidebar_width: f32,
     flyout: Option<Flyout>,
     /// The sync menu (`controls::CommandMenu`): Fetch, Pull, Push, a separator and Rewrite remote branch….
@@ -201,7 +201,12 @@ impl TitleBar {
                 }
             }),
         ];
-        let sync_menu = cx.new(|cx| CommandMenu::new("Sync options", cx));
+        let sync_menu = cx.new(|cx| {
+            let mut menu = CommandMenu::new("Sync options", cx);
+            // C#'s sync menu is about 300 px wide.
+            menu.set_min_width(300.);
+            menu
+        });
         subscriptions.push(cx.subscribe(&sync_menu, |this, _, _: &MenuEvent, cx| this.sync_menu_closed(cx)));
         if let Some(registry) = command::registry(cx) {
             subscriptions.push(cx.observe(&registry, |_, _, cx| cx.notify()));
@@ -232,14 +237,6 @@ impl TitleBar {
             menu_focus: cx.focus_handle().tab_stop(true),
             chip_widths: [303., 240., 300.],
             _subscriptions: subscriptions,
-        }
-    }
-
-    /// The width of the repository chip's column: follows the sidebar (C#: `SidebarWidth`).
-    pub fn set_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        if self.sidebar_width != width {
-            self.sidebar_width = width;
-            cx.notify();
         }
     }
 
@@ -368,7 +365,16 @@ impl TitleBar {
         self.close_flyout(window, cx);
         let entries: Vec<MenuEntry> = SyncViewModel::menu_items()
             .into_iter()
-            .map(|item| item.map_or(MenuEntry::Separator, MenuEntry::Command))
+            .map(|item| match item {
+                None => MenuEntry::Separator,
+                // The commands' icons (`IconFetch`, `IconPull`, `IconPush`); Rewrite has none.
+                Some(id) => match id {
+                    repository_commands::FETCH => MenuEntry::WithIcon(id, "IconFetch"),
+                    repository_commands::PULL => MenuEntry::WithIcon(id, "IconPull"),
+                    repository_commands::PUSH => MenuEntry::WithIcon(id, "IconPush"),
+                    _ => MenuEntry::Command(id),
+                },
+            })
             .collect();
         self.sync_menu.update(cx, |menu, cx| menu.open_below(group, true, &entries, window, cx));
         if self.sync_menu.read(cx).is_open() {
@@ -422,7 +428,9 @@ impl Render for TitleBar {
         let sync = (has_session && sync_state.is_visible()).then(|| sync_layout(sync_state, window));
         let caption_width = if chrome.shows_caption_buttons() { 3. * 46. } else { 0. };
         let sync_total = sync.as_ref().map_or(0., |sync| sync.width + 6.);
-        let column = self.sidebar_width + 1.;
+        let sidebar_width: f32 = crate::views::splitter::sidebar_width(cx).into();
+        self.sidebar_width = sidebar_width;
+        let column = sidebar_width + 1.;
         let chips_room = viewport - column - 8. - 32. - sync_total - 34. - caption_width;
         let group_right = viewport - caption_width - 34. - 6.;
         let mut naturals = Vec::new();

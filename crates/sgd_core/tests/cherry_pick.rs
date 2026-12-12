@@ -1,8 +1,7 @@
 //! Cherry-pick against Git: start (oldest first, -x by default), the stops Git makes (conflicts, an empty commit, a merge
 //! without a parent, local changes in the way), continue, skip and abort, the state read from Git's files (also for a
 //! run started in a terminal), the commits HEAD lacks (patch IDs count), and the branch tips. Port of
-//! `CherryPickTests.cs`; `Taking_a_side_resolves_and_stages_the_path...` is left to the conflicts port (it tests
-//! `TakeConflictSideAsync`, which is not part of this task).
+//! `CherryPickTests.cs`.
 
 mod common;
 
@@ -259,6 +258,38 @@ fn abort_returns_the_branch_to_where_it_was() {
     assert_eq!(status(&repo), "");
     assert!(!in_progress(&repo));
     assert!(git.skip_cherry_pick(&location, None, &Cancel::new()).unwrap_err().downcast_ref::<GitError>().is_some());
+}
+
+#[test]
+fn taking_a_side_resolves_and_stages_the_path_and_a_deleted_side_stages_the_deletion() {
+    use sgd_core::ConflictSide;
+
+    let sandbox = Sandbox::new("taking_a_side_resolves_and_stages_the_path");
+    let repo = sandbox.init("repo");
+    let (_, edit_a, _) = diverged(&sandbox, &repo);
+    g(&repo, &["switch", "--quiet", "-c", "remover", "feature~2"]);
+    g(&repo, &["rm", "--quiet", "f.txt"]);
+    let removal = sandbox.commit(&repo, "Remove f.txt");
+    g(&repo, &["switch", "--quiet", "main"]);
+    let (git, location) = open(&repo);
+    let take = |side: ConflictSide| git.take_conflict_side(&location, "f.txt", side, &Cancel::new());
+
+    assert_eq!(picks(&git, &location, &[&edit_a], CherryPickOptions::default()).stop, Some(CherryPickStop::Conflicts));
+    take(ConflictSide::Theirs).unwrap();
+    assert_eq!(status(&repo), "M  f.txt");
+    assert_eq!(read(&repo.join("f.txt")), format!("a feature\n{LINES_FROM_B}z\n"));
+    git.abort_cherry_pick(&location, None, &Cancel::new()).unwrap();
+
+    // Deleted on the picked side, modified here: keeping this side keeps main's file (the commit becomes empty) and
+    // taking the picked side's version deletes it.
+    assert_eq!(picks(&git, &location, &[&removal], CherryPickOptions::default()).stop, Some(CherryPickStop::Conflicts));
+    take(ConflictSide::Ours).unwrap();
+    assert_eq!((status(&repo), repo.join("f.txt").exists()), (String::new(), true));
+    git.abort_cherry_pick(&location, None, &Cancel::new()).unwrap();
+    assert_eq!(picks(&git, &location, &[&removal], CherryPickOptions::default()).stop, Some(CherryPickStop::Conflicts));
+    take(ConflictSide::Theirs).unwrap();
+    assert_eq!((status(&repo), repo.join("f.txt").exists()), ("D  f.txt".to_string(), false));
+    assert!(take(ConflictSide::Ours).is_err());
 }
 
 #[test]

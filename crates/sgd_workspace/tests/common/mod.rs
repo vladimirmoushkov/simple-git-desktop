@@ -113,7 +113,11 @@ pub fn git_executable() -> PathBuf {
 
 /// A Core instance for the test's Git.
 pub fn git() -> Git {
-    Git::with_executable(environment().git.clone())
+    let git = Git::with_executable(environment().git.clone());
+    // Where this Git reads its configuration is known before the first read, so the in-process routes are allowed at
+    // once on every system (C#: `ConfirmLocationsAsync`).
+    git.locations().confirmed();
+    git
 }
 
 /// The app's Git discovery, pointed at the test's Git (C#: `ChangesHarness.Discovery`, `FixedGitDiscovery`).

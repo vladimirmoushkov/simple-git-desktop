@@ -24,7 +24,7 @@ use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
 use sgd_workspace::header::{
     CloneDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog, NoHeaderHooks,
-    PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SyncRules, SyncVerb,
+    PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SwitchWithChangesDialog, SyncRules, SyncVerb,
 };
 use sgd_workspace::operations::OperationTracker;
 use sgd_workspace::platform::{FileFilter, FilePicker, OsInfo};
@@ -1352,6 +1352,176 @@ fn a_worktree_that_cannot_be_created_is_summarised_by_gits_fatal_line() {
         format!("{failure:#}").lines().map(str::trim).find(|line| line.starts_with("fatal:")).map(String::from);
     assert_eq!(Some(error.summary.clone()), first_fatal);
     assert!(error.details.contains("Preparing worktree"), "{}", error.details);
+}
+
+// ---------------------------------------------------------------------------------------------- StashGitTests (switching)
+
+/// Accepts the dialog's secondary button ("Bring changes") and waits until the dialog is gone.
+fn accept_secondary<D: DialogModel>(header: &Header, cx: &mut TestAppContext, dialog: &Entity<D>) {
+    let any = header.current_dialog(cx).expect("a dialog is open");
+    assert_eq!(any.entity_id(), dialog.entity_id(), "another dialog is on top");
+    cx.update(|cx| any.accept_secondary(cx));
+    pump(cx, |cx| dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+}
+
+fn switch_to(header: &Header, cx: &mut TestAppContext, branch: &str) {
+    let row = header.branch_row(cx, branch);
+    assert!(header.row_action(cx, ids::SWITCH_BRANCH, RowTarget::Branch(row)));
+}
+
+#[gpui::test]
+fn switching_with_changes_asks_and_stash_and_switch_starts_the_branch_clean(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("switchstash");
+    let main = init(&sandbox, "switchstash");
+    cli(&main, &["branch", "feature/y"]);
+    sandbox.write(&main, "README.md", "# work on main\n");
+    sandbox.write(&main, "scratch.txt", "scratch\n");
+    let header = Header::opened(cx, &main);
+
+    switch_to(&header, cx, "feature/y");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    dialog.read_with(cx, |d, _| {
+        let state = d.dialog();
+        assert_eq!(state.title.as_ref(), "Switch to feature/y with uncommitted changes?");
+        assert_eq!(
+            d.message.as_ref(),
+            "2 changed files on main. Stash them so feature/y starts clean, or bring them along if they don't conflict."
+        );
+        assert_eq!(state.primary_text.as_ref(), "Stash and switch");
+        assert_eq!(state.secondary_text.as_deref(), Some("Bring changes"));
+        assert_eq!(state.cancel_text.as_deref(), Some("Cancel"));
+        assert_eq!(state.default_button(), sgd_workspace::dialogs::DialogDefault::Primary);
+    });
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "feature/y");
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "");
+    assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to feature/y");
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to feature/y · changes stashed"));
+    let stashes = header.controller.read_with(cx, |controller, _| controller.stashes().clone());
+    assert!(pump(cx, |cx| stashes.read_with(cx, |s, _| s.count() == 1)), "the stash list was not read");
+    assert_eq!(stashes.read_with(cx, |s, _| (s.count(), s.from_current_branch())), (1, 0));
+
+    // Switching back (a clean checkout: no prompt) shows the reminder; nothing is applied.
+    switch_to(&header, cx, "main");
+    header.settle(cx);
+    assert!(header.current_dialog(cx).is_none());
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert!(pump(cx, |cx| stashes.read_with(cx, |s, _| s.from_current_branch() == 1)), "the reminder did not appear");
+    assert_eq!(stashes.read_with(cx, |s, _| s.row_caption()), "1 from this branch");
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "");
+}
+
+#[gpui::test]
+fn bring_changes_switches_with_them_and_cancel_changes_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("bring");
+    let main = init(&sandbox, "bring");
+    cli(&main, &["branch", "feature/z"]);
+    sandbox.write(&main, "notes.txt", "notes\n");
+    let header = Header::opened(cx, &main);
+
+    switch_to(&header, cx, "feature/z");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(
+        (
+            cli(&main, &["branch", "--show-current"]),
+            cli(&main, &["status", "--porcelain"]),
+            cli(&main, &["stash", "list"])
+        ),
+        ("main".to_string(), "?? notes.txt".to_string(), String::new())
+    );
+
+    switch_to(&header, cx, "feature/z");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    accept_secondary(&header, cx, &dialog);
+    assert!(dialog.read_with(cx, |d, _| d.bring_changes()));
+    header.settle(cx);
+    assert_eq!(
+        (
+            cli(&main, &["branch", "--show-current"]),
+            cli(&main, &["status", "--porcelain"]),
+            cli(&main, &["stash", "list"])
+        ),
+        ("feature/z".to_string(), "?? notes.txt".to_string(), String::new())
+    );
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to feature/z"));
+}
+
+#[gpui::test]
+fn bring_changes_that_would_be_overwritten_shows_gits_files_and_offers_to_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("overwrite");
+    let main = init(&sandbox, "overwrite");
+    cli(&main, &["switch", "--quiet", "-c", "other"]);
+    commit(&sandbox, &main, "README.md", "# other\n", "Other readme");
+    cli(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let header = Header::opened(cx, &main);
+
+    switch_to(&header, cx, "other");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    accept_secondary(&header, cx, &dialog);
+    let offer = header.dialog::<ConfirmationDialog>(cx);
+    offer.read_with(cx, |d, _| {
+        assert_eq!(d.dialog().title.as_ref(), "Git did not switch to other");
+        assert_eq!(d.target.as_deref(), Some("README.md"));
+        assert_eq!(d.dialog().primary_text.as_ref(), "Stash and switch");
+        assert!(!d.dialog().destructive);
+        assert!(d.message.contains("other would overwrite"), "{}", d.message);
+    });
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    header.accept(cx, &offer);
+    header.settle(cx);
+    assert_eq!(
+        (cli(&main, &["branch", "--show-current"]), cli(&main, &["status", "--porcelain"])),
+        ("other".into(), String::new())
+    );
+    assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to other");
+}
+
+#[gpui::test]
+fn a_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("failswitch");
+    let main = init(&sandbox, "failswitch");
+    cli(&main, &["branch", "target"]);
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let header = Header::opened(cx, &main);
+    switch_to(&header, cx, "target");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    // The branch disappears after the dialog opened: the stash is made, the switch fails.
+    cli(&main, &["branch", "-D", "target"]);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        header.error_summary(cx),
+        "Git did not switch to target. Your changes are safe in the stash “Before switching to target”."
+    );
+    assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to target");
+}
+
+#[gpui::test]
+fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("newbranch");
+    let main = init(&sandbox, "newbranch");
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let header = Header::opened(cx, &main);
+    assert!(header.execute(cx, ids::NEW_BRANCH));
+    let create = header.dialog::<NewBranchDialog>(cx);
+    let name = create.read_with(cx, |d, _| d.name);
+    header.set_text(cx, &create, name, "topic");
+    header.accept(cx, &create);
+    header.settle(cx);
+    // (The `cli` helper trims its output: " M README.md" reads "M README.md".)
+    assert_eq!(
+        (
+            cli(&main, &["branch", "--show-current"]),
+            cli(&main, &["status", "--porcelain"]),
+            cli(&main, &["stash", "list"])
+        ),
+        ("topic".to_string(), "M README.md".to_string(), String::new())
+    );
 }
 
 // The registry's rules (names from URLs, branch names) are in header_rules.rs.

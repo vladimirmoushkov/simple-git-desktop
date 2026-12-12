@@ -9,6 +9,7 @@
 //! `submodules.back` command.
 
 use gpui::{Context, Entity, SharedString};
+use sgd_core::CHERRY_PICK_IN_PROGRESS;
 
 use crate::operations::{NoticeAction, OperationTracker};
 use crate::workflow::WorkspaceController;
@@ -186,7 +187,7 @@ impl StatusViewModel {
         let idle_text = match (&notice, session) {
             (Some(notice), _) => notice.clone(),
             (None, Some(session)) => match &session.status.operation {
-                Some(operation) if operation != "Cherry-pick" => format!("{operation}. Continue in Terminal.").into(),
+                Some(operation) if operation != CHERRY_PICK_IN_PROGRESS => format!("{operation}. Continue in Terminal.").into(),
                 _ => session.checkout_path().into(),
             },
             (None, None) => "No repository is open".into(),

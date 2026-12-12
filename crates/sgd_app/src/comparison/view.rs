@@ -1001,12 +1001,21 @@ impl DiffView {
         let inside = x >= 0.0 && y >= 0.0 && x < self.content().0 && y < self.content().1;
         let row = inside.then(|| self.row_at(x, y)).flatten().map(|(_, row)| row);
         let line = if inside { self.gutter_row(x, y) } else { None };
-        if row != self.hover_row || line != self.hover_line {
-            self.hover_row = row;
-            self.hover_line = line;
-            if let Some(row) = row {
-                self.point_at(row, cx);
-            }
+        if row == self.hover_row && line == self.hover_line {
+            return;
+        }
+        // Redraw only for what shows: the gutter's hover tint, and the hunk action (its hunk, or none).
+        let hunk_of = |view: &Self, row: Option<usize>| -> Option<Option<usize>> {
+            let lines = view.staging.as_ref()?.read(cx);
+            row.map(|row| lines.hunk_of(view.layout, row))
+        };
+        let visible_change = line != self.hover_line || hunk_of(self, row) != hunk_of(self, self.hover_row);
+        self.hover_row = row;
+        self.hover_line = line;
+        if let Some(row) = row {
+            self.point_at(row, cx);
+        }
+        if visible_change {
             cx.notify();
         }
     }

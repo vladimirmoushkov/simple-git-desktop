@@ -17,12 +17,12 @@ use crate::views::command::{self, BindCommand as _};
 const NARROW: f32 = 760.0;
 
 /// Lines are picked and the comparison (as last drawn) is narrow.
-pub(super) fn is_narrow(lines: Option<&Entity<LineStaging>>, diff: &super::ViewProbe, cx: &App) -> bool {
+pub(super) fn is_narrow(lines: Option<&Entity<LineStaging>>, diff: &Entity<super::view::DiffView>, cx: &App) -> bool {
     let picking = lines.is_some_and(|lines| {
         let staging = lines.read(cx);
         staging.count() > 0 && staging.enabled()
     });
-    picking && diff.bounds.is_some_and(|bounds| f32::from(bounds.size.width) < NARROW)
+    picking && diff.read(cx).probe().bounds.is_some_and(|bounds| f32::from(bounds.size.width) < NARROW)
 }
 
 /// The bar, or None while no line is picked. `narrow`: "4 lines" instead of "4 lines selected" (a screen reader still

@@ -599,7 +599,7 @@ impl ComparisonPane {
         let counted = document.as_ref().filter(|doc| doc.status() != Status::TooLarge);
         // While lines are picked in a narrow comparison the bar needs the room: the folder and the counts step aside
         // (the list row and the name's tooltip still have the folder).
-        let narrow = line_bar::is_narrow(self.lines.as_ref(), &self.diff.read(cx).probe(), cx);
+        let narrow = line_bar::is_narrow(self.lines.as_ref(), &self.diff, cx);
         // A conflicted file names its unmerged state ("Conflict · both modified") whatever the comparison shows.
         let state =
             workflow.conflict().map(|conflict| conflict.label()).or_else(|| counted.and_then(|doc| doc.state_label()));

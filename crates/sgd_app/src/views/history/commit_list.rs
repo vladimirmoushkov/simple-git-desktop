@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Div, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Stateful,
-    Styled, div, prelude::*, px,
+    App, Context, Div, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Stateful, Styled, div,
+    point, prelude::*, px,
 };
 use sgd_workspace::commands::{cherry_pick_commands, history_commands};
 use sgd_workspace::workflow::CommitItem;
@@ -68,6 +68,8 @@ impl HistoryTab {
         let count = commits.len();
         let row = commits.get(view_index)?.clone();
         let selected = history.selected_commits().iter().any(|item| Arc::ptr_eq(item, &row));
+        // The list's active descendant: the commit the details show (the sidebar's handle keeps the focus).
+        let primary = history.selected_commit().is_some_and(|shown| Arc::ptr_eq(shown, &row));
         let palette = *palette;
         let hover = palette.row_hover;
         let unpushed = row.is_unpushed();
@@ -82,6 +84,7 @@ impl HistoryTab {
                 .id(("commit", view_index))
                 .group("commit-row")
                 .a11y(A11y::option(row.accessible_name(), view_index, count, selected))
+                .when(primary, |d| d.aria_active_descendant())
                 .w_full()
                 .h(px(46.))
                 .py(px(1.))
@@ -93,16 +96,12 @@ impl HistoryTab {
                         this.click_commit(view_index, event.modifiers, cx)
                     }),
                 )
+                // The menu opens on the press, as C#'s `ContextFlyout` does: the press hands the lists' handle the
+                // focus first and keeps the window's own click-to-focus from taking it from the menu.
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_for_menu(view_index, cx)),
-                )
-                // The menu opens when the button is released (as Windows does): a press would hand the focus to the
-                // window's list handle after the menu took it.
-                .on_mouse_up(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                        this.open_commit_menu(event.position, window, cx)
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.right_press(view_index, event.position, window, cx)
                     }),
                 )
                 .when(tooltips, |d| d.tooltip(tip(row.tooltip.clone())))
@@ -270,24 +269,41 @@ impl HistoryTab {
         self.history.update(cx, |history, cx| history.set_selection(next, primary, cx));
     }
 
-    /// The press of a right click: a row outside the selection becomes the selection (the selection stays when it is
-    /// in it).
-    pub(super) fn select_for_menu(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// A right press on a row (C#: the list's `ContextFlyout`): a row outside the selection becomes the selection (the
+    /// selection stays when it is in it), then the menu opens at the pointer.
+    pub(super) fn right_press(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
         let history = self.history.read(cx);
         let Some(item) = history.commits().get(index).cloned() else { return };
         if !history.selected_commits().iter().any(|candidate| Arc::ptr_eq(candidate, &item)) {
             self.click_commit(index, Modifiers::none(), cx);
         }
+        self.commit_menu.update(cx, |menu, cx| menu.open_at(position, COMMIT_MENU, window, cx));
+        // The menu has the focus now: the window's own click-to-focus must not take it back.
+        window.prevent_default();
     }
 
-    /// The release of a right click: the menu opens at the pointer.
-    pub(super) fn open_commit_menu(
-        &mut self,
-        position: Point<Pixels>,
-        window: &mut gpui::Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.commit_menu.update(cx, |menu, cx| menu.open_at(position, COMMIT_MENU, window, cx));
+    /// The menu key and Shift+F10 on the list (C#: Avalonia opens the focused control's `ContextFlyout`): the menu
+    /// opens by the commit the details show. False when there is none, or it is not on screen.
+    pub fn open_context_menu(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> bool {
+        let history = self.history.read(cx);
+        let Some(index) =
+            history.selected_commit().and_then(|shown| history.commits().iter().position(|c| Arc::ptr_eq(c, shown)))
+        else {
+            return false;
+        };
+        let Some(bounds) = crate::views::probe::UiBounds::of(cx).get(&format!("commit:{index}")) else {
+            return false;
+        };
+        let at = point(bounds.left() + px(48.), bounds.center().y);
+        self.right_press(index, at, window, cx);
+        true
     }
 
     /// The Undo row action acts on its own row: select it, then run the command (which works on the selection).

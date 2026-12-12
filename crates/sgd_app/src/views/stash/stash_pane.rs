@@ -12,9 +12,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement, Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*, px,
-    uniform_list,
+    AnyElement, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, Stateful, Styled, Subscription, UniformListScrollHandle, Window, div, point,
+    prelude::*, px, uniform_list,
 };
 use sgd_workspace::commands::{history_commands, stash_commands};
 use sgd_workspace::workflow::{FileItem, StashItem, StashPage, StashWorkflow};
@@ -38,11 +38,13 @@ pub struct StashPane {
     more: MenuHandle,
     /// The file rows' context menu, at the pointer.
     file_menu: Entity<CommandMenu>,
+    /// The window's focus handle of the lists (the sidebar column's): the menu returns there.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl StashPane {
-    pub fn new(stashes: Entity<StashWorkflow>, cx: &mut Context<Self>) -> Self {
+    pub fn new(stashes: Entity<StashWorkflow>, focus: FocusHandle, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![redraw_on(&stashes, cx)];
         let files_state = stashes.read(cx).files_state().clone();
         subscriptions.push(redraw_on(&files_state, cx));
@@ -59,6 +61,7 @@ impl StashPane {
             files_scroll: UniformListScrollHandle::new(),
             more,
             file_menu,
+            focus,
             _subscriptions: subscriptions,
         }
     }
@@ -135,6 +138,37 @@ impl StashPane {
         if let Some(item) = item {
             self.stashes.update(cx, |stashes, cx| stashes.open_stash(&item, cx));
         }
+    }
+
+    /// Selects file `index` of the open stash and opens its menu at `position`.
+    fn file_menu_at(&mut self, index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.select_file(index, cx);
+        let entries = [
+            MenuEntry::Command(history_commands::REVEAL_FILE),
+            MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
+            MenuEntry::Command(history_commands::COPY_PATH),
+        ];
+        self.file_menu.update(cx, |menu, cx| menu.open_at(position, &entries, window, cx));
+        window.prevent_default();
+    }
+
+    /// The menu key and Shift+F10 on a stash's file list: the menu opens by the selected file. False when not there.
+    pub fn open_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let workflow = self.stashes.read(cx);
+        if workflow.page() != StashPage::Detail {
+            return false;
+        }
+        let Some(index) =
+            workflow.selected_file().and_then(|file| workflow.files().iter().position(|f| Arc::ptr_eq(f, file)))
+        else {
+            return false;
+        };
+        let Some(bounds) = crate::views::probe::UiBounds::of(cx).get(&format!("stash-file:{index}")) else {
+            return false;
+        };
+        self.file_menu_at(index, point(bounds.left() + px(48.), bounds.center().y), window, cx);
+        true
     }
 
     fn select_file(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -428,6 +462,8 @@ fn stash_item_row(
         );
     list_row(("stash-item", ix), format!("stash:{ix}"), 46., 6., selected, &palette, content)
         .a11y(A11y::option(item.accessible_name(), ix, count, selected).help(item.absolute_date.clone()))
+        // The sidebar's handle keeps the focus: the highlighted stash is the list's active descendant.
+        .when(selected, |d| d.aria_active_descendant())
         .tooltip(tip(item.tooltip.clone()))
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.open(ix, cx)))
 }
@@ -463,21 +499,14 @@ fn stash_file_row(
         div().flex().flex_1().min_w(px(0.)).items_center().child(name).child(letter),
     )
     .a11y(A11y::option(file.accessible_name(), ix, count, selected))
+    .when(selected, |d| d.aria_active_descendant())
     .tooltip(tip(file.tooltip.clone()))
     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(ix, cx)))
-    // The menu opens on release, like a platform's: a press moves focus to the window's root, which would take it
-    // from the menu.
-    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(ix, cx)))
-    .on_mouse_up(
+    // The menu opens on the press (C#: `ContextFlyout`); the press hands the lists' handle the focus first and keeps
+    // the window's click-to-focus from taking it from the menu.
+    .on_mouse_down(
         MouseButton::Right,
-        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-            let entries = [
-                MenuEntry::Command(history_commands::REVEAL_FILE),
-                MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
-                MenuEntry::Command(history_commands::COPY_PATH),
-            ];
-            this.file_menu.update(cx, |menu, cx| menu.open_at(event.position, &entries, window, cx));
-        }),
+        cx.listener(move |this, event: &MouseDownEvent, window, cx| this.file_menu_at(ix, event.position, window, cx)),
     )
 }
 

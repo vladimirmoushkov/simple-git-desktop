@@ -25,28 +25,72 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings(cfg!(target_os = "macos")));
+}
+
+/// The field's keys. The clipboard and Select all follow the platform: Ctrl on Windows and Linux, Cmd on macOS; there,
+/// as in Cocoa's text system, Ctrl+A moves to the start of the line and Ctrl+E to its end (C#: Avalonia's
+/// `TextBox` on macOS).
+fn bindings(mac: bool) -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding;
     let ctx = Some("SgInput");
-    cx.bind_keys([
+    let mut keys = vec![
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
         KeyBinding::new("left", Left, ctx),
         KeyBinding::new("right", Right, ctx),
         KeyBinding::new("shift-left", SelectLeft, ctx),
         KeyBinding::new("shift-right", SelectRight, ctx),
-        KeyBinding::new("ctrl-a", SelectAll, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
-        KeyBinding::new("ctrl-v", Paste, ctx),
-        KeyBinding::new("ctrl-c", Copy, ctx),
-        KeyBinding::new("ctrl-x", Cut, ctx),
-        KeyBinding::new("cmd-a", SelectAll, ctx),
-        KeyBinding::new("cmd-v", Paste, ctx),
-        KeyBinding::new("cmd-c", Copy, ctx),
-        KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("enter", Confirm, ctx),
         KeyBinding::new("escape", Cancel, ctx),
-    ]);
+    ];
+    if mac {
+        keys.extend([
+            KeyBinding::new("cmd-a", SelectAll, ctx),
+            KeyBinding::new("cmd-v", Paste, ctx),
+            KeyBinding::new("cmd-c", Copy, ctx),
+            KeyBinding::new("cmd-x", Cut, ctx),
+            KeyBinding::new("ctrl-a", Home, ctx),
+            KeyBinding::new("ctrl-e", End, ctx),
+        ]);
+    } else {
+        keys.extend([
+            KeyBinding::new("ctrl-a", SelectAll, ctx),
+            KeyBinding::new("ctrl-v", Paste, ctx),
+            KeyBinding::new("ctrl-c", Copy, ctx),
+            KeyBinding::new("ctrl-x", Cut, ctx),
+        ]);
+    }
+    keys
+}
+
+#[cfg(test)]
+mod key_tests {
+    use gpui::Keystroke;
+
+    /// The action name `typed` is bound to in the field.
+    fn bound(mac: bool, typed: &'static str) -> Option<&'static str> {
+        let typed = [Keystroke::parse(typed).unwrap()];
+        super::bindings(mac)
+            .iter()
+            .find(|binding| binding.match_keystrokes(&typed) == Some(false))
+            .map(|binding| binding.action().name())
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_except_on_the_mac_where_it_is_the_line_start_and_ctrl_e_its_end() {
+        assert_eq!(bound(false, "ctrl-a"), Some("sg_input::SelectAll"));
+        assert_eq!(bound(false, "ctrl-e"), None);
+        assert_eq!(bound(false, "cmd-a"), None, "the Windows key is no Select all");
+        assert_eq!(bound(true, "ctrl-a"), Some("sg_input::Home"));
+        assert_eq!(bound(true, "ctrl-e"), Some("sg_input::End"));
+        assert_eq!(bound(true, "cmd-a"), Some("sg_input::SelectAll"));
+        assert_eq!(bound(true, "cmd-v"), Some("sg_input::Paste"));
+        assert_eq!(bound(true, "ctrl-v"), None, "Ctrl+V is no paste on the mac");
+        assert_eq!(bound(false, "ctrl-v"), Some("sg_input::Paste"));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +115,8 @@ pub struct TextInput {
     /// The accessible name (the placeholder when empty) and help text.
     label: SharedString,
     help: SharedString,
+    /// Whether the last frame had the focus (a field the dialog host focuses selects its text, as Avalonia does).
+    had_focus: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -90,6 +136,7 @@ impl TextInput {
             disabled: false,
             label: SharedString::default(),
             help: SharedString::default(),
+            had_focus: false,
         }
     }
 
@@ -651,7 +698,14 @@ impl gpui::Element for TextElement {
 
 impl Render for TextInput {
     /// The text line only (the owner draws the field's frame, icon and clear button around it).
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // C#: a TextBox focused by `Focus(NavigationMethod.Tab)` (the dialog's first focus) selects its text.
+        let focused = self.focus_handle.is_focused(window);
+        if focused && !self.had_focus && crate::controls::button::is_host_focus(&self.focus_handle, cx) {
+            self.selected_range = 0..self.content.len();
+            self.selection_reversed = false;
+        }
+        self.had_focus = focused;
         let a11y = A11y::text_input(self.accessible_name().clone(), self.content.clone())
             .placeholder(self.placeholder.clone())
             .help(self.help.clone())

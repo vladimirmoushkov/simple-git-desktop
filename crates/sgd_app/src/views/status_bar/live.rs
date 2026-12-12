@@ -80,7 +80,7 @@ impl Right {
                 "dismiss-error",
                 &focus.dismiss,
                 Shape::Icon,
-                icon_glyph(ic::CLOSE, 12.),
+                icon_glyph(ic::CLOSE, 12., true, Palette::get(cx)),
                 workspace_commands::DISMISS_ERROR,
                 Some("Dismiss the error"),
                 cx,

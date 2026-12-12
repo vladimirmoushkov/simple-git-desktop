@@ -95,5 +95,5 @@ pub fn scroll_thumb(handle: &ScrollHandle, palette: &Palette) -> Option<AnyEleme
     let travel = (viewport - thumb).max(px(0.));
     let top = travel * ((-handle.offset().y) / max).clamp(0., 1.);
     let color: Hsla = palette.scroll_thumb;
-    Some(div().absolute().right(px(2.)).top(top).w(px(6.)).h(thumb).rounded(px(3.)).bg(color).into_any_element())
+    Some(div().absolute().right(px(2.)).top(top).w(px(2.)).h(thumb).rounded(px(1.)).bg(color).into_any_element())
 }

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Stateful, Styled, Window, div,
-    prelude::*, px,
+    Context, Div, IntoElement, MouseButton, MouseDownEvent, ParentElement, Stateful, Styled, Window, div, prelude::*,
+    px,
 };
 use sgd_workspace::commands::history_commands;
 use sgd_workspace::workflow::FileItem;
@@ -185,14 +185,14 @@ pub(super) fn commit_file_row(
         .px(px(4.))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select_file(view_index, cx)))
+        // The menu opens on the press, as the commit list's does.
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, _: &MouseDownEvent, _, cx| this.select_file(view_index, cx)),
-        )
-        .on_mouse_up(
-            MouseButton::Right,
-            cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                this.file_menu.update(cx, |menu, cx| menu.open_at(event.position, FILE_MENU, window, cx))
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                this.select_file(view_index, cx);
+                this.file_menu.update(cx, |menu, cx| menu.open_at(event.position, FILE_MENU, window, cx));
+                window.prevent_default();
             }),
         )
         .when(tooltips, |d| d.tooltip(tip(row.tooltip.clone())))

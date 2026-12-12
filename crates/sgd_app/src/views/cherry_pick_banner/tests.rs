@@ -72,7 +72,7 @@ fn commands(view: &mut ViewHarness) -> Entity<CommandRegistry> {
 }
 
 // C#: "a cherry-pick stopped before the app started shows its banner".
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_cherry_pick_stopped_before_the_app_started_shows_its_band_with_three_buttons(cx: &mut TestAppContext) {
     let (_sandbox, checkout, _tip) = stopped("cp_band_view");
     let (mut view, banner) = open(cx, &checkout);
@@ -113,7 +113,7 @@ fn a_cherry_pick_stopped_before_the_app_started_shows_its_band_with_three_button
 }
 
 // C#: "Continue waits for the conflict to be resolved", "taking the picked side resolves it and enables Continue".
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn continue_waits_for_the_conflict_and_finishes_the_cherry_pick(cx: &mut TestAppContext) {
     let (_sandbox, checkout, tip) = stopped("cp_continue_view");
     let (mut view, banner) = open(cx, &checkout);
@@ -144,7 +144,7 @@ fn continue_waits_for_the_conflict_and_finishes_the_cherry_pick(cx: &mut TestApp
 }
 
 // C#: "Abort asks first, and Cancel is the default", "Abort returns the branch to where it was".
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn abort_asks_first_and_returns_the_branch_to_where_it_was(cx: &mut TestAppContext) {
     let (_sandbox, checkout, tip) = stopped("cp_abort_view");
     let (mut view, banner) = open(cx, &checkout);

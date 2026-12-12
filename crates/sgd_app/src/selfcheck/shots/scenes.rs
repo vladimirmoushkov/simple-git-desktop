@@ -1,0 +1,147 @@
+//! The scenes of each area: a fresh window on a fixture, a few steps, and the shots they take. A step only does what
+//! a user (or a view test) does: runs a command, opens a sample dialog, presses keys, clicks a probe.
+
+use crate::workspace::Tab;
+
+use super::fixture::{self, Fixture};
+
+/// Which disposable repository a scene opens; `None` is the window with nothing open (the welcome view).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureKind {
+    Changes,
+    Stash,
+    Submodule,
+}
+
+pub fn make_fixture(kind: FixtureKind) -> Fixture {
+    match kind {
+        FixtureKind::Changes => fixture::changes("shots-changes", false, false),
+        FixtureKind::Stash => fixture::changes("shots-stash", true, false),
+        FixtureKind::Submodule => fixture::changes("shots-submodules", false, true),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// Runs a command by its id, as its button or key would (`sgd_workspace::commands`).
+    Command(&'static str),
+    /// Opens a sample dialog (`dialogs::samples::NAMES`).
+    Sample(&'static str),
+    /// Puts the status row into a state (`views::status_bar::demo::STATES`).
+    Status(&'static str),
+    /// Types a commit message into the composer.
+    Message(&'static str),
+    Tab(Tab),
+    /// GPUI keystrokes: "escape", "ctrl-2", "down down".
+    Keys(&'static str),
+    /// Clicks the middle of a bounds probe (`kit::probe`): "unstaged:0", "commit:0".
+    Click(&'static str),
+    Wait(u64),
+    /// Writes `<area>-<scene>-<theme>-<size>[-<name>].png`.
+    Shot(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub struct Scene {
+    pub name: &'static str,
+    pub fixture: Option<FixtureKind>,
+    pub steps: Vec<Step>,
+}
+
+fn scene(name: &'static str, steps: Vec<Step>) -> Scene {
+    Scene { name, fixture: Some(FixtureKind::Changes), steps }
+}
+
+/// A scene that opens one sample dialog over the window.
+fn dialog(name: &'static str) -> Scene {
+    scene(name, vec![Step::Sample(name), Step::Shot("")])
+}
+
+/// A scene that runs one command and shoots what it shows.
+fn command(name: &'static str, id: &'static str) -> Scene {
+    scene(name, vec![Step::Command(id), Step::Wait(300), Step::Shot("")])
+}
+
+/// The area's name as the files carry it.
+pub fn area_name(area: &str) -> &'static str {
+    super::SHOT_AREAS.iter().copied().find(|known| *known == area).unwrap_or("shell")
+}
+
+pub fn of_area(area: &str) -> Vec<Scene> {
+    use sgd_workspace::commands::{repository_commands as repo, settings_commands as settings};
+    match area {
+        // C#: `ShotRunner`: the two main views, a selection, the welcome state, and the status row's states.
+        "shell" => vec![
+            scene("changes", vec![Step::Message("Raise the moisture target on hot days"), Step::Shot("")]),
+            scene("changes-selected", vec![Step::Click("unstaged:0"), Step::Shot("")]),
+            scene("history", vec![Step::Tab(Tab::History), Step::Shot("")]),
+            scene("history-selected", vec![Step::Tab(Tab::History), Step::Click("commit:0"), Step::Shot("")]),
+            Scene { name: "welcome", fixture: None, steps: vec![Step::Shot("")] },
+            scene("focus-next-pane", vec![Step::Keys("f6"), Step::Shot("")]),
+            scene("busy", vec![Step::Status("busy"), Step::Shot("")]),
+            scene("error", vec![Step::Status("error"), Step::Shot("")]),
+            scene("notice", vec![Step::Status("notice"), Step::Shot("")]),
+        ],
+        // C#: `HeaderShots`: the selectors' flyouts, the sync menu and the dialogs the header opens.
+        "header" => {
+            let mut scenes = vec![
+                command("repositories", repo::SHOW_REPOSITORIES),
+                command("worktrees", repo::SHOW_WORKTREES),
+                command("branches", repo::SHOW_BRANCHES),
+                command("sync-menu", repo::SHOW_SYNC_MENU),
+            ];
+            for name in [
+                "clone",
+                "new-worktree",
+                "move-worktree",
+                "lock-worktree",
+                "delete-worktree",
+                "new-branch",
+                "long-branch",
+                "publish",
+                "rewrite-remote",
+                "switch",
+                "stash",
+            ] {
+                scenes.push(dialog(name));
+            }
+            scenes
+        }
+        // C#: `ChangesShots`: confirmations, messages and the commit editor over the Changes view.
+        "changes" => {
+            let mut scenes: Vec<Scene> =
+                ["confirm", "confirm-destructive", "message", "error"].into_iter().map(dialog).collect();
+            scenes.push(scene("commit-editor", vec![Step::Sample("commit-editor"), Step::Shot("")]));
+            scenes
+        }
+        "history" => vec![
+            scene("history", vec![Step::Tab(Tab::History), Step::Shot("")]),
+            scene("history-selected", vec![Step::Tab(Tab::History), Step::Click("commit:0"), Step::Shot("")]),
+            dialog("squash"),
+            dialog("undo"),
+        ],
+        // C#: `CherryPickShots`: the dialog in its three states.
+        "cherrypick" => ["cherry-pick", "cherry-pick-merge", "cherry-pick-long"].into_iter().map(dialog).collect(),
+        // C#: `SettingsShots`.
+        "settings" => vec![
+            command("settings", settings::OPEN_SETTINGS),
+            command("repository-settings", repo::REPOSITORY_SETTINGS),
+            command("identities", settings::EDIT_IDENTITIES),
+            command("github-accounts", settings::GITHUB_ACCOUNTS),
+        ],
+        // C#: `StashShots`: the Changes view of a checkout with two stash entries.
+        "stash" => vec![Scene { name: "changes", fixture: Some(FixtureKind::Stash), steps: vec![Step::Shot("")] }],
+        // C#: `SubmoduleShots`: the Changes view of a checkout with a submodule.
+        "submodules" => {
+            vec![Scene { name: "changes", fixture: Some(FixtureKind::Submodule), steps: vec![Step::Shot("")] }]
+        }
+        // C#: `SyncShots`: the sync menu and its card.
+        "sync" => vec![command("sync-menu", repo::SHOW_SYNC_MENU)],
+        // C#: `SpeedUpShots`: the status row's notices.
+        "speedup" => vec![
+            scene("notice-two", vec![Step::Status("notice-two"), Step::Shot("")]),
+            scene("notice", vec![Step::Status("notice"), Step::Shot("")]),
+        ],
+        _ => Vec::new(),
+    }
+}

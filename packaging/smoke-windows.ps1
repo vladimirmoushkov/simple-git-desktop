@@ -17,8 +17,9 @@
 
   The Rust edition (a package whose manifest says "edition": "rust", or that holds licenses\THIRD-PARTY-LICENSES.txt; force
   it with -Edition rust) has its own steps 3-6: the same resources check, then `--version` (exit 0, the package's
-  version), the self-check and the render marked WAIT until the Rust app has those modes (-WithSelfCheck runs the
-  self-check once it has), and a start on a private desktop of one cold-launch bench scenario on a disposable
+  version), `--selfcheck --area all` (the view tests' own steps on the real window, run from the packaged executable
+  without showing it), `--shots --area shell` (PNG renders of hidden windows) and a start on a private desktop of one
+  cold-launch bench scenario on a disposable
   repository, which must reach "usable" and "end" in the trace (docs/PACKAGING.md, "The Rust edition").
 
 .EXAMPLE
@@ -37,6 +38,7 @@ param(
     [int] $TimeoutMinutes = 30,
     [switch] $Keep,
     [ValidateSet('auto', 'csharp', 'rust')] [string] $Edition = 'auto',
+    # The Rust edition always runs the self-check now; the switch stays so that older command lines keep working.
     [switch] $WithSelfCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -47,7 +49,6 @@ $failures = 0
 function Pass([string] $text) { Write-Host "PASS  $text" }
 function Fail([string] $text) { Write-Host "FAIL  $text"; $script:failures++ }
 function Info([string] $text) { Write-Host "INFO  $text" }
-function Wait-For([string] $text) { Write-Host "WAIT  $text" }   # not a failure: the step cannot run yet
 function Finish {
     if ($failures -eq 0 -and -not $Keep) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
     else { Write-Host "working folder kept: $work" }
@@ -128,7 +129,7 @@ if ($info.ProductName -eq 'Simple Git Desktop' -and $info.ProductVersion -like "
     Pass "SimpleGitDesktop.exe: '$($info.FileDescription)' $($info.ProductVersion), file version $($info.FileVersion), icon present"
 } else { Fail "resources: product '$($info.ProductName)', version '$($info.ProductVersion)', icon $([bool]$icon)" }
 
-# The Rust edition's steps. The headless modes do not exist in the Rust app yet: those steps say so (WAIT).
+# The Rust edition's steps.
 $isRust = switch ($Edition) {
     'rust' { $true }
     'csharp' { $false }
@@ -144,13 +145,17 @@ if ($isRust) {
     $stray = @(Get-ChildItem -LiteralPath $appDir -File | Where-Object { $_.Name -notin 'SimpleGitDesktop.exe', 'README.txt' })
     if ($stray) { Fail "unexpected files beside the executable: $($stray.Name -join ', ')" } else { Pass 'the app is one executable (plus README.txt and licenses\)' }
 
-    if ($WithSelfCheck) {
-        $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        $code = Invoke-App $exe @('--selfcheck', '--area', 'all') @{} (Join-Path $work 'selfcheck.log') $TimeoutMinutes
-        if ($code -eq 0) { Pass "--selfcheck --area all ($([int]$clock.Elapsed.TotalSeconds) s)" }
-        else { Fail "--selfcheck --area all exit $code"; Get-Content (Join-Path $work 'selfcheck.log') -Tail 15 | ForEach-Object { "  | $_" } }
-    } else { Wait-For '--selfcheck --area all: waiting for the Rust app''s self-check mode (run with -WithSelfCheck once it exists)' }
-    Wait-For '--shots: waiting for the Rust app''s render mode'
+    # The view tests' own steps from the packaged executable: private Git configuration, temporary settings, no window.
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $code = Invoke-App $exe @('--selfcheck', '--area', 'all') @{} (Join-Path $work 'selfcheck.log') $TimeoutMinutes
+    $summary = (Get-Content (Join-Path $work 'selfcheck.log') | Select-String '^(PASS|FAIL)  \S+\s+exit' | ForEach-Object { ($_.Line -split '\s+')[1, 0] -join ' ' }) -join '; '
+    if ($code -eq 0) { Pass "--selfcheck --area all ($([int]$clock.Elapsed.TotalSeconds) s): $summary" }
+    else { Fail "--selfcheck --area all exit ${code}: $summary"; Get-Content (Join-Path $work 'selfcheck.log') -Tail 15 | ForEach-Object { "  | $_" } }
+    # PNG renders of windows that are never shown (the area makes its own disposable repository).
+    $code = Invoke-App $exe @('--shots', (Join-Path $work 'shots'), '--area', 'shell') @{} (Join-Path $work 'shots.log') 15
+    $pngs = @(Get-ChildItem (Join-Path $work 'shots') -Filter *.png -Recurse -ErrorAction SilentlyContinue | Where-Object Length -gt 1KB)
+    if ($code -eq 0 -and $pngs.Count -gt 0) { Pass "--shots --area shell: $($pngs.Count) PNG files" }
+    else { Fail "--shots exit $code, $($pngs.Count) PNG files"; Get-Content (Join-Path $work 'shots.log') -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object { "  | $_" } }
 
     # A disposable repository (fictional names), and the start on a private desktop: nothing is shown on the desktop.
     $fixtureRoot = Join-Path $work 'fixture'

@@ -1,6 +1,6 @@
 //! View tests of the stash row and pane: the equivalents of C#'s `StashSelfCheck.Changes` (the `changes` area), on a
-//! disposable repository with three stashes. The checks of focus moving (Tab reaches the row, focus on the first stash)
-//! belong to the keyboard and focus work (docs/RUST.md, "Focus and keys": the window's root owns the lists' focus).
+//! disposable repository with three stashes, and of its keyboard focus (Tab reaches the row, Enter or Space opens the
+//! list, focus on the highlighted stash, Back returns to the row; C#'s `Sidebar.OnStashPageChanged`).
 
 use std::path::PathBuf;
 
@@ -123,7 +123,7 @@ fn request_path(view: &mut ViewHarness) -> Option<String> {
 }
 
 // C#: StashSelfCheck.Changes, "the row under the lists".
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_stash_row_counts_the_stashes_and_names_those_from_this_branch(cx: &mut TestAppContext) {
     let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_row_view");
     let row = view.bounds("stash-row").expect("the stash row is drawn");
@@ -139,7 +139,7 @@ fn the_stash_row_counts_the_stashes_and_names_those_from_this_branch(cx: &mut Te
 }
 
 // C#: "Enter on the stash row opens the list in the Changes tab", the list's rows, names and keys.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut TestAppContext) {
     let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_list_view");
     view.click("stash-row");
@@ -238,7 +238,7 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
 }
 
 // C#: "Apply (the button)", "Apply and delete (the … menu)" and "Delete asks first".
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn apply_apply_and_delete_and_delete_work_from_the_stash_pane(cx: &mut TestAppContext) {
     let (_sandbox, main, mut view) = open_with_stashes(cx, "stash_actions_view");
     let list = stashes(&mut view);
@@ -309,7 +309,7 @@ fn apply_apply_and_delete_and_delete_work_from_the_stash_pane(cx: &mut TestAppCo
 }
 
 // C#: the file list's context menu (Reveal in the file manager, Open terminal here, Copy path).
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_right_click_on_a_stash_file_selects_it_and_opens_its_menu(cx: &mut TestAppContext) {
     let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_menu_view");
     view.click("stash-row");
@@ -330,4 +330,88 @@ fn a_right_click_on_a_stash_file_selects_it_and_opens_its_menu(cx: &mut TestAppC
     view.press("escape");
     assert!(A11yTree::of(&mut view.cx).find(Role::Menu, "File actions").is_none());
     assert_eq!(page(&mut view), StashPage::Detail);
+}
+
+/// What a screen reader reports as focused: its role and name (the active descendant when a list claims one).
+fn focused(view: &mut ViewHarness) -> Option<(String, String)> {
+    let tree = A11yTree::of(&mut view.cx);
+    tree.focused().map(|node| (node.role.clone(), node.name().to_string()))
+}
+
+/// Tab until the focused node's name starts with `name`; false after a few presses (C#: the row is a button).
+fn tab_to(view: &mut ViewHarness, name: &str) -> bool {
+    for _ in 0..8 {
+        view.press("tab");
+        if focused(view).is_some_and(|(_, focused)| focused.starts_with(name)) {
+            return true;
+        }
+    }
+    false
+}
+
+// C#: the stash row is a `Button` (a tab stop; Enter and Space press it), and `Sidebar.OnStashPageChanged` moves focus
+// into the list when it opens and back to the row after Back.
+#[sgd_selfcheck_macros::view_test]
+fn the_stash_row_is_a_tab_stop_that_enter_and_space_press_and_focus_follows_the_pane(cx: &mut TestAppContext) {
+    let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_row_keys");
+    assert!(tab_to(&mut view, "Stashes, 3"), "Tab reaches the stash row: {:?}", focused(&mut view));
+    view.press("enter");
+    wait_page(&mut view, StashPage::List);
+    // Focus is in the list: its highlighted stash is the active descendant, and Down moves it.
+    let name = focused(&mut view).map(|(_, name)| name).unwrap_or_default();
+    assert!(name.starts_with("Fix the login form validation"), "the first stash is focused: {name}");
+    view.press("down");
+    let name = focused(&mut view).map(|(_, name)| name).unwrap_or_default();
+    assert!(name.starts_with("Work in progress"), "Down moves the active descendant: {name}");
+    // Esc goes back: focus returns to the row, and Space opens the list again.
+    view.press("escape");
+    wait_page(&mut view, StashPage::None);
+    assert!(
+        focused(&mut view).is_some_and(|(_, name)| name.starts_with("Stashes, 3")),
+        "focus returned to the stash row: {:?}",
+        focused(&mut view)
+    );
+    view.press("space");
+    wait_page(&mut view, StashPage::List);
+    // The list kept its highlight ("Work in progress", one file).
+    view.press("enter");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 1);
+    // In a stash the open file is the active descendant; Back, Back returns to the row.
+    let name = focused(&mut view).map(|(_, name)| name).unwrap_or_default();
+    assert!(name.contains("README.md"), "the stash's first file is focused: {name}");
+    view.press("escape");
+    wait_page(&mut view, StashPage::List);
+    assert!(
+        focused(&mut view).is_some_and(|(_, name)| name.starts_with("Work in progress") || name.starts_with("Fix"))
+    );
+    view.press("escape");
+    wait_page(&mut view, StashPage::None);
+    assert!(focused(&mut view).is_some_and(|(_, name)| name.starts_with("Stashes, 3")), "{:?}", focused(&mut view));
+}
+
+// C#: `MovePaneFocus` visits the title, the sidebar and `ActiveComparison.Diff`, which is the stash's while a stash is open.
+#[sgd_selfcheck_macros::view_test]
+fn f6_reaches_the_stash_comparison_while_the_stash_pane_is_open(cx: &mut TestAppContext) {
+    use crate::workspace::FocusPlace;
+    let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_f6");
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.press("enter");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 2);
+    let in_place = |view: &mut ViewHarness, place| {
+        let workspace = view.workspace.clone();
+        view.cx.update(|window, cx| workspace.read(cx).focus_in(place, window, cx))
+    };
+    assert!(in_place(&mut view, FocusPlace::Sidebar));
+    view.press("f6");
+    assert!(in_place(&mut view, FocusPlace::Comparison), "F6 reaches the stash's comparison");
+    view.press("f6");
+    assert!(in_place(&mut view, FocusPlace::Title));
+    view.press("f6");
+    assert!(in_place(&mut view, FocusPlace::Sidebar), "and round to the stash pane");
+    view.press("shift-f6");
+    view.press("shift-f6");
+    assert!(in_place(&mut view, FocusPlace::Comparison), "Shift+F6 goes back the same way");
 }

@@ -125,7 +125,7 @@ impl RenderOnce for Segment {
         let palette = *Palette::get(cx);
         let Self { id, label, icon: path, selected, tooltip, accessible_name, focus, on_press } = self;
         let color = if selected { palette.accent } else { palette.text_muted };
-        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
+        let ring = focus.as_ref().is_some_and(|focus| super::button::ring_visible(focus, window, cx));
         let mut segment = div()
             .id(id)
             .flex()

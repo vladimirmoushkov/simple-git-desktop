@@ -1,9 +1,12 @@
 //! Small drawing helpers shared by the views: icons, tooltips, buttons, badges, tags, hairlines and the two text
 //! elements that trim by themselves (a middle-trimmed name and a file path with a muted folder).
 
+use std::collections::HashMap;
+
 use gpui::{
-    AnyView, App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels,
-    Render, ShapedLine, SharedString, Size, Stateful, Style, Svg, TextRun, Window, div, point, prelude::*, px, svg,
+    AnyView, App, Bounds, Element, ElementId, EntityId, Global, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    LayoutId, Pixels, Render, ShapedLine, SharedString, Size, Stateful, Style, Svg, TextRun, Window, canvas, div,
+    point, prelude::*, px, svg,
 };
 
 use crate::assets::UI_FONT;
@@ -15,6 +18,8 @@ pub mod ic {
     pub const WORKTREE: &str = "icons/folder-tree.svg";
     pub const BRANCH: &str = "icons/git-branch.svg";
     pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
+    /// The combo box's glyph: 12 px wide at size 12, thin (C#: Fluent `ComboBox`).
+    pub const CHEVRON_COMBO: &str = "icons/chevron-down-wide.svg";
     pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
     pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
     pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
@@ -62,7 +67,12 @@ pub fn icon(path: &'static str, px_size: f32, color: Hsla) -> Svg {
 struct TextTip(SharedString);
 
 impl Render for TextTip {
-    fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        // C# hides a button's tooltip when its menu opens; here the tooltip would be drawn on top of the menu's items.
+        // A tooltip of something inside an open popup (the pointer is over it) still shows.
+        if popup_hides_tooltip(window.mouse_position(), cx) {
+            return div().into_any_element();
+        }
         let palette = Palette::get(cx);
         div()
             .px(px(8.))
@@ -73,6 +83,7 @@ impl Render for TextTip {
             .text_size(px(12.))
             .max_w(px(420.))
             .child(self.0.clone())
+            .into_any_element()
     }
 }
 
@@ -80,6 +91,46 @@ impl Render for TextTip {
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text: SharedString = text.into();
     move |_window, cx| cx.new(|_| TextTip(text.clone())).into()
+}
+
+/// The popups that are open (menus), by their owner's entity, with the bounds they were drawn at.
+#[derive(Default)]
+struct OpenPopups {
+    popups: HashMap<EntityId, Option<Bounds<Pixels>>>,
+}
+
+impl Global for OpenPopups {}
+
+/// Tells the tooltips that the popup of `owner` (a menu) opened or closed. While one is open, a tooltip is hidden
+/// unless the pointer is over a popup (so the trigger's own tooltip never covers the items). Pair an open popup with
+/// a [`popup_bounds`] child.
+pub fn set_popup_open(owner: EntityId, open: bool, cx: &mut App) {
+    let popups = cx.default_global::<OpenPopups>();
+    if open {
+        popups.popups.entry(owner).or_insert(None);
+    } else {
+        popups.popups.remove(&owner);
+    }
+}
+
+/// An invisible child for the popup's surface that records where it is drawn, for [`set_popup_open`].
+pub fn popup_bounds(owner: EntityId) -> impl IntoElement {
+    canvas(
+        move |bounds, _, cx| {
+            if let Some(slot) = cx.default_global::<OpenPopups>().popups.get_mut(&owner) {
+                *slot = Some(bounds);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Whether a tooltip is hidden now: a popup is open and the pointer is not over one.
+pub(crate) fn popup_hides_tooltip(pointer: gpui::Point<Pixels>, cx: &App) -> bool {
+    let Some(popups) = cx.try_global::<OpenPopups>() else { return false };
+    !popups.popups.is_empty() && !popups.popups.values().any(|bounds| bounds.is_some_and(|b| b.contains(&pointer)))
 }
 
 pub fn hline(color: Hsla) -> gpui::Div {
@@ -188,7 +239,7 @@ pub fn scrollbar(handle: &gpui::UniformListScrollHandle, palette: &Palette) -> O
     let thumb = (viewport * (viewport / content)).max(px(28.));
     let travel = (viewport - thumb).max(px(0.));
     let top = travel * ((-base.offset().y) / max).clamp(0., 1.);
-    Some(div().absolute().right(px(2.)).top(top).w(px(6.)).h(thumb).rounded(px(3.)).bg(palette.scroll_thumb))
+    Some(div().absolute().right(px(2.)).top(top).w(px(2.)).h(thumb).rounded(px(1.)).bg(palette.scroll_thumb))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -204,7 +255,18 @@ fn shape(window: &Window, text: &str, font_size: Pixels, font: &gpui::Font, colo
     window.text_system().shape_line(text, font_size, &[run(len, font, color)], None)
 }
 
-/// `text` cut in the middle ("long-na…me.rs") so that it fits `width`.
+/// Where a text too long for its width is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trim {
+    /// "long-na…me.rs": both ends stay (the end gets the extra character: extensions stay visible).
+    Middle,
+    /// "…\dev\orchard": the end stays.
+    Start,
+    /// "C:\Users…\orchard": the first `n` characters and the end stay (Avalonia's `PrefixCharacterEllipsis`).
+    Prefix(usize),
+}
+
+/// `text` cut so that it fits `width`.
 fn middle_trim(
     window: &Window,
     text: &str,
@@ -212,22 +274,24 @@ fn middle_trim(
     font_size: Pixels,
     font: &gpui::Font,
     color: Hsla,
-    start: bool,
+    trim: Trim,
 ) -> ShapedLine {
     let full = shape(window, text, font_size, font, color);
     if full.width <= width {
         return full;
     }
     let chars: Vec<char> = text.chars().collect();
-    // Keep `keep` characters, split between both ends (the end gets the extra one: extensions stay visible).
+    // Keep `keep` characters, split between both ends.
     let build = |keep: usize| -> String {
-        if start {
+        if trim == Trim::Start {
             let mut s = String::from("…");
             s.extend(chars[chars.len() - keep..].iter());
             return s;
         }
-        let tail = keep.div_ceil(2);
-        let head = keep - tail;
+        let (head, tail) = match trim {
+            Trim::Prefix(prefix) if keep > prefix => (prefix, keep - prefix),
+            _ => (keep / 2, keep.div_ceil(2)),
+        };
         let mut s: String = chars[..head].iter().collect();
         s.push('…');
         s.extend(chars[chars.len() - tail..].iter());
@@ -252,17 +316,22 @@ pub struct MiddleText {
     color: Hsla,
     font_size: f32,
     weight: gpui::FontWeight,
-    start: bool,
+    trim: Trim,
 }
 
 pub fn middle_text(text: impl Into<SharedString>, color: Hsla) -> MiddleText {
-    MiddleText { text: text.into(), color, font_size: 13., weight: gpui::FontWeight::NORMAL, start: false }
+    MiddleText { text: text.into(), color, font_size: 13., weight: gpui::FontWeight::NORMAL, trim: Trim::Middle }
 }
 
 impl MiddleText {
     /// Trim at the start instead of the middle ("…\dev\orchard"), for paths.
     pub fn trim_start(mut self) -> Self {
-        self.start = true;
+        self.trim = Trim::Start;
+        self
+    }
+    /// Keep the first `n` characters and the end ("C:\Users…\orchard"), for paths in a list.
+    pub fn keep_head(mut self, n: usize) -> Self {
+        self.trim = Trim::Prefix(n);
         self
     }
     pub fn size(mut self, px_size: f32) -> Self {
@@ -339,8 +408,7 @@ impl Element for MiddleText {
         cx: &mut App,
     ) {
         let font = self.font();
-        let line =
-            middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.start);
+        let line = middle_trim(window, &self.text, bounds.size.width, px(self.font_size), &font, self.color, self.trim);
         let line_height = px((self.font_size * 1.3).round());
         let _ = line.paint(bounds.origin, line_height, gpui::TextAlign::Left, None, window, cx);
     }
@@ -419,7 +487,7 @@ impl Element for PathText {
         let name_line = if name_full.width <= width {
             name_full
         } else {
-            middle_trim(window, &self.name, width, name_size, &font, self.color, false)
+            middle_trim(window, &self.name, width, name_size, &font, self.color, Trim::Middle)
         };
         let name_width = name_line.width;
         let _ = name_line.paint(point(bounds.origin.x, y_name), line_height, gpui::TextAlign::Left, None, window, cx);

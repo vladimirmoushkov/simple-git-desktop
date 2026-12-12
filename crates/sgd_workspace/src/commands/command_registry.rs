@@ -585,6 +585,13 @@ mod tests {
             assert!(registry.find_by_keystroke(&ctrl).is_none());
             let text = registry.command("repository.fetch").gesture_text().map(|text| text.to_string());
             assert_eq!(text.as_deref(), Some("⇧⌘F"));
+            // Primary+Enter (the composer's Commit) is Cmd+Enter on the Mac, and Ctrl+Enter is not it there.
+            let commit = Keystroke::parse_with_os("cmd-enter", OperatingSystem::Mac).unwrap();
+            assert_eq!(id_of(registry.find_by_keystroke(&commit)).as_deref(), Some("changes.commit"));
+            let ctrl_commit = Keystroke::parse_with_os("ctrl-enter", OperatingSystem::Mac).unwrap();
+            assert!(registry.find_by_keystroke(&ctrl_commit).is_none());
+            let text = registry.command("changes.commit").gesture_text().map(|text| text.to_string());
+            assert_eq!(text.as_deref(), Some("⌘↩"));
         });
         let windows = registry(cx, OsFamily::Windows);
         full(&windows, cx);

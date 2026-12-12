@@ -1,0 +1,15 @@
+[package]
+name = "sgd_selfcheck_macros"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The `view_test` attribute: a GPUI view test that the binary's --selfcheck mode can run too."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

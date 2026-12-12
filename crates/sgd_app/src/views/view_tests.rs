@@ -6,7 +6,7 @@ use sgd_workspace::commands::workspace_commands;
 
 use super::test_support::{Sandbox, ViewHarness};
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_changes_list_shows_the_checkouts_changed_files_and_a_click_selects_one(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_changes_list");
     let checkout = sandbox.repository("repo", &[("src/app.txt", "one\n"), ("readme.md", "hello\n")]);
@@ -30,7 +30,7 @@ fn the_changes_list_shows_the_checkouts_changed_files_and_a_click_selects_one(cx
     assert_eq!(view.read(|workspace, cx| workspace.selection_key(cx)), Some(format!("Unstaged:{second}")));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn f5_reads_the_checkout_again_and_the_list_shows_the_new_file(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_refresh");
     let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);

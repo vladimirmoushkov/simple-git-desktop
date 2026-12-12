@@ -1,6 +1,7 @@
 //! Buttons of the dialogs. C#: the `Button` control theme in `Theme/Controls.axaml` (secondary, `.primary`, `.danger`
 //! and `.icon`): 28 px high, 6 px radius, a hover and a pressed step, the disabled look by colour, a focus ring 2 px
-//! outside the button that shows for keyboard focus only.
+//! outside the button that shows for keyboard focus, and for focus the app moved there by itself (a dialog's first
+//! focus: C# calls `Focus(NavigationMethod.Tab)`, which shows the ring however the dialog was opened).
 //!
 //! Accessibility: both build an `A11y::button` node; the name is the label (or `accessible_name`), the icon button's
 //! name is its tooltip (as in C#, where `ToolTip.Tip` and `AutomationProperties.Name` are the same string). A disabled
@@ -17,6 +18,38 @@ use crate::kit::{icon, tip};
 use crate::palette::Palette;
 
 actions!(sg_button, [Press]);
+
+/// The control the app focused by itself (a dialog's first focus); it shows its focus ring until a click.
+#[derive(Default)]
+struct HostFocus(Option<FocusHandle>);
+
+impl gpui::Global for HostFocus {}
+
+/// Focuses `handle` as C#'s `Focus(NavigationMethod.Tab)` does: the focus ring shows even when the last input was the
+/// mouse. A mouse press anywhere in the window ends it (`clear_host_ring`).
+pub fn focus_with_ring(handle: &FocusHandle, window: &mut Window, cx: &mut App) {
+    cx.default_global::<HostFocus>().0 = Some(handle.clone());
+    window.focus(handle, cx);
+}
+
+/// A mouse press: focus the user moves by clicking shows no ring.
+pub fn clear_host_ring(cx: &mut App) {
+    if let Some(host) = cx.try_global::<HostFocus>()
+        && host.0.is_some()
+    {
+        cx.global_mut::<HostFocus>().0 = None;
+    }
+}
+
+/// Whether the app (a dialog's first focus) placed focus on `focus` and no click has taken it since.
+pub fn is_host_focus(focus: &FocusHandle, cx: &App) -> bool {
+    cx.try_global::<HostFocus>().is_some_and(|host| host.0.as_ref() == Some(focus))
+}
+
+/// Whether a focused control draws its ring: keyboard focus, or focus the app placed there itself.
+pub fn ring_visible(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
+    focus.is_focused(window) && (window.last_input_was_keyboard() || is_host_focus(focus, cx))
+}
 
 /// Enter and Space press the focused button (the host's Enter, which accepts the dialog, is shadowed by it).
 pub fn bind_keys(cx: &mut App) {
@@ -230,7 +263,7 @@ impl RenderOnce for Button {
         let look = look(self.kind, self.enabled, &palette);
         let enabled = self.enabled;
         let focus = self.focus.map(|focus| focus.tab_stop(enabled));
-        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
+        let ring = focus.as_ref().is_some_and(|focus| ring_visible(focus, window, cx));
         let on_press: Option<std::rc::Rc<PressHandler>> = self.on_press.map(std::rc::Rc::new);
         let help = match &self.marked {
             Some(marked) => access_keys::help_with(self.help.as_ref(), marked),
@@ -333,7 +366,7 @@ pub fn icon_button(
     let tooltip: SharedString = tooltip.into();
     let size = if small { 22. } else { 28. };
     let focus = focus.map(|focus| focus.clone().tab_stop(enabled));
-    let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
+    let ring = focus.as_ref().is_some_and(|focus| ring_visible(focus, window, cx));
     let on_press = std::rc::Rc::new(on_press);
     let (fg, hover_bg, hover_fg) = if enabled {
         (palette.text_muted, palette.row_hover, palette.text)

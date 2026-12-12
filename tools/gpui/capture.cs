@@ -5,7 +5,7 @@
 //       [--steps "wait 1500; shot out/a.png; click 300 22; wait 300; shot out/b.png; key F5; type abc; wheel 900 400 -3"]
 //
 // Coordinates are window client pixels (the PNG's pixels). Steps: wait <ms>, shot <png>, click <x> <y>,
-// rclick <x> <y>, move <x> <y>, key <name> (F5, Enter, Escape, Down, Up, Tab, Home, End, PageDown, PageUp, Space,
+// rclick <x> <y>, drag <x1> <y1> <x2> <y2>, move <x> <y>, key <name> (F5, Enter, Escape, Down, Up, Tab, Home, End, PageDown, PageUp, Space,
 // A-Z, 0-9, comma, period, backspace, delete; ctrl+/shift+/alt+ prefixes), type <text>, wheel <x> <y> <notches>,
 // uia <txt> (the window's UI Automation tree as a screen reader on the same desktop reads it: see Uia below).
 // Exit code 0 = all shots and dumps written.
@@ -99,6 +99,21 @@ try
                     Thread.Sleep(150);
                     N.PostMessageW(hwnd, down, mk, P(p[0], p[1]));
                     N.PostMessageW(hwnd, up, 0, P(p[0], p[1]));
+                    break;
+                }
+            case "drag":
+                {
+                    // Press at the first point, move to the second with the left button down, release there.
+                    var p = Ints();
+                    N.PostMessageW(hwnd, 0x0200, 0, P(p[0], p[1]));
+                    Thread.Sleep(150);
+                    N.PostMessageW(hwnd, 0x0201, 1, P(p[0], p[1]));
+                    for (var step = 1; step <= 6; step++)
+                    {
+                        N.PostMessageW(hwnd, 0x0200, 1, P(p[0] + (p[2] - p[0]) * step / 6, p[1] + (p[3] - p[1]) * step / 6));
+                        Thread.Sleep(30);
+                    }
+                    N.PostMessageW(hwnd, 0x0202, 0, P(p[2], p[3]));
                     break;
                 }
             case "wheel":

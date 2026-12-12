@@ -1,6 +1,7 @@
-//! The command-line modes that never open a window: `--version` and `--help`. They run before GPUI starts, so they
-//! are instant and work without a display (the packaging smoke tests and the macOS bundle check start the app this
-//! way). Any other argument is the checkout to open, as in the C# app.
+//! The command-line modes that never open a window: `--version` and `--help`, and the headless `--selfcheck` and
+//! `--shots` (see `selfcheck`). `--version` and `--help` run before GPUI starts, so they are instant and work without a
+//! display (the packaging smoke tests and the macOS bundle check start the app this way). Any other argument is the
+//! checkout to open, as in the C# app.
 //!
 //! On Windows the release executable is a GUI-subsystem program: a terminal does not wait for it and gives it no
 //! console. [`attach_parent_console`] connects it to the console of the process that started it, when there is one,
@@ -13,6 +14,33 @@ pub enum Action {
     Print(String),
     /// Start the application.
     Run,
+    /// `--selfcheck` or `--shots`: a headless mode, run by `selfcheck::run` (it never shows a window).
+    Headless(Headless),
+    /// A command line that makes no sense: print this text to the standard error and exit with 2.
+    Usage(String),
+}
+
+/// Which headless mode, and its options (C#: `Program.cs` and `AreaRunner`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Headless {
+    pub mode: HeadlessMode,
+    /// `--area <name>`; the default is `shell`.
+    pub area: String,
+    /// `--repo <checkout>`.
+    pub repository: Option<std::path::PathBuf>,
+    /// `--large <checkout>`.
+    pub large: Option<std::path::PathBuf>,
+    /// `--filter <text>` (self-check only): the checks whose name contains the text.
+    pub filter: Option<String>,
+    /// `--list` (self-check only): print the checks of the area and exit.
+    pub list: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadlessMode {
+    SelfCheck,
+    /// `--shots <dir>`.
+    Shots(std::path::PathBuf),
 }
 
 /// The text of `--version`: the product name, the version and, when the build knew it, the commit.
@@ -27,8 +55,12 @@ pub fn version_text() -> String {
 
 fn help_text() -> String {
     format!(
-        "{}\n\nUsage: SimpleGitDesktop [PATH-TO-CHECKOUT]\n       SimpleGitDesktop --version | --help\n\n\
+        "{}\n\nUsage: SimpleGitDesktop [PATH-TO-CHECKOUT]\n       SimpleGitDesktop --version | --help\n       \
+         SimpleGitDesktop --selfcheck [--area shell|header|changes|history|cherrypick|settings|submodules|all]\n       \
+         SimpleGitDesktop --shots DIRECTORY [--area NAME]\n\n\
          Opens the checkout at PATH (a linked worktree too).\n\
+         --selfcheck runs the area's checks on the real window without showing it (exit code 0: all passed);\n\
+         --shots renders the area's states to PNG files.\n\
          SIMPLE_GIT_DESKTOP_SETTINGS_PATH names another settings file.\n\
          https://github.com/vladimirmoushkov/simple-git-desktop",
         version_text()
@@ -40,7 +72,52 @@ pub fn parse(arguments: &[std::ffi::OsString]) -> Action {
     match arguments.first().and_then(|first| first.to_str()) {
         Some("--version" | "-V") => Action::Print(version_text()),
         Some("--help" | "-h" | "-?") => Action::Print(help_text()),
+        Some("--selfcheck" | "--shots") => match parse_headless(arguments) {
+            Ok(headless) => Action::Headless(headless),
+            Err(message) => Action::Usage(message),
+        },
         _ => Action::Run,
+    }
+}
+
+/// `--selfcheck [--area <a>] [--repo <path>] [--large <path>] [--filter <text>] [--list]` or
+/// `--shots <dir> [--area <a>] [--repo <path>] [--large <path>]`, the options in any order (C#: `Program.cs`).
+fn parse_headless(arguments: &[std::ffi::OsString]) -> Result<Headless, String> {
+    let mut mode = None;
+    let mut headless = Headless {
+        mode: HeadlessMode::SelfCheck,
+        area: "shell".into(),
+        repository: None,
+        large: None,
+        filter: None,
+        list: false,
+    };
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        let name = argument.to_str().unwrap_or_default();
+        let mut value = |what: &str| rest.next().ok_or_else(|| format!("{name} needs {what}."));
+        match name {
+            "--selfcheck" => mode = Some(HeadlessMode::SelfCheck),
+            "--shots" => mode = Some(HeadlessMode::Shots(value("a folder for the renders")?.into())),
+            "--area" => {
+                headless.area =
+                    value("an area name")?.to_str().ok_or("the area name is not text.")?.to_ascii_lowercase()
+            }
+            "--repo" => headless.repository = Some(value("a checkout")?.into()),
+            "--large" => headless.large = Some(value("a checkout")?.into()),
+            "--filter" => headless.filter = Some(value("a text")?.to_string_lossy().into_owned()),
+            "--list" => headless.list = true,
+            other => return Err(format!("Unknown option \u{201c}{other}\u{201d} for {}.", mode_name(mode.as_ref()))),
+        }
+    }
+    headless.mode = mode.ok_or("Use --selfcheck or --shots <folder>.")?;
+    Ok(headless)
+}
+
+fn mode_name(mode: Option<&HeadlessMode>) -> &'static str {
+    match mode {
+        Some(HeadlessMode::Shots(_)) => "--shots",
+        _ => "--selfcheck",
     }
 }
 
@@ -115,7 +192,30 @@ mod tests {
     fn a_path_or_nothing_runs_the_app() {
         assert!(matches!(parse(&args(&[])), Action::Run));
         assert!(matches!(parse(&args(&["C:/work/checkout"])), Action::Run));
-        assert!(matches!(parse(&args(&["--selfcheck", "--area", "all"])), Action::Run));
+    }
+
+    #[test]
+    fn the_headless_modes_take_their_options_in_any_order() {
+        let Action::Headless(check) = parse(&args(&["--selfcheck", "--area", "All", "--filter", "stash"])) else {
+            panic!("--selfcheck is a headless mode")
+        };
+        assert_eq!(check.mode, HeadlessMode::SelfCheck);
+        assert_eq!((check.area.as_str(), check.filter.as_deref()), ("all", Some("stash")));
+        let Action::Headless(shots) = parse(&args(&["--shots", "out", "--area", "history", "--repo", "c"])) else {
+            panic!("--shots is a headless mode")
+        };
+        assert_eq!(shots.mode, HeadlessMode::Shots("out".into()));
+        assert_eq!((shots.area.as_str(), shots.repository), ("history", Some("c".into())));
+        // The default area is the shell, as in the C# app.
+        let Action::Headless(plain) = parse(&args(&["--selfcheck"])) else { panic!() };
+        assert_eq!(plain.area, "shell");
+    }
+
+    #[test]
+    fn a_headless_command_line_that_makes_no_sense_is_a_usage_error() {
+        assert!(matches!(parse(&args(&["--shots"])), Action::Usage(_)));
+        assert!(matches!(parse(&args(&["--selfcheck", "--area"])), Action::Usage(_)));
+        assert!(matches!(parse(&args(&["--selfcheck", "--bogus"])), Action::Usage(_)));
     }
 
     #[test]

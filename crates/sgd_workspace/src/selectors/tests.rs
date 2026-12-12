@@ -158,3 +158,15 @@ fn worktree_rows_show_tags_and_missing_ones_cannot_be_chosen() {
     assert_eq!(detached.item.detail.as_deref(), Some("b72f0c15 (detached)"));
     assert_eq!(detached.item.tags, ["Locked"]);
 }
+
+#[test]
+fn a_repository_row_shows_its_path_with_the_platform_separator() {
+    use crate::settings::RecentRepository;
+
+    let entry =
+        RecentRepository::new("C:/Users/ada/orchard/.git", "C:/Users/ada/orchard", "C:/Users/ada/orchard", None);
+    let item = RepositoryItem::new(entry, false, None, false, None);
+    let shown = "C:/Users/ada/orchard".replace('/', std::path::MAIN_SEPARATOR_STR);
+    assert_eq!(item.item.subtitle.as_deref(), Some(shown.as_str()));
+    assert_eq!(item.item.tooltip.as_deref(), Some(shown.as_str()));
+}

@@ -8,7 +8,8 @@
 #![allow(clippy::too_many_arguments)]
 
 pub(crate) mod icons;
-#[cfg(test)]
+mod selection;
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 mod view;
 
@@ -19,8 +20,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, Hsla, IntoElement, Pixels,
-    Render, SharedString, Subscription, Window, canvas, div, prelude::*, px,
+    Anchor, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, Hsla, IntoElement,
+    Pixels, Point, Render, SharedString, Subscription, Window, canvas, div, prelude::*, px,
 };
 use sgd_core::DiffRequest;
 use sgd_model::Status;
@@ -32,6 +33,7 @@ use ui::Tooltip;
 pub use self::view::ViewProbe;
 use self::view::{DiffEvent, DiffView};
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
+use crate::controls::menu::{MenuChoice, MenuItemSpec};
 use crate::controls::{CommandMenu, MenuEntry};
 use crate::kit::tip;
 use crate::palette::Palette;
@@ -162,6 +164,8 @@ pub struct ComparisonPane {
     shared: Option<Entity<LayoutChoice>>,
     /// The "More" menu and where its button was drawn last frame.
     menu: Entity<CommandMenu>,
+    /// The diff's own context menu (Copy, Select all), opened by a right-click on the text.
+    context_menu: Entity<CommandMenu>,
     more_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A notice, an error or a reused comparison that must report `Shown` once it is on screen.
     pending_shown: Option<(DiffRequest, usize)>,
@@ -193,6 +197,7 @@ impl ComparisonPane {
     pub fn new(workflow: Entity<ComparisonWorkflow>, cx: &mut Context<Self>) -> Self {
         let diff = cx.new(DiffView::new);
         let menu = cx.new(|cx| CommandMenu::new("More comparison actions", cx));
+        let context_menu = cx.new(|cx| CommandMenu::new("Comparison", cx));
         let shared = cx.try_global::<SharedLayout>().map(|shared| shared.0.clone());
         let layout = shared.as_ref().map_or(Layout::Split, |shared| shared.read(cx).layout());
         let mut subscriptions = vec![
@@ -222,12 +227,71 @@ impl ComparisonPane {
             layout,
             shared,
             menu,
+            context_menu,
             more_bounds: Rc::default(),
             pending_shown: None,
             _subscriptions: subscriptions,
         };
+        let pane = cx.weak_entity();
+        this.diff.update(cx, |diff, _| {
+            diff.set_context_menu_handler(Box::new(move |position, has_selection, window, cx| {
+                pane.update(cx, |pane, cx| pane.open_context_menu(position, has_selection, window, cx)).ok();
+            }));
+        });
         this.sync_document(false, cx);
         this
+    }
+
+    /// The diff's context menu (C#: the `ContextFlyout` of the `DiffView`): Copy, which needs a selection, and
+    /// Select all. Neither is a command (Primary+C and Primary+A belong to the focused text), so the items carry their
+    /// own actions.
+    fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        has_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let primary = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+        let diff = self.diff.clone();
+        let copy = {
+            let diff = diff.clone();
+            MenuChoice::Item(MenuItemSpec {
+                id: "diff:copy".into(),
+                label: "Copy".into(),
+                detail: None,
+                tooltip: if has_selection {
+                    format!("Copy the selected text ({primary}C)").into()
+                } else {
+                    "Select some text first".into()
+                },
+                enabled: has_selection,
+                checked: None,
+                run: Rc::new(move |_, cx| diff.update(cx, |diff, cx| diff.copy_selection(cx))),
+            })
+        };
+        let select_all = MenuChoice::Item(MenuItemSpec {
+            id: "diff:select-all".into(),
+            label: "Select all".into(),
+            detail: None,
+            tooltip: format!("Select all the text of this side ({primary}A)").into(),
+            enabled: true,
+            checked: None,
+            run: Rc::new(move |_, cx| diff.update(cx, |diff, cx| diff.select_all(cx))),
+        });
+        self.context_menu
+            .update(cx, |menu, cx| menu.open_custom(position, Anchor::TopLeft, &[copy, select_all], window, cx));
+    }
+
+    /// The menu key and Shift+F10 with the diff focused (C#: Avalonia opens the focused control's `ContextFlyout`): the
+    /// menu opens near the top-left of the diff. False when the diff is not drawn yet.
+    pub fn open_context_menu_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let diff = self.diff.read(cx);
+        let Some(bounds) = diff.probe().bounds else { return false };
+        let has_selection = diff.has_selection();
+        let at = Point { x: bounds.left() + px(48.), y: bounds.top() + px(48.) };
+        self.open_context_menu(at, has_selection, window, cx);
+        true
     }
 
     pub fn workflow(&self) -> &Entity<ComparisonWorkflow> {
@@ -497,6 +561,7 @@ impl Render for ComparisonPane {
             .child(div().h(px(1.0)).w_full().bg(palette.line))
             .child(content)
             .child(self.menu.clone())
+            .child(self.context_menu.clone())
     }
 }
 

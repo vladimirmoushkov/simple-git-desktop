@@ -97,7 +97,7 @@ impl RenderOnce for CheckBox {
         let enabled = self.enabled;
         let checked = self.checked;
         let focus = self.focus.map(|focus| focus.tab_stop(enabled));
-        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
+        let ring = focus.as_ref().is_some_and(|focus| super::button::ring_visible(focus, window, cx));
         let (box_bg, box_border, tick) = match (checked, enabled) {
             (true, true) => (palette.accent, palette.accent, palette.accent_text),
             (true, false) => (palette.text_disabled, palette.text_disabled, palette.panel_bg),

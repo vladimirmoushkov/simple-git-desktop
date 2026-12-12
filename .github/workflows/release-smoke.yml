@@ -3,7 +3,7 @@
 # packaging/smoke-*.{ps1,sh}, the MSI installed per user, the .deb, .rpm and Arch packages in clean containers, and the
 # DMG attached on a Mac. Each job writes a table of its checks to the run's summary.
 #
-# Two editions: the Rust (GPUI) app from 0.35.0 on, and the .NET (Avalonia) app before it. The `release` job decides
+# Two editions: the Rust (GPUI) app from 1.0.0-rc.1 on, and the .NET (Avalonia) app before it. The `release` job decides
 # (the version, cross-checked against Cargo.toml in the tag's sources). The Rust edition needs no fixture script (its
 # self-check makes its own repository), runs the smoke scripts with their Rust edition flag and tests the Linux
 # packages with packaging/rust/linux-package-test.sh; the .NET edition keeps its steps for older tags
@@ -17,12 +17,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to test, for example v0.35.0-rc.1 (empty for the latest release; a pre-release needs its tag)
+        description: Release tag to test, for example v1.0.0-rc.1 (empty for the latest release; a pre-release needs its tag)
         required: false
         default: ""
         type: string
       edition:
-        description: auto tells the editions apart by the tag's version (0.35.0 and later are Rust)
+        description: auto tells the editions apart by the tag's version (1.0.0 and later, pre-releases included, are Rust)
         required: false
         default: auto
         type: choice
@@ -68,12 +68,12 @@ jobs:
           gh release view "$tag" --json name,tagName,publishedAt,assets \
             --jq '"\(.name) (\(.tagName)), published \(.publishedAt): \([.assets[].name] | join(", "))"'
           version=${tag#v}
-          # The edition: 0.35.0 and later are the Rust app. The tag's sources must agree: the Rust app's workspace
+          # The edition: 1.0.0 and later are the Rust app. The tag's sources must agree: the Rust app's workspace
           # has a Cargo.toml at its root, the .NET app's does not.
           if ! [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.]+)?$ ]]; then
             echo "::error::'$tag' is not v<major>.<minor>.<patch>[-<pre-release>]"; exit 1
           fi
-          if [ "$((10#${BASH_REMATCH[1]}))" -gt 0 ] || [ "$((10#${BASH_REMATCH[2]}))" -ge 35 ]; then by_version=rust; else by_version=csharp; fi
+          if [ "$((10#${BASH_REMATCH[1]}))" -ge 1 ]; then by_version=rust; else by_version=csharp; fi
           if gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$tag" --silent 2>/dev/null; then by_tree=rust; else by_tree=csharp; fi
           edition=${EDITION_INPUT:-auto}
           if [ "$edition" = auto ]; then

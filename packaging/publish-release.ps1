@@ -27,8 +27,8 @@
   the repository's Actions), git, PowerShell 7.4. Never pushes, never tags.
 
 .EXAMPLE
-  pwsh packaging/publish-release.ps1 -Tag v0.35.0-rc.1 -NotesFile artifacts/release-notes-0.35.0-rc.1.md
-  pwsh packaging/publish-release.ps1 -Tag v0.35.0-rc.1 -NotesFile notes.md -Create
+  pwsh packaging/publish-release.ps1 -Tag v1.0.0-rc.1 -NotesFile artifacts/release-notes-1.0.0-rc.1.md
+  pwsh packaging/publish-release.ps1 -Tag v1.0.0-rc.1 -NotesFile notes.md -Create
 #>
 [CmdletBinding()]
 param(
@@ -49,7 +49,9 @@ $version = $Matches[1]; $numeric = $Matches[2]
 $prerelease = if ($Matches.Count -gt 3 -and $Matches[3]) { $Matches[3] } else { $null }
 if (-not (Test-Path -LiteralPath $NotesFile -PathType Leaf)) { throw "Release notes file not found: $NotesFile" }
 $NotesFile = (Resolve-Path -LiteralPath $NotesFile).Path
-if (-not $Title) { $Title = "Simple Git Desktop $version" }
+if (-not $Title) {
+    $Title = if ($prerelease -match '^rc\.(\d+)$' -and $numeric -match '^(\d+\.\d+)\.0$') { "Simple Git Desktop $($Matches[1]) RC$($prerelease.Substring(3))" } else { "Simple Git Desktop $version" }
+}
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root "artifacts/release/$Tag" }
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'The GitHub CLI (gh) is not on the path' }
 $repoArgs = if ($Repo) { @('--repo', $Repo) } else { @() }

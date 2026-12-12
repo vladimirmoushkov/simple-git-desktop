@@ -566,7 +566,10 @@ mod tests {
         assert_eq!(settings.git_path.as_deref(), Some("C:\\Program Files\\Git\\cmd\\git.exe"));
         assert_eq!(settings.recent.len(), 2);
         assert_eq!(settings.recent[1].alias, None);
-        assert_eq!(settings.recent[1].caption(), "other");
+        // The fixture holds Windows paths; only Windows splits them at the backslash.
+        if cfg!(windows) {
+            assert_eq!(settings.recent[1].caption(), "other");
+        }
         assert_eq!(settings.remote_authentications[0].authentication.kind, GitAuthenticationKind::OpenSshKey);
         assert_eq!(settings.remote_authentications[1].authentication.client_path, None);
         assert_eq!(settings.theme, ThemePreference::System);

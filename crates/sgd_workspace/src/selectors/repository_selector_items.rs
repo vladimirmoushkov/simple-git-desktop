@@ -31,8 +31,9 @@ impl RepositoryItem {
         is_missing: bool,
         detail: Option<String>,
     ) -> Self {
-        let mut item =
-            SelectorItem::new(entry.common_directory.clone(), entry.caption(), detail, Some(entry.main_path.clone()));
+        // Shown with the platform's separator, whatever the settings file holds (C:/Users/orchard on Windows).
+        let path = PathKeys::normalize(&entry.main_path);
+        let mut item = SelectorItem::new(entry.common_directory.clone(), entry.caption(), detail, Some(path.clone()));
         item.is_current = is_current;
         item.is_enabled = !is_missing;
         item.tags = if is_missing {
@@ -42,7 +43,7 @@ impl RepositoryItem {
         } else {
             Vec::new()
         };
-        item.tooltip = Some(if is_missing { format!("Missing: {}", entry.main_path) } else { entry.main_path.clone() });
+        item.tooltip = Some(if is_missing { format!("Missing: {path}") } else { path });
         let open_path = open_path.unwrap_or_else(|| entry.checkout_path.clone());
         Self { item, entry, open_path, is_missing, is_submodule: false }
     }

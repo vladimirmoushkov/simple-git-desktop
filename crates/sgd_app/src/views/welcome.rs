@@ -22,6 +22,9 @@ use crate::controls::ButtonKind;
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
 use crate::dialogs::command_button;
 use crate::kit::{ic, icon};
+
+/// The welcome icon: the worktree icon drawn with a 1.5 stroke (Lucide's own is 2).
+const WELCOME_ICON: &str = "icons/folder-tree-thin.svg";
 use crate::palette::Palette;
 
 pub struct WelcomeView {
@@ -110,7 +113,8 @@ impl Render for WelcomeView {
                 .flex_col()
                 .gap(px(6.))
                 .children(notice.map(|notice| self.git_missing_panel(notice, &palette, cx)))
-                .child(div().mb(px(2.)).child(icon(ic::WORKTREE, 32., palette.accent)))
+                // C#: `Icon Size="32" Stroke="1.5"` with an 8 px margin under it, on top of the stack's 6 px spacing.
+                .child(div().mb(px(8.)).child(icon(WELCOME_ICON, 32., palette.accent)))
                 .child(
                     div()
                         .id("welcome-title")

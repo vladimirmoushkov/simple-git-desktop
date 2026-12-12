@@ -219,6 +219,34 @@ fn a_long_notice_trims_and_its_button_stays_whole_beside_it_at_the_minimum_windo
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn two_notice_buttons_stay_whole_beside_a_trimmed_text_at_the_minimum_window(cx: &mut TestAppContext) {
+    let (_sandbox, mut view) = open(cx, "status_two_buttons");
+    view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
+    let operations = operations(&mut view);
+    let actions = vec![NoticeAction::new("Speed up", |_, _| {}), NoticeAction::new("Not now", |_, _| {})];
+    view.cx.update(|_, cx| {
+        operations.update(cx, |tracker, cx| {
+            tracker.show_notice(
+                Some("Speed up Git for 3 repositories in your list, orchard-north-field-irrigation?".into()),
+                actions,
+                cx,
+            )
+        })
+    });
+    view.settle();
+    let text = view.bounds("status:path").unwrap();
+    let (first, second) = (view.bounds("status:notice:0").unwrap(), view.bounds("status:notice:1").unwrap());
+    let folder = view.bounds("status:folder").unwrap();
+    // The text gives way; each button keeps its label's width plus 6 px of padding each side, 2 px apart.
+    assert!(first.size.width >= gpui::px(50.) && second.size.width >= gpui::px(50.), "{first:?} {second:?}");
+    assert_eq!(f32::from(second.left() - first.right()), 2.);
+    assert!(first.left() >= text.right() - gpui::px(0.5), "{text:?} {first:?}");
+    assert!(second.right() <= folder.left() + gpui::px(0.5), "{second:?} {folder:?}");
+    let sidebar = f32::from(text.left()) + f32::from(text.size.width) + f32::from(first.size.width);
+    assert!(sidebar < 382., "the whole left part stays in the sidebar's column");
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn the_folder_and_terminal_buttons_run_their_commands(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_launch");
     // Never launch a real file manager or terminal from a test: the handlers are replaced by recorders.

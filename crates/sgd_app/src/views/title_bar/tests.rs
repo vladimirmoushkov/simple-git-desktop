@@ -276,6 +276,25 @@ fn the_title_lays_out_the_chips_the_sync_group_settings_and_the_window_controls(
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn each_chip_ends_with_its_chevron_whatever_the_chips_width(cx: &mut TestAppContext) {
+    let header = Header::new("chip_chevron");
+    let mut view = header.open(cx, &header.main);
+    // The repository chip spans the sidebar, far wider than its name: the chevron is at its right end (C#: the last,
+    // `Auto` column of the content grid; the chip's padding is 7 px and its border 1 px), not right after the name.
+    // At the minimum window the other chips are trimmed, and still end with theirs.
+    for size in [size(px(1270.), px(810.)), size(px(1040.), px(608.))] {
+        view.cx.simulate_resize(size);
+        view.settle();
+        for kind in ["repository", "worktree", "branch"] {
+            let chip = view.bounds(&format!("chip:{kind}")).unwrap_or_else(|| panic!("the {kind} chip"));
+            let chevron = view.bounds(&format!("chip:{kind}:chevron")).unwrap_or_else(|| panic!("the {kind} chevron"));
+            assert_eq!(f32::from(chip.right() - chevron.right()), 8., "{kind} chevron {chevron:?} in {chip:?}");
+            assert_eq!(f32::from(chevron.size.width), 14.);
+        }
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestAppContext) {
     let header = Header::new("title_a11y");
     let mut view = header.open(cx, &header.main);
@@ -937,6 +956,13 @@ fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_w
     assert!(inside(window, card), "at 1040×608 the card is inside the window: {card:?}");
     assert_eq!(f32::from(card.size.width), 438.);
     assert!((f32::from(card.right() - group.right())).abs() <= 2.);
+    // The short IDs never wrap: every ID cell is one line high and as wide as its column (C#: `TextWrapping` none).
+    let ids = view.probes("sync:card:id:");
+    assert_eq!(ids.len(), 3, "one ID per commit row: {ids:?}");
+    for id in ids {
+        let cell = view.bounds(&id).unwrap();
+        assert!(f32::from(cell.size.height) < 20., "{id} is on one line: {cell:?}");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ small windows and closing

@@ -41,6 +41,7 @@ static FILES: &[(&str, &[u8])] = &[
     ("icons/folder-input.svg", include_bytes!("../assets/icons/folder-input.svg")),
     ("icons/folder-open.svg", include_bytes!("../assets/icons/folder-open.svg")),
     ("icons/folder-tree.svg", include_bytes!("../assets/icons/folder-tree.svg")),
+    ("icons/folder-tree-thin.svg", include_bytes!("../assets/icons/folder-tree-thin.svg")),
     ("icons/git-branch.svg", include_bytes!("../assets/icons/git-branch.svg")),
     ("icons/git-merge.svg", include_bytes!("../assets/icons/git-merge.svg")),
     ("icons/history.svg", include_bytes!("../assets/icons/history.svg")),

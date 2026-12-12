@@ -77,7 +77,15 @@ impl TitleBar {
                     .child(parent)
             }))
             .child(div().flex_1().min_w(px(0.)).flex().child(middle_text(text, fg).weight(FontWeight::SEMIBOLD)))
-            .child(icon(ic::CHEVRON_DOWN, 14., muted).ml(px(6.)))
+            // The chevron ends the chip (C#: the last, `Auto` column of the content grid); probed for the tests.
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .ml(px(6.))
+                    .child(probe(format!("chip:{}:chevron", kind.name())))
+                    .child(icon(ic::CHEVRON_DOWN, 14., muted)),
+            )
             .when(!open, |d| d.tooltip(tip(tooltip)))
             .when(enabled, |d| {
                 d.on_click(cx.listener(move |this, _, window, cx| this.toggle_flyout(kind, window, cx)))

@@ -123,3 +123,10 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
+
+      # The binary's own headless checks (the view tests' steps on GPUI's test platform, run from the executable the
+      # packages carry): each area in a child process, no window, temporary settings, a private Git configuration.
+      # The renders (--shots) need a Direct3D 11 or Metal window read back, which the packages' smoke tests run on
+      # Windows and macOS; a Linux window cannot be read back at the pinned GPUI.
+      - name: Self-check
+        run: cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area all

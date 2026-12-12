@@ -14,6 +14,8 @@
 //!
 //! The menu is an entity the owner embeds with `.child(menu)`; it draws nothing while closed.
 
+use std::rc::Rc;
+
 use gpui::{
     Anchor, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -53,8 +55,34 @@ pub enum MenuEntry {
     Separator,
 }
 
+/// What an item runs.
+pub type MenuRun = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// An item that is not a command: its own action, an optional caption under the label and, for the radio items of a
+/// picker, whether it is the current choice (`checked`: `Some`; every item of such a menu keeps room for the check).
+#[derive(Clone)]
+pub struct MenuItemSpec {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub detail: Option<SharedString>,
+    pub tooltip: SharedString,
+    pub enabled: bool,
+    pub checked: Option<bool>,
+    pub run: MenuRun,
+}
+
+/// What `open_custom` shows: commands, separators and items with their own action.
+#[derive(Clone)]
+pub enum MenuChoice {
+    Command(&'static str),
+    /// A command with an icon of the item's own.
+    WithIcon(&'static str, &'static str),
+    Separator,
+    Item(MenuItemSpec),
+}
+
 /// A row as the open menu shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 enum Row {
     Item {
         id: SharedString,
@@ -65,6 +93,10 @@ enum Row {
         /// The command's icon key (`IconCopy`), drawn when the menu knows it.
         icon: Option<SharedString>,
         enabled: bool,
+        detail: Option<SharedString>,
+        checked: Option<bool>,
+        /// Its own action; a command's row has none.
+        run: Option<MenuRun>,
     },
     Separator,
 }
@@ -175,12 +207,46 @@ impl CommandMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let choices: Vec<MenuChoice> = entries
+            .iter()
+            .map(|entry| match *entry {
+                MenuEntry::Command(id) => MenuChoice::Command(id),
+                MenuEntry::WithIcon(id, icon) => MenuChoice::WithIcon(id, icon),
+                MenuEntry::Separator => MenuChoice::Separator,
+            })
+            .collect();
+        self.open_custom(position, anchor, &choices, window, cx);
+    }
+
+    /// Opens with commands, separators and items that carry their own action (a section's Select all, which acts on
+    /// that section; the identity picker's radio items), the corner `anchor` of the menu at `position`.
+    pub fn open_custom(
+        &mut self,
+        position: Point<Pixels>,
+        anchor: Anchor,
+        entries: &[MenuChoice],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut rows: Vec<Row> = Vec::new();
         for entry in entries {
-            match *entry {
-                MenuEntry::Command(id) | MenuEntry::WithIcon(id, _) => {
-                    let own_icon = match *entry {
-                        MenuEntry::WithIcon(_, icon) => Some(SharedString::from(icon)),
+            match entry {
+                MenuChoice::Item(item) => rows.push(Row::Item {
+                    id: item.id.clone(),
+                    label: item.label.clone(),
+                    description: SharedString::default(),
+                    tooltip: item.tooltip.clone(),
+                    gesture: None,
+                    icon: None,
+                    enabled: item.enabled,
+                    detail: item.detail.clone(),
+                    checked: item.checked,
+                    run: Some(item.run.clone()),
+                }),
+                MenuChoice::Command(id) | MenuChoice::WithIcon(id, _) => {
+                    let id = *id;
+                    let own_icon = match entry {
+                        MenuChoice::WithIcon(_, icon) => Some(SharedString::from(*icon)),
                         _ => None,
                     };
                     let command = command::command(id, cx);
@@ -199,9 +265,12 @@ impl CommandMenu {
                             })
                         }),
                         enabled: command.enabled,
+                        detail: None,
+                        checked: None,
+                        run: None,
                     });
                 }
-                MenuEntry::Separator => {
+                MenuChoice::Separator => {
                     if !matches!(rows.last(), None | Some(Row::Separator)) {
                         rows.push(Row::Separator);
                     }
@@ -248,7 +317,8 @@ impl CommandMenu {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(Row::Item { id, enabled, .. }) = self.open.as_ref().and_then(|open| open.rows.get(index)).cloned()
+        let Some(Row::Item { id, enabled, run, .. }) =
+            self.open.as_ref().and_then(|open| open.rows.get(index)).cloned()
         else {
             return false;
         };
@@ -258,8 +328,11 @@ impl CommandMenu {
         self.close(window, cx);
         // After the menu is gone and focus is back (a dialog the command opens takes the focus from there).
         let id: SharedString = id;
-        window.defer(cx, move |window, cx| {
-            command::execute(&id, window, cx);
+        window.defer(cx, move |window, cx| match run {
+            Some(run) => run(window, cx),
+            None => {
+                command::execute(&id, window, cx);
+            }
         });
         true
     }
@@ -331,12 +404,22 @@ impl Render for CommandMenu {
                 Row::Separator => SharedString::default(),
             })
             .unwrap_or_default();
+        // A menu with radio items keeps the room of the check on every row, so the labels line up.
+        let gutter = open.rows.iter().any(|row| matches!(row, Row::Item { checked: Some(_), .. }));
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
-            Row::Item { label, description, tooltip, gesture, icon, enabled, .. } => {
+            Row::Item { label, description, tooltip, gesture, icon, enabled, detail, checked, .. } => {
                 let highlighted = open.highlighted == Some(index);
                 let enabled = *enabled;
-                let mut a11y = A11y::new(Role::MenuItem, label.clone()).help(description.clone());
+                let name: SharedString = match detail {
+                    Some(detail) => format!("{label}, {detail}").into(),
+                    None => label.clone(),
+                };
+                let role = if checked.is_some() { Role::MenuItemRadio } else { Role::MenuItem };
+                let mut a11y = A11y::new(role, name).help(description.clone());
+                if let Some(checked) = checked {
+                    a11y = a11y.toggled(*checked);
+                }
                 if let Some(gesture) = gesture {
                     a11y = a11y.shortcut(gesture.clone());
                 }
@@ -347,7 +430,8 @@ impl Render for CommandMenu {
                     .flex_row()
                     .items_center()
                     .gap(px(24.))
-                    .h(px(30.))
+                    .when(detail.is_none(), |d| d.h(px(30.)))
+                    .when(detail.is_some(), |d| d.min_h(px(30.)).py(px(3.)))
                     .px(px(12.))
                     .rounded(px(4.))
                     .text_size(px(13.))
@@ -355,7 +439,7 @@ impl Render for CommandMenu {
                     .when(enabled, |d| d.cursor_pointer())
                     .when(enabled && highlighted, |d| d.bg(palette.row_hover))
                     .when(enabled && !highlighted, |d| d.hover(move |s| s.bg(palette.row_hover)))
-                    .tooltip(tip(tooltip.clone()))
+                    .when(!tooltip.is_empty(), |d| d.tooltip(tip(tooltip.clone())))
                     .on_mouse_move(cx.listener(move |this, _, _, cx| {
                         if let Some(open) = &mut this.open
                             && open.highlighted != Some(index)
@@ -367,17 +451,44 @@ impl Render for CommandMenu {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate(index, window, cx);
                     }))
+                    .when(gutter, |d| {
+                        // The radio's dot (Avalonia's `MenuItemToggleType.Radio`), in the icon column.
+                        let color = if enabled { palette.text } else { palette.text_disabled };
+                        d.child(div().w(px(51.)).flex_none().flex().items_center().when(*checked == Some(true), |d| {
+                            d.child(div().ml(px(8.)).size(px(6.)).rounded_full().bg(color))
+                        }))
+                    })
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().flex_none().size(px(15.)).children(icon.as_deref().and_then(menu_icon).map(
-                                |glyph| glyph.draw(if enabled { palette.text_muted } else { palette.text_disabled }),
-                            )))
-                            .child(div().flex_1().whitespace_nowrap().child(label.clone())),
+                            .when(icon.is_some(), |d| {
+                                d.child(div().flex_none().size(px(15.)).children(
+                                    icon.as_deref().and_then(menu_icon).map(|glyph| {
+                                        glyph.draw(if enabled { palette.text_muted } else { palette.text_disabled })
+                                    }),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().whitespace_nowrap().child(label.clone()))
+                                    .children(detail.clone().map(|detail| {
+                                        div()
+                                            .max_w(px(360.))
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child(detail)
+                                    })),
+                            ),
                     )
                     .children(gesture.clone().map(|gesture| {
                         div()
@@ -443,6 +554,10 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         "IconTerminal" => MenuIcon::File("icons/square-terminal.svg"),
         "IconFolderOpen" => MenuIcon::File("icons/folder-open.svg"),
         "IconUndo" => MenuIcon::File("icons/undo-2.svg"),
+        "IconPlus" => MenuIcon::File("icons/plus.svg"),
+        "IconMinus" => MenuIcon::File("icons/minus.svg"),
+        "IconUser" => MenuIcon::File("icons/user.svg"),
+        "IconArchive" => MenuIcon::File("icons/archive.svg"),
         "IconFetch" => MenuIcon::Path(
             "M3 12 a9 9 0 0 1 9 -9 a9.75 9.75 0 0 1 6.74 2.74 L21 8 M21 3 v5 h-5 M21 12 a9 9 0 0 1 -9 9 a9.75 9.75 0 0 1 -6.74 -2.74 L3 16 M8 16 H3 v5",
         ),

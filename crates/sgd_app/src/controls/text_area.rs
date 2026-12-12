@@ -97,6 +97,8 @@ pub struct TextArea {
     mono: bool,
     font_size: f32,
     padding: (f32, f32),
+    /// The right padding when it differs from the horizontal one (room for a button in the corner).
+    padding_right: Option<f32>,
     height: AreaHeight,
     disabled: bool,
     is_selecting: bool,
@@ -131,6 +133,7 @@ impl TextArea {
             mono: false,
             font_size: 13.,
             padding: (8., 4.),
+            padding_right: None,
             height: AreaHeight::Between(56., 200.),
             disabled: false,
             is_selecting: false,
@@ -153,6 +156,12 @@ impl TextArea {
     /// Horizontal and vertical padding inside the frame.
     pub fn padding(mut self, horizontal: f32, vertical: f32) -> Self {
         self.padding = (horizontal, vertical);
+        self
+    }
+
+    /// A wider right padding than the horizontal one (C#: `Padding="8,8,32,8"` under a corner button).
+    pub fn padding_right(mut self, right: f32) -> Self {
+        self.padding_right = Some(right);
         self
     }
 
@@ -905,12 +914,13 @@ impl Render for TextArea {
                 AreaHeight::Fill => d.h_full(),
             })
             .child(
-                div()
-                    .id("text-area-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .child(div().px(px(horizontal)).py(px(vertical)).child(AreaElement { area: cx.entity() })),
+                div().id("text-area-scroll").size_full().overflow_y_scroll().track_scroll(&scroll).child(
+                    div()
+                        .pl(px(horizontal))
+                        .pr(px(self.padding_right.unwrap_or(horizontal)))
+                        .py(px(vertical))
+                        .child(AreaElement { area: cx.entity() }),
+                ),
             )
             .children(
                 crate::controls::field::scroll_thumb(&self.scroll, &palette)

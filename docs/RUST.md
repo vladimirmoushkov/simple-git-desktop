@@ -227,7 +227,10 @@ command buttons are a bug.
 `kit::probe(id)` (defined in `views/probe.rs`) records its parent's window bounds under `id` for the bench, the view
 tests and the self-checks: `tab:changes`, `tab:history`, `refresh`, `unstaged:<i>`, `staged:<i>`, `commit:<i>`,
 `file:<i>`, `diff:next`. Name new probes `<thing>` or `<list>:<index>` and keep the existing ones on the same targets
-(the bench clicks them). An area wraps its content in `probe_scope(cx.entity_id(), ...)`, and the window's render
+(the bench clicks them). A probe is an absolute child without insets, so it sits where the flow would put it: make it the first child of
+a flex container, or wrap it as `views::changes::corner_probe` does (`absolute().top_0().left_0().size_full()`), or the bounds
+are shifted by the siblings before it. A style that changes `display` on hover is laid out one way and painted another
+(GPUI panics with "must call prepaint before paint"): keep such state in the view and decide in `render`. An area wraps its content in `probe_scope(cx.entity_id(), ...)`, and the window's render
 calls `UiBounds::begin_frame` with the areas it shows, so only what the latest frame drew is in the map even when a
 cached area was reused. Probes in an entity nested in an area belong to the area's scope; such an entity must not
 be cached itself.

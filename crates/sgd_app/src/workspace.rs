@@ -206,8 +206,16 @@ impl Workspace {
         let title_bar = cx.new(|cx| TitleBar::new(controller.clone(), title.clone(), focus.clone(), window, cx));
         let operations = shell.read(cx).operations().clone();
         let status_bar = cx.new(|cx| StatusBar::new(status, operations, cx));
-        let changes_tab = cx
-            .new(|cx| ChangesTab::new(shell.clone(), controller.clone(), changes.clone(), selection_shown.clone(), cx));
+        let changes_tab = cx.new(|cx| {
+            ChangesTab::new(
+                shell.clone(),
+                controller.clone(),
+                changes.clone(),
+                selection_shown.clone(),
+                focus.clone(),
+                cx,
+            )
+        });
         let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), cx));
         let cherry_pick_banner = {
             let banner = shell.read(cx).cherry_pick().clone();
@@ -559,6 +567,18 @@ impl Workspace {
         // Esc, Backspace, Alt+Left and Enter in the stash pane and the Submodules list (agent C).
         let changes_tab = this.read(cx).changes_tab.clone();
         if this.read(cx).tab(cx) == Tab::Changes && changes_tab.update(cx, |tab, cx| tab.handle_key(event, cx)) {
+            cx.stop_propagation();
+            return;
+        }
+        // The Changes lists' own keys (Shift+arrows, Ctrl+A, Space, Enter) while the lists hold the focus.
+        let (focused, tab) = {
+            let this = this.read(cx);
+            (this.focus.is_focused(window), this.tab(cx))
+        };
+        if tab == Tab::Changes
+            && focused
+            && changes_tab.update(cx, |changes, cx| changes.on_key(&event.keystroke, window, cx))
+        {
             cx.stop_propagation();
             return;
         }

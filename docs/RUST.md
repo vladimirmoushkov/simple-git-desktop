@@ -185,7 +185,7 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
 | Row under the lists, list rows, command buttons, menu flyout (stash and Submodules panes) | `views/sidebar_pane.rs` | `Button.stash-row`, `MenuFlyout` with `CommandBinder` |
 | History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`, `state.rs`) | `HistoryView.axaml`, `Controls/EmptyState.axaml` |
-| Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu, the diff's Copy / Select all context menu; `view.rs`: the drawn diff with its text selection; `selection.rs`: the selection and the text it copies) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
+| Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu, the diff's Copy / Select all context menu; `view.rs`: the drawn diff with its text selection and line staging's gutter, keys and Stage hunk button; `selection.rs`: the selection and the text it copies; `line_bar.rs`: line staging's header bar and menu items, over `sgd_workspace::workflow::LineStaging`) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
 | Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
 | Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
 | Shared row pieces | `views/rows.rs` | the `StatusKind` brushes, `ViewState` overlay |

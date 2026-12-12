@@ -199,6 +199,8 @@ impl Workspace {
         // One layout choice for every comparison pane, kept in the settings (C#: `ComparisonPane.OnLayoutPicked`).
         crate::comparison::share_layout(shell.read(cx).settings().clone(), cx);
         let changes_comparison = cx.new(|cx| ComparisonPane::new(changes_workflow, cx));
+        let lines = shell.read(cx).changes_actions().read(cx).lines().clone();
+        changes_comparison.update(cx, |pane, cx| pane.set_line_staging(lines, cx));
         let history_comparison = cx.new(|cx| ComparisonPane::new(history_workflow, cx));
         let stash_workflow = controller.read(cx).stashes().read(cx).comparison().clone();
         let stash_comparison = cx.new(|cx| ComparisonPane::new(stash_workflow, cx));
@@ -577,6 +579,10 @@ impl Workspace {
         if self.search_box_arrow(true, window, cx) {
             return;
         }
+        if self.diff_keeps_arrows(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.move_selection(1, cx);
     }
 
@@ -584,7 +590,16 @@ impl Workspace {
         if self.search_box_arrow(false, window, cx) {
             return;
         }
+        if self.diff_keeps_arrows(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.move_selection(-1, cx);
+    }
+
+    /// The diff has the keyboard and a line picked from it (line staging): Up and Down move that line, not the list.
+    fn diff_keeps_arrows(&self, window: &Window, cx: &App) -> bool {
+        self.comparison_scope.contains_focused(window, cx) && self.active_pane(cx).read(cx).keeps_arrows(cx)
     }
 
     /// The menu key and Shift+F10: the context menu of the shown list's selected row while the lists have the

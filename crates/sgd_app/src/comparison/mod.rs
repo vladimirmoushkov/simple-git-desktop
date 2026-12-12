@@ -8,6 +8,9 @@
 #![allow(clippy::too_many_arguments)]
 
 pub(crate) mod icons;
+mod line_bar;
+#[cfg(any(test, feature = "selfcheck"))]
+mod line_tests;
 mod selection;
 #[cfg(any(test, feature = "selfcheck"))]
 mod tests;
@@ -27,7 +30,7 @@ use sgd_core::DiffRequest;
 use sgd_model::Status;
 use sgd_workspace::commands::history_commands;
 use sgd_workspace::settings::{SettingsChanged, SettingsStore};
-use sgd_workspace::workflow::{ComparisonEvent as WorkflowEvent, ComparisonWorkflow};
+use sgd_workspace::workflow::{ComparisonEvent as WorkflowEvent, ComparisonWorkflow, LineStaging};
 use ui::Tooltip;
 
 pub use self::view::ViewProbe;
@@ -169,6 +172,8 @@ pub struct ComparisonPane {
     more_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A notice, an error or a reused comparison that must report `Shown` once it is on screen.
     pending_shown: Option<(DiffRequest, usize)>,
+    /// Line staging (the Changes pane only): the bar in the header and the line commands in the menu.
+    lines: Option<Entity<LineStaging>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -230,6 +235,7 @@ impl ComparisonPane {
             context_menu,
             more_bounds: Rc::default(),
             pending_shown: None,
+            lines: None,
             _subscriptions: subscriptions,
         };
         let pane = cx.weak_entity();
@@ -240,6 +246,18 @@ impl ComparisonPane {
         });
         this.sync_document(false, cx);
         this
+    }
+
+    /// The diff moves its keyboard line with Up and Down (line staging), so the window leaves the keys to it.
+    pub fn keeps_arrows(&self, cx: &App) -> bool {
+        self.diff.read(cx).keeps_arrows()
+    }
+
+    /// Lines of this pane's comparison can be picked for staging (the Changes pane; see `line_bar` and `view.rs`).
+    pub fn set_line_staging(&mut self, lines: Entity<LineStaging>, cx: &mut Context<Self>) {
+        self._subscriptions.push(cx.observe(&lines, |_, _, cx| cx.notify()));
+        self.diff.update(cx, |diff, cx| diff.set_line_staging(lines.clone(), cx));
+        self.lines = Some(lines);
     }
 
     /// The diff's context menu (C#: the `ContextFlyout` of the `DiffView`): Copy, which needs a selection, and
@@ -279,8 +297,9 @@ impl ComparisonPane {
             checked: None,
             run: Rc::new(move |_, cx| diff.update(cx, |diff, cx| diff.select_all(cx))),
         });
-        self.context_menu
-            .update(cx, |menu, cx| menu.open_custom(position, Anchor::TopLeft, &[copy, select_all], window, cx));
+        let mut entries = vec![copy, select_all];
+        entries.extend(line_bar::menu_entries(self.lines.as_ref(), cx));
+        self.context_menu.update(cx, |menu, cx| menu.open_custom(position, Anchor::TopLeft, &entries, window, cx));
     }
 
     /// The menu key and Shift+F10 with the diff focused (C#: Avalonia opens the focused control's `ContextFlyout`): the
@@ -578,6 +597,9 @@ impl ComparisonPane {
             .filter(|shown| Some(&shown.request) == request.as_ref() || request.is_none())
             .map(|shown| shown.document.clone());
         let counted = document.as_ref().filter(|doc| doc.status() != Status::TooLarge);
+        // While lines are picked in a narrow comparison the bar needs the room: the folder and the counts step aside
+        // (the list row and the name's tooltip still have the folder).
+        let narrow = line_bar::is_narrow(self.lines.as_ref(), &self.diff, cx);
         // A conflicted file names its unmerged state ("Conflict · both modified") whatever the comparison shows.
         let state =
             workflow.conflict().map(|conflict| conflict.label()).or_else(|| counted.and_then(|doc| doc.state_label()));
@@ -617,19 +639,21 @@ impl ComparisonPane {
                         .child(crate::kit::probe("header:name"))
                         .child(a11y::text("file-name-text", title)),
                 )
-                .child(
-                    div()
-                        .min_w(px(40.0))
-                        .truncate()
-                        .ml(px(8.0))
-                        .text_size(px(13.0))
-                        .text_color(palette.text_muted)
-                        .relative()
-                        .child(crate::kit::probe("header:folder"))
-                        .child(a11y::text("file-directory", directory.to_string())),
-                );
+                .when(!narrow, |left| {
+                    left.child(
+                        div()
+                            .min_w(px(40.0))
+                            .truncate()
+                            .ml(px(8.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.text_muted)
+                            .relative()
+                            .child(crate::kit::probe("header:folder"))
+                            .child(a11y::text("file-directory", directory.to_string())),
+                    )
+                });
             // "+10 −2" with a true minus sign; a side with nothing is omitted.
-            if let Some(doc) = counted {
+            if let Some(doc) = counted.filter(|_| !narrow) {
                 if doc.additions > 0 {
                     left = left.child(
                         div()
@@ -859,6 +883,13 @@ impl ComparisonPane {
             .pl(px(14.0))
             .pr(px(6.0))
             .child(left)
-            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .children(self.lines.as_ref().and_then(|lines| line_bar::bar(lines, narrow, &palette, cx)))
+                    .child(toolbar),
+            )
     }
 }

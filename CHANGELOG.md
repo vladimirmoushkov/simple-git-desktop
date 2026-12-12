@@ -2,7 +2,19 @@
 
 ## Unreleased
 
+The Rust edition: Simple Git Desktop rebuilt in Rust on GPUI (the UI framework of the Zed editor), with the same
+screens, settings file and packages, starting faster and using about half the memory of 0.34.3.
+
 ### Changed
+
+- **Rebuilt in Rust on GPUI.** Every screen, dialog and command of 0.34.3 works as before; settings carry over. Against 0.34.3 on the same machine, the window is usable in about a fifth to a half of the time, History's first rows and a file's diff open three to four times faster, and the app uses about half the memory. The packages are much smaller (the Windows installer is about 12 MB instead of 55 MB) and need no .NET runtime.
+- **In-process reads on every system**: macOS and Linux read status, History and diffs in-process where that is exactly what Git would answer, as Windows did.
+
+### Added
+
+- **Select and copy text in the diff**: drag, Shift+click, double-click for a line, Select all and Copy, and a context menu.
+- **Keyboard**: F6 visits every pane (the title bar and a submodule's detail included); the stash and Submodules rows take Tab, Enter and Space; Shift+F10 and the menu key open context menus; menus show their access letters; on macOS text fields use Cmd for editing and Ctrl+A/Ctrl+E for the line's start and end.
+- **Self-check from the installed app**: `--selfcheck --area all` checks every area of the installed app against a temporary repository, and `--version` prints the version.
 
 - **Licence: GNU General Public License, version 3 or later** (GPL-3.0-or-later), the licence of the Zed components the next version is built on. Versions 0.34.3 and earlier stay available under the Apache License 2.0.
 - **Settings' About group shows the legal notices**: the copyright, that the program is free software under the GPL version 3 or later without a warranty, and that the license and the notices of the included software are in the installation's `licenses` folder and on the project page.

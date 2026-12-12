@@ -1,7 +1,14 @@
-# Smoke-tests a published release from its downloaded files on Windows x64, Linux x64 and macOS on Apple silicon:
-# every file against the release's SHA256SUMS, then the portable packages with packaging/smoke-*.{ps1,sh}, the MSI
-# installed per user, the .deb, .rpm and Arch packages in clean containers (packaging/linux/package-test.sh), and the
+# Smoke-tests a published release (a pre-release too) from its downloaded files on Windows x64, Linux x64 and macOS on
+# Apple silicon: every file against the release's SHA256SUMS, then the portable packages with
+# packaging/smoke-*.{ps1,sh}, the MSI installed per user, the .deb, .rpm and Arch packages in clean containers, and the
 # DMG attached on a Mac. Each job writes a table of its checks to the run's summary.
+#
+# Two editions: the Rust (GPUI) app from 0.35.0 on, and the .NET (Avalonia) app before it. The `release` job decides
+# (the version, cross-checked against Cargo.toml in the tag's sources). The Rust edition needs no fixture script (its
+# self-check makes its own repository), runs the smoke scripts with their Rust edition flag and tests the Linux
+# packages with packaging/rust/linux-package-test.sh; the .NET edition keeps its steps for older tags
+# (packaging/linux/package-test.sh, and the fixture script downloaded from the tag's sources).
+# Release steps: docs/PACKAGING.md, "Publishing a release".
 name: Release smoke test
 
 on:
@@ -10,10 +17,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to test, for example v0.33.0 (empty for the latest release)
+        description: Release tag to test, for example v0.35.0-rc.1 (empty for the latest release; a pre-release needs its tag)
         required: false
         default: ""
         type: string
+      edition:
+        description: auto tells the editions apart by the tag's version (0.35.0 and later are Rust)
+        required: false
+        default: auto
+        type: choice
+        options: [auto, rust, csharp]
 
 permissions:
   contents: read
@@ -37,6 +50,7 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
+      edition: ${{ steps.tag.outputs.edition }}
     steps:
       - name: Find the release
         id: tag
@@ -44,6 +58,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           REQUESTED: ${{ github.event.release.tag_name || inputs.tag }}
+          EDITION_INPUT: ${{ inputs.edition }}
         run: |
           tag=$REQUESTED
           if [ -z "$tag" ]; then tag=$(gh release view --json tagName --jq .tagName); fi
@@ -52,8 +67,25 @@ jobs:
           esac
           gh release view "$tag" --json name,tagName,publishedAt,assets \
             --jq '"\(.name) (\(.tagName)), published \(.publishedAt): \([.assets[].name] | join(", "))"'
+          version=${tag#v}
+          # The edition: 0.35.0 and later are the Rust app. The tag's sources must agree: the Rust app's workspace
+          # has a Cargo.toml at its root, the .NET app's does not.
+          if ! [[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::'$tag' is not v<major>.<minor>.<patch>[-<pre-release>]"; exit 1
+          fi
+          if [ "$((10#${BASH_REMATCH[1]}))" -gt 0 ] || [ "$((10#${BASH_REMATCH[2]}))" -ge 35 ]; then by_version=rust; else by_version=csharp; fi
+          if gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$tag" --silent 2>/dev/null; then by_tree=rust; else by_tree=csharp; fi
+          edition=${EDITION_INPUT:-auto}
+          if [ "$edition" = auto ]; then
+            if [ "$by_version" != "$by_tree" ]; then
+              echo "::error::$tag: the version says $by_version, the tag's sources say $by_tree (Cargo.toml). Run by hand with the edition chosen."; exit 1
+            fi
+            edition=$by_version
+          fi
+          echo "$tag is the $edition edition (version: $by_version, sources: $by_tree)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "edition=$edition" >> "$GITHUB_OUTPUT"
 
   windows:
     name: Windows x64
@@ -63,6 +95,7 @@ jobs:
     env:
       TAG: ${{ needs.release.outputs.tag }}
       VERSION: ${{ needs.release.outputs.version }}
+      EDITION: ${{ needs.release.outputs.edition }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,12 +112,15 @@ jobs:
           work=$(cygpath -m "$RUNNER_TEMP/smoke")
           mkdir -p "$dl" "$work/summary"
           { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
-          # The self-checks' fixture script as the release's source has it (it is not part of the packages).
-          src=$(cygpath -m "$RUNNER_TEMP/release-src")
-          mkdir -p "$src"
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$src/New-ChangesFixture.ps1"
-          echo "FIXTURE=$src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          if [ "$EDITION" = csharp ]; then
+            # The .NET self-checks' fixture script as the release's source has it (it is not part of the packages).
+            # The Rust self-check makes its own repository.
+            src=$(cygpath -m "$RUNNER_TEMP/release-src")
+            mkdir -p "$src"
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$src/New-ChangesFixture.ps1"
+            echo "FIXTURE=$src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          fi
           gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern '*-win-x64.*'
           sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
 
@@ -95,7 +131,9 @@ jobs:
         shell: pwsh
         run: |
           $zip = Join-Path $env:DL "SimpleGitDesktop-$env:VERSION-win-x64.zip"
-          pwsh -NoProfile -File packaging/smoke-windows.ps1 $zip -Sha256Sums (Join-Path $env:DL 'SHA256SUMS') -FixtureScript $env:FIXTURE `
+          # The Rust edition runs its own self-check and needs no fixture script.
+          $edition = if ($env:EDITION -eq 'rust') { @('-Edition', 'rust') } else { @('-Edition', 'csharp', '-FixtureScript', $env:FIXTURE) }
+          pwsh -NoProfile -File packaging/smoke-windows.ps1 $zip -Sha256Sums (Join-Path $env:DL 'SHA256SUMS') @edition `
               -WorkDir (Join-Path $env:WORK 'zip') *>&1 |
               Tee-Object -FilePath (Join-Path $env:WORK 'summary/02 Zip (smoke-windows.ps1).log')
           exit $LASTEXITCODE
@@ -119,6 +157,8 @@ jobs:
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\Simple Git Desktop'
           $exe = Join-Path $dir 'SimpleGitDesktop.exe'
           $key = 'HKCU:\Software\SimpleGitDesktop'
+          $rust = $env:EDITION -eq 'rust'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Simple Git Desktop.lnk'
           if (Test-Path $dir) { Out-Result FAIL "$dir exists before the install" }
 
           $code = Invoke-Msi "/i `"$msi`" /qn /l*v `"$env:WORK\msi-install.log`""
@@ -127,13 +167,26 @@ jobs:
               Out-Result PASS "msiexec /i /qn: exit 0; $(@(Get-ChildItem -LiteralPath $dir -Recurse -File).Count) files in %LOCALAPPDATA%\Programs\Simple Git Desktop; SimpleGitDesktop.exe $version"
           } else { Out-Result FAIL "msiexec /i /qn: exit $code; SimpleGitDesktop.exe $(if (Test-Path $exe) { 'present' } else { 'missing' })" }
 
+          if ($rust -and (Test-Path $exe)) {
+              # A GUI-subsystem executable: Start-Process -Wait waits for it and reports its exit code (and redirects its output).
+              $versionLog = Join-Path $env:WORK 'msi-version.log'
+              $process = Start-Process -FilePath $exe -ArgumentList '--version' -WorkingDirectory $env:WORK -Wait -PassThru -NoNewWindow `
+                  -RedirectStandardOutput $versionLog -RedirectStandardError "$versionLog.err"
+              $text = (Get-Content -LiteralPath $versionLog -Raw -ErrorAction SilentlyContinue)?.Trim()
+              if ($process.ExitCode -eq 0 -and $text -like "Simple Git Desktop $env:VERSION*") { Out-Result PASS "installed SimpleGitDesktop.exe --version: $text" }
+              else { Out-Result FAIL "installed SimpleGitDesktop.exe --version: exit $($process.ExitCode), printed '$text'" }
+          }
+
           if (Test-Path $exe) {
-              # The checks make their fixture with Shots\New-ChangesFixture.ps1 next to the executable (test-only, removed below).
+              # The .NET checks make their fixture with Shots\New-ChangesFixture.ps1 next to the executable (test-only,
+              # removed below). The Rust self-check makes its own repository, with temporary settings.
               $shots = Join-Path $dir 'Shots'
               $output = Join-Path $env:WORK 'msi-selfcheck.log'
               try {
-                  New-Item -ItemType Directory -Force $shots | Out-Null
-                  Copy-Item -LiteralPath $env:FIXTURE -Destination $shots
+                  if (-not $rust) {
+                      New-Item -ItemType Directory -Force $shots | Out-Null
+                      Copy-Item -LiteralPath $env:FIXTURE -Destination $shots
+                  }
                   $clock = [Diagnostics.Stopwatch]::StartNew()
                   # A GUI-subsystem executable: Start-Process -Wait waits for it and reports its exit code; & would not.
                   $process = Start-Process -FilePath $exe -ArgumentList '--selfcheck', '--area', 'all' -WorkingDirectory $env:WORK `
@@ -150,8 +203,16 @@ jobs:
           }
 
           $code = Invoke-Msi "/x `"$msi`" /qn /l*v `"$env:WORK\msi-uninstall.log`""
-          $left = @($dir, $key | Where-Object { Test-Path $_ })
-          if ($code -eq 0 -and $left.Count -eq 0) { Out-Result PASS "msiexec /x /qn: exit 0; the install folder and HKCU\Software\SimpleGitDesktop are gone" }
+          # What the install made: the folder and the registry key; the Rust edition's check also looks for the Start menu
+          # entry and the Apps list entry (the app's own settings in %LOCALAPPDATA%\SimpleGitDesktop are never touched).
+          $paths = @($dir, $key)
+          if ($rust) { $paths += $shortcut }
+          $left = @($paths | Where-Object { Test-Path -LiteralPath $_ })
+          if ($rust) {
+              $left += @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
+                  Where-Object { $_.GetValue('DisplayName') -eq 'Simple Git Desktop' } | ForEach-Object { $_.Name })
+          }
+          if ($code -eq 0 -and $left.Count -eq 0) { Out-Result PASS "msiexec /x /qn: exit 0; the install folder and HKCU\Software\SimpleGitDesktop$(if ($rust) { ', the Start menu entry and the Apps list entry' }) are gone" }
           else { Out-Result FAIL "msiexec /x /qn: exit $code; left behind: $($left -join ', ')" }
           exit ([int]($failed -gt 0))
 
@@ -182,6 +243,7 @@ jobs:
     env:
       TAG: ${{ needs.release.outputs.tag }}
       VERSION: ${{ needs.release.outputs.version }}
+      EDITION: ${{ needs.release.outputs.edition }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,25 +260,42 @@ jobs:
           work=$RUNNER_TEMP/smoke
           mkdir -p "$dl" "$work/summary"
           { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
-          # The self-checks' fixture script as the release's source has it (it is not part of the packages).
-          mkdir -p "$RUNNER_TEMP/release-src"
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$RUNNER_TEMP/release-src/New-ChangesFixture.ps1"
-          echo "FIXTURE=$RUNNER_TEMP/release-src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          if [ "$EDITION" = csharp ]; then
+            # The .NET self-checks' fixture script as the release's source has it (it is not part of the packages).
+            # The Rust self-check makes its own repository.
+            mkdir -p "$RUNNER_TEMP/release-src"
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$RUNNER_TEMP/release-src/New-ChangesFixture.ps1"
+            echo "FIXTURE=$RUNNER_TEMP/release-src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          fi
           gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern '*-linux-x64.*'
           sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
 
-      - name: Xvfb
-        run: command -v Xvfb || { sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; }
+      # The .NET edition brings its own runtime and needs the display server only. The Rust tar.gz relies on the system's
+      # libraries: the README's list for Ubuntu 24.04 (packaging/rust/runtime-packages.txt, as rust-packages.yml installs
+      # it), with Mesa's software Vulkan driver (the runner has no GPU).
+      - name: Xvfb and libraries
+        run: |
+          if [ "$EDITION" = rust ]; then
+            sudo apt-get update -qq
+            libs=$(sed -n 's/^ubuntu-24.04: //p' packaging/rust/runtime-packages.txt)
+            [ -n "$libs" ] || { echo "::error::packaging/rust/runtime-packages.txt has no ubuntu-24.04 line"; exit 1; }
+            # shellcheck disable=SC2086
+            sudo apt-get install -y -qq xvfb $libs
+          else
+            command -v Xvfb || { sudo apt-get update -qq && sudo apt-get install -y -qq xvfb; }
+          fi
 
       # The self-checks are headless and run without a display; the start through the launcher uses Xvfb.
       - name: tar.gz (packaging/smoke-linux.sh)
         id: tar
         if: ${{ !cancelled() && steps.download.outcome == 'success' }}
         timeout-minutes: 40
-        run: >-
-          sh packaging/smoke-linux.sh "$DL/SimpleGitDesktop-$VERSION-linux-x64.tar.gz" --sha256sums "$DL/SHA256SUMS"
-          --fixture-script "$FIXTURE" --work "$WORK/tar" --display xvfb 2>&1 | tee "$WORK/summary/02 tar.gz (smoke-linux.sh).log"
+        run: |
+          # The Rust edition runs its own self-check and needs no fixture script.
+          if [ "$EDITION" = rust ]; then set -- --edition rust; else set -- --edition csharp --fixture-script "$FIXTURE"; fi
+          sh packaging/smoke-linux.sh "$DL/SimpleGitDesktop-$VERSION-linux-x64.tar.gz" --sha256sums "$DL/SHA256SUMS" "$@" \
+            --work "$WORK/tar" --display xvfb 2>&1 | tee "$WORK/summary/02 tar.gz (smoke-linux.sh).log"
 
       - name: Summary
         if: always()
@@ -238,8 +317,9 @@ jobs:
           if-no-files-found: ignore
 
   linux-packages:
-    name: Linux ${{ matrix.format }} (${{ matrix.image }})
+    name: Linux ${{ matrix.format }} (${{ matrix.image }}), .NET edition
     needs: release
+    if: ${{ needs.release.outputs.edition == 'csharp' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -313,6 +393,92 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # The Rust edition's packages, each installed with its own package manager in a clean container of its distribution,
+  # as rust-packages.yml does (packaging/rust/linux-package-test.sh): the install, the files, `ldd`, `--version` through
+  # the command, the menu entry, and the removal. The window is started by the tar.gz job (Xvfb), not here.
+  linux-packages-rust:
+    name: Linux ${{ matrix.format }} (${{ matrix.image }})
+    needs: release
+    if: ${{ needs.release.outputs.edition == 'rust' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: .deb
+            kind: deb
+            image: ubuntu:24.04
+            key: ubuntu-24.04
+            pattern: "*_amd64.deb"
+          - format: .deb
+            kind: deb
+            image: debian:12
+            key: debian-12
+            pattern: "*_amd64.deb"
+          - format: .rpm
+            kind: rpm
+            image: fedora:45
+            key: fedora-45
+            pattern: "*.x86_64.rpm"
+          - format: Arch
+            kind: archlinux
+            image: archlinux:latest
+            key: arch
+            pattern: "*-x86_64.pkg.tar.zst"
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+      IMAGE: ${{ matrix.image }}
+      KIND: ${{ matrix.kind }}
+      PATTERN: ${{ matrix.pattern }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and check against SHA256SUMS
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          dl=$RUNNER_TEMP/release
+          work=$RUNNER_TEMP/smoke
+          mkdir -p "$dl" "$work/summary"
+          { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
+          gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern "$PATTERN"
+          sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
+
+      - name: Install test (packaging/rust/linux-package-test.sh)
+        id: install
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        timeout-minutes: 40
+        run: |
+          # shellcheck disable=SC2086
+          file=$(cd "$DL" && ls $PATTERN | head -n 1)
+          [ -n "$file" ] || { echo "::error::No $PATTERN in the release"; exit 1; }
+          docker run --rm -v "$DL:/pkg:ro" -v "$GITHUB_WORKSPACE/packaging:/scripts:ro" "$IMAGE" \
+            sh /scripts/rust/linux-package-test.sh "$KIND" "/pkg/$file" "$VERSION" 2>&1 |
+            tee "$WORK/summary/02 Install test in $IMAGE.log"
+
+      - name: Summary
+        if: always()
+        run: >-
+          sh packaging/smoke-summary.sh "Linux ${{ matrix.format }} in $IMAGE: $TAG" "${WORK:-$RUNNER_TEMP/smoke}/summary"
+          "Steps: download ${{ steps.download.outcome }}, install test ${{ steps.install.outcome }}"
+          >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-smoke-linux-${{ matrix.key }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke/**/*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
   macos:
     name: macOS arm64
     needs: release
@@ -321,14 +487,17 @@ jobs:
     env:
       TAG: ${{ needs.release.outputs.tag }}
       VERSION: ${{ needs.release.outputs.version }}
+      EDITION: ${{ needs.release.outputs.edition }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The shell and changes self-checks make their fixture repository with PowerShell 7.
+      # The .NET shell and changes self-checks make their fixture repository with PowerShell 7. The Rust edition does not
+      # need it.
       - name: PowerShell
+        if: ${{ needs.release.outputs.edition == 'csharp' }}
         run: command -v pwsh || brew install --cask powershell
 
       - name: Download and check against SHA256SUMS
@@ -341,11 +510,14 @@ jobs:
           work=$RUNNER_TEMP/smoke
           mkdir -p "$dl" "$work/summary"
           { echo "DL=$dl"; echo "WORK=$work"; } >> "$GITHUB_ENV"
-          # The self-checks' fixture script as the release's source has it (it is not part of the packages).
-          mkdir -p "$RUNNER_TEMP/release-src"
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$RUNNER_TEMP/release-src/New-ChangesFixture.ps1"
-          echo "FIXTURE=$RUNNER_TEMP/release-src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          if [ "$EDITION" = csharp ]; then
+            # The .NET self-checks' fixture script as the release's source has it (it is not part of the packages).
+            # The Rust self-check makes its own repository.
+            mkdir -p "$RUNNER_TEMP/release-src"
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GH_REPO/contents/src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1?ref=$TAG" > "$RUNNER_TEMP/release-src/New-ChangesFixture.ps1"
+            echo "FIXTURE=$RUNNER_TEMP/release-src/New-ChangesFixture.ps1" >> "$GITHUB_ENV"
+          fi
           gh release download "$TAG" --dir "$dl" --pattern SHA256SUMS --pattern '*-osx-arm64.*'
           sh packaging/verify-sums.sh "$dl" | tee "$work/summary/01 Download.log"
 
@@ -353,17 +525,21 @@ jobs:
         id: zip
         if: ${{ !cancelled() && steps.download.outcome == 'success' }}
         timeout-minutes: 40
-        run: >-
-          sh packaging/smoke-macos.sh "$DL/SimpleGitDesktop-$VERSION-osx-arm64.zip" --sha256sums "$DL/SHA256SUMS"
-          --fixture-script "$FIXTURE" --work "$WORK/zip" 2>&1 | tee "$WORK/summary/02 Zip (smoke-macos.sh).log"
+        run: |
+          # The Rust edition runs its own self-check and needs no fixture script.
+          if [ "$EDITION" = rust ]; then set -- --edition rust; else set -- --edition csharp --fixture-script "$FIXTURE"; fi
+          sh packaging/smoke-macos.sh "$DL/SimpleGitDesktop-$VERSION-osx-arm64.zip" --sha256sums "$DL/SHA256SUMS" "$@" \
+            --work "$WORK/zip" 2>&1 | tee "$WORK/summary/02 Zip (smoke-macos.sh).log"
 
       - name: DMG (packaging/smoke-macos.sh)
         id: dmg
         if: ${{ !cancelled() && steps.download.outcome == 'success' }}
         timeout-minutes: 40
-        run: >-
-          sh packaging/smoke-macos.sh "$DL/SimpleGitDesktop-$VERSION-osx-arm64.dmg" --sha256sums "$DL/SHA256SUMS"
-          --fixture-script "$FIXTURE" --work "$WORK/dmg" 2>&1 | tee "$WORK/summary/03 DMG (smoke-macos.sh).log"
+        run: |
+          # The Rust edition runs its own self-check and needs no fixture script.
+          if [ "$EDITION" = rust ]; then set -- --edition rust; else set -- --edition csharp --fixture-script "$FIXTURE"; fi
+          sh packaging/smoke-macos.sh "$DL/SimpleGitDesktop-$VERSION-osx-arm64.dmg" --sha256sums "$DL/SHA256SUMS" "$@" \
+            --work "$WORK/dmg" 2>&1 | tee "$WORK/summary/03 DMG (smoke-macos.sh).log"
 
       - name: Summary
         if: always()

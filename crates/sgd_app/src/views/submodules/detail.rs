@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement, Pixels, Render, Role, SharedString, Styled,
-    Subscription, TextRun, Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, IntoElement, ParentElement, Pixels, Render, Role, SharedString,
+    Styled, Subscription, TextRun, Window, div, prelude::*, px,
 };
 use sgd_workspace::commands::submodule_commands;
 use sgd_workspace::workflow::{CommitItem, SubmoduleCommitLine, SubmoduleDetail, SubmodulesWorkflow};
@@ -26,7 +26,23 @@ use crate::views::sidebar_pane::{command_button, probed, text_node};
 /// An entity the window shows in the comparison column, uncached (C#: `MainWindow`'s `SubmoduleDetail`).
 pub struct SubmoduleDetailView {
     list: Entity<SubmodulesWorkflow>,
+    /// One handle per action button, in `ACTIONS` order, and the body's own: where F6 goes when no action is shown
+    /// (C#: `FocusTarget`).
+    action_focus: Vec<FocusHandle>,
+    body_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The action buttons by name, the order of `SubmoduleDetailView::action_focus` (Open may be shown first or after
+/// Stage the new pointer, never twice).
+const ACTIONS: [&str; 5] = ["initialize", "open", "stage-pointer", "pull-latest", "check-out-recorded"];
+
+/// One action button as the detail shows it.
+struct Action {
+    name: &'static str,
+    command_id: &'static str,
+    text: String,
+    kind: ButtonKind,
 }
 
 impl SubmoduleDetailView {
@@ -36,7 +52,27 @@ impl SubmoduleDetailView {
         if let Some(registry) = command::registry(cx) {
             subscriptions.push(redraw_on(&registry, cx));
         }
-        SubmoduleDetailView { list, _subscriptions: subscriptions }
+        SubmoduleDetailView {
+            list,
+            action_focus: ACTIONS.iter().map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            body_focus: cx.focus_handle().tab_stop(true),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Where F6 takes focus: the first action shown (the primary one first), else the body (C#:
+    /// `SubmoduleDetailView.FocusTarget`). None while that action cannot run: `MovePaneFocus` skips a disabled target.
+    pub fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
+        let detail = self.list.read(cx).detail().clone();
+        let actions = actions_of(&detail);
+        let first = actions.iter().find(|action| action.kind == ButtonKind::Primary).or_else(|| actions.first());
+        match first {
+            Some(action) => {
+                let at = ACTIONS.iter().position(|name| *name == action.name)?;
+                command::command(action.command_id, cx).enabled.then(|| self.action_focus[at].clone())
+            }
+            None => Some(self.body_focus.clone()),
+        }
     }
 
     /// The detail replaces the comparison pane (C#: `SubmodulesWorkflow.DetailVisible`).
@@ -100,10 +136,11 @@ impl Render for SubmoduleDetailView {
                         .child(detail.range_text.clone()),
                 )
             });
-        let body = body(&detail, label_width, &palette, cx);
+        let body = body(&detail, label_width, &self.action_focus, &palette, cx);
         div().size_full().flex().flex_col().bg(palette.surface_bg).child(header).child(hline(palette.line)).child(
             div()
                 .id("submodule-detail-body")
+                .track_focus(&self.body_focus)
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -116,7 +153,13 @@ fn secondary(text: &str, kind: &'static str, palette: &Palette) -> AnyElement {
     div().text_size(px(12.)).text_color(palette.text_muted).child(text_node(kind, text.to_string())).into_any_element()
 }
 
-fn body(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette, cx: &App) -> impl IntoElement + use<> {
+fn body(
+    detail: &SubmoduleDetail,
+    label_width: Pixels,
+    focus: &[FocusHandle],
+    palette: &Palette,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let palette = *palette;
     div()
         .max_w(px(760.))
@@ -132,7 +175,7 @@ fn body(detail: &SubmoduleDetail, label_width: Pixels, palette: &Palette, cx: &A
         .when(detail.has_distance(), |d| d.child(distance(detail, &palette)))
         .when(detail.has_inside(), |d| d.child(div().child(text_node("submodule-inside", detail.inside_text.clone()))))
         .when(detail.has_warning(), |d| d.child(warning(&detail.warning, &palette)))
-        .child(actions(detail, cx))
+        .child(actions(detail, focus, cx))
 }
 
 /// The two commits: label, short ID, subject, then author and age.
@@ -263,12 +306,12 @@ fn warning(text: &str, palette: &Palette) -> impl IntoElement + use<> {
 
 /// The actions, the primary one first: Initialize, Open (primary in the list), Stage the new pointer, Open, Pull
 /// latest, Check out the recorded commit.
-fn actions(detail: &SubmoduleDetail, cx: &App) -> impl IntoElement + use<> {
+fn actions_of(detail: &SubmoduleDetail) -> Vec<Action> {
     let kind = |primary: bool| if primary { ButtonKind::Primary } else { ButtonKind::Secondary };
     let open_text = format!("Open {}", detail.name);
-    let mut buttons: Vec<AnyElement> = Vec::new();
+    let mut actions = Vec::new();
     let mut add = |name: &'static str, command_id: &'static str, text: String, kind: ButtonKind| {
-        buttons.push(probed(format!("detail:{name}"), command_button(name, command_id, text, kind, cx)));
+        actions.push(Action { name, command_id, text, kind });
     };
     if detail.show_initialize {
         add("initialize", submodule_commands::INITIALIZE, "Initialize".into(), ButtonKind::Primary);
@@ -298,5 +341,19 @@ fn actions(detail: &SubmoduleDetail, cx: &App) -> impl IntoElement + use<> {
             ButtonKind::Secondary,
         );
     }
+    actions
+}
+
+fn actions(detail: &SubmoduleDetail, focus: &[FocusHandle], cx: &App) -> impl IntoElement + use<> {
+    let buttons: Vec<AnyElement> = actions_of(detail)
+        .into_iter()
+        .map(|action| {
+            let at = ACTIONS.iter().position(|name| *name == action.name).unwrap_or(0);
+            probed(
+                format!("detail:{}", action.name),
+                command_button(action.name, action.command_id, action.text, action.kind, cx).focus(&focus[at]),
+            )
+        })
+        .collect();
     div().flex().flex_row().flex_wrap().gap(px(8.)).children(buttons)
 }

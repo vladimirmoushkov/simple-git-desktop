@@ -23,6 +23,12 @@ pub struct SquashView {
 impl SquashView {
     pub fn new(dialog: Entity<SquashDialog>, cx: &mut Context<Self>) -> Self {
         let area = cx.new(|cx| TextArea::new("Commit message", "", cx).mono().height(AreaHeight::Between(140., 260.)));
+        // C#: the text box is filled by binding and keeps its caret at the start.
+        let message = dialog.read(cx).message().to_string();
+        area.update(cx, |area, cx| {
+            area.sync_text(&message, cx);
+            area.set_caret(0, cx);
+        });
         let subscriptions = vec![
             cx.observe(&dialog, |_, _, cx| cx.notify()),
             cx.subscribe(&area, |this, area, _: &TextAreaEvent, cx| {

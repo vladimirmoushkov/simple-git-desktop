@@ -34,7 +34,7 @@ use crate::views::command;
 use crate::views::probe::probe_scope;
 use crate::views::splitter::{self, SidebarWidth};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 
 pub struct StatusBar {

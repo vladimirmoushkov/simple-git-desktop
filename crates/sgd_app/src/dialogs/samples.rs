@@ -1,21 +1,14 @@
-//! Diagnostics for the renders: dialogs with fictional data, opened at start.
+//! Sample dialogs with fictional data, for the renders (`selfcheck::shots`): `show` opens the named dialog over the
+//! window as the app would, without a click and without writing anything. (They replace the `SGD_SHOW_DIALOG`
+//! environment variable, which shipped in every build.)
 //!
-//! `SGD_SHOW_DIALOG=<name>[,<name>...]` opens the named dialogs once the window exists (the second shows over the
-//! first). `SGD_RUN_COMMAND=<id>` runs a command by its id (`settings.open`, `stash.push`, ...). Both exist so that
-//! `tools/gpui/capture.cs` can photograph dialogs whose buttons are not reachable yet; they never run unless the
-//! variable is set, and only open dialogs (nothing is written without a click). Like `SGD_EVENT_LOG`, they are for
-//! development.
-//!
-//! Names: `clone`, `new-worktree`, `move-worktree`, `lock-worktree`, `delete-worktree`, `new-branch`, `publish`,
-//! `rewrite-remote`, `switch`, `stash`, `confirm`, `confirm-destructive`, `message`, `error`, `commit-editor`,
-//! `squash`, `undo`, `cherry-pick`, `cherry-pick-merge`, `cherry-pick-long`, `long-branch`.
+//! Names: see `NAMES`.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui::{App, AppContext as _, Entity, Window};
+use gpui::{App, AppContext as _, Entity};
 use sgd_core::{BranchReference, Commit, Worktree};
-use sgd_workspace::commands::CommandRegistry;
 use sgd_workspace::dialogs::{ConfirmationDialog, DialogService, MessageDialog};
 use sgd_workspace::header::{
     CloneDialog, DeleteWorktreeDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog,
@@ -27,38 +20,30 @@ use sgd_workspace::workflow::{
     CherryPickDialog, CherryPickPlan, CommitEditorDialog, SquashDialog, SquashPlan, StashDialog, UndoCommitDialog,
 };
 
-/// Runs what `SGD_SHOW_DIALOG` and `SGD_RUN_COMMAND` ask for, a moment after the window exists (the checkout is open
-/// by then, as it is for a user who opens a dialog).
-pub fn run_from_environment(shell: &Entity<ShellViewModel>, window: &mut Window, cx: &mut App) {
-    let dialogs = std::env::var("SGD_SHOW_DIALOG").ok();
-    let commands = std::env::var("SGD_RUN_COMMAND").ok();
-    if dialogs.is_none() && commands.is_none() {
-        return;
-    }
-    let shell = shell.clone();
-    let handle = window.window_handle();
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-        cx.update(|cx| {
-            for name in dialogs.iter().flat_map(|names| names.split(',')).map(str::trim).filter(|name| !name.is_empty())
-            {
-                if !show(name, &shell, cx) {
-                    log::warn!("SGD_SHOW_DIALOG: no sample dialog named {name}");
-                }
-            }
-            let registry = shell.read(cx).commands().clone();
-            for id in commands.iter().flat_map(|ids| ids.split(',')).map(str::trim).filter(|id| !id.is_empty()) {
-                let ran = handle
-                    .update(cx, |_, window, cx| CommandRegistry::execute(&registry, id, window, cx))
-                    .unwrap_or(false);
-                if !ran {
-                    log::warn!("SGD_RUN_COMMAND: the command {id} did not run");
-                }
-            }
-        });
-    })
-    .detach();
-}
+/// The names `show` knows.
+pub const NAMES: &[&str] = &[
+    "clone",
+    "new-worktree",
+    "move-worktree",
+    "lock-worktree",
+    "delete-worktree",
+    "new-branch",
+    "long-branch",
+    "publish",
+    "rewrite-remote",
+    "switch",
+    "stash",
+    "confirm",
+    "confirm-destructive",
+    "message",
+    "error",
+    "commit-editor",
+    "squash",
+    "undo",
+    "cherry-pick",
+    "cherry-pick-merge",
+    "cherry-pick-long",
+];
 
 fn commit(id: &str, subject: &str, author: &str, parents: &[&str]) -> Commit {
     Commit {

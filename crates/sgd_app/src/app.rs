@@ -2,8 +2,8 @@
 //! the start-up read begins before GPUI, the settings load on the main thread meanwhile, and the window hosts the
 //! shell (`sgd_workspace::shell::ShellViewModel`).
 //!
-//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810),
-//! `SGD_SHOW_DIALOG` and `SGD_RUN_COMMAND` (see `dialogs::samples`).
+//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
+//! The renders of dialogs and states are `--shots` (`selfcheck::shots`), not environment variables.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -94,6 +94,62 @@ impl log::Log for FileLog {
     fn flush(&self) {}
 }
 
+/// What every start sets up before a window opens: the embedded fonts, the theme and its font provider, the colours
+/// and the key bindings. The headless renders (`selfcheck::shots`) call it too.
+pub fn init_globals(cx: &mut App) {
+    assets::register_fonts(cx);
+    theme::init(LoadThemes::JustBase, cx);
+    theme::set_theme_settings_provider(
+        Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
+        cx,
+    );
+    cx.set_global(palette_for(cx));
+    crate::text_input::bind_keys(cx);
+    crate::views::title_bar::selector::bind_keys(cx);
+    crate::workspace::bind_keys(cx);
+    crate::controls::bind_keys(cx);
+    crate::dialogs::bind_keys(cx);
+}
+
+/// C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the system's Git
+/// discovery), then the shell with the watcher and the Git discovery they carry.
+pub fn build_shell(
+    settings: SettingsStore,
+    startup: Option<Arc<StartupRead>>,
+    cx: &mut App,
+) -> gpui::Entity<ShellViewModel> {
+    let services = create_platform_services(settings.current().theme, None, cx);
+    cx.set_global(DialogPlatform { files: services.files.clone() });
+    cx.new(|cx| {
+        let mut shell = ShellViewModel::new(
+            ShellOptions {
+                discovery: services.git.clone(),
+                watcher: services.watcher.clone(),
+                settings,
+                comparisons: None,
+                os: OsInfo::current(),
+                clock: Arc::new(sgd_workspace::threading::SystemClock),
+            },
+            cx,
+        );
+        // The settings feature (its commands and dialogs, the update check, the header's actions) before `start`,
+        // which opens the repository.
+        shell.attach_settings(
+            SettingsOptions {
+                platform: services.clone(),
+                discovery: Arc::new(ToolDiscovery::current()),
+                running: ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+                packaged: PackagedApp::is_packaged(),
+            },
+            cx,
+        );
+        if let Some(startup) = startup {
+            shell.use_startup_read(startup, cx);
+        }
+        shell
+    })
+}
+
 pub fn run() {
     if let Some(dir) = std::env::var_os("SGD_LOG")
         && let Ok(file) =
@@ -113,18 +169,7 @@ pub fn run() {
     application().with_assets(Assets).with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
         crate::bench::init(cx);
         crate::platform::app_menu::install(cx);
-        assets::register_fonts(cx);
-        theme::init(LoadThemes::JustBase, cx);
-        theme::set_theme_settings_provider(
-            Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
-            cx,
-        );
-        cx.set_global(palette_for(cx));
-        crate::text_input::bind_keys(cx);
-        crate::views::title_bar::selector::bind_keys(cx);
-        crate::workspace::bind_keys(cx);
-        crate::controls::bind_keys(cx);
-        crate::dialogs::bind_keys(cx);
+        init_globals(cx);
 
         let (width, height) = window_size();
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
@@ -149,36 +194,7 @@ pub fn run() {
                 .detach();
             // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
             // system's Git discovery), then the shell with the watcher and the Git discovery they carry.
-            let services = create_platform_services(settings.current().theme, None, cx);
-            cx.set_global(DialogPlatform { files: services.files.clone() });
-            let shell = cx.new(|cx| {
-                let mut shell = ShellViewModel::new(
-                    ShellOptions {
-                        discovery: services.git.clone(),
-                        watcher: services.watcher.clone(),
-                        settings,
-                        comparisons: None,
-                        os: OsInfo::current(),
-                        clock: Arc::new(sgd_workspace::threading::SystemClock),
-                    },
-                    cx,
-                );
-                // The settings feature (its commands and dialogs, the update check, the header's actions) before
-                // `start`, which opens the repository.
-                shell.attach_settings(
-                    SettingsOptions {
-                        platform: services.clone(),
-                        discovery: Arc::new(ToolDiscovery::current()),
-                        running: ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
-                        packaged: PackagedApp::is_packaged(),
-                    },
-                    cx,
-                );
-                if let Some(startup) = startup {
-                    shell.use_startup_read(startup, cx);
-                }
-                shell
-            });
+            let shell = build_shell(settings, startup, cx);
             // The update check is the app's only network access besides Git: only this start hands it the HTTP
             // client (never the bench, the tests or the renders).
             if !sgd_trace::enabled()
@@ -186,10 +202,7 @@ pub fn run() {
             {
                 updates.update(cx, |updates, cx| updates.enable(Arc::new(UreqFetcher), cx));
             }
-            let diagnostic_shell = shell.clone();
             let workspace = cx.new(|cx| Workspace::new(shell, repository, window, cx));
-            crate::dialogs::samples::run_from_environment(&diagnostic_shell, window, cx);
-            crate::views::status_bar::demo::run_from_environment(&diagnostic_shell, window, cx);
             sgd_workspace::latency::set_main_window(window);
             crate::bench::start(&workspace, window, cx);
             if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {

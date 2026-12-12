@@ -311,6 +311,7 @@ fn submodule_row(
         );
     list_row(("submodule-item", ix), format!("submodule:{ix}"), 46., 6., selected, &palette, content)
         .a11y(A11y::option(item.accessible_name(), ix, count, selected))
+        .when(selected, |d| d.aria_active_descendant())
         .tooltip(tip(item.tooltip.clone()))
         .on_mouse_down(
             MouseButton::Left,

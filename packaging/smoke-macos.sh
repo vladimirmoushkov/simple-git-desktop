@@ -13,8 +13,10 @@
 #     --edition NAME         csharp, rust or auto (default: rust when the bundle has Contents/Resources/licenses/
 #                            THIRD-PARTY-LICENSES.txt). The Rust edition runs the bundle's executable with `--version`
 #                            (a bundle that does not start was shipped twice: 0.33.0 and 0.34.0) instead of the
-#                            self-check (marked WAIT: the Rust app has none yet; --with-selfcheck runs it once it has),
-#                            and needs no pwsh: its repository is made with git alone.
+#                            self-check and a render of the shell area (--selfcheck --area all and --shots, headless:
+#                            the bundle's executable runs the view tests' own steps and draws windows that are never
+#                            shown), and needs no pwsh: its repository is made with git alone. --with-selfcheck is
+#                            accepted and does nothing (the self-check always runs).
 #     --keep                 keep the working folder
 #
 # Steps:
@@ -49,7 +51,6 @@ work=""
 fixture_script="$here/../src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1"
 start_app=1
 edition=auto
-with_selfcheck=0
 keep=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -59,7 +60,7 @@ while [ $# -gt 0 ]; do
     --fixture-script) fixture_script=$2; shift 2 ;;
     --no-start) start_app=0; shift ;;
     --edition) edition=$2; shift 2 ;;
-    --with-selfcheck) with_selfcheck=1; shift ;;
+    --with-selfcheck) shift ;;   # the Rust self-check always runs now
     --keep) keep=1; shift ;;
     *) echo "smoke-macos.sh: unknown option $1" >&2; exit 2 ;;
   esac
@@ -81,7 +82,6 @@ trap cleanup EXIT
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
 info() { echo "INFO  $*"; }
-wait_for() { echo "WAIT  $*"; }   # not a failure: the step cannot run yet
 finish() {
   echo "=== $(if [ "$failures" -eq 0 ]; then echo "smoke test passed"; else echo "smoke test FAILED ($failures)"; fi) ==="
   [ "$failures" -eq 0 ] && exit 0 || exit 1
@@ -189,12 +189,17 @@ if [ "$edition" = rust ]; then
   for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.txt Inter-OFL.txt JetBrainsMono-OFL.txt Lucide-LICENSE.txt; do
     [ -s "$app/Contents/Resources/licenses/$f" ] || fail "Contents/Resources/licenses/$f is missing"
   done
-  if [ "$with_selfcheck" -eq 1 ]; then
-    mkdir -p "$work/tmp"; started=$(date +%s)
-    if (cd "$work" && TMPDIR="$work/tmp/" "$exe" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then pass "--selfcheck --area all ($(( $(date +%s) - started )) s)"
-    else fail "--selfcheck --area all (exit $?)"; tail -n 20 "$work/selfcheck.log" | indent; fi
+  mkdir -p "$work/tmp"; started=$(date +%s)
+  if (cd "$work" && TMPDIR="$work/tmp/" "$exe" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
+    pass "--selfcheck --area all ($(( $(date +%s) - started )) s): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s; ", $2, $1}')"
   else
-    wait_for "--selfcheck --area all: waiting for the Rust app's self-check mode (--with-selfcheck runs it once it exists)"
+    fail "--selfcheck --area all (exit $?)"; grep -v '^PASS' "$work/selfcheck.log" | tail -n 40 | indent
+  fi
+  if (cd "$work" && TMPDIR="$work/tmp/" timeout 900 "$exe" --shots "$work/shots" --area shell) >"$work/shots.log" 2>&1; then
+    count=$(find "$work/shots" -name '*.png' -size +1k | wc -l | tr -d ' ')
+    [ "$count" -gt 0 ] && pass "--shots --area shell: $count PNG files" || fail "--shots wrote no PNG files"
+  else
+    fail "--shots exit $?"; tail -n 15 "$work/shots.log" | indent
   fi
   # A disposable repository (fictional names) made with git alone.
   mkdir -p "$work/tmp" "$work/fixture/work"

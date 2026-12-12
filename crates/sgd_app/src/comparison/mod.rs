@@ -9,7 +9,7 @@
 
 pub(crate) mod icons;
 mod selection;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 mod view;
 
@@ -281,6 +281,17 @@ impl ComparisonPane {
         });
         self.context_menu
             .update(cx, |menu, cx| menu.open_custom(position, Anchor::TopLeft, &[copy, select_all], window, cx));
+    }
+
+    /// The menu key and Shift+F10 with the diff focused (C#: Avalonia opens the focused control's `ContextFlyout`): the
+    /// menu opens near the top-left of the diff. False when the diff is not drawn yet.
+    pub fn open_context_menu_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let diff = self.diff.read(cx);
+        let Some(bounds) = diff.probe().bounds else { return false };
+        let has_selection = diff.has_selection();
+        let at = Point { x: bounds.left() + px(48.), y: bounds.top() + px(48.) };
+        self.open_context_menu(at, has_selection, window, cx);
+        true
     }
 
     pub fn workflow(&self) -> &Entity<ComparisonWorkflow> {

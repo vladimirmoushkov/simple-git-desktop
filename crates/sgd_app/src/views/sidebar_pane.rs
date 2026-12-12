@@ -10,11 +10,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, IntoElement, ParentElement, SharedString, Stateful,
+    AnyElement, App, Context, Div, ElementId, Entity, FocusHandle, IntoElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::*, px,
 };
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::controls::button::Press;
 use crate::controls::{Button, ButtonKind};
 use crate::controls::{CommandMenu, MenuEntry, MenuEvent};
 use crate::kit::{self, badge, icon, icon_button_named, tip};
@@ -23,11 +24,14 @@ use crate::views::command::{self, command};
 use crate::views::rows::selection_bar;
 
 /// The full-width quiet row under the Changes lists ("Stashes 3", "Submodules 4 · 1 not initialized"): 32 px, a
-/// hairline above, the icon, the title, the count badge, the caption in the accent and a chevron. A press runs
-/// `on_press`. C#: `Button.stash-row` and the grids of `StashRow` and `SubmodulesRow`.
+/// hairline above, the icon, the title, the count badge, the caption in the accent and a chevron. A press, or Enter or
+/// Space while the row has the keyboard focus (`focus`, a tab stop; C#: a `Button`), runs `on_press`. C#:
+/// `Button.stash-row` and the grids of `StashRow` and `SubmodulesRow`.
 #[allow(clippy::too_many_arguments)]
 pub fn sidebar_row(
     id: &'static str,
+    focus: &FocusHandle,
+    window: &Window,
     icon_path: &'static str,
     title: &'static str,
     count: usize,
@@ -39,9 +43,15 @@ pub fn sidebar_row(
 ) -> AnyElement {
     let palette = *palette;
     let hover = palette.row_hover;
+    let ring = focus.is_focused(window) && window.last_input_was_keyboard();
+    let on_press = std::rc::Rc::new(on_press);
+    let on_key = on_press.clone();
     div()
         .id(id)
+        .key_context("SgButton")
+        .track_focus(&focus.clone().tab_stop(true))
         .a11y(A11y::button(accessible_name))
+        .relative()
         .flex_none()
         .w_full()
         .h(px(32.))
@@ -56,8 +66,22 @@ pub fn sidebar_row(
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(palette.row_selected_inactive))
         .tooltip(tip(tooltip))
+        .on_action(move |_: &Press, window, cx| on_key(window, cx))
         .on_click(move |_, window, cx| on_press(window, cx))
         .child(kit::probe(id))
+        .when(ring, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(2.))
+                    .bottom(px(2.))
+                    .left(px(4.))
+                    .right(px(4.))
+                    .rounded(px(4.))
+                    .border(px(1.5))
+                    .border_color(palette.focus_ring),
+            )
+        })
         .child(icon(icon_path, 15., palette.text_muted))
         .child(div().ml(px(8.)).child(title))
         .child(div().ml(px(6.)).child(badge(count.to_string(), &palette)))

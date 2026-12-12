@@ -45,9 +45,15 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings(cfg!(target_os = "macos")));
+}
+
+/// The area's keys, per platform as the single-line field's (`text_input::bind_keys`): Select all and the clipboard
+/// on Ctrl, or Cmd on macOS, where Ctrl+A is the line start and Ctrl+E the line end.
+fn bindings(mac: bool) -> Vec<gpui::KeyBinding> {
     use gpui::KeyBinding;
     let ctx = Some("SgTextArea");
-    cx.bind_keys([
+    let mut keys = vec![
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
         KeyBinding::new("left", Left, ctx),
@@ -58,18 +64,51 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, ctx),
         KeyBinding::new("shift-up", SelectUp, ctx),
         KeyBinding::new("shift-down", SelectDown, ctx),
-        KeyBinding::new("ctrl-a", SelectAll, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
-        KeyBinding::new("ctrl-v", Paste, ctx),
-        KeyBinding::new("ctrl-c", Copy, ctx),
-        KeyBinding::new("ctrl-x", Cut, ctx),
-        KeyBinding::new("cmd-a", SelectAll, ctx),
-        KeyBinding::new("cmd-v", Paste, ctx),
-        KeyBinding::new("cmd-c", Copy, ctx),
-        KeyBinding::new("cmd-x", Cut, ctx),
         KeyBinding::new("enter", Newline, ctx),
-    ]);
+    ];
+    if mac {
+        keys.extend([
+            KeyBinding::new("cmd-a", SelectAll, ctx),
+            KeyBinding::new("cmd-v", Paste, ctx),
+            KeyBinding::new("cmd-c", Copy, ctx),
+            KeyBinding::new("cmd-x", Cut, ctx),
+            KeyBinding::new("ctrl-a", Home, ctx),
+            KeyBinding::new("ctrl-e", End, ctx),
+        ]);
+    } else {
+        keys.extend([
+            KeyBinding::new("ctrl-a", SelectAll, ctx),
+            KeyBinding::new("ctrl-v", Paste, ctx),
+            KeyBinding::new("ctrl-c", Copy, ctx),
+            KeyBinding::new("ctrl-x", Cut, ctx),
+        ]);
+    }
+    keys
+}
+
+#[cfg(test)]
+mod key_tests {
+    use gpui::Keystroke;
+
+    fn bound(mac: bool, typed: &'static str) -> Option<&'static str> {
+        let typed = [Keystroke::parse(typed).unwrap()];
+        super::bindings(mac)
+            .iter()
+            .find(|binding| binding.match_keystrokes(&typed) == Some(false))
+            .map(|binding| binding.action().name())
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_except_on_the_mac_where_it_is_the_line_start_and_ctrl_e_its_end() {
+        assert_eq!(bound(false, "ctrl-a"), Some("sg_area::SelectAll"));
+        assert_eq!(bound(false, "ctrl-e"), None);
+        assert_eq!(bound(true, "ctrl-a"), Some("sg_area::Home"));
+        assert_eq!(bound(true, "ctrl-e"), Some("sg_area::End"));
+        assert_eq!(bound(true, "cmd-a"), Some("sg_area::SelectAll"));
+        assert_eq!(bound(true, "ctrl-c"), None);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +233,17 @@ impl TextArea {
             self.marked_range = None;
             cx.notify();
         }
+    }
+
+    /// Puts the caret (no selection) at the byte `offset`, or the end of the text when that is beyond it.
+    pub fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let mut offset = offset.min(self.content.len());
+        while !self.content.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        self.selected_range = offset..offset;
+        self.selection_reversed = false;
+        cx.notify();
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {

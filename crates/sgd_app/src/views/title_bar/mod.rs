@@ -36,7 +36,7 @@ pub mod selector;
 mod sync_button;
 mod sync_card;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 
 use std::rc::Rc;
@@ -250,9 +250,10 @@ impl TitleBar {
         open
     }
 
-    /// Where F6 enters the title: the repository chip (C#: `TitleBar.FocusTarget`).
-    pub fn focus_target(&self) -> Option<FocusHandle> {
-        Some(self.chip_focus[0].clone())
+    /// Where F6 enters the title: the repository chip (C#: `TitleBar.FocusTarget`); none while the chip is disabled
+    /// (a write runs), as C#'s `MovePaneFocus` skips a target that is not enabled.
+    pub fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
+        self.title.read(cx).can_switch(cx).then(|| self.chip_focus[0].clone())
     }
 
     /// The open flyout, if any.

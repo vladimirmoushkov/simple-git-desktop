@@ -123,3 +123,11 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
+
+      # The binary's own headless checks on the built executable: the shell area (the window's rules, the status row,
+      # the dialog host and the checks of the executable's assets, version and Git discovery; about 2 minutes on a
+      # quiet machine). The other areas are the same view tests that `cargo test` just ran, so every push does not
+      # repeat them (`--area all` took 34 minutes on a loaded machine, 5 areas of it Git-heavy); the packages'
+      # smoke tests run `--selfcheck --area all` on the packaged executable of each system.
+      - name: Self-check
+        run: cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell

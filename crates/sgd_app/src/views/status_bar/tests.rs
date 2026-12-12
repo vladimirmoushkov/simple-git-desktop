@@ -25,7 +25,7 @@ fn operations(view: &mut ViewHarness) -> gpui::Entity<sgd_workspace::operations:
     view.shell.read_with(&view.cx, |shell, _| shell.operations().clone())
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_row_shows_the_checkout_path_with_the_folder_and_terminal_buttons_at_the_sidebars_edge(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_path");
     let path = view.bounds("status:path").expect("the path is drawn");
@@ -45,7 +45,7 @@ fn the_row_shows_the_checkout_path_with_the_folder_and_terminal_buttons_at_the_s
     assert!(tree.unnamed_controls().is_empty(), "{}", tree.outline());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_write_shows_busy_after_150_ms_and_cancel_is_acknowledged_at_once(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_busy");
     let operations = operations(&mut view);
@@ -92,7 +92,7 @@ fn a_write_shows_busy_after_150_ms_and_cancel_is_acknowledged_at_once(cx: &mut T
     assert_eq!(idle, "Cancelled");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn determinate_progress_shows_a_bar_and_its_percent(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_progress");
     let operations = operations(&mut view);
@@ -116,7 +116,7 @@ fn determinate_progress_shows_a_bar_and_its_percent(cx: &mut TestAppContext) {
     assert_eq!(bar.value.as_deref(), Some("42%"), "{}", tree.outline());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn an_error_stays_until_dismissed_through_automatic_refreshes_and_details_shows_it_in_full(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_error");
     let operations = operations(&mut view);
@@ -155,7 +155,7 @@ fn an_error_stays_until_dismissed_through_automatic_refreshes_and_details_shows_
     assert!(!has_error);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_notice_ends_with_quiet_buttons_that_have_names_and_tooltips_and_pressing_one_clears_the_notice_then_acts(
     cx: &mut TestAppContext,
 ) {
@@ -191,7 +191,7 @@ fn a_notice_ends_with_quiet_buttons_that_have_names_and_tooltips_and_pressing_on
     assert_eq!(notice, None);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_long_notice_trims_and_its_button_stays_whole_beside_it_at_the_minimum_window(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_long_notice");
     view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
@@ -218,7 +218,7 @@ fn a_long_notice_trims_and_its_button_stays_whole_beside_it_at_the_minimum_windo
     assert!(undo.size.width >= gpui::px(30.), "the button stays whole: {undo:?}");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn two_notice_buttons_stay_whole_beside_a_trimmed_text_at_the_minimum_window(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_two_buttons");
     view.cx.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(608.)));
@@ -246,7 +246,7 @@ fn two_notice_buttons_stay_whole_beside_a_trimmed_text_at_the_minimum_window(cx:
     assert!(sidebar < 382., "the whole left part stays in the sidebar's column");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_folder_and_terminal_buttons_run_their_commands(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "status_launch");
     // Never launch a real file manager or terminal from a test: the handlers are replaced by recorders.

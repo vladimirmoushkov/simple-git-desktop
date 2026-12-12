@@ -112,7 +112,7 @@ fn paths(view: &mut ViewHarness, list: &Entity<SubmodulesWorkflow>) -> Vec<Strin
 }
 
 // C#: the Submodules row of the Changes tab ("Submodules 4 · 1 not initialized").
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_submodules_row_counts_them_and_names_those_not_initialized(cx: &mut TestAppContext) {
     let (_fixture, mut view, list) = open(cx, "sm_row_view");
     list.read_with(&view.cx, |list, _| {
@@ -129,7 +129,7 @@ fn the_submodules_row_counts_them_and_names_those_not_initialized(cx: &mut TestA
 }
 
 // The list, its rows and their tags, the detail that follows the selection, and the keys.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_list_shows_rows_by_attention_and_the_detail_follows_the_selection(cx: &mut TestAppContext) {
     let (fixture, mut view, list) = open(cx, "sm_list_view");
     open_list(&mut view, &list);
@@ -199,7 +199,7 @@ fn the_list_shows_rows_by_attention_and_the_detail_follows_the_selection(cx: &mu
 }
 
 // An uninitialized submodule: Initialize in its detail, in its row and with Enter.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn initialize_works_from_the_detail_the_row_and_the_keyboard(cx: &mut TestAppContext) {
     let (fixture, mut view, list) = open(cx, "sm_initialize_view");
     open_list(&mut view, &list);
@@ -243,7 +243,7 @@ fn initialize_works_from_the_detail_the_row_and_the_keyboard(cx: &mut TestAppCon
 }
 
 // "Update all" asks first (web would move); the menu holds Add, Initialize all, Sync URL and Remove.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn update_all_asks_first_and_the_menu_lists_the_submodule_commands(cx: &mut TestAppContext) {
     let (_fixture, mut view, list) = open(cx, "sm_menu_view");
     open_list(&mut view, &list);
@@ -286,7 +286,7 @@ fn update_all_asks_first_and_the_menu_lists_the_submodule_commands(cx: &mut Test
 }
 
 // A submodule's row in Changes: its detail replaces the comparison and Stage the new pointer is the primary action.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_moved_submodule_in_changes_shows_its_commits_and_stages_the_new_pointer(cx: &mut TestAppContext) {
     let (fixture, mut view, list) = open(cx, "sm_changes_view");
     let index = view
@@ -310,4 +310,59 @@ fn a_moved_submodule_in_changes_shows_its_commits_and_stages_the_new_pointer(cx:
     view.settle();
     let staged = run(&fixture.root, &["diff", "--cached", "--name-only"]);
     assert!(staged.lines().any(|line| line == "libs/web"), "{staged}");
+}
+
+/// What a screen reader reports as focused: its role and name (the active descendant when a list claims one).
+fn focused(view: &mut ViewHarness) -> Option<(String, String)> {
+    let tree = A11yTree::of(&mut view.cx);
+    tree.focused().map(|node| (node.role.clone(), node.name().to_string()))
+}
+
+// C#: the Submodules row is a `Button`; `Sidebar.OnSubmodulesPageChanged` puts focus on the list when it opens and
+// back on the row when it closes.
+#[sgd_selfcheck_macros::view_test]
+fn the_submodules_row_is_a_tab_stop_that_enter_presses_and_focus_follows_the_list(cx: &mut TestAppContext) {
+    let (_fixture, mut view, list) = open(cx, "sm_row_keys");
+    let mut reached = false;
+    for _ in 0..8 {
+        view.press("tab");
+        if focused(&mut view).is_some_and(|(_, name)| name.starts_with("Submodules, 4")) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches the Submodules row: {:?}", focused(&mut view));
+    view.press("enter");
+    assert!(view.wait_until(|_, cx| list.read(cx).is_open()), "Enter opened the list");
+    view.settle();
+    let name = focused(&mut view).map(|(_, name)| name).unwrap_or_default();
+    assert!(name.contains("libs/api") || name.contains("api"), "the highlighted submodule is focused: {name}");
+    view.press("down");
+    let moved = focused(&mut view).map(|(_, name)| name).unwrap_or_default();
+    assert_ne!(moved, name, "Down moves the active descendant");
+    view.press("escape");
+    assert!(view.wait_until(|_, cx| !list.read(cx).is_open()), "Esc closed the list");
+    view.settle();
+    assert!(
+        focused(&mut view).is_some_and(|(_, name)| name.starts_with("Submodules, 4")),
+        "focus returned to the row: {:?}",
+        focused(&mut view)
+    );
+}
+
+// C#: `MovePaneFocus` takes `SubmoduleDetail.FocusTarget` (its first action, the primary one first) in the comparison's place.
+#[sgd_selfcheck_macros::view_test]
+fn f6_reaches_a_submodules_detail_on_its_primary_action(cx: &mut TestAppContext) {
+    use crate::workspace::FocusPlace;
+    let (_fixture, mut view, list) = open(cx, "sm_f6");
+    open_list(&mut view, &list);
+    // libs/api is first and highlighted: its detail shows in the comparison column.
+    assert!(view.read(|workspace, cx| workspace.shows_submodule_detail(cx)));
+    view.press("f6");
+    let workspace = view.workspace.clone();
+    assert!(view.cx.update(|window, cx| workspace.read(cx).focus_in(FocusPlace::Comparison, window, cx)));
+    let (role, name) = focused(&mut view).expect("something in the detail has focus");
+    assert_eq!(role, "Button", "F6 lands on an action of the detail ({name})");
+    view.press("f6");
+    assert!(view.cx.update(|window, cx| workspace.read(cx).focus_in(FocusPlace::Title, window, cx)));
 }

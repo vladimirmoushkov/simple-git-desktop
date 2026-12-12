@@ -406,7 +406,7 @@ pub fn text_id(kind: &'static str, text: &str) -> ElementId {
     ElementId::NamedInteger(kind.into(), hasher.finish())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 pub mod testing {
     //! Reads the accessibility tree GPUI built for a test window (`Window::debug_a11y_tree_json`), so a test can
     //! assert names and roles the way a screen reader sees them.

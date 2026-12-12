@@ -50,7 +50,7 @@ pub(crate) enum TrackedOperation {
     Pull,
     /// Cancellable until every object is written; then the remote decides and local tracking refs update.
     Push,
-    /// Always cancellable; the new directory is removed on cancellation.
+    /// The transfer to a private folder is cancellable throughout. The final checkout is a separate local write.
     Clone,
     /// switch, merge, worktree add and other local writes: never cancellable once started.
     Local,
@@ -375,10 +375,9 @@ mod tests {
     }
 
     #[test]
-    fn a_clone_is_always_cancellable_and_a_local_write_never() {
+    fn a_clone_transfer_is_always_cancellable_and_a_local_write_never() {
         let (clone, _) = collect(TrackedOperation::Clone);
         clone.observe("Receiving objects: 100% (10/10), done.");
-        clone.observe("Updating files: 100% (3/3), done.");
         assert!(clone.can_cancel());
         let (local, receiver) = collect(TrackedOperation::Local);
         local.start();

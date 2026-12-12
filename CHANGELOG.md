@@ -24,6 +24,7 @@ screens, settings file and packages, starting faster and using about half the me
 ### Fixed
 
 - **Line staging preserves changes staged elsewhere.** If another Git client stages a new file while its comparison is open, trying to stage lines from that comparison leaves the staged version intact.
+- **Cancelling a clone leaves other files alone.** Files added to the destination while Git is transferring data are preserved. Once the transfer finishes, the first checkout runs to completion.
 
 ## 0.34.3 — 2026-12-09
 

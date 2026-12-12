@@ -412,11 +412,15 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
 
     // Rows are named by their text (QA D2), and the highlighted row's action buttons have names and tooltips.
     let tree = tree(&mut view);
-    let options = tree.all(Role::ListBoxOption);
-    let names: Vec<_> = options.iter().map(|node| node.name().to_string()).collect();
+    let list = tree.expect(Role::ListBox, "Worktrees");
+    let names: Vec<_> = tree
+        .descendants(list)
+        .into_iter()
+        .filter(|node| node.is(Role::ListBoxOption))
+        .map(|node| node.name().to_string())
+        .collect();
     let expected: Vec<_> = rows.iter().map(|row| row.item.accessible_name()).collect();
     assert_eq!(names, expected);
-    tree.expect(Role::ListBox, "Worktrees");
 
     // The highlight moves with Down; the highlighted row shows its actions: named, with a tooltip each.
     let position = rows.iter().position(|r| name_of(&r.tree.path) == name_of(&header.redirects)).unwrap();

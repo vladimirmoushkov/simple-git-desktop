@@ -525,8 +525,11 @@ impl Workspace {
     }
 
     /// Shift+Down and Shift+Up grow the commit selection of History's list (C#: the list's own extend-selection keys).
+    /// Anywhere else the key goes on to the key-down handlers (GPUI dispatches bindings first and falls through only
+    /// when the action propagates): the Changes lists extend their own selection there.
     fn extend_selection(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         if self.dialog_open(cx) || self.tab(cx) != Tab::History || !self.focus.contains_focused(window, cx) {
+            cx.propagate();
             return;
         }
         self.history_tab.update(cx, |history, cx| history.extend_selection(delta, cx));

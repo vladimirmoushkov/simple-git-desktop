@@ -9,13 +9,15 @@
 use std::sync::Arc;
 
 use sgd_model::{Document, RowKind, TAB_SIZE};
-use tree_sitter::{Language, Node, Parser, TreeCursor};
+use tree_sitter::{Node, Parser, TreeCursor};
+
+use super::highlight;
+use super::languages::{Lang, language_for};
 
 /// Colour classes, in the order of the palette's `Code*` tokens (C#: `SyntaxClass`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Class {
-    #[allow(dead_code)]
     Plain = 0,
     Comment,
     String,
@@ -54,72 +56,6 @@ impl Tokens {
 
 pub type SharedTokens = Arc<Tokens>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
-    CSharp,
-    Rust,
-    JavaScript,
-    TypeScript,
-    Tsx,
-    Json,
-    Python,
-    Markdown,
-    Xml,
-    Html,
-    Css,
-    Go,
-    Java,
-    C,
-    Cpp,
-}
-
-impl Lang {
-    fn language(self) -> Language {
-        match self {
-            Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
-            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-            Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Lang::Json => tree_sitter_json::LANGUAGE.into(),
-            Lang::Python => tree_sitter_python::LANGUAGE.into(),
-            Lang::Markdown => tree_sitter_md::LANGUAGE.into(),
-            Lang::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
-            Lang::Html => tree_sitter_html::LANGUAGE.into(),
-            Lang::Css => tree_sitter_css::LANGUAGE.into(),
-            Lang::Go => tree_sitter_go::LANGUAGE.into(),
-            Lang::Java => tree_sitter_java::LANGUAGE.into(),
-            Lang::C => tree_sitter_c::LANGUAGE.into(),
-            Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        }
-    }
-}
-
-/// The grammar for a path, by extension (None: no colouring).
-fn language_for(path: &str) -> Option<Lang> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    Some(match extension.as_str() {
-        "cs" | "csx" => Lang::CSharp,
-        "rs" => Lang::Rust,
-        "js" | "jsx" | "mjs" | "cjs" => Lang::JavaScript,
-        "ts" | "mts" | "cts" => Lang::TypeScript,
-        "tsx" => Lang::Tsx,
-        "json" | "jsonc" => Lang::Json,
-        "py" | "pyw" => Lang::Python,
-        "md" | "markdown" => Lang::Markdown,
-        "xml" | "csproj" | "fsproj" | "vbproj" | "props" | "targets" | "xaml" | "axaml" | "svg" | "config" | "xsd"
-        | "resx" | "nuspec" | "plist" => Lang::Xml,
-        "html" | "htm" | "xhtml" => Lang::Html,
-        "css" => Lang::Css,
-        "go" => Lang::Go,
-        "java" => Lang::Java,
-        "c" | "h" => Lang::C,
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "c++" | "h++" => Lang::Cpp,
-        _ => return None,
-    })
-}
-
 /// Whether a path has a grammar (so the pane can skip reading the sides for plain text).
 pub fn supports(path: &str) -> bool {
     language_for(path).is_some()
@@ -132,27 +68,52 @@ struct SideColours {
     lines: Vec<Vec<(u32, u32, Class)>>,
 }
 
+/// Lines longer than this (bytes) get no colours (C#: `MaxLineLength`).
+const MAX_LINE_LENGTH: usize = 8000;
+/// Sides with more lines than this get no colours (C#: `SyntaxTokens.MaxContextLines`).
+const MAX_LINES: usize = 200_000;
+
+fn class_of(byte: u8) -> Class {
+    match byte {
+        1 => Class::Comment,
+        2 => Class::String,
+        3 => Class::Keyword,
+        4 => Class::Number,
+        5 => Class::Type,
+        6 => Class::Function,
+        7 => Class::Tag,
+        _ => Class::Plain,
+    }
+}
+
 impl SideColours {
-    fn add(&mut self, start: usize, end: usize, class: Class) {
-        if end <= start {
-            return;
-        }
-        let first = self.line_starts.partition_point(|&s| s <= start) - 1;
-        let mut line = first;
-        let mut from = start;
-        while from < end {
-            let line_end = self.line_starts.get(line + 1).copied().unwrap_or(usize::MAX);
-            let to = end.min(line_end);
-            let line_start = self.line_starts[line];
-            if to > from {
-                self.lines[line].push(((from - line_start) as u32, (to - from) as u32, class));
+    /// Cuts the painted bytes (one `Class` byte per source byte) into per-line runs.
+    fn from_paint(text: &str, paint: &[u8]) -> SideColours {
+        let bytes = text.as_bytes();
+        let mut line_starts = vec![0usize];
+        line_starts.extend(bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(index, _)| index + 1));
+        let mut lines: Vec<Vec<(u32, u32, Class)>> = vec![Vec::new(); line_starts.len()];
+        for (line, ranges) in lines.iter_mut().enumerate() {
+            let start = line_starts[line];
+            let end = line_starts.get(line + 1).map_or(bytes.len(), |next| next - 1);
+            if end - start > MAX_LINE_LENGTH {
+                continue;
             }
-            from = to;
-            line += 1;
-            if line >= self.lines.len() {
-                break;
+            let mut at = start;
+            while at < end {
+                let value = paint[at];
+                if value == 0 {
+                    at += 1;
+                    continue;
+                }
+                let from = at;
+                while at < end && paint[at] == value {
+                    at += 1;
+                }
+                ranges.push(((from - start) as u32, (at - from) as u32, class_of(value)));
             }
         }
+        SideColours { line_starts, lines }
     }
 }
 
@@ -313,24 +274,95 @@ fn classify(node: &Node, field: Option<&str>, lang: Lang) -> Option<(Class, bool
 }
 
 fn colour_side(text: &str, lang: Lang) -> Option<SideColours> {
+    if text.bytes().filter(|b| *b == b'\n').count() >= MAX_LINES {
+        return None;
+    }
+    let mut paint = vec![0u8; text.len()];
+    if lang.grammar().is_none() {
+        paint_lines(text, lang, &mut paint);
+        return Some(SideColours::from_paint(text, &paint));
+    }
     let mut parser = Parser::new();
     parser.set_language(&lang.language()).ok()?;
     let tree = parser.parse(text, None)?;
-    let mut line_starts = vec![0usize];
-    for (index, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            line_starts.push(index + 1);
+    if !highlight::paint(lang, &tree, text.as_bytes(), &mut paint) {
+        paint_by_kind(&tree, lang, &mut paint);
+    }
+    Some(SideColours::from_paint(text, &paint))
+}
+
+/// Words of a line as (start, end) byte offsets.
+fn words(line: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let rest = &line[at..];
+        let skipped = rest.len() - rest.trim_start().len();
+        let start = at + skipped;
+        if start >= line.len() {
+            return None;
+        }
+        let length = line[start..].find(char::is_whitespace).unwrap_or(line.len() - start);
+        at = start + length;
+        Some((start, at))
+    })
+}
+
+/// The languages without a grammar, coloured a line at a time: ignore files (comments and `!`), attribute files
+/// (comments, attribute names and values) and the rebase todo list (command, then the commit).
+fn paint_lines(text: &str, lang: Lang, paint: &mut [u8]) {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let body = line.trim_end_matches(['\n', '\r']);
+        let trimmed = body.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let begin = start + (body.len() - trimmed.len());
+        if trimmed.starts_with('#') {
+            paint[begin..start + body.len()].fill(Class::Comment as u8);
+            continue;
+        }
+        match lang {
+            Lang::Gitignore if trimmed.starts_with('!') => paint[begin] = Class::Keyword as u8,
+            Lang::Gitattributes => {
+                for (from, to) in words(trimmed).skip(1) {
+                    let word = &trimmed[from..to];
+                    let name_from = from + word.len() - word.trim_start_matches(['-', '!']).len();
+                    let name_to = from + word.find('=').unwrap_or(word.len());
+                    paint[begin + name_from..begin + name_to].fill(Class::Type as u8);
+                    if name_to < to {
+                        paint[begin + name_to + 1..begin + to].fill(Class::String as u8);
+                    }
+                }
+            }
+            Lang::GitRebase => {
+                let mut found = words(trimmed);
+                if let Some((from, to)) = found.next() {
+                    paint[begin + from..begin + to].fill(Class::Keyword as u8);
+                }
+                if let Some((from, to)) = found.next() {
+                    paint[begin + from..begin + to].fill(Class::Number as u8);
+                }
+            }
+            _ => {}
         }
     }
-    let lines = vec![Vec::new(); line_starts.len()];
-    let mut colours = SideColours { line_starts, lines };
+}
+
+/// The fallback for a language without a highlight query: walks the tree once and paints each node by its kind.
+fn paint_by_kind(tree: &tree_sitter::Tree, lang: Lang, paint: &mut [u8]) {
     let mut cursor: TreeCursor = tree.walk();
     let mut descend = true;
     loop {
         if descend {
             let node = cursor.node();
             if let Some((class, unit)) = classify(&node, cursor.field_name(), lang) {
-                colours.add(node.start_byte(), node.end_byte(), class);
+                let (start, end) = (node.start_byte(), node.end_byte().min(paint.len()));
+                if end > start {
+                    paint[start..end].fill(class as u8);
+                }
                 if unit {
                     descend = false;
                 }
@@ -345,7 +377,7 @@ fn colour_side(text: &str, lang: Lang) -> Option<SideColours> {
                 break;
             }
             if !cursor.goto_parent() {
-                return Some(colours);
+                return;
             }
         }
     }
@@ -477,4 +509,18 @@ pub fn colour(
     }
     tokens.row_start.push(tokens.spans.len() as u32);
     Some(tokens)
+}
+
+/// Every coloured range of `text` as (its text, class), for the tests (None: no grammar).
+#[cfg(test)]
+pub(super) fn colour_text_for_tests(path: &str, text: &str) -> Option<Vec<(String, Class)>> {
+    let colours = colour_side(text, language_for(path)?)?;
+    let mut out = Vec::new();
+    for (line, ranges) in colours.lines.iter().enumerate() {
+        let start = colours.line_starts[line];
+        for &(from, len, class) in ranges {
+            out.push((text[start + from as usize..start + (from + len) as usize].to_string(), class));
+        }
+    }
+    Some(out)
 }

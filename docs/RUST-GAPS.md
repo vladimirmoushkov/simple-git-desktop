@@ -18,7 +18,6 @@ closes it. `docs/RUST.md` has the porting rules.
 | A flyout row's action buttons are in the accessibility tree while the row is not highlighted or hovered (they are only invisible). | `views/title_bar/selector.rs` | accessibility |
 | The macOS traffic lights' position and the Linux client-decoration chrome (move, maximize, resize edges, caption clicks) are written from the GPUI API and the C# adapter but were not run: there is no Mac or Linux desktop here. | `views/title_bar/chrome.rs` | platform |
 | On the private desktop under load, the first diff sometimes still shows "Reading changes…" more than 8 s after start (the split's baseline build too); start to usable varied 1.8–6.5 s then. Measure on a quiet machine before calling it a bug. | start-up read, `comparison` | lead (bench) |
-| A click made before the repository finishes opening is dropped silently (the commands need an open workspace); check what the C# app does. | `workspace.rs`, commands | keyboard and focus (E) |
 | The drawn diff has no text selection, Copy, Select all or context menu (C#: `DiffView.CopySelectionAsync`, `SelectAll`, the pane's `ContextFlyout`). | `crates/sgd_app/src/comparison/view.rs` | diff (speed-critical; the owner of `view.rs`) |
 | Shift+Up and Shift+Down do not extend History's selection: `HistoryTab::extend_selection` exists, the window has no binding for it. | `crates/sgd_app/src/workspace.rs` (Keys) | keyboard and focus (E) |
 | A context menu opens with the mouse only (C#: also the menu key and Shift+F10). | `controls/menu.rs` callers in `views/history`, `comparison` | keyboard and focus (E) |
@@ -36,6 +35,5 @@ closes it. `docs/RUST.md` has the porting rules.
 | Selector row titles, details and tags shrink by flex, not longest-first as in C#; chips are about 1 px wider than C# (whole pixels plus 1). | `views/title_bar` | review |
 | The close guard (a write running) is GPUI's single `on_window_should_close` slot, set by `TitleBar::new`: another registration would replace it. | `views/title_bar/mod.rs` | app shell |
 | The Changes section menu's Select all, Clear selection and Invert selection show no icons (C#: `IconSelectAll` and the like); `controls::menu`'s custom items carry no icon and `menu_icon` has no select-all asset. | `views/changes/lists.rs`, `controls/menu.rs` | Changes (B) |
-| F6 skips the title bar: it needs a `TitleBar::focus_target` for the pane cycle (C#: `MovePaneFocus` includes the selectors). | `views/title_bar`, `workspace.rs` | keyboard and focus |
 | Status-row icons do not brighten on hover (`group_hover` on the icon drew nothing); only the background changes. | `views/status_bar` | review |
 | `SGD_STATUS_DEMO` (status-row render states) ships in every build, like `SGD_SHOW_DIALOG`: fold both into a `--shots` mode. | `views/status_bar/demo.rs` | self-checks (M6) |

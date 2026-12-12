@@ -408,4 +408,29 @@ mod tests {
         assert!(!HistoryRules::is_full_object_id("abc123"));
         assert!(!HistoryRules::is_full_object_id(&"g".repeat(40)));
     }
+
+    // C#: HistoryRulesTests.Page_keys_include_the_tip_so_a_moved_tip_misses_and_the_cache_evicts_least_recent
+    // (the key is `HistoryPageKey`, the cache `LruCache`).
+    #[test]
+    fn page_keys_include_the_tip_so_a_moved_tip_misses_and_the_cache_evicts_least_recent() {
+        use crate::caching::LruCache;
+        use crate::workflow::HistoryPageKey;
+
+        let cache: LruCache<HistoryPageKey, String> = LruCache::new(2);
+        let a = HistoryPageKey { repository: "repo".into(), tip: id(1), query: None, number: 0 };
+        let with = |change: &dyn Fn(&mut HistoryPageKey)| {
+            let mut key = a.clone();
+            change(&mut key);
+            key
+        };
+        cache.set(a.clone(), "page a".into());
+        assert!(cache.try_get(&with(&|k| k.tip = id(2))).is_none());
+        assert!(cache.try_get(&with(&|k| k.query = Some("fix".into()))).is_none());
+        assert!(cache.try_get(&with(&|k| k.number = 1)).is_none());
+        cache.set(with(&|k| k.number = 1), "page b".into());
+        assert!(cache.try_get(&a).is_some()); // a is now the most recent
+        cache.set(with(&|k| k.number = 2), "page c".into());
+        assert!(cache.try_get(&a).is_some());
+        assert!(cache.try_get(&with(&|k| k.number = 1)).is_none());
+    }
 }

@@ -1,8 +1,5 @@
 //! Port of `RefreshSkipTests.cs`: the checkout's change signal (`CheckoutWatchTests`, no Git) and the activation
 //! refresh against real Git with a fake watcher (`RefreshSkipTests`).
-//!
-//! Left out: `A_stash_the_watcher_missed_is_seen_by_the_stash_stamp` (Core has no stash stamp yet; the baseline is
-//! the repository stamp alone).
 
 mod common;
 
@@ -282,6 +279,14 @@ fn a_commit_the_watcher_missed_is_seen_by_the_stamps(cx: &mut TestAppContext) {
     run(&fixture.repo, &["commit", "-q", "-am", "Commit from a terminal"]);
     assert!(fixture.activate(cx));
     assert!(fixture.harness.unstaged_paths(cx).is_empty());
+}
+
+// C#: RefreshSkipTests.A_stash_the_watcher_missed_is_seen_by_the_stash_stamp.
+#[gpui::test]
+fn a_stash_the_watcher_missed_is_seen_by_the_stash_stamp(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, "missed_stash");
+    run(&fixture.repo, &["stash", "push", "-q"]);
+    assert!(fixture.activate(cx));
 }
 
 // C#: RefreshSkipTests.A_write_by_the_app_counts_as_a_change.

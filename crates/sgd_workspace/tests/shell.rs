@@ -1,6 +1,6 @@
 //! Port of `ShellTests.cs`: the `ViewState` test (`OperationTrackerTests.Status_row_shows_idle_busy_and_error`) and
 //! `CommandRegistryTests.Every_registered_gesture_is_unique_and_not_reserved` over the shell's real registrations
-//! (`commands::register_all`; `SettingsCommands` is not ported yet). The tracker's own tests are next to it
+//! (`commands::register_all`, which includes the settings commands). The tracker's own tests are next to it
 //! (`operations/tests.rs`); the registry's are in `command_registry.rs`.
 
 use std::collections::HashSet;

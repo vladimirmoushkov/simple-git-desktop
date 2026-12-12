@@ -11,3 +11,6 @@ pub use document::{
     Document, FILLER, FileHeader, Layout, MAX_ESTIMATED_BYTES, MAX_SOURCE_ROWS, NO_NEWLINE_NOTE, Row, RowKind, Span,
     Status, TAB_SIZE,
 };
+
+#[cfg(test)]
+mod tests;

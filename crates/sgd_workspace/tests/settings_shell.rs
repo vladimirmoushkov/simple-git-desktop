@@ -8,8 +8,6 @@
 //! dialog's authentication fields are checked offline (a mode that does not fit the URL). Nothing here reaches a
 //! network or the user's credentials. The GitHub accounts command is only checked for being registered and enabled:
 //! running it would read the machine's Git Credential Manager.
-//!
-//! Left out: `The_offer_…` reload of the saved settings file (`SettingsStore` persistence is tested in its module).
 
 mod common;
 
@@ -990,6 +988,12 @@ fn the_offer_asks_once_after_the_startup_open_and_counts_folders_that_exist(cx: 
     assert!(rig.notice_buttons(cx).is_empty());
     assert!(!rig.operations.read_with(cx, |o, _| o.is_busy()));
     assert!(rig.recorder.applied().is_empty());
+
+    // Asked once: the saved settings remember it.
+    rig.settings.read_with(cx, |store, _| store.flush());
+    let mut reloaded = SettingsStore::new(SettingsLocation::new(rig._folder.path(&["settings.json"])));
+    reloaded.load();
+    assert!(reloaded.current().speed_up_git_offered);
 }
 
 #[gpui::test]
@@ -1103,4 +1107,22 @@ fn a_write_waiting_behind_a_speed_up_names_it_after_300_ms_and_gets_its_text_bac
     cx.update(|cx| watch.end(cx));
     assert_eq!(text(cx), "Committing…");
     rig.operations.update(cx, |tracker, cx| tracker.complete(commit.id(), None, Vec::new(), cx));
+}
+
+// C#: UpdateCheckTests.The_shell_never_checks_by_itself.
+#[gpui::test]
+fn the_shell_never_checks_by_itself(cx: &mut TestAppContext) {
+    use sgd_workspace::settings::UpdateCheckOutcome;
+
+    // Tests, self-checks and renders build the shell without the desktop app's start: no client, no request.
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    let updates = rig.shell.read_with(cx, |shell, _| shell.updates().cloned()).expect("the update check is attached");
+    assert!(!updates.read_with(cx, |check, _| check.is_enabled()));
+    let task = updates.update(cx, |check, cx| check.check_if_due(cx));
+    assert_eq!(common::Slot::of(task, cx).wait(cx), UpdateCheckOutcome::NotEnabled);
+    assert_eq!(updates.read_with(cx, |check, _| check.scheduled_runs()), 0);
+    let settings = rig.current_settings(cx);
+    assert!(settings.check_for_updates);
+    assert_eq!(settings.last_update_check, None);
 }

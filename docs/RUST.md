@@ -162,6 +162,7 @@ use `A11y::command`.
 - `sgd_workspace`: unit tests for pure code; entity tests with `gpui::TestAppContext` (`gpui` with
   `features = ["test-support"]` in `[dev-dependencies]`).
 - Port the C# tests that cover what you port, keeping their names in snake_case, and say which ones you left out.
+  `docs/RUST-TESTS.md` maps every C# test to its Rust counterpart (or says why there is none); update it with the port.
 - Test data uses fictional names and `example.com` addresses.
 
 ## Views

@@ -2,9 +2,10 @@
 //! half), `CloseGuardTests`, `CloneDialogTests` (without the settings' authentication slot, which is a seam here) and
 //! `HeaderSelectorTests`. None of these starts Git.
 //!
-//! Left out (they belong to the settings port): `Removing_a_repository_forgets_…` is ported for the registry entries
-//! only (`RepositoryPreferences.Forget` and `RemoteAuthenticationStore` are the settings feature's), and
-//! `Saved_authentication_keeps_the_latest_per_remote…` (`RemoteAuthenticationStore`).
+//! The settings halves live with the settings: `Removing_a_repository_forgets_…` is ported here for the registry
+//! entries and in `tests/settings_shell.rs` for the identity and the saved authentication, and
+//! `Saved_authentication_keeps_the_latest_per_remote…` is `saved_modes_follow_r32_rules` in
+//! `settings/authentication_tests.rs` (see docs/RUST-TESTS.md).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

@@ -313,6 +313,22 @@ mod selection_tests {
         assert!(!copied.contains('\u{22ef}'), "the collapsed bands are not text");
     }
 
+    // C#: Avalonia opens the focused diff's `ContextFlyout` with the menu key and Shift+F10.
+    #[sgd_selfcheck_macros::view_test]
+    fn the_menu_key_and_shift_f10_open_the_diffs_menu_when_the_diff_has_focus(cx: &mut TestAppContext) {
+        let (_sandbox, mut view) = open_bump(cx, "view_cmp_menu_key");
+        let pane = view.read(|workspace, _| workspace.history_comparison().unwrap().clone());
+        let open = |view: &mut ViewHarness| pane.read_with(&view.cx, |pane, cx| pane.context_menu.read(cx).is_open());
+        view.press("f6");
+        for key in ["menu", "shift-f10"] {
+            assert!(!open(&mut view));
+            view.press(key);
+            assert!(open(&mut view), "{key} opens the diff's menu");
+            view.press("escape");
+            assert!(!open(&mut view));
+        }
+    }
+
     #[sgd_selfcheck_macros::view_test]
     fn the_context_menu_offers_copy_and_select_all(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_menu");

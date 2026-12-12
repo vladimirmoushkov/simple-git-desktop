@@ -590,7 +590,18 @@ impl Workspace {
     /// The menu key and Shift+F10: the context menu of the shown list's selected row while the lists have the
     /// keyboard. Anywhere else the key goes on (a text box, a button: nothing to open).
     fn on_show_context_menu(&mut self, _: &ShowContextMenu, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open(cx) || !self.focus.is_focused(window) {
+        if self.dialog_open(cx) {
+            cx.propagate();
+            return;
+        }
+        // The diff has the keyboard: its own menu (Copy, Select all).
+        if self.comparison_scope.contains_focused(window, cx) && !self.shows_submodule_detail(cx) {
+            let pane = self.active_pane(cx);
+            if pane.update(cx, |pane, cx| pane.open_context_menu_by_key(window, cx)) {
+                return;
+            }
+        }
+        if !self.focus.is_focused(window) {
             cx.propagate();
             return;
         }

@@ -270,8 +270,10 @@ project and the tools that drive it, and in the one-time settings import. Do not
   how the macOS bundle of 0.33.0 and 0.34.0, which did not start at all, reached a release.
 - `.github/workflows/release-smoke.yml` tests a published release from its downloaded files on all three systems,
   with `packaging/verify-sums.sh`, `smoke-windows.ps1`, `smoke-linux.sh`, `smoke-macos.sh` and
-  `linux/package-test.sh` (see `docs/PACKAGING.md`, "Smoke tests"). It runs when a release is published, or by hand:
-  `gh workflow run release-smoke.yml -f tag=v0.33.0`.
+  `linux/package-test.sh` or, for the Rust edition (1.0.0 and later, told apart by the tag's version), `rust/linux-package-test.sh`
+  (see `docs/PACKAGING.md`, "Smoke tests"). It runs when a release or pre-release is published, or by hand:
+  `gh workflow run release-smoke.yml -f tag=v1.0.0-rc.1`. How a Rust release is assembled and published:
+  `docs/PACKAGING.md`, "Publishing a release" (`packaging/publish-release.ps1`).
 - Every action is pinned to a full commit SHA with its version in a comment. When you change one, look the SHA up
   (`gh api repos/<owner>/<action>/git/ref/tags/<tag>`, and the tag object behind it if the tag is annotated) and
   update the comment too. Check workflow changes with [actionlint](https://github.com/rhysd/actionlint), which also

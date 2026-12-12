@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The Rust edition: Simple Git Desktop rebuilt in Rust on GPUI (the UI framework of the Zed editor), with the same
+Version 1.0, the Rust edition: Simple Git Desktop rebuilt in Rust on GPUI (the UI framework of the Zed editor), with the same
 screens, settings file and packages, starting faster and using about half the memory of 0.34.3.
 
 ### Changed

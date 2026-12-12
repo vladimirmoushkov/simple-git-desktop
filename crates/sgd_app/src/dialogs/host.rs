@@ -579,6 +579,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_destructive_dialog_rings_its_cancel_button_until_a_click(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let service = f.service.clone();
+        let completion = f.cx.update(|_, cx| {
+            service.update(cx, |service, cx| {
+                service.confirm("Delete", "Delete the worktree?", Some("C:/demo/wt".into()), "Delete", true, cx)
+            })
+        });
+        let _result = done(f.cx, completion);
+        f.cx.run_until_parked();
+        let cancel = f.host.read_with(f.cx, |host, _| host.cancel_button.clone());
+        assert!(focused_is(&mut f, &cancel));
+        // C# focuses with NavigationMethod.Tab: the ring shows although no key was pressed.
+        let ring =
+            |f: &mut Fixture| f.cx.update(|window, cx| crate::controls::button::ring_visible(&cancel, window, cx));
+        assert!(!f.cx.update(|window, _| window.last_input_was_keyboard()));
+        assert!(ring(&mut f), "the ring shows on the button the dialog focused");
+        f.cx.simulate_click(gpui::point(gpui::px(4.), gpui::px(4.)), gpui::Modifiers::none());
+        f.cx.run_until_parked();
+        assert!(!ring(&mut f), "a click ends it");
+    }
+
+    #[gpui::test]
+    fn a_prefilled_field_is_selected_when_the_dialog_focuses_it(cx: &mut TestAppContext) {
+        let f = fixture(cx);
+        let tree = sgd_core::Worktree {
+            path: std::path::PathBuf::from("C:/demo-wt/feature"),
+            head: None,
+            branch: Some("feature".into()),
+            is_main: false,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+        };
+        let dialog = f.cx.new(|_| sgd_workspace::header::MoveWorktreeDialog::new(tree));
+        let service = f.service.clone();
+        let shown = dialog.clone();
+        f.cx.update(move |_, cx| {
+            service.update(cx, |service, cx| service.show(shown, cx));
+        });
+        f.cx.run_until_parked();
+        // Typing replaces the selected text, as in Avalonia.
+        f.cx.simulate_input("D:/other");
+        let target = dialog.read_with(f.cx, |dialog, _| dialog.target);
+        assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.form().text(target).to_string()), "D:/other");
+    }
+
+    #[gpui::test]
     fn tab_moves_through_the_dialog_and_stays_inside(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let _dialog = new_branch(&mut f);

@@ -582,3 +582,56 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::kit::popup_hides_tooltip;
+
+    fn item(id: &'static str) -> MenuChoice {
+        MenuChoice::Item(MenuItemSpec {
+            id: id.into(),
+            label: id.into(),
+            detail: None,
+            tooltip: SharedString::default(),
+            enabled: true,
+            checked: None,
+            run: Rc::new(|_, _| {}),
+        })
+    }
+
+    #[gpui::test]
+    fn an_open_menu_hides_the_tooltips_outside_it_and_keeps_its_own(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Palette::light()));
+        let (menu, window) = cx.add_window_view(|_, cx| CommandMenu::new("Actions", cx));
+        let outside = point(px(4.), px(4.));
+        let inside = point(px(120.), px(100.));
+        assert!(!window.update(|_, cx| popup_hides_tooltip(outside, cx)), "no menu is open");
+
+        menu.update_in(window, |menu, window, cx| {
+            menu.open_custom(point(px(100.), px(80.)), Anchor::TopLeft, &[item("one"), item("two")], window, cx)
+        });
+        window.run_until_parked();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        assert!(window.update(|_, cx| popup_hides_tooltip(outside, cx)), "the trigger's tooltip is hidden");
+        assert!(!window.update(|_, cx| popup_hides_tooltip(inside, cx)), "a tooltip inside the menu shows");
+
+        menu.update_in(window, |menu, window, cx| menu.close(window, cx));
+        assert!(!window.update(|_, cx| popup_hides_tooltip(outside, cx)), "closed: tooltips show again");
+    }
+
+    #[gpui::test]
+    fn a_released_menu_does_not_keep_tooltips_hidden(cx: &mut TestAppContext) {
+        let menu = cx.new(|cx| CommandMenu::new("Actions", cx));
+        let outside = point(px(4.), px(4.));
+        cx.update(|cx| crate::kit::set_popup_open(menu.entity_id(), true, cx));
+        assert!(cx.update(|cx| popup_hides_tooltip(outside, cx)));
+        // The menu goes away while it is open (its window closes): nothing is left hiding the tooltips.
+        drop(menu);
+        cx.update(|_| {}); // the release runs when an update ends
+        assert!(!cx.update(|cx| popup_hides_tooltip(outside, cx)));
+    }
+}

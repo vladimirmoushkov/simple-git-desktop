@@ -48,8 +48,7 @@ pub fn is_host_focus(focus: &FocusHandle, cx: &App) -> bool {
 
 /// Whether a focused control draws its ring: keyboard focus, or focus the app placed there itself.
 pub fn ring_visible(focus: &FocusHandle, window: &Window, cx: &App) -> bool {
-    focus.is_focused(window)
-        && (window.last_input_was_keyboard() || is_host_focus(focus, cx))
+    focus.is_focused(window) && (window.last_input_was_keyboard() || is_host_focus(focus, cx))
 }
 
 /// Enter and Space press the focused button (the host's Enter, which accepts the dialog, is shadowed by it).

@@ -127,7 +127,8 @@ pub fn popup_bounds(owner: EntityId) -> impl IntoElement {
     .size_full()
 }
 
-fn popup_hides_tooltip(pointer: gpui::Point<Pixels>, cx: &App) -> bool {
+/// Whether a tooltip is hidden now: a popup is open and the pointer is not over one.
+pub(crate) fn popup_hides_tooltip(pointer: gpui::Point<Pixels>, cx: &App) -> bool {
     let Some(popups) = cx.try_global::<OpenPopups>() else { return false };
     !popups.popups.is_empty() && !popups.popups.values().any(|bounds| bounds.is_some_and(|b| b.contains(&pointer)))
 }

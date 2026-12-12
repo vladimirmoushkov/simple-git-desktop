@@ -17,6 +17,9 @@
 //!   reports (the tracked path keeps a failing hook's output in the error's details).
 //! - `UndoCommitDialog` (History's dialog, shared) is ported with this file (`undo_commit_dialog.rs`). The messages
 //!   `BLOCKED_BY_WRITE` and `CHECKOUT_CHANGED` are `HeaderActions`' (`crate::header`).
+//! - New: line staging. `lines` holds the lines picked in the Changes comparison (`LineStaging`); Stage and Unstage
+//!   selected lines, Stage and Unstage hunk and Clear line selection are its commands, and `apply_lines` its write
+//!   (`Git::apply_lines`), through the same tracker path as the file writes.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -27,7 +30,7 @@ use sgd_core::{Cancel, Change, Git, Identity, Progress, RepositoryLocation, Undo
 
 use super::{
     AfterWrite, ChangeSection, ChangeSelection, ChangesEvent, ChangesWorkflow, CommitEditorDialog, FileItem,
-    UndoCommitDialog, WorkspaceController, WorkspaceSession, WorkspaceView,
+    LineAction, LineStaging, LineStagingEvent, UndoCommitDialog, WorkspaceController, WorkspaceSession, WorkspaceView,
 };
 use crate::commands::{CommandHandler, CommandRegistry, changes_commands};
 use crate::dialogs::DialogService;
@@ -43,6 +46,7 @@ pub struct ChangesActions {
     composer: Entity<ComposerViewModel>,
     commands: Entity<CommandRegistry>,
     dialogs: Entity<DialogService>,
+    lines: Entity<LineStaging>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -56,7 +60,15 @@ impl ChangesActions {
         cx: &mut Context<Self>,
     ) -> Self {
         let changes = workspace.read(cx).changes().clone();
+        let lines = {
+            let (workspace, comparison) = (workspace.clone(), changes.read(cx).comparison().clone());
+            cx.new(|cx| LineStaging::new(workspace, comparison, cx))
+        };
         let subscriptions = vec![
+            cx.observe(&lines, |this, _, cx| this.refresh_line_commands(cx)),
+            cx.subscribe(&lines, |this, _, event: &LineStagingEvent, cx| match event {
+                LineStagingEvent::Blocked(reason) => this.show_notice(reason.clone(), cx),
+            }),
             cx.subscribe(&changes, |this, _, _: &ChangesEvent, cx| this.refresh_selection_commands(cx)),
             cx.subscribe(&composer, |this, _, event: &ComposerEvent, cx| {
                 if *event == ComposerEvent::CommitStateChanged {
@@ -64,11 +76,106 @@ impl ChangesActions {
                 }
             }),
         ];
-        let this = Self { workspace, operations, changes, composer, commands, dialogs, _subscriptions: subscriptions };
+        let this =
+            Self { workspace, operations, changes, composer, commands, dialogs, lines, _subscriptions: subscriptions };
         this.attach(cx);
         this.refresh_selection_commands(cx);
         this.refresh_commit_commands(cx);
+        this.refresh_line_commands(cx);
         this
+    }
+
+    /// The lines picked in the Changes comparison.
+    pub fn lines(&self) -> &Entity<LineStaging> {
+        &self.lines
+    }
+
+    // ------------------------------------------------------------------ line staging
+
+    /// Stages (or, for a staged file, unstages) the picked lines of the Changes comparison, or every change of hunk
+    /// `hunk`. The file stays selected (in the list it is still in), the comparison is read again and keeps its
+    /// viewport, and the selection of lines is cleared.
+    pub fn apply_lines(&mut self, hunk: Option<usize>, cx: &mut Context<Self>) -> Task<bool> {
+        let lines = self.lines.read(cx);
+        let (Some(shown), Ok(action)) = (lines.shown().cloned(), lines.action()) else { return Task::ready(false) };
+        let pick = match hunk {
+            Some(hunk) => lines.hunk_pick(hunk),
+            None => lines.pick(),
+        };
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
+        if pick.is_empty() || self.operations.read(cx).is_writing() {
+            return Task::ready(false);
+        }
+        let request = shown.request.clone();
+        let path = request.path.clone();
+        let section = if action == LineAction::Stage { ChangeSection::Unstaged } else { ChangeSection::Staged };
+        let count = pick.len();
+        let noun = if count == 1 { "1 line".to_string() } else { format!("{} lines", super::group(count)) };
+        let verb = if action == LineAction::Stage { "Staging" } else { "Unstaging" };
+        let text = format!("{verb} {noun} of {}…", name(&path));
+        // The same file stays selected: in the list it was in while it still has changes there, else in the other.
+        let select: AfterWrite = Box::new(move |unstaged, staged| {
+            let (same, other) =
+                if section == ChangeSection::Unstaged { (unstaged, staged) } else { (staged, unstaged) };
+            let found =
+                same.iter().find(|item| item.path == path).or_else(|| other.iter().find(|item| item.path == path));
+            ChangeSelection::single(found.or(unstaged.first()).or(staged.first()))
+        });
+        let write = self.write(
+            &session,
+            text,
+            move |git, location| git.apply_lines(&location, &request, &pick),
+            Some(select),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let ok = write.await.is_some();
+            if ok {
+                this.update(cx, |this, cx| this.lines.update(cx, |lines, cx| lines.clear(cx))).ok();
+            }
+            ok
+        })
+    }
+
+    /// The line commands follow the picked lines and the comparison: Stage or Unstage shows for the list the file is
+    /// in. Labels stay fixed (the bar counts the lines), so a drag along the gutter changes the registry only when a
+    /// command's state does.
+    fn refresh_line_commands(&self, cx: &mut Context<Self>) {
+        let unstaging = self.lines.read(cx).side() == LineAction::Unstage;
+        self.commands.update(cx, |commands, cx| {
+            for (id, visible) in [
+                (changes_commands::STAGE_LINES, !unstaging),
+                (changes_commands::STAGE_HUNK, !unstaging),
+                (changes_commands::UNSTAGE_LINES, unstaging),
+                (changes_commands::UNSTAGE_HUNK, unstaging),
+            ] {
+                commands.set_visible(id, visible, cx);
+            }
+            for id in [
+                changes_commands::STAGE_LINES,
+                changes_commands::UNSTAGE_LINES,
+                changes_commands::STAGE_HUNK,
+                changes_commands::UNSTAGE_HUNK,
+                changes_commands::CLEAR_LINES,
+            ] {
+                commands.refresh(id, cx);
+            }
+        });
+    }
+
+    /// Why the line command for `action` (lines, or a hunk when `hunk`) cannot run now; None when it can.
+    pub fn line_command_reason(lines: &LineStaging, action: LineAction, hunk: bool) -> Option<String> {
+        let side = if action == LineAction::Stage { "an unstaged" } else { "a staged" };
+        match lines.action() {
+            Err(reason) if !reason.is_empty() => Some(reason.to_string()),
+            Err(_) => Some(format!("Select {side} file to pick its lines")),
+            Ok(current) if current != action => Some(format!("Select {side} file to pick its lines")),
+            Ok(_) if hunk && lines.target_hunk().is_none() => Some("Point at a hunk in the comparison".to_string()),
+            Ok(_) if !hunk && lines.count() == 0 => {
+                Some("Select lines first: click their line numbers in the comparison".to_string())
+            }
+            Ok(_) => None,
+        }
     }
 
     // ------------------------------------------------------------------ staging
@@ -393,6 +500,38 @@ impl ChangesActions {
         let actions: WeakEntity<ChangesActions> = cx.weak_entity();
         let (changes, composer) = (self.changes.clone(), self.composer.clone());
         let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
+
+        // Line staging: the picked lines, or the target hunk, of the Changes comparison.
+        for (id, action, hunk) in [
+            (changes_commands::STAGE_LINES, LineAction::Stage, false),
+            (changes_commands::UNSTAGE_LINES, LineAction::Unstage, false),
+            (changes_commands::STAGE_HUNK, LineAction::Stage, true),
+            (changes_commands::UNSTAGE_HUNK, LineAction::Unstage, true),
+        ] {
+            let (run, lines, when, reason) =
+                (actions.clone(), self.lines.clone(), self.lines.clone(), self.lines.clone());
+            handlers.push((
+                id,
+                CommandHandler::new(move |_, cx| {
+                    let target = if hunk { lines.read(cx).target_hunk() } else { None };
+                    if hunk && target.is_none() {
+                        return;
+                    }
+                    run.update(cx, |actions, cx| actions.apply_lines(target, cx).detach()).ok();
+                })
+                .when(move |cx| Self::line_command_reason(when.read(cx), action, hunk).is_none())
+                .disabled_reason(move |cx| Self::line_command_reason(reason.read(cx), action, hunk)),
+            ));
+        }
+        {
+            let (run, when) = (self.lines.clone(), self.lines.clone());
+            handlers.push((
+                changes_commands::CLEAR_LINES,
+                CommandHandler::new(move |_, cx| run.update(cx, |lines, cx| lines.clear(cx)))
+                    .when(move |cx| when.read(cx).count() > 0)
+                    .disabled_reason(|_| Some("No lines are selected".to_string())),
+            ));
+        }
 
         // The row's own buttons act on the selection's primary file (see the module's deviations).
         {

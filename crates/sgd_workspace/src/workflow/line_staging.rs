@@ -1,0 +1,722 @@
+//! Line staging: the lines of the Changes comparison picked for staging (or unstaging), and the rules that say which
+//! lines can be picked. New in the Rust edition: the C# app stages whole files only. The commands and the write are
+//! `ChangesActions`'; Git's side is `sgd_core::Git::apply_lines`.
+//!
+//! The selection is a set of source rows of the shown `sgd_model::Document`, kept as a bitset so the drawn diff tests
+//! one bit per visible row and nothing is allocated until the first line is picked. It belongs to that document: a
+//! re-read of the same file keeps the picked lines whose side, number and text are unchanged; any other document
+//! clears it. In Split and Stacked a row is one unit (its removed and its added line together, as the eye reads it);
+//! Unified has one line per row, for finer picks.
+//!
+//! A hunk is what the comparison shows between two collapsed-context bands (all of the file with full context on).
+//! Hunks are counted the same way in every layout: the bands sit between the same rows.
+//!
+//! Lines cannot be picked in a conflict, a binary file, a submodule, a link, a file over the comparison's size limit,
+//! with whitespace ignored, or in a file Git filters or converts for comparison (`Git::line_staging_blocker`, asked
+//! on a worker when the first line of a document is picked); `action` says why.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
+use sgd_core::{DiffKind, LinePick, PickedLine};
+use sgd_model::{Document, FILLER, Layout, RowKind, Status};
+
+use super::{ComparisonDocument, ComparisonEvent, ComparisonWorkflow, WorkspaceController};
+
+/// What the picked lines of the shown comparison can be given to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineAction {
+    /// An unstaged comparison (a modified, new or deleted file): its lines are staged.
+    Stage,
+    /// A staged comparison: its lines are unstaged.
+    Unstage,
+}
+
+/// A line-staging event for the owner (`ChangesActions` puts it in the status row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineStagingEvent {
+    /// The file turned out to be one whose lines cannot be staged (a filter or `textconv`): the selection was cleared.
+    Blocked(String),
+}
+
+/// The state of a row for the gutter: whether it has lines to pick and whether they are picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowPick {
+    /// Context, a band, filler: nothing to pick.
+    None,
+    Unpicked,
+    /// Some of the row's lines (Split: only one side of a replaced line, picked in Unified).
+    Partly,
+    Picked,
+}
+
+pub struct LineStaging {
+    workspace: Entity<WorkspaceController>,
+    comparison: Entity<ComparisonWorkflow>,
+    shown: Option<ComparisonDocument>,
+    action: Result<LineAction, String>,
+    /// One bit per source row of the shown document (empty until a line is picked).
+    picked: Vec<u64>,
+    count: usize,
+    /// The selection when a gutter drag started: the drag sets its range on top of it.
+    drag_base: Option<(Vec<u64>, usize)>,
+    /// The hunk "Stage hunk" acts on: under the pointer, at the keyboard's line or where the menu was opened.
+    target_hunk: Option<usize>,
+    /// Row indexes of the collapsed-context bands of each layout (Unified, Split, Stacked), computed on first use.
+    bands: RefCell<[Option<Arc<Vec<u32>>>; 3]>,
+    /// Why the shown document's file cannot be staged by line (a filter or `textconv`), once asked; the document it was
+    /// asked for (its address).
+    blocked: Option<(usize, Option<String>)>,
+    check: Option<Task<()>>,
+    /// What a screen reader hears after a change ("Added line 12 selected. 3 lines selected.").
+    announcement: SharedString,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<LineStagingEvent> for LineStaging {}
+
+impl LineStaging {
+    pub fn new(
+        workspace: Entity<WorkspaceController>,
+        comparison: Entity<ComparisonWorkflow>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscriptions = vec![cx.subscribe(&comparison, |this, _, event: &ComparisonEvent, cx| {
+            if let ComparisonEvent::DocumentChanged { same_file } = event {
+                this.sync(*same_file, cx);
+            }
+        })];
+        let mut this = LineStaging {
+            workspace,
+            comparison,
+            shown: None,
+            action: Err(String::new()),
+            picked: Vec::new(),
+            count: 0,
+            drag_base: None,
+            target_hunk: None,
+            bands: RefCell::default(),
+            blocked: None,
+            check: None,
+            announcement: SharedString::default(),
+            _subscriptions: subscriptions,
+        };
+        this.sync(false, cx);
+        this
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    /// The comparison the selection belongs to.
+    pub fn shown(&self) -> Option<&ComparisonDocument> {
+        self.shown.as_ref()
+    }
+
+    /// What the picked lines can be given to, or why no line of this comparison can be picked.
+    pub fn action(&self) -> Result<LineAction, &str> {
+        self.action.as_ref().copied().map_err(String::as_str)
+    }
+
+    /// Lines can be picked in the shown comparison.
+    pub fn enabled(&self) -> bool {
+        self.action.is_ok()
+    }
+
+    /// The side the shown comparison is on, whether or not its lines can be picked: Unstage for a staged file.
+    pub fn side(&self) -> LineAction {
+        match self.shown.as_ref().map(|shown| shown.request.kind) {
+            Some(DiffKind::Index) => LineAction::Unstage,
+            _ => LineAction::Stage,
+        }
+    }
+
+    /// How many lines are picked.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Whether the source row `id` is picked (the painter's per-row test).
+    pub fn is_picked(&self, id: u32) -> bool {
+        id != FILLER && bit(&self.picked, id)
+    }
+
+    pub fn target_hunk(&self) -> Option<usize> {
+        self.target_hunk
+    }
+
+    pub fn announcement(&self) -> &SharedString {
+        &self.announcement
+    }
+
+    /// "3 lines selected".
+    pub fn summary(&self) -> String {
+        count_text(self.count, "selected")
+    }
+
+    fn document(&self) -> Option<&Arc<Document>> {
+        self.shown.as_ref().map(|shown| &shown.document)
+    }
+
+    /// Whether `doc` is the document the selection belongs to (the view may still draw an older one).
+    pub fn is_for(&self, doc: &Arc<Document>) -> bool {
+        self.document().is_some_and(|shown| Arc::ptr_eq(shown, doc))
+    }
+
+    /// The pick state of row `row` of `layout`.
+    pub fn row_pick(&self, layout: Layout, row: usize) -> RowPick {
+        let (Ok(_), Some(doc)) = (&self.action, self.document()) else { return RowPick::None };
+        let ids = row_ids(doc, layout, row);
+        let changed = ids.iter().filter(|&&id| id != FILLER).count();
+        let picked = ids.iter().filter(|&&id| self.is_picked(id)).count();
+        match (changed, picked) {
+            (0, _) => RowPick::None,
+            (_, 0) => RowPick::Unpicked,
+            (all, some) if some == all => RowPick::Picked,
+            _ => RowPick::Partly,
+        }
+    }
+
+    /// Row indexes of the collapsed-context bands of `layout`'s first pane.
+    pub fn bands(&self, layout: Layout) -> Arc<Vec<u32>> {
+        let slot = layout_slot(layout);
+        if let Some(bands) = &self.bands.borrow()[slot] {
+            return bands.clone();
+        }
+        let bands = Arc::new(self.document().map(|doc| band_rows(doc, layout)).unwrap_or_default());
+        self.bands.borrow_mut()[slot] = Some(bands.clone());
+        bands
+    }
+
+    /// The hunk row `row` of `layout` is in (None on a band).
+    pub fn hunk_of(&self, layout: Layout, row: usize) -> Option<usize> {
+        let doc = self.document()?;
+        if row >= doc.row_count(layout) {
+            return None;
+        }
+        hunk_of(&self.bands(layout), row)
+    }
+
+    /// The rows of hunk `hunk` in `layout`.
+    pub fn hunk_rows(&self, layout: Layout, hunk: usize) -> Option<Range<usize>> {
+        let doc = self.document()?;
+        hunk_rows(&self.bands(layout), doc.row_count(layout), hunk)
+    }
+
+    /// The picked lines, as Git's side wants them.
+    pub fn pick(&self) -> LinePick {
+        let Some(doc) = self.document() else { return LinePick::default() };
+        let ids = (0..doc.source_count() as u32).filter(|&id| self.is_picked(id));
+        pick_of(doc, ids)
+    }
+
+    /// Every changed line of hunk `hunk`.
+    pub fn hunk_pick(&self, hunk: usize) -> LinePick {
+        let Some(doc) = self.document() else { return LinePick::default() };
+        let Some(range) = hunk_rows(&self.bands(Layout::Unified), doc.row_count(Layout::Unified), hunk) else {
+            return LinePick::default();
+        };
+        let rows = &doc.pane_rows(Layout::Unified, 0)[range];
+        pick_of(doc, rows.iter().copied().filter(|&id| id != FILLER && doc.row(id).is_change()))
+    }
+
+    // ------------------------------------------------------------------ changing
+
+    /// Picks or unpicks the lines of row `row` (both sides of a replaced line in Split): picked unless it was picked
+    /// whole. Returns the new state, None when the row has nothing to pick.
+    pub fn toggle_row(&mut self, layout: Layout, row: usize, cx: &mut Context<Self>) -> Option<bool> {
+        let state = match self.row_pick(layout, row) {
+            RowPick::None => return None,
+            RowPick::Picked => false,
+            _ => true,
+        };
+        self.set_rows(layout, row..row + 1, state, cx);
+        Some(state)
+    }
+
+    /// Picks (or unpicks) every line of the rows `rows`.
+    pub fn set_rows(&mut self, layout: Layout, rows: Range<usize>, state: bool, cx: &mut Context<Self>) {
+        let Some(doc) = self.document().cloned().filter(|_| self.action.is_ok()) else { return };
+        let before = self.count;
+        let changed = self.apply(&doc, layout, rows.clone(), state);
+        if changed.is_empty() && before == self.count {
+            return;
+        }
+        self.announce(&doc, &changed, state);
+        self.after_pick(cx);
+        cx.notify();
+    }
+
+    /// A gutter drag starts: the rows it covers are set on top of the selection as it is now.
+    pub fn begin_drag(&mut self) {
+        self.drag_base = Some((self.picked.clone(), self.count));
+    }
+
+    /// The drag covers `rows` now (from where it started to the pointer).
+    pub fn drag_to(&mut self, layout: Layout, rows: Range<usize>, state: bool, cx: &mut Context<Self>) {
+        let Some((base, count)) = self.drag_base.clone() else {
+            self.set_rows(layout, rows, state, cx);
+            return;
+        };
+        let Some(doc) = self.document().cloned().filter(|_| self.action.is_ok()) else { return };
+        self.picked = base;
+        self.count = count;
+        let changed = self.apply(&doc, layout, rows, state);
+        self.announce(&doc, &changed, state);
+        self.after_pick(cx);
+        cx.notify();
+    }
+
+    pub fn end_drag(&mut self) {
+        self.drag_base = None;
+    }
+
+    /// Unpicks everything.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.count == 0 && self.picked.is_empty() {
+            return;
+        }
+        self.picked.clear();
+        self.count = 0;
+        self.drag_base = None;
+        self.announcement = "No lines selected".into();
+        cx.notify();
+    }
+
+    /// The hunk "Stage hunk" acts on (the view sets it from the pointer, the keyboard line or the menu's place).
+    pub fn set_target_hunk(&mut self, hunk: Option<usize>, cx: &mut Context<Self>) {
+        if self.target_hunk != hunk {
+            self.target_hunk = hunk;
+            cx.notify();
+        }
+    }
+
+    /// Sets the changed lines of `rows` to `state`; returns the source rows that changed.
+    fn apply(&mut self, doc: &Document, layout: Layout, rows: Range<usize>, state: bool) -> Vec<u32> {
+        if self.picked.is_empty() {
+            self.picked = vec![0; doc.source_count().div_ceil(64)];
+        }
+        let end = rows.end.min(doc.row_count(layout));
+        let mut changed = Vec::new();
+        for row in rows.start..end {
+            for id in row_ids(doc, layout, row) {
+                if id != FILLER && bit(&self.picked, id) != state {
+                    set_bit(&mut self.picked, id, state);
+                    if state {
+                        self.count += 1;
+                    } else {
+                        self.count -= 1;
+                    }
+                    changed.push(id);
+                }
+            }
+        }
+        changed
+    }
+
+    fn announce(&mut self, doc: &Document, changed: &[u32], state: bool) {
+        let verb = if state { "selected" } else { "deselected" };
+        let what = match changed {
+            [] => None,
+            [one] => Some(line_name(doc, *one)),
+            [first, second] => Some(format!("{} and {}", line_name(doc, *first), line_name(doc, *second))),
+            many => Some(count_text(many.len(), "")),
+        };
+        let total = if self.count == 0 {
+            "No lines selected".to_string()
+        } else {
+            format!("{} in all", count_text(self.count, "selected"))
+        };
+        self.announcement = match what {
+            Some(what) => format!("{}. {total}.", capitalize(&format!("{what} {verb}"))),
+            None => format!("{total}."),
+        }
+        .into();
+    }
+
+    /// The first pick in a document asks Git whether the file is filtered (once per document, on a worker).
+    fn after_pick(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.document().cloned() else { return };
+        let key = Arc::as_ptr(&doc) as usize;
+        if self.count == 0 || self.blocked.as_ref().is_some_and(|(checked, _)| *checked == key) || self.check.is_some()
+        {
+            return;
+        }
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return };
+        let Some(path) = self.shown.as_ref().map(|shown| shown.request.path.clone()) else { return };
+        let (git, location) = (session.git.clone(), session.location.clone());
+        self.check = Some(cx.spawn(async move |this, cx| {
+            let reason =
+                cx.background_spawn(async move { git.line_staging_blocker(&location, &path).ok().flatten() }).await;
+            this.update(cx, |this, cx| {
+                this.check = None;
+                this.blocked = Some((key, reason.clone()));
+                if let Some(reason) = reason.filter(|_| this.document().is_some_and(|d| Arc::as_ptr(d) as usize == key))
+                {
+                    this.action = Err(reason.clone());
+                    this.picked.clear();
+                    this.count = 0;
+                    this.drag_base = None;
+                    this.announcement = reason.clone().into();
+                    cx.emit(LineStagingEvent::Blocked(reason));
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The comparison shows another document: a re-read of the same file keeps the lines that are still there.
+    fn sync(&mut self, same_file: bool, cx: &mut Context<Self>) {
+        let shown = self.comparison.read(cx).document().cloned();
+        let same_document = match (&self.shown, &shown) {
+            (Some(old), Some(new)) => Arc::ptr_eq(&old.document, &new.document) && old.request == new.request,
+            (None, None) => true,
+            _ => false,
+        };
+        if same_document {
+            return;
+        }
+        let old = std::mem::replace(&mut self.shown, shown);
+        let (old_picked, old_count) = (std::mem::take(&mut self.picked), std::mem::take(&mut self.count));
+        self.drag_base = None;
+        self.target_hunk = None;
+        self.bands = RefCell::default();
+        self.check = None;
+        self.action = match &self.shown {
+            Some(shown) => action_for(shown),
+            None => Err(String::new()),
+        };
+        // A filter found for the same file stays known across its re-reads.
+        let blocked = match (&old, &self.shown, self.blocked.take()) {
+            (Some(old), Some(new), Some((_, reason))) if old.request.path == new.request.path => Some(reason),
+            _ => None,
+        };
+        if let (Some(Some(reason)), Ok(_)) = (&blocked, &self.action) {
+            self.action = Err(reason.clone());
+        }
+        if let (Some(reason), Some(new)) = (blocked, &self.shown) {
+            self.blocked = Some((Arc::as_ptr(&new.document) as usize, reason));
+        }
+        if same_file
+            && old_count > 0
+            && self.action.is_ok()
+            && let (Some(old), Some(new)) = (&old, self.shown.clone())
+        {
+            self.picked = remap(&old.document, &old_picked, &new.document);
+            self.count = self.picked.iter().map(|word| word.count_ones() as usize).sum();
+            if self.count == 0 {
+                self.picked.clear();
+            }
+        }
+        if old_count > 0 && self.count == 0 {
+            self.announcement = "No lines selected".into();
+        }
+        cx.notify();
+    }
+}
+
+// ---------------------------------------------------------------------- rules (pure)
+
+/// Whether the lines of `shown` can be picked, and for what; otherwise why not.
+pub fn action_for(shown: &ComparisonDocument) -> Result<LineAction, String> {
+    let request = &shown.request;
+    let action = match request.kind {
+        DiffKind::Worktree | DiffKind::Untracked => LineAction::Stage,
+        DiffKind::Index => LineAction::Unstage,
+        DiffKind::Conflict => return Err("Resolve the conflict first: a conflicted file is staged whole".into()),
+        DiffKind::Commit => return Err("Only changes in this checkout can be staged".into()),
+    };
+    let doc = &shown.document;
+    let header = &doc.header;
+    if header.is_submodule {
+        return Err("A submodule is staged whole".into());
+    }
+    if header.is_binary || doc.message.as_deref() == Some("Binary file changed") {
+        return Err("A binary file is staged whole".into());
+    }
+    if header.is_symlink {
+        return Err("A symbolic link is staged whole".into());
+    }
+    match doc.status() {
+        Status::TooLarge => return Err("This file is too large to stage line by line".into()),
+        Status::Failed => return Err("The comparison could not be read".into()),
+        Status::Complete => {}
+    }
+    if request.ignore_whitespace {
+        let verb = if action == LineAction::Stage { "stage" } else { "unstage" };
+        return Err(format!("Turn off Ignore whitespace changes to {verb} single lines"));
+    }
+    if !shown.has_rows() || doc.additions + doc.removals == 0 {
+        return Err("This change has no lines to stage".into());
+    }
+    Ok(action)
+}
+
+/// The changed source rows a row of `layout` shows (`FILLER` where there is none): the one line of a Unified row, or
+/// both sides of a Split or Stacked row.
+pub fn row_ids(doc: &Document, layout: Layout, row: usize) -> [u32; 2] {
+    let changed = |id: u32| if id != FILLER && doc.row(id).is_change() { id } else { FILLER };
+    match layout {
+        Layout::Unified => [doc.pane_rows(layout, 0).get(row).copied().map_or(FILLER, changed), FILLER],
+        _ => [
+            doc.pane_rows(layout, 0).get(row).copied().map_or(FILLER, changed),
+            doc.pane_rows(layout, 1).get(row).copied().map_or(FILLER, changed),
+        ],
+    }
+}
+
+/// Row indexes of the collapsed-context bands of `layout`'s first pane.
+pub fn band_rows(doc: &Document, layout: Layout) -> Vec<u32> {
+    let rows = doc.pane_rows(layout, 0);
+    (0..rows.len() as u32)
+        .filter(|&index| rows[index as usize] != FILLER && doc.row(rows[index as usize]).is_note())
+        .collect()
+}
+
+/// The hunk of row `row` (None on a band itself).
+pub fn hunk_of(bands: &[u32], row: usize) -> Option<usize> {
+    let before = bands.partition_point(|&band| (band as usize) < row);
+    (bands.get(before).is_none_or(|&band| band as usize != row)).then_some(before)
+}
+
+/// The rows of hunk `hunk` (between the bands), None past the last.
+pub fn hunk_rows(bands: &[u32], row_count: usize, hunk: usize) -> Option<Range<usize>> {
+    if hunk > bands.len() || row_count == 0 {
+        return None;
+    }
+    let start = if hunk == 0 { 0 } else { bands[hunk - 1] as usize + 1 };
+    let end = bands.get(hunk).map_or(row_count, |&band| band as usize);
+    (start < end).then_some(start..end)
+}
+
+/// The lines `ids` name, as Git's side wants them (each with the text the comparison shows).
+pub fn pick_of(doc: &Document, ids: impl Iterator<Item = u32>) -> LinePick {
+    let mut pick = LinePick::default();
+    for id in ids {
+        let row = doc.row(id);
+        let line = |number: u32| PickedLine { number, text: row.text().to_string() };
+        match row.kind() {
+            RowKind::Removed => pick.removed.push(line(row.old_line())),
+            RowKind::Added => pick.added.push(line(row.new_line())),
+            _ => {}
+        }
+    }
+    pick
+}
+
+/// The picked rows of `old` that `new` has too: same side, same line number, same text.
+fn remap(old: &Document, picked: &[u64], new: &Document) -> Vec<u64> {
+    let key = |doc: &Document, id: u32| {
+        let row = doc.row(id);
+        let number = if row.kind() == RowKind::Added { row.new_line() } else { row.old_line() };
+        (row.kind() == RowKind::Added, number, row.text().to_string())
+    };
+    let keys: HashSet<(bool, u32, String)> =
+        (0..old.source_count() as u32).filter(|&id| bit(picked, id)).map(|id| key(old, id)).collect();
+    let mut out = vec![0u64; new.source_count().div_ceil(64)];
+    for id in 0..new.source_count() as u32 {
+        if new.row(id).is_change() && keys.contains(&key(new, id)) {
+            set_bit(&mut out, id, true);
+        }
+    }
+    out
+}
+
+/// "Added line 12", "Removed line 7".
+fn line_name(doc: &Document, id: u32) -> String {
+    let row = doc.row(id);
+    if row.kind() == RowKind::Added {
+        format!("added line {}", row.new_line())
+    } else {
+        format!("removed line {}", row.old_line())
+    }
+}
+
+/// "1 line selected", "3 lines selected", "No lines selected" (`state` may be empty: "3 lines").
+fn count_text(count: usize, state: &str) -> String {
+    let text = match count {
+        0 => "no lines".to_string(),
+        1 => "1 line".to_string(),
+        n => format!("{} lines", super::group(n)),
+    };
+    let text = if state.is_empty() { text } else { format!("{text} {state}") };
+    capitalize(&text)
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn layout_slot(layout: Layout) -> usize {
+    match layout {
+        Layout::Unified => 0,
+        Layout::Split => 1,
+        Layout::Stacked => 2,
+    }
+}
+
+fn bit(words: &[u64], id: u32) -> bool {
+    words.get(id as usize / 64).is_some_and(|word| word & (1 << (id % 64)) != 0)
+}
+
+fn set_bit(words: &mut [u64], id: u32, state: bool) {
+    if let Some(word) = words.get_mut(id as usize / 64) {
+        if state {
+            *word |= 1 << (id % 64);
+        } else {
+            *word &= !(1 << (id % 64));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sgd_core::{DiffRequest, PatchLine, PatchLineKind};
+
+    /// A patch of two hunks: line 2 replaced and a line added after it; line 20 removed.
+    fn patch() -> Vec<PatchLine> {
+        let line = |kind, text: &str, old: Option<u32>, new: Option<u32>| PatchLine {
+            text: text.to_string(),
+            kind,
+            old_line: old,
+            new_line: new,
+        };
+        use PatchLineKind::*;
+        vec![
+            line(Header, "diff --git a/f.txt b/f.txt", None, None),
+            line(Header, "--- a/f.txt", None, None),
+            line(Header, "+++ b/f.txt", None, None),
+            line(Hunk, "@@ -1,4 +1,5 @@", None, None),
+            line(Context, " one", Some(1), Some(1)),
+            line(Removed, "-two", Some(2), None),
+            line(Added, "+TWO", None, Some(2)),
+            line(Added, "+\tadded", None, Some(3)),
+            line(Context, " three", Some(3), Some(4)),
+            line(Context, " four", Some(4), Some(5)),
+            line(Hunk, "@@ -17,4 +18,3 @@", None, None),
+            line(Context, " seventeen", Some(17), Some(18)),
+            line(Context, " eighteen", Some(18), Some(19)),
+            line(Context, " nineteen", Some(19), Some(20)),
+            line(Removed, "-twenty", Some(20), None),
+        ]
+    }
+
+    fn shown(kind: DiffKind) -> ComparisonDocument {
+        ComparisonDocument {
+            document: Arc::new(Document::build(&patch(), sgd_model::MAX_SOURCE_ROWS)),
+            request: DiffRequest {
+                directory: "C:/checkout".into(),
+                path: "f.txt".into(),
+                old_path: None,
+                kind,
+                commit: None,
+                parent: None,
+                ignore_whitespace: false,
+                full_context: false,
+            },
+        }
+    }
+
+    #[test]
+    fn unstaged_and_staged_comparisons_say_what_their_lines_do_and_others_say_why_not() {
+        assert_eq!(action_for(&shown(DiffKind::Worktree)), Ok(LineAction::Stage));
+        assert_eq!(action_for(&shown(DiffKind::Untracked)), Ok(LineAction::Stage));
+        assert_eq!(action_for(&shown(DiffKind::Index)), Ok(LineAction::Unstage));
+        assert!(action_for(&shown(DiffKind::Conflict)).unwrap_err().contains("conflict"));
+        let mut whitespace = shown(DiffKind::Index);
+        whitespace.request.ignore_whitespace = true;
+        assert_eq!(action_for(&whitespace), Err("Turn off Ignore whitespace changes to unstage single lines".into()));
+        let mut binary = shown(DiffKind::Worktree);
+        Arc::get_mut(&mut binary.document).unwrap().header.is_binary = true;
+        assert_eq!(action_for(&binary), Err("A binary file is staged whole".into()));
+        let mut link = shown(DiffKind::Worktree);
+        Arc::get_mut(&mut link.document).unwrap().header.is_symlink = true;
+        assert_eq!(action_for(&link), Err("A symbolic link is staged whole".into()));
+        let too_large = ComparisonDocument {
+            document: Arc::new(Document::build(&patch(), 2)),
+            request: shown(DiffKind::Worktree).request,
+        };
+        assert_eq!(action_for(&too_large), Err("This file is too large to stage line by line".into()));
+    }
+
+    #[test]
+    fn a_split_row_holds_both_sides_of_a_replaced_line_and_unified_one_line() {
+        let doc = shown(DiffKind::Worktree).document;
+        // Split: one context row, the replaced pair, the added line beside filler, then context.
+        let split: Vec<[bool; 2]> = (0..doc.row_count(Layout::Split))
+            .map(|row| row_ids(&doc, Layout::Split, row).map(|id| id != FILLER))
+            .collect();
+        assert_eq!(split[0], [false, false]);
+        assert_eq!(split[1], [true, true]);
+        assert_eq!(split[2], [false, true]);
+        let unified: Vec<bool> =
+            (0..doc.row_count(Layout::Unified)).map(|row| row_ids(&doc, Layout::Unified, row)[0] != FILLER).collect();
+        assert_eq!(unified.iter().filter(|changed| **changed).count(), 4, "two removed and two added lines");
+    }
+
+    #[test]
+    fn hunks_are_the_rows_between_the_bands_in_every_layout() {
+        let doc = shown(DiffKind::Worktree).document;
+        for layout in [Layout::Unified, Layout::Split, Layout::Stacked] {
+            let bands = band_rows(&doc, layout);
+            assert_eq!(bands.len(), 1, "{layout:?}: one band between the two hunks");
+            let rows = doc.row_count(layout);
+            let band = bands[0] as usize;
+            assert_eq!(hunk_of(&bands, 0), Some(0));
+            assert_eq!(hunk_of(&bands, band), None, "the band itself is no hunk");
+            assert_eq!(hunk_of(&bands, band + 1), Some(1));
+            assert_eq!(hunk_rows(&bands, rows, 0), Some(0..band));
+            assert_eq!(hunk_rows(&bands, rows, 1), Some(band + 1..rows));
+            assert_eq!(hunk_rows(&bands, rows, 2), None);
+        }
+        // Full context: no band, the whole file is one hunk.
+        assert_eq!(hunk_rows(&[], 7, 0), Some(0..7));
+        assert_eq!(hunk_of(&[], 6), Some(0));
+    }
+
+    #[test]
+    fn a_pick_names_removed_lines_by_old_number_and_added_lines_by_new_number_with_the_shown_text() {
+        let doc = shown(DiffKind::Worktree).document;
+        let ids: Vec<u32> = (0..doc.source_count() as u32).filter(|&id| doc.row(id).is_change()).collect();
+        let pick = pick_of(&doc, ids.into_iter());
+        let numbers = |lines: &[PickedLine]| lines.iter().map(|l| (l.number, l.text.clone())).collect::<Vec<_>>();
+        assert_eq!(numbers(&pick.removed), [(2, "two".to_string()), (20, "twenty".to_string())]);
+        assert_eq!(numbers(&pick.added), [(2, "TWO".to_string()), (3, "    added".to_string())]);
+    }
+
+    #[test]
+    fn a_reread_keeps_the_lines_that_are_still_there() {
+        let old = shown(DiffKind::Worktree).document;
+        let mut picked = vec![0u64; 1];
+        for id in 0..old.source_count() as u32 {
+            if old.row(id).is_change() {
+                set_bit(&mut picked, id, true);
+            }
+        }
+        // The re-read lost "twenty" (it was staged elsewhere) and renumbered nothing else.
+        let mut lines = patch();
+        lines.truncate(lines.len() - 1);
+        let new = Document::build(&lines, sgd_model::MAX_SOURCE_ROWS);
+        let kept = remap(&old, &picked, &new);
+        let kept: Vec<String> = (0..new.source_count() as u32)
+            .filter(|&id| bit(&kept, id))
+            .map(|id| new.row(id).text().to_string())
+            .collect();
+        assert_eq!(kept, ["two", "TWO", "    added"]);
+    }
+
+    #[test]
+    fn counts_read_as_sentences() {
+        assert_eq!(count_text(0, "selected"), "No lines selected");
+        assert_eq!(count_text(1, "selected"), "1 line selected");
+        assert_eq!(count_text(1234, "selected"), "1,234 lines selected");
+    }
+}

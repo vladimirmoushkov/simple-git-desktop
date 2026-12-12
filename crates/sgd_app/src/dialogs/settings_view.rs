@@ -295,13 +295,6 @@ impl Render for SettingsView {
                             )
                             .child(div().flex_none().ml(px(8.)).child(copy_diagnostics)),
                     )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(px(12.))
-                            .text_color(palette.text_muted)
-                            .child(a11y::text("licence", licence)),
-                    )
                     // C#: `LiveSetting="Polite"`, so "Copied" is announced.
                     .child(live_hint_line("diagnostics-hint", diagnostics_hint, &palette)),
             )
@@ -317,7 +310,16 @@ impl Render for SettingsView {
                             }),
                     )
                     .child(hint_line(updates_hint, false, true, &palette))
-            }));
+            }))
+            // The legal notices (GPL-3.0 section 5(d)) end the group, as in the C# app: three muted lines.
+            .child(div().flex().flex_col().gap(px(2.)).children(licence.split('\n').enumerate().map(
+                |(index, line)| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(a11y::text(format!("licence-{index}"), line.to_string()))
+                },
+            )));
 
         div()
             .flex()

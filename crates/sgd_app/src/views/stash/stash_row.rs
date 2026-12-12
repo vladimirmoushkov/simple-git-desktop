@@ -1,41 +1,30 @@
 //! The stash row (C#: `Sidebar.axaml`'s `StashRow`): a quiet 32 px row between the lists and the composer, shown
-//! whenever the repository has stashes: the count, and how many come from the checked-out branch.
+//! whenever the repository has stashes: the count, and how many come from the checked-out branch ("2 from this
+//! branch", `StashWorkflow::row_caption`). A press opens the stash list in place of the Changes lists.
 
-use gpui::{IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{AnyElement, App, Entity};
+use sgd_workspace::workflow::StashWorkflow;
 
-use crate::kit::{badge, ic, icon};
+use crate::kit::ic;
 use crate::palette::Palette;
+use crate::views::sidebar_pane::sidebar_row;
 
-pub fn stash_row(total: usize, here: usize, palette: &Palette) -> impl IntoElement + use<> {
-    let palette = *palette;
-    let hover = palette.row_hover;
-    div()
-        .id("stash-row")
-        .flex_none()
-        .w_full()
-        .h(px(32.))
-        .pl(px(12.))
-        .pr(px(10.))
-        .border_t_1()
-        .border_color(palette.line)
-        .flex()
-        .flex_row()
-        .items_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .child(icon(ic::ARCHIVE, 15., palette.text_muted))
-        .child(div().ml(px(8.)).child("Stashes"))
-        .child(div().ml(px(6.)).child(badge(total.to_string(), &palette)))
-        .child(div().flex_1())
-        .when(here > 0, |d| {
-            d.child(
-                div()
-                    .ml(px(8.))
-                    .mr(px(6.))
-                    .text_size(px(11.))
-                    .text_color(palette.accent)
-                    .child(format!("{here} from this branch")),
-            )
-        })
-        .child(icon(ic::CHEVRON_RIGHT, 14., palette.text_muted))
+/// The row, while the repository has stashes.
+pub fn stash_row(stashes: &Entity<StashWorkflow>, palette: &Palette, cx: &App) -> Option<AnyElement> {
+    let workflow = stashes.read(cx);
+    if !workflow.has_stashes() {
+        return None;
+    }
+    let target = stashes.clone();
+    Some(sidebar_row(
+        "stash-row",
+        ic::ARCHIVE,
+        "Stashes",
+        workflow.count(),
+        workflow.has_row_caption().then(|| workflow.row_caption()),
+        workflow.row_tooltip(),
+        workflow.row_accessible_name(),
+        move |_, cx| target.update(cx, |stashes, cx| stashes.open_list(cx)),
+        palette,
+    ))
 }

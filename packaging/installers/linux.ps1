@@ -270,8 +270,11 @@ $licenceSection = "Licence: $License"
 if ($licenceTexts.Contains('NOTICE')) { $licenceSection += "`n`n$($licenceTexts['NOTICE'])" }
 $licenceSection += if ($projectLicence) { "`n`n$projectLicence" } else { "`n`nSee $Homepage for the licence text." }
 $thirdPartyNames = @($licenceTexts.Keys | Where-Object { $_ -notin $projectNames })
-$thirdPartyList = ($thirdPartyNames | ForEach-Object { "  $_" }) -join "`n"
-$thirdPartyTexts = ($thirdPartyNames | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
+# The Rust edition's THIRD-PARTY-LICENSES.txt (every crate with its licence text, about 1 MB) is named with its
+# installed path instead of being copied into this file; the small texts are inlined.
+$largeLicences = @('THIRD-PARTY-LICENSES.txt')
+$thirdPartyList = ($thirdPartyNames | ForEach-Object { if ($_ -in $largeLicences) { "  $_ (in full: /opt/simple-git-desktop/app/licenses/$_)" } else { "  $_" } }) -join "`n"
+$thirdPartyTexts = ($thirdPartyNames | Where-Object { $_ -notin $largeLicences } | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
 Copy-TextTemplate (Join-Path $packaging 'linux/copyright') (Join-Path $stage 'copyright') @{
     VERSION = $version; HOMEPAGE = $Homepage; ARCHIVE = (Split-Path $Archive -Leaf); COMMIT = $source.commit
     COPYRIGHT = "$($commitTime.Year) $Copyright"; LICENSE_SECTION = $licenceSection
@@ -297,7 +300,15 @@ $arguments = @('run', '--rm', '--network', 'none',
 & $docker @arguments 2>&1 | Tee-Object -FilePath $log -Append | ForEach-Object {
     if ("$_" -match '^(===|  ->|  contents:|  depends:|FAIL|nfpm |source:)') { Write-Host "  $_" }
 }
-if ($LASTEXITCODE -ne 0) { throw "Building the Linux installer packages failed (exit code $LASTEXITCODE, see $log)" }
+$dockerExit = $LASTEXITCODE
+# The container runs as root and wrote the stage folder and the packages: hand them back to the user who runs this
+# script (on a Linux CI runner nothing else could delete the stage folder). Windows and macOS Docker mounts map the
+# owner themselves.
+if ($IsLinux) {
+    & $docker run --rm --network none -v "${stage}:/stage" -v "${out}:/out" $Image chown -R "$(& id -u):$(& id -g)" /stage /out 2>&1 | Tee-Object -FilePath $log -Append | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Could not give $stage and $out back to the current user (exit code $LASTEXITCODE)" }
+}
+if ($dockerExit -ne 0) { throw "Building the Linux installer packages failed (exit code $dockerExit, see $log)" }
 $nfpmVersion = (Select-String -LiteralPath $log -Pattern '^nfpm (\S+)' | Select-Object -First 1).Matches[0].Groups[1].Value
 
 # ---------------------------------------------------------------- manifests
@@ -351,7 +362,14 @@ $built = foreach ($format in $Formats) {
 }
 
 if (-not $KeepStage) {
-    Remove-Item -Recurse -Force $stage
-    if (-not (Get-ChildItem -LiteralPath $stageParent -Force)) { Remove-Item -LiteralPath $stageParent }
+    # Cleanup of temporary files must not fail a build whose packages are done and checked. On Linux, files the
+    # container wrote as root are handed back above; if something is still not removable, say what and carry on.
+    try {
+        Remove-Item -Recurse -Force $stage
+        if (-not (Get-ChildItem -LiteralPath $stageParent -Force)) { Remove-Item -LiteralPath $stageParent }
+    } catch {
+        Write-Warning "Could not remove the stage folder: $($_.Exception.Message)"
+        if (-not $IsWindows) { & ls -ldn $out $stageParent $stage 2>&1 | ForEach-Object { Write-Host "  $_" }; & id 2>&1 | ForEach-Object { Write-Host "  $_" } }
+    }
 }
 $built | Format-Table Format, Package, @{ n = 'MB'; e = { '{0:N1}' -f ($_.Size / 1MB) } }, Files, Sha256 -AutoSize | Out-String -Width 220 | Write-Host

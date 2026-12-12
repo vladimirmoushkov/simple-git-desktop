@@ -14,6 +14,7 @@ pub mod history;
 pub mod probe;
 pub mod rows;
 pub mod sidebar;
+pub mod sidebar_pane;
 pub mod splitter;
 pub mod stash;
 pub mod status_bar;

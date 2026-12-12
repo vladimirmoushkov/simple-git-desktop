@@ -37,6 +37,7 @@ use crate::palette::Palette;
 use crate::views::probe::probe_scope;
 use crate::views::rows::{state_message, state_overlay};
 use crate::views::stash::stash_pane::StashPane;
+use crate::views::stash::stash_row::stash_row;
 use crate::views::submodules::submodules_pane::SubmodulesPane;
 use crate::views::submodules::submodules_row::submodules_row;
 use crate::views::{SelectionShown, redraw_on};
@@ -63,6 +64,7 @@ impl ChangesTab {
         cx: &mut Context<Self>,
     ) -> Self {
         let (stashes, list_state) = (controller.read(cx).stashes().clone(), changes.read(cx).list_state().clone());
+        let submodule_list = controller.read(cx).submodule_list().clone();
         let composer = shell.read(cx).composer().clone();
         let subscriptions = vec![
             redraw_on(&shell, cx),
@@ -71,10 +73,11 @@ impl ChangesTab {
             redraw_on(&changes, cx),
             redraw_on(&list_state, cx),
             redraw_on(&stashes, cx),
+            redraw_on(&submodule_list, cx),
         ];
         let stash_pane = cx.new(|cx| StashPane::new(stashes.clone(), cx));
-        let submodule_list = controller.read(cx).submodule_list().clone();
-        let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, cx));
+        let submodule_actions = shell.read(cx).submodule_actions().clone();
+        let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, submodule_actions, cx));
         ChangesTab {
             stash_pane,
             submodules_pane,
@@ -104,8 +107,30 @@ impl ChangesTab {
         self.changes.update(cx, |changes, cx| changes.set_selection(ChangeSelection::single(Some(&item)), cx));
     }
 
-    /// Up and down: the next or previous row across both lists.
+    /// Esc, Backspace, Alt+Left and Enter belong to the stash pane or the Submodules list while one is open (the
+    /// window's root owns the keyboard focus of the lists, so it forwards the keys; C#: the panes' own handlers).
+    /// False when no pane is open or the key is not theirs.
+    pub fn handle_key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.stash_pane.read(cx).is_shown(cx) {
+            return self.stash_pane.update(cx, |pane, cx| pane.on_key(event, cx));
+        }
+        if self.submodules_pane.read(cx).is_shown(cx) {
+            return self.submodules_pane.update(cx, |pane, cx| pane.on_key(event, cx));
+        }
+        false
+    }
+
+    /// Up and down: the next or previous row across both lists (in the stash pane or the Submodules list while one is
+    /// open: in that list).
     pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.stash_pane.read(cx).is_shown(cx) {
+            self.stash_pane.update(cx, |pane, cx| pane.move_selection(delta, cx));
+            return;
+        }
+        if self.submodules_pane.read(cx).is_shown(cx) {
+            self.submodules_pane.update(cx, |pane, cx| pane.move_selection(delta, cx));
+            return;
+        }
         let changes = self.changes.read(cx);
         let (unstaged, staged) = (changes.unstaged().clone(), changes.staged().clone());
         let total = unstaged.len() + staged.len();
@@ -155,14 +180,8 @@ impl Render for ChangesTab {
         let list_state = state_message(changes.list_state(), cx);
         let session = self.controller.read(cx).session().cloned();
         let branch = session.as_ref().map(|session| session.branch_name.clone()).unwrap_or_default();
-        let current_branch = session.as_ref().and_then(|session| session.status.branch.clone());
-        let stashes = self.controller.read(cx).stashes().read(cx);
-        let stash_here = stashes
-            .entries()
-            .iter()
-            .filter(|s| s.branch.as_deref().is_some_and(|b| Some(b) == current_branch.as_deref()))
-            .count();
-        let stash_total = stashes.count();
+        let stashes = self.controller.read(cx).stashes().clone();
+        let submodule_list = self.controller.read(cx).submodule_list().clone();
         let identity = self.shell.read(cx).identity(cx);
 
         // The stash pane or the Submodules list replace the lists while open (C#: the sidebar's `Panel`).
@@ -201,10 +220,8 @@ impl Render for ChangesTab {
                 // composer.
                 .children(conflicts::conflict_tools(cx))
                 .children(conflicts::cherry_pick_note(cx))
-                .children(submodules_row(cx))
-                .when(stash_total > 0, |d| {
-                    d.child(crate::views::stash::stash_row::stash_row(stash_total, stash_here, &palette))
-                })
+                .children(submodules_row(&submodule_list, &palette, cx))
+                .children(stash_row(&stashes, &palette, cx))
                 .child(composer::composer(&branch, identity.as_ref(), &palette)),
         )
     }

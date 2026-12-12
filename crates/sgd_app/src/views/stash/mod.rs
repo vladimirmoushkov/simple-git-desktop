@@ -7,3 +7,6 @@
 
 pub mod stash_pane;
 pub mod stash_row;
+
+#[cfg(test)]
+mod tests;

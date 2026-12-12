@@ -14,7 +14,7 @@
 #     --keep                 keep the working folder
 #     --quick                skip --selfcheck and --shots (for a second display server run)
 #     --edition NAME         csharp, rust or auto (default: the manifest's "edition", else rust when the package has
-#                            app/licenses/THIRD-PARTY-RUST.md). The Rust edition runs `--version` instead of the
+#                            app/licenses/THIRD-PARTY-LICENSES.txt). The Rust edition runs `--version` instead of the
 #                            self-check and the render (marked WAIT: the Rust app has no such modes yet; --with-selfcheck
 #                            runs the self-check once it has) and starts on a disposable repository made with git alone
 #                            (no pwsh). Its start-up run needs a GPU or a software Vulkan driver (mesa-vulkan-drivers).
@@ -110,7 +110,7 @@ base="$work/pkg/$root"
 app="$base/app"
 if [ "$edition" = auto ]; then
   if [ -f "$manifest" ] && grep -q '"edition": "rust"' "$manifest"; then edition=rust
-  elif [ -f "$app/licenses/THIRD-PARTY-RUST.md" ]; then edition=rust
+  elif [ -f "$app/licenses/THIRD-PARTY-LICENSES.txt" ]; then edition=rust
   else edition=csharp; fi
 fi
 info "edition: $edition"
@@ -156,7 +156,7 @@ if [ "$edition" = rust ]; then
     "Simple Git Desktop $version"*) [ "$code" -eq 0 ] && pass "simple-git-desktop --version (the launcher): $out" || fail "--version exit $code: $out" ;;
     *) fail "--version (exit $code) printed: $out" ;;
   esac
-  for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-RUST.md JetBrainsMono-OFL.txt; do
+  for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.txt Inter-OFL.txt JetBrainsMono-OFL.txt Lucide-LICENSE.txt; do
     [ -s "$app/licenses/$f" ] || fail "app/licenses/$f is missing"
   done
   [ "$(LC_ALL=C ls "$app" | tr '\n' ' ')" = "SimpleGitDesktop licenses " ] && pass "app/ is the executable and licenses/" || fail "app/ holds: $(LC_ALL=C ls "$app" | tr '\n' ' ')"

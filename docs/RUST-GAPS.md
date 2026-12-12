@@ -33,3 +33,4 @@ closes it. `docs/RUST.md` has the porting rules.
 | A selector row's action buttons stay in the accessibility tree while the row is neither highlighted nor hovered (they are only invisible). | `views/title_bar/selector.rs` | accessibility |
 | Selector row titles, details and tags shrink by flex, not longest-first as in C#; chips are about 1 px wider than C# (whole pixels plus 1). | `views/title_bar` | review |
 | The close guard (a write running) is GPUI's single `on_window_should_close` slot, set by `TitleBar::new`: another registration would replace it. | `views/title_bar/mod.rs` | app shell |
+| The Changes section menu's Select all, Clear selection and Invert selection show no icons (C#: `IconSelectAll` and the like); `controls::menu`'s custom items carry no icon and `menu_icon` has no select-all asset. | `views/changes/lists.rs`, `controls/menu.rs` | Changes (B) |

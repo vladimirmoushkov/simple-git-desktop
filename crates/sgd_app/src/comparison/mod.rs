@@ -517,7 +517,9 @@ impl ComparisonPane {
         let state =
             workflow.conflict().map(|conflict| conflict.label()).or_else(|| counted.and_then(|doc| doc.state_label()));
 
-        let mut left = div().flex().items_center().min_w_0().overflow_hidden().gap(px(0.0));
+        // It takes what the toolbar leaves, less 8 px: the name and the folder trim (C#: `ShrinkPanel`), the counts and
+        // the tag keep their width, and nothing touches the layout segments.
+        let mut left = div().id("comparison-title").flex().flex_1().items_center().min_w_0().mr(px(8.0)).overflow_hidden();
         if let Some(request) = &request {
             let (name, directory) = split_path(&request.path);
             let renamed = request.old_path.as_ref().filter(|old| *old != &request.path);
@@ -546,6 +548,8 @@ impl ComparisonPane {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_size(px(13.0))
                         .tooltip(tip(full))
+                        .relative()
+                        .child(crate::kit::probe("header:name"))
                         .child(a11y::text("file-name-text", title)),
                 )
                 .child(
@@ -555,6 +559,8 @@ impl ComparisonPane {
                         .ml(px(8.0))
                         .text_size(px(13.0))
                         .text_color(palette.text_muted)
+                        .relative()
+                        .child(crate::kit::probe("header:folder"))
                         .child(a11y::text("file-directory", directory.to_string())),
                 );
             // "+10 −2" with a true minus sign; a side with nothing is omitted.
@@ -567,6 +573,8 @@ impl ComparisonPane {
                             .font_family("JetBrains Mono")
                             .text_size(px(12.0))
                             .text_color(palette.diff_added_mark)
+                            .relative()
+                            .child(crate::kit::probe("header:additions"))
                             .child(a11y::text("additions", format!("+{}", group(doc.additions)))),
                     );
                 }
@@ -598,6 +606,8 @@ impl ComparisonPane {
                         .text_size(px(10.5))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(palette.text_muted)
+                        .relative()
+                        .child(crate::kit::probe("header:tag"))
                         .child(div().truncate().child(a11y::text("state-tag", state))),
                 );
             }

@@ -8,7 +8,7 @@ use gpui::{Role, TestAppContext};
 use super::Layout;
 use crate::controls::a11y::testing::A11yTree;
 use crate::views::history::tests::{fixture, open_history};
-use crate::views::test_support::Sandbox;
+use crate::views::test_support::{Sandbox, ViewHarness};
 
 fn settings_layout(view: &mut crate::views::test_support::ViewHarness) -> Option<String> {
     view.shell.read_with(&view.cx, |shell, cx| shell.settings().read(cx).current().comparison_layout.clone())
@@ -134,4 +134,36 @@ fn the_more_menu_lists_the_files_commands(cx: &mut TestAppContext) {
     );
     view.press("escape");
     assert!(pane.read_with(&view.cx, |pane, cx| !pane.menu.read(cx).is_open()));
+}
+
+// C#: `ShrinkPanel` with `KeepWidth` on the counts and the state tag, `MinItemWidth` 40 on the name and the folder.
+#[gpui::test]
+fn a_long_path_trims_while_the_counts_and_the_tag_keep_8_px_from_the_layout_segments(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_cmp_long_header");
+    let dir = sandbox.repository("repo", &[("README.md", "# Orchard\n")]);
+    let name = "VeryLongSensorClientConfigurationProviderWithRetryPolicy.cs";
+    let lines: String = (1..=12).map(|n| format!("line {n}\n")).collect();
+    sandbox.write(&dir, &format!("src/Orchard/Sensors/Irrigation/{name}"), &lines);
+    sandbox.commit(&dir, "Add the long one");
+    let mut view = ViewHarness::open(cx, &dir);
+    view.click("tab:history");
+    assert!(view.wait_until(|workspace, cx| workspace.commit_file_paths(cx).len() == 1));
+    view.settle();
+
+    for width in [1270., 1040.] {
+        view.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(608.)));
+        view.settle();
+        let additions = view.bounds("header:additions").expect("the counts are drawn");
+        let tag = view.bounds("header:tag").expect("the Added tag is drawn");
+        let segments = view.bounds("layout:unified").expect("the layout segments are drawn");
+        let name = view.bounds("header:name").expect("the name is drawn");
+        // The segments' frame has 2 px of padding: the tag keeps 8 px from the frame.
+        assert!(tag.right().as_f32() + 8. <= segments.origin.x.as_f32() - 2. + 0.5, "{width}: {tag:?} {segments:?}");
+        assert!(additions.right() <= tag.origin.x, "{width}: {additions:?} {tag:?}");
+        assert!(name.size.width.as_f32() >= 40., "{width}: {name:?}");
+    }
+    // At the minimum window the name is trimmed (with an ellipsis, as C#) and the counts and tag are whole.
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "+12");
+    tree.expect(Role::Label, "Added");
 }

@@ -617,6 +617,9 @@ fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut Test
         self::tree(&mut view).outline()
     );
     view.settle();
+    // A flyout ignores a reopen within its guard after it closed (the press that dismissed it must not reopen it);
+    // the dialog above ran faster than a person types, so wait the guard out (as the stash and submodule tests do).
+    std::thread::sleep(super::REOPEN_GUARD + std::time::Duration::from_millis(50));
     // Unlock from the same row: now the row offers Unlock first.
     open_flyout(&mut view, "t", FlyoutKind::Worktree);
     assert!(view.wait_until(|_, cx| {
@@ -703,7 +706,9 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
         "Fetch did not run: {:?}",
         view.read(|workspace, cx| workspace.shell().read(cx).operations().read(cx).notice().map(|n| n.to_string()))
     );
-    // A click outside closes it.
+    // A click outside closes it. The menu ignores a reopen within its guard after it closed, and the local fetch above
+    // can finish inside it on a fast machine: wait the guard out.
+    std::thread::sleep(super::REOPEN_GUARD + std::time::Duration::from_millis(50));
     view.click("sync:menu-button");
     assert!(menu_open(&mut view));
     view.click_at(700., 22.);

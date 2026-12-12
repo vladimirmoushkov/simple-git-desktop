@@ -217,12 +217,15 @@ mod tests {
         std::fs::remove_file(root.join("c.txt")).unwrap();
         seen.settle(Duration::from_secs(2));
 
-        // Reading changes nothing: no event may name the file that was only read. (Late events of the writes above can
-        // still arrive on a loaded machine; they name other files.)
+        // Reading changes nothing: reading the file adds no event that names it. Count first: FSEvents (macOS) can
+        // still report its creation, made just before the watch started, and late events of the writes above can
+        // arrive on a loaded machine.
+        let named = |name: &str| seen.0.lock().unwrap().iter().flatten().filter(|path| path.ends_with(name)).count();
+        let before = named("reads.txt");
         assert_eq!(std::fs::read_to_string(root.join("reads.txt")).unwrap(), "read me");
         assert!(std::fs::read_dir(&root).unwrap().count() >= 1);
         std::thread::sleep(Duration::from_secs(2));
-        assert!(!seen.has("reads.txt"), "{:?}", seen.0.lock().unwrap());
+        assert_eq!(named("reads.txt"), before, "{:?}", seen.0.lock().unwrap());
 
         // Every path starts with the folder as the caller spelled it.
         assert!(seen.0.lock().unwrap().iter().flatten().all(|path| path.starts_with(&root)));

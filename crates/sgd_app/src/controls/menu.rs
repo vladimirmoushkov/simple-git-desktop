@@ -404,15 +404,11 @@ impl Render for CommandMenu {
                 Row::Separator => SharedString::default(),
             })
             .unwrap_or_default();
-        let count = open.rows.iter().filter(|row| matches!(row, Row::Item { .. })).count();
-        let mut item_index = 0;
         // A menu with radio items keeps the room of the check on every row, so the labels line up.
         let gutter = open.rows.iter().any(|row| matches!(row, Row::Item { checked: Some(_), .. }));
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
             Row::Item { label, description, tooltip, gesture, icon, enabled, detail, checked, .. } => {
-                let position = item_index;
-                item_index += 1;
                 let highlighted = open.highlighted == Some(index);
                 let enabled = *enabled;
                 let name: SharedString = match detail {
@@ -420,7 +416,7 @@ impl Render for CommandMenu {
                     None => label.clone(),
                 };
                 let role = if checked.is_some() { Role::MenuItemRadio } else { Role::MenuItem };
-                let mut a11y = A11y::new(role, name).help(description.clone()).position(position, count);
+                let mut a11y = A11y::new(role, name).help(description.clone());
                 if let Some(checked) = checked {
                     a11y = a11y.toggled(*checked);
                 }
@@ -558,6 +554,10 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         "IconTerminal" => MenuIcon::File("icons/square-terminal.svg"),
         "IconFolderOpen" => MenuIcon::File("icons/folder-open.svg"),
         "IconUndo" => MenuIcon::File("icons/undo-2.svg"),
+        "IconPlus" => MenuIcon::File("icons/plus.svg"),
+        "IconMinus" => MenuIcon::File("icons/minus.svg"),
+        "IconUser" => MenuIcon::File("icons/user.svg"),
+        "IconArchive" => MenuIcon::File("icons/archive.svg"),
         "IconFetch" => MenuIcon::Path(
             "M3 12 a9 9 0 0 1 9 -9 a9.75 9.75 0 0 1 6.74 2.74 L21 8 M21 3 v5 h-5 M21 12 a9 9 0 0 1 -9 9 a9.75 9.75 0 0 1 -6.74 -2.74 L3 16 M8 16 H3 v5",
         ),

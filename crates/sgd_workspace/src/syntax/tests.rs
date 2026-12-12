@@ -2,7 +2,7 @@
 //! sample per language with asserted classes for a few key tokens, and the limits. C# has no tests of
 //! `SyntaxService` to port (it tokenizes through TextMateSharp, which is not under test).
 
-use super::Class::{self, *};
+use super::Class::{self, Comment, Function, Keyword, Number, String as Str, Tag, Type};
 use super::highlight;
 use super::languages::{Lang, language_for};
 use super::syntax_service::colour_text_for_tests;
@@ -18,7 +18,7 @@ fn expect(path: &str, text: &str, wanted: &[(&str, Class)]) {
     for (token, class) in wanted {
         assert!(
             found.iter().any(|(t, c)| t == token && c == class),
-            "{path}: expected {token:?} as {class:?}; got {found:#?}"
+            "{path}: expected {token:?} as {class:?}; got {found:?}"
         );
     }
 }
@@ -26,7 +26,10 @@ fn expect(path: &str, text: &str, wanted: &[(&str, Class)]) {
 /// Asserts `token` is not coloured as `class` anywhere in `text`.
 fn expect_not(path: &str, text: &str, token: &str, class: Class) {
     let found = tokens(path, text);
-    assert!(!found.iter().any(|(t, c)| t == token && *c == class), "{path}: {token:?} must not be {class:?}: {found:#?}");
+    assert!(
+        !found.iter().any(|(t, c)| t == token && *c == class),
+        "{path}: {token:?} must not be {class:?}: {found:?}"
+    );
 }
 
 #[test]
@@ -41,7 +44,11 @@ fn every_language_has_a_grammar_that_loads() {
 fn highlight_queries_compile() {
     for lang in Lang::ALL {
         if lang.query_source().is_some() {
-            assert!(highlight::has_query(*lang), "{lang:?}: the highlight query does not compile");
+            let source = lang.query_source().unwrap();
+            if let Err(error) = tree_sitter::Query::new(&lang.language(), &source) {
+                panic!("{lang:?}: the highlight query does not compile: {error:?}");
+            }
+            assert!(highlight::has_query(*lang), "{lang:?}");
         }
     }
 }
@@ -82,15 +89,13 @@ fn extensions_and_file_names_pick_the_grammar() {
         ("schema.sql", Lang::Sql),
         ("Makefile", Lang::Make),
         ("rules.mk", Lang::Make),
-        ("Dockerfile", Lang::Dockerfile),
-        ("Dockerfile.dev", Lang::Dockerfile),
         ("app.ini", Lang::Ini),
         (".editorconfig", Lang::Ini),
     ];
     for (path, lang) in cases {
         assert_eq!(language_for(path), Some(lang), "{path}");
     }
-    for path in ["notes.txt", "LICENSE", "image.png", "a.lock", "Makefile.bak"] {
+    for path in ["notes.txt", "LICENSE", "image.png", "a.lock", "Makefile.bak", "Dockerfile"] {
         assert_eq!(language_for(path), None, "{path}");
     }
 }
@@ -107,7 +112,7 @@ fn csharp() {
             ("public", Keyword),
             ("class", Keyword),
             ("Greeter", Type),
-            ("\"hi\"", String),
+            ("\"hi\"", Str),
             ("42", Number),
             ("Count", Function),
             ("Helper", Function),
@@ -131,7 +136,7 @@ fn rust() {
             ("main", Function),
             ("u32", Type),
             ("5", Number),
-            ("\"hi {}\"", String),
+            ("\"hi {}\"", Str),
             ("foo", Function),
             ("Point", Type),
         ],
@@ -149,7 +154,7 @@ fn javascript() {
             ("1", Number),
             ("function", Keyword),
             ("f", Function),
-            ("\"s\"", String),
+            ("\"s\"", Str),
             ("// c", Comment),
             ("class", Keyword),
             ("Box", Type),
@@ -169,7 +174,7 @@ fn typescript() {
             ("Foo", Type),
             ("number", Type),
             ("string", Type),
-            ("\"s\"", String),
+            ("\"s\"", Str),
             ("function", Keyword),
             ("g", Function),
             ("1", Number),
@@ -183,7 +188,7 @@ fn tsx() {
     expect(
         "a.tsx",
         source,
-        &[("const", Keyword), ("div", Tag), ("\"a\"", String), ("function", Keyword), ("Props", Type)],
+        &[("const", Keyword), ("div", Tag), ("\"a\"", Str), ("function", Keyword), ("Props", Type)],
     );
 }
 
@@ -193,9 +198,9 @@ fn json() {
     expect(
         "a.json",
         source,
-        &[("\"a\"", Type), ("1", Number), ("true", Keyword), ("null", Keyword), ("\"s\"", String), ("2.5", Number)],
+        &[("\"a\"", Type), ("1", Number), ("true", Keyword), ("null", Keyword), ("\"s\"", Str), ("2.5", Number)],
     );
-    expect_not("a.json", source, "\"a\"", String);
+    expect_not("a.json", source, "\"a\"", Str);
 }
 
 #[test]
@@ -207,7 +212,7 @@ fn python() {
         &[
             ("def", Keyword),
             ("f", Function),
-            ("\"s\"", String),
+            ("\"s\"", Str),
             ("1", Number),
             ("# c", Comment),
             ("class", Keyword),
@@ -226,19 +231,23 @@ fn markdown() {
 #[test]
 fn xml() {
     let source = "<?xml version=\"1.0\"?>\n<Project Sdk=\"x\">\n  <!-- c -->\n  <Item Include=\"a\" />\n</Project>\n";
-    expect("a.csproj", source, &[("Project", Tag), ("Sdk", Type), ("\"x\"", String), ("<!-- c -->", Comment), ("Item", Tag)]);
+    expect(
+        "a.csproj",
+        source,
+        &[("Project", Tag), ("Sdk", Type), ("\"x\"", Str), ("<!-- c -->", Comment), ("Item", Tag)],
+    );
 }
 
 #[test]
 fn html() {
     let source = "<!DOCTYPE html>\n<div class=\"a\">hi</div>\n<!-- c -->\n";
-    expect("a.html", source, &[("div", Tag), ("class", Type), ("\"a\"", String), ("<!-- c -->", Comment)]);
+    expect("a.html", source, &[("div", Tag), ("class", Type), ("\"a\"", Str), ("<!-- c -->", Comment)]);
 }
 
 #[test]
 fn css() {
     let source = "a.b { color: red; margin: 0 4px; }\n/* c */\n@media (min-width: 3px) {}\n";
-    expect("a.css", source, &[("/* c */", Comment), ("4px", Number)]);
+    expect("a.css", source, &[("/* c */", Comment), ("4", Number), ("@media", Keyword)]);
 }
 
 #[test]
@@ -247,7 +256,16 @@ fn go() {
     expect(
         "a.go",
         source,
-        &[("package", Keyword), ("func", Keyword), ("main", Function), ("\"s\"", String), ("Println", Function), ("1", Number), ("// c", Comment), ("T", Type)],
+        &[
+            ("package", Keyword),
+            ("func", Keyword),
+            ("main", Function),
+            ("\"s\"", Str),
+            ("Println", Function),
+            ("1", Number),
+            ("// c", Comment),
+            ("T", Type),
+        ],
     );
 }
 
@@ -257,7 +275,17 @@ fn java() {
     expect(
         "A.java",
         source,
-        &[("class", Keyword), ("A", Type), ("int", Type), ("String", Type), ("f", Function), ("return", Keyword), ("1", Number), ("// c", Comment), ("\"x\"", String)],
+        &[
+            ("class", Keyword),
+            ("A", Type),
+            ("int", Type),
+            ("String", Type),
+            ("f", Function),
+            ("return", Keyword),
+            ("1", Number),
+            ("// c", Comment),
+            ("\"x\"", Str),
+        ],
     );
 }
 
@@ -270,73 +298,99 @@ fn c() {
 #[test]
 fn cpp() {
     let source = "class A { public: int f(); };\nstd::string s = \"x\"; // c\nauto n = nullptr;\n";
-    expect("a.cpp", source, &[("class", Keyword), ("\"x\"", String), ("// c", Comment), ("A", Type)]);
+    expect("a.cpp", source, &[("class", Keyword), ("\"x\"", Str), ("// c", Comment), ("A", Type)]);
 }
 
 #[test]
 fn bash() {
     let source = "if [ -f x ]; then\n  echo \"hi\" # c\nfi\nFOO=1\n";
-    expect("a.sh", source, &[("if", Keyword), ("echo", Function), ("\"hi\"", String), ("# c", Comment), ("fi", Keyword)]);
+    expect("a.sh", source, &[("if", Keyword), ("echo", Function), ("\"hi\"", Str), ("# c", Comment), ("fi", Keyword)]);
 }
 
 #[test]
 fn yaml() {
     let source = "key: value\nlist:\n  - \"s\"\n# c\nn: 5\nb: true\n";
-    expect("a.yml", source, &[("key", Tag), ("\"s\"", String), ("# c", Comment), ("5", Number), ("true", Keyword)]);
+    expect("a.yml", source, &[("key", Tag), ("\"s\"", Str), ("# c", Comment), ("5", Number), ("true", Keyword)]);
 }
 
 #[test]
 fn toml() {
     let source = "[package]\nname = \"x\"\nn = 1\nb = true # c\n";
-    expect("Cargo.toml", source, &[("name", Type), ("\"x\"", String), ("1", Number), ("true", Keyword), ("# c", Comment)]);
+    expect("Cargo.toml", source, &[("name", Type), ("\"x\"", Str), ("1", Number), ("true", Keyword), ("# c", Comment)]);
 }
 
 #[test]
 fn ruby() {
     let source = "class Box\n  def f(x)\n    puts \"s\" + 1\n  end\nend # c\n";
-    expect("a.rb", source, &[("class", Keyword), ("Box", Type), ("def", Keyword), ("f", Function), ("\"s\"", String), ("1", Number), ("# c", Comment)]);
+    expect(
+        "a.rb",
+        source,
+        &[
+            ("class", Keyword),
+            ("Box", Type),
+            ("def", Keyword),
+            ("f", Function),
+            ("\"s\"", Str),
+            ("1", Number),
+            ("# c", Comment),
+        ],
+    );
 }
 
 #[test]
 fn php() {
     let source = "<?php\nfunction f($a) { return \"s\" . 1; } // c\nclass Box {}\n";
-    expect("a.php", source, &[("function", Keyword), ("f", Function), ("\"s\"", String), ("1", Number), ("// c", Comment), ("Box", Type)]);
+    expect(
+        "a.php",
+        source,
+        &[("function", Keyword), ("f", Function), ("\"s\"", Str), ("1", Number), ("// c", Comment), ("Box", Type)],
+    );
 }
 
 #[test]
 fn kotlin() {
     let source = "fun main() { val s = \"x\"; println(1) } // c\nclass Box\n";
-    expect("a.kt", source, &[("fun", Keyword), ("main", Function), ("val", Keyword), ("\"x\"", String), ("1", Number), ("// c", Comment), ("Box", Type)]);
+    expect(
+        "a.kt",
+        source,
+        &[
+            ("fun", Keyword),
+            ("main", Function),
+            ("val", Keyword),
+            ("\"x\"", Str),
+            ("1", Number),
+            ("// c", Comment),
+            ("Box", Type),
+        ],
+    );
 }
 
 #[test]
 fn swift() {
     let source = "func f(a: Int) -> String { return \"s\" } // c\nclass Box {}\n";
-    expect("a.swift", source, &[("func", Keyword), ("f", Function), ("Int", Type), ("\"s\"", String), ("// c", Comment), ("class", Keyword)]);
+    expect(
+        "a.swift",
+        source,
+        &[("func", Keyword), ("f", Function), ("Int", Type), ("\"s\"", Str), ("// c", Comment), ("class", Keyword)],
+    );
 }
 
 #[test]
 fn powershell() {
-    let source = "function Get-X { param($a) Write-Host \"s\" 1 } # c\n";
-    expect("a.ps1", source, &[("function", Keyword), ("\"s\"", String), ("# c", Comment)]);
+    let source = "function Get-X {\n    param($a)\n    Write-Host \"s\"\n    $n = 1\n} # c\n";
+    expect("a.ps1", source, &[("function", Keyword), ("\"s\"", Str), ("# c", Comment)]);
 }
 
 #[test]
 fn sql() {
     let source = "SELECT a, 1 FROM t WHERE b = 'x'; -- c\n";
-    expect("a.sql", source, &[("SELECT", Keyword), ("FROM", Keyword), ("1", Number), ("'x'", String), ("-- c", Comment)]);
+    expect("a.sql", source, &[("SELECT", Keyword), ("FROM", Keyword), ("1", Number), ("'x'", Str), ("-- c", Comment)]);
 }
 
 #[test]
 fn make() {
     let source = "# c\nall: dep\n\tgcc -o x\nCC = gcc\n";
     expect("Makefile", source, &[("# c", Comment)]);
-}
-
-#[test]
-fn dockerfile() {
-    let source = "FROM alpine:3 AS b\nRUN echo \"x\" # c\n";
-    expect("Dockerfile", source, &[("FROM", Keyword), ("\"x\"", String)]);
 }
 
 #[test]

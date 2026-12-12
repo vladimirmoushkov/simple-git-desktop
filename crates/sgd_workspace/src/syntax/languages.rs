@@ -31,7 +31,6 @@ pub(super) enum Lang {
     PowerShell,
     Sql,
     Make,
-    Dockerfile,
     Ini,
 }
 
@@ -62,7 +61,6 @@ impl Lang {
         Lang::PowerShell,
         Lang::Sql,
         Lang::Make,
-        Lang::Dockerfile,
         Lang::Ini,
     ];
 
@@ -93,7 +91,6 @@ impl Lang {
             Lang::PowerShell => tree_sitter_powershell::LANGUAGE.into(),
             Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Lang::Make => tree_sitter_make::LANGUAGE.into(),
-            Lang::Dockerfile => tree_sitter_dockerfile::LANGUAGE.into(),
             Lang::Ini => tree_sitter_ini::LANGUAGE.into(),
         }
     }
@@ -103,8 +100,8 @@ impl Lang {
         let join = |parts: &[&str]| parts.join("\n");
         Some(match self {
             Lang::CSharp => join(&[tree_sitter_c_sharp::HIGHLIGHTS_QUERY, include_str!("queries/csharp.scm")]),
-            Lang::Rust => tree_sitter_rust::HIGHLIGHTS_QUERY.to_string(),
-            // The JavaScript grammar's query serves JSX too; TypeScript and TSX add theirs on top of it.
+            Lang::Rust => join(&[tree_sitter_rust::HIGHLIGHTS_QUERY, include_str!("queries/rust.scm")]),
+            // The JavaScript query serves JSX too; TypeScript and TSX add theirs on top of it (later patterns win).
             Lang::JavaScript => {
                 join(&[tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY])
             }
@@ -128,14 +125,15 @@ impl Lang {
             Lang::Yaml => tree_sitter_yaml::HIGHLIGHTS_QUERY.to_string(),
             Lang::Toml => tree_sitter_toml_ng::HIGHLIGHTS_QUERY.to_string(),
             Lang::Ruby => tree_sitter_ruby::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Php => tree_sitter_php::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Kotlin => tree_sitter_kotlin_ng::HIGHLIGHTS_QUERY.to_string(),
+            Lang::Php => join(&[tree_sitter_php::HIGHLIGHTS_QUERY, include_str!("queries/php.scm")]),
+            Lang::Kotlin => return None,
             Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY.to_string(),
-            Lang::PowerShell => return None,
+            Lang::PowerShell => {
+                join(&[tree_sitter_powershell::HIGHLIGHTS_QUERY, include_str!("queries/powershell.scm")])
+            }
             Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY.to_string(),
             Lang::Make => tree_sitter_make::HIGHLIGHTS_QUERY.to_string(),
-            Lang::Dockerfile => return None,
-            Lang::Ini => return None,
+            Lang::Ini => tree_sitter_ini::HIGHLIGHTS_QUERY.to_string(),
         })
     }
 }
@@ -145,8 +143,6 @@ pub(super) const LANG_COUNT: usize = Lang::ALL.len();
 /// The grammar for a file by its whole name (lower case), for the files that have no telling extension.
 fn language_for_name(name: &str) -> Option<Lang> {
     Some(match name {
-        "dockerfile" | "containerfile" => Lang::Dockerfile,
-        _ if name.starts_with("dockerfile.") || name.starts_with("containerfile.") => Lang::Dockerfile,
         "makefile" | "gnumakefile" | "bsdmakefile" => Lang::Make,
         ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".bash_aliases" | ".profile" | ".zshrc"
         | ".zprofile" | ".zshenv" | ".zlogin" | ".zlogout" | ".envrc" | "pkgbuild" | "apkbuild" => Lang::Bash,
@@ -174,14 +170,15 @@ pub(super) fn language_for(path: &str) -> Option<Lang> {
         "js" | "jsx" | "mjs" | "cjs" | "es6" => Lang::JavaScript,
         "ts" | "mts" | "cts" => Lang::TypeScript,
         "tsx" => Lang::Tsx,
-        "json" | "jsonc" | "webmanifest" | "har" | "jsonld" | "geojson" | "ipynb" | "bowerrc" | "jscsrc" | "jslintrc"
-        | "jshintrc" | "jsfmtrc" | "eslintrc" | "swcrc" | "hintrc" | "babelrc" => Lang::Json,
+        "json" | "jsonc" | "webmanifest" | "har" | "jsonld" | "geojson" | "ipynb" | "bowerrc" | "jscsrc"
+        | "jslintrc" | "jshintrc" | "jsfmtrc" | "eslintrc" | "swcrc" | "hintrc" | "babelrc" => Lang::Json,
         "py" | "pyw" | "pyi" | "pyt" | "ipy" | "cpy" | "gyp" | "gypi" | "rpy" => Lang::Python,
         "md" | "markdown" | "mkd" | "mdwn" | "mdown" | "markdn" | "mdtxt" | "mdtext" | "workbook" => Lang::Markdown,
-        "xml" | "csproj" | "fsproj" | "vbproj" | "vcxproj" | "props" | "targets" | "xaml" | "axaml" | "svg" | "config"
-        | "xsd" | "resx" | "nuspec" | "plist" | "ascx" | "atom" | "axml" | "bpmn" | "dtd" | "fxml" | "iml" | "launch"
-        | "menu" | "mxml" | "opml" | "owl" | "proj" | "pubxml" | "rdf" | "rss" | "shproj" | "storyboard" | "tld"
-        | "tmx" | "wsdl" | "wxi" | "wxl" | "wxs" | "xib" | "xlf" | "xliff" | "xul" | "xsl" | "xslt" => Lang::Xml,
+        "xml" | "csproj" | "fsproj" | "vbproj" | "vcxproj" | "props" | "targets" | "xaml" | "axaml" | "svg"
+        | "config" | "xsd" | "resx" | "nuspec" | "plist" | "ascx" | "atom" | "axml" | "bpmn" | "dtd" | "fxml"
+        | "iml" | "launch" | "menu" | "mxml" | "opml" | "owl" | "proj" | "pubxml" | "rdf" | "rss" | "shproj"
+        | "storyboard" | "tld" | "tmx" | "wsdl" | "wxi" | "wxl" | "wxs" | "xib" | "xlf" | "xliff" | "xul" | "xsl"
+        | "xslt" => Lang::Xml,
         "html" | "htm" | "xhtml" | "shtml" | "xht" => Lang::Html,
         "css" => Lang::Css,
         "go" => Lang::Go,
@@ -200,7 +197,6 @@ pub(super) fn language_for(path: &str) -> Option<Lang> {
         "ps1" | "psm1" | "psd1" | "pssc" | "psrc" => Lang::PowerShell,
         "sql" | "dsql" => Lang::Sql,
         "mk" | "mak" => Lang::Make,
-        "dockerfile" | "containerfile" => Lang::Dockerfile,
         "ini" | "properties" | "cfg" | "conf" | "directory" => Lang::Ini,
         _ => return None,
     })

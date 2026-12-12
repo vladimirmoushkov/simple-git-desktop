@@ -1,4 +1,4 @@
-//! Highlight queries: where a language has one, a tree-sitter query names the tokens (keyword, string, type …) and
+//! Highlight queries: where a language has one, a tree-sitter query names the tokens (keyword, string, type â€¦) and
 //! this module maps its capture names to `Class`. The kind rules in `syntax_service.rs` stay as the fallback for a
 //! language without a query (or whose query does not compile against the grammar).
 //!
@@ -6,9 +6,11 @@
 //! (calls, attributes), and Zed's (GPL-3.0-or-later, as this project is) where the crate has none. Zed's are noted in
 //! their files.
 //!
-//! Painting: captures are sorted outermost first (start, then longer first, then pattern order) and painted into one
-//! byte per source byte, so an inner capture overrides the one around it and, for the same node, the later pattern
-//! wins, as in tree-sitter's own highlighter. Unmapped names paint nothing.
+//! Painting: captures are painted into one byte per source byte, outermost first, so an inner capture overrides the
+//! one around it. For the same range the crates disagree about order (tree-sitter-go lists `(identifier) @variable`
+//! last, tree-sitter-java first), so the winner is by priority: a plain capture (`@variable`, `@punctuation` …) loses
+//! to any other, a key (`@property`, `@string.special.key`) beats `@string`, and otherwise the later pattern wins, as
+//! in Zed and nvim-treesitter. Supplements therefore go after the crate's query. Unmapped names paint nothing.
 
 use std::sync::OnceLock;
 
@@ -17,10 +19,21 @@ use tree_sitter::{Language, Query, QueryCursor, StreamingIterator, Tree};
 use super::Class;
 use super::languages::{LANG_COUNT, Lang};
 
-/// A compiled query and the class of each of its captures (None: the capture is ignored).
+/// A compiled query and the class and priority of each of its captures (None: the capture is ignored).
 struct Compiled {
     query: Query,
-    classes: Vec<Option<Class>>,
+    classes: Vec<Option<(Class, u8)>>,
+}
+
+/// Priority among captures of one range: plain 0, keys 2, everything else 1.
+fn priority(name: &str, class: Class) -> u8 {
+    if class == Class::Plain {
+        0
+    } else if name.starts_with("property") || name == "string.special.key" {
+        2
+    } else {
+        1
+    }
 }
 
 static QUERIES: [OnceLock<Option<Compiled>>; LANG_COUNT] = [const { OnceLock::new() }; LANG_COUNT];
@@ -32,7 +45,11 @@ fn compiled(lang: Lang) -> Option<&'static Compiled> {
             let language: Language = lang.language();
             match Query::new(&language, &source) {
                 Ok(query) => {
-                    let classes = query.capture_names().iter().map(|name| capture_class(name, lang)).collect();
+                    let classes = query
+                        .capture_names()
+                        .iter()
+                        .map(|name| capture_class(name, lang).map(|class| (class, priority(name, class))))
+                        .collect();
                     Some(Compiled { query, classes })
                 }
                 Err(error) => {
@@ -78,11 +95,15 @@ pub(super) fn capture_class(name: &str, lang: Lang) -> Option<Class> {
             "variable.builtin" | "variable.special" | "variable.language" => Class::Keyword,
             _ => Class::Plain,
         },
+        // tree-sitter-toml-ng captures a whole `key = value` pair as a property; its keys are named by `bare_key`.
+        "property" if lang == Lang::Toml => return None,
         "property" => key_class(lang)?,
         "type" | "constructor" | "enum" | "class" | "interface" | "struct" | "namespace" | "module" | "attribute" => {
             Class::Type
         }
         "function" | "method" | "macro" => Class::Function,
+        // PHP's `<?php` is captured as a tag.
+        "tag" if lang == Lang::Php => Class::Plain,
         "tag" => match name {
             "tag" | "tag.builtin" => Class::Tag,
             _ => Class::Plain,
@@ -125,16 +146,16 @@ fn key_class(lang: Lang) -> Option<Class> {
 pub(super) fn paint(lang: Lang, tree: &Tree, text: &[u8], paint: &mut [u8]) -> bool {
     let Some(compiled) = compiled(lang) else { return false };
     let mut cursor = QueryCursor::new();
-    // (start, end, pattern, class)
-    let mut found: Vec<(usize, usize, usize, Class)> = Vec::new();
+    // (start, end, (priority, pattern), class)
+    let mut found: Vec<(usize, usize, (u8, usize), Class)> = Vec::new();
     let mut captures = cursor.captures(&compiled.query, tree.root_node(), text);
     while let Some((matched, index)) = captures.next() {
-        let capture = matched.captures[*index];
-        let Some(class) = compiled.classes[capture.index as usize] else { continue };
+        let capture = matched.captures()[*index];
+        let Some((class, priority)) = compiled.classes[capture.index as usize] else { continue };
         let node = capture.node;
         let (start, end) = (node.start_byte(), node.end_byte());
         if end > start && end <= paint.len() {
-            found.push((start, end, matched.pattern_index, class));
+            found.push((start, end, (priority, matched.pattern_index), class));
         }
     }
     found.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));

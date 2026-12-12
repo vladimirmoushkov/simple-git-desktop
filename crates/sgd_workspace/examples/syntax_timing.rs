@@ -1,5 +1,5 @@
 //! Times the syntax colouring of large generated files: `cargo run --example syntax_timing --profile dev-opt -p
-//! sgd_workspace` (add `-- 20000` for another line count). Each language's file is built as a comparison of a file
+//! sgd_workspace` (add `-- 20000` for another line count). The patch lines carry their diff prefix (space, `-`, `+`). Each language's file is built as a comparison of a file
 //! against itself with a few changed lines, then coloured as the comparison workflow does (both sides parsed, then
 //! the rows mapped). Prints the best and the median of 7 runs, in milliseconds.
 
@@ -10,7 +10,9 @@ use sgd_model::{Document, MAX_SOURCE_ROWS};
 use sgd_workspace::syntax;
 
 fn csharp(lines: usize) -> String {
-    let mut text = String::from("using System;\nusing System.Collections.Generic;\nusing System.Linq;\n\nnamespace Demo.Generated\n{\n");
+    let mut text = String::from(
+        "using System;\nusing System.Collections.Generic;\nusing System.Linq;\n\nnamespace Demo.Generated\n{\n",
+    );
     let mut n = 0;
     while text.lines().count() < lines {
         text.push_str(&format!(
@@ -40,10 +42,15 @@ fn comparison(text: &str) -> Document {
     for (index, line) in text.lines().enumerate() {
         if index % 500 == 250 {
             old += 1;
-            patch.push(PatchLine { text: line.to_string(), kind: PatchLineKind::Removed, old_line: Some(old), new_line: None });
+            patch.push(PatchLine {
+                text: format!("-{line}"),
+                kind: PatchLineKind::Removed,
+                old_line: Some(old),
+                new_line: None,
+            });
             new += 1;
             patch.push(PatchLine {
-                text: format!("{line} // changed"),
+                text: format!("+{line} // changed"),
                 kind: PatchLineKind::Added,
                 old_line: None,
                 new_line: Some(new),
@@ -51,7 +58,12 @@ fn comparison(text: &str) -> Document {
         } else {
             old += 1;
             new += 1;
-            patch.push(PatchLine { text: line.to_string(), kind: PatchLineKind::Context, old_line: Some(old), new_line: Some(new) });
+            patch.push(PatchLine {
+                text: format!(" {line}"),
+                kind: PatchLineKind::Context,
+                old_line: Some(old),
+                new_line: Some(new),
+            });
         }
     }
     Document::build(&patch, MAX_SOURCE_ROWS)

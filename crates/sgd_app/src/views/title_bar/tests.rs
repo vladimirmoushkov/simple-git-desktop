@@ -744,7 +744,9 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
     std::thread::sleep(super::REOPEN_GUARD + std::time::Duration::from_millis(50));
     view.click("sync:menu-button");
     assert!(menu_open(&mut view));
-    view.click_at(700., 22.);
+    // Outside the menu and below the title bar: on macOS a press on the title bar's empty part starts a window move,
+    // which GPUI's test window does not implement.
+    view.click_at(700., 400.);
     assert!(!menu_open(&mut view));
 }
 

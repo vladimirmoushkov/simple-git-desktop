@@ -11,7 +11,7 @@
 #     --fixture-script FILE  New-ChangesFixture.ps1 (default: ../src/SimpleGit.Desktop/Shots/ next to this script)
 #     --no-start             skip the start on the desktop (step 5)
 #     --edition NAME         csharp, rust or auto (default: rust when the bundle has Contents/Resources/licenses/
-#                            THIRD-PARTY-RUST.md). The Rust edition runs the bundle's executable with `--version`
+#                            THIRD-PARTY-LICENSES.txt). The Rust edition runs the bundle's executable with `--version`
 #                            (a bundle that does not start was shipped twice: 0.33.0 and 0.34.0) instead of the
 #                            self-check (marked WAIT: the Rust app has none yet; --with-selfcheck runs it once it has),
 #                            and needs no pwsh: its repository is made with git alone.
@@ -154,7 +154,7 @@ fi
 [ -n "$app" ] && [ -d "$app" ] || { fail "no .app bundle in the package"; finish; }
 exe="$app/Contents/MacOS/SimpleGitDesktop"
 if [ "$edition" = auto ]; then
-  if [ -f "$app/Contents/Resources/licenses/THIRD-PARTY-RUST.md" ]; then edition=rust; else edition=csharp; fi
+  if [ -f "$app/Contents/Resources/licenses/THIRD-PARTY-LICENSES.txt" ]; then edition=rust; else edition=csharp; fi
 fi
 info "edition: $edition"
 
@@ -186,7 +186,7 @@ if [ "$edition" = rust ]; then
     "Simple Git Desktop ${version}"*) [ "$code" -eq 0 ] && pass "Contents/MacOS/SimpleGitDesktop --version: $out" || fail "--version exit $code: $out" ;;
     *) fail "--version (exit $code) printed: $out" ;;
   esac
-  for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-RUST.md JetBrainsMono-OFL.txt; do
+  for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.txt Inter-OFL.txt JetBrainsMono-OFL.txt Lucide-LICENSE.txt; do
     [ -s "$app/Contents/Resources/licenses/$f" ] || fail "Contents/Resources/licenses/$f is missing"
   done
   if [ "$with_selfcheck" -eq 1 ]; then

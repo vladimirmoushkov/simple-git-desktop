@@ -105,13 +105,13 @@ impl Render for IdentitiesView {
             .gap(px(6.))
             .mt(px(8.))
             .child(
-                Button::new("identity-add", "Add…")
+                Button::marked("identity-add", "_Add…")
                     .focus(&self.add)
                     .tooltip("Add a profile")
                     .on_press(move |_, cx| IdentitiesDialog::add(&add_dialog, cx).detach()),
             )
             .child(
-                Button::new("identity-edit", "Edit…")
+                Button::marked("identity-edit", "_Edit…")
                     .focus(&self.edit)
                     .enabled(has_selection)
                     .tooltip("Edit the selected profile")
@@ -121,7 +121,7 @@ impl Render for IdentitiesView {
                     }),
             )
             .child(
-                Button::new("identity-remove", "Remove…")
+                Button::marked("identity-remove", "_Remove…")
                     .focus(&self.remove)
                     .enabled(has_selection)
                     .tooltip("Remove the selected profile")

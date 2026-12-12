@@ -119,6 +119,11 @@ impl StatusViewModel {
         self.shown.progress.unwrap_or(0.0) * 100.0
     }
 
+    /// "42%" beside the bar (C#: `ProgressPercent`); empty without determinate progress.
+    pub fn progress_percent(&self) -> String {
+        self.shown.progress.map(|value| format!("{:.0}%", (value * 100.0).round())).unwrap_or_default()
+    }
+
     pub fn can_cancel(&self) -> bool {
         self.shown.can_cancel
     }

@@ -83,10 +83,8 @@ fn extensions_and_file_names_pick_the_grammar() {
         ("a.rb", Lang::Ruby),
         ("Gemfile", Lang::Ruby),
         ("index.php", Lang::Php),
-        ("Main.kt", Lang::Kotlin),
         ("App.swift", Lang::Swift),
         ("build.ps1", Lang::PowerShell),
-        ("schema.sql", Lang::Sql),
         ("Makefile", Lang::Make),
         ("rules.mk", Lang::Make),
         ("app.ini", Lang::Ini),
@@ -95,7 +93,7 @@ fn extensions_and_file_names_pick_the_grammar() {
     for (path, lang) in cases {
         assert_eq!(language_for(path), Some(lang), "{path}");
     }
-    for path in ["notes.txt", "LICENSE", "image.png", "a.lock", "Makefile.bak", "Dockerfile"] {
+    for path in ["notes.txt", "LICENSE", "image.png", "a.lock", "Makefile.bak", "Dockerfile", "Main.kt", "schema.sql"] {
         assert_eq!(language_for(path), None, "{path}");
     }
 }
@@ -348,24 +346,6 @@ fn php() {
 }
 
 #[test]
-fn kotlin() {
-    let source = "fun main() { val s = \"x\"; println(1) } // c\nclass Box\n";
-    expect(
-        "a.kt",
-        source,
-        &[
-            ("fun", Keyword),
-            ("main", Function),
-            ("val", Keyword),
-            ("\"x\"", Str),
-            ("1", Number),
-            ("// c", Comment),
-            ("Box", Type),
-        ],
-    );
-}
-
-#[test]
 fn swift() {
     let source = "func f(a: Int) -> String { return \"s\" } // c\nclass Box {}\n";
     expect(
@@ -379,12 +359,6 @@ fn swift() {
 fn powershell() {
     let source = "function Get-X {\n    param($a)\n    Write-Host \"s\"\n    $n = 1\n} # c\n";
     expect("a.ps1", source, &[("function", Keyword), ("\"s\"", Str), ("# c", Comment)]);
-}
-
-#[test]
-fn sql() {
-    let source = "SELECT a, 1 FROM t WHERE b = 'x'; -- c\n";
-    expect("a.sql", source, &[("SELECT", Keyword), ("FROM", Keyword), ("1", Number), ("'x'", Str), ("-- c", Comment)]);
 }
 
 #[test]

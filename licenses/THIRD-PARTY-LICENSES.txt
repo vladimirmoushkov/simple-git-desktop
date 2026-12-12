@@ -417,21 +417,30 @@ tinyvec_macros 0.1.1: MIT OR Apache-2.0 OR Zlib  =>  MIT
 tracing 0.1.44: MIT  [Linux only]
 tracing-core 0.1.36: MIT  [Linux only]
 tree-sitter 0.28.0: MIT  (includes the tree-sitter runtime in C (MIT))  [source: https://github.com/tree-sitter/tree-sitter @ cf5d3a63f9]
+tree-sitter-bash 0.25.1: MIT
 tree-sitter-c 0.24.2: MIT
 tree-sitter-c-sharp 0.23.5: MIT
 tree-sitter-cpp 0.23.4: MIT
 tree-sitter-css 0.23.2: MIT
 tree-sitter-go 0.25.0: MIT
 tree-sitter-html 0.23.2: MIT
+tree-sitter-ini 1.4.0: Apache-2.0
 tree-sitter-java 0.23.5: MIT
 tree-sitter-javascript 0.23.1: MIT
 tree-sitter-json 0.24.8: MIT
 tree-sitter-language 0.1.8: MIT  [source: https://github.com/tree-sitter/tree-sitter @ cf5d3a63f9]
+tree-sitter-make 1.1.1: MIT
 tree-sitter-md 0.5.4: MIT
+tree-sitter-php 0.25.2: MIT
+tree-sitter-powershell 0.26.6: MIT
 tree-sitter-python 0.25.0: MIT
+tree-sitter-ruby 0.23.1: MIT
 tree-sitter-rust 0.24.2: MIT
+tree-sitter-swift 0.7.4: MIT
+tree-sitter-toml-ng 0.7.0: MIT
 tree-sitter-typescript 0.23.2: MIT
 tree-sitter-xml 0.7.0: MIT
+tree-sitter-yaml 0.7.2: MIT
 ttf-parser 0.25.1: MIT OR Apache-2.0  =>  MIT
 typenum 1.20.1: MIT OR Apache-2.0  =>  MIT  [Linux only]
 ui 0.1.0: GPL-3.0-or-later  [source: https://github.com/zed-industries/zed @ 1ca4abb38f]
@@ -1659,7 +1668,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: as-raw-xcb-connection 1.0.1, cmov 0.5.4, codespan-reporting 0.13.1, ctutils 0.4.8, encoding_rs 0.8.35, kurbo 0.13.1, polycool 0.4.0, rustls-platform-verifier 0.7.1, self_cell 1.2.2, static_assertions 1.1.0, sys-locale 0.3.2, tinyvec 1.10.0, unicode-linebreak 0.1.5, ureq 3.6.0, ureq-proto 0.7.2, utf8_iter 1.0.4, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.2, zune-core 0.5.1, zune-jpeg 0.5.15
+Used by: as-raw-xcb-connection 1.0.1, cmov 0.5.4, codespan-reporting 0.13.1, ctutils 0.4.8, encoding_rs 0.8.35, kurbo 0.13.1, polycool 0.4.0, rustls-platform-verifier 0.7.1, self_cell 1.2.2, static_assertions 1.1.0, sys-locale 0.3.2, tinyvec 1.10.0, tree-sitter-ini 1.4.0, unicode-linebreak 0.1.5, ureq 3.6.0, ureq-proto 0.7.2, utf8_iter 1.0.4, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.2, zune-core 0.5.1, zune-jpeg 0.5.15
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -18129,6 +18138,33 @@ permissive licensing, and of not having licensing issues being an
 obstacle to adoption, that text has been removed.
 
 ==============================================================================
+Used by: tree-sitter-bash 0.25.1
+File: LICENSE
+==============================================================================
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Max Brunsfeld
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
 Used by: tree-sitter-c 0.24.2, tree-sitter-go 0.25.0
 File: LICENSE
 ==============================================================================
@@ -18183,7 +18219,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: tree-sitter-cpp 0.23.4 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-cpp), tree-sitter-css 0.23.2 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-css), tree-sitter-html 0.23.2 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-html), tree-sitter-javascript 0.23.1 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-javascript), tree-sitter-json 0.24.8 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-json), tree-sitter-typescript 0.23.2 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-typescript)
+Used by: tree-sitter-cpp 0.23.4 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-cpp), tree-sitter-css 0.23.2 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-css), tree-sitter-html 0.23.2 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-html), tree-sitter-javascript 0.23.1 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-javascript), tree-sitter-json 0.24.8 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-json), tree-sitter-ruby 0.23.1 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-ruby), tree-sitter-typescript 0.23.2 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter/tree-sitter-typescript)
 File: MIT (standard text)
 ==============================================================================
 
@@ -18237,6 +18273,33 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+Used by: tree-sitter-make 1.1.1 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter-grammars/tree-sitter-make)
+File: MIT (standard text)
+==============================================================================
+
+MIT License
+
+Copyright (c) Amaan Qureshi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
 Used by: tree-sitter-md 0.5.4 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter-grammars/tree-sitter-markdown)
 File: MIT (standard text)
 ==============================================================================
@@ -18244,6 +18307,61 @@ File: MIT (standard text)
 MIT License
 
 Copyright (c) MDeiml
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+Used by: tree-sitter-php 0.25.2
+File: LICENSE
+==============================================================================
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Josh Vera, GitHub
+Copyright (c) 2019 Max Brunsfeld, Amaan Qureshi, Christian Frøystad, Caleb White
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+Used by: tree-sitter-powershell 0.26.6
+File: LICENSE
+==============================================================================
+
+MIT License
+
+Copyright (c) 2023 Airbus CERT
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -18318,6 +18436,60 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+Used by: tree-sitter-swift 0.7.4
+File: LICENSE
+==============================================================================
+
+MIT License
+
+Copyright (c) 2021 alex-pinkus
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+Used by: tree-sitter-toml-ng 0.7.0 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter-grammars/tree-sitter-toml)
+File: MIT (standard text)
+==============================================================================
+
+MIT License
+
+Copyright (c) Ika, Amaan Qureshi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
 Used by: tree-sitter-xml 0.7.0 (the crate ships no licence file: standard MIT text, authors from Cargo.toml; https://github.com/tree-sitter-grammars/tree-sitter-xml)
 File: MIT (standard text)
 ==============================================================================
@@ -18325,6 +18497,32 @@ File: MIT (standard text)
 MIT License
 
 Copyright (c) ObserverOfTime, Amaan Qureshi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+Used by: tree-sitter-yaml 0.7.2
+File: LICENSE
+==============================================================================
+
+Copyright (c) 2024 tree-sitter-grammars contributors
+Copyright (c) 2019-2021 Ika
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

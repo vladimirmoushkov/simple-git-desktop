@@ -26,10 +26,8 @@ pub(super) enum Lang {
     Toml,
     Ruby,
     Php,
-    Kotlin,
     Swift,
     PowerShell,
-    Sql,
     Make,
     Ini,
 }
@@ -56,10 +54,8 @@ impl Lang {
         Lang::Toml,
         Lang::Ruby,
         Lang::Php,
-        Lang::Kotlin,
         Lang::Swift,
         Lang::PowerShell,
-        Lang::Sql,
         Lang::Make,
         Lang::Ini,
     ];
@@ -86,10 +82,8 @@ impl Lang {
             Lang::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
             Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
             Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-            Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
             Lang::Swift => tree_sitter_swift::LANGUAGE.into(),
             Lang::PowerShell => tree_sitter_powershell::LANGUAGE.into(),
-            Lang::Sql => tree_sitter_sequel::LANGUAGE.into(),
             Lang::Make => tree_sitter_make::LANGUAGE.into(),
             Lang::Ini => tree_sitter_ini::LANGUAGE.into(),
         }
@@ -126,12 +120,10 @@ impl Lang {
             Lang::Toml => tree_sitter_toml_ng::HIGHLIGHTS_QUERY.to_string(),
             Lang::Ruby => tree_sitter_ruby::HIGHLIGHTS_QUERY.to_string(),
             Lang::Php => join(&[tree_sitter_php::HIGHLIGHTS_QUERY, include_str!("queries/php.scm")]),
-            Lang::Kotlin => return None,
             Lang::Swift => tree_sitter_swift::HIGHLIGHTS_QUERY.to_string(),
             Lang::PowerShell => {
                 join(&[tree_sitter_powershell::HIGHLIGHTS_QUERY, include_str!("queries/powershell.scm")])
             }
-            Lang::Sql => tree_sitter_sequel::HIGHLIGHTS_QUERY.to_string(),
             Lang::Make => tree_sitter_make::HIGHLIGHTS_QUERY.to_string(),
             Lang::Ini => tree_sitter_ini::HIGHLIGHTS_QUERY.to_string(),
         })
@@ -192,10 +184,8 @@ pub(super) fn language_for(path: &str) -> Option<Lang> {
         "toml" => Lang::Toml,
         "rb" | "rake" | "gemspec" | "ru" | "rbi" | "podspec" | "rbx" | "rjs" => Lang::Ruby,
         "php" | "php4" | "php5" | "phtml" | "ctp" => Lang::Php,
-        "kt" | "kts" => Lang::Kotlin,
         "swift" => Lang::Swift,
         "ps1" | "psm1" | "psd1" | "pssc" | "psrc" => Lang::PowerShell,
-        "sql" | "dsql" => Lang::Sql,
         "mk" | "mak" => Lang::Make,
         "ini" | "properties" | "cfg" | "conf" | "directory" => Lang::Ini,
         _ => return None,

@@ -30,3 +30,7 @@ closes it. `docs/RUST.md` has the porting rules.
 | The drawn diff has no text selection, Copy, Select all or context menu; the C# diff view has them. | `comparison/view.rs` | comparison (follow-up task) |
 | The commit list has no menu key or Shift+F10 for its context menu, Down from the search box does not enter the list, the list's accessible active descendant is not set, and context menus open on right-button release (a press moves focus to the window root). | `views/history`, `workspace.rs` | keyboard and focus (E) |
 | History: entering a commit measured about 3 ms slower than the Dec 11 build in a loaded-machine smoke (`history.enter.first` 20.3 vs 17.2 ms best). Confirm with an interleaved bench on a quiet machine before acting. | `views/history` | lead (bench) |
+| Menus draw no access-key letters and typing a letter does not choose an item (the sync menu, the flyouts' footer commands). | `controls/menu.rs`, `views/title_bar` | keyboard and focus (E) |
+| A selector row's action buttons stay in the accessibility tree while the row is neither highlighted nor hovered (they are only invisible). | `views/title_bar/selector.rs` | accessibility |
+| Selector row titles, details and tags shrink by flex, not longest-first as in C#; chips are about 1 px wider than C# (whole pixels plus 1). | `views/title_bar` | review |
+| The close guard (a write running) is GPUI's single `on_window_should_close` slot, set by `TitleBar::new`: another registration would replace it. | `views/title_bar/mod.rs` | app shell |

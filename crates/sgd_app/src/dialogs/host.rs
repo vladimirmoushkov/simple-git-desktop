@@ -28,6 +28,7 @@ use sgd_workspace::dialogs::{AnyDialog, DialogDefault, DialogService, DialogServ
 
 use super::ModalOpen;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
+use crate::controls::button::{clear_host_ring, focus_with_ring};
 use crate::controls::{Button, ButtonKind, scroll_thumb};
 use crate::palette::Palette;
 
@@ -161,18 +162,18 @@ impl DialogHost {
             (state.default_button() == DialogDefault::Cancel, state.has_cancel())
         };
         if default_cancel && has_cancel {
-            window.focus(&self.cancel_button, cx);
+            focus_with_ring(&self.cancel_button, window, cx);
             return;
         }
         let field = self.bodies.get(&dialog.entity_id()).and_then(|(_, body)| (body.first_focus)(cx));
         if let Some(handle) = field {
-            window.focus(&handle, cx);
+            focus_with_ring(&handle, window, cx);
         } else if dialog.can_accept(cx) {
-            window.focus(&self.primary_button, cx);
+            focus_with_ring(&self.primary_button, window, cx);
         } else if has_cancel {
-            window.focus(&self.cancel_button, cx);
+            focus_with_ring(&self.cancel_button, window, cx);
         } else {
-            window.focus(&self.primary_button, cx);
+            focus_with_ring(&self.primary_button, window, cx);
         }
     }
 
@@ -411,6 +412,7 @@ impl Render for DialogHost {
             // Whatever is clicked, focus stays in the dialog: the window's own focusable ancestors must not take it
             // (a control that is clicked focuses itself in its own handler). A click on the scrim does nothing.
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                clear_host_ring(cx);
                 window.prevent_default();
                 if !this.surface.contains_focused(window, cx) {
                     window.focus(&this.surface, cx);
@@ -431,7 +433,7 @@ impl Render for DialogHost {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests {
     use std::cell::Cell;
     use std::collections::HashSet;
@@ -486,7 +488,7 @@ mod tests {
         fixture.cx.update(|window, _| handle.is_focused(window))
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_dialog_is_in_the_window_in_the_update_that_opens_it(cx: &mut TestAppContext) {
         let f = fixture(cx);
         assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()));
@@ -503,7 +505,7 @@ mod tests {
         });
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn focus_starts_in_the_first_field_and_typing_reaches_it(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let dialog = new_branch(&mut f);
@@ -517,7 +519,7 @@ mod tests {
         assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.name_text()), "feature/x");
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn enter_accepts_when_the_default_button_is_enabled(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let dialog = new_branch(&mut f);
@@ -533,7 +535,7 @@ mod tests {
         assert!(dialog.read_with(f.cx, |dialog, _| dialog.dialog().outcome().is_some()));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn enter_on_a_confirmation_accepts_and_escape_cancels(cx: &mut TestAppContext) {
         let f = fixture(cx);
         let service = f.service.clone();
@@ -557,7 +559,7 @@ mod tests {
         assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_destructive_dialog_starts_on_cancel(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let service = f.service.clone();
@@ -576,7 +578,58 @@ mod tests {
         assert_eq!(result.get(), Some(false));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
+    fn a_destructive_dialog_rings_its_cancel_button_until_a_click(cx: &mut TestAppContext) {
+        let mut f = fixture(cx);
+        let service = f.service.clone();
+        let completion = f.cx.update(|_, cx| {
+            service.update(cx, |service, cx| {
+                service.confirm("Delete", "Delete the worktree?", Some("C:/demo/wt".into()), "Delete", true, cx)
+            })
+        });
+        let _result = done(f.cx, completion);
+        f.cx.run_until_parked();
+        let cancel = f.host.read_with(f.cx, |host, _| host.cancel_button.clone());
+        assert!(focused_is(&mut f, &cancel));
+        // C# focuses with NavigationMethod.Tab: the ring shows although no key was pressed.
+        let ring =
+            |f: &mut Fixture| f.cx.update(|window, cx| crate::controls::button::ring_visible(&cancel, window, cx));
+        assert!(!f.cx.update(|window, _| window.last_input_was_keyboard()));
+        assert!(ring(&mut f), "the ring shows on the button the dialog focused");
+        f.cx.simulate_click(gpui::point(gpui::px(4.), gpui::px(4.)), gpui::Modifiers::none());
+        f.cx.run_until_parked();
+        assert!(!ring(&mut f), "a click ends it");
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_prefilled_field_is_selected_when_the_dialog_focuses_it(cx: &mut TestAppContext) {
+        let f = fixture(cx);
+        let tree = sgd_core::Worktree {
+            path: std::path::PathBuf::from("C:/demo-wt/feature"),
+            head: None,
+            branch: Some("feature".into()),
+            is_main: false,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+        };
+        let dialog = f.cx.new(|_| sgd_workspace::header::MoveWorktreeDialog::new(tree));
+        let service = f.service.clone();
+        let shown = dialog.clone();
+        f.cx.update(move |_, cx| {
+            service.update(cx, |service, cx| service.show(shown, cx));
+        });
+        f.cx.run_until_parked();
+        // Typing replaces the selected text, as in Avalonia.
+        f.cx.simulate_input("D:/other");
+        let target = dialog.read_with(f.cx, |dialog, _| dialog.target);
+        assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.form().text(target).to_string()), "D:/other");
+    }
+
+    #[sgd_selfcheck_macros::view_test]
     fn tab_moves_through_the_dialog_and_stays_inside(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let _dialog = new_branch(&mut f);
@@ -597,7 +650,7 @@ mod tests {
         assert!(focused_is(&mut f, &primary), "Shift+Tab goes back");
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_disabled_primary_button_is_skipped_by_tab(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let _dialog = new_branch(&mut f);
@@ -612,7 +665,7 @@ mod tests {
         assert!(focused_is(&mut f, &field));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_dialog_over_another_returns_to_it_when_closed(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let service = f.service.clone();
@@ -643,7 +696,7 @@ mod tests {
         assert!(f.host.read_with(f.cx, |host, _| host.shown().is_none()));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_touched_field_shows_its_error(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let dialog = new_branch(&mut f);
@@ -663,7 +716,7 @@ mod tests {
     // ---------------------------------------------------------------------------------------------------------------
     // What a screen reader gets (the accessibility tree GPUI builds once one is connected).
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_screen_reader_meets_a_named_modal_dialog_and_lands_in_its_named_field(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let dialog = new_branch(&mut f);
@@ -685,7 +738,7 @@ mod tests {
         assert_eq!(tree.expect(Role::TextInput, "Branch name").value.as_deref(), Some("feature/x"));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_confirmation_reads_its_message_and_target_and_starts_on_cancel(cx: &mut TestAppContext) {
         let f = fixture(cx);
         let service = f.service.clone();
@@ -705,7 +758,7 @@ mod tests {
         assert!(focused.is(Role::Button) && focused.name() == "Cancel", "{}", tree.outline());
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn the_footer_error_is_text_in_the_dialog(cx: &mut TestAppContext) {
         let mut f = fixture(cx);
         let dialog = new_branch(&mut f);
@@ -721,7 +774,7 @@ mod tests {
         tree.expect(Role::Label, "The branch exists already.");
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_dialog_with_a_secondary_button_has_three_tab_stops(cx: &mut TestAppContext) {
         let f = fixture(cx);
         let service = f.service.clone();

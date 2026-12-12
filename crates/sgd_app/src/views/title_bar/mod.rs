@@ -36,7 +36,7 @@ pub mod selector;
 mod sync_button;
 mod sync_card;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 
 use std::rc::Rc;

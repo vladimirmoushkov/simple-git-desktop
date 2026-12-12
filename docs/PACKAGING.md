@@ -304,9 +304,12 @@ files, or `-Edition` / `--edition`). Steps 1 to 3 (package against manifest or S
 bundle, `ldd`, signature) are shared. For the Rust edition the rest is: `--version` (exit 0, the package's version),
 the licences present, nothing else beside the executable, and one start of the `cold-launch` bench scenario on a
 disposable repository (private desktop on Windows, Xvfb on Linux, the desktop of a Mac) that must reach `usable` and
-`end` in the trace. The **self-check and the render are marked `WAIT`** (neither is a failure): the Rust app has no
-`--selfcheck` or `--shots` yet. When it has, run the scripts with `-WithSelfCheck` / `--with-selfcheck`, and fill the
-`--shots` step (a `WAIT` line in each script marks the place). The release workflow (`release-smoke.yml`) still
+`end` in the trace. Before that start, the scripts run `--selfcheck --area all` from the packaged executable (the view
+tests' own steps, on GPUI's test platform with real Git: no window, temporary settings, a private Git configuration; see
+docs/RUST.md, "Headless self-checks and renders") and, on Windows and macOS, `--shots --area shell` (PNG files of
+windows that are never shown; a missing PNG fails the step). On Linux the render is skipped with a note: GPUI at its
+pin cannot read a Linux window back as an image. `-WithSelfCheck` / `--with-selfcheck` are accepted and do nothing
+(the self-check always runs; `--quick` on Linux skips it). The release workflow (`release-smoke.yml`) still
 downloads the C# fixture script from the tag's sources and runs the .NET steps; switch it to the Rust steps when the
 first Rust release is tagged.
 
@@ -337,7 +340,7 @@ machine):
   comparison, and its identity (`VladimirMoushkov.SimpleGitDesktop`, version `0.34.3.0`);
 - `smoke-windows.ps1 -Edition rust` on the zip: manifest, resources (product "Simple Git Desktop", version
   `0.34.3+0d9f270b12`, icon), `--version`, licences, one executable, and a `cold-launch` start on a private desktop
-  that reached `usable` and exited 0; the self-check and the render are `WAIT`;
+  that reached `usable` and exited 0 (the self-check and the render steps were added after this run, see "Smoke tests");
 - the executable holds no build-machine path: no user folder, checkout or `.cargo` string, in ASCII or UTF-16. (The
   first build had `C:\Users\...\.cargo\...` in the C code of libgit2 and tree-sitter, `__FILE__` in assertions;
   `/d1trimfile` through `CFLAGS` removed them, `-ffile-prefix-map` does the same on Linux and macOS.)

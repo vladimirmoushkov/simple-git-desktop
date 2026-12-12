@@ -9,7 +9,7 @@
 
 pub(crate) mod icons;
 mod selection;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 mod view;
 

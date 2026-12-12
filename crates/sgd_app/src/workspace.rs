@@ -1008,7 +1008,7 @@ impl Render for Workspace {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 impl Workspace {
     /// Where focus is, for the view tests (what C#'s self-checks read from `FocusManager`).
     pub(crate) fn focus_in(&self, place: FocusPlace, window: &Window, cx: &App) -> bool {
@@ -1040,7 +1040,7 @@ impl Workspace {
 }
 
 /// The places the view tests ask about focus.
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusPlace {
     Title,
@@ -1050,6 +1050,6 @@ pub(crate) enum FocusPlace {
     Dialog,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 #[path = "workspace_tests.rs"]
 mod tests;

@@ -1,31 +1,25 @@
-//! Diagnostics for the renders (like `dialogs::samples`): `SGD_STATUS_DEMO=<state>` puts the status row into a state
-//! a moment after the window exists, so that `tools/gpui/capture.cs` can photograph states that need a running Git
-//! operation or a click that is not reachable. It never runs unless the variable is set, and writes nothing.
+//! Status-row states for the renders (`selfcheck::shots`), like `dialogs::samples`: `apply` puts the row into a state
+//! that needs a running Git operation or a click that a render cannot make. It writes nothing. (It replaces the
+//! `SGD_STATUS_DEMO` environment variable, which shipped in every build.)
 //!
-//! States: `busy` (a fetch at 42 %), `busy-plain` (no progress yet), `busy-long` (a long operation text), `error`,
-//! `error-long`, `notice` (one button), `notice-two` (two buttons), `notice-long` (a notice longer than the row, with a
-//! button).
+//! States: see `STATES`: `busy` (a fetch at 42 %), `busy-plain` (no progress yet), `busy-long` (a long operation text),
+//! `error`, `error-long`, `notice` (one button), `notice-two` (two buttons), `notice-long` (a notice longer than the
+//! row, with a button).
 
-use gpui::{App, Entity, SharedString, Window};
+use gpui::{App, Entity, SharedString};
 use sgd_workspace::operations::{NoticeAction, OperationError, OperationHandle, OperationOptions, OperationTracker};
-use sgd_workspace::shell::ShellViewModel;
 
 /// What stays alive while the render is taken: the running operation.
 struct Running(#[allow(dead_code)] OperationHandle);
 
 impl gpui::Global for Running {}
 
-pub fn run_from_environment(shell: &Entity<ShellViewModel>, _window: &mut Window, cx: &mut App) {
-    let Some(state) = std::env::var("SGD_STATUS_DEMO").ok() else { return };
-    let operations = shell.read(cx).operations().clone();
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
-        cx.update(|cx| apply(state.trim(), &operations, cx));
-    })
-    .detach();
-}
+/// The states `apply` knows.
+pub const STATES: &[&str] =
+    &["busy", "busy-plain", "busy-long", "error", "error-long", "notice", "notice-two", "notice-long"];
 
-fn apply(state: &str, operations: &Entity<OperationTracker>, cx: &mut App) {
+/// Puts the status row into `state`; false for an unknown name.
+pub fn apply(state: &str, operations: &Entity<OperationTracker>, cx: &mut App) -> bool {
     let long_name = format!("orchard-with-a-very-long-repository-name-{}", "north-field-".repeat(8));
     match state {
         "busy" | "busy-plain" | "busy-long" => {
@@ -74,6 +68,7 @@ fn apply(state: &str, operations: &Entity<OperationTracker>, cx: &mut App) {
             };
             operations.update(cx, |tracker, cx| tracker.show_notice(Some(text), actions, cx));
         }
-        other => log::warn!("SGD_STATUS_DEMO: no state named {other}"),
+        _ => return false,
     }
+    true
 }

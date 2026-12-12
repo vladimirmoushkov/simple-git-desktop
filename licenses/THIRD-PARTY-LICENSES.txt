@@ -69,14 +69,15 @@ async-net 2.0.0: Apache-2.0 OR MIT  =>  MIT  [Linux only]
 async-process 2.5.0: Apache-2.0 OR MIT  =>  MIT  [Linux only]  [source: https://github.com/zed-industries/async-process.git @ 0b6d671357]
 async-signal 0.2.13: Apache-2.0 OR MIT  =>  MIT  [Linux only]
 async-task 4.8.0: Apache-2.0 OR MIT  =>  MIT
+atomic 0.5.3: Apache-2.0/MIT  =>  MIT
 atomic-waker 1.1.2: Apache-2.0 OR MIT  =>  MIT  [Linux only]
 atspi 0.29.0: Apache-2.0 OR MIT  =>  MIT  [Linux only]
 atspi-common 0.13.0: Apache-2.0 OR MIT  =>  MIT  [Linux only]
 atspi-proxies 0.13.0: Apache-2.0 OR MIT  =>  MIT  [Linux only]
 backtrace 0.3.76: MIT OR Apache-2.0  =>  MIT
 base64 0.23.1: MIT OR Apache-2.0  =>  MIT
-bit-set 0.11.1: Apache-2.0 OR MIT  =>  MIT  [Linux only]
-bit-vec 0.10.1: Apache-2.0 OR MIT  =>  MIT  [Linux only]
+bit-set 0.11.1: Apache-2.0 OR MIT  =>  MIT
+bit-vec 0.10.1: Apache-2.0 OR MIT  =>  MIT
 bit_field 0.10.3: Apache-2.0/MIT  =>  MIT
 bitflags 2.13.2: MIT OR Apache-2.0  =>  MIT
 block-buffer 0.12.1: MIT OR Apache-2.0  =>  MIT  [Linux only]
@@ -91,6 +92,7 @@ calloop 0.14.3: MIT  [Linux only]  [source: https://github.com/zed-industries/ca
 calloop-wayland-source 0.4.1: MIT  [Linux only]
 cbc 0.2.1: MIT OR Apache-2.0  =>  MIT  [Linux only]
 cfg-if 1.0.4: MIT OR Apache-2.0  =>  MIT
+chacha20 0.10.2: MIT OR Apache-2.0  =>  MIT
 chrono 0.4.42: MIT OR Apache-2.0  =>  MIT
 cipher 0.5.2: MIT OR Apache-2.0  =>  MIT  [Linux only]
 cmov 0.5.4: Apache-2.0 OR MIT  =>  MIT  [Linux only]
@@ -106,13 +108,15 @@ core-foundation-sys 0.8.7: MIT OR Apache-2.0  =>  MIT  [macOS only]
 core-graphics 0.24.0: MIT OR Apache-2.0  =>  MIT  [macOS only]
 core-graphics-types 0.2.0: MIT OR Apache-2.0  =>  MIT  [macOS only]
 core-text 21.0.0: MIT OR Apache-2.0  =>  MIT  [macOS only]
+core_detect 1.0.0: MIT/Apache-2.0  =>  MIT
 core_maths 0.1.1: MIT  [Linux only]
 cosmic-text 0.19.0: MIT OR Apache-2.0  =>  MIT  [Linux only]
 cpubits 0.1.1: MIT OR Apache-2.0  =>  MIT  [Linux only]
-cpufeatures 0.3.0: MIT OR Apache-2.0  =>  MIT  [Linux only]
+cpufeatures 0.3.0: MIT OR Apache-2.0  =>  MIT  [Linux, Windows only]
 crc32fast 1.5.0: MIT OR Apache-2.0  =>  MIT
 crossbeam-deque 0.8.6: MIT OR Apache-2.0  =>  MIT
 crossbeam-epoch 0.9.20: MIT OR Apache-2.0  =>  MIT
+crossbeam-queue 0.3.14: MIT OR Apache-2.0  =>  MIT
 crossbeam-utils 0.8.21: MIT OR Apache-2.0  =>  MIT
 crypto-common 0.2.2: MIT OR Apache-2.0  =>  MIT  [Linux only]
 ctor 1.0.12: Apache-2.0 OR MIT  =>  MIT  [macOS only]
@@ -133,6 +137,7 @@ encoding_rs 0.8.35: (Apache-2.0 OR MIT) AND BSD-3-Clause  =>  MIT + BSD-3-Clause
 endi 1.1.0: MIT  [Linux only]
 enumflags2 0.7.12: MIT OR Apache-2.0  =>  MIT  [Linux only]
 equivalent 1.0.2: Apache-2.0 OR MIT  =>  MIT
+errno 0.3.14: MIT OR Apache-2.0  =>  MIT  [macOS only]
 etagere 0.2.15: MIT/Apache-2.0  =>  MIT
 euclid 0.22.14: MIT OR Apache-2.0  =>  MIT
 event-listener 5.4.2: Apache-2.0 OR MIT  =>  MIT
@@ -143,6 +148,7 @@ fastrand 2.3.0: Apache-2.0 OR MIT  =>  MIT
 fax 0.2.6: MIT
 fdeflate 0.3.7: MIT OR Apache-2.0  =>  MIT
 filedescriptor 0.8.3: MIT  [Linux only]
+fixedbitset 0.5.9: MIT OR Apache-2.0  =>  MIT
 flate2 1.1.8: MIT OR Apache-2.0  =>  MIT
 float-cmp 0.9.0: MIT
 float-ord 0.3.2: MIT / Apache-2.0  =>  MIT  [Linux, macOS only]
@@ -160,17 +166,18 @@ form_urlencoded 1.2.3: MIT OR Apache-2.0  =>  MIT
 freetype-sys 0.20.1: MIT  (includes FreeType (FreeType License))  [Linux only]
 futures 0.3.34: MIT OR Apache-2.0  =>  MIT
 futures-channel 0.3.34: MIT OR Apache-2.0  =>  MIT
+futures-concurrency 7.7.1: MIT OR Apache-2.0  =>  MIT
 futures-core 0.3.34: MIT OR Apache-2.0  =>  MIT
 futures-executor 0.3.34: MIT OR Apache-2.0  =>  MIT
 futures-io 0.3.34: MIT OR Apache-2.0  =>  MIT
-futures-lite 2.6.1: Apache-2.0 OR MIT  =>  MIT  [Linux only]
+futures-lite 2.6.1: Apache-2.0 OR MIT  =>  MIT
 futures-sink 0.3.34: MIT OR Apache-2.0  =>  MIT
 futures-task 0.3.34: MIT OR Apache-2.0  =>  MIT
 futures-util 0.3.34: MIT OR Apache-2.0  =>  MIT
 gethostname 1.1.0: Apache-2.0  [Linux only]
 getrandom 0.2.16: MIT OR Apache-2.0  =>  MIT
 getrandom 0.3.4: MIT OR Apache-2.0  =>  MIT
-getrandom 0.4.1: MIT OR Apache-2.0  =>  MIT  [Linux only]
+getrandom 0.4.1: MIT OR Apache-2.0  =>  MIT
 gif 0.14.2: MIT OR Apache-2.0  =>  MIT
 gimli 0.32.3: MIT OR Apache-2.0  =>  MIT  [Linux, macOS only]
 git2 0.20.4: MIT OR Apache-2.0  =>  MIT
@@ -315,21 +322,28 @@ pin-project-lite 0.2.16: Apache-2.0 OR MIT  =>  MIT
 piper 0.2.5: MIT OR Apache-2.0  =>  MIT  [Linux only]
 png 0.18.0: MIT OR Apache-2.0  =>  MIT
 polling 3.11.0: Apache-2.0 OR MIT  =>  MIT  [Linux only]
+pollster 0.2.5: Apache-2.0/MIT  =>  MIT
 pollster 0.4.0: Apache-2.0/MIT  =>  MIT
 polycool 0.4.0: MIT OR Apache-2.0  =>  MIT
+postage 0.5.0: MIT
 potential_utf 0.1.3: Unicode-3.0
 ppv-lite86 0.2.21: MIT OR Apache-2.0  =>  MIT
 presser 0.3.1: MIT OR Apache-2.0  =>  MIT  [Linux only]
 proc-macro2 1.0.107: MIT OR Apache-2.0  =>  MIT  [Linux only]
 profiling 1.0.17: MIT OR Apache-2.0  =>  MIT
+proptest 1.12.0: MIT OR Apache-2.0  =>  MIT
 pxfm 0.1.25: BSD-3-Clause OR Apache-2.0  =>  BSD-3-Clause
 qoi 0.4.1: MIT/Apache-2.0  =>  MIT
+quick-error 1.2.3: MIT/Apache-2.0  =>  MIT
 quick-error 2.0.1: MIT/Apache-2.0  =>  MIT
 quick-xml 0.39.3: MIT  [Linux only]
 quote 1.0.47: MIT OR Apache-2.0  =>  MIT  [Linux only]
+rand 0.10.5: MIT OR Apache-2.0  =>  MIT
 rand 0.9.4: MIT OR Apache-2.0  =>  MIT
 rand_chacha 0.9.0: MIT OR Apache-2.0  =>  MIT
+rand_core 0.10.1: MIT OR Apache-2.0  =>  MIT
 rand_core 0.9.3: MIT OR Apache-2.0  =>  MIT
+rand_xorshift 0.5.0: MIT OR Apache-2.0  =>  MIT
 rangemap 1.7.1: MIT/Apache-2.0  =>  MIT  [Linux only]
 raw-window-handle 0.6.2: MIT OR Apache-2.0 OR Zlib  =>  MIT
 rayon 1.11.0: MIT OR Apache-2.0  =>  MIT
@@ -350,12 +364,13 @@ roxmltree 0.21.2: MIT OR Apache-2.0  =>  MIT
 rustc-demangle 0.1.26: MIT/Apache-2.0  =>  MIT
 rustc-hash 1.1.0: Apache-2.0/MIT  =>  MIT  [Linux only]
 rustc-hash 2.1.3: Apache-2.0 OR MIT  =>  MIT
-rustix 1.1.6: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT  =>  MIT  [Linux only]
+rustix 1.1.6: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT  =>  MIT  [Linux, macOS only]
 rustls 0.23.48: Apache-2.0 OR ISC OR MIT  =>  MIT
 rustls-native-certs 0.8.5: Apache-2.0 OR ISC OR MIT  =>  MIT  [Linux only]
 rustls-pki-types 1.16.0: MIT OR Apache-2.0  =>  MIT
 rustls-platform-verifier 0.7.1: MIT OR Apache-2.0  =>  MIT
 rustls-webpki 0.103.17: ISC
+rusty-fork 0.3.1: MIT/Apache-2.0  =>  MIT
 ryu 1.0.23: Apache-2.0 OR BSL-1.0  =>  BSL-1.0
 same-file 1.0.6: Unlicense/MIT  =>  Unlicense
 scheduler 0.1.0: Apache-2.0  [source: https://github.com/zed-industries/gpui @ 72729192ef]
@@ -391,7 +406,7 @@ spin 0.10.0: MIT
 spin 0.9.8: MIT
 spirv 0.4.0+sdk-1.4.341.0: Apache-2.0  [Linux only]
 stable_deref_trait 1.2.1: MIT OR Apache-2.0  =>  MIT
-static_assertions 1.1.0: MIT OR Apache-2.0  =>  MIT  [Linux, Windows only]
+static_assertions 1.1.0: MIT OR Apache-2.0  =>  MIT
 streaming-iterator 0.1.9: MIT OR Apache-2.0  =>  MIT
 strict-num 0.1.1: MIT
 strum 0.28.0: MIT
@@ -405,8 +420,9 @@ syn 3.0.3: MIT OR Apache-2.0  =>  MIT  [Linux only]
 syntax_theme 0.1.0: GPL-3.0-or-later  [source: https://github.com/zed-industries/zed @ 1ca4abb38f]
 sys-locale 0.3.2: MIT OR Apache-2.0  =>  MIT  [Linux only]
 taffy 0.16.1: MIT
+tempfile 3.27.0: MIT OR Apache-2.0  =>  MIT
 theme 0.1.0: GPL-3.0-or-later  [source: https://github.com/zed-industries/zed @ 1ca4abb38f]
-thiserror 1.0.69: MIT OR Apache-2.0  =>  MIT  [Linux only]
+thiserror 1.0.69: MIT OR Apache-2.0  =>  MIT
 thiserror 2.0.21: MIT OR Apache-2.0  =>  MIT
 tiff 0.11.3: MIT
 tiny-skia 0.12.0: BSD-3-Clause
@@ -435,6 +451,7 @@ tree-sitter-xml 0.7.0: MIT
 ttf-parser 0.25.1: MIT OR Apache-2.0  =>  MIT
 typenum 1.20.1: MIT OR Apache-2.0  =>  MIT  [Linux only]
 ui 0.1.0: GPL-3.0-or-later  [source: https://github.com/zed-industries/zed @ 1ca4abb38f]
+unarray 0.1.4: MIT OR Apache-2.0  =>  MIT
 unicode-bidi 0.3.18: MIT OR Apache-2.0  =>  MIT
 unicode-ident 1.0.24: (MIT OR Apache-2.0) AND Unicode-3.0  =>  MIT + Unicode-3.0
 unicode-linebreak 0.1.5: Apache-2.0  [Linux only]
@@ -450,6 +467,7 @@ usvg 0.49.0: Apache-2.0 OR MIT  =>  MIT
 utf8-zero 0.8.1: MIT OR Apache-2.0  =>  MIT
 utf8_iter 1.0.4: Apache-2.0 OR MIT  =>  MIT
 uuid 1.18.1: Apache-2.0 OR MIT  =>  MIT
+wait-timeout 0.2.1: MIT/Apache-2.0  =>  MIT
 waker-fn 1.2.0: Apache-2.0 OR MIT  =>  MIT
 walkdir 2.5.0: Unlicense/MIT  =>  Unlicense
 wayland-backend 0.3.15: MIT  [Linux only]
@@ -555,7 +573,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: addr2line 0.25.1, ahash 0.8.12, arrayvec 0.7.6, async-channel 2.5.0, async-executor 1.13.3, async-fs 2.2.0, async-io 2.6.0, async-lock 3.4.2, async-net 2.0.0, async-process 2.5.0, async-signal 0.2.13, async-task 4.8.0, atomic-waker 1.1.2, backtrace 0.3.76, base64 0.23.1, bitflags 2.13.2, blocking 1.6.2, cfg-if 1.0.4, concurrent-queue 2.5.0, const-random 0.1.18, core-foundation 0.10.0, core-foundation-sys 0.8.7, core-graphics 0.24.0, core-graphics-types 0.2.0, core-text 21.0.0, crossbeam-deque 0.8.6, crossbeam-epoch 0.9.20, crossbeam-utils 0.8.21, data-url 0.3.2, either 1.15.0, equivalent 1.0.2, euclid 0.22.14, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.3.0, flate2 1.1.8, fnv 1.0.7, form_urlencoded 1.2.3, futures-lite 2.6.1, gethostname 1.1.0, gif 0.14.2, gimli 0.32.3, git2 0.20.4, glow 0.18.0, hash32 0.3.1, hashbrown 0.14.5, hashbrown 0.16.1, hashbrown 0.17.1, heapless 0.9.2, httparse 1.10.1, idna 1.1.0, idna_adapter 1.2.1, indexmap 2.14.2, itertools 0.14.0, khronos-egl 6.0.0, lazy_static 1.5.0, libgit2-sys 0.18.8+1.9.7, libz-sys 1.1.33, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.29, num 0.4.3, num-bigint 0.4.8, num-bigint-dig 0.9.1, num-complex 0.4.6, num-integer 0.1.46, num-iter 0.1.45, num-rational 0.4.2, num-traits 0.2.19, num_cpus 1.17.0, object 0.37.3, once_cell 1.21.4, openssl-probe 0.2.2, ordered-stream 0.2.0, palette 0.7.6, parking 2.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, piper 0.2.5, png 0.18.0, polling 3.11.0, pollster 0.4.0, rayon 1.11.0, rayon-core 1.13.0, regex 1.12.3, regex-automata 0.4.18, regex-syntax 0.8.11, renderdoc-sys 1.1.0, ring 0.17.14, roxmltree 0.20.0, roxmltree 0.21.2, rustc-demangle 0.1.26, rustc-hash 1.1.0, rustix 1.1.6, rustls 0.23.48, rustls-native-certs 0.8.5, scoped-tls 1.0.1, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, signal-hook-registry 1.4.6, simplecss 0.2.2, smallvec 1.16.1, smol 2.0.2, smol_str 0.3.6, socket2 0.6.5, stable_deref_trait 1.2.1, svgtypes 0.16.2, swash 0.2.10, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-vo 0.1.0, unicode-width 0.2.3, url 2.5.9, uuid 1.18.1, waker-fn 1.2.0, weezl 0.1.10, yazi 0.2.1, zed-font-kit 0.14.1-zed, zeno 0.3.3
+Used by: addr2line 0.25.1, ahash 0.8.12, arrayvec 0.7.6, async-channel 2.5.0, async-executor 1.13.3, async-fs 2.2.0, async-io 2.6.0, async-lock 3.4.2, async-net 2.0.0, async-process 2.5.0, async-signal 0.2.13, async-task 4.8.0, atomic 0.5.3, atomic-waker 1.1.2, backtrace 0.3.76, base64 0.23.1, bitflags 2.13.2, blocking 1.6.2, cfg-if 1.0.4, concurrent-queue 2.5.0, const-random 0.1.18, core-foundation 0.10.0, core-foundation-sys 0.8.7, core-graphics 0.24.0, core-graphics-types 0.2.0, core-text 21.0.0, core_detect 1.0.0, crossbeam-deque 0.8.6, crossbeam-epoch 0.9.20, crossbeam-queue 0.3.14, crossbeam-utils 0.8.21, data-url 0.3.2, either 1.15.0, equivalent 1.0.2, errno 0.3.14, euclid 0.22.14, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.3.0, fixedbitset 0.5.9, flate2 1.1.8, fnv 1.0.7, form_urlencoded 1.2.3, futures-lite 2.6.1, gethostname 1.1.0, gif 0.14.2, gimli 0.32.3, git2 0.20.4, glow 0.18.0, hash32 0.3.1, hashbrown 0.14.5, hashbrown 0.16.1, hashbrown 0.17.1, heapless 0.9.2, httparse 1.10.1, idna 1.1.0, idna_adapter 1.2.1, indexmap 2.14.2, itertools 0.14.0, khronos-egl 6.0.0, lazy_static 1.5.0, libgit2-sys 0.18.8+1.9.7, libz-sys 1.1.33, linux-raw-sys 0.12.1, lock_api 0.4.14, log 0.4.29, num 0.4.3, num-bigint 0.4.8, num-bigint-dig 0.9.1, num-complex 0.4.6, num-integer 0.1.46, num-iter 0.1.45, num-rational 0.4.2, num-traits 0.2.19, num_cpus 1.17.0, object 0.37.3, once_cell 1.21.4, openssl-probe 0.2.2, ordered-stream 0.2.0, palette 0.7.6, parking 2.2.1, parking_lot 0.12.5, parking_lot_core 0.9.12, percent-encoding 2.3.2, piper 0.2.5, png 0.18.0, polling 3.11.0, pollster 0.2.5, pollster 0.4.0, proptest 1.12.0, rayon 1.11.0, rayon-core 1.13.0, regex 1.12.3, regex-automata 0.4.18, regex-syntax 0.8.11, renderdoc-sys 1.1.0, ring 0.17.14, roxmltree 0.20.0, roxmltree 0.21.2, rustc-demangle 0.1.26, rustc-hash 1.1.0, rustix 1.1.6, rustls 0.23.48, rustls-native-certs 0.8.5, rusty-fork 0.3.1, scoped-tls 1.0.1, scopeguard 1.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, signal-hook-registry 1.4.6, simplecss 0.2.2, smallvec 1.16.1, smol 2.0.2, smol_str 0.3.6, socket2 0.6.5, stable_deref_trait 1.2.1, svgtypes 0.16.2, swash 0.2.10, tempfile 3.27.0, ttf-parser 0.25.1, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-vo 0.1.0, unicode-width 0.2.3, url 2.5.9, uuid 1.18.1, wait-timeout 0.2.1, waker-fn 1.2.0, weezl 0.1.10, yazi 0.2.1, zed-font-kit 0.14.1-zed, zeno 0.3.3
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -1079,7 +1097,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: aes 0.9.4, block-buffer 0.12.1, block-padding 0.4.2, cbc 0.2.1, cipher 0.5.2, const-oid 0.10.3, cpubits 0.1.1, cpufeatures 0.3.0, crypto-common 0.2.2, digest 0.11.3, hkdf 0.13.0, hmac 0.13.0, hybrid-array 0.4.15, inout 0.2.6, md-5 0.11.0, pbkdf2 0.13.0, sha2 0.11.1
+Used by: aes 0.9.4, block-buffer 0.12.1, block-padding 0.4.2, cbc 0.2.1, chacha20 0.10.2, cipher 0.5.2, const-oid 0.10.3, cpubits 0.1.1, cpufeatures 0.3.0, crypto-common 0.2.2, digest 0.11.3, hkdf 0.13.0, hmac 0.13.0, hybrid-array 0.4.15, inout 0.2.6, md-5 0.11.0, pbkdf2 0.13.0, sha2 0.11.1
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -1659,7 +1677,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: as-raw-xcb-connection 1.0.1, cmov 0.5.4, codespan-reporting 0.13.1, ctutils 0.4.8, encoding_rs 0.8.35, kurbo 0.13.1, polycool 0.4.0, rustls-platform-verifier 0.7.1, self_cell 1.2.2, static_assertions 1.1.0, sys-locale 0.3.2, tinyvec 1.10.0, unicode-linebreak 0.1.5, ureq 3.6.0, ureq-proto 0.7.2, utf8_iter 1.0.4, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.2, zune-core 0.5.1, zune-jpeg 0.5.15
+Used by: as-raw-xcb-connection 1.0.1, cmov 0.5.4, codespan-reporting 0.13.1, ctutils 0.4.8, encoding_rs 0.8.35, kurbo 0.13.1, polycool 0.4.0, rustls-platform-verifier 0.7.1, self_cell 1.2.2, static_assertions 1.1.0, sys-locale 0.3.2, tinyvec 1.10.0, unarray 0.1.4, unicode-linebreak 0.1.5, ureq 3.6.0, ureq-proto 0.7.2, utf8_iter 1.0.4, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.2, zune-core 0.5.1, zune-jpeg 0.5.15
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -1997,7 +2015,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: async-broadcast 0.7.2
+Used by: async-broadcast 0.7.2, futures-concurrency 7.7.1
 File: LICENSE-MIT
 ==============================================================================
 
@@ -2024,7 +2042,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: async-broadcast 0.7.2
+Used by: async-broadcast 0.7.2, futures-concurrency 7.7.1
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -2218,6 +2236,37 @@ File: LICENSE-APACHE
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+==============================================================================
+Used by: atomic 0.5.3, lock_api 0.4.14, parking_lot 0.12.5, parking_lot_core 0.9.12
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2016 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 Used by: atomic-waker 1.1.2, futures-lite 2.6.1
@@ -2503,7 +2552,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Used by: backtrace 0.3.76, cfg-if 1.0.4, git2 0.20.4, libgit2-sys 0.18.8+1.9.7, openssl-probe 0.2.2, rustc-demangle 0.1.26, scoped-tls 1.0.1, socket2 0.6.5
+Used by: backtrace 0.3.76, cfg-if 1.0.4, git2 0.20.4, libgit2-sys 0.18.8+1.9.7, openssl-probe 0.2.2, rustc-demangle 0.1.26, scoped-tls 1.0.1, socket2 0.6.5, wait-timeout 0.2.1
 File: LICENSE-MIT
 ==============================================================================
 
@@ -2826,7 +2875,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: bit_field 0.10.3, crc32fast 1.5.0, float-ord 0.3.2, foreign-types 0.5.0, foreign-types-shared 0.3.1, hex 0.4.3, notify-rust 4.18.0, quick-error 2.0.1, streaming-iterator 0.1.9
+Used by: bit_field 0.10.3, crc32fast 1.5.0, float-ord 0.3.2, foreign-types 0.5.0, foreign-types-shared 0.3.1, hex 0.4.3, notify-rust 4.18.0, quick-error 1.2.3, quick-error 2.0.1, streaming-iterator 0.1.9
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -3308,6 +3357,37 @@ File: LICENSE-MIT
 
 Copyright (c) 2018-2022 RustCrypto Developers
 Copyright (c) 2018 Artyom Pavlov
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+Used by: chacha20 0.10.2
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2019-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4206,6 +4286,37 @@ option. All files in the project carrying such notice may not be
 copied, modified, or distributed except according to those terms.
 
 ==============================================================================
+Used by: core_detect 1.0.0
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2017-2020 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
 Used by: core_maths 0.1.1
 File: LICENSE
 ==============================================================================
@@ -4556,7 +4667,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-Used by: crossbeam-deque 0.8.6, crossbeam-epoch 0.9.20, crossbeam-utils 0.8.21
+Used by: crossbeam-deque 0.8.6, crossbeam-epoch 0.9.20, crossbeam-queue 0.3.14, crossbeam-utils 0.8.21
 File: LICENSE-MIT
 ==============================================================================
 
@@ -5654,6 +5765,37 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
+Used by: errno 0.3.14
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2014 Chris Wong
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
 Used by: etagere 0.2.15
 File: LICENSE-APACHE
 ==============================================================================
@@ -6241,6 +6383,37 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+==============================================================================
+Used by: fixedbitset 0.5.9
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2015-2017
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 Used by: flate2 1.1.8
@@ -11384,37 +11557,6 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 
 ==============================================================================
-Used by: lock_api 0.4.14, parking_lot 0.12.5, parking_lot_core 0.9.12
-File: LICENSE-MIT
-==============================================================================
-
-Copyright (c) 2016 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-==============================================================================
 Used by: Lucide icons (SVG files embedded in the app)
 File: LUCIDE-LICENSE.txt
 ==============================================================================
@@ -14007,7 +14149,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: pollster 0.4.0
+Used by: pollster 0.2.5, pollster 0.4.0
 File: LICENSE-MIT
 ==============================================================================
 
@@ -14036,6 +14178,33 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+Used by: postage 0.5.0
+File: LICENSE
+==============================================================================
+
+MIT License
+
+Copyright (c) 2022 Austin Jones
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 Used by: ppv-lite86 0.2.21
@@ -14334,6 +14503,37 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+Used by: proptest 1.12.0, rusty-fork 0.3.1
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2016 FullContact, Inc
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
 Used by: qoi 0.4.1
 File: LICENSE-MIT
 ==============================================================================
@@ -14365,7 +14565,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: quick-error 2.0.1
+Used by: quick-error 1.2.3, quick-error 2.0.1
 File: LICENSE-MIT
 ==============================================================================
 
@@ -14419,7 +14619,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-Used by: rand 0.9.4, rand_chacha 0.9.0, rand_core 0.9.3
+Used by: rand 0.10.5, rand 0.9.4, rand_chacha 0.9.0, rand_core 0.9.3, rand_xorshift 0.5.0
 File: LICENSE-MIT
 ==============================================================================
 
@@ -14451,7 +14651,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-Used by: rand 0.9.4, rand_chacha 0.9.0
+Used by: rand 0.10.5, rand 0.9.4, rand_chacha 0.9.0, rand_xorshift 0.5.0
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -14633,7 +14833,25 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 END OF TERMS AND CONDITIONS
 
 ==============================================================================
-Used by: rand 0.9.4, rand_chacha 0.9.0, rand_core 0.9.3
+Used by: rand 0.10.5
+File: COPYRIGHT
+==============================================================================
+
+Copyrights in the Rand project are retained by their contributors. No
+copyright assignment is required to contribute to the Rand project.
+
+For full authorship information, see the version control history.
+
+Except as otherwise noted (below and/or in individual files), Rand is
+licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
+<https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT> or <https://opensource.org/license/mit>, at your option.
+
+The Rand project includes code from the Rust project
+published under these same licenses.
+
+==============================================================================
+Used by: rand 0.9.4, rand_chacha 0.9.0, rand_core 0.9.3, rand_xorshift 0.5.0
 File: COPYRIGHT
 ==============================================================================
 
@@ -14651,7 +14869,7 @@ The Rand project includes code from the Rust project
 published under these same licenses.
 
 ==============================================================================
-Used by: rand_core 0.9.3
+Used by: rand_core 0.10.1, rand_core 0.9.3
 File: LICENSE-APACHE
 ==============================================================================
 
@@ -14842,6 +15060,52 @@ APPENDIX: How to apply the Apache License to your work.
    file or class name and description of purpose be included on the
    same "printed page" as the copyright notice for easier
    identification within third-party archives.
+
+==============================================================================
+Used by: rand_core 0.10.1
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2018-2026 The Rand Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+Used by: rand_core 0.10.1
+File: COPYRIGHT
+==============================================================================
+
+Copyrights in the Rand project are retained by their contributors. No
+copyright assignment is required to contribute to the Rand project.
+
+For full authorship information, see the version control history.
+
+Except as otherwise noted (below and/or in individual files), Rand is
+licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
+<http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
 ==============================================================================
 Used by: rangemap 1.7.1
@@ -17130,6 +17394,37 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
+Used by: tempfile 3.27.0
+File: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2015 Steven Allen
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
 Used by: tiff 0.11.3
 File: LICENSE
 ==============================================================================
@@ -18559,6 +18854,33 @@ File: LICENSE-MIT
 The MIT License (MIT)
 
 Copyright (c) 2014 Paho Lurie-Gregg
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+Used by: unarray 0.1.4
+File: LICENSE-MIT
+==============================================================================
+
+MIT License
+
+Copyright (c) [year] [fullname]
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

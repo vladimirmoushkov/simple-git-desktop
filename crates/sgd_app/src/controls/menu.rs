@@ -27,7 +27,7 @@ use gpui::{
 
 use super::a11y::{A11y, AccessibleExt as _};
 use super::access_keys::{self, Marked};
-use crate::kit::tip;
+use crate::kit::{popup_bounds, set_popup_open, tip};
 use crate::palette::Palette;
 use crate::views::command;
 
@@ -146,6 +146,8 @@ impl Focusable for CommandMenu {
 impl CommandMenu {
     /// `name` is the accessible name of the menu ("Commit actions").
     pub fn new(name: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let id = cx.entity_id();
+        cx.on_release(move |_, cx| set_popup_open(id, false, cx)).detach();
         Self {
             name: name.into(),
             min_width: DEFAULT_MIN_WIDTH,
@@ -301,6 +303,7 @@ impl CommandMenu {
         // As C#'s `MenuFlyout`: the first enabled item has the keyboard at once.
         let highlighted = rows.iter().position(|row| matches!(row, Row::Item { enabled: true, .. }));
         self.open = Some(Open { position, anchor, rows, highlighted });
+        set_popup_open(cx.entity_id(), true, cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -310,6 +313,7 @@ impl CommandMenu {
         if self.open.take().is_none() {
             return;
         }
+        set_popup_open(cx.entity_id(), false, cx);
         match self.return_focus.take() {
             Some(handle) => window.focus(&handle, cx),
             None => window.blur(cx),
@@ -467,8 +471,8 @@ impl Render for CommandMenu {
                     .flex_row()
                     .items_center()
                     .gap(px(24.))
-                    .when(detail.is_none(), |d| d.h(px(30.)))
-                    .when(detail.is_some(), |d| d.min_h(px(30.)).py(px(3.)))
+                    .when(detail.is_none(), |d| d.h(px(27.)))
+                    .when(detail.is_some(), |d| d.min_h(px(27.)).py(px(3.)))
                     .px(px(12.))
                     .rounded(px(4.))
                     .text_size(px(13.))
@@ -564,6 +568,7 @@ impl Render for CommandMenu {
                     .border_color(palette.popup_line)
                     .shadow_lg()
                     .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(window, cx)))
+                    .child(popup_bounds(cx.entity_id()))
                     .children(rows),
             ),
         )
@@ -617,4 +622,57 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         ),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::kit::popup_hides_tooltip;
+
+    fn item(id: &'static str) -> MenuChoice {
+        MenuChoice::Item(MenuItemSpec {
+            id: id.into(),
+            label: id.into(),
+            detail: None,
+            tooltip: SharedString::default(),
+            enabled: true,
+            checked: None,
+            run: Rc::new(|_, _| {}),
+        })
+    }
+
+    #[gpui::test]
+    fn an_open_menu_hides_the_tooltips_outside_it_and_keeps_its_own(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(Palette::light()));
+        let (menu, window) = cx.add_window_view(|_, cx| CommandMenu::new("Actions", cx));
+        let outside = point(px(4.), px(4.));
+        let inside = point(px(120.), px(100.));
+        assert!(!window.update(|_, cx| popup_hides_tooltip(outside, cx)), "no menu is open");
+
+        menu.update_in(window, |menu, window, cx| {
+            menu.open_custom(point(px(100.), px(80.)), Anchor::TopLeft, &[item("one"), item("two")], window, cx)
+        });
+        window.run_until_parked();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        assert!(window.update(|_, cx| popup_hides_tooltip(outside, cx)), "the trigger's tooltip is hidden");
+        assert!(!window.update(|_, cx| popup_hides_tooltip(inside, cx)), "a tooltip inside the menu shows");
+
+        menu.update_in(window, |menu, window, cx| menu.close(window, cx));
+        assert!(!window.update(|_, cx| popup_hides_tooltip(outside, cx)), "closed: tooltips show again");
+    }
+
+    #[gpui::test]
+    fn a_released_menu_does_not_keep_tooltips_hidden(cx: &mut TestAppContext) {
+        let menu = cx.new(|cx| CommandMenu::new("Actions", cx));
+        let outside = point(px(4.), px(4.));
+        cx.update(|cx| crate::kit::set_popup_open(menu.entity_id(), true, cx));
+        assert!(cx.update(|cx| popup_hides_tooltip(outside, cx)));
+        // The menu goes away while it is open (its window closes): nothing is left hiding the tooltips.
+        drop(menu);
+        cx.update(|_| {}); // the release runs when an update ends
+        assert!(!cx.update(|cx| popup_hides_tooltip(outside, cx)));
+    }
 }

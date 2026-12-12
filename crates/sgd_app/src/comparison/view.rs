@@ -13,14 +13,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollEvent, ShapedLine,
-    SharedString, Style, TextAlign, TextRun, Window, div, fill, font, pattern_slash, point, prelude::*, px, quad,
-    relative, size,
+    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Element, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Render, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, div, fill, font,
+    pattern_slash, point, prelude::*, px, quad, relative, size,
 };
 use sgd_model::{Document, FILLER, Layout, Row, RowKind};
 
+use super::selection::{self, Extend, Selection};
 use crate::palette::Palette;
 use sgd_workspace::syntax::{Class, SharedTokens, TokenSpan};
 
@@ -49,11 +50,22 @@ pub enum DiffEvent {
     ViewportChanged,
 }
 
+/// What the pane runs for a right-click: the window position and whether text is selected.
+pub type ContextMenuHandler = Box<dyn Fn(Point<Pixels>, bool, &mut Window, &mut App)>;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
     None,
-    Vertical { origin: f32, start: f32 },
-    Horizontal { origin: f32, start: f32 },
+    Vertical {
+        origin: f32,
+        start: f32,
+    },
+    Horizontal {
+        origin: f32,
+        start: f32,
+    },
+    /// A drag that extends the text selection.
+    Select,
 }
 
 /// Where the reader was in the previous comparison of the same file (a refresh keeps the viewport).
@@ -64,6 +76,16 @@ struct Restore {
     rows_below_top: usize,
     fraction: f32,
     offset_x: f32,
+    selection: Option<SelectionAnchor>,
+}
+
+/// A selection as the line numbers of its ends, so a re-read of the same file can put it back (C#: the `Restore`
+/// record's `SelectionAnchor` and `SelectionCaret`).
+#[derive(Clone, Copy)]
+struct SelectionAnchor {
+    pane: usize,
+    anchor: (u32, u32, usize),
+    caret: (u32, u32, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +145,8 @@ pub struct DiffView {
     jump: Option<(usize, f32)>,
     restore: Option<Restore>,
     signalled_first: bool,
+    selection: Option<Selection>,
+    on_context_menu: Option<ContextMenuHandler>,
 }
 
 impl EventEmitter<DiffEvent> for DiffView {}
@@ -162,7 +186,14 @@ impl DiffView {
             jump: None,
             restore: None,
             signalled_first: false,
+            selection: None,
+            on_context_menu: None,
         }
+    }
+
+    /// What a right-click does (the pane opens its Copy and Select all menu).
+    pub fn set_context_menu_handler(&mut self, handler: ContextMenuHandler) {
+        self.on_context_menu = Some(handler);
     }
 
     /// Whether a document with rows is loaded.
@@ -174,6 +205,7 @@ impl DiffView {
     /// that was at the top.
     pub fn set_document(&mut self, doc: Option<Arc<Document>>, same_file: bool, cx: &mut Context<Self>) {
         let restore = if same_file { self.restore.take().or_else(|| self.capture()) } else { None };
+        self.selection = None;
         self.doc_id += 1;
         self.doc = doc;
         self.tokens = None;
@@ -223,6 +255,7 @@ impl DiffView {
         // Keep the same source line at the top when switching between unified and split.
         let anchor = self.top_source(self.layout);
         self.layout = layout;
+        self.selection = None;
         self.jump = None;
         self.ruler = None;
         if let (Some(anchor), Some(doc)) = (anchor, self.doc.clone()) {
@@ -246,7 +279,8 @@ impl DiffView {
     // ----- viewport preservation (a re-read of the same file) -----
 
     fn capture(&self) -> Option<Restore> {
-        let doc = self.doc.as_ref()?;
+        let doc = self.doc.clone()?;
+        let doc = &doc;
         let rows = doc.pane_rows(self.layout, 0);
         let top = (self.offset_y / LINE_HEIGHT) as usize;
         for (index, &id) in rows.iter().enumerate().take(top + 200).skip(top) {
@@ -263,6 +297,7 @@ impl DiffView {
                 rows_below_top: index - top,
                 fraction: self.offset_y - top as f32 * LINE_HEIGHT,
                 offset_x: self.offset_x,
+                selection: self.capture_selection(doc),
             });
         }
         None
@@ -289,11 +324,141 @@ impl DiffView {
             }
             self.offset_y = ((index as f32 - restore.rows_below_top as f32) * LINE_HEIGHT + restore.fraction).max(0.0);
             self.offset_x = restore.offset_x;
+            self.restore_selection(&doc, restore.selection);
             return;
         }
-        // The line is gone: stay where we were, clamped.
+        // The line is gone: stay where we were, clamped. The selection goes with it.
         self.offset_x = restore.offset_x;
         self.offset_y = (restore.rows_below_top as f32).max(0.0);
+    }
+
+    // ----- selection -----
+
+    /// Both ends of the selection by line numbers (a row without one, such as filler, cannot be found again).
+    fn capture_selection(&self, doc: &Document) -> Option<SelectionAnchor> {
+        let selection = self.selection?;
+        let rows = doc.pane_rows(self.layout, selection.pane);
+        let end = |row: usize, column: usize| {
+            let id = *rows.get(row)?;
+            if id == FILLER {
+                return None;
+            }
+            let row = doc.row(id);
+            (row.old_line() != 0 || row.new_line() != 0).then(|| (row.old_line(), row.new_line(), column))
+        };
+        Some(SelectionAnchor {
+            pane: selection.pane,
+            anchor: end(selection.anchor_row, selection.anchor_col)?,
+            caret: end(selection.caret_row, selection.caret_col)?,
+        })
+    }
+
+    /// Puts a captured selection back on the rows with the same line numbers of a re-read document.
+    fn restore_selection(&mut self, doc: &Document, saved: Option<SelectionAnchor>) {
+        self.selection = None;
+        let Some(saved) = saved else { return };
+        let rows = doc.pane_rows(self.layout, saved.pane);
+        let find = |(old, new, _): (u32, u32, usize)| {
+            rows.iter().position(|&id| {
+                id != FILLER && {
+                    let row = doc.row(id);
+                    row.old_line() == old && row.new_line() == new
+                }
+            })
+        };
+        if let (Some(anchor_row), Some(caret_row)) = (find(saved.anchor), find(saved.caret)) {
+            self.selection = Some(Selection {
+                pane: saved.pane,
+                anchor_row,
+                anchor_col: saved.anchor.2,
+                caret_row,
+                caret_col: saved.caret.2,
+            });
+        }
+    }
+
+    /// Whether any text is selected.
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|selection| !selection.is_empty())
+    }
+
+    /// The selected text (one side), as a copy puts it on the clipboard; empty without a selection.
+    pub fn selected_text(&self) -> String {
+        let (Some(doc), Some(selection)) = (&self.doc, &self.selection) else { return String::new() };
+        selection::selected_text(doc, doc.pane_rows(self.layout, selection.pane), selection)
+    }
+
+    /// Copies the selection to the clipboard (nothing without one: the clipboard keeps what it had).
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let text = self.selected_text();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Selects every line of the pane that has the selection (or the first pane).
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else { return };
+        let pane = self.selection.map_or(0, |selection| selection.pane);
+        let rows = doc.pane_rows(self.layout, pane);
+        let Some(&last) = rows.last() else { return };
+        self.selection = Some(Selection {
+            pane,
+            anchor_row: 0,
+            anchor_col: 0,
+            caret_row: rows.len() - 1,
+            caret_col: selection::columns_of(&doc, last),
+        });
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Shift+arrows: moves the caret end of the selection (starting at the top visible line) and keeps it in view.
+    fn extend_selection(&mut self, key: Extend, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else { return };
+        let top = (self.offset_y / LINE_HEIGHT) as usize;
+        let current = self.selection.unwrap_or(Selection::caret_at(0, top, 0));
+        let rows = doc.pane_rows(self.layout, current.pane);
+        let page = ((self.pane_height(self.content().1) - LINE_HEIGHT).max(LINE_HEIGHT) / LINE_HEIGHT) as usize;
+        let next = selection::extend(&doc, rows, current, key, page);
+        self.selection = Some(next);
+        let row_top = next.caret_row as f32 * LINE_HEIGHT;
+        let height = self.pane_height(self.content().1);
+        if row_top < self.offset_y {
+            self.scroll_to(row_top, None, cx);
+        } else if row_top + LINE_HEIGHT > self.offset_y + height {
+            self.scroll_to(row_top + LINE_HEIGHT - height, None, cx);
+        }
+        cx.notify();
+    }
+
+    /// The pane, row and character position under a point of the view (clicks in the gutter hit column 0).
+    fn hit_text(&self, x: f32, y: f32) -> Option<(usize, usize, usize)> {
+        let doc = self.doc.as_ref()?;
+        let gutter = self.gutter_width(doc);
+        for (index, pane) in self.pane_rects().iter().enumerate() {
+            if x < pane.x || x > pane.x + pane.w || y < pane.y || y > pane.y + pane.h {
+                continue;
+            }
+            let rows = doc.pane_rows(self.layout, index);
+            if rows.is_empty() {
+                return None;
+            }
+            let row = (((y - pane.y + self.offset_y) / LINE_HEIGHT).floor().max(0.0) as usize).min(rows.len() - 1);
+            let into_code = x - (pane.x + gutter + CODE_PADDING) + self.offset_x;
+            let column = if into_code <= 0.0 {
+                0
+            } else {
+                ((into_code / self.cw).round() as usize).min(selection::columns_of(doc, rows[row]))
+            };
+            return Some((index, row, column));
+        }
+        None
     }
 
     // ----- geometry -----
@@ -346,6 +511,15 @@ impl DiffView {
                 vec![PaneRect { x: 0.0, y: 0.0, w: half, h }, PaneRect { x: half + 1.0, y: 0.0, w: w - half - 1.0, h }]
             }
         }
+    }
+
+    /// The size of the area the text is in (the element minus the scrollbars), when there are rows to select.
+    fn text_area(&self, width: f32, height: f32) -> Option<(f32, f32)> {
+        if !self.has_rows() {
+            return None;
+        }
+        let hbar = if self.needs_hbar(width) { HBAR_HEIGHT } else { 0.0 };
+        Some(((width - VBAR_WIDTH).max(0.0), (height - hbar).max(0.0)))
     }
 
     fn code_viewport_width(&self) -> f32 {
@@ -457,9 +631,48 @@ impl DiffView {
 
     fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let page = (self.pane_height(self.content().1) - LINE_HEIGHT).max(LINE_HEIGHT);
-        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let modifiers = event.keystroke.modifiers;
+        let ctrl = modifiers.control || modifiers.platform;
+        // Primary+C and Primary+A, exactly: Primary+Shift+C is the cherry-pick command's.
+        let primary_only = if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control }
+            && !modifiers.alt
+            && !modifiers.shift
+            && !(modifiers.control && modifiers.platform);
+        let key = event.keystroke.key.as_str();
+        if primary_only && (key == "c" || key == "a") {
+            if key == "c" {
+                self.copy_selection(cx);
+            } else {
+                self.select_all(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.shift && !ctrl && !modifiers.alt && self.doc.is_some() {
+            let extend = match key {
+                "up" => Some(Extend::Up),
+                "down" => Some(Extend::Down),
+                "left" => Some(Extend::Left),
+                "right" => Some(Extend::Right),
+                "pageup" => Some(Extend::PageUp),
+                "pagedown" => Some(Extend::PageDown),
+                "home" => Some(Extend::Home),
+                "end" => Some(Extend::End),
+                _ => None,
+            };
+            if let Some(extend) = extend {
+                self.extend_selection(extend, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key == "escape" && !modifiers.modified() && self.selection.is_some() {
+            self.clear_selection(cx);
+            cx.stop_propagation();
+            return;
+        }
         let (y, x) = (self.offset_y, self.offset_x);
-        match event.keystroke.key.as_str() {
+        match key {
             "down" => self.scroll_to(y + LINE_HEIGHT, None, cx),
             "up" => self.scroll_to(y - LINE_HEIGHT, None, cx),
             "pagedown" => self.scroll_to(y + page, None, cx),
@@ -516,7 +729,14 @@ impl DiffView {
         (track.x + left, width)
     }
 
-    fn mouse_down(&mut self, position: (f32, f32), window: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_down(
+        &mut self,
+        position: (f32, f32),
+        shift: bool,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus, cx);
         if self.doc.is_none() {
             return;
@@ -550,7 +770,32 @@ impl DiffView {
                 }
                 self.drag = Drag::Horizontal { origin: px_, start: self.offset_x };
                 cx.notify();
+                return;
             }
+        }
+        let Some((pane, row, column)) = self.hit_text(px_, py) else { return };
+        let extend = shift && self.selection.is_some_and(|selection| selection.pane == pane);
+        self.selection = Some(match self.selection {
+            Some(existing) if extend => Selection { caret_row: row, caret_col: column, ..existing },
+            // A double or triple click takes the whole line.
+            _ if clicks >= 2 => {
+                let columns = self
+                    .doc
+                    .as_ref()
+                    .map_or(0, |doc| selection::columns_of(doc, doc.pane_rows(self.layout, pane)[row]));
+                Selection { pane, anchor_row: row, anchor_col: 0, caret_row: row, caret_col: columns }
+            }
+            _ => Selection::caret_at(pane, row, column),
+        });
+        self.drag = Drag::Select;
+        cx.notify();
+    }
+
+    /// A right-click: focus, and the pane opens its menu.
+    fn right_click(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if let Some(handler) = &self.on_context_menu {
+            handler(position, self.has_selection(), window, cx);
         }
     }
 
@@ -571,6 +816,10 @@ impl DiffView {
                 self.scroll_to(self.offset_y, Some(start + (x - origin) * per_pixel), cx);
                 return;
             }
+            Drag::Select if left_down => {
+                self.drag_select(x, y, cx);
+                return;
+            }
             Drag::None => {}
             _ => {
                 self.drag = Drag::None;
@@ -586,6 +835,29 @@ impl DiffView {
         if hover_v != self.hover_v || hover_h != self.hover_h {
             self.hover_v = hover_v;
             self.hover_h = hover_h;
+            cx.notify();
+        }
+    }
+
+    /// The pointer moved with the button down over a text selection: the caret follows it, clamped into the pane the
+    /// selection is in; past the top or bottom edge the view scrolls a line.
+    fn drag_select(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let (Some(selection), true) = (self.selection, self.doc.is_some()) else { return };
+        let content_h = self.content().1;
+        if y < 0.0 {
+            self.scroll_to(self.offset_y - LINE_HEIGHT, None, cx);
+        } else if y > content_h {
+            self.scroll_to(self.offset_y + LINE_HEIGHT, None, cx);
+        }
+        let panes = self.pane_rects();
+        let Some(pane) = panes.get(selection.pane.min(panes.len() - 1)) else { return };
+        let x = x.clamp(pane.x, (pane.x + pane.w - 1.0).max(pane.x));
+        let y = y.clamp(pane.y, (pane.y + pane.h - 1.0).max(pane.y));
+        if let Some((hit_pane, row, column)) = self.hit_text(x, y)
+            && hit_pane == selection.pane
+            && (row != selection.caret_row || column != selection.caret_col)
+        {
+            self.selection = Some(Selection { caret_row: row, caret_col: column, ..selection });
             cx.notify();
         }
     }
@@ -778,6 +1050,11 @@ impl DiffView {
         let code_w = (pane.w - gutter).max(0.0);
 
         window.paint_quad(fill(rel(pane.x, pane.y, gutter, pane.h), palette.diff_gutter_bg));
+        // The selection of this pane, ordered; none (the usual case) costs this one test per row below.
+        let selection = self
+            .selection
+            .filter(|selection| selection.pane == usize::from(!is_before) && !selection.is_empty())
+            .map(Selection::normalized);
 
         let mut filler_start: Option<usize> = None;
         let mut index = first;
@@ -852,6 +1129,12 @@ impl DiffView {
             let code_mask = ContentMask { bounds: rel(code_left, pane.y, code_w, pane.h) };
             let x = code_left + CODE_PADDING - self.offset_x;
             window.with_content_mask(Some(code_mask), |window| {
+                if let Some(range) = selection
+                    && index >= range.anchor_row
+                    && index <= range.caret_row
+                {
+                    self.paint_selection(window, palette, &row, range, index, x, top, origin);
+                }
                 self.paint_code(
                     window,
                     cx,
@@ -889,6 +1172,34 @@ impl DiffView {
                 ));
             }
         }
+    }
+
+    /// The selected part of one row: a block behind its text. A selected line break shows as a little extra width.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_selection(
+        &self,
+        window: &mut Window,
+        palette: &Palette,
+        row: &Row<'_>,
+        range: Selection,
+        index: usize,
+        x: f32,
+        top: f32,
+        origin: Point<Pixels>,
+    ) {
+        let columns = if row.is_ascii() { row.text().len() } else { row.text().chars().count() };
+        let from = if index == range.anchor_row { range.anchor_col.min(columns) } else { 0 };
+        let to = if index == range.caret_row { range.caret_col.min(columns) } else { columns };
+        let left = x + from as f32 * self.cw;
+        let mut right = x + to as f32 * self.cw;
+        if index != range.caret_row {
+            right += self.cw / 2.0;
+        }
+        if right <= left {
+            return;
+        }
+        let rect = Bounds::new(point(origin.x + px(left), origin.y + px(top)), size(px(right - left), px(LINE_HEIGHT)));
+        window.paint_quad(fill(rect, palette.selection_bg));
     }
 
     /// A run of filler rows: hatched, the hatch anchored to content coordinates so it scrolls with the rows.
@@ -1264,14 +1575,26 @@ impl DiffView {
             let view = view.clone();
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble
-                    || event.button != MouseButton::Left
+                    || !matches!(event.button, MouseButton::Left | MouseButton::Right)
                     || !bounds.contains(&event.position)
                     || crate::dialogs::modal_open(cx)
                 {
                     return;
                 }
+                if event.button == MouseButton::Right {
+                    view.update(cx, |view, cx| view.right_click(event.position, window, cx));
+                    return;
+                }
                 let local = event.position - bounds.origin;
-                view.update(cx, |view, cx| view.mouse_down((f32::from(local.x), f32::from(local.y)), window, cx));
+                view.update(cx, |view, cx| {
+                    view.mouse_down(
+                        (f32::from(local.x), f32::from(local.y)),
+                        event.modifiers.shift,
+                        event.click_count,
+                        window,
+                        cx,
+                    )
+                });
             }
         });
         window.on_mouse_event({
@@ -1291,6 +1614,37 @@ impl DiffView {
             }
             view.update(cx, |view, cx| view.mouse_up(cx));
         });
+    }
+}
+
+/// What the view tests need to find text on screen and to read the selection.
+#[cfg(test)]
+impl DiffView {
+    pub(super) fn selection(&self) -> Option<Selection> {
+        self.selection
+    }
+
+    pub(super) fn document(&self) -> Option<Arc<Document>> {
+        self.doc.clone()
+    }
+
+    /// The first row of `pane` whose text contains `needle`.
+    pub(super) fn row_containing(&self, pane: usize, needle: &str) -> Option<usize> {
+        let doc = self.doc.as_ref()?;
+        doc.pane_rows(self.layout, pane)
+            .iter()
+            .position(|&id| id != FILLER && !doc.row(id).is_note() && doc.row(id).text().contains(needle))
+    }
+
+    /// Where the window shows character `column` of row `row` in `pane` (the middle of the row), as the last frame
+    /// drew it.
+    pub(super) fn cell_point(&self, pane: usize, row: usize, column: usize) -> Point<Pixels> {
+        let (doc, bounds) = (self.doc.as_ref().unwrap(), self.window_bounds.unwrap());
+        let rect = self.pane_rects()[pane];
+        let x = rect.x + self.gutter_width(doc) + CODE_PADDING - self.offset_x + column as f32 * self.cw;
+        let y = rect.y + row as f32 * LINE_HEIGHT - self.offset_y + LINE_HEIGHT / 2.0;
+        assert!(y >= 0.0 && y < rect.y + rect.h, "row {row} is not on screen");
+        point(bounds.origin.x + px(x), bounds.origin.y + px(y))
     }
 }
 
@@ -1317,7 +1671,8 @@ pub struct DiffElement {
 
 impl Element for DiffElement {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    /// The text area, which shows the text cursor.
+    type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1344,11 +1699,15 @@ impl Element for DiffElement {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut (),
-        _window: &mut Window,
-        _cx: &mut App,
-    ) {
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Hitbox> {
+        // C#: the I-beam over the text, not over the scrollbars.
+        let area = self.view.read(cx).text_area(f32::from(bounds.size.width), f32::from(bounds.size.height))?;
+        let area = Bounds::new(bounds.origin, size(px(area.0), px(area.1)));
+        Some(window.insert_hitbox(area, HitboxBehavior::Normal))
     }
 
     fn paint(
@@ -1357,10 +1716,13 @@ impl Element for DiffElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut (),
-        _prepaint: &mut (),
+        hitbox: &mut Option<Hitbox>,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(hitbox) = hitbox {
+            window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        }
         self.view.update(cx, |view, cx| view.paint(bounds, window, cx));
     }
 }

@@ -490,6 +490,10 @@ fn down_from_the_search_box_enters_the_list_and_the_selected_commit_is_the_activ
 // C#: the commit menu's items have access keys too ("_Undo commit…"): the letter chooses the item.
 #[sgd_selfcheck_macros::view_test]
 fn the_commit_menu_chooses_an_item_by_its_access_key(cx: &mut TestAppContext) {
+    // Access keys are not on macOS (as Avalonia: no mnemonics there), so there is nothing to press.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let sandbox = Sandbox::new("view_history_menu_access");
     let dir = fixture(&sandbox);
     let mut view = open_history(cx, &dir);

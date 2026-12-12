@@ -231,6 +231,15 @@ async fn fit_window(handle: WindowHandle<Workspace>, (width, height): (f32, f32)
             return Ok(());
         }
         if Instant::now() > deadline {
+            // A display smaller than the requested size (a CI runner's 1024 × 768 screen) limits the window: render
+            // what fits and say so, as the renders still show that drawing works. Any other mismatch is an error.
+            if now.width <= wanted.width && now.height <= wanted.height && now.width > px(0.) && now.height > px(0.) {
+                println!(
+                    "WARN  the display limits the window to {:?}; rendered at that size instead of {width}x{height}",
+                    now
+                );
+                return Ok(());
+            }
             bail!("the window is {:?} after being resized to {width}x{height}", now);
         }
         sleep(cx, 25).await;

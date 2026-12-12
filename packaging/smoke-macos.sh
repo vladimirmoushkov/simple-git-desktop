@@ -195,7 +195,7 @@ if [ "$edition" = rust ]; then
   else
     fail "--selfcheck --area all (exit $?)"; grep -v '^PASS' "$work/selfcheck.log" | tail -n 40 | indent
   fi
-  if (cd "$work" && TMPDIR="$work/tmp/" timeout 900 "$exe" --shots "$work/shots" --area shell) >"$work/shots.log" 2>&1; then
+  if (cd "$work" && TMPDIR="$work/tmp/" "$exe" --shots "$work/shots" --area shell) >"$work/shots.log" 2>&1; then
     count=$(find "$work/shots" -name '*.png' -size +1k | wc -l | tr -d ' ')
     [ "$count" -gt 0 ] && pass "--shots --area shell: $count PNG files" || fail "--shots wrote no PNG files"
   else

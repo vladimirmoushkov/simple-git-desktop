@@ -604,6 +604,10 @@ fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &
 // while the flyout is open.
 #[sgd_selfcheck_macros::view_test]
 fn a_footer_command_has_an_access_key_that_presses_it(cx: &mut TestAppContext) {
+    // Access keys are not on macOS (as Avalonia: no mnemonics there), so there is nothing to press.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let header = Header::new("footer_access");
     let mut view = header.open(cx, &header.main);
     open_flyout(&mut view, "r", FlyoutKind::Repository);
@@ -773,6 +777,10 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
 // "(Alt+F)", and typing the letter while the menu is open chooses the item.
 #[sgd_selfcheck_macros::view_test]
 fn the_sync_menu_names_its_access_keys_and_typing_a_letter_chooses_the_item(cx: &mut TestAppContext) {
+    // Access keys are not on macOS (as Avalonia: no mnemonics there), so there is nothing to press.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let header = Header::new("sync_menu_access");
     let mut view = header.open(cx, &header.main);
     view.click("sync:menu-button");

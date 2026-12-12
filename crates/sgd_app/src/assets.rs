@@ -26,6 +26,7 @@ static FILES: &[(&str, &[u8])] = &[
     ("icons/caption-restore.svg", include_bytes!("../assets/icons/caption-restore.svg")),
     ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
     ("icons/chevron-down.svg", include_bytes!("../assets/icons/chevron-down.svg")),
+    ("icons/chevron-down-wide.svg", include_bytes!("../assets/icons/chevron-down-wide.svg")),
     ("icons/chevron-left.svg", include_bytes!("../assets/icons/chevron-left.svg")),
     ("icons/chevron-right.svg", include_bytes!("../assets/icons/chevron-right.svg")),
     ("icons/chevron-up.svg", include_bytes!("../assets/icons/chevron-up.svg")),

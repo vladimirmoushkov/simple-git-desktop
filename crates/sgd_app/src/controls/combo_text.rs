@@ -316,7 +316,7 @@ impl Render for ComboText {
                                 }
                             }))
                             .child(icon(
-                                ic::CHEVRON_DOWN,
+                                ic::CHEVRON_COMBO,
                                 12.,
                                 if enabled { palette.text_muted } else { palette.text_disabled },
                             )),

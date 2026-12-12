@@ -122,6 +122,9 @@ impl Render for GitHubAccountsView {
             .child(div().text_size(px(13.)).child(a11y::text("store", store)))
             .children(
                 manager.map(|path| {
+                    // A word joiner keeps "C:" and "\Program Files" together: the line breaker (UAX #14) allows a break
+                    // between them, and a drive letter alone at the end of a line reads as a defect.
+                    let path = path.replace(":\\", ":\u{2060}\\");
                     div().text_size(px(11.)).text_color(palette.text_muted).child(a11y::text("manager", path))
                 }),
             )

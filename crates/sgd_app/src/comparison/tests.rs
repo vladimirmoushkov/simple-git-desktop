@@ -14,7 +14,7 @@ fn settings_layout(view: &mut crate::views::test_support::ViewHarness) -> Option
     view.shell.read_with(&view.cx, |shell, cx| shell.settings().read(cx).current().comparison_layout.clone())
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_header_names_the_file_its_folder_and_its_counts(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_header");
     let dir = fixture(&sandbox);
@@ -35,7 +35,7 @@ fn the_header_names_the_file_its_folder_and_its_counts(cx: &mut TestAppContext) 
     tree.expect(Role::Label, "−2");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_layout_is_shared_by_both_panes_and_saved_in_the_settings(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_layout");
     let dir = fixture(&sandbox);
@@ -60,7 +60,7 @@ fn the_layout_is_shared_by_both_panes_and_saved_in_the_settings(cx: &mut TestApp
     assert_eq!(settings_layout(&mut view).as_deref(), Some("Stacked"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_toggles_reread_the_comparison_and_say_whether_they_are_on(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_toggles");
     let dir = fixture(&sandbox);
@@ -79,7 +79,7 @@ fn the_toggles_reread_the_comparison_and_say_whether_they_are_on(cx: &mut TestAp
     assert_eq!(tree.expect(Role::Button, "Show the whole file").toggled.as_deref(), Some("True"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_change_buttons_and_f7_move_through_the_changes_and_the_position_follows(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_changes");
     let dir = fixture(&sandbox);
@@ -109,7 +109,7 @@ fn the_change_buttons_and_f7_move_through_the_changes_and_the_position_follows(c
     assert_eq!(position(&mut view), "1 / 2");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_more_menu_lists_the_files_commands(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_more");
     let dir = fixture(&sandbox);

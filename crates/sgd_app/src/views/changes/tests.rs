@@ -95,7 +95,7 @@ fn tree(view: &mut ViewHarness) -> A11yTree {
     A11yTree::of(&mut view.cx)
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn opening_selects_the_first_unstaged_file_and_both_sections_show(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_open");
     let checkout = fixture(&sandbox, "repo");
@@ -114,7 +114,7 @@ fn opening_selects_the_first_unstaged_file_and_both_sections_show(cx: &mut TestA
     assert_eq!(tree.all(gpui::accesskit::Role::ListBoxOption).len(), 10);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_row_action_shows_on_the_selected_row_only(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_row_action");
     let checkout = fixture(&sandbox, "repo");
@@ -127,7 +127,7 @@ fn the_row_action_shows_on_the_selected_row_only(cx: &mut TestAppContext) {
     assert!(!buttons.contains(&format!("Stage {}", paths[1])), "{buttons:?}");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn shift_arrows_extend_the_selection_and_the_comparison_follows(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_extend");
     let checkout = fixture(&sandbox, "repo");
@@ -154,7 +154,7 @@ fn shift_arrows_extend_the_selection_and_the_comparison_follows(cx: &mut TestApp
     assert_eq!(stage, ("Stage 3 files".to_string(), false));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_context_menu_keeps_a_multi_selection_and_selects_an_unselected_row(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_context");
     let checkout = fixture(&sandbox, "repo");
@@ -175,7 +175,7 @@ fn the_context_menu_keeps_a_multi_selection_and_selects_an_unselected_row(cx: &m
     assert_eq!(primary, Some(items[5].path.clone()));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn ctrl_a_ctrl_click_and_the_section_menu_commands(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_menu");
     let checkout = fixture(&sandbox, "repo");
@@ -210,7 +210,7 @@ fn ctrl_a_ctrl_click_and_the_section_menu_commands(cx: &mut TestAppContext) {
     assert!(selection(&mut view).1.is_empty(), "Clear selection");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn shift_click_selects_a_range_from_the_anchor(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_range");
     let checkout = fixture(&sandbox, "repo");
@@ -223,7 +223,7 @@ fn shift_click_selects_a_range_from_the_anchor(cx: &mut TestAppContext) {
     assert_eq!(primary, Some(items[4].path.clone()));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn space_stages_the_selected_file_and_enter_unstages_a_staged_one(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_space");
     let checkout = fixture(&sandbox, "repo");
@@ -245,7 +245,7 @@ fn space_stages_the_selected_file_and_enter_unstages_a_staged_one(cx: &mut TestA
     assert!(staged(&mut view).iter().all(|item| item.path != target), "Enter unstages the file");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_row_button_stages_that_row_and_not_the_selection(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_row_button");
     let checkout = fixture(&sandbox, "repo");
@@ -260,7 +260,7 @@ fn the_row_button_stages_that_row_and_not_the_selection(cx: &mut TestAppContext)
     assert!(staged(&mut view).iter().any(|item| item.name == name.as_str()), "the button stages its own row");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn f5_keeps_the_lists_and_the_selection_when_nothing_changed(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_f5");
     let checkout = fixture(&sandbox, "repo");
@@ -273,7 +273,7 @@ fn f5_keeps_the_lists_and_the_selection_when_nothing_changed(cx: &mut TestAppCon
     assert_eq!(before, after);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_commit_button_names_the_branch_and_says_why_it_is_disabled(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_commit_button");
     let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
@@ -289,7 +289,7 @@ fn the_commit_button_names_the_branch_and_says_why_it_is_disabled(cx: &mut TestA
     assert!(tree.all(gpui::accesskit::Role::Button).iter().any(|node| node.name().starts_with("Commit")));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn primary_enter_commits_from_the_message_box_and_undo_returns_the_message(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_commit");
     let checkout = sandbox.repository("repo", &[("a.txt", "one\n"), ("b.txt", "one\n")]);
@@ -327,7 +327,7 @@ fn primary_enter_commits_from_the_message_box_and_undo_returns_the_message(cx: &
     assert!(dialog, "undo asks for confirmation");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_identity_picker_opens_with_the_choices_and_chooses_from_the_keyboard(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_identity");
     let checkout = fixture(&sandbox, "repo");
@@ -375,7 +375,7 @@ fn run_conflict(path: &Path) -> bool {
     path.join(".git").exists()
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn conflicted_files_show_the_tag_and_the_tools_for_the_selected_one(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_conflicts");
     let checkout = conflict_checkout(&sandbox);
@@ -405,7 +405,7 @@ fn conflicted_files_show_the_tag_and_the_tools_for_the_selected_one(cx: &mut Tes
     assert!(staged(&mut view).iter().any(|item| item.path == "both.txt"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_row_action_follows_the_pointer(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_hover");
     let checkout = fixture(&sandbox, "repo");
@@ -422,7 +422,7 @@ fn the_row_action_follows_the_pointer(cx: &mut TestAppContext) {
     assert!(!buttons.contains(&format!("Stage {}", names[1])));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn dragging_the_splitter_resizes_the_sections(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_split");
     let checkout = fixture(&sandbox, "repo");
@@ -451,7 +451,7 @@ fn dragging_the_splitter_resizes_the_sections(cx: &mut TestAppContext) {
     assert!(after.origin.y < before.origin.y - gpui::px(50.), "{:?} -> {:?}", before.origin, after.origin);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_draft_survives_a_view_switch_and_belongs_to_its_checkout(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_drafts");
     let checkout = fixture(&sandbox, "repo");
@@ -497,7 +497,7 @@ fn a_draft_survives_a_view_switch_and_belongs_to_its_checkout(cx: &mut TestAppCo
     assert_eq!(model.read_with(&view.cx, |composer, _| composer.message().to_string()), "Draft kept across views");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_commit_button_names_a_detached_head(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_detached");
     let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
@@ -510,7 +510,7 @@ fn the_commit_button_names_a_detached_head(cx: &mut TestAppContext) {
     assert!(tree.all(gpui::accesskit::Role::Button).iter().any(|node| node.name() == "Commit (detached HEAD)"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_expanded_editor_edits_the_same_draft_and_primary_enter_commits_from_it(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_editor");
     let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
@@ -532,7 +532,7 @@ fn the_expanded_editor_edits_the_same_draft_and_primary_enter_commits_from_it(cx
     assert!(!view.read(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn f5_after_an_edit_rereads_the_shown_file_and_keeps_its_viewport(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_viewport");
     let lines: String = (0..600).map(|n| format!("    var line{n} = {n};\n")).collect();
@@ -572,7 +572,7 @@ fn f5_after_an_edit_rereads_the_shown_file_and_keeps_its_viewport(cx: &mut TestA
     assert_eq!(selection(&mut view).2.as_deref(), Some("Large.cs"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_changes_area_is_in_the_accessibility_tree_with_names(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_a11y");
     let checkout = fixture(&sandbox, "repo");
@@ -599,7 +599,7 @@ fn the_changes_area_is_in_the_accessibility_tree_with_names(cx: &mut TestAppCont
     assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_stopped_cherry_pick_names_the_sides_adds_the_note_and_hides_the_composer(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_cherry");
     let checkout = sandbox.repository("repo", &[("a.txt", "base\n")]);
@@ -633,7 +633,7 @@ fn a_stopped_cherry_pick_names_the_sides_adds_the_note_and_hides_the_composer(cx
     assert!(tree.all(Role::MultilineTextInput).is_empty(), "the composer steps aside");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_submodule_changed_only_inside_has_a_disabled_stage_button_with_its_reason(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("changes_submodule");
     let library = sandbox.repository("library", &[("lib.txt", "one\n")]);

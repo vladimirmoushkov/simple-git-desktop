@@ -54,7 +54,7 @@ fn dialog_result(view: &mut ViewHarness, completion: sgd_workspace::dialogs::Com
 
 // ------------------------------------------------------------------------------------------------ shortcuts
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_view_shortcuts_show_history_and_changes(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_views");
     view.press(&format!("{}-2", primary()));
@@ -63,7 +63,7 @@ fn the_view_shortcuts_show_history_and_changes(cx: &mut TestAppContext) {
     assert_eq!(view.read(|workspace, cx| workspace.current_tab(cx)), Tab::Changes, "Primary+1 shows Changes");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn f5_refreshes_and_a_shortcut_opens_its_dialog(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_f5");
     let before = generation(&mut view);
@@ -79,7 +79,7 @@ fn f5_refreshes_and_a_shortcut_opens_its_dialog(cx: &mut TestAppContext) {
     assert!(open_after, "{} opens Settings", settings_commands::OPEN_SETTINGS);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_view_tabs_are_a_named_tab_list_with_the_selected_one_marked_and_the_arrows_switch_them(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_tabs");
     let tree = A11yTree::of(&mut view.cx);
@@ -99,7 +99,7 @@ fn the_view_tabs_are_a_named_tab_list_with_the_selected_one_marked_and_the_arrow
 
 // ------------------------------------------------------------------------------------------------ F6
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn f6_moves_focus_between_the_sidebar_and_the_comparison_and_shift_f6_goes_back(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_f6");
     assert!(focus_in(&mut view, FocusPlace::Sidebar), "focus starts in the sidebar's lists");
@@ -117,7 +117,7 @@ fn f6_moves_focus_between_the_sidebar_and_the_comparison_and_shift_f6_goes_back(
 
 // ------------------------------------------------------------------------------------------------ tab order
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn tab_walks_the_window_in_visual_order_and_shift_tab_walks_back(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_tab");
     let mut seen: Vec<String> = Vec::new();
@@ -154,7 +154,7 @@ fn tab_walks_the_window_in_visual_order_and_shift_tab_walks_back(cx: &mut TestAp
     assert!(focused(&mut view).is_none_or(|(_, name)| name != "Resize the sidebar"), "Shift+Tab leaves the splitter");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn focus_returns_to_the_sidebar_when_the_focused_button_goes_away(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_focus_return");
     let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
@@ -179,7 +179,7 @@ fn focus_returns_to_the_sidebar_when_the_focused_button_goes_away(cx: &mut TestA
 
 // ------------------------------------------------------------------------------------------------ dialogs
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_destructive_confirmation_focuses_cancel_keeps_tab_inside_blocks_shortcuts_and_returns_focus(
     cx: &mut TestAppContext,
 ) {
@@ -218,7 +218,7 @@ fn a_destructive_confirmation_focuses_cancel_keeps_tab_inside_blocks_shortcuts_a
     assert!(focus_in(&mut view, FocusPlace::Sidebar), "focus returns to the invoking control");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_form_focuses_its_first_field_and_enter_accepts_a_valid_one(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_dialog_form");
     let dialogs = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
@@ -246,7 +246,7 @@ fn splitter_x(view: &mut ViewHarness) -> f32 {
     view.read(|workspace, cx| workspace.sidebar_width(cx))
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn dragging_the_splitter_resizes_the_sidebar_between_258_and_540_and_the_rows_above_follow(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "splitter_drag");
     assert_eq!(splitter_x(&mut view), 382., "382 px by default");
@@ -288,7 +288,7 @@ fn dragging_the_splitter_resizes_the_sidebar_between_258_and_540_and_the_rows_ab
     assert_eq!(splitter_x(&mut view), 258.);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_splitter_takes_the_arrow_keys_is_named_and_keeps_its_width_in_the_settings(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "splitter_keys");
     let splitter = view.read(|workspace, _| workspace.splitter().clone());
@@ -318,7 +318,7 @@ fn the_splitter_takes_the_arrow_keys_is_named_and_keeps_its_width_in_the_setting
 
 // ------------------------------------------------------------------------------------------------ welcome
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn with_nothing_open_the_welcome_view_replaces_the_sidebar_and_focus_starts_on_add_existing(cx: &mut TestAppContext) {
     let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
     assert!(view.read(|workspace, cx| workspace.shell().read(cx).show_welcome(cx)));
@@ -351,7 +351,7 @@ fn with_nothing_open_the_welcome_view_replaces_the_sidebar_and_focus_starts_on_a
     assert!(enabled, "the three actions can run");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn f6_and_tab_stay_on_the_welcome_views_actions(cx: &mut TestAppContext) {
     let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
     view.press("f6");
@@ -364,7 +364,7 @@ fn f6_and_tab_stay_on_the_welcome_views_actions(cx: &mut TestAppContext) {
     assert_eq!(focused(&mut view).map(|(_, name)| name).as_deref(), Some("Clone…"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn without_git_the_welcome_view_says_git_is_required_and_check_again_finds_one_installed_meanwhile(
     cx: &mut TestAppContext,
 ) {
@@ -408,7 +408,7 @@ fn without_git_the_welcome_view_says_git_is_required_and_check_again_finds_one_i
 // ------------------------------------------------------------------------------------------------ access keys
 
 #[cfg(not(target_os = "macos"))]
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn alt_and_a_letter_press_the_welcome_views_buttons_and_the_help_text_names_the_key(cx: &mut TestAppContext) {
     let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
     // The name is the plain text; the key is in the help text, where C# set the accelerator key.
@@ -424,7 +424,7 @@ fn alt_and_a_letter_press_the_welcome_views_buttons_and_the_help_text_names_the_
 }
 
 #[cfg(not(target_os = "macos"))]
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn access_keys_inside_a_dialog_act_on_the_dialog_and_check_boxes_take_them_too(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_access_dialog");
     view.press(&format!("{}-,", primary()));
@@ -452,7 +452,7 @@ fn access_keys_inside_a_dialog_act_on_the_dialog_and_check_boxes_take_them_too(c
 /// A key handler that updates the window while the window's own key listener holds it panics ("cannot update
 /// Workspace while it is already being updated"): Ctrl+F, F6 and F7 once did. Every gesture goes through the same
 /// path, so pressing each one proves none of the registered handlers re-enters the window.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn pressing_every_registered_gesture_once_does_not_panic(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_every_gesture");
     let os = sgd_workspace::platform::OsInfo::current();
@@ -475,7 +475,7 @@ fn pressing_every_registered_gesture_once_does_not_panic(cx: &mut TestAppContext
     view.settle();
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn shift_down_and_shift_up_extend_the_commit_selection_in_history(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("keys_extend");
     let checkout = sandbox.repository("orchard", &[("a.txt", "one\n")]);

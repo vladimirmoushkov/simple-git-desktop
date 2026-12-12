@@ -216,7 +216,7 @@ fn tree(view: &mut ViewHarness) -> A11yTree {
 
 // ------------------------------------------------------------------------------------------------ the title row
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_title_lays_out_the_chips_the_sync_group_settings_and_the_window_controls(cx: &mut TestAppContext) {
     let header = Header::new("title_row");
     let mut view = header.open(cx, &header.main);
@@ -275,7 +275,7 @@ fn the_title_lays_out_the_chips_the_sync_group_settings_and_the_window_controls(
     }
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestAppContext) {
     let header = Header::new("title_a11y");
     let mut view = header.open(cx, &header.main);
@@ -306,7 +306,7 @@ fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestA
 
 // ------------------------------------------------------------------------------------------------ the repository flyout
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns_the_focus(cx: &mut TestAppContext) {
     let header = Header::new("repository_flyout");
     let mut view = header.open(cx, &header.main);
@@ -331,7 +331,7 @@ fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns
     assert!(view.cx.update(|window, _| window_focus.is_focused(window)), "the focus returns to the window");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_registry_entry_whose_folders_are_gone_is_missing_and_cannot_be_chosen(cx: &mut TestAppContext) {
     let header = Header::new("missing_repository");
     let mut view = header.open(cx, &header.main);
@@ -363,7 +363,7 @@ fn a_registry_entry_whose_folders_are_gone_is_missing_and_cannot_be_chosen(cx: &
     assert_eq!(before, after);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn choosing_another_repository_opens_it_and_closes_the_flyout(cx: &mut TestAppContext) {
     let header = Header::new("choose_repository");
     let mut view = header.open(cx, &header.main);
@@ -387,7 +387,7 @@ fn choosing_another_repository_opens_it_and_closes_the_flyout(cx: &mut TestAppCo
 
 // ------------------------------------------------------------------------------------------------ the worktree flyout
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mut TestAppContext) {
     let header = Header::new("worktree_flyout");
     let mut view = header.open(cx, &header.main);
@@ -438,7 +438,7 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
     view.press("escape");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_flyouts_open_on_the_current_item_and_their_rows_keep_their_height(cx: &mut TestAppContext) {
     let header = Header::new("flyout_current");
     let mut view = header.open(cx, &header.main);
@@ -500,7 +500,7 @@ fn the_flyouts_open_on_the_current_item_and_their_rows_keep_their_height(cx: &mu
 
 // ------------------------------------------------------------------------------------------------ the branch flyout
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_branch_checked_out_elsewhere_opens_that_worktree_with_a_notice(cx: &mut TestAppContext) {
     let header = Header::new("branch_routing");
     let mut view = header.open(cx, &header.main);
@@ -543,7 +543,7 @@ fn a_branch_checked_out_elsewhere_opens_that_worktree_with_a_notice(cx: &mut Tes
     assert_eq!(tree.expect(Role::Button, "Branch").description.as_deref(), Some("hotfix/redirects"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &mut TestAppContext) {
     let header = Header::new("footer_dialog");
     let mut view = header.open(cx, &header.main);
@@ -564,7 +564,7 @@ fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &
 
 // ------------------------------------------------------------------------------------------------ writes
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_write_disables_the_chips_and_the_row_actions(cx: &mut TestAppContext) {
     let header = Header::new("write_disables");
     let mut view = header.open(cx, &header.main);
@@ -587,7 +587,7 @@ fn a_write_disables_the_chips_and_the_row_actions(cx: &mut TestAppContext) {
 
 // ------------------------------------------------------------------------------------------------ lock through the dialog
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut TestAppContext) {
     let header = Header::new("lock_dialog");
     let mut view = header.open(cx, &header.main);
@@ -649,7 +649,7 @@ fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut Test
 
 // ------------------------------------------------------------------------------------------------ the sync menu
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx: &mut TestAppContext) {
     let header = Header::new("sync_menu");
     let mut view = header.open(cx, &header.main);
@@ -688,7 +688,7 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
     assert!(rewrite.tooltip.contains("push instead"), "{}", rewrite.tooltip);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mut TestAppContext) {
     let header = Header::new("sync_menu_click");
     let mut view = header.open(cx, &header.main);
@@ -717,7 +717,7 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
 
 // ------------------------------------------------------------------------------------------------ the commits card
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn resting_on_the_sync_button_opens_the_card_under_the_group_and_leaving_closes_it(cx: &mut TestAppContext) {
     let header = Header::new("card_hover");
     let mut view = header.open(cx, &header.main);
@@ -760,7 +760,7 @@ fn resting_on_the_sync_button_opens_the_card_under_the_group_and_leaving_closes_
     assert!(view.bounds("sync:card").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn escape_and_a_click_elsewhere_dismiss_the_card_and_it_reopens_after_the_pointer_comes_back(cx: &mut TestAppContext) {
     let header = Header::new("card_dismiss");
     let mut view = header.open(cx, &header.main);
@@ -803,7 +803,7 @@ fn escape_and_a_click_elsewhere_dismiss_the_card_and_it_reopens_after_the_pointe
     assert!(!card_open(&mut view), "the menu handing the pointer back does not open the card");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn keyboard_focus_on_the_sync_button_opens_the_card_after_600_ms_and_leaving_closes_it(cx: &mut TestAppContext) {
     let header = Header::new("card_focus");
     let mut view = header.open(cx, &header.main);
@@ -830,7 +830,7 @@ fn keyboard_focus_on_the_sync_button_opens_the_card_after_600_ms_and_leaving_clo
     assert!(!card_open(&mut view), "focus leaving the segment closes it");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_click_on_the_segment_closes_the_card_and_its_verb_still_runs(cx: &mut TestAppContext) {
     let header = Header::new("card_click");
     let mut view = header.open(cx, &header.main);
@@ -848,7 +848,7 @@ fn a_click_on_the_segment_closes_the_card_and_its_verb_still_runs(cx: &mut TestA
     assert!(!card_open(&mut view), "after the click it stays closed while the pointer stays");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_window(cx: &mut TestAppContext) {
     let header = Header::new("card_diverged");
     let mut view = header.open(cx, &header.main);
@@ -879,7 +879,7 @@ fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_w
 
 // ------------------------------------------------------------------------------------------------ small windows and closing
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn on_a_small_working_area_the_sync_button_settings_and_window_controls_stay_inside(cx: &mut TestAppContext) {
     let header = Header::new("small_screen");
     let mut view = header.open(cx, &header.main);
@@ -900,7 +900,7 @@ fn on_a_small_working_area_the_sync_button_settings_and_window_controls_stay_ins
     assert!(branch.right() + px(32.) <= group.left() + px(0.5));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_afterwards(cx: &mut TestAppContext) {
     let header = Header::new("close_guard");
     let mut view = header.open(cx, &header.main);
@@ -927,7 +927,7 @@ fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_after
     assert!(!guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_app_icon_is_the_open_project_page_command_left_of_the_chip(cx: &mut TestAppContext) {
     let header = Header::new("app_icon");
     let mut view = header.open(cx, &header.main);

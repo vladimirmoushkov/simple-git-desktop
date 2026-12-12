@@ -123,7 +123,7 @@ fn request_path(view: &mut ViewHarness) -> Option<String> {
 }
 
 // C#: StashSelfCheck.Changes, "the row under the lists".
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_stash_row_counts_the_stashes_and_names_those_from_this_branch(cx: &mut TestAppContext) {
     let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_row_view");
     let row = view.bounds("stash-row").expect("the stash row is drawn");
@@ -139,7 +139,7 @@ fn the_stash_row_counts_the_stashes_and_names_those_from_this_branch(cx: &mut Te
 }
 
 // C#: "Enter on the stash row opens the list in the Changes tab", the list's rows, names and keys.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut TestAppContext) {
     let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_list_view");
     view.click("stash-row");
@@ -238,7 +238,7 @@ fn a_press_on_the_row_opens_the_list_and_the_keys_move_and_go_back(cx: &mut Test
 }
 
 // C#: "Apply (the button)", "Apply and delete (the … menu)" and "Delete asks first".
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn apply_apply_and_delete_and_delete_work_from_the_stash_pane(cx: &mut TestAppContext) {
     let (_sandbox, main, mut view) = open_with_stashes(cx, "stash_actions_view");
     let list = stashes(&mut view);
@@ -309,7 +309,7 @@ fn apply_apply_and_delete_and_delete_work_from_the_stash_pane(cx: &mut TestAppCo
 }
 
 // C#: the file list's context menu (Reveal in the file manager, Open terminal here, Copy path).
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_right_click_on_a_stash_file_selects_it_and_opens_its_menu(cx: &mut TestAppContext) {
     let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_menu_view");
     view.click("stash-row");

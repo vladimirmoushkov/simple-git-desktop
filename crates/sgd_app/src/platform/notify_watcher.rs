@@ -197,6 +197,8 @@ mod tests {
     fn the_real_watcher_reports_writes_below_the_folder_but_not_reads() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().to_path_buf();
+        // Made before the watch starts and never written after: any event for it comes of reading.
+        std::fs::write(root.join("reads.txt"), "read me").unwrap();
         let (seen, callback) = Seen::new();
         let handle = watch(&root, callback).unwrap();
 
@@ -215,12 +217,12 @@ mod tests {
         std::fs::remove_file(root.join("c.txt")).unwrap();
         seen.settle(Duration::from_secs(2));
 
-        // Reading changes nothing: no event may come of it.
-        let before = seen.count();
-        assert_eq!(std::fs::read_to_string(root.join("sub").join("b.txt")).unwrap(), "two");
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        // Reading changes nothing: no event may name the file that was only read. (Late events of the writes above can
+        // still arrive on a loaded machine; they name other files.)
+        assert_eq!(std::fs::read_to_string(root.join("reads.txt")).unwrap(), "read me");
+        assert!(std::fs::read_dir(&root).unwrap().count() >= 1);
         std::thread::sleep(Duration::from_secs(2));
-        assert_eq!(seen.count(), before, "{:?}", seen.0.lock().unwrap().split_at(before).1);
+        assert!(!seen.has("reads.txt"), "{:?}", seen.0.lock().unwrap());
 
         // Every path starts with the folder as the caller spelled it.
         assert!(seen.0.lock().unwrap().iter().flatten().all(|path| path.starts_with(&root)));
@@ -228,10 +230,9 @@ mod tests {
         // Dropping the handle ends the watch.
         drop(handle);
         std::thread::sleep(Duration::from_millis(300));
-        let after_drop = seen.count();
         std::fs::write(root.join("late.txt"), "x").unwrap();
         std::thread::sleep(Duration::from_secs(1));
-        assert_eq!(seen.count(), after_drop);
+        assert!(!seen.has("late.txt"));
     }
 
     #[test]

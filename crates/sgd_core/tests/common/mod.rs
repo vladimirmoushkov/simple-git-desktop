@@ -76,7 +76,11 @@ pub fn git_executable() -> PathBuf {
 /// A Core instance for the test's Git (C#: `TestEnvironment.CoreAsync`). Each call gives a new instance with its own
 /// caches and helpers, like `new GitRepository(..)`.
 pub fn git() -> Git {
-    Git::with_executable(environment().git.clone())
+    let git = Git::with_executable(environment().git.clone());
+    // Where this Git reads its configuration is known before the first read, so the in-process routes are allowed at
+    // once on every system (C#: `ConfirmLocationsAsync`).
+    git.locations().confirmed();
+    git
 }
 
 /// A temporary folder for one test, deleted when dropped (C#: `Sandbox`).

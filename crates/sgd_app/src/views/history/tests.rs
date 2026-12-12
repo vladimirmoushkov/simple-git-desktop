@@ -215,8 +215,8 @@ fn the_context_menu_counts_the_selection_and_leaves_out_what_does_not_apply(cx: 
     right_click(&mut view, "commit:1");
     assert_eq!(selected_subjects(&mut view).len(), 3, "a right-click inside the selection keeps it");
     assert_eq!(menu_labels(&mut view), ["Copy 3 commit IDs", "Copy 3 commit messages", "Squash 3 commits…"]);
-    // The first command is chosen with the keyboard: the menu closes and the clipboard has the IDs.
-    view.press("down enter");
+    // The first enabled item has the keyboard at once: Enter chooses it and the menu closes.
+    view.press("enter");
     assert!(menu_labels(&mut view).is_empty(), "choosing closes the menu");
 }
 
@@ -343,8 +343,8 @@ fn another_branchs_history_marks_its_commits_and_offers_the_cherry_pick(cx: &mut
     assert!(labels.contains(&"Copy 2 commit IDs".to_string()));
     assert!(!labels.iter().any(|label| label.starts_with("Undo") || label.starts_with("Squash")), "{labels:?}");
 
-    // Choosing the first entry (Down, Enter) closes the menu and opens the cherry-pick dialog.
-    view.press("down enter");
+    // Choosing the first entry (it is highlighted at once: Enter) closes the menu and opens the cherry-pick dialog.
+    view.press("enter");
     assert!(menu_labels(&mut view).is_empty());
     assert!(
         view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()),
@@ -393,4 +393,36 @@ fn every_control_of_history_has_a_name_and_the_rows_say_where_they_are(cx: &mut 
         rows.iter().find(|node| node.name().starts_with("Polish the wording, ")).expect("the newest commit's row");
     assert_eq!(row.selected, Some(true));
     assert_eq!(row.size, Some(8));
+}
+
+#[gpui::test]
+fn the_menu_highlights_its_first_item_and_keys_move_and_choose(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_menu_keys");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    let highlighted = |view: &mut ViewHarness| -> String {
+        let tree = A11yTree::of(&mut view.cx);
+        tree.expect(Role::Menu, "Commit actions").value.clone().unwrap_or_default()
+    };
+
+    // Opened: the first enabled item is highlighted, and the menu holds the focus.
+    right_click(&mut view, "commit:0");
+    assert_eq!(highlighted(&mut view), "Copy commit ID");
+    view.press("down");
+    assert_eq!(highlighted(&mut view), "Copy commit message");
+    view.press("end");
+    assert_eq!(highlighted(&mut view), "Undo commit…", "the tip can be undone");
+    view.press("up");
+    assert_eq!(highlighted(&mut view), "Show commit in terminal");
+    view.press("home");
+    assert_eq!(highlighted(&mut view), "Copy commit ID");
+    // A click outside closes it without choosing; focus returns, so the list keys work again.
+    view.click_at(900., 600.);
+    assert!(menu_labels(&mut view).is_empty());
+    // A disabled item is skipped by the keys: on a row that is not the tip, Undo is disabled.
+    right_click(&mut view, "commit:2");
+    view.press("end");
+    assert_eq!(highlighted(&mut view), "Show commit in terminal");
+    view.press("escape");
+    assert!(menu_labels(&mut view).is_empty());
 }

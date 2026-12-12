@@ -25,6 +25,9 @@ use crate::kit::tip;
 use crate::palette::Palette;
 use crate::views::command;
 
+/// The menu's default least width, in pixels.
+pub const DEFAULT_MIN_WIDTH: f32 = 180.;
+
 actions!(sg_menu, [Next, Previous, First, Last, Pick, Close]);
 
 pub fn bind_keys(cx: &mut App) {
@@ -43,7 +46,10 @@ pub fn bind_keys(cx: &mut App) {
 /// What the owner asks a menu to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
+    /// A command; its icon is the command's own (`CommandSpec::icon`), when the menu can draw it.
     Command(&'static str),
+    /// A command with an icon of the item's own (an icon key such as `IconFetch`, see `menu_icon`).
+    WithIcon(&'static str, &'static str),
     Separator,
 }
 
@@ -85,6 +91,7 @@ struct Open {
 
 pub struct CommandMenu {
     name: SharedString,
+    min_width: f32,
     focus: FocusHandle,
     open: Option<Open>,
     return_focus: Option<FocusHandle>,
@@ -101,7 +108,12 @@ impl Focusable for CommandMenu {
 impl CommandMenu {
     /// `name` is the accessible name of the menu ("Commit actions").
     pub fn new(name: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        Self { name: name.into(), focus: cx.focus_handle(), open: None, return_focus: None }
+        Self { name: name.into(), min_width: DEFAULT_MIN_WIDTH, focus: cx.focus_handle(), open: None, return_focus: None }
+    }
+
+    /// The least width the menu has from now on (default 180 px; C#'s sync menu is about 300).
+    pub fn set_min_width(&mut self, width: f32) {
+        self.min_width = width;
     }
 
     pub fn is_open(&self) -> bool {
@@ -160,7 +172,11 @@ impl CommandMenu {
         let mut rows: Vec<Row> = Vec::new();
         for entry in entries {
             match *entry {
-                MenuEntry::Command(id) => {
+                MenuEntry::Command(id) | MenuEntry::WithIcon(id, _) => {
+                    let own_icon = match *entry {
+                        MenuEntry::WithIcon(_, icon) => Some(SharedString::from(icon)),
+                        _ => None,
+                    };
                     let command = command::command(id, cx);
                     if !command.visible {
                         continue;
@@ -171,8 +187,10 @@ impl CommandMenu {
                         description: command.description,
                         tooltip: command.tooltip,
                         gesture: command.gesture,
-                        icon: command::registry(cx)
-                            .and_then(|registry| registry.read(cx).get(id).and_then(|command| command.icon().cloned())),
+                        icon: own_icon.or_else(|| {
+                            command::registry(cx)
+                                .and_then(|registry| registry.read(cx).get(id).and_then(|command| command.icon().cloned()))
+                        }),
                         enabled: command.enabled,
                     });
                 }
@@ -192,7 +210,9 @@ impl CommandMenu {
         if self.open.is_none() {
             self.return_focus = window.focused(cx);
         }
-        self.open = Some(Open { position, anchor, rows, highlighted: None });
+        // As C#'s `MenuFlyout`: the first enabled item has the keyboard at once.
+        let highlighted = rows.iter().position(|row| matches!(row, Row::Item { enabled: true, .. }));
+        self.open = Some(Open { position, anchor, rows, highlighted });
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -376,7 +396,7 @@ impl Render for CommandMenu {
                     .on_action(cx.listener(Self::on_pick))
                     .on_action(cx.listener(Self::on_close))
                     .occlude()
-                    .min_w(px(180.))
+                    .min_w(px(self.min_width))
                     .py(px(4.))
                     .px(px(4.))
                     .rounded(px(8.))
@@ -416,6 +436,14 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         "IconTerminal" => MenuIcon::File("icons/square-terminal.svg"),
         "IconFolderOpen" => MenuIcon::File("icons/folder-open.svg"),
         "IconUndo" => MenuIcon::File("icons/undo-2.svg"),
+        "IconFetch" => MenuIcon::Path(
+            "M3 12 a9 9 0 0 1 9 -9 a9.75 9.75 0 0 1 6.74 2.74 L21 8 M21 3 v5 h-5 M21 12 a9 9 0 0 1 -9 9 a9.75 9.75 0 0 1 -6.74 -2.74 L3 16 M8 16 H3 v5",
+        ),
+        "IconPull" => MenuIcon::Path("M12 17 V3 M6 11 l6 6 l6 -6 M19 21 H5"),
+        "IconPush" => MenuIcon::Path("M18 9 l-6 -6 l-6 6 M12 3 v14 M5 21 h14"),
+        "IconPublish" => MenuIcon::Path(
+            "M12 13 v8 M5 16.75 A7 7 0 1 1 15.71 9 h1.79 a4.5 4.5 0 0 1 1.5 8.742 M9 16 l3 -3 l3 3",
+        ),
         "IconSquash" => MenuIcon::Path(crate::comparison::icons::SQUASH),
         "IconCommit" => MenuIcon::Path(crate::comparison::icons::COMMIT),
         "IconOpenExternal" => MenuIcon::Path(

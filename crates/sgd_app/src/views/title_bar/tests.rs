@@ -550,6 +550,7 @@ fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &
     let tree = tree(&mut view);
     tree.expect(Role::Dialog, "New branch");
     view.press("escape");
+    view.settle();
     view.click("chip:worktree");
     assert_eq!(flyout(&mut view), Some(FlyoutKind::Worktree));
     view.click("selector:worktree:footer:0");
@@ -607,7 +608,9 @@ fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut Test
         view.wait_until(|_, _| {
             run(&header.main, &["worktree", "list", "--porcelain"]).contains("locked On a removable drive")
         }),
-        "Git does not report the worktree locked with the reason"
+        "Git does not report the worktree locked with the reason: {}\n{}",
+        run(&header.main, &["worktree", "list", "--porcelain"]),
+        self::tree(&mut view).outline()
     );
     view.settle();
     // Unlock from the same row: now the row offers Unlock first.
@@ -693,7 +696,8 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
         view.wait_until(|workspace, cx| {
             workspace.shell().read(cx).operations().read(cx).notice().is_some_and(|notice| notice == "Fetch completed")
         }),
-        "Fetch did not run"
+        "Fetch did not run: {:?}",
+        view.read(|workspace, cx| workspace.shell().read(cx).operations().read(cx).notice().map(|n| n.to_string()))
     );
     // A click outside closes it.
     view.click("sync:menu-button");

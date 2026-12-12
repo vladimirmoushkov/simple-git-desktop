@@ -93,6 +93,16 @@ enum FlyoutView {
 }
 
 impl FlyoutView {
+    /// The keyboard is in the flyout (its filter field).
+    fn holds_focus(&self, window: &Window, cx: &App) -> bool {
+        use gpui::Focusable as _;
+        match self {
+            FlyoutView::Repository(view) => view.focus_handle(cx).contains_focused(window, cx),
+            FlyoutView::Worktree(view) => view.focus_handle(cx).contains_focused(window, cx),
+            FlyoutView::Branch(view) => view.focus_handle(cx).contains_focused(window, cx),
+        }
+    }
+
     fn any_view(&self) -> AnyView {
         match self {
             FlyoutView::Repository(view) => view.clone().into(),
@@ -339,7 +349,10 @@ impl TitleBar {
             FlyoutKind::Worktree => title.worktree_selector().clone().update(cx, |selector, cx| selector.closed(cx)),
             FlyoutKind::Branch => title.branch_selector().clone().update(cx, |selector, cx| selector.closed(cx)),
         }
-        window.focus(&self.return_focus, cx);
+        // Focus goes back to the window unless something took it meanwhile (the dialog an action opened).
+        if flyout.view.holds_focus(window, cx) {
+            window.focus(&self.return_focus, cx);
+        }
         cx.notify();
     }
 

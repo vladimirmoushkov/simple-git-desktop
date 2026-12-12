@@ -5,7 +5,9 @@ closes it. `docs/RUST.md` has the porting rules.
 
 | Gap | Where | Owner area |
 | --- | --- | --- |
-| Access keys (Alt+underlined letter on dialog buttons and labels) are not ported. | `crates/sgd_app/src/dialogs`, `controls` | keyboard and focus (E) |
+| Access keys of field labels (`Label.field` with a `Target`: Alt+letter focuses the field) are not ported; buttons and check boxes have theirs. | `crates/sgd_app/src/dialogs`, `controls/field.rs` | keyboard and focus |
+| F6 does not reach the title bar until its chips take focus (`TitleBar::focus_target` is missing; `Workspace::title_target` returns none). | `views/title_bar`, `workspace.rs` | title bar (A) |
+| The no-Git panel of the welcome view is covered by tests and the UI Automation dump but not rendered: this machine's Git discovery finds Git however the environment is changed. | `target/render.ps1` idea | review |
 | The file picker ignores a Path field's filters and start folder where GPUI's own picker is used. | `crates/sgd_app/src/platform` (`GpuiFilePicker`) | platform |
 | The message dialog's details are not selectable text (GPUI has none); a Copy button stands in. | `dialogs/standard_views.rs` | accepted deviation, unless selectable text arrives |
 | No test presses Primary+Enter in the commit editor (needs a real checkout in a view test). | `dialogs/commit_editor_view.rs` | view tests (M6) |

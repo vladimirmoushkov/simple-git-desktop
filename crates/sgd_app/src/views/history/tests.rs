@@ -486,3 +486,24 @@ fn down_from_the_search_box_enters_the_list_and_the_selected_commit_is_the_activ
     view.press("down");
     assert_ne!(selected_subjects(&mut view), before, "the next Down moves the selection");
 }
+
+// C#: the commit menu's items have access keys too ("_Undo commit…"): the letter chooses the item.
+#[gpui::test]
+fn the_commit_menu_chooses_an_item_by_its_access_key(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_menu_access");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    right_click(&mut view, "commit:0");
+    let tree = A11yTree::of(&mut view.cx);
+    let help = tree.expect(Role::MenuItem, "Undo commit…").description.clone().unwrap_or_default();
+    assert!(help.ends_with("(Alt+U)"), "{help}");
+    // The commands without a key are not chosen by a letter (Copy commit ID has none): nothing happens on "c".
+    view.press("c");
+    assert!(!menu_labels(&mut view).is_empty());
+    view.press("u");
+    assert!(menu_labels(&mut view).is_empty(), "U chose Undo commit… and closed the menu");
+    assert!(
+        view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()),
+        "Undo asks for confirmation"
+    );
+}

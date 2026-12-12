@@ -562,6 +562,20 @@ fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &
     self::tree(&mut view).expect(Role::Dialog, "New worktree");
 }
 
+// C#: a footer command's `AccessText` ("C_lone…"): its help text names the key and Alt plus the letter presses it
+// while the flyout is open.
+#[gpui::test]
+fn a_footer_command_has_an_access_key_that_presses_it(cx: &mut TestAppContext) {
+    let header = Header::new("footer_access");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "r", FlyoutKind::Repository);
+    let help = tree(&mut view).expect(Role::Button, "Clone…").description.clone().unwrap_or_default();
+    assert!(help.ends_with("(Alt+L)"), "{help}");
+    view.press("alt-l");
+    assert_eq!(flyout(&mut view), None, "the flyout closes for the dialog");
+    assert_eq!(tree(&mut view).all(Role::Dialog).len(), 1, "Clone opened its dialog");
+}
+
 // ------------------------------------------------------------------------------------------------ writes
 
 #[gpui::test]
@@ -713,6 +727,33 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
     assert!(menu_open(&mut view));
     view.click_at(700., 22.);
     assert!(!menu_open(&mut view));
+}
+
+// C#: the menu items carry the registry's access text ("_Fetch"): the letter is underlined, the help text says
+// "(Alt+F)", and typing the letter while the menu is open chooses the item.
+#[gpui::test]
+fn the_sync_menu_names_its_access_keys_and_typing_a_letter_chooses_the_item(cx: &mut TestAppContext) {
+    let header = Header::new("sync_menu_access");
+    let mut view = header.open(cx, &header.main);
+    view.click("sync:menu-button");
+    assert!(menu_open(&mut view));
+    let tree = tree(&mut view);
+    for (item, key) in [("Fetch", "Alt+F"), ("Pull", "Alt+P"), ("Push", "Alt+U"), ("Rewrite remote branch…", "Alt+R")]
+    {
+        let help = tree.expect(Role::MenuItem, item).description.clone().unwrap_or_default();
+        assert!(help.ends_with(&format!("({key})")), "{item}: {help}");
+    }
+    // A letter that is no item's key does nothing; F runs Fetch and closes the menu.
+    view.press("x");
+    assert!(menu_open(&mut view));
+    view.press("f");
+    assert!(!menu_open(&mut view), "the letter chose Fetch");
+    assert!(
+        view.wait_until(|workspace, cx| {
+            workspace.shell().read(cx).operations().read(cx).notice().is_some_and(|notice| notice == "Fetch completed")
+        }),
+        "Fetch did not run"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ the commits card

@@ -26,6 +26,7 @@ use sgd_workspace::shell::TitleBarViewModel;
 
 use super::icons::icon_path;
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
+use crate::controls::access_keys::{self, AccessKeys, Marked};
 use crate::kit::{self, icon, middle_text, probe, tag, tip};
 use crate::palette::Palette;
 use crate::text_input::{TextInput, TextInputEvent, field_frame};
@@ -451,10 +452,32 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
                     .and_then(|key| icon_path(&key))
                     .unwrap_or("icons/plus.svg");
                 let id: SharedString = id.clone();
-                let a11y = registry
+                // C#: the footer's `AccessText` ("_Add existing…"): Alt plus the letter presses it while the flyout is
+                // open; the letter shows underlined while Alt is held.
+                let marked = registry
+                    .as_ref()
+                    .filter(|registry| registry.read(cx).get(&id).is_some())
+                    .map(|registry| Marked::parse(&registry.read(cx).access_text(&id)))
+                    .filter(|marked| marked.key().is_some());
+                if let (Some(key), true) = (marked.as_ref().and_then(Marked::key), enabled) {
+                    let command_id = id.clone();
+                    AccessKeys::register(
+                        cx,
+                        key,
+                        Some(&self.focus),
+                        std::rc::Rc::new(move |window, cx| {
+                            command::execute(&command_id, window, cx);
+                        }),
+                    );
+                }
+                let mut a11y = registry
                     .as_ref()
                     .and_then(|registry| registry.read(cx).get(&id).map(|c| A11y::command(c, None)))
                     .unwrap_or_else(|| A11y::button(label.clone()));
+                if let Some(marked) = &marked {
+                    let help = access_keys::help_with(Some(&view.description), marked);
+                    a11y = a11y.help(help.unwrap_or_else(|| view.description.clone()));
+                }
                 div()
                     .id(("selector-footer", n))
                     .a11y(a11y)
@@ -470,7 +493,10 @@ impl<T: FlyoutRow> Render for SelectorPanel<T> {
                     .tooltip(tip(view.tooltip.clone()))
                     .child(probe(format!("selector:{}:footer:{n}", self.kind)))
                     .child(icon(path, 15., if enabled { palette.text_muted } else { palette.text_disabled }))
-                    .child(label)
+                    .child(match &marked {
+                        Some(marked) => marked.element(access_keys::shown(window)),
+                        None => label.into_any_element(),
+                    })
                     .on_click(move |_, window, cx| {
                         if enabled {
                             command::execute(&id, window, cx);

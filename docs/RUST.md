@@ -265,6 +265,10 @@ holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` gua
   underlined while Alt is held, the help text ends "(Alt+A)" (UI Automation has no accelerator key here). Windows and
   Linux only. Field labels (`Label.field` targets) are not ported (`docs/RUST-GAPS.md`). Underscores in text that
   comes from the user must go through `Button::new`, which never parses.
+  **Menus and flyout footers:** a `CommandMenu` item takes the registry's `access_text` for its command ("_Fetch"): the
+  letter is drawn underlined while the menu is open, the help text ends "(Alt+F)" and typing the letter (no modifier)
+  chooses the item (`CommandMenu::on_key_down`, which stops the key). A selector flyout's footer commands register their
+  keys with `AccessKeys` like buttons (Alt+letter, underline while Alt is held).
 - `SGD_STATUS_DEMO=busy|busy-plain|busy-long|error|error-long|notice|notice-two|notice-long` puts the status row into a
   state 1.5 s after the window opens, for `tools/gpui/capture.cs` (`views/status_bar/demo.rs`).
 

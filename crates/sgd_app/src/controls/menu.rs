@@ -9,6 +9,9 @@
 //! - **Opening.** `open_at` puts the top-left corner at a point (a right-click), `open_below` hangs it under a button
 //!   (`Placement="BottomEdgeAlignedRight"`). The menu takes the keyboard (Up and Down, Home and End, Enter or Space
 //!   chooses, Esc closes) and gives focus back to what had it when it closes; a click outside closes it.
+//! - **Access keys** (C#: `CommandBinder` gives each `MenuItem` the registry's `AccessText`, "_Fetch"): an item whose
+//!   command has an access key draws that letter underlined, says "(Alt+F)" in its help text and is chosen by typing
+//!   the letter while the menu is open. Not on macOS, where Avalonia has none either (`access_keys::enabled_here`).
 //! - **Accessibility.** A menu named `name` with one menu item per command, each with its help text, shortcut and
 //!   disabled state; the highlighted item is its active value, as the drop-down does.
 //!
@@ -18,11 +21,12 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, actions, anchored, deferred, div, point, prelude::*, px,
+    KeyDownEvent, ParentElement as _, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, actions, anchored, deferred, div, point, prelude::*, px,
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
+use super::access_keys::{self, Marked};
 use crate::kit::tip;
 use crate::palette::Palette;
 use crate::views::command;
@@ -97,6 +101,8 @@ enum Row {
         checked: Option<bool>,
         /// Its own action; a command's row has none.
         run: Option<MenuRun>,
+        /// The label with its access key marked, when the command has one.
+        access: Option<Rc<Marked>>,
     },
     Separator,
 }
@@ -242,6 +248,7 @@ impl CommandMenu {
                     detail: item.detail.clone(),
                     checked: item.checked,
                     run: Some(item.run.clone()),
+                    access: None,
                 }),
                 MenuChoice::Command(id) | MenuChoice::WithIcon(id, _) => {
                     let id = *id;
@@ -253,6 +260,10 @@ impl CommandMenu {
                     if !command.visible {
                         continue;
                     }
+                    let access = command::registry(cx)
+                        .filter(|registry| registry.read(cx).get(id).is_some())
+                        .map(|registry| Rc::new(Marked::parse(&registry.read(cx).access_text(id))))
+                        .filter(|marked| marked.key().is_some() && access_keys::enabled_here());
                     rows.push(Row::Item {
                         id: command.id,
                         label: command.label,
@@ -268,6 +279,7 @@ impl CommandMenu {
                         detail: None,
                         checked: None,
                         run: None,
+                        access,
                     });
                 }
                 MenuChoice::Separator => {
@@ -390,6 +402,25 @@ impl CommandMenu {
     fn on_close(&mut self, _: &Close, window: &mut Window, cx: &mut Context<Self>) {
         self.close(window, cx);
     }
+
+    /// A letter chooses the enabled item whose access key it is (as Windows menus do); any other key is not ours.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        let mut letters = event.keystroke.key.chars();
+        let (Some(letter), None) = (letters.next(), letters.next()) else { return };
+        let letter = letter.to_uppercase().next().unwrap_or(letter);
+        let Some(open) = &self.open else { return };
+        let found = open.rows.iter().position(
+            |row| matches!(row, Row::Item { enabled: true, access: Some(access), .. } if access.key() == Some(letter)),
+        );
+        if let Some(index) = found {
+            cx.stop_propagation();
+            self.activate(index, window, cx);
+        }
+    }
 }
 
 impl Render for CommandMenu {
@@ -408,7 +439,7 @@ impl Render for CommandMenu {
         let gutter = open.rows.iter().any(|row| matches!(row, Row::Item { checked: Some(_), .. }));
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
-            Row::Item { label, description, tooltip, gesture, icon, enabled, detail, checked, .. } => {
+            Row::Item { label, description, tooltip, gesture, icon, enabled, detail, checked, access, .. } => {
                 let highlighted = open.highlighted == Some(index);
                 let enabled = *enabled;
                 let name: SharedString = match detail {
@@ -416,7 +447,13 @@ impl Render for CommandMenu {
                     None => label.clone(),
                 };
                 let role = if checked.is_some() { Role::MenuItemRadio } else { Role::MenuItem };
-                let mut a11y = A11y::new(role, name).help(description.clone());
+                let help = match access {
+                    Some(access) => {
+                        access_keys::help_with(Some(description), access).unwrap_or_else(|| description.clone())
+                    }
+                    None => description.clone(),
+                };
+                let mut a11y = A11y::new(role, name).help(help);
                 if let Some(checked) = checked {
                     a11y = a11y.toggled(*checked);
                 }
@@ -479,7 +516,10 @@ impl Render for CommandMenu {
                                     .min_w(px(0.))
                                     .flex()
                                     .flex_col()
-                                    .child(div().whitespace_nowrap().child(label.clone()))
+                                    .child(div().whitespace_nowrap().child(match access {
+                                        Some(access) => access.element(true),
+                                        None => label.clone().into_any_element(),
+                                    }))
                                     .children(detail.clone().map(|detail| {
                                         div()
                                             .max_w(px(360.))
@@ -513,6 +553,7 @@ impl Render for CommandMenu {
                     .on_action(cx.listener(Self::on_last))
                     .on_action(cx.listener(Self::on_pick))
                     .on_action(cx.listener(Self::on_close))
+                    .on_key_down(cx.listener(Self::on_key_down))
                     .occlude()
                     .min_w(px(self.min_width))
                     .py(px(4.))

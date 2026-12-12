@@ -35,6 +35,8 @@ pub(super) fn search_box(
     div().flex_none().mx(px(8.)).mt(px(8.)).mb(px(6.)).child(
         field_frame(input, Some(ic::SEARCH), window, cx)
             .id("history-search-box")
+            // C#: the text starts 32 px in (icon margin 8, 14 px icon, then the TextBox's own padding).
+            .gap(px(8.))
             .tooltip(tip(SEARCH_TIP))
             .children(clear)
             .mr(px(0.))

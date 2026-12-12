@@ -3,13 +3,14 @@
 //! `Views/HistoryView.axaml`, over `HistoryWorkflow`'s branch choice (the checked-out branch first). Above the search
 //! box. The ● mark and the muted rows of commits the checked-out branch already has belong to `commit_list.rs`.
 
-use gpui::{Context, Entity, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
+use gpui::{Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px};
 use sgd_workspace::workflow::HistoryBranch;
 
 use super::HistoryTab;
 use crate::controls::{DropItem, Dropdown};
 use crate::kit::{ic, tip};
 use crate::palette::Palette;
+use crate::views::title_bar::layout::text_width;
 
 const PICKER_TIP: &str = "Show another branch's history to cherry-pick its commits to the checked-out branch";
 
@@ -20,7 +21,7 @@ pub(super) fn branch_key(branch: &HistoryBranch) -> SharedString {
 
 impl HistoryTab {
     /// The branch row (margin 12, 8, 8, 0): "History of", the picker (230 px at most) and the note.
-    pub(super) fn branch_row(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn branch_row(&self, palette: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (items, selected, note) = {
             let history = self.history.read(cx);
             let items: Vec<DropItem> = history
@@ -35,15 +36,16 @@ impl HistoryTab {
             (items, history.shown_branch().map(branch_key), history.other_branch_note())
         };
         // A combo box is as wide as the chosen item (C#: auto width, `MaxWidth` 230): the icon, the name and the muted
-        // caption, with the box's padding and chevron. About 7 px a character of the 13 px name, 6 of the 12 px caption.
+        // caption, with the box's padding and chevron. The text is measured, not guessed, so the chip hugs its content
+        // and "not checked out here" keeps the room the chip does not need.
         let width = selected
             .as_ref()
             .and_then(|key| items.iter().find(|item| &item.key == key))
             .map(|item| {
-                let name = item.label.chars().count() as f32 * 7.;
-                let caption = item.detail.as_ref().map_or(0., |detail| 8. + detail.chars().count() as f32 * 6.2);
-                // Padding, icon, the gaps, the spacer, the chevron and the border.
-                (8. + 13. + 8. + name + caption + 8. + 8. + 12. + 10. + 2.).clamp(96., 230.)
+                let name = text_width(window, &item.label, 13., FontWeight::NORMAL);
+                let caption =
+                    item.detail.as_ref().map_or(0., |detail| text_width(window, detail, 12., FontWeight::NORMAL));
+                picker_width(name, caption)
             })
             .unwrap_or(120.);
         self.branch_picker.update(cx, |picker, cx| picker.sync(&items, selected.as_ref(), !items.is_empty(), cx));
@@ -72,9 +74,22 @@ impl HistoryTab {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(palette.text_muted)
+                    .relative()
+                    .child(crate::kit::probe("history:other-branch-note"))
                     .children((!note.is_empty()).then(|| crate::controls::a11y::text("other-branch-note", note))),
             )
     }
+}
+
+/// The widest the picker grows (C#: `MaxWidth`).
+const PICKER_MAX: f32 = 230.;
+
+/// The chip's width for a name and a caption `name` and `caption` px wide (0 for none): the box's padding 8 + 10 and
+/// border 2, the icon (13, pulled 2 px in) with its 8 px gap, the name, the caption's 8 px gap and the chevron's (the
+/// spacer that holds the chevron at the right counts as that gap when there is no caption), and the chevron, 12. Whole
+/// pixels rounded up, plus 2 so a fraction cannot trim the name.
+pub(super) fn picker_width(name: f32, caption: f32) -> f32 {
+    ((67. + name + caption).ceil() + 2.).clamp(96., PICKER_MAX)
 }
 
 /// The picker, at most 230 px wide, with its tooltip.
@@ -82,8 +97,26 @@ fn picker_frame(picker: &Entity<Dropdown>, width: f32, open: bool) -> impl IntoE
     div()
         .id("branch-picker")
         .w(px(width))
-        .max_w(px(230.))
+        .max_w(px(PICKER_MAX))
         .min_w(px(0.))
+        .relative()
+        .child(crate::kit::probe("history:branch-picker"))
         .when(!open, |d| d.tooltip(tip(PICKER_TIP)))
         .child(picker.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chip_hugs_its_content_and_stops_at_230() {
+        // "main" with "checked out here": the content and the chevron, not a fixed room.
+        let main = picker_width(33., 92.);
+        assert!((190.0..=196.0).contains(&main), "{main}");
+        // No caption needs less than a caption; a very long name stops at the C# `MaxWidth`.
+        assert!(picker_width(115., 0.) < picker_width(115., 92.));
+        assert_eq!(picker_width(400., 92.), 230.);
+        assert_eq!(picker_width(0., 0.), 96.);
+    }
 }

@@ -530,6 +530,8 @@ fn file_row(
             .text_size(px(10.5))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(palette.status_conflict)
+            .relative()
+            .child(kit::probe(format!("conflict-tag:{ix}")))
             .child("Conflict")
     });
     div()

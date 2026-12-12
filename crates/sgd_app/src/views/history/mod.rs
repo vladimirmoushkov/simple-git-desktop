@@ -291,7 +291,7 @@ impl Render for HistoryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
         // What updates a child entity first (the pickers, the filter), then what only reads.
-        let branch_row = self.branch_row(&palette, cx);
+        let branch_row = self.branch_row(&palette, window, cx);
         let header = self.commit_header(&palette, window, cx);
         let history_entity = self.history.clone();
         let history = history_entity.read(cx);

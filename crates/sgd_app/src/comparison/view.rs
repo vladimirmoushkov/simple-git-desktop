@@ -94,6 +94,8 @@ struct LineMarks {
     doc: usize,
     enabled: bool,
     picked: Vec<u64>,
+    /// `LineStaging::revision` of `picked`.
+    revision: Option<u64>,
     count: usize,
     target_hunk: Option<usize>,
     action: Option<LineAction>,
@@ -190,6 +192,8 @@ pub struct DiffView {
     marks: LineMarks,
     /// The row Space picks, drawn with a focus ring in the gutter while the diff has the keyboard.
     line_cursor: Option<usize>,
+    /// The keyboard put the line there (Space, Up, Down): only then is its ring drawn, as for every focus ring.
+    line_cursor_keyed: bool,
     /// Where Shift+click in the gutter picks from.
     line_anchor: Option<usize>,
     /// The changed row whose gutter the pointer is over (drawn with the hover tint).
@@ -243,6 +247,7 @@ impl DiffView {
             staging: None,
             marks: LineMarks::default(),
             line_cursor: None,
+            line_cursor_keyed: false,
             line_anchor: None,
             hover_line: None,
             hover_row: None,
@@ -266,7 +271,11 @@ impl DiffView {
         let marks = &mut self.marks;
         marks.doc = staging.shown().map_or(0, |shown| Arc::as_ptr(&shown.document) as usize);
         marks.enabled = staging.enabled();
-        marks.picked.clone_from(&staging.picked_words().to_vec());
+        if marks.revision != Some(staging.revision()) {
+            marks.revision = Some(staging.revision());
+            marks.picked.clear();
+            marks.picked.extend_from_slice(staging.picked_words());
+        }
         marks.count = staging.count();
         marks.target_hunk = staging.target_hunk();
         marks.action = staging.action().ok();
@@ -826,6 +835,7 @@ impl DiffView {
                     }
                 };
                 self.line_cursor = Some(row);
+                self.line_cursor_keyed = true;
                 self.line_anchor = Some(row);
                 let layout = self.layout;
                 if let Some(lines) = self.staging.clone() {
@@ -858,6 +868,7 @@ impl DiffView {
                     if key == "down" { self.next_pickable(from + 1, true) } else { self.next_pickable(from, false) };
                 if let Some(row) = next {
                     self.line_cursor = Some(row);
+                    self.line_cursor_keyed = true;
                     self.point_at(row, cx);
                     self.reveal_row(row, cx);
                     cx.notify();
@@ -944,6 +955,7 @@ impl DiffView {
             }
         }
         self.line_cursor = Some(row);
+        self.line_cursor_keyed = false;
         self.point_at(row, cx);
         cx.notify();
     }
@@ -1510,7 +1522,7 @@ impl DiffView {
                     window.paint_quad(fill(rel(code_left, top, 3.0, LINE_HEIGHT), palette.accent));
                 }
             }
-            if staging && focused && self.line_cursor == Some(index) {
+            if staging && focused && self.line_cursor_keyed && self.line_cursor == Some(index) {
                 window.paint_quad(quad(
                     rel(pane.x + 1.0, top + 1.0, gutter - 2.0, LINE_HEIGHT - 2.0),
                     px(2.0),

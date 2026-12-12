@@ -61,6 +61,8 @@ pub struct LineStaging {
     /// One bit per source row of the shown document (empty until a line is picked).
     picked: Vec<u64>,
     count: usize,
+    /// Changes whenever `picked` does, so a painter's copy is refreshed only then.
+    revision: u64,
     /// The selection when a gutter drag started: the drag sets its range on top of it.
     drag_base: Option<(Vec<u64>, usize)>,
     /// The hunk "Stage hunk" acts on: under the pointer, at the keyboard's line or where the menu was opened.
@@ -96,6 +98,7 @@ impl LineStaging {
             action: Err(String::new()),
             picked: Vec::new(),
             count: 0,
+            revision: 0,
             drag_base: None,
             target_hunk: None,
             bands: RefCell::default(),
@@ -141,6 +144,11 @@ impl LineStaging {
     /// The picked source rows as bits (64 per word), for a painter that keeps its own copy.
     pub fn picked_words(&self) -> &[u64] {
         &self.picked
+    }
+
+    /// Changes whenever the picked lines do.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether the source row `id` is picked (the painter's per-row test).
@@ -250,6 +258,7 @@ impl LineStaging {
             return;
         }
         self.announce(&doc, &changed, state);
+        self.revision += 1;
         self.after_pick(cx);
         cx.notify();
     }
@@ -270,6 +279,7 @@ impl LineStaging {
         self.count = count;
         let changed = self.apply(&doc, layout, rows, state);
         self.announce(&doc, &changed, state);
+        self.revision += 1;
         self.after_pick(cx);
         cx.notify();
     }
@@ -285,6 +295,7 @@ impl LineStaging {
         }
         self.picked.clear();
         self.count = 0;
+        self.revision += 1;
         self.drag_base = None;
         self.announcement = "No lines selected".into();
         cx.notify();
@@ -363,6 +374,7 @@ impl LineStaging {
                     this.action = Err(reason.clone());
                     this.picked.clear();
                     this.count = 0;
+                    this.revision += 1;
                     this.drag_base = None;
                     this.announcement = reason.clone().into();
                     cx.emit(LineStagingEvent::Blocked(reason));
@@ -386,6 +398,7 @@ impl LineStaging {
         }
         let old = std::mem::replace(&mut self.shown, shown);
         let (old_picked, old_count) = (std::mem::take(&mut self.picked), std::mem::take(&mut self.count));
+        self.revision += 1;
         self.drag_base = None;
         self.target_hunk = None;
         self.bands = RefCell::default();

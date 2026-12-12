@@ -597,6 +597,9 @@ impl ComparisonPane {
             .filter(|shown| Some(&shown.request) == request.as_ref() || request.is_none())
             .map(|shown| shown.document.clone());
         let counted = document.as_ref().filter(|doc| doc.status() != Status::TooLarge);
+        // While lines are picked in a narrow comparison the bar needs the room: the folder and the counts step aside
+        // (the list row and the name's tooltip still have the folder).
+        let narrow = line_bar::is_narrow(self.lines.as_ref(), &self.diff.read(cx).probe(), cx);
         // A conflicted file names its unmerged state ("Conflict · both modified") whatever the comparison shows.
         let state =
             workflow.conflict().map(|conflict| conflict.label()).or_else(|| counted.and_then(|doc| doc.state_label()));
@@ -632,17 +635,19 @@ impl ComparisonPane {
                         .tooltip(tip(full))
                         .child(a11y::text("file-name-text", title)),
                 )
-                .child(
-                    div()
-                        .min_w(px(40.0))
-                        .truncate()
-                        .ml(px(8.0))
-                        .text_size(px(13.0))
-                        .text_color(palette.text_muted)
-                        .child(a11y::text("file-directory", directory.to_string())),
-                );
+                .when(!narrow, |left| {
+                    left.child(
+                        div()
+                            .min_w(px(40.0))
+                            .truncate()
+                            .ml(px(8.0))
+                            .text_size(px(13.0))
+                            .text_color(palette.text_muted)
+                            .child(a11y::text("file-directory", directory.to_string())),
+                    )
+                });
             // "+10 −2" with a true minus sign; a side with nothing is omitted.
-            if let Some(doc) = counted {
+            if let Some(doc) = counted.filter(|_| !narrow) {
                 if doc.additions > 0 {
                     left = left.child(
                         div()
@@ -873,7 +878,7 @@ impl ComparisonPane {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .children(self.lines.as_ref().and_then(|lines| line_bar::bar(lines, &palette, cx)))
+                    .children(self.lines.as_ref().and_then(|lines| line_bar::bar(lines, narrow, &palette, cx)))
                     .child(toolbar),
             )
     }

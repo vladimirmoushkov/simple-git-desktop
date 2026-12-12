@@ -7,14 +7,27 @@ use gpui::{AnyElement, App, Entity, IntoElement, ParentElement as _, Styled as _
 use sgd_workspace::commands::changes_commands;
 use sgd_workspace::workflow::{LineAction, LineStaging};
 
-use crate::controls::a11y::{self, A11y, AccessibleExt as _};
+use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::menu::MenuChoice;
 use crate::kit::ic;
 use crate::palette::Palette;
 use crate::views::command::{self, BindCommand as _};
 
-/// The bar, or None while no line is picked.
-pub(super) fn bar(lines: &Entity<LineStaging>, palette: &Palette, cx: &App) -> Option<AnyElement> {
+/// Below this width the comparison's header shows the bar's short form and drops the folder and the counts.
+const NARROW: f32 = 760.0;
+
+/// Lines are picked and the comparison (as last drawn) is narrow.
+pub(super) fn is_narrow(lines: Option<&Entity<LineStaging>>, diff: &super::ViewProbe, cx: &App) -> bool {
+    let picking = lines.is_some_and(|lines| {
+        let staging = lines.read(cx);
+        staging.count() > 0 && staging.enabled()
+    });
+    picking && diff.bounds.is_some_and(|bounds| f32::from(bounds.size.width) < NARROW)
+}
+
+/// The bar, or None while no line is picked. `narrow`: "4 lines" instead of "4 lines selected" (a screen reader still
+/// hears the whole).
+pub(super) fn bar(lines: &Entity<LineStaging>, narrow: bool, palette: &Palette, cx: &App) -> Option<AnyElement> {
     let staging = lines.read(cx);
     if staging.count() == 0 || !staging.enabled() {
         return None;
@@ -42,10 +55,16 @@ pub(super) fn bar(lines: &Entity<LineStaging>, palette: &Palette, cx: &App) -> O
             .pl(px(8.0))
             .child(
                 div()
+                    .id("lines-selected")
+                    .a11y(A11y::text(staging.summary()))
                     .mr(px(4.0))
                     .text_size(px(12.0))
                     .text_color(palette.text_muted)
-                    .child(a11y::text("lines-selected", staging.summary())),
+                    .child(if narrow {
+                        staging.summary().trim_end_matches(" selected").to_string()
+                    } else {
+                        staging.summary()
+                    }),
             )
             .child(
                 div()

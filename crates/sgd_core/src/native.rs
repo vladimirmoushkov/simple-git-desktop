@@ -10,8 +10,8 @@ use crate::process::full_path;
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How a read is performed (C#: `ReadRoute`).

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Stage and unstage single lines.** In the comparison of a changed file, click a changed line's numbers to select it for staging; drag along the numbers to select several, or Shift+click to select up to a line. The header then shows how many lines are selected with **Stage** and **Clear**, and Stage puts exactly those lines in the index, as `git add -p` would; the rest stays unstaged. In a staged file the same selection **unstages** lines. Pointing at a hunk shows **Stage hunk** at its top right. From the keyboard: Space selects the line (Up and Down move between changed lines), Enter stages, Esc clears; the comparison's context menu has the same commands. Line endings, tabs, a missing final newline and the file's encoding are kept exactly. New files, deleted files and renamed files work too; binary files, submodules, links, conflicts and files Git filters (LFS) are staged whole, and the commands say why.
+
 ### Changed
 
 - **Licence: GNU General Public License, version 3 or later** (GPL-3.0-or-later), the licence of the Zed components the next version is built on. Versions 0.34.3 and earlier stay available under the Apache License 2.0.

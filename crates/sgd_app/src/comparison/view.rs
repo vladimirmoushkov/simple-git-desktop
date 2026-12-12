@@ -2189,6 +2189,10 @@ impl Element for DiffElement {
     ) {
         if let Some(hitbox) = hitbox {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
+            // Over the gutter of a line that can be picked for staging: the hand (the later style wins).
+            if self.view.read(cx).hover_line.is_some() {
+                window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+            }
         }
         self.view.update(cx, |view, cx| view.paint(bounds, window, cx));
     }

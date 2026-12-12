@@ -193,7 +193,7 @@ impl Render for RepositorySettingsView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w(px(0.)).child(self.identity.clone()))
                     .child(
-                        Button::new("repo-edit-identities", "Edit identities…")
+                        Button::marked("repo-edit-identities", "E_dit identities…")
                             .focus(&self.edit_identities)
                             .tooltip("Add, edit or remove commit identity profiles")
                             .on_press(move |_, cx| {
@@ -273,14 +273,14 @@ impl Render for RepositorySettingsView {
             .gap(px(6.))
             .mb(px(2.))
             .child(
-                Button::new("repo-check", "Check connection")
+                Button::marked("repo-check", "Chec_k connection")
                     .focus(&self.check)
                     .enabled(can_check)
                     .tooltip("Run git ls-remote with the saved URL and authentication")
                     .on_press(move |_, cx| check_dialog.update(cx, |dialog, cx| dialog.check_connection(cx))),
             )
             .children(show_github.then(|| {
-                Button::new("repo-github-accounts", "GitHub accounts…")
+                Button::marked("repo-github-accounts", "_GitHub accounts…")
                     .focus(&self.accounts)
                     .enabled(can_edit)
                     .tooltip("Sign in to or forget GitHub accounts in Git Credential Manager")

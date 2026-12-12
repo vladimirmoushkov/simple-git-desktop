@@ -1,9 +1,9 @@
 //! Port of the report parts of `DiagnosticsTests` (tests/SimpleGit.Workspace.Tests/DiagnosticsTests.cs): the text,
 //! what it hides and the edition. The Settings-group tests are in `settings_dialog_tests.rs`.
 //!
-//! Not ported here: `Without_a_repository_the_text_says_none_is_open` and `DiagnosticsGitTests` need
-//! `SettingsFeature.CollectDiagnosticsAsync`, which stays with the lead (see `diagnostics_report.rs`); the report's
-//! own "none open" line is covered by `unknown_facts_say_so_and_a_bare_repository_has_no_speed_up_lines`.
+//! `Without_a_repository_the_text_says_none_is_open` and `DiagnosticsGitTests` need the shell
+//! (`SettingsFeature::collect_diagnostics`): they are in `tests/settings_shell.rs`. The report's own "none open" line is
+//! also covered by `unknown_facts_say_so_and_a_bare_repository_has_no_speed_up_lines`.
 
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 

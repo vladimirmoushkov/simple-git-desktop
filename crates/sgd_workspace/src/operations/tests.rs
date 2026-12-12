@@ -268,6 +268,56 @@ fn a_notice_button_clears_the_notice_then_runs(cx: &mut TestAppContext) {
     assert_eq!(ran.get(), 1);
 }
 
+// C#: SpeedUpGitTests.Notice_buttons_go_with_their_notice_and_run_once.
+#[gpui::test]
+fn notice_buttons_go_with_their_notice_and_run_once(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let runs = Rc::new(std::cell::Cell::new(0));
+    let undo = || {
+        let counter = runs.clone();
+        NoticeAction::new("Undo", move |_, _| counter.set(counter.get() + 1))
+    };
+    let labels = |cx: &mut TestAppContext| {
+        read(&tracker, cx, |t| t.notice_actions().iter().map(|a| a.label.to_string()).collect::<Vec<_>>())
+    };
+    let run = |cx: &mut TestAppContext| {
+        let window = cx.add_empty_window();
+        window.update(|window, cx| tracker.update(cx, |t, cx| t.run_notice_action("Undo", window, cx)))
+    };
+
+    tracker.update(cx, |t, cx| t.show_notice(Some("Git speed-ups turned on for orchard".into()), vec![undo()], cx));
+    assert_eq!(labels(cx), ["Undo"]);
+
+    run(cx);
+    run(cx);
+    assert_eq!(runs.get(), 1);
+    assert_eq!(read(&tracker, cx, |t| t.notice().cloned()), None);
+    assert!(labels(cx).is_empty());
+
+    // A background read ends without a notice of its own: the notice and its button stay.
+    tracker.update(cx, |t, cx| t.show_notice(Some("Git speed-ups turned on for orchard".into()), vec![undo()], cx));
+    let refresh = start(&tracker, "Refreshing changes…", OperationOptions::BACKGROUND_READ, cx);
+    complete(&tracker, &refresh, None, cx);
+    assert_eq!(labels(cx), ["Undo"]);
+    // A write that ends with a notice replaces both.
+    let commit = start(&tracker, "Committing…", OperationOptions::WRITE, cx);
+    complete(&tracker, &commit, Some("Committed"), cx);
+    assert_eq!(read(&tracker, cx, |t| t.notice().map(|n| n.to_string())), Some("Committed".into()));
+    assert!(labels(cx).is_empty());
+
+    tracker.update(cx, |t, cx| t.show_notice(Some("Plain".into()), Vec::new(), cx));
+    assert!(labels(cx).is_empty());
+}
+
+// C#: the last line of the same test (`ShowNotice` with three actions throws `ArgumentException`).
+#[gpui::test]
+#[should_panic(expected = "at most two buttons")]
+fn a_notice_with_three_buttons_is_refused(cx: &mut TestAppContext) {
+    let tracker = new_tracker(cx);
+    let button = || NoticeAction::new("Undo", |_, _| {});
+    tracker.update(cx, |t, cx| t.show_notice(Some("Three".into()), vec![button(), button(), button()], cx));
+}
+
 #[test]
 fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first_line() {
     let worktree = OperationError::from_text(
@@ -303,4 +353,98 @@ fn the_headline_is_the_first_fatal_line_else_the_first_error_line_else_the_first
         .summary,
         "origin/main moved after your last fetch. Fetch and try again."
     );
+}
+
+// ---------------------------------------------------------------------------- GitOperationProgressTests
+
+mod git_operation_progress {
+    use super::*;
+    use crate::operations::GitOperationProgress;
+    use crate::settings::SignInWatch;
+    use crate::threading::ManualClock;
+    use sgd_core::Progress;
+
+    fn phase(phase: &str, percent: Option<i32>, can_cancel: bool, is_remote: bool) -> Progress {
+        Progress { percent, is_remote, ..Progress::phase(phase, can_cancel) }
+    }
+
+    fn settle(cx: &mut TestAppContext) {
+        cx.run_until_parked();
+    }
+
+    fn text(tracker: &Entity<OperationTracker>, handle: &OperationHandle, cx: &mut TestAppContext) -> String {
+        read(tracker, cx, |t| t.get(handle.id()).expect("running").text().to_string())
+    }
+
+    #[gpui::test]
+    fn a_transfer_shows_git_phases_then_finishing_without_cancel(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Fetching…", OperationOptions::WRITE, cx);
+        let progress = GitOperationProgress::new(clock.as_ref(), operation.clone(), "Fetching", true, true, None);
+        let state = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().state());
+        let percent = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().progress());
+        let can_cancel = |cx: &mut TestAppContext| read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel());
+
+        progress.report(phase(Progress::CONNECTING, None, true, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Fetching…"); // Connecting keeps the operation's text
+        progress.report(phase("remote: Counting objects", None, true, true)); // as Core reports it
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Fetching · Remote: counting objects");
+        progress.report(phase("Receiving objects", Some(45), true, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Fetching · Receiving objects");
+        assert_eq!(percent(cx), Some(0.45));
+        assert!(can_cancel(cx));
+
+        clock.advance(SignInWatch::DELAY); // data moves: no sign-in hint
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Fetching · Receiving objects");
+
+        progress.report(phase("Resolving deltas", Some(10), false, false));
+        settle(cx);
+        assert_eq!(state(cx), OperationState::Finishing);
+        assert!(!can_cancel(cx));
+        assert_eq!(text(&tracker, &operation, cx), "Finishing · Resolving deltas");
+        progress.report(phase(Progress::FINISHING, None, false, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), GitOperationProgress::FINISHING_TEXT);
+        assert_eq!(percent(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_local_write_keeps_its_text_and_adds_the_phase(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Switching to main…", OperationOptions::UNCANCELLABLE_WRITE, cx);
+        let progress =
+            GitOperationProgress::new(clock.as_ref(), operation.clone(), "Switching to main", false, false, None);
+
+        progress.report(phase(Progress::FINISHING, None, false, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Switching to main…");
+        assert_eq!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().state()), OperationState::Finishing);
+        progress.report(phase("Updating files", Some(30), false, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), "Switching to main · Updating files");
+        assert_eq!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().progress()), Some(0.30));
+        clock.advance(SignInWatch::DELAY);
+        settle(cx);
+        // No sign-in hint for local writes.
+        assert_eq!(text(&tracker, &operation, cx), "Switching to main · Updating files");
+    }
+
+    #[gpui::test]
+    fn waiting_for_another_write_is_said(cx: &mut TestAppContext) {
+        let clock = ManualClock::new();
+        let tracker = new_tracker(cx);
+        let operation = start(&tracker, "Fetching…", OperationOptions::WRITE, cx);
+        let progress = GitOperationProgress::new(clock.as_ref(), operation.clone(), "Fetching", true, false, None);
+
+        progress.report(phase(Progress::WAITING, None, true, false));
+        settle(cx);
+        assert_eq!(text(&tracker, &operation, cx), GitOperationProgress::WAITING_TEXT);
+        assert!(read(&tracker, cx, |t| t.get(operation.id()).unwrap().can_cancel()));
+    }
 }

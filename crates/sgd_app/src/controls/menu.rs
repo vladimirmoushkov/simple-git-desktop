@@ -27,6 +27,9 @@ use crate::kit::tip;
 use crate::palette::Palette;
 use crate::views::command;
 
+/// The menu's default least width, in pixels.
+pub const DEFAULT_MIN_WIDTH: f32 = 180.;
+
 actions!(sg_menu, [Next, Previous, First, Last, Pick, Close]);
 
 pub fn bind_keys(cx: &mut App) {
@@ -45,7 +48,10 @@ pub fn bind_keys(cx: &mut App) {
 /// What the owner asks a menu to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
+    /// A command; its icon is the command's own (`CommandSpec::icon`), when the menu can draw it.
     Command(&'static str),
+    /// A command with an icon of the item's own (an icon key such as `IconFetch`, see `menu_icon`).
+    WithIcon(&'static str, &'static str),
     Separator,
 }
 
@@ -69,6 +75,8 @@ pub struct MenuItemSpec {
 #[derive(Clone)]
 pub enum MenuChoice {
     Command(&'static str),
+    /// A command with an icon of the item's own.
+    WithIcon(&'static str, &'static str),
     Separator,
     Item(MenuItemSpec),
 }
@@ -82,6 +90,8 @@ enum Row {
         description: SharedString,
         tooltip: SharedString,
         gesture: Option<SharedString>,
+        /// The command's icon key (`IconCopy`), drawn when the menu knows it.
+        icon: Option<SharedString>,
         enabled: bool,
         detail: Option<SharedString>,
         checked: Option<bool>,
@@ -113,6 +123,7 @@ struct Open {
 
 pub struct CommandMenu {
     name: SharedString,
+    min_width: f32,
     focus: FocusHandle,
     open: Option<Open>,
     return_focus: Option<FocusHandle>,
@@ -129,7 +140,18 @@ impl Focusable for CommandMenu {
 impl CommandMenu {
     /// `name` is the accessible name of the menu ("Commit actions").
     pub fn new(name: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        Self { name: name.into(), focus: cx.focus_handle(), open: None, return_focus: None }
+        Self {
+            name: name.into(),
+            min_width: DEFAULT_MIN_WIDTH,
+            focus: cx.focus_handle(),
+            open: None,
+            return_focus: None,
+        }
+    }
+
+    /// The least width the menu has from now on (default 180 px; C#'s sync menu is about 300).
+    pub fn set_min_width(&mut self, width: f32) {
+        self.min_width = width;
     }
 
     pub fn is_open(&self) -> bool {
@@ -189,6 +211,7 @@ impl CommandMenu {
             .iter()
             .map(|entry| match *entry {
                 MenuEntry::Command(id) => MenuChoice::Command(id),
+                MenuEntry::WithIcon(id, icon) => MenuChoice::WithIcon(id, icon),
                 MenuEntry::Separator => MenuChoice::Separator,
             })
             .collect();
@@ -214,13 +237,18 @@ impl CommandMenu {
                     description: SharedString::default(),
                     tooltip: item.tooltip.clone(),
                     gesture: None,
+                    icon: None,
                     enabled: item.enabled,
                     detail: item.detail.clone(),
                     checked: item.checked,
                     run: Some(item.run.clone()),
                 }),
-                MenuChoice::Command(id) => {
+                MenuChoice::Command(id) | MenuChoice::WithIcon(id, _) => {
                     let id = *id;
+                    let own_icon = match entry {
+                        MenuChoice::WithIcon(_, icon) => Some(SharedString::from(*icon)),
+                        _ => None,
+                    };
                     let command = command::command(id, cx);
                     if !command.visible {
                         continue;
@@ -231,6 +259,11 @@ impl CommandMenu {
                         description: command.description,
                         tooltip: command.tooltip,
                         gesture: command.gesture,
+                        icon: own_icon.or_else(|| {
+                            command::registry(cx).and_then(|registry| {
+                                registry.read(cx).get(id).and_then(|command| command.icon().cloned())
+                            })
+                        }),
                         enabled: command.enabled,
                         detail: None,
                         checked: None,
@@ -253,7 +286,9 @@ impl CommandMenu {
         if self.open.is_none() {
             self.return_focus = window.focused(cx);
         }
-        self.open = Some(Open { position, anchor, rows, highlighted: None });
+        // As C#'s `MenuFlyout`: the first enabled item has the keyboard at once.
+        let highlighted = rows.iter().position(|row| matches!(row, Row::Item { enabled: true, .. }));
+        self.open = Some(Open { position, anchor, rows, highlighted });
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -361,7 +396,6 @@ impl Render for CommandMenu {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().size_0().into_any_element() };
         let palette = *Palette::get(cx);
-        let count = open.rows.iter().filter(|row| matches!(row, Row::Item { .. })).count();
         let spoken = open
             .highlighted
             .and_then(|index| open.rows.get(index))
@@ -370,12 +404,13 @@ impl Render for CommandMenu {
                 Row::Separator => SharedString::default(),
             })
             .unwrap_or_default();
+        let count = open.rows.iter().filter(|row| matches!(row, Row::Item { .. })).count();
         let mut item_index = 0;
         // A menu with radio items keeps the room of the check on every row, so the labels line up.
         let gutter = open.rows.iter().any(|row| matches!(row, Row::Item { checked: Some(_), .. }));
         let rows = open.rows.iter().enumerate().map(|(index, row)| match row {
             Row::Separator => div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(palette.line).into_any_element(),
-            Row::Item { label, description, tooltip, gesture, enabled, detail, checked, .. } => {
+            Row::Item { label, description, tooltip, gesture, icon, enabled, detail, checked, .. } => {
                 let position = item_index;
                 item_index += 1;
                 let highlighted = open.highlighted == Some(index);
@@ -432,16 +467,32 @@ impl Render for CommandMenu {
                             .flex_1()
                             .min_w(px(0.))
                             .flex()
-                            .flex_col()
-                            .child(div().whitespace_nowrap().child(label.clone()))
-                            .children(detail.clone().map(|detail| {
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(icon.is_some(), |d| {
+                                d.child(div().flex_none().size(px(15.)).children(
+                                    icon.as_deref().and_then(menu_icon).map(|glyph| {
+                                        glyph.draw(if enabled { palette.text_muted } else { palette.text_disabled })
+                                    }),
+                                ))
+                            })
+                            .child(
                                 div()
-                                    .max_w(px(360.))
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child(detail)
-                            })),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().whitespace_nowrap().child(label.clone()))
+                                    .children(detail.clone().map(|detail| {
+                                        div()
+                                            .max_w(px(360.))
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(palette.text_muted)
+                                            .child(detail)
+                                    })),
+                            ),
                     )
                     .children(gesture.clone().map(|gesture| {
                         div()
@@ -467,7 +518,7 @@ impl Render for CommandMenu {
                     .on_action(cx.listener(Self::on_pick))
                     .on_action(cx.listener(Self::on_close))
                     .occlude()
-                    .min_w(px(180.))
+                    .min_w(px(self.min_width))
                     .py(px(4.))
                     .px(px(4.))
                     .rounded(px(8.))
@@ -482,4 +533,47 @@ impl Render for CommandMenu {
         .with_priority(2)
         .into_any_element()
     }
+}
+
+/// An icon the menu draws: an embedded Lucide file, or path data (`Theme/Icons.axaml`) for those the app has no file
+/// of.
+enum MenuIcon {
+    File(&'static str),
+    Path(&'static str),
+}
+
+impl MenuIcon {
+    fn draw(&self, color: gpui::Hsla) -> gpui::AnyElement {
+        match self {
+            MenuIcon::File(path) => crate::kit::icon(path, 15., color).into_any_element(),
+            MenuIcon::Path(data) => crate::comparison::icons::icon(data, color, 15.).into_any_element(),
+        }
+    }
+}
+
+/// The command icon keys of the menus, as C#'s `CommandBinder` draws them in `MenuItem.Icon`.
+fn menu_icon(key: &str) -> Option<MenuIcon> {
+    Some(match key {
+        "IconCopy" => MenuIcon::File("icons/copy.svg"),
+        "IconTerminal" => MenuIcon::File("icons/square-terminal.svg"),
+        "IconFolderOpen" => MenuIcon::File("icons/folder-open.svg"),
+        "IconUndo" => MenuIcon::File("icons/undo-2.svg"),
+        "IconFetch" => MenuIcon::Path(
+            "M3 12 a9 9 0 0 1 9 -9 a9.75 9.75 0 0 1 6.74 2.74 L21 8 M21 3 v5 h-5 M21 12 a9 9 0 0 1 -9 9 a9.75 9.75 0 0 1 -6.74 -2.74 L3 16 M8 16 H3 v5",
+        ),
+        "IconPull" => MenuIcon::Path("M12 17 V3 M6 11 l6 6 l6 -6 M19 21 H5"),
+        "IconPush" => MenuIcon::Path("M18 9 l-6 -6 l-6 6 M12 3 v14 M5 21 h14"),
+        "IconPublish" => {
+            MenuIcon::Path("M12 13 v8 M5 16.75 A7 7 0 1 1 15.71 9 h1.79 a4.5 4.5 0 0 1 1.5 8.742 M9 16 l3 -3 l3 3")
+        }
+        "IconSquash" => MenuIcon::Path(crate::comparison::icons::SQUASH),
+        "IconCommit" => MenuIcon::Path(crate::comparison::icons::COMMIT),
+        "IconOpenExternal" => MenuIcon::Path(
+            "M15 3 h6 v6 M10 14 L21 3 M18 13 v6 a2 2 0 0 1 -2 2 H5 a2 2 0 0 1 -2 -2 V8 a2 2 0 0 1 2 -2 h6",
+        ),
+        "IconEdit" => MenuIcon::Path(
+            "M21.174 6.812 a1 1 0 0 0 -3.986 -3.987 L3.842 16.174 a2 2 0 0 0 -0.5 0.83 l-1.321 4.352 a0.5 0.5 0 0 0 0.623 0.622 l4.353 -1.32 a2 2 0 0 0 0.83 -0.497 Z M15 5 l4 4",
+        ),
+        _ => return None,
+    })
 }

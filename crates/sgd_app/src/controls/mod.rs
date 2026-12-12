@@ -4,6 +4,7 @@
 //! `TextBlock.hint`) from the generated `Palette`.
 
 pub mod a11y;
+pub mod access_keys;
 pub mod button;
 pub mod check_box;
 pub mod combo_text;

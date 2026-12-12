@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
+use super::access_keys::{self, AccessKeys, Marked};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
 
@@ -31,6 +32,7 @@ pub struct CheckBox {
     top_aligned: bool,
     help: Option<SharedString>,
     on_toggle: Option<ToggleHandler>,
+    marked: Option<Marked>,
 }
 
 impl CheckBox {
@@ -46,7 +48,16 @@ impl CheckBox {
             top_aligned: false,
             help: None,
             on_toggle: None,
+            marked: None,
         }
+    }
+
+    /// A check box whose label carries an access-key marker ("Check for _updates"): see `Button::marked`.
+    pub fn marked(id: impl Into<ElementId>, label: &str, checked: bool) -> Self {
+        let marked = Marked::parse(label);
+        let mut check_box = Self::new(id, marked.text.clone(), checked);
+        check_box.marked = Some(marked).filter(|marked| marked.key().is_some());
+        check_box
     }
 
     /// Other content than the plain label, beside the box (a name with a muted line under it); the box stays at the
@@ -95,10 +106,25 @@ impl RenderOnce for CheckBox {
         };
         let text_color = if enabled { palette.text } else { palette.text_disabled };
         let handler: Option<std::rc::Rc<ToggleHandler>> = self.on_toggle.map(std::rc::Rc::new);
+        let help = match &self.marked {
+            Some(marked) => access_keys::help_with(self.help.as_ref(), marked),
+            None => self.help.clone(),
+        };
+        if let (Some(marked), true, Some(handler)) = (&self.marked, enabled, &handler)
+            && let Some(key) = marked.key()
+        {
+            let handler = handler.clone();
+            AccessKeys::register(
+                cx,
+                key,
+                focus.as_ref(),
+                std::rc::Rc::new(move |window, cx| handler(!checked, window, cx)),
+            );
+        }
         let mut row = div()
             .id(self.id)
             .key_context("SgCheck")
-            .a11y(A11y::check_box(self.label.clone(), checked).help(self.help.unwrap_or_default()).disabled(!enabled))
+            .a11y(A11y::check_box(self.label.clone(), checked).help(help.unwrap_or_default()).disabled(!enabled))
             .relative()
             .flex()
             .flex_row()
@@ -153,7 +179,11 @@ impl RenderOnce for CheckBox {
         )
         .child(match self.content {
             Some(content) => div().flex_1().min_w(px(0.)).child(content).into_any_element(),
-            None => div().flex_1().min_w(px(0.)).child(self.label).into_any_element(),
+            None => match &self.marked {
+                Some(marked) => div().flex_1().min_w(px(0.)).child(marked.element(access_keys::shown(window))),
+                None => div().flex_1().min_w(px(0.)).child(self.label),
+            }
+            .into_any_element(),
         })
     }
 }

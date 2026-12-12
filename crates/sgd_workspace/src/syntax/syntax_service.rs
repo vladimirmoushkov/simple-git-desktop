@@ -277,14 +277,78 @@ fn colour_side(text: &str, lang: Lang) -> Option<SideColours> {
     if text.bytes().filter(|b| *b == b'\n').count() >= MAX_LINES {
         return None;
     }
+    let mut paint = vec![0u8; text.len()];
+    if lang.grammar().is_none() {
+        paint_lines(text, lang, &mut paint);
+        return Some(SideColours::from_paint(text, &paint));
+    }
     let mut parser = Parser::new();
     parser.set_language(&lang.language()).ok()?;
     let tree = parser.parse(text, None)?;
-    let mut paint = vec![0u8; text.len()];
     if !highlight::paint(lang, &tree, text.as_bytes(), &mut paint) {
         paint_by_kind(&tree, lang, &mut paint);
     }
     Some(SideColours::from_paint(text, &paint))
+}
+
+/// Words of a line as (start, end) byte offsets.
+fn words(line: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let rest = &line[at..];
+        let skipped = rest.len() - rest.trim_start().len();
+        let start = at + skipped;
+        if start >= line.len() {
+            return None;
+        }
+        let length = line[start..].find(char::is_whitespace).unwrap_or(line.len() - start);
+        at = start + length;
+        Some((start, at))
+    })
+}
+
+/// The languages without a grammar, coloured a line at a time: ignore files (comments and `!`), attribute files
+/// (comments, attribute names and values) and the rebase todo list (command, then the commit).
+fn paint_lines(text: &str, lang: Lang, paint: &mut [u8]) {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let body = line.trim_end_matches(['\n', '\r']);
+        let trimmed = body.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let begin = start + (body.len() - trimmed.len());
+        if trimmed.starts_with('#') {
+            paint[begin..start + body.len()].fill(Class::Comment as u8);
+            continue;
+        }
+        match lang {
+            Lang::Gitignore if trimmed.starts_with('!') => paint[begin] = Class::Keyword as u8,
+            Lang::Gitattributes => {
+                for (from, to) in words(trimmed).skip(1) {
+                    let word = &trimmed[from..to];
+                    let name_from = from + word.len() - word.trim_start_matches(['-', '!']).len();
+                    let name_to = from + word.find('=').unwrap_or(word.len());
+                    paint[begin + name_from..begin + name_to].fill(Class::Type as u8);
+                    if name_to < to {
+                        paint[begin + name_to + 1..begin + to].fill(Class::String as u8);
+                    }
+                }
+            }
+            Lang::GitRebase => {
+                let mut found = words(trimmed);
+                if let Some((from, to)) = found.next() {
+                    paint[begin + from..begin + to].fill(Class::Keyword as u8);
+                }
+                if let Some((from, to)) = found.next() {
+                    paint[begin + from..begin + to].fill(Class::Number as u8);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The fallback for a language without a highlight query: walks the tree once and paints each node by its kind.

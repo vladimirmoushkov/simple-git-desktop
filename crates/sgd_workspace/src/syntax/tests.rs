@@ -35,22 +35,24 @@ fn expect_not(path: &str, text: &str, token: &str, class: Class) {
 #[test]
 fn every_language_has_a_grammar_that_loads() {
     for lang in Lang::ALL {
+        let Some(language) = lang.grammar() else { continue };
         let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&lang.language()).unwrap_or_else(|error| panic!("{lang:?}: {error}"));
+        parser.set_language(&language).unwrap_or_else(|error| panic!("{lang:?}: {error}"));
     }
 }
 
 #[test]
 fn highlight_queries_compile() {
+    let mut failures = Vec::new();
     for lang in Lang::ALL {
-        if lang.query_source().is_some() {
-            let source = lang.query_source().unwrap();
-            if let Err(error) = tree_sitter::Query::new(&lang.language(), &source) {
-                panic!("{lang:?}: the highlight query does not compile: {error:?}");
-            }
+        let Some(source) = lang.query_source() else { continue };
+        if let Err(error) = tree_sitter::Query::new(&lang.language(), &source) {
+            failures.push(format!("{lang:?}: {error:?}"));
+        } else {
             assert!(highlight::has_query(*lang), "{lang:?}");
         }
     }
+    assert!(failures.is_empty(), "queries that do not compile:\n{}", failures.join("\n"));
 }
 
 #[test]
@@ -89,11 +91,26 @@ fn extensions_and_file_names_pick_the_grammar() {
         ("rules.mk", Lang::Make),
         ("app.ini", Lang::Ini),
         (".editorconfig", Lang::Ini),
+        ("Dockerfile", Lang::Dockerfile),
+        ("Dockerfile.dev", Lang::Dockerfile),
+        ("Main.kt", Lang::Kotlin),
+        ("schema.sql", Lang::Sql),
+        ("CMakeLists.txt", Lang::CMake),
+        ("a.cmake", Lang::CMake),
+        ("main.tf", Lang::Hcl),
+        (".gitignore", Lang::Gitignore),
+        (".gitattributes", Lang::Gitattributes),
+        ("COMMIT_EDITMSG", Lang::GitCommit),
+        ("git-rebase-todo", Lang::GitRebase),
+        ("a.patch", Lang::Diff),
+        ("a.cu", Lang::Cuda),
+        ("Jenkinsfile", Lang::Groovy),
+        (".env", Lang::Properties),
     ];
     for (path, lang) in cases {
         assert_eq!(language_for(path), Some(lang), "{path}");
     }
-    for path in ["notes.txt", "LICENSE", "image.png", "a.lock", "Makefile.bak", "Dockerfile", "Main.kt", "schema.sql"] {
+    for path in ["notes.txt", "LICENSE", "image.png", "a.lock", "Makefile.bak"] {
         assert_eq!(language_for(path), None, "{path}");
     }
 }
@@ -382,4 +399,148 @@ fn tabs_and_long_lines_are_handled() {
     assert!(found.iter().any(|(t, c)| t == "1" && *c == Number));
     assert!(found.iter().any(|(t, c)| t == "2" && *c == Number));
     assert!(!found.iter().any(|(_, c)| *c == Comment));
+}
+
+/// One short sample per further language: a few tokens with their classes (the kind rules colour the languages
+/// that have no query: Kotlin, HCL, Verilog, Crystal, Common Lisp, Nim, Julia, Svelte and others).
+#[test]
+fn the_other_languages_colour_their_samples() {
+    let samples: &[(&str, &str, &[(&str, Class)])] = &[
+        (
+            "a.sql",
+            "SELECT a, 1 FROM t WHERE b = 'x'; -- c",
+            &[("SELECT", Keyword), ("1", Number), ("'x'", Str), ("-- c", Comment)],
+        ),
+        (
+            "a.kt",
+            "fun main() { val s = \"x\"; println(1) } // c\nclass Box",
+            &[("fun", Keyword), ("\"x\"", Str), ("// c", Comment), ("Box", Type)],
+        ),
+        (
+            "a.lua",
+            "local function f(a)\n  return \"s\" .. 1 -- c\nend",
+            &[("local", Keyword), ("f", Function), ("\"s\"", Str), ("-- c", Comment)],
+        ),
+        (
+            "a.scala",
+            "object Main {\n  def f(a: Int): String = \"s\" // c\n}",
+            &[("object", Keyword), ("Main", Type), ("\"s\"", Str), ("// c", Comment)],
+        ),
+        (
+            "a.hs",
+            "module Main where\n-- c\nf :: Int -> String\nf x = \"s\"",
+            &[("module", Keyword), ("-- c", Comment), ("\"s\"", Str)],
+        ),
+        ("a.ex", "defmodule A do\n  # c\n  def f(x), do: \"s\"\nend", &[("defmodule", Keyword), ("# c", Comment)]),
+        ("a.erl", "-module(a).\n% c\nf(X) -> \"s\".", &[("% c", Comment), ("\"s\"", Str)]),
+        (
+            "a.dart",
+            "// c\nclass A {\n  int f(String s) { return 1; }\n}",
+            &[("class", Keyword), ("// c", Comment), ("A", Type)],
+        ),
+        (
+            "a.zig",
+            "const std = @import(\"std\");\n// c\npub fn main() void {}",
+            &[("const", Keyword), ("\"std\"", Str), ("// c", Comment), ("main", Function)],
+        ),
+        ("a.nix", "# c\n{ a = \"s\"; b = 1; }", &[("# c", Comment), ("\"s\"", Str), ("1", Number)]),
+        (
+            "a.tf",
+            "# c\nresource \"a\" \"b\" {\n  x = \"s\"\n  n = 1\n}",
+            &[("# c", Comment), ("\"s\"", Str), ("1", Number)],
+        ),
+        (
+            "a.proto",
+            "syntax = \"proto3\";\n// c\nmessage A { string s = 1; }",
+            &[("message", Keyword), ("\"proto3\"", Str), ("// c", Comment)],
+        ),
+        ("a.graphql", "# c\nquery Q { a(b: \"s\") { c } }", &[("query", Keyword), ("# c", Comment), ("\"s\"", Str)]),
+        ("a.vue", "<template><div class=\"a\">{{ x }}</div></template>", &[("div", Tag), ("\"a\"", Str)]),
+        ("CMakeLists.txt", "cmake_minimum_required(VERSION 3.0)\nset(X \"s\")", &[("set", Function), ("\"s\"", Str)]),
+        (
+            "a.groovy",
+            "// c\ndef f(a) { return \"s\" }\nclass A {}",
+            &[("def", Keyword), ("// c", Comment), ("\"s\"", Str)],
+        ),
+        ("a.fs", "// c\nlet f x = \"s\"\ntype A = { B: int }", &[("let", Keyword), ("// c", Comment), ("\"s\"", Str)]),
+        ("a.m", "@interface A : NSObject\n- (int)f;\n@end", &[("@interface", Keyword), ("A", Type)]),
+        ("a.ml", "(* c *)\nlet f x = \"s\"\ntype t = A | B", &[("let", Keyword), ("(* c *)", Comment), ("\"s\"", Str)]),
+        ("a.mli", "(* c *)\nval f : int -> string", &[("val", Keyword), ("(* c *)", Comment)]),
+        (
+            "a.jl",
+            "# c\nfunction f(x)\n    return \"s\" * 1\nend",
+            &[("function", Keyword), ("# c", Comment), ("\"s\"", Str)],
+        ),
+        ("a.clj", "; c\n(defn f [x] \"s\")", &[("; c", Comment), ("\"s\"", Str)]),
+        (
+            "a.elm",
+            "module A exposing (..)\n-- c\nf x = \"s\"",
+            &[("module", Keyword), ("-- c", Comment), ("\"s\"", Str)],
+        ),
+        (
+            "a.sol",
+            "// c\ncontract A { function f() public { uint x = 1; string s = \"s\"; } }",
+            &[("contract", Keyword), ("// c", Comment), ("\"s\"", Str)],
+        ),
+        ("a.v", "// c\nmodule a(input b);\nassign c = 1;\nendmodule", &[("module", Keyword), ("// c", Comment)]),
+        ("a.vhd", "-- c\nentity a is end a;", &[("entity", Keyword), ("-- c", Comment)]),
+        ("a.asm", "; c\nmov eax, 1\nmain:", &[("mov", Function), ("; c", Comment), ("1", Number)]),
+        ("a.diff", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new", &[("-old", Keyword), ("+new", Str)]),
+        ("a.r", "# c\nf <- function(x) { \"s\" }\nx <- 1", &[("function", Keyword), ("# c", Comment), ("\"s\"", Str)]),
+        ("Dockerfile", "FROM alpine:3 AS b\nRUN echo \"x\" # c", &[("FROM", Keyword), ("# c", Comment)]),
+        (
+            "a.hlsl",
+            "// c\nfloat4 main(float2 uv : TEXCOORD) { return 1.0; }",
+            &[("// c", Comment), ("float4", Type), ("1.0", Number)],
+        ),
+        ("a.glsl", "// c\nvoid main() { float x = 1.0; }", &[("// c", Comment), ("1.0", Number)]),
+        ("a.vb", "' c\nPublic Class A\n  Dim s = \"x\"\nEnd Class", &[("' c", Comment), ("\"x\"", Str)]),
+        ("a.pas", "program A;\n// c\nbegin\nend.", &[("// c", Comment)]),
+        ("a.typ", "// c\n= Title\n#let x = \"s\"", &[("// c", Comment), ("\"s\"", Str)]),
+        ("a.bat", "@echo off\nREM c\necho \"s\"", &[("REM c", Comment), ("echo", Function), ("\"s\"", Str)]),
+        ("a.cu", "// c\n__global__ void f(int a) { int x = 1; }", &[("__global__", Keyword)]),
+        ("a.d", "// c\nvoid main() { int x = 1; string s = \"x\"; }", &[("// c", Comment), ("\"x\"", Str)]),
+        ("a.cr", "# c\ndef f(x)\n  \"s\"\nend", &[("def", Keyword), ("# c", Comment), ("\"s\"", Str)]),
+        ("a.jq", "# c\n.a | map(.b) | \"s\"", &[("# c", Comment), ("\"s\"", Str)]),
+        ("a.kdl", "// c\nnode \"s\" 1 key=true", &[("// c", Comment), ("\"s\"", Str), ("true", Keyword)]),
+        ("a.lisp", "; c\n(defun f (x) \"s\")", &[("; c", Comment)]),
+        ("a.rkt", "#lang racket\n; c\n(define (f x) \"s\")", &[("; c", Comment), ("\"s\"", Str)]),
+        ("a.scm", "; c\n(define (f x) \"s\")", &[("; c", Comment), ("\"s\"", Str)]),
+        ("a.adb", "-- c\nprocedure A is\nbegin\n  null;\nend A;", &[("procedure", Keyword), ("-- c", Comment)]),
+        ("a.f90", "! c\nprogram a\n  integer :: x\n  x = 1\nend program a", &[("! c", Comment), ("1", Number)]),
+        (
+            "a.odin",
+            "// c\npackage main\nmain :: proc() { x := 1 }",
+            &[("package", Keyword), ("// c", Comment), ("1", Number)],
+        ),
+        ("a.properties", "# c\nkey=value", &[("# c", Comment), ("value", Str)]),
+        ("a.jsonnet", "// c\n{ a: \"s\", b: 1 }", &[("// c", Comment), ("\"s\"", Str), ("1", Number)]),
+        ("a.bzl", "# c\ndef f(x):\n    return \"s\"", &[("def", Keyword), ("# c", Comment), ("\"s\"", Str)]),
+        ("a.gleam", "// c\nfn f(x) { \"s\" }", &[("fn", Keyword), ("// c", Comment), ("\"s\"", Str)]),
+        ("a.nim", "# c\nproc f(x: int): string = \"s\"", &[("proc", Keyword), ("# c", Comment), ("\"s\"", Str)]),
+        ("a.bats", "# c\n@test \"a\" {\n  run echo \"s\"\n}", &[("@test", Keyword), ("# c", Comment), ("\"s\"", Str)]),
+        ("a.erb", "<% x = 1 %>\n<p><%= x %></p>", &[("<%=", Keyword)]),
+        ("a.el", "; c\n(defun f (x) \"s\")", &[("defun", Keyword), ("; c", Comment), ("\"s\"", Str)]),
+        ("COMMIT_EDITMSG", "feat: add x\n\n# c", &[("# c", Comment)]),
+        (".gitignore", "# c\n!keep\n*.log", &[("# c", Comment), ("!", Keyword)]),
+        (".gitattributes", "# c\n*.cs text eol=lf", &[("# c", Comment), ("text", Type), ("lf", Str)]),
+        ("git-rebase-todo", "pick abc1234 subject\n# c", &[("pick", Keyword), ("abc1234", Number), ("# c", Comment)]),
+    ];
+    for (path, source, wanted) in samples {
+        expect(path, &format!("{source}\n"), wanted);
+    }
+}
+
+/// Languages with a grammar whose sample is coloured too thinly to assert much: they must at least parse.
+#[test]
+fn thinly_coloured_languages_still_parse() {
+    for (path, source) in [
+        ("a.svelte", "<script>let a = 1;</script>\n<p class=\"a\">{a}</p>\n"),
+        ("a.cshtml", "@page\n<h1>@Model.Title</h1>\n"),
+        ("a.hbs", "{{! c }}\n<div class=\"a\">{{name}}</div>\n"),
+        ("a.rst", "Title\n=====\n\n.. note:: x\n"),
+        ("a.regex", "^a+(b|c)*\\d{2}$\n"),
+    ] {
+        assert!(colour_text_for_tests(path, source).is_some(), "{path}");
+    }
 }

@@ -7,7 +7,8 @@ Guidance for AI coding agents (and humans who like checklists) working on **Simp
 
 A cross-platform desktop Git client (Windows x64, macOS on Apple silicon, Linux x64), built with .NET 10 and Avalonia 12,
 drawn with Skia, no Electron. It is built around Git worktrees: the title bar holds **repository → worktree → branch**
-selectors. It drives the user's installed Git (2.36 or later) and, on Windows, reads some data in-process with libgit2.
+selectors. It drives the user's installed Git (2.36 or later) and reads some data in-process with libgit2 where that is
+provably identical to Git.
 Licence: GPL-3.0-or-later (0.34.3 and earlier: Apache-2.0). R32 is the earlier Windows-only WPF release, kept in `src/SimpleGit.R32` as a reference.
 
 ## Repository map
@@ -214,7 +215,8 @@ Git behavior:
   existing classifiers, for example `GitRepository.IsMissingUpstream`.
 - **Older Git answers differently.** Git 2.39 (Debian 12, Apple's Command Line Tools on macOS 14 and 15) exits 128
   with a message where newer Git exits 1 quietly, for example `rev-parse --verify --quiet @{upstream}` on a branch
-  without an upstream. Linux and macOS read through the Git command line, so these cases matter there.
+  without an upstream. Every system falls back to the Git command line for what the in-process route cannot read
+  exactly, and some reads always use it, so these cases matter everywhere.
   `pwsh packaging/test-linux.ps1 <tar.gz> -Distros debian-12` runs the self-checks against Git 2.39 in a container.
 - **Newer Git answers differently too.** CI runners have the newest Git (2.56.1 in December 2026), often newer than a
   development machine. Git 2.56 with `fetch --atomic` prints `From` and the reference lines only after the reference

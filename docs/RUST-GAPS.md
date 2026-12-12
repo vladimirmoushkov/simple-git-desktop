@@ -6,7 +6,6 @@ closes it. `docs/RUST.md` has the porting rules.
 | Gap | Where | Owner area |
 | --- | --- | --- |
 | Access keys of field labels (`Label.field` with a `Target`: Alt+letter focuses the field) are not ported; buttons and check boxes have theirs. | `crates/sgd_app/src/dialogs`, `controls/field.rs` | keyboard and focus |
-| F6 does not reach the title bar until its chips take focus (`TitleBar::focus_target` is missing; `Workspace::title_target` returns none). | `views/title_bar`, `workspace.rs` | title bar (A) |
 | The no-Git panel of the welcome view is covered by tests and the UI Automation dump but not rendered: this machine's Git discovery finds Git however the environment is changed. | `target/render.ps1` idea | review |
 | The file picker ignores a Path field's filters and start folder where GPUI's own picker is used. | `crates/sgd_app/src/platform` (`GpuiFilePicker`) | platform |
 | The message dialog's details are not selectable text (GPUI has none); a Copy button stands in. | `dialogs/standard_views.rs` | accepted deviation, unless selectable text arrives |
@@ -24,7 +23,7 @@ closes it. `docs/RUST.md` has the porting rules.
 | The header's file name and folder shrink together by their widths, not "the widest first" (`ShrinkPanel`). | `comparison/mod.rs` | accepted deviation |
 | `capture.cs` cannot render at 150 % scaling (the private desktop is 100 %); the 150 % renders of the C# are not matched. | `tools/gpui/capture.cs` | tools |
 | The stash row and the Submodules row are not in the tab order, and Enter or Space on them does nothing: the window's root owns the lists' focus, so a keyboard user opens them only through the commands. After a pane opens or closes, focus is not moved to a list row or back to the row (C#: `StashView.FocusList`, `FocusRow`). The lists' rows are announced as options but the active descendant is not set. | `views/stash`, `views/submodules`, `workspace.rs` keys | keyboard and focus (E) |
-| The stash comparison and a submodule's detail are not in F6's cycle (F6 moves between the root and the active comparison pane only), and a comparison option change (`OptionsChanged`) does not re-read the stash file. | `workspace.rs` (`move_pane_focus`), `comparison/` | keyboard and focus (E), comparison (D) |
+| A comparison option change (`OptionsChanged`: C# re-reads the stash file, the History file and reveals the Changes file) does not re-read the stash file. Not a keyboard matter; F6 itself reaches the stash comparison and a submodule's detail. | `comparison/` | comparison (D) |
 | A row's tooltip stays on screen under an open file or menu popup (Avalonia hides it). | `views/stash/stash_pane.rs` | accepted until GPUI can hide a tooltip when a popup opens |
 | The package smoke tests' self-check and render steps print `WAIT`: once the Rust app has `--selfcheck` and `--shots`, run `smoke-windows.ps1 -WithSelfCheck` and `smoke-linux.sh` / `smoke-macos.sh --with-selfcheck`, and fill in the `--shots` step. | `packaging/smoke-*` | self-checks (M6) |
 | The drawn diff has no text selection, Copy, Select all or context menu; the C# diff view has them. | `comparison/view.rs` | comparison (follow-up task) |

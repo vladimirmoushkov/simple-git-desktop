@@ -331,3 +331,29 @@ fn a_right_click_on_a_stash_file_selects_it_and_opens_its_menu(cx: &mut TestAppC
     assert!(A11yTree::of(&mut view.cx).find(Role::Menu, "File actions").is_none());
     assert_eq!(page(&mut view), StashPage::Detail);
 }
+
+// C#: `MovePaneFocus` visits the title, the sidebar and `ActiveComparison.Diff`, which is the stash's while a stash is open.
+#[gpui::test]
+fn f6_reaches_the_stash_comparison_while_the_stash_pane_is_open(cx: &mut TestAppContext) {
+    use crate::workspace::FocusPlace;
+    let (_sandbox, _main, mut view) = open_with_stashes(cx, "stash_f6");
+    view.click("stash-row");
+    wait_page(&mut view, StashPage::List);
+    view.press("enter");
+    wait_page(&mut view, StashPage::Detail);
+    wait_files(&mut view, 2);
+    let in_place = |view: &mut ViewHarness, place| {
+        let workspace = view.workspace.clone();
+        view.cx.update(|window, cx| workspace.read(cx).focus_in(place, window, cx))
+    };
+    assert!(in_place(&mut view, FocusPlace::Sidebar));
+    view.press("f6");
+    assert!(in_place(&mut view, FocusPlace::Comparison), "F6 reaches the stash's comparison");
+    view.press("f6");
+    assert!(in_place(&mut view, FocusPlace::Title));
+    view.press("f6");
+    assert!(in_place(&mut view, FocusPlace::Sidebar), "and round to the stash pane");
+    view.press("shift-f6");
+    view.press("shift-f6");
+    assert!(in_place(&mut view, FocusPlace::Comparison), "Shift+F6 goes back the same way");
+}

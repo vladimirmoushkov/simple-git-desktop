@@ -311,3 +311,26 @@ fn a_moved_submodule_in_changes_shows_its_commits_and_stages_the_new_pointer(cx:
     let staged = run(&fixture.root, &["diff", "--cached", "--name-only"]);
     assert!(staged.lines().any(|line| line == "libs/web"), "{staged}");
 }
+
+/// What a screen reader reports as focused: its role and name (the active descendant when a list claims one).
+fn focused(view: &mut ViewHarness) -> Option<(String, String)> {
+    let tree = A11yTree::of(&mut view.cx);
+    tree.focused().map(|node| (node.role.clone(), node.name().to_string()))
+}
+
+// C#: `MovePaneFocus` takes `SubmoduleDetail.FocusTarget` (its first action, the primary one first) in the comparison's place.
+#[gpui::test]
+fn f6_reaches_a_submodules_detail_on_its_primary_action(cx: &mut TestAppContext) {
+    use crate::workspace::FocusPlace;
+    let (_fixture, mut view, list) = open(cx, "sm_f6");
+    open_list(&mut view, &list);
+    // libs/api is first and highlighted: its detail shows in the comparison column.
+    assert!(view.read(|workspace, cx| workspace.shows_submodule_detail(cx)));
+    view.press("f6");
+    let workspace = view.workspace.clone();
+    assert!(view.cx.update(|window, cx| workspace.read(cx).focus_in(FocusPlace::Comparison, window, cx)));
+    let (role, name) = focused(&mut view).expect("something in the detail has focus");
+    assert_eq!(role, "Button", "F6 lands on an action of the detail ({name})");
+    view.press("f6");
+    assert!(view.cx.update(|window, cx| workspace.read(cx).focus_in(FocusPlace::Title, window, cx)));
+}

@@ -4,8 +4,7 @@
 //! and Welcome steps of the `header` self-check (`HeaderSelfCheck.StartupFocus`), over the real window on disposable
 //! checkouts (`views::test_support`).
 //!
-//! Left to agent A, who owns the title bar: the worktree flyout's keyboard steps of the shell self-check, and F6
-//! reaching the title (`TitleBar::focus_target`, None until the chips take focus; F6 skips a pane without a target).
+//! Left to the title bar's own tests: the worktree flyout's keyboard steps of the shell self-check.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -100,19 +99,38 @@ fn the_view_tabs_are_a_named_tab_list_with_the_selected_one_marked_and_the_arrow
 // ------------------------------------------------------------------------------------------------ F6
 
 #[gpui::test]
-fn f6_moves_focus_between_the_sidebar_and_the_comparison_and_shift_f6_goes_back(cx: &mut TestAppContext) {
+fn f6_moves_focus_title_sidebar_comparison_and_shift_f6_goes_back(cx: &mut TestAppContext) {
     let (_sandbox, mut view) = open(cx, "keys_f6");
     assert!(focus_in(&mut view, FocusPlace::Sidebar), "focus starts in the sidebar's lists");
     view.press("f6");
     assert!(focus_in(&mut view, FocusPlace::Comparison), "F6 focuses the comparison");
     view.press("f6");
-    // The title has no focus target until its chips take focus: F6 passes over it, back to the sidebar.
-    assert!(focus_in(&mut view, FocusPlace::Sidebar), "F6 comes round to the sidebar");
+    // C#: `MovePaneFocus` visits title, sidebar, comparison: the title's target is the repository chip.
+    assert!(focus_in(&mut view, FocusPlace::Title), "F6 comes round to the title");
+    assert_eq!(focused(&mut view), Some(("Button".to_string(), "Repository".to_string())), "on the repository chip");
     view.press("f6");
+    assert!(focus_in(&mut view, FocusPlace::Sidebar), "then to the sidebar");
     view.press("shift-f6");
-    assert!(focus_in(&mut view, FocusPlace::Sidebar), "Shift+F6 goes back to the sidebar");
+    assert!(focus_in(&mut view, FocusPlace::Title), "Shift+F6 goes back to the title");
     view.press("shift-f6");
     assert!(focus_in(&mut view, FocusPlace::Comparison), "and back round to the comparison");
+}
+
+#[gpui::test]
+fn f6_skips_the_title_while_a_write_runs(cx: &mut TestAppContext) {
+    // C#: a target that is not enabled is skipped (the repository chip is disabled while a write runs).
+    let (_sandbox, mut view) = open(cx, "keys_f6_write");
+    let operations = view.shell.read_with(&view.cx, |shell, _| shell.operations().clone());
+    let operation = view
+        .cx
+        .update(|_, cx| operations.update(cx, |tracker, cx| tracker.start("Pushing…", OperationOptions::WRITE, cx)))
+        .expect("a write starts");
+    view.settle();
+    view.press("f6");
+    assert!(focus_in(&mut view, FocusPlace::Comparison));
+    view.press("f6");
+    assert!(focus_in(&mut view, FocusPlace::Sidebar), "the disabled title is passed over");
+    drop(operation);
 }
 
 // ------------------------------------------------------------------------------------------------ tab order
@@ -354,6 +372,10 @@ fn with_nothing_open_the_welcome_view_replaces_the_sidebar_and_focus_starts_on_a
 #[gpui::test]
 fn f6_and_tab_stay_on_the_welcome_views_actions(cx: &mut TestAppContext) {
     let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
+    // C#: with nothing open the panes are the title and the welcome view; focus starts on the welcome view's action.
+    assert!(focus_in(&mut view, FocusPlace::Welcome), "start-up focus is on the welcome view's first action");
+    view.press("f6");
+    assert!(focus_in(&mut view, FocusPlace::Title), "F6 goes to the title");
     view.press("f6");
     assert!(focus_in(&mut view, FocusPlace::Welcome), "F6 goes to the welcome view's first action");
     view.press("tab");

@@ -430,19 +430,24 @@ impl Workspace {
             let welcome = self.welcome.read(cx);
             [title, Pane { within: welcome.tab_stops(cx), target: Some(welcome.focus_target()) }].into()
         } else {
-            let comparison = self.active_pane(cx).read(cx).focus_handle(cx);
+            // A submodule's detail takes the comparison's place (C#: `submodule ? SubmoduleDetail.FocusTarget :
+            // ActiveComparison.Diff`); the column's scope holds whichever is shown.
+            let comparison = if self.shows_submodule_detail(cx) {
+                self.submodule_detail.read(cx).focus_target(cx)
+            } else {
+                Some(self.active_pane(cx).read(cx).focus_handle(cx))
+            };
             vec![
                 title,
                 Pane { within: vec![self.focus.clone()], target: Some(self.focus.clone()) },
-                Pane { within: vec![self.comparison_scope.clone()], target: Some(comparison) },
+                Pane { within: vec![self.comparison_scope.clone()], target: comparison },
             ]
         }
     }
 
-    /// Where F6 takes focus in the title: the repository chip (agent A's `TitleBar::focus_target`; none until chips
-    /// take focus).
-    fn title_target(&self, _cx: &App) -> Option<FocusHandle> {
-        None
+    /// Where F6 takes focus in the title: the repository chip (`TitleBar::focus_target`).
+    fn title_target(&self, cx: &App) -> Option<FocusHandle> {
+        self.title_bar.read(cx).focus_target(cx)
     }
 
     /// F6 (`direction` 1) and Shift+F6 (-1): the next or previous pane. From outside every pane (the status row, a
@@ -943,6 +948,7 @@ impl Workspace {
     /// Where focus is, for the view tests (what C#'s self-checks read from `FocusManager`).
     pub(crate) fn focus_in(&self, place: FocusPlace, window: &Window, cx: &App) -> bool {
         match place {
+            FocusPlace::Title => self.title_scope.contains_focused(window, cx),
             FocusPlace::Sidebar => self.focus.contains_focused(window, cx),
             FocusPlace::Comparison => self.comparison_scope.contains_focused(window, cx),
             FocusPlace::Welcome => self.welcome.read(cx).tab_stops(cx).iter().any(|handle| handle.is_focused(window)),
@@ -972,6 +978,7 @@ impl Workspace {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusPlace {
+    Title,
     Sidebar,
     Comparison,
     Welcome,

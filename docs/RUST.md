@@ -246,8 +246,10 @@ view tabs, sidebar, splitter, comparison), and every other key reaches `CommandR
 `cx.listener`: the handlers of the window's own commands (F6, search, the flyouts) update `Workspace`, which a listener
 holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` guards it.
 
-- **F6 and Shift+F6** (`Workspace::panes`) visit title, sidebar and comparison (title and welcome view while nothing is
-  open); a pane without a target (the title, until `TitleBar::focus_target` exists) is skipped. "Focus is in a pane"
+- **F6 and Shift+F6** (`Workspace::panes`) visit title (the repository chip, `TitleBar::focus_target`), sidebar and
+  comparison (title and welcome view while nothing is open; a submodule's detail takes the comparison's place, and its
+  target is its first action, the primary one first, else its body: `SubmoduleDetailView::focus_target`); a pane without a target (the title while a write runs) is
+  skipped, as C#'s `MovePaneFocus` skips a disabled one. "Focus is in a pane"
   means its scope handle contains the focused element (`title_scope`, `focus`, `comparison_scope`).
 - **Focus that returns:** when the focused element leaves the tree, `on_focus_lost` moves focus to the closest
   ancestor that can take it, else to the sidebar's handle (the welcome view's first action while it shows). Flyouts

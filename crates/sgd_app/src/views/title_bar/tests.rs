@@ -216,7 +216,7 @@ fn tree(view: &mut ViewHarness) -> A11yTree {
 
 // ------------------------------------------------------------------------------------------------ the title row
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_title_lays_out_the_chips_the_sync_group_settings_and_the_window_controls(cx: &mut TestAppContext) {
     let header = Header::new("title_row");
     let mut view = header.open(cx, &header.main);
@@ -275,7 +275,26 @@ fn the_title_lays_out_the_chips_the_sync_group_settings_and_the_window_controls(
     }
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
+fn each_chip_ends_with_its_chevron_whatever_the_chips_width(cx: &mut TestAppContext) {
+    let header = Header::new("chip_chevron");
+    let mut view = header.open(cx, &header.main);
+    // The repository chip spans the sidebar, far wider than its name: the chevron is at its right end (C#: the last,
+    // `Auto` column of the content grid; the chip's padding is 7 px and its border 1 px), not right after the name.
+    // At the minimum window the other chips are trimmed, and still end with theirs.
+    for size in [size(px(1270.), px(810.)), size(px(1040.), px(608.))] {
+        view.cx.simulate_resize(size);
+        view.settle();
+        for kind in ["repository", "worktree", "branch"] {
+            let chip = view.bounds(&format!("chip:{kind}")).unwrap_or_else(|| panic!("the {kind} chip"));
+            let chevron = view.bounds(&format!("chip:{kind}:chevron")).unwrap_or_else(|| panic!("the {kind} chevron"));
+            assert_eq!(f32::from(chip.right() - chevron.right()), 8., "{kind} chevron {chevron:?} in {chip:?}");
+            assert_eq!(f32::from(chevron.size.width), 14.);
+        }
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestAppContext) {
     let header = Header::new("title_a11y");
     let mut view = header.open(cx, &header.main);
@@ -306,7 +325,7 @@ fn the_title_controls_have_the_c_sharp_names_help_texts_and_roles(cx: &mut TestA
 
 // ------------------------------------------------------------------------------------------------ the repository flyout
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns_the_focus(cx: &mut TestAppContext) {
     let header = Header::new("repository_flyout");
     let mut view = header.open(cx, &header.main);
@@ -331,7 +350,7 @@ fn ctrl_shift_r_opens_the_repository_flyout_in_the_same_frame_and_escape_returns
     assert!(view.cx.update(|window, _| window_focus.is_focused(window)), "the focus returns to the window");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_registry_entry_whose_folders_are_gone_is_missing_and_cannot_be_chosen(cx: &mut TestAppContext) {
     let header = Header::new("missing_repository");
     let mut view = header.open(cx, &header.main);
@@ -363,7 +382,7 @@ fn a_registry_entry_whose_folders_are_gone_is_missing_and_cannot_be_chosen(cx: &
     assert_eq!(before, after);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn choosing_another_repository_opens_it_and_closes_the_flyout(cx: &mut TestAppContext) {
     let header = Header::new("choose_repository");
     let mut view = header.open(cx, &header.main);
@@ -387,7 +406,7 @@ fn choosing_another_repository_opens_it_and_closes_the_flyout(cx: &mut TestAppCo
 
 // ------------------------------------------------------------------------------------------------ the worktree flyout
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mut TestAppContext) {
     let header = Header::new("worktree_flyout");
     let mut view = header.open(cx, &header.main);
@@ -435,10 +454,29 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
     for name in ["Lock orchard-redirects", "Move orchard-redirects", "Delete orchard-redirects"] {
         tree.expect(Role::Button, name);
     }
+    // C#: a row's action buttons are visible (so in the tree) only while the row is highlighted or hovered: the other
+    // rows' buttons are laid out but not announced; the pointer on a row announces its buttons.
+    let announced = |tree: &crate::controls::a11y::testing::A11yTree| -> Vec<String> {
+        tree.all(Role::Button)
+            .into_iter()
+            .map(|node| node.name().to_string())
+            .filter(|name| ["Lock ", "Unlock ", "Move ", "Delete "].iter().any(|prefix| name.starts_with(prefix)))
+            .collect()
+    };
+    assert_eq!(announced(&tree).len(), 3, "only the highlighted row's actions are announced: {:?}", announced(&tree));
+    let hotfix = rows.iter().position(|r| name_of(&r.tree.path) == name_of(&header.hotfix)).unwrap();
+    mouse_to(&mut view, &format!("selector:worktree:row:{hotfix}"));
+    view.draw();
+    let hovered = self::tree(&mut view);
+    hovered.expect(Role::Button, &format!("Unlock {}", name_of(&header.hotfix)));
+    assert_eq!(announced(&hovered).len(), 4, "the hovered row's button joins them: {:?}", announced(&hovered));
+    rest(&mut view);
+    view.draw();
+    assert_eq!(announced(&self::tree(&mut view)).len(), 3, "and leaves with the pointer");
     view.press("escape");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_flyouts_open_on_the_current_item_and_their_rows_keep_their_height(cx: &mut TestAppContext) {
     let header = Header::new("flyout_current");
     let mut view = header.open(cx, &header.main);
@@ -500,7 +538,7 @@ fn the_flyouts_open_on_the_current_item_and_their_rows_keep_their_height(cx: &mu
 
 // ------------------------------------------------------------------------------------------------ the branch flyout
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_branch_checked_out_elsewhere_opens_that_worktree_with_a_notice(cx: &mut TestAppContext) {
     let header = Header::new("branch_routing");
     let mut view = header.open(cx, &header.main);
@@ -543,7 +581,7 @@ fn a_branch_checked_out_elsewhere_opens_that_worktree_with_a_notice(cx: &mut Tes
     assert_eq!(tree.expect(Role::Button, "Branch").description.as_deref(), Some("hotfix/redirects"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &mut TestAppContext) {
     let header = Header::new("footer_dialog");
     let mut view = header.open(cx, &header.main);
@@ -562,9 +600,27 @@ fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &
     self::tree(&mut view).expect(Role::Dialog, "New worktree");
 }
 
+// C#: a footer command's `AccessText` ("C_lone…"): its help text names the key and Alt plus the letter presses it
+// while the flyout is open.
+#[sgd_selfcheck_macros::view_test]
+fn a_footer_command_has_an_access_key_that_presses_it(cx: &mut TestAppContext) {
+    // Access keys are not on macOS (as Avalonia: no mnemonics there), so there is nothing to press.
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let header = Header::new("footer_access");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "r", FlyoutKind::Repository);
+    let help = tree(&mut view).expect(Role::Button, "Clone…").description.clone().unwrap_or_default();
+    assert!(help.ends_with("(Alt+L)"), "{help}");
+    view.press("alt-l");
+    assert_eq!(flyout(&mut view), None, "the flyout closes for the dialog");
+    assert_eq!(tree(&mut view).all(Role::Dialog).len(), 1, "Clone opened its dialog");
+}
+
 // ------------------------------------------------------------------------------------------------ writes
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_write_disables_the_chips_and_the_row_actions(cx: &mut TestAppContext) {
     let header = Header::new("write_disables");
     let mut view = header.open(cx, &header.main);
@@ -587,7 +643,7 @@ fn a_write_disables_the_chips_and_the_row_actions(cx: &mut TestAppContext) {
 
 // ------------------------------------------------------------------------------------------------ lock through the dialog
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut TestAppContext) {
     let header = Header::new("lock_dialog");
     let mut view = header.open(cx, &header.main);
@@ -649,7 +705,7 @@ fn lock_with_a_reason_through_the_dialog_then_unlock_with_real_git(cx: &mut Test
 
 // ------------------------------------------------------------------------------------------------ the sync menu
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx: &mut TestAppContext) {
     let header = Header::new("sync_menu");
     let mut view = header.open(cx, &header.main);
@@ -688,7 +744,7 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
     assert!(rewrite.tooltip.contains("push instead"), "{}", rewrite.tooltip);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mut TestAppContext) {
     let header = Header::new("sync_menu_click");
     let mut view = header.open(cx, &header.main);
@@ -717,9 +773,40 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
     assert!(!menu_open(&mut view));
 }
 
+// C#: the menu items carry the registry's access text ("_Fetch"): the letter is underlined, the help text says
+// "(Alt+F)", and typing the letter while the menu is open chooses the item.
+#[sgd_selfcheck_macros::view_test]
+fn the_sync_menu_names_its_access_keys_and_typing_a_letter_chooses_the_item(cx: &mut TestAppContext) {
+    // Access keys are not on macOS (as Avalonia: no mnemonics there), so there is nothing to press.
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let header = Header::new("sync_menu_access");
+    let mut view = header.open(cx, &header.main);
+    view.click("sync:menu-button");
+    assert!(menu_open(&mut view));
+    let tree = tree(&mut view);
+    for (item, key) in [("Fetch", "Alt+F"), ("Pull", "Alt+P"), ("Push", "Alt+U"), ("Rewrite remote branch…", "Alt+R")]
+    {
+        let help = tree.expect(Role::MenuItem, item).description.clone().unwrap_or_default();
+        assert!(help.ends_with(&format!("({key})")), "{item}: {help}");
+    }
+    // A letter that is no item's key does nothing; F runs Fetch and closes the menu.
+    view.press("x");
+    assert!(menu_open(&mut view));
+    view.press("f");
+    assert!(!menu_open(&mut view), "the letter chose Fetch");
+    assert!(
+        view.wait_until(|workspace, cx| {
+            workspace.shell().read(cx).operations().read(cx).notice().is_some_and(|notice| notice == "Fetch completed")
+        }),
+        "Fetch did not run"
+    );
+}
+
 // ------------------------------------------------------------------------------------------------ the commits card
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn resting_on_the_sync_button_opens_the_card_under_the_group_and_leaving_closes_it(cx: &mut TestAppContext) {
     let header = Header::new("card_hover");
     let mut view = header.open(cx, &header.main);
@@ -762,7 +849,7 @@ fn resting_on_the_sync_button_opens_the_card_under_the_group_and_leaving_closes_
     assert!(view.bounds("sync:card").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn escape_and_a_click_elsewhere_dismiss_the_card_and_it_reopens_after_the_pointer_comes_back(cx: &mut TestAppContext) {
     let header = Header::new("card_dismiss");
     let mut view = header.open(cx, &header.main);
@@ -805,7 +892,7 @@ fn escape_and_a_click_elsewhere_dismiss_the_card_and_it_reopens_after_the_pointe
     assert!(!card_open(&mut view), "the menu handing the pointer back does not open the card");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn keyboard_focus_on_the_sync_button_opens_the_card_after_600_ms_and_leaving_closes_it(cx: &mut TestAppContext) {
     let header = Header::new("card_focus");
     let mut view = header.open(cx, &header.main);
@@ -832,7 +919,7 @@ fn keyboard_focus_on_the_sync_button_opens_the_card_after_600_ms_and_leaving_clo
     assert!(!card_open(&mut view), "focus leaving the segment closes it");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_click_on_the_segment_closes_the_card_and_its_verb_still_runs(cx: &mut TestAppContext) {
     let header = Header::new("card_click");
     let mut view = header.open(cx, &header.main);
@@ -850,7 +937,7 @@ fn a_click_on_the_segment_closes_the_card_and_its_verb_still_runs(cx: &mut TestA
     assert!(!card_open(&mut view), "after the click it stays closed while the pointer stays");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_window(cx: &mut TestAppContext) {
     let header = Header::new("card_diverged");
     let mut view = header.open(cx, &header.main);
@@ -877,11 +964,18 @@ fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_w
     assert!(inside(window, card), "at 1040×608 the card is inside the window: {card:?}");
     assert_eq!(f32::from(card.size.width), 438.);
     assert!((f32::from(card.right() - group.right())).abs() <= 2.);
+    // The short IDs never wrap: every ID cell is one line high and as wide as its column (C#: `TextWrapping` none).
+    let ids = view.probes("sync:card:id:");
+    assert_eq!(ids.len(), 3, "one ID per commit row: {ids:?}");
+    for id in ids {
+        let cell = view.bounds(&id).unwrap();
+        assert!(f32::from(cell.size.height) < 20., "{id} is on one line: {cell:?}");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ small windows and closing
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn on_a_small_working_area_the_sync_button_settings_and_window_controls_stay_inside(cx: &mut TestAppContext) {
     let header = Header::new("small_screen");
     let mut view = header.open(cx, &header.main);
@@ -902,7 +996,7 @@ fn on_a_small_working_area_the_sync_button_settings_and_window_controls_stay_ins
     assert!(branch.right() + px(32.) <= group.left() + px(0.5));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_afterwards(cx: &mut TestAppContext) {
     let header = Header::new("close_guard");
     let mut view = header.open(cx, &header.main);
@@ -929,7 +1023,7 @@ fn closing_waits_for_a_write_that_must_finish_and_the_window_closes_itself_after
     assert!(!guard.read_with(&view.cx, |guard, _| guard.is_close_pending()));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_app_icon_is_the_open_project_page_command_left_of_the_chip(cx: &mut TestAppContext) {
     let header = Header::new("app_icon");
     let mut view = header.open(cx, &header.main);

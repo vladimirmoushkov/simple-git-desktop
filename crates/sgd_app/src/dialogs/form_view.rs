@@ -329,17 +329,21 @@ impl<D: FormModel> Render for FormView<D> {
                     .into_any_element(),
                 Widget::Check(handle) => {
                     let dialog = self.dialog.clone();
+                    // A check box in a form is 32 px high where the field above it ends 14 px before (the rendered C#
+                    // dialogs: 16 px from the field to the box, 4 px more below it than the box's own 24).
                     div()
                         .child(
-                            CheckBox::new(("check", id_index(id)), row.label.clone(), row.checked)
-                                .help(row.hint.clone().unwrap_or_default())
-                                .enabled(row.enabled)
-                                .focus(handle)
-                                .on_toggle(move |checked, _, cx| {
-                                    dialog.update(cx, |dialog, cx| {
-                                        edit(dialog, cx, |form| form.set_checked(id, checked))
-                                    });
-                                }),
+                            div().py(px(4.)).child(
+                                CheckBox::new(("check", id_index(id)), row.label.clone(), row.checked)
+                                    .help(row.hint.clone().unwrap_or_default())
+                                    .enabled(row.enabled)
+                                    .focus(handle)
+                                    .on_toggle(move |checked, _, cx| {
+                                        dialog.update(cx, |dialog, cx| {
+                                            edit(dialog, cx, |form| form.set_checked(id, checked))
+                                        });
+                                    }),
+                            ),
                         )
                         .children(hint.map(|hint| hint_line(hint, false, true, &palette)))
                         .into_any_element()

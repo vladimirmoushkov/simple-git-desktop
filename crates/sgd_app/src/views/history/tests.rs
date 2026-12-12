@@ -105,7 +105,7 @@ fn wait_history_idle(view: &mut ViewHarness) {
     view.settle();
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn history_shows_the_commits_selects_the_newest_and_its_first_file(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_rows");
     let dir = fixture(&sandbox);
@@ -127,7 +127,7 @@ fn history_shows_the_commits_selects_the_newest_and_its_first_file(cx: &mut Test
     assert!(view.bounds("undo:1").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_click_on_a_commit_shows_its_files_and_a_click_on_a_file_shows_that_file(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_click");
     let dir = fixture(&sandbox);
@@ -149,7 +149,7 @@ fn a_click_on_a_commit_shows_its_files_and_a_click_on_a_file_shows_that_file(cx:
     assert_eq!(selected_subjects(&mut view), ["Bump the version"]);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn shift_and_ctrl_clicks_select_several_commits_and_the_squash_bar_follows(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_multi");
     let dir = fixture(&sandbox);
@@ -192,7 +192,7 @@ fn shift_and_ctrl_clicks_select_several_commits_and_the_squash_bar_follows(cx: &
     assert!(tree.find(Role::Group, "Selection").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_context_menu_counts_the_selection_and_leaves_out_what_does_not_apply(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_menu");
     let dir = fixture(&sandbox);
@@ -220,7 +220,7 @@ fn the_context_menu_counts_the_selection_and_leaves_out_what_does_not_apply(cx: 
     assert!(menu_labels(&mut view).is_empty(), "choosing closes the menu");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn search_with_enter_and_esc(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_search");
     let dir = fixture(&sandbox);
@@ -257,7 +257,7 @@ fn search_with_enter_and_esc(cx: &mut TestAppContext) {
     assert!(tree.find(Role::Button, "Clear search").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_merge_commit_offers_its_parents_and_other_commits_do_not(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_parents");
     let dir = fixture(&sandbox);
@@ -293,7 +293,7 @@ fn a_merge_commit_offers_its_parents_and_other_commits_do_not(cx: &mut TestAppCo
     assert_ne!(first_parent_files, second_parent_files, "another parent compares with other files");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn another_branchs_history_marks_its_commits_and_offers_the_cherry_pick(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_other_branch");
     let dir = fixture(&sandbox);
@@ -352,7 +352,7 @@ fn another_branchs_history_marks_its_commits_and_offers_the_cherry_pick(cx: &mut
     );
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_undo_row_action_selects_its_row_and_asks_for_confirmation(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_undo");
     let dir = fixture(&sandbox);
@@ -371,7 +371,7 @@ fn the_undo_row_action_selects_its_row_and_asks_for_confirmation(cx: &mut TestAp
     assert_eq!(selected_subjects(&mut view), ["Polish the wording"]);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn every_control_of_history_has_a_name_and_the_rows_say_where_they_are(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_a11y");
     let dir = fixture(&sandbox);
@@ -395,7 +395,7 @@ fn every_control_of_history_has_a_name_and_the_rows_say_where_they_are(cx: &mut 
     assert_eq!(row.size, Some(8));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_menu_highlights_its_first_item_and_keys_move_and_choose(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_menu_keys");
     let dir = fixture(&sandbox);
@@ -427,9 +427,94 @@ fn the_menu_highlights_its_first_item_and_keys_move_and_choose(cx: &mut TestAppC
     assert!(menu_labels(&mut view).is_empty());
 }
 
+fn focus_in_lists(view: &mut ViewHarness) -> bool {
+    let workspace = view.workspace.clone();
+    view.cx.update(|window, cx| workspace.read(cx).focus_in(crate::workspace::FocusPlace::Sidebar, window, cx))
+}
+
+fn focused_name(view: &mut ViewHarness) -> Option<(String, String)> {
+    let tree = A11yTree::of(&mut view.cx);
+    tree.focused().map(|node| (node.role.clone(), node.name().to_string()))
+}
+
+// C#: a right press opens the `ContextFlyout` at once, and the menu key and Shift+F10 open the focused list's.
+#[sgd_selfcheck_macros::view_test]
+fn the_commit_menu_opens_on_the_press_and_with_the_menu_key_and_shift_f10(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_menu_open");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+
+    // On the press, not the release.
+    let bounds = view.bounds("commit:1").expect("a row");
+    view.cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::none());
+    view.cx.run_until_parked();
+    view.draw();
+    assert!(!menu_labels(&mut view).is_empty(), "the menu is open while the button is still down");
+    view.cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::none());
+    view.cx.run_until_parked();
+    assert!(!menu_labels(&mut view).is_empty(), "the release leaves it open");
+    view.press("escape");
+    assert!(menu_labels(&mut view).is_empty());
+    assert!(focus_in_lists(&mut view), "focus returned to the list");
+
+    // The keys open it by the shown commit; Escape returns to the list.
+    for key in ["menu", "shift-f10"] {
+        assert!(menu_labels(&mut view).is_empty());
+        view.press(key);
+        assert!(!menu_labels(&mut view).is_empty(), "{key} opens the commit menu");
+        assert_eq!(selected_subjects(&mut view), ["Tidy the logging"], "by the commit that is shown");
+        view.press("escape");
+        assert!(focus_in_lists(&mut view));
+    }
+}
+
+// C#: Down in the search box moves into the results; the list's selected row is the active descendant.
+#[sgd_selfcheck_macros::view_test]
+fn down_from_the_search_box_enters_the_list_and_the_selected_commit_is_the_active_descendant(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_history_search_down");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    assert!(view.command(sgd_workspace::commands::history_commands::SEARCH));
+    assert!(!focus_in_lists(&mut view) || focused_name(&mut view).is_some_and(|(_, name)| name.contains("Search")));
+    let before = selected_subjects(&mut view);
+    view.press("down");
+    assert!(focus_in_lists(&mut view), "Down left the search box for the list");
+    assert_eq!(selected_subjects(&mut view), before, "and did not change the selection");
+    let (role, name) = focused_name(&mut view).expect("a focused node");
+    assert_eq!(role, "ListBoxOption", "the selected commit is what a screen reader reads: {name}");
+    assert!(name.contains(&before[0]), "{name}");
+    view.press("down");
+    assert_ne!(selected_subjects(&mut view), before, "the next Down moves the selection");
+}
+
+// C#: the commit menu's items have access keys too ("_Undo commit…"): the letter chooses the item.
+#[sgd_selfcheck_macros::view_test]
+fn the_commit_menu_chooses_an_item_by_its_access_key(cx: &mut TestAppContext) {
+    // Access keys are not on macOS (as Avalonia: no mnemonics there), so there is nothing to press.
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let sandbox = Sandbox::new("view_history_menu_access");
+    let dir = fixture(&sandbox);
+    let mut view = open_history(cx, &dir);
+    right_click(&mut view, "commit:0");
+    let tree = A11yTree::of(&mut view.cx);
+    let help = tree.expect(Role::MenuItem, "Undo commit…").description.clone().unwrap_or_default();
+    assert!(help.ends_with("(Alt+U)"), "{help}");
+    // The commands without a key are not chosen by a letter (Copy commit ID has none): nothing happens on "c".
+    view.press("c");
+    assert!(!menu_labels(&mut view).is_empty());
+    view.press("u");
+    assert!(menu_labels(&mut view).is_empty(), "U chose Undo commit… and closed the menu");
+    assert!(
+        view.wait_until(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open()),
+        "Undo asks for confirmation"
+    );
+}
+
 // C#: the picker is as wide as its chosen item (auto width), so "not checked out here" keeps the rest of the row.
 // (The test window's fallback font is wider than Inter, so the widths are compared with the measured name.)
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_branch_chip_hugs_its_content_and_the_note_beside_it_is_whole(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_chip");
     let dir = fixture(&sandbox);

@@ -87,6 +87,8 @@ fn row(row: &SyncCardRow, index: usize, columns: &Columns, palette: &Palette) ->
                     .font_family(crate::assets::MONO_FONT)
                     .text_size(px(11.))
                     .text_color(palette.text_muted)
+                    .relative()
+                    .child(probe(format!("sync:card:id:{index}")))
                     .child(row.short_id.clone().unwrap_or_default()),
             )
             .child(

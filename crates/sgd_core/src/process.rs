@@ -8,7 +8,7 @@ use anyhow::Result;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -633,12 +633,29 @@ impl GitProcess {
                 command.env_remove(key);
             }
         }
-        let child = command
-            .spawn()
+        let child = spawn_retrying_busy(&mut command)
             .map_err(|e| git_error(format!("Unable to start Git in {}. {}", directory.display(), e), -1))?;
         self.started.fetch_add(1, Ordering::Relaxed);
         observer::started(args);
         Ok(child)
+    }
+}
+
+/// Starts the command, trying again a few times when Linux answers "Text file busy" (`ETXTBSY`): a program file that
+/// was just written (a credential helper or a test's stand-in for Git) can still be open for writing in a child that
+/// another thread of this process forked in the moment before it closed the file. The child closes it at its own exec,
+/// so a short wait is enough. Other errors are returned at once.
+fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<Child> {
+    const ETXTBSY: i32 = 26;
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Err(error) if cfg!(target_os = "linux") && error.raw_os_error() == Some(ETXTBSY) && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+            }
+            result => return result,
+        }
     }
 }
 

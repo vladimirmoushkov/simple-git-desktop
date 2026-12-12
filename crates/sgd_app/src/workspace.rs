@@ -24,10 +24,12 @@ use sgd_workspace::commands::{
 };
 use sgd_workspace::shell::{ShellViewModel, TitleBarViewModel};
 use sgd_workspace::workflow::{
-    ChangeSection, ChangesWorkflow, HistoryEvent, HistoryWorkflow, WorkspaceController, WorkspaceEvent, WorkspaceView,
+    ChangeSection, ChangesWorkflow, HistoryEvent, HistoryWorkflow, StashPage, WorkspaceController, WorkspaceEvent,
+    WorkspaceView,
 };
 
 use crate::comparison::ComparisonPane;
+use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::access_keys::AccessKeys;
 use crate::dialogs::DialogHost;
 use crate::kit::UiBounds;
@@ -46,7 +48,10 @@ use crate::views::{SelectionShown, area};
 pub use crate::views::sidebar::Tab;
 pub use crate::views::title_bar::FlyoutKind;
 
-actions!(sg_workspace, [SelectNextRow, SelectPrevRow, ExtendNextRow, ExtendPrevRow, NextTabStop, PreviousTabStop]);
+actions!(
+    sg_workspace,
+    [SelectNextRow, SelectPrevRow, ExtendNextRow, ExtendPrevRow, NextTabStop, PreviousTabStop, ShowContextMenu]
+);
 
 /// Up and down move the selection of the shown list (the lists' own keys in C#); Tab and Shift+Tab move through the
 /// window's tab stops (a dialog's own bindings, in its deeper context, win while one is open). Every other shortcut is
@@ -60,6 +65,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendPrevRow, Some("SgWorkspace")),
         KeyBinding::new("tab", NextTabStop, Some("SgWorkspace")),
         KeyBinding::new("shift-tab", PreviousTabStop, Some("SgWorkspace")),
+        // The menu key and Shift+F10 open the context menu of the row the lists have selected (C#: Avalonia opens the
+        // focused control's `ContextFlyout`).
+        KeyBinding::new("menu", ShowContextMenu, Some("SgWorkspace")),
+        KeyBinding::new("shift-f10", ShowContextMenu, Some("SgWorkspace")),
     ]);
     splitter::bind_keys(cx);
     crate::views::sidebar::bind_keys(cx);
@@ -218,7 +227,7 @@ impl Workspace {
                 cx,
             )
         });
-        let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), cx));
+        let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), focus.clone(), cx));
         let cherry_pick_banner = {
             let banner = shell.read(cx).cherry_pick().clone();
             cx.new(|cx| CherryPickBannerView::new(banner, cx))
@@ -430,19 +439,24 @@ impl Workspace {
             let welcome = self.welcome.read(cx);
             [title, Pane { within: welcome.tab_stops(cx), target: Some(welcome.focus_target()) }].into()
         } else {
-            let comparison = self.active_pane(cx).read(cx).focus_handle(cx);
+            // A submodule's detail takes the comparison's place (C#: `submodule ? SubmoduleDetail.FocusTarget :
+            // ActiveComparison.Diff`); the column's scope holds whichever is shown.
+            let comparison = if self.shows_submodule_detail(cx) {
+                self.submodule_detail.read(cx).focus_target(cx)
+            } else {
+                Some(self.active_pane(cx).read(cx).focus_handle(cx))
+            };
             vec![
                 title,
                 Pane { within: vec![self.focus.clone()], target: Some(self.focus.clone()) },
-                Pane { within: vec![self.comparison_scope.clone()], target: Some(comparison) },
+                Pane { within: vec![self.comparison_scope.clone()], target: comparison },
             ]
         }
     }
 
-    /// Where F6 takes focus in the title: the repository chip (agent A's `TitleBar::focus_target`; none until chips
-    /// take focus).
-    fn title_target(&self, _cx: &App) -> Option<FocusHandle> {
-        None
+    /// Where F6 takes focus in the title: the repository chip (`TitleBar::focus_target`).
+    fn title_target(&self, cx: &App) -> Option<FocusHandle> {
+        self.title_bar.read(cx).focus_target(cx)
     }
 
     /// F6 (`direction` 1) and Shift+F6 (-1): the next or previous pane. From outside every pane (the status row, a
@@ -543,12 +557,61 @@ impl Workspace {
         self.extend_selection(-1, window, cx);
     }
 
-    fn on_next_row(&mut self, _: &SelectNextRow, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Down in History's search box moves into the results (C#: `OnSearchKeyDown`: the selected row, or the first,
+    /// takes focus; the selection does not change); Up there does nothing. True when the key was the search box's.
+    fn search_box_arrow(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dialog_open(cx) || self.tab(cx) != Tab::History {
+            return false;
+        }
+        let history = self.history_tab.read(cx);
+        if !history.search_focused(window, cx) {
+            return false;
+        }
+        if down && history.has_commits(cx) {
+            window.focus(&self.focus, cx);
+        }
+        true
+    }
+
+    fn on_next_row(&mut self, _: &SelectNextRow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_box_arrow(true, window, cx) {
+            return;
+        }
         self.move_selection(1, cx);
     }
 
-    fn on_prev_row(&mut self, _: &SelectPrevRow, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_prev_row(&mut self, _: &SelectPrevRow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_box_arrow(false, window, cx) {
+            return;
+        }
         self.move_selection(-1, cx);
+    }
+
+    /// The menu key and Shift+F10: the context menu of the shown list's selected row while the lists have the
+    /// keyboard. Anywhere else the key goes on (a text box, a button: nothing to open).
+    fn on_show_context_menu(&mut self, _: &ShowContextMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open(cx) {
+            cx.propagate();
+            return;
+        }
+        // The diff has the keyboard: its own menu (Copy, Select all).
+        if self.comparison_scope.contains_focused(window, cx) && !self.shows_submodule_detail(cx) {
+            let pane = self.active_pane(cx);
+            if pane.update(cx, |pane, cx| pane.open_context_menu_by_key(window, cx)) {
+                return;
+            }
+        }
+        if !self.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let opened = match self.tab(cx) {
+            Tab::Changes => self.changes_tab.update(cx, |changes, cx| changes.open_context_menu(window, cx)),
+            Tab::History => self.history_tab.update(cx, |history, cx| history.open_context_menu(window, cx)),
+        };
+        if !opened {
+            cx.propagate();
+        }
     }
 
     /// Tab and Shift+Tab: the window's next and previous tab stop (a dialog's own bindings win while one is open).
@@ -794,6 +857,19 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------------------------
     // Layout
 
+    /// What the sidebar's focus holder is called while the keyboard is in its lists (C#: the focused list's name).
+    fn sidebar_name(&self, tab: Tab, cx: &App) -> &'static str {
+        match tab {
+            Tab::History => "Commits",
+            Tab::Changes => match self.controller.read(cx).stashes().read(cx).page() {
+                StashPage::List => "Stashes",
+                StashPage::Detail => "Files in this stash",
+                StashPage::None if self.controller.read(cx).submodule_list().read(cx).is_open() => "Submodules",
+                StashPage::None => "Changes",
+            },
+        }
+    }
+
     /// The body under the chrome: the sidebar (tab strip over the shown tab), the seam with its splitter, the comparison
     /// column; or the welcome view over all of it while nothing is open.
     fn render_body(&self, tab: Tab, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -817,6 +893,7 @@ impl Workspace {
             Tab::History => area(&self.history_tab, HistoryTab::area_style()).into_any_element(),
         };
         let width = self.sidebar.read(cx).width();
+        let sidebar_name = self.sidebar_name(tab, cx);
         div()
             .relative()
             .flex_1()
@@ -832,6 +909,9 @@ impl Workspace {
             .child(
                 div()
                     .id("sidebar")
+                    // The element that holds the lists' focus needs a role, or the selected row's active descendant
+                    // (the list's own convention, `aria_active_descendant`) has no focused ancestor to replace.
+                    .a11y(A11y::group(sidebar_name))
                     .track_focus(&self.focus)
                     .w(px(width))
                     .flex_none()
@@ -881,6 +961,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_prev_row))
             .on_action(cx.listener(Self::on_extend_next))
             .on_action(cx.listener(Self::on_extend_prev))
+            .on_action(cx.listener(Self::on_show_context_menu))
             // The access keys show while Alt is held.
             .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
                 if std::mem::replace(&mut this.alt_down, event.modifiers.alt) != event.modifiers.alt {
@@ -938,11 +1019,12 @@ impl Render for Workspace {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 impl Workspace {
     /// Where focus is, for the view tests (what C#'s self-checks read from `FocusManager`).
     pub(crate) fn focus_in(&self, place: FocusPlace, window: &Window, cx: &App) -> bool {
         match place {
+            FocusPlace::Title => self.title_scope.contains_focused(window, cx),
             FocusPlace::Sidebar => self.focus.contains_focused(window, cx),
             FocusPlace::Comparison => self.comparison_scope.contains_focused(window, cx),
             FocusPlace::Welcome => self.welcome.read(cx).tab_stops(cx).iter().any(|handle| handle.is_focused(window)),
@@ -969,15 +1051,16 @@ impl Workspace {
 }
 
 /// The places the view tests ask about focus.
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusPlace {
+    Title,
     Sidebar,
     Comparison,
     Welcome,
     Dialog,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 #[path = "workspace_tests.rs"]
 mod tests;

@@ -23,7 +23,7 @@ mod composer;
 mod conflicts;
 mod identity_picker;
 mod lists;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 
 use std::sync::Arc;
@@ -35,7 +35,8 @@ use gpui::{
 };
 use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::workflow::{
-    ChangeSection, ChangeSelection, ChangesWorkflow, CherryPickBanner, FileItem, WorkspaceController,
+    ChangeSection, ChangeSelection, ChangesWorkflow, CherryPickBanner, FileItem, StashNavigation, StashPage,
+    WorkspaceController, WorkspaceView,
 };
 
 use self::composer::ComposerView;
@@ -97,6 +98,12 @@ pub struct ChangesTab {
     /// In place of the lists while open (agent C).
     stash_pane: Entity<StashPane>,
     submodules_pane: Entity<SubmodulesPane>,
+    /// The stash row's and the Submodules row's focus (C#: they are buttons, so tab stops).
+    stash_row_focus: FocusHandle,
+    submodules_row_focus: FocusHandle,
+    /// The stash page and whether the Submodules list was open when the tab last rendered: a change moves the
+    /// keyboard focus with the pane (C#: `Sidebar.OnStashPageChanged`, `OnSubmodulesPageChanged`).
+    panes_seen: (StashPage, bool),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -128,12 +135,15 @@ impl ChangesTab {
             redraw_on(&menu, cx),
             redraw_on(&submodule_list, cx),
         ];
-        let stash_pane = cx.new(|cx| StashPane::new(stashes.clone(), cx));
+        let stash_pane = cx.new(|cx| StashPane::new(stashes.clone(), focus.clone(), cx));
         let submodule_actions = shell.read(cx).submodule_actions().clone();
         let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, submodule_actions, cx));
         ChangesTab {
             stash_pane,
             submodules_pane,
+            stash_row_focus: cx.focus_handle().tab_stop(true),
+            submodules_row_focus: cx.focus_handle().tab_stop(true),
+            panes_seen: (StashPage::None, false),
             shell,
             controller,
             changes,
@@ -282,6 +292,46 @@ impl ChangesTab {
         share.clamp(0.15, 0.85)
     }
 
+    /// The stash pane or the Submodules list opened, moved or closed: keyboard focus goes with it when it was in the
+    /// sidebar (C#: `Sidebar.OnStashPageChanged` and `OnSubmodulesPageChanged`). The lists are the window's sidebar
+    /// handle, so an opened pane takes focus there (the row that was pressed has left the tree); a pane closed with Back
+    /// (the Submodules list: any way) returns to its row, otherwise focus goes to the Changes lists, or to the stash row
+    /// when there are no changes.
+    fn follow_pane_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let controller = self.controller.read(cx);
+        let stashes = controller.stashes().read(cx);
+        let now = (stashes.page(), controller.submodule_list().read(cx).is_open());
+        let how = stashes.last_navigation();
+        let before = std::mem::replace(&mut self.panes_seen, now);
+        // A dialog (Delete, Apply) or another place has the focus: leave it.
+        let follow = self.focus.contains_focused(window, cx) || window.focused(cx).is_none();
+        if before == now || !follow || controller.view() != WorkspaceView::Changes {
+            return;
+        }
+        let stash_closed = before.0 != StashPage::None && now.0 == StashPage::None;
+        let submodules_closed = before.1 && !now.1;
+        cx.defer_in(window, move |this, window, cx| {
+            let controller = this.controller.read(cx);
+            let has_stashes = controller.stashes().read(cx).has_stashes();
+            let has_submodules = controller.submodule_list().read(cx).has_submodules();
+            let has_changes = {
+                let changes = this.changes.read(cx);
+                changes.has_unstaged() || changes.has_staged()
+            };
+            let target = if now.0 != StashPage::None || now.1 {
+                this.focus.clone()
+            } else if submodules_closed && has_submodules {
+                this.submodules_row_focus.clone()
+            } else if has_stashes && ((stash_closed && how == Some(StashNavigation::Back)) || !has_changes) {
+                // After Back, or with no change to land on, the stash row (C#: `StashRow.Focus`, `FocusChanges`).
+                this.stash_row_focus.clone()
+            } else {
+                this.focus.clone()
+            };
+            window.focus(&target, cx);
+        });
+    }
+
     /// The window's focus moves in and out of the lists: the selected rows change their tint (C#: `:focus-within`).
     fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus_watched {
@@ -297,6 +347,7 @@ impl ChangesTab {
 impl Render for ChangesTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.watch_focus(window, cx);
+        self.follow_pane_focus(window, cx);
         let palette = *Palette::get(cx);
         let changes = self.changes.read(cx);
         let has_unstaged = changes.has_unstaged();
@@ -384,8 +435,8 @@ impl Render for ChangesTab {
                 // composer.
                 .children(conflicts::conflict_tools(&self.changes, &self.cherry_pick, &palette, cx))
                 .children(conflicts::cherry_pick_note(&self.cherry_pick, &palette, cx))
-                .children(submodules_row(&submodule_list, &palette, cx))
-                .children(stash_row(&stashes, &palette, cx))
+                .children(submodules_row(&submodule_list, &self.submodules_row_focus, &palette, window, cx))
+                .children(stash_row(&stashes, &self.stash_row_focus, &palette, window, cx))
                 .child(self.composer.clone())
                 .child(self.menu.clone()),
         )

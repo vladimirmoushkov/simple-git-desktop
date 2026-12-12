@@ -24,14 +24,14 @@ mod files;
 mod search;
 mod selection_bar;
 mod state;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 pub(crate) mod tests;
 
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, Focusable as _, IntoElement, ParentElement, Render, Styled, Subscription, UniformListScrollHandle,
-    Window, div, prelude::*, px, uniform_list,
+    Context, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement, Render, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use sgd_workspace::commands::history_commands;
 use sgd_workspace::workflow::{CommitItem, FileItem, HistoryWorkflow};
@@ -66,6 +66,9 @@ pub struct HistoryTab {
     commits_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
     selection_shown: SelectionShown,
+    /// The window's focus handle of the lists (the sidebar column's): a right press hands it focus before its menu
+    /// opens, so the menu returns there (docs/RUST.md, "Focus and keys").
+    focus: FocusHandle,
     /// The row a Shift-click extends from (the last plain or Ctrl-click).
     anchor: Option<usize>,
     /// The user changed the selection in the list: it is on screen already, so it is not scrolled to.
@@ -77,7 +80,12 @@ pub struct HistoryTab {
 }
 
 impl HistoryTab {
-    pub fn new(history: Entity<HistoryWorkflow>, selection_shown: SelectionShown, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        history: Entity<HistoryWorkflow>,
+        selection_shown: SelectionShown,
+        focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| TextInput::new("Search commits by ID or message", cx).label("Search commits"));
         let file_filter = cx.new(|cx| TextInput::new("Filter changed files", cx).label("Filter changed files"));
         let branch_picker = cx.new(|cx| Dropdown::new("branch-picker-box", "History of", cx));
@@ -179,6 +187,7 @@ impl HistoryTab {
             commits_scroll: UniformListScrollHandle::new(),
             files_scroll: UniformListScrollHandle::new(),
             selection_shown,
+            focus,
             anchor: None,
             suppress_scroll: false,
             last_shown,
@@ -196,6 +205,16 @@ impl HistoryTab {
     pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.search.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+    }
+
+    /// The search box has the keyboard (Down there moves into the results, C#: `OnSearchKeyDown`).
+    pub fn search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.search.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Whether the list has commits to move into.
+    pub fn has_commits(&self, cx: &gpui::App) -> bool {
+        !self.history.read(cx).commits().is_empty()
     }
 
     /// The workflow changed: scroll to a selection it made, and start a new file list at the top.

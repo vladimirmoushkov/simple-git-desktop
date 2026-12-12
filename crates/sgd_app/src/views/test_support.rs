@@ -1,4 +1,4 @@
-//! The harness for view tests (`#[gpui::test]`): the real window (`Workspace` with every area) over a real shell on a
+//! The harness for view tests (`#[sgd_selfcheck_macros::view_test]`): the real window (`Workspace` with every area) over a real shell on a
 //! disposable checkout, in a `VisualTestContext`. The view agents' equivalents of the C# self-checks use it.
 //!
 //! - Git: `common` is sgd_workspace's test harness (`crates/sgd_workspace/tests/common`, included by path): its
@@ -11,7 +11,7 @@
 //!   the bounds probes (`views::probe`) are those of the latest frame; `click` presses the middle of a probe.
 //!
 //! ```ignore
-//! #[gpui::test]
+//! #[sgd_selfcheck_macros::view_test]
 //! fn the_changes_list_shows_the_files(cx: &mut TestAppContext) {
 //!     let sandbox = Sandbox::new("changes_list");
 //!     let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);

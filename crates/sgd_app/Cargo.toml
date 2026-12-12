@@ -9,6 +9,13 @@ license.workspace = true
 name = "simple-git-desktop"
 path = "src/main.rs"
 
+[features]
+# `--selfcheck` and `--shots` (src/selfcheck): the real window runs on GPUI's test platform (no window is shown) and the
+# view tests' own steps run from the binary. On by default, so every build (the packages too) has them: the packages'
+# smoke tests run the packaged executable's `--selfcheck --area all`. `--no-default-features` builds without.
+default = ["selfcheck"]
+selfcheck = ["gpui/test-support", "gpui_platform/test-support", "sgd_workspace/test-support"]
+
 # Windows: the icon and the version information (build.rs).
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
@@ -18,6 +25,7 @@ sgd_core.workspace = true
 sgd_model.workspace = true
 sgd_trace.workspace = true
 sgd_workspace.workspace = true
+sgd_selfcheck_macros = { path = "../sgd_selfcheck_macros" }
 gpui.workspace = true
 gpui_platform.workspace = true
 ui.workspace = true
@@ -28,6 +36,10 @@ anyhow.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
 futures = "0.3"
+# The renders of `--shots` are written as PNG files.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# The registry of the view tests that `--selfcheck` runs (src/selfcheck, sgd_selfcheck_macros).
+inventory = "0.3"
 raw-window-handle = "0.6"
 log.workspace = true
 unicode-segmentation = "1"

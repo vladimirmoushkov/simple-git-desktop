@@ -62,12 +62,11 @@ diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the curre
 - Views match the C# app: the same layout, spacing (4/8/12/16 px), texts, tooltips, accessible names and states,
   as `docs/DESIGN.md` describes and the C# `.axaml` files implement (accessibility: see "Accessibility" below). Look at your renders (light and dark, the
   minimum window 1040 × 608, long names) with `tools/gpui/capture.cs`, which runs the app on a private desktop.
-- To render a dialog without clicking: `SGD_SHOW_DIALOG=<name>[,<name>]` opens a sample dialog (`dialogs/samples.rs`
-  lists the names: `clone`, `new-worktree`, `confirm-destructive`, `commit-editor`, `cherry-pick`, ...), and
-  `SGD_RUN_COMMAND=<id>[,<id>]` runs a command (`settings.open`, `repository.settings`, `settings.identities`,
-  `settings.githubAccounts`), both 1.5 s after the window opens. `capture.cs` posts keys without real modifiers on
-  Windows (the app reads Ctrl and Shift with `GetKeyState`), so open dialogs that need a shortcut this way; put a
-  `wait` between a `click` and the `type` that follows it.
+- To render a dialog, a flyout or a status-row state without clicking, use `--shots` (see "Headless self-checks and
+  renders"): its scenes open the sample dialogs of `dialogs/samples.rs` (`NAMES`), run commands and put the status row
+  into the states of `views/status_bar/demo.rs` (`STATES`). The `SGD_SHOW_DIALOG`, `SGD_RUN_COMMAND` and
+  `SGD_STATUS_DEMO` environment variables are gone. `tools/gpui/capture.cs` stays for what needs real input
+  (a drag, the UI Automation tree).
 
 ## Accessibility
 
@@ -185,7 +184,7 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
 | Row under the lists, list rows, command buttons, menu flyout (stash and Submodules panes) | `views/sidebar_pane.rs` | `Button.stash-row`, `MenuFlyout` with `CommandBinder` |
 | History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`, `state.rs`) | `HistoryView.axaml`, `Controls/EmptyState.axaml` |
-| Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu; `view.rs`: the drawn diff) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
+| Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu, the diff's Copy / Select all context menu; `view.rs`: the drawn diff with its text selection; `selection.rs`: the selection and the text it copies) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
 | Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
 | Sidebar seam and splitter | `views/splitter.rs` | `MainWindow.axaml` (`SidebarSplitter`) |
 | Shared row pieces | `views/rows.rs` | the `StatusKind` brushes, `ViewState` overlay |
@@ -246,8 +245,10 @@ view tabs, sidebar, splitter, comparison), and every other key reaches `CommandR
 `cx.listener`: the handlers of the window's own commands (F6, search, the flyouts) update `Workspace`, which a listener
 holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` guards it.
 
-- **F6 and Shift+F6** (`Workspace::panes`) visit title, sidebar and comparison (title and welcome view while nothing is
-  open); a pane without a target (the title, until `TitleBar::focus_target` exists) is skipped. "Focus is in a pane"
+- **F6 and Shift+F6** (`Workspace::panes`) visit title (the repository chip, `TitleBar::focus_target`), sidebar and
+  comparison (title and welcome view while nothing is open; a submodule's detail takes the comparison's place, and its
+  target is its first action, the primary one first, else its body: `SubmoduleDetailView::focus_target`); a pane without a target (the title while a write runs) is
+  skipped, as C#'s `MovePaneFocus` skips a disabled one. "Focus is in a pane"
   means its scope handle contains the focused element (`title_scope`, `focus`, `comparison_scope`).
 - **Focus that returns:** when the focused element leaves the tree, `on_focus_lost` moves focus to the closest
   ancestor that can take it, else to the sidebar's handle (the welcome view's first action while it shows). Flyouts
@@ -257,19 +258,46 @@ holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` gua
 - **The sidebar's splitter** (`views::splitter`): `SidebarWidth` is the model (382, 258 to 540), a global the title bar
   and status row read (`sidebar_width`, `sidebar_column_width`); the handle drags (GPUI drag) and takes Left, Right,
   Home and End; the width goes to the settings 400 ms after it stops changing.
+- **Tooltips and popups:** C# hides a trigger's tooltip when its menu opens. An open `CommandMenu` registers itself
+  with `kit::set_popup_open` and draws a `kit::popup_bounds` child; while any popup is open, a `kit::tip` tooltip is
+  empty unless the pointer is over a popup, so the items' own tooltips still show. A new kind of popup (not a
+  `CommandMenu`) calls the same two functions. **Dialog focus:** the host focuses its first control with
+  `controls::button::focus_with_ring`, as C#'s `Focus(NavigationMethod.Tab)`: a button shows its ring and a text field
+  selects its text until the next mouse press, even when no key was pressed.
 - **Access keys** (`controls::access_keys`): `Button::marked("_Add…")`, `CheckBox::marked` and command buttons (the
   registry's `access_text`) register their key while they render; the window clears the list each frame and
   `Workspace::on_key_down` asks `AccessKeys::activate` first (inside the open dialog, or the window). The letter is
   underlined while Alt is held, the help text ends "(Alt+A)" (UI Automation has no accelerator key here). Windows and
   Linux only. Field labels (`Label.field` targets) are not ported (`docs/RUST-GAPS.md`). Underscores in text that
   comes from the user must go through `Button::new`, which never parses.
-- `SGD_STATUS_DEMO=busy|busy-plain|busy-long|error|error-long|notice|notice-two|notice-long` puts the status row into a
-  state 1.5 s after the window opens, for `tools/gpui/capture.cs` (`views/status_bar/demo.rs`).
+  **Menus and flyout footers:** a `CommandMenu` item takes the registry's `access_text` for its command ("_Fetch"): the
+  letter is drawn underlined while the menu is open, the help text ends "(Alt+F)" and typing the letter (no modifier)
+  chooses the item (`CommandMenu::on_key_down`, which stops the key). A selector flyout's footer commands register their
+  keys with `AccessKeys` like buttons (Alt+letter, underline while Alt is held).
 
 A view's own keys are GPUI actions bound in its key context with a `bind_keys` called from `app::run` (see
 `title_bar::selector`; the window's own are in `workspace::bind_keys`).
 The stash pane and the Submodules list have no focus handle of their own: their Esc, Backspace, Alt+Left and Enter go through
 `Workspace::on_key_down` to `ChangesTab::handle_key`, and Up and Down through `ChangesTab::move_selection`.
+The stash row and the Submodules row are buttons (C#): each has a focus handle (a tab stop, a ring for keyboard focus) and
+Enter or Space press it (`sidebar_row`, the `SgButton` context). `ChangesTab::follow_pane_focus` moves the keyboard with the
+pane, as `Sidebar.OnStashPageChanged` and `OnSubmodulesPageChanged` do: an opened pane takes it in the lists (the sidebar's
+handle), a pane closed with Back (a Submodules list: any way) returns it to its row. The sidebar's handle is an accessible
+group named for what it holds ("Changes", "Commits", "Stashes"), and the selected row of the shown list claims the active
+descendant, so a screen reader reads that row.
+- **Context menus** open on the press, as C#'s `ContextFlyout` does: the row's right-press handler gives the sidebar's handle
+  the focus, selects the row, opens the `CommandMenu` and calls `window.prevent_default()` (a press otherwise moves focus
+  to the window's root, which takes it from the menu; the menu returns focus to the handle when it closes). The menu key and
+  Shift+F10 (`ShowContextMenu`, bound in `SgWorkspace`) open it by the selected row while the lists hold the focus:
+  `ChangesTab::open_context_menu` (a Changes file, or the open stash's file), `HistoryTab::open_context_menu` (the shown
+  commit). With the diff focused the key opens the diff's own menu (`ComparisonPane::open_context_menu_by_key`). A new context menu must do the same.
+- **Text fields per OS** (`text_input::bindings`, `controls::text_area::bindings`, unit-tested for both): Select all and the
+  clipboard are Ctrl+A, C, V and X on Windows and Linux, and Cmd+A, C, V and X on macOS, where Ctrl+A is the line start and
+  Ctrl+E the line end (Cocoa). Primary+Enter (the composer's Commit) is Cmd+Enter on the Mac through the command registry's
+  chord (`CommandRegistry::dispatch_keystroke`, unit-tested for `OsFamily::MacOs`); the text area's own Enter is a newline only
+  without a modifier. None of this was run on a Mac (no Mac here).
+- **Down in History's search box** moves into the commit list without changing the selection and Up there does nothing
+  (C#: `OnSearchKeyDown`, `Workspace::search_box_arrow`).
 
 ### Test harness
 
@@ -280,8 +308,43 @@ on a disposable checkout, in a `VisualTestContext`, with a private Git configura
 middle of a probe), `click_at`, `press` (GPUI keystrokes; `primary()` is "ctrl" or "cmd"), `command`. The test window
 draws after every change, so probes are those of the latest frame. `views/view_tests.rs` has two examples. Put an
 area's tests in `views/<area>/tests.rs` (`#[cfg(test)] mod tests;`), named after what the user sees, as the
-equivalents of that area's C# self-checks. Run them with
-`cargo test -p sgd_app --profile dev-opt --lib views::`.
+equivalents of that area's C# self-checks (write them `#[sgd_selfcheck_macros::view_test]`, so the binary's `--selfcheck`
+runs them too). Run them with `cargo test -p sgd_app --profile dev-opt --lib views::`.
+
+### Headless self-checks and renders
+
+`simple-git-desktop --selfcheck --area <name>` and `--shots <dir> --area <name>` (`crates/sgd_app/src/selfcheck`; CI and
+the package smoke tests run them on the real binary; they need the default `selfcheck` cargo feature, which every build
+has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identity: <name or none>` first and exits with
+0 (all passed), 1 (a check failed, or an area has no checks) or 2 (bad arguments, no Git).
+
+- **Self-check.** The real window and shell run on GPUI's **test platform** (`gpui/test-support`, in the binary): no native
+  window, a deterministic dispatcher, real Git on disposable repositories, temporary settings (`CheckForUpdates` off),
+  a private Git configuration (`Isolation`, which reuses `views::test_support::common`), no HTTP client. The checks are
+  the view tests: a test is written `#[sgd_selfcheck_macros::view_test]` instead of `#[gpui::test]`, which is
+  `#[gpui::test]` under `cargo test` and also registers the function in `selfcheck::registry`, so the binary runs the same
+  steps, one fresh `TestAppContext` each, with a failed assertion reported as `FAIL <check>` and its place. Write new view
+  tests with `view_test`; the module of the test file chooses the area (`registry::areas_of`: `title_bar` is `header`,
+  `changes`, `stash` and `comparison` are `changes`, `history` and `cherry_pick_banner` are `history` (cherry-pick ones
+  also `cherrypick`), `settings_views_tests` is `settings`, `submodules`; everything else, `selfcheck::package`'s checks
+  of the executable's own assets, version and Git discovery included, is `shell`). A module with view tests must be
+  compiled for `any(test, feature = "selfcheck")`. `--list` prints an area's checks, `--filter <text>` runs those whose name
+  contains it. `--area all` runs `shell`, `header`, `changes`, `settings`, `history` and `submodules` each in a child
+  process (20 minutes each at most) and prints `PASS|FAIL  <area>  exit <code>  <s> s` lines; `--repo` and `--large` are
+  refused (the checks make their own repositories; large ones are the bench's job).
+- **Renders.** `--shots` needs pixels, which the test platform does not draw on Windows, so it uses the real platform
+  with windows that are **never shown** (`show: false`): `Window::draw` and `Window::render_to_image` read the window
+  back from Direct3D 11 (Windows) or Metal (macOS). Input goes to the window's own event path (`Window::dispatch_event`),
+  never to the system. Areas: `shell`, `header`, `changes`, `history`, `cherrypick`, `settings`, `stash`, `submodules`,
+  `sync`, `speedup`, or `all`; each scene (`selfcheck/shots/scenes.rs`) opens a fresh window on a fixture
+  (`shots/fixture.rs`, the port of `New-ChangesFixture.ps1` with stash and submodule variants), runs its steps and writes
+  `<dir>/<area>-<scene>-<light|dark>-<w>x<h>[-<shot>].png` at 1270 × 810 and 1040 × 608. They are at the machine's display
+  scale (the C# renders at 1.0, 1.5 and 2.0), and a Linux window cannot be read back at this GPUI pin (exit 2).
+  A new scene is a few `Step`s; add a new sample dialog to `dialogs::samples`.
+- **Left to the bench or to other tools:** timing budgets (dialog within 150 ms of its command, with `SlowGit`) need a
+  real window and clock, so the bench's scenarios keep them; the view tests check that a dialog is in the window in the
+  update that opens it (`dialogs::host`). Anything that needs real input (a drag, the screen reader's tree) stays with
+  `tools/gpui/capture.cs`.
 
 ### Ownership for the view agents
 

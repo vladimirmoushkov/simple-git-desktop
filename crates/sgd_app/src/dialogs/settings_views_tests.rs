@@ -115,7 +115,7 @@ fn is_closed<D: sgd_workspace::dialogs::DialogModel>(f: &mut Fixture, dialog: &E
     dialog.read_with(f.cx, |dialog, _| dialog.dialog().is_closed())
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn settings_is_in_the_window_in_the_frame_of_its_command_and_typing_edits_the_git_path(cx: &mut TestAppContext) {
     let mut f = fixture(cx, 0);
     assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
@@ -135,7 +135,7 @@ fn settings_is_in_the_window_in_the_frame_of_its_command_and_typing_edits_the_gi
     assert!(is_closed(&mut f, &dialog));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_about_group_carries_the_licence_and_the_theme_follows_the_keyboard(cx: &mut TestAppContext) {
     let mut f = fixture(cx, 0);
     assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
@@ -162,7 +162,7 @@ fn the_about_group_carries_the_licence_and_the_theme_follows_the_keyboard(cx: &m
     assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.theme()), ThemePreference::Dark);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_identities_list_moves_with_the_arrows_and_enter_edits_the_selected_profile(cx: &mut TestAppContext) {
     let mut f = fixture(cx, 3);
     assert!(run(&mut f, settings_commands::EDIT_IDENTITIES));
@@ -186,7 +186,7 @@ fn the_identities_list_moves_with_the_arrows_and_enter_edits_the_selected_profil
     assert!(current::<IdentitiesDialog>(&mut f).is_some());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_profile_is_removed_after_its_confirmation(cx: &mut TestAppContext) {
     let mut f = fixture(cx, 2);
     assert!(run(&mut f, settings_commands::EDIT_IDENTITIES));
@@ -208,7 +208,7 @@ fn a_profile_is_removed_after_its_confirmation(cx: &mut TestAppContext) {
 // -------------------------------------------------------------------------------------------------------------------
 // What a screen reader gets (C#'s names: `SettingsDialogView.axaml`, `IdentitiesDialogView.axaml`).
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_screen_reader_hears_the_settings_names_of_the_csharp_app(cx: &mut TestAppContext) {
     use gpui::Role;
 
@@ -236,7 +236,7 @@ fn a_screen_reader_hears_the_settings_names_of_the_csharp_app(cx: &mut TestAppCo
     assert!(tree.unnamed_controls().is_empty(), "unnamed controls in\n{}", tree.outline());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_identities_list_announces_the_selected_profile_with_its_place(cx: &mut TestAppContext) {
     use gpui::Role;
 

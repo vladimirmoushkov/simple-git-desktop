@@ -372,7 +372,7 @@ impl Render for Dropdown {
                     // The detail takes the spare room itself; without one a spacer keeps the chevron at the right.
                     .when(label_detail_none, |d| d.child(div().flex_1()))
                     .child(icon(
-                        ic::CHEVRON_DOWN,
+                        ic::CHEVRON_COMBO,
                         12.,
                         if enabled { palette.text_muted } else { palette.text_disabled },
                     ))

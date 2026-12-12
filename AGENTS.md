@@ -78,6 +78,11 @@ dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --selfcheck 
 dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --shots artifacts/shots --area changes
 ```
 
+**The Rust edition** (`crates/`, on `gpui/*` branches) has the same two modes in its own binary, `simple-git-desktop
+--selfcheck --area <name>` and `--shots <dir> --area <name>`, with the same exit-code rule. Its self-checks are the view
+tests themselves (`#[sgd_selfcheck_macros::view_test]`) run on GPUI's test platform, its renders are windows that are never
+shown; see `docs/RUST.md`, "Headless self-checks and renders". The rest of this section describes the C# app.
+
 Which area covers what:
 
 | Feature | Self-check | Screenshots |

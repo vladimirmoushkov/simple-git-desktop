@@ -14,10 +14,12 @@
 #     --keep                 keep the working folder
 #     --quick                skip --selfcheck and --shots (for a second display server run)
 #     --edition NAME         csharp, rust or auto (default: the manifest's "edition", else rust when the package has
-#                            app/licenses/THIRD-PARTY-LICENSES.txt). The Rust edition runs `--version` instead of the
-#                            self-check and the render (marked WAIT: the Rust app has no such modes yet; --with-selfcheck
-#                            runs the self-check once it has) and starts on a disposable repository made with git alone
-#                            (no pwsh). Its start-up run needs a GPU or a software Vulkan driver (mesa-vulkan-drivers).
+#                            app/licenses/THIRD-PARTY-LICENSES.txt). The Rust edition runs `--version` and the
+#                            self-check (the view tests' own steps on GPUI's test platform: no display needed), has no
+#                            render step (GPUI at its pin cannot read a Linux window back as an image) and starts on a
+#                            disposable repository made with git alone (no pwsh). Its start-up run needs a GPU or a
+#                            software Vulkan driver (mesa-vulkan-drivers). --with-selfcheck is accepted and does nothing:
+#                            the self-check always runs unless --quick.
 #
 # Steps: package SHA-256 and size against the manifest (or SHA256SUMS); unpack into a fresh folder; every file's size,
 # SHA-256 and mode against the manifest, no extra files; ldd on every ELF file (no "not found"); --selfcheck --area all;
@@ -41,7 +43,6 @@ scenario=cold-launch
 keep=0
 quick=0
 edition=auto
-with_selfcheck=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --manifest) manifest=$2; shift 2 ;;
@@ -54,7 +55,7 @@ while [ $# -gt 0 ]; do
     --keep) keep=1; shift ;;
     --quick) quick=1; shift ;;
     --edition) edition=$2; shift 2 ;;
-    --with-selfcheck) with_selfcheck=1; shift ;;
+    --with-selfcheck) shift ;;   # the Rust self-check always runs now
     *) echo "smoke-linux.sh: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -74,7 +75,6 @@ trap cleanup EXIT
 pass() { echo "PASS  $*"; }
 fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
 info() { echo "INFO  $*"; }
-wait_for() { echo "WAIT  $*"; }   # not a failure: the step cannot run yet
 finish() {
   echo "=== $(if [ "$failures" -eq 0 ]; then echo "smoke test passed"; else echo "smoke test FAILED ($failures)"; fi) ==="
   [ "$failures" -eq 0 ] && exit 0 || exit 1
@@ -160,14 +160,17 @@ if [ "$edition" = rust ]; then
     [ -s "$app/licenses/$f" ] || fail "app/licenses/$f is missing"
   done
   [ "$(LC_ALL=C ls "$app" | tr '\n' ' ')" = "SimpleGitDesktop licenses " ] && pass "app/ is the executable and licenses/" || fail "app/ holds: $(LC_ALL=C ls "$app" | tr '\n' ' ')"
-  if [ "$with_selfcheck" -eq 1 ] && [ "$quick" -eq 0 ]; then
+  if [ "$quick" -eq 0 ]; then
     start=$(date +%s)
     if (cd "$work" && TMPDIR="$work" timeout 1800 "$app/SimpleGitDesktop" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
-      pass "--selfcheck --area all ($(( $(date +%s) - start )) s)"
-    else fail "--selfcheck --area all (exit $?)"; tail -n 20 "$work/selfcheck.log" | sed 's/^/  | /'; fi
+      pass "--selfcheck --area all ($(( $(date +%s) - start )) s): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s; ", $2, $1}')"
+    else
+      fail "--selfcheck --area all (exit $?): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s %s %s; ", $2, $1, $3, $4}')"
+      grep -v '^PASS' "$work/selfcheck.log" | tail -n 40 | sed 's/^/  | /'
+    fi
+    info "--shots: not run on Linux (GPUI at this pin cannot read a Linux window back as an image)"
   else
-    wait_for "--selfcheck --area all: waiting for the Rust app's self-check mode (--with-selfcheck runs it once it exists)"
-    wait_for "--shots: waiting for the Rust app's render mode"
+    info "--quick: --selfcheck skipped"
   fi
   # A disposable repository, fictional names; Git with a private global configuration.
   checkout="$work/fixture/work"

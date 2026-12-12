@@ -372,7 +372,7 @@ fn removing_a_repository_forgets_its_entries() {
     let removed = if cfg!(target_os = "linux") {
         assert_eq!(RepositoryRegistry::remove_entry(&mut settings, &other_case), None);
         assert_eq!(settings.recent.len(), 3);
-        format!("{orchard}\\")
+        rooted(r"C:\dev\orchard\.git\")
     } else {
         other_case
     };

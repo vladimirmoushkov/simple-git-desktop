@@ -23,7 +23,7 @@ use gpui::{
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
-use crate::kit::tip;
+use crate::kit::{popup_bounds, set_popup_open, tip};
 use crate::palette::Palette;
 use crate::views::command;
 
@@ -140,6 +140,8 @@ impl Focusable for CommandMenu {
 impl CommandMenu {
     /// `name` is the accessible name of the menu ("Commit actions").
     pub fn new(name: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let id = cx.entity_id();
+        cx.on_release(move |_, cx| set_popup_open(id, false, cx)).detach();
         Self {
             name: name.into(),
             min_width: DEFAULT_MIN_WIDTH,
@@ -289,6 +291,7 @@ impl CommandMenu {
         // As C#'s `MenuFlyout`: the first enabled item has the keyboard at once.
         let highlighted = rows.iter().position(|row| matches!(row, Row::Item { enabled: true, .. }));
         self.open = Some(Open { position, anchor, rows, highlighted });
+        set_popup_open(cx.entity_id(), true, cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -298,6 +301,7 @@ impl CommandMenu {
         if self.open.take().is_none() {
             return;
         }
+        set_popup_open(cx.entity_id(), false, cx);
         match self.return_focus.take() {
             Some(handle) => window.focus(&handle, cx),
             None => window.blur(cx),
@@ -523,6 +527,7 @@ impl Render for CommandMenu {
                     .border_color(palette.popup_line)
                     .shadow_lg()
                     .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(window, cx)))
+                    .child(popup_bounds(cx.entity_id()))
                     .children(rows),
             ),
         )

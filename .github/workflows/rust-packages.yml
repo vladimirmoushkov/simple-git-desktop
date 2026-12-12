@@ -1,0 +1,230 @@
+# Builds the release packages of the Rust (GPUI) edition on Windows x64, Linux x64 and macOS on Apple silicon, checks
+# them, and uploads them as artifacts: zip, MSI and MSIX; tar.gz, .deb, .rpm and Arch package; zip and DMG.
+# What each job runs is `pwsh packaging/build.ps1 -Edition rust` and the smoke test of packaging/smoke-*.{ps1,sh}
+# (docs/PACKAGING.md, "The Rust edition"). Nothing is published: a release is made by hand from these artifacts, and
+# release-smoke.yml tests the published files.
+#
+# A dist build (thin LTO, one code generation unit) takes 20 to 40 minutes per system, so this workflow does not run on
+# every push: by hand, on a version tag, and on pull requests that touch the packaging.
+name: Rust packages
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - "packaging/**"
+      - ".github/workflows/rust-packages.yml"
+      - "Cargo.toml"
+      - "crates/sgd_app/build.rs"
+      - "crates/sgd_app/src/cli.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    name: Windows x64 (zip, MSI, MSIX)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # WiX (the MSI) is a .NET tool, restored from .config/dotnet-tools.json; the MSIX tools come from a NuGet package.
+      - name: .NET SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-dist-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-dist-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Packages (packaging/build.ps1 -Edition rust)
+        id: build
+        shell: pwsh
+        run: pwsh -NoProfile -File packaging/build.ps1 -Edition rust -Runtime win-x64
+
+      - name: Zip (packaging/smoke-windows.ps1)
+        id: smoke
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem artifacts/packages -Recurse -Filter 'SimpleGitDesktop-*-win-x64.zip' | Select-Object -First 1
+          pwsh -NoProfile -File packaging/smoke-windows.ps1 $zip.FullName -Edition rust -WorkDir (Join-Path $env:RUNNER_TEMP 'smoke')
+          exit $LASTEXITCODE
+
+      - name: Upload packages
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-packages-windows-x64
+          path: |
+            artifacts/packages/*/SimpleGitDesktop-*
+            artifacts/packages/*/SHA256SUMS
+            artifacts/packages/*/build-*.log
+          retention-days: 14
+          if-no-files-found: error
+
+  linux:
+    name: Linux x64 (tar.gz, deb, rpm, Arch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo-debian/registry/index
+            ~/.cargo-debian/registry/cache
+            ~/.cargo-debian/git/db
+            target
+          key: cargo-dist-debian12-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-dist-debian12-
+
+      # In a Debian 12 container, so the executable needs glibc 2.36 at most (Debian 12, Ubuntu 24.04, Fedora 42...).
+      - name: Build the executable (packaging/rust/linux-build.sh, Debian 12)
+        run: |
+          mkdir -p "$HOME/.cargo-debian"
+          docker run --rm -v "$PWD:/src" -v "$HOME/.cargo-debian:/root/.cargo" -w /src \
+            -e "SGD_COMMIT=$(git rev-parse --short=10 HEAD)" -e CARGO_INCREMENTAL=0 -e CARGO_TERM_COLOR=always \
+            debian:12 sh packaging/rust/linux-build.sh
+          sudo chown -R "$(id -u):$(id -g)" target
+
+      # The tar.gz natively (GNU tar, objdump and file are on the runner), the .deb, .rpm and Arch package with nFPM in
+      # Docker (packaging/installers/linux.ps1).
+      - name: Packages (packaging/build.ps1 -Edition rust)
+        shell: pwsh
+        run: pwsh -NoProfile -File packaging/build.ps1 -Edition rust -Runtime linux-x64 -Binary target/dist/simple-git-desktop -NoDocker
+
+      # Each package installed with its own package manager in a clean container of its distribution: the dependency
+      # lists are what makes `ldd` find every library (packaging/rust/linux-package-test.sh).
+      - name: Install tests (deb, rpm, Arch)
+        run: |
+          pkg=$(dirname "$(ls artifacts/packages/*/SHA256SUMS)")
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          status=0
+          run() {  # <image> <format> <file pattern>
+            file=$(cd "$pkg" && ls $3 | head -n 1)
+            echo "::group::$2 in $1"
+            docker run --rm -v "$PWD/$pkg:/pkg:ro" -v "$PWD/packaging:/scripts:ro" "$1" \
+              sh /scripts/rust/linux-package-test.sh "$2" "/pkg/$file" "$version" || status=1
+            echo "::endgroup::"
+          }
+          run ubuntu:24.04 deb '*_amd64.deb'
+          run debian:12 deb '*_amd64.deb'
+          run fedora:45 rpm '*.x86_64.rpm'
+          run archlinux:latest archlinux '*-x86_64.pkg.tar.zst'
+          exit $status
+
+      # The tar.gz's own checks, then one start on Xvfb (Mesa's software Vulkan driver: the runner has no GPU).
+      - name: tar.gz (packaging/smoke-linux.sh)
+        run: |
+          sudo apt-get update -qq
+          # The tar.gz relies on the system's libraries: the README's list for Ubuntu 24.04 (the same line the README and
+          # the deb's dependencies come from), plus the display server.
+          libs=$(sed -n 's/^ubuntu-24.04: //p' packaging/rust/runtime-packages.txt)
+          sudo apt-get install -y -qq xvfb $libs
+          tar=$(ls artifacts/packages/*/SimpleGitDesktop-*-linux-x64.tar.gz)
+          sh packaging/smoke-linux.sh "$tar" --edition rust --display xvfb --work "$RUNNER_TEMP/smoke"
+
+      - name: Upload packages
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-packages-linux-x64
+          path: |
+            artifacts/packages/*/SimpleGitDesktop-*
+            artifacts/packages/*/simple-git-desktop*
+            artifacts/packages/*/SHA256SUMS
+            artifacts/packages/*/build-*.log
+          retention-days: 14
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64 (zip, DMG)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          command -v pwsh || brew install --cask powershell
+
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-dist-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-dist-${{ runner.os }}-${{ runner.arch }}-
+
+      # Builds the executable, makes the bundle, signs it ad hoc, zips it, builds the DMG. The scripts start the
+      # unzipped bundle and the one inside the image with --version, so a bundle that does not start stops the build.
+      - name: Packages (packaging/build.ps1 -Edition rust)
+        run: pwsh -NoProfile -File packaging/build.ps1 -Edition rust -Runtime osx-arm64
+
+      - name: Zip (packaging/smoke-macos.sh)
+        run: |
+          zip=$(ls artifacts/packages/*/SimpleGitDesktop-*-osx-arm64.zip)
+          sh packaging/smoke-macos.sh "$zip" --edition rust --work "$RUNNER_TEMP/smoke-zip"
+
+      - name: DMG (packaging/smoke-macos.sh)
+        run: |
+          dmg=$(ls artifacts/packages/*/SimpleGitDesktop-*-osx-arm64.dmg)
+          sh packaging/smoke-macos.sh "$dmg" --edition rust --work "$RUNNER_TEMP/smoke-dmg"
+
+      - name: Upload packages
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-packages-macos-arm64
+          path: |
+            artifacts/packages/*/SimpleGitDesktop-*
+            artifacts/packages/*/SHA256SUMS
+            artifacts/packages/*/build-*.log
+          retention-days: 14
+          if-no-files-found: error

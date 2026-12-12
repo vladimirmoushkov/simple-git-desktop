@@ -10,6 +10,13 @@
 #     --work DIR             fresh working folder (default: mktemp); must not exist or be empty
 #     --fixture-script FILE  New-ChangesFixture.ps1 (default: ../src/SimpleGit.Desktop/Shots/ next to this script)
 #     --no-start             skip the start on the desktop (step 5)
+#     --edition NAME         csharp, rust or auto (default: rust when the bundle has Contents/Resources/licenses/
+#                            THIRD-PARTY-LICENSES.txt). The Rust edition runs the bundle's executable with `--version`
+#                            (a bundle that does not start was shipped twice: 0.33.0 and 0.34.0) instead of the
+#                            self-check and a render of the shell area (--selfcheck --area all and --shots, headless:
+#                            the bundle's executable runs the view tests' own steps and draws windows that are never
+#                            shown), and needs no pwsh: its repository is made with git alone. --with-selfcheck is
+#                            accepted and does nothing (the self-check always runs).
 #     --keep                 keep the working folder
 #
 # Steps:
@@ -27,7 +34,7 @@
 # Needs: ditto, hdiutil, codesign, spctl, lipo, shasum, git, pwsh (PowerShell 7, for the fixture script).
 set -u
 
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
 [ $# -ge 1 ] || { usage >&2; exit 2; }
 case "$1" in -h|--help) usage; exit 0 ;; esac
 pkg=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
@@ -43,6 +50,7 @@ sha256sums=""
 work=""
 fixture_script="$here/../src/SimpleGit.Desktop/Shots/New-ChangesFixture.ps1"
 start_app=1
+edition=auto
 keep=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,6 +59,8 @@ while [ $# -gt 0 ]; do
     --work) work=$2; shift 2 ;;
     --fixture-script) fixture_script=$2; shift 2 ;;
     --no-start) start_app=0; shift ;;
+    --edition) edition=$2; shift 2 ;;
+    --with-selfcheck) shift ;;   # the Rust self-check always runs now
     --keep) keep=1; shift ;;
     *) echo "smoke-macos.sh: unknown option $1" >&2; exit 2 ;;
   esac
@@ -143,6 +153,10 @@ else
 fi
 [ -n "$app" ] && [ -d "$app" ] || { fail "no .app bundle in the package"; finish; }
 exe="$app/Contents/MacOS/SimpleGitDesktop"
+if [ "$edition" = auto ]; then
+  if [ -f "$app/Contents/Resources/licenses/THIRD-PARTY-LICENSES.txt" ]; then edition=rust; else edition=csharp; fi
+fi
+info "edition: $edition"
 
 # ---------------------------------------------------------------- 3. the bundle and its signature
 plist="$app/Contents/Info.plist"
@@ -166,6 +180,55 @@ code=$?
 info "Gatekeeper (spctl --assess --type execute, exit $code; expected to reject an app that is not notarized): $(tr '\n' ' ' <"$work/spctl.log")"
 
 # ---------------------------------------------------------------- 4. headless checks
+if [ "$edition" = rust ]; then
+  out=$("$exe" --version 2>&1); code=$?
+  case "$out" in
+    "Simple Git Desktop ${version}"*) [ "$code" -eq 0 ] && pass "Contents/MacOS/SimpleGitDesktop --version: $out" || fail "--version exit $code: $out" ;;
+    *) fail "--version (exit $code) printed: $out" ;;
+  esac
+  for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.txt Inter-OFL.txt JetBrainsMono-OFL.txt Lucide-LICENSE.txt; do
+    [ -s "$app/Contents/Resources/licenses/$f" ] || fail "Contents/Resources/licenses/$f is missing"
+  done
+  mkdir -p "$work/tmp"; started=$(date +%s)
+  if (cd "$work" && TMPDIR="$work/tmp/" "$exe" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
+    pass "--selfcheck --area all ($(( $(date +%s) - started )) s): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s; ", $2, $1}')"
+  else
+    fail "--selfcheck --area all (exit $?)"; grep -v '^PASS' "$work/selfcheck.log" | tail -n 40 | indent
+  fi
+  if (cd "$work" && TMPDIR="$work/tmp/" "$exe" --shots "$work/shots" --area shell) >"$work/shots.log" 2>&1; then
+    count=$(find "$work/shots" -name '*.png' -size +1k | wc -l | tr -d ' ')
+    [ "$count" -gt 0 ] && pass "--shots --area shell: $count PNG files" || fail "--shots wrote no PNG files"
+  else
+    fail "--shots exit $?"; tail -n 15 "$work/shots.log" | indent
+  fi
+  # A disposable repository (fictional names) made with git alone.
+  mkdir -p "$work/tmp" "$work/fixture/work"
+  checkout="$work/fixture/work"
+  printf '[user]\n\tname = Smoke Test\n\temail = smoke@example.com\n[init]\n\tdefaultBranch = main\n' >"$work/fixture/gitconfig"
+  export GIT_CONFIG_GLOBAL="$work/fixture/gitconfig" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+  git -C "$checkout" init -q && printf 'smoke\n' >"$checkout/README.md" && git -C "$checkout" add -A && git -C "$checkout" commit -q -m 'Initial commit' &&
+    printf 'smoke\nchanged\n' >"$checkout/README.md" || { fail "fixture repository"; finish; }
+  if [ "$start_app" -eq 0 ]; then info "--no-start: the start on the desktop was skipped"; finish; fi
+  mkdir -p "$work/start"
+  trace="$work/start/trace.jsonl"
+  SIMPLE_GIT_DESKTOP_BENCH_SCENARIO=cold-launch SIMPLE_GIT_DESKTOP_BENCH_TRACE="$trace" \
+    SIMPLE_GIT_DESKTOP_SETTINGS_PATH="$work/start/settings.json" TMPDIR="$work/tmp/" \
+    "$exe" "$checkout" >"$work/start/app.log" 2>&1 &
+  pid=$!
+  waited=0
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 300 ]; do sleep 1; waited=$((waited + 1)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null; sleep 2; kill -9 "$pid" 2>/dev/null   # only the process this script started
+    code='timed out after 300 s'
+  else code=0; wait "$pid" || code=$?; fi
+  if [ "$code" = 0 ] && grep -q '"ev":"usable"' "$trace" 2>/dev/null && grep -q '"ev":"end"' "$trace"; then
+    pass "started on the desktop (cold-launch): exit 0, usable and end in the trace (one run, not a measurement)"
+  else
+    tail -n 20 "$work/start/app.log" | indent
+    fail "start on the desktop: exit $code; trace events: $(grep -o '"ev":"[a-z-]*"' "$trace" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"
+  fi
+  finish
+fi
 if ! command -v pwsh >/dev/null 2>&1; then fail "pwsh not found: the checks' fixture script needs PowerShell 7"; finish; fi
 [ -f "$fixture_script" ] || { fail "fixture script not found: $fixture_script"; finish; }
 # The app looks for Shots/ in its base folder, Contents/Resources/app: the .NET launcher resolves the main assembly's

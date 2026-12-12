@@ -1,0 +1,243 @@
+//! Application start: assets and fonts, colours, the main window. Port of `Desktop/Program.cs` and `App.axaml.cs`:
+//! the start-up read begins before GPUI, the settings load on the main thread meanwhile, and the window hosts the
+//! shell (`sgd_workspace::shell::ShellViewModel`).
+//!
+//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
+//! The renders of dialogs and states are `--shots` (`selfcheck::shots`), not environment variables.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{
+    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, WindowAppearance, WindowBounds, WindowOptions,
+    font, px, size,
+};
+use gpui_platform::application;
+use sgd_workspace::platform::{OsInfo, PackagedApp, ToolDiscovery};
+use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
+use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
+use sgd_workspace::workflow::StartupRead;
+use theme::{LoadThemes, ThemeSettingsProvider, UiDensity};
+
+use crate::assets::{self, Assets};
+use crate::dialogs::DialogPlatform;
+use crate::palette::Palette;
+use crate::platform::{UreqFetcher, create_platform_services};
+use crate::workspace::Workspace;
+
+/// Fonts and sizes for Zed's `ui` components (their typography asks the theme for them); the shell itself does not
+/// use `ui`, but a pane or later work that does would panic without this.
+struct AppFonts {
+    ui: Font,
+    buffer: Font,
+}
+
+impl ThemeSettingsProvider for AppFonts {
+    fn ui_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
+        &self.ui
+    }
+    fn buffer_font<'a>(&'a self, _cx: &'a App) -> &'a Font {
+        &self.buffer
+    }
+    fn ui_font_size(&self, _cx: &App) -> Pixels {
+        px(13.)
+    }
+    fn buffer_font_size(&self, _cx: &App) -> Pixels {
+        px(12.)
+    }
+    fn ui_density(&self, _cx: &App) -> UiDensity {
+        UiDensity::Default
+    }
+}
+
+const MIN_SIZE: (f32, f32) = (1040., 608.);
+
+fn palette_for(cx: &App) -> Palette {
+    match std::env::var("SGD_THEME").ok().as_deref() {
+        Some("dark") => Palette::dark(),
+        Some("light") => Palette::light(),
+        _ => match cx.window_appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Palette::dark(),
+            _ => Palette::light(),
+        },
+    }
+}
+
+fn window_size() -> (f32, f32) {
+    std::env::var("SGD_WINDOW")
+        .ok()
+        .and_then(|value| {
+            let (w, h) = value.split_once(['x', 'X'])?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .unwrap_or((1270., 810.))
+}
+
+/// Starts the app. `repository` is the checkout to open (the first command-line argument).
+/// Diagnostics: with `SGD_LOG` set to a folder, GPUI's and the app's log (debug and above) goes to
+/// `gpui-<process id>.log` there. Off otherwise.
+struct FileLog(std::sync::Mutex<std::fs::File>);
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Debug
+    }
+    fn log(&self, r: &log::Record) {
+        use std::io::Write;
+        if self.enabled(r.metadata()) {
+            let utc = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let _ = writeln!(self.0.lock().unwrap(), "{utc:.1} {} {} {}", r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// What every start sets up before a window opens: the embedded fonts, the theme and its font provider, the colours
+/// and the key bindings. The headless renders (`selfcheck::shots`) call it too.
+pub fn init_globals(cx: &mut App) {
+    assets::register_fonts(cx);
+    theme::init(LoadThemes::JustBase, cx);
+    theme::set_theme_settings_provider(
+        Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
+        cx,
+    );
+    cx.set_global(palette_for(cx));
+    crate::text_input::bind_keys(cx);
+    crate::views::title_bar::selector::bind_keys(cx);
+    crate::workspace::bind_keys(cx);
+    crate::controls::bind_keys(cx);
+    crate::dialogs::bind_keys(cx);
+}
+
+/// C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the system's Git
+/// discovery), then the shell with the watcher and the Git discovery they carry.
+pub fn build_shell(
+    settings: SettingsStore,
+    startup: Option<Arc<StartupRead>>,
+    cx: &mut App,
+) -> gpui::Entity<ShellViewModel> {
+    let services = create_platform_services(settings.current().theme, None, cx);
+    cx.set_global(DialogPlatform { files: services.files.clone() });
+    cx.new(|cx| {
+        let mut shell = ShellViewModel::new(
+            ShellOptions {
+                discovery: services.git.clone(),
+                watcher: services.watcher.clone(),
+                settings,
+                comparisons: None,
+                os: OsInfo::current(),
+                clock: Arc::new(sgd_workspace::threading::SystemClock),
+            },
+            cx,
+        );
+        // The settings feature (its commands and dialogs, the update check, the header's actions) before `start`,
+        // which opens the repository.
+        shell.attach_settings(
+            SettingsOptions {
+                platform: services.clone(),
+                discovery: Arc::new(ToolDiscovery::current()),
+                running: ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+                packaged: PackagedApp::is_packaged(),
+            },
+            cx,
+        );
+        if let Some(startup) = startup {
+            shell.use_startup_read(startup, cx);
+        }
+        shell
+    })
+}
+
+pub fn run() {
+    if let Some(dir) = std::env::var_os("SGD_LOG")
+        && let Ok(file) =
+            std::fs::File::create(std::path::Path::new(&dir).join(format!("gpui-{}.log", std::process::id())))
+    {
+        let _ = log::set_boxed_logger(Box::new(FileLog(std::sync::Mutex::new(file))));
+        log::set_max_level(log::LevelFilter::Debug);
+    }
+    let repository = std::env::args_os().nth(1).map(PathBuf::from);
+    // The first status read starts before GPUI and the window (C#: `StartupRead`).
+    let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path)));
+    // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
+    let mut settings = SettingsStore::new(SettingsLocation::resolve());
+    settings.load();
+    // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
+    // `ShutdownMode.OnLastWindowClose` did not).
+    application().with_assets(Assets).with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
+        crate::bench::init(cx);
+        crate::platform::app_menu::install(cx);
+        init_globals(cx);
+
+        let (width, height) = window_size();
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        // The title row over the system's frame: per OS (`views::title_bar::chrome`, C#: `WindowChrome`).
+        let chrome = crate::views::title_bar::chrome::Chrome::current();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(chrome.titlebar_options()),
+            window_decorations: chrome.decorations(),
+            window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+            // Linux: the Wayland application ID and the X11 window class, which the desktop entry's `StartupWMClass`
+            // names so the launcher groups the window under the app's icon (the entry is `simple-git-desktop.desktop`).
+            app_id: Some("simple-git-desktop".into()),
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            window
+                .observe_window_appearance(|window, cx| {
+                    cx.set_global(palette_for(cx));
+                    window.refresh();
+                })
+                .detach();
+            // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
+            // system's Git discovery), then the shell with the watcher and the Git discovery they carry.
+            let shell = build_shell(settings, startup, cx);
+            // The update check is the app's only network access besides Git: only this start hands it the HTTP
+            // client (never the bench, the tests or the renders).
+            if !sgd_trace::enabled()
+                && let Some(updates) = shell.read(cx).updates().cloned()
+            {
+                updates.update(cx, |updates, cx| updates.enable(Arc::new(UreqFetcher), cx));
+            }
+            let workspace = cx.new(|cx| Workspace::new(shell, repository, window, cx));
+            sgd_workspace::latency::set_main_window(window);
+            crate::bench::start(&workspace, window, cx);
+            if let Some(log) = std::env::var_os("SGD_EVENT_LOG") {
+                log_events(&workspace, std::path::PathBuf::from(log), cx);
+            }
+            workspace
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+/// `SGD_EVENT_LOG=<file>`: appends every `ShellEvent` with its time since the window opened and the bounds the bench
+/// would click, to check the timing hooks without the bench.
+fn log_events(workspace: &gpui::Entity<Workspace>, path: std::path::PathBuf, cx: &mut App) {
+    use std::io::Write;
+    let start = std::time::Instant::now();
+    cx.subscribe(workspace, move |workspace, event: &crate::workspace::ShellEvent, cx| {
+        let bounds = crate::kit::UiBounds::of(cx);
+        let rect = |id: &str| bounds.get(id).map(|b| format!("{b:?}")).unwrap_or_else(|| "-".into());
+        let (tab, idle) = {
+            let workspace = workspace.read(cx);
+            (workspace.current_tab(cx), workspace.is_idle(cx))
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(
+                file,
+                "{:>7.1} ms {event:?} tab={tab:?} idle={idle} tab:history={} unstaged:0={} commit:0={} file:0={}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                rect("tab:history"),
+                rect("unstaged:0"),
+                rect("commit:0"),
+                rect("file:0"),
+            );
+        }
+    })
+    .detach();
+}

@@ -1,0 +1,841 @@
+//! Port of the action side of `HistoryGitTests.cs` (squash, undo, a branch that moved underneath, the copy messages and
+//! the medium fixture) and of the History and comparison commands of `HistoryActions.cs`, through the real shell, its
+//! command registry, its dialogs and real Git. The platform (clipboard, terminal, editor, file picker) is a fake: no
+//! test touches the real clipboard or starts a terminal.
+
+mod common;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use gpui::{App, Entity, Task, TestAppContext};
+use sgd_workspace::commands::{CommandRegistry, history_commands};
+use sgd_workspace::dialogs::DialogModel;
+use sgd_workspace::platform::{
+    ClipboardService, EditorLauncher, FileFilter, FilePicker, ShellLaunchError, ShellLauncher,
+};
+use sgd_workspace::workflow::{
+    CommitItem, HistoryActions, HistoryPlatform, SquashDialog, UndoCommitDialog, WorkspaceView,
+};
+
+use common::{Harness, Sandbox, head, pump, run};
+
+// ---------------------------------------------------------------------------------------------- fakes
+
+#[derive(Default)]
+struct FakeClipboard {
+    texts: RefCell<Vec<String>>,
+    fail: RefCell<bool>,
+}
+
+impl ClipboardService for FakeClipboard {
+    fn set_text(&self, text: &str, _: &mut App) -> anyhow::Result<()> {
+        if *self.fail.borrow() {
+            anyhow::bail!("The clipboard is locked.");
+        }
+        self.texts.borrow_mut().push(text.to_string());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeShell {
+    calls: Mutex<Vec<String>>,
+    terminal: bool,
+    fail: bool,
+}
+
+impl FakeShell {
+    fn record(&self, call: String) -> Result<(), ShellLaunchError> {
+        self.calls.lock().unwrap().push(call);
+        if self.fail { Err(ShellLaunchError::new("The launcher refused.")) } else { Ok(()) }
+    }
+}
+
+impl ShellLauncher for FakeShell {
+    fn open_folder(&self, path: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("open_folder {path}"))
+    }
+
+    fn reveal_file(&self, path: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("reveal_file {path}"))
+    }
+
+    fn open_terminal(&self, directory: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("open_terminal {directory}"))
+    }
+
+    fn open_file(&self, path: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("open_file {path}"))
+    }
+
+    fn open_uri(&self, uri: &str) -> Result<(), ShellLaunchError> {
+        self.record(format!("open_uri {uri}"))
+    }
+
+    fn can_run_in_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    fn run_in_terminal(&self, directory: &str, program: &str, arguments: &[String]) -> Result<(), ShellLaunchError> {
+        self.record(format!("run_in_terminal {directory} | {program} | {}", arguments.join(" ")))
+    }
+}
+
+#[derive(Default)]
+struct FakeEditor {
+    calls: Mutex<Vec<(Option<String>, String)>>,
+}
+
+impl EditorLauncher for FakeEditor {
+    fn open_in_editor(&self, editor_path: Option<&str>, file: &str) -> Result<(), ShellLaunchError> {
+        self.calls.lock().unwrap().push((editor_path.map(str::to_string), file.to_string()));
+        Ok(())
+    }
+}
+
+struct FakeFiles {
+    answer: Option<String>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl FilePicker for FakeFiles {
+    fn pick_folder(&self, _: &str, _: Option<&str>, _: &mut App) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(None))
+    }
+
+    fn pick_file(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &[FileFilter],
+        _: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(None))
+    }
+
+    fn pick_save_file(
+        &self,
+        title: &str,
+        suggested: Option<&str>,
+        start: Option<&str>,
+        filters: &[FileFilter],
+        _: &mut App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        self.asked.borrow_mut().push(format!(
+            "{title} | {} | {} | {}",
+            suggested.unwrap_or(""),
+            start.unwrap_or(""),
+            filters.iter().map(|filter| filter.name.clone()).collect::<Vec<_>>().join(",")
+        ));
+        Task::ready(Ok(self.answer.clone()))
+    }
+}
+
+struct Fakes {
+    clipboard: Rc<FakeClipboard>,
+    shell: Arc<FakeShell>,
+    editor: Arc<FakeEditor>,
+    files: Rc<FakeFiles>,
+}
+
+fn install(h: &Harness, cx: &mut TestAppContext, terminal: bool, answer: Option<PathBuf>) -> Fakes {
+    let fakes = Fakes {
+        clipboard: Rc::new(FakeClipboard::default()),
+        shell: Arc::new(FakeShell { terminal, ..FakeShell::default() }),
+        editor: Arc::new(FakeEditor::default()),
+        files: Rc::new(FakeFiles { answer: answer.map(|path| path.display().to_string()), asked: RefCell::default() }),
+    };
+    let platform = HistoryPlatform {
+        clipboard: fakes.clipboard.clone(),
+        shell: Some(fakes.shell.clone()),
+        editor: Some(fakes.editor.clone()),
+        files: Some(fakes.files.clone()),
+    };
+    actions(h, cx).update(cx, |actions, cx| actions.set_platform(platform, cx));
+    fakes
+}
+
+// ---------------------------------------------------------------------------------------------- helpers
+
+fn actions(h: &Harness, cx: &mut TestAppContext) -> Entity<HistoryActions> {
+    h.shell.read_with(cx, |shell, _| shell.history_actions().clone())
+}
+
+fn registry(h: &Harness, cx: &mut TestAppContext) -> Entity<CommandRegistry> {
+    h.shell.read_with(cx, |shell, _| shell.commands().clone())
+}
+
+fn execute(h: &Harness, cx: &mut TestAppContext, id: &str) -> bool {
+    let commands = registry(h, cx);
+    let window = cx.add_empty_window();
+    window.update(|window, cx| CommandRegistry::execute(&commands, id, window, cx))
+}
+
+fn can_execute(h: &Harness, cx: &mut TestAppContext, id: &str) -> bool {
+    registry(h, cx).read_with(cx, |commands, cx| commands.can_execute(id, cx))
+}
+
+/// The command's tooltip while it is disabled: why it is.
+fn blocked(h: &Harness, cx: &mut TestAppContext, id: &str) -> Option<String> {
+    registry(h, cx).read_with(cx, |commands, _| {
+        let command = commands.get(id).unwrap();
+        (!command.is_enabled()).then(|| command.tooltip().to_string())
+    })
+}
+
+fn label(h: &Harness, cx: &mut TestAppContext, id: &str) -> String {
+    registry(h, cx).read_with(cx, |commands, _| commands.get(id).unwrap().label().to_string())
+}
+
+fn visible(h: &Harness, cx: &mut TestAppContext, id: &str) -> bool {
+    registry(h, cx).read_with(cx, |commands, _| commands.get(id).unwrap().is_visible())
+}
+
+fn row(h: &Harness, cx: &mut TestAppContext, subject: &str) -> Arc<CommitItem> {
+    h.history
+        .read_with(cx, |history, _| history.commits().iter().find(|row| row.subject == subject).cloned())
+        .unwrap_or_else(|| panic!("{subject} is not listed"))
+}
+
+fn select(h: &Harness, cx: &mut TestAppContext, subjects: &[&str]) {
+    let rows: Vec<_> = subjects.iter().map(|subject| row(h, cx, subject)).collect();
+    let primary = rows.first().cloned();
+    h.history.update(cx, |history, cx| history.set_selection(rows, primary, cx));
+}
+
+fn linear(sandbox: &Sandbox, name: &str, count: usize) -> (PathBuf, Vec<String>) {
+    let repo = sandbox.init(name);
+    let mut ids = Vec::new();
+    for index in 1..=count {
+        sandbox.write(&repo, &format!("f{index}.txt"), &format!("{index}\n"));
+        ids.push(sandbox.commit(&repo, &format!("commit {index}")));
+    }
+    (repo, ids)
+}
+
+fn wait_notice(h: &Harness, cx: &mut TestAppContext, text: &str) {
+    assert!(
+        pump(cx, |cx| h.notice(cx).as_deref() == Some(text)),
+        "no notice {text:?}; have {:?}, error {:?}, dialog open {}",
+        h.notice(cx),
+        error_summary(h, cx),
+        h.is_dialog_open(cx)
+    );
+}
+
+fn error_summary(h: &Harness, cx: &mut TestAppContext) -> Option<String> {
+    h.operations.read_with(cx, |operations, _| operations.error().map(|error| error.summary.to_string()))
+}
+
+fn lines(directory: &Path, args: &[&str]) -> Vec<String> {
+    run(directory, args).lines().map(str::to_string).collect()
+}
+
+// ---------------------------------------------------------------------------------------------- squash
+
+// C#: HistoryGitTests.Squashing_three_commits_keeps_later_commits_and_staged_work (through the command and its dialog).
+#[gpui::test]
+fn squashing_three_commits_keeps_later_commits_and_staged_work(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("squash");
+    let (repo, ids) = linear(&sandbox, "repo", 6);
+    let tip_tree = run(&repo, &["rev-parse", "HEAD^{tree}"]).trim().to_string();
+    sandbox.write(&repo, "staged.txt", "staged work\n");
+    run(&repo, &["add", "staged.txt"]);
+
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    select(&h, cx, &["commit 5", "commit 4", "commit 3"]);
+    let plan_ids = h.history.read_with(cx, |history, _| {
+        assert!(history.squash().allowed, "{}", history.squash().reason);
+        history.squash_plan().unwrap().ids()
+    });
+    assert_eq!(plan_ids, vec![ids[2].clone(), ids[3].clone(), ids[4].clone()]);
+    assert_eq!(label(&h, cx, history_commands::SQUASH_COMMITS), "Squash 3 commits…");
+    assert!(visible(&h, cx, history_commands::SQUASH_COMMITS));
+    assert!(!visible(&h, cx, history_commands::UNDO_COMMIT));
+
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.wait_dialog::<SquashDialog>(cx);
+    // The dialog opens on the subjects already held; the full messages load behind it.
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    dialog.update(cx, |dialog, cx| dialog.set_message("squashed 3-5", cx));
+    h.accept(cx);
+    wait_notice(&h, cx, "Squashed 3 commits");
+
+    assert_eq!(lines(&repo, &["log", "--format=%s", "main"]), ["commit 6", "squashed 3-5", "commit 2", "commit 1"]);
+    assert_eq!(run(&repo, &["rev-parse", "HEAD^{tree}"]).trim(), tip_tree);
+    assert_eq!(run(&repo, &["rev-parse", "HEAD~2"]).trim(), ids[1]);
+    assert_eq!(run(&repo, &["diff", "--cached", "--name-only"]).trim(), "staged.txt");
+
+    assert!(pump(cx, |cx| h.history.read_with(cx, |history, _| history.commits().len() == 4)));
+    assert_eq!(h.history.read_with(cx, |history, _| history.selected_commit().unwrap().commit.id.clone()), head(&repo));
+}
+
+#[gpui::test]
+fn the_squash_dialog_holds_the_full_messages_and_needs_one(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("squash_dialog");
+    let repo = sandbox.init("repo");
+    for (index, message) in ["one\n\nfirst body", "two", "three\n\nthird body"].iter().enumerate() {
+        sandbox.write(&repo, "a.txt", &format!("{index}\n"));
+        sandbox.commit(&repo, message);
+    }
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    select(&h, cx, &["three", "two", "one"]);
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.wait_dialog::<SquashDialog>(cx);
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    let message = dialog.read_with(cx, |dialog, _| dialog.message().to_string());
+    assert_eq!(message, "one\n\nfirst body\n\ntwo\n\nthree\n\nthird body");
+    // The dialog can be confirmed only with a message.
+    dialog.update(cx, |dialog, cx| dialog.set_message("   ", cx));
+    assert!(!dialog.read_with(cx, |dialog, cx| dialog.can_accept(cx)));
+    dialog.update(cx, |dialog, cx| dialog.set_message("all three", cx));
+    assert!(dialog.read_with(cx, |dialog, cx| dialog.can_accept(cx)));
+    h.dialogs.read_with(cx, |dialogs, _| assert!(dialogs.is_open()));
+    // Cancelling leaves the branch alone.
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    cx.update(|cx| current.cancel(cx));
+    assert_eq!(lines(&repo, &["log", "--format=%s"]), ["three", "two", "one"]);
+}
+
+// ---------------------------------------------------------------------------------------------- undo
+
+// C#: HistoryGitTests.Undo_moves_the_branch_back_and_keeps_the_changes (through the command and its dialog).
+#[gpui::test]
+fn undo_moves_the_branch_back_and_keeps_the_changes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "1\n");
+    let first = sandbox.commit(&repo, "first");
+    sandbox.write(&repo, "a.txt", "2\n");
+    sandbox.commit(&repo, "second message");
+
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    assert!(h.history.read_with(cx, |history, _| history.undo().allowed));
+    assert!(can_execute(&h, cx, history_commands::UNDO_COMMIT));
+    assert!(execute(&h, cx, history_commands::UNDO_COMMIT));
+    h.wait_dialog::<UndoCommitDialog>(cx);
+    h.accept(cx);
+    wait_notice(&h, cx, "Commit undone · changes unstaged");
+
+    assert_eq!(head(&repo), first);
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().trim(), "2");
+    assert_eq!(run(&repo, &["diff", "--name-only"]).trim(), "a.txt");
+    // The message comes back in the composer and the Changes tab shows it.
+    assert_eq!(h.message(cx), "second message");
+    assert_eq!(h.controller.read_with(cx, |controller, _| controller.view()), WorkspaceView::Changes);
+}
+
+#[gpui::test]
+fn cancelling_the_undo_confirmation_changes_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("undo_cancel");
+    let (repo, ids) = linear(&sandbox, "repo", 2);
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    assert!(execute(&h, cx, history_commands::UNDO_COMMIT));
+    h.wait_dialog::<UndoCommitDialog>(cx);
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    cx.update(|cx| current.cancel(cx));
+    common::drain(cx, 50);
+    assert_eq!(head(&repo), ids[1]);
+    assert_eq!(h.notice(cx), None);
+}
+
+// ---------------------------------------------------------------------------------------------- moved underneath
+
+// C#: HistoryGitTests.A_branch_that_moved_underneath_is_rejected_by_squash_and_undo.
+#[gpui::test]
+fn a_branch_that_moved_underneath_is_rejected_by_squash_and_undo(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("moved");
+    let repo = sandbox.init("repo");
+    for index in 1..=4 {
+        sandbox.write(&repo, "a.txt", &format!("{index}\n"));
+        sandbox.commit(&repo, &format!("commit {index}"));
+    }
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    select(&h, cx, &["commit 4", "commit 3", "commit 2"]);
+
+    // The squash dialog is open when another program commits: Core refuses (it checks the tip under its own lock).
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.wait_dialog::<SquashDialog>(cx);
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    sandbox.write(&repo, "a.txt", "moved\n");
+    let moved = sandbox.commit(&repo, "moved underneath");
+    h.accept(cx);
+    assert!(pump(cx, |cx| error_summary(&h, cx).is_some()), "the refusal was not shown");
+    assert_eq!(head(&repo), moved);
+    assert_eq!(lines(&repo, &["log", "--format=%s", "-5"])[0], "moved underneath");
+    assert_eq!(run(&repo, &["rev-list", "--count", "HEAD"]).trim(), "5");
+
+    // After a refresh the workflow sees the new tip and offers undo on it, not on the old one.
+    h.refresh_history(cx);
+    assert_eq!(h.history.read_with(cx, |history, _| history.selected_commit().unwrap().commit.id.clone()), moved);
+    assert!(h.history.read_with(cx, |history, _| history.undo().allowed));
+}
+
+#[gpui::test]
+fn a_tip_that_moved_while_a_dialog_was_open_is_reported_when_the_app_saw_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("moved_seen");
+    let (repo, ids) = linear(&sandbox, "repo", 4);
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+
+    // Undo: the dialog is open, the app refreshes after another program moved the branch, then the user confirms.
+    assert!(execute(&h, cx, history_commands::UNDO_COMMIT));
+    h.wait_dialog::<UndoCommitDialog>(cx);
+    sandbox.write(&repo, "other.txt", "x\n");
+    let moved = sandbox.commit(&repo, "elsewhere");
+    h.controller.update(cx, |controller, cx| controller.refresh(false, cx));
+    assert!(pump(cx, |cx| h
+        .controller
+        .read_with(cx, |c, _| c.session().is_some_and(|s| s.status.head.as_deref() == Some(moved.as_str())))));
+    h.accept(cx);
+    assert!(pump(cx, |cx| error_summary(&h, cx).is_some()));
+    assert_eq!(
+        error_summary(&h, cx).as_deref(),
+        Some("The checkout changed. Select the latest commit again to undo it.")
+    );
+    assert_eq!(head(&repo), moved);
+    let _ = ids;
+}
+
+// ---------------------------------------------------------------------------------------------- copy
+
+// C#: HistoryGitTests.Copy_messages_are_read_in_history_order (through the command and the clipboard).
+#[gpui::test]
+fn copy_messages_are_read_in_history_order(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("copy_messages");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "1\n");
+    sandbox.commit(&repo, "first\n\nbody one");
+    sandbox.write(&repo, "a.txt", "2\n");
+    sandbox.commit(&repo, "second");
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    h.enter_history(cx);
+
+    // Clicked oldest first: the list order still wins.
+    let rows = [row(&h, cx, "first"), row(&h, cx, "second")];
+    let primary = rows.first().cloned();
+    h.history.update(cx, |history, cx| history.set_selection(rows.to_vec(), primary, cx));
+    let ordered: Vec<String> = h.history.read_with(cx, |history, _| {
+        history.selected_in_list_order().iter().map(|item| item.commit.subject.clone()).collect()
+    });
+    assert_eq!(ordered, ["second", "first"]);
+    assert_eq!(label(&h, cx, history_commands::COPY_COMMIT_MESSAGE), "Copy 2 commit messages");
+
+    // The workflow's own read.
+    let commits: Vec<_> = h
+        .history
+        .read_with(cx, |history, _| history.selected_in_list_order().iter().map(|item| item.commit.clone()).collect());
+    let read = h.history.update(cx, |history, cx| history.read_messages(&commits, cx));
+    let slot = common::Slot::of(read, cx);
+    assert!(h.history.read_with(cx, |history, _| history.is_reading_revisions()));
+    assert!(!can_execute(&h, cx, history_commands::COPY_COMMIT_MESSAGE));
+    assert_eq!(slot.wait(cx).unwrap(), ["second", "first\n\nbody one"]);
+    assert!(!h.history.read_with(cx, |history, _| history.is_reading_revisions()));
+
+    // The command.
+    assert!(execute(&h, cx, history_commands::COPY_COMMIT_MESSAGE));
+    wait_notice(&h, cx, "Copied 2 commit messages");
+    assert_eq!(fakes.clipboard.texts.borrow().as_slice(), ["second\n\nfirst\n\nbody one"]);
+}
+
+#[gpui::test]
+fn copying_ids_names_the_count_and_a_failure_shows_in_the_status_row(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("copy_ids");
+    let (repo, ids) = linear(&sandbox, "repo", 3);
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    h.enter_history(cx);
+
+    select(&h, cx, &["commit 3"]);
+    assert_eq!(label(&h, cx, history_commands::COPY_COMMIT_ID), "Copy commit ID");
+    assert!(execute(&h, cx, history_commands::COPY_COMMIT_ID));
+    assert_eq!(h.notice(cx).as_deref(), Some(format!("Copied {}", &ids[2][..8]).as_str()));
+    assert!(execute(&h, cx, history_commands::COPY_SHOWN_COMMIT_ID));
+    assert_eq!(fakes.clipboard.texts.borrow().as_slice(), [ids[2].clone(), ids[2].clone()]);
+
+    select(&h, cx, &["commit 1", "commit 3"]);
+    assert_eq!(label(&h, cx, history_commands::COPY_COMMIT_ID), "Copy 2 commit IDs");
+    assert!(execute(&h, cx, history_commands::COPY_COMMIT_ID));
+    assert_eq!(h.notice(cx).as_deref(), Some("Copied 2 commit IDs"));
+    assert_eq!(fakes.clipboard.texts.borrow().last().unwrap(), &format!("{}\n{}", ids[2], ids[0]));
+
+    *fakes.clipboard.fail.borrow_mut() = true;
+    assert!(execute(&h, cx, history_commands::COPY_COMMIT_ID));
+    assert!(pump(cx, |cx| error_summary(&h, cx).is_some()));
+    assert!(error_summary(&h, cx).unwrap().contains("The clipboard is locked."));
+}
+
+#[gpui::test]
+fn no_selection_disables_the_selection_commands_with_a_reason(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("no_selection");
+    let (repo, _) = linear(&sandbox, "repo", 2);
+    let h = Harness::open(cx, &repo);
+    install(&h, cx, true, None);
+    h.enter_history(cx);
+    h.history.update(cx, |history, cx| history.set_selection(Vec::new(), None, cx));
+    for id in [
+        history_commands::COPY_COMMIT_ID,
+        history_commands::COPY_SHOWN_COMMIT_ID,
+        history_commands::COPY_COMMIT_MESSAGE,
+    ] {
+        assert!(!can_execute(&h, cx, id), "{id}");
+        assert!(blocked(&h, cx, id).is_some(), "{id} says nothing about why it is off");
+    }
+    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    assert!(!can_execute(&h, cx, history_commands::SQUASH_COMMITS));
+}
+
+// ---------------------------------------------------------------------------------------------- terminal
+
+#[gpui::test]
+fn show_in_terminal_runs_git_show_for_the_commit_and_names_why_it_cannot(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("terminal");
+    let (repo, ids) = linear(&sandbox, "repo", 2);
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    select(&h, cx, &["commit 2"]);
+
+    // No launcher yet.
+    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    let fakes = install(&h, cx, false, None);
+    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    drop(fakes);
+    let fakes = install(&h, cx, true, None);
+    assert!(can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    select(&h, cx, &["commit 2", "commit 1"]);
+    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    assert_eq!(blocked(&h, cx, history_commands::SHOW_IN_TERMINAL).as_deref(), Some("Select one commit"));
+    select(&h, cx, &["commit 2"]);
+
+    assert!(execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    assert!(pump(cx, |_| !fakes.shell.calls.lock().unwrap().is_empty()));
+    let calls = fakes.shell.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].starts_with("run_in_terminal "), "{}", calls[0]);
+    assert!(
+        calls[0].ends_with(&format!("--no-pager show --no-ext-diff --stat --format=fuller {} --", ids[1])),
+        "{}",
+        calls[0]
+    );
+}
+
+#[gpui::test]
+fn a_launcher_that_fails_reports_under_the_commands_label(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("terminal_fails");
+    let (repo, _) = linear(&sandbox, "repo", 1);
+    let h = Harness::open(cx, &repo);
+    let shell = Arc::new(FakeShell { terminal: true, fail: true, ..FakeShell::default() });
+    let platform =
+        HistoryPlatform { clipboard: Rc::new(FakeClipboard::default()), shell: Some(shell), editor: None, files: None };
+    actions(&h, cx).update(cx, |actions, cx| actions.set_platform(platform, cx));
+    h.enter_history(cx);
+    select(&h, cx, &["commit 1"]);
+    assert!(execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    assert!(pump(cx, |cx| error_summary(&h, cx).is_some()));
+    assert_eq!(error_summary(&h, cx).as_deref(), Some("The launcher refused."));
+    let operation = h.operations.read_with(cx, |operations, _| operations.error().unwrap().operation.clone());
+    assert_eq!(operation.as_deref(), Some("Show commit in terminal"));
+}
+
+// ---------------------------------------------------------------------------------------------- the comparison's files
+
+fn open_changed_file(sandbox: &Sandbox, cx: &mut TestAppContext, name: &str) -> (PathBuf, Harness) {
+    let repo = sandbox.repository(name, &[("src/a.txt", "one\n"), ("keep.txt", "keep\n")]);
+    sandbox.write(&repo, "src/a.txt", "one\ntwo\n");
+    let h = Harness::open(cx, &repo);
+    let item = h.unstaged(cx, "src/a.txt");
+    h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+    h.changes.read_with(cx, |changes, _| assert_eq!(changes.selected().unwrap().path, "src/a.txt"));
+    (repo, h)
+}
+
+/// The same folder under its short (8.3) and long names compares equal.
+fn canonical(path: &str) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    normalized(resolved.to_string_lossy().trim_start_matches("\\?\\"))
+}
+
+fn normalized(path: &str) -> String {
+    path.replace('\\', "/").to_lowercase()
+}
+
+#[gpui::test]
+fn the_file_commands_follow_the_visible_comparison(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("files");
+    let (repo, h) = open_changed_file(&sandbox, cx, "repo");
+    // No launcher yet: the commands wait for the platform.
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::COPY_PATH)));
+    assert!(!can_execute(&h, cx, history_commands::OPEN_IN_EDITOR));
+    let fakes = install(&h, cx, true, None);
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::OPEN_IN_EDITOR)));
+    for id in [
+        history_commands::REVEAL_FILE,
+        history_commands::OPEN_FILE_EXTERNALLY,
+        history_commands::OPEN_TERMINAL_HERE,
+        history_commands::COPY_PATH,
+    ] {
+        assert!(can_execute(&h, cx, id), "{id}");
+    }
+
+    let file = repo.join("src").join("a.txt");
+    assert!(execute(&h, cx, history_commands::COPY_PATH));
+    let copied = fakes.clipboard.texts.borrow().last().cloned().unwrap();
+    assert!(normalized(&copied).ends_with("/src/a.txt"), "{copied}");
+    let _ = file;
+    assert_eq!(h.notice(cx).as_deref(), Some(format!("Copied {copied}").as_str()));
+
+    assert!(execute(&h, cx, history_commands::REVEAL_FILE));
+    assert!(execute(&h, cx, history_commands::OPEN_FILE_EXTERNALLY));
+    assert!(execute(&h, cx, history_commands::OPEN_TERMINAL_HERE));
+    assert!(execute(&h, cx, history_commands::OPEN_IN_EDITOR));
+    assert!(
+        pump(cx, |_| fakes.shell.calls.lock().unwrap().len() >= 3 && !fakes.editor.calls.lock().unwrap().is_empty())
+    );
+    let calls = fakes.shell.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|call| call.starts_with("reveal_file ") && normalized(call).ends_with("src/a.txt")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call.starts_with("open_file ") && normalized(call).ends_with("src/a.txt")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call.starts_with("open_terminal ") && normalized(call).ends_with("/src")),
+        "{calls:?}"
+    );
+    let editor = fakes.editor.calls.lock().unwrap().clone();
+    assert_eq!(editor.len(), 1);
+    assert_eq!(editor[0].0, None);
+    assert!(normalized(&editor[0].1).ends_with("src/a.txt"));
+}
+
+#[gpui::test]
+fn a_deleted_file_reveals_its_nearest_existing_folder_and_cannot_open(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("files_deleted");
+    let repo = sandbox.repository("repo", &[("gone/deep/a.txt", "one\n"), ("keep.txt", "keep\n")]);
+    std::fs::remove_dir_all(repo.join("gone")).unwrap();
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    let item = h.unstaged(cx, "gone/deep/a.txt");
+    h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::REVEAL_FILE)));
+    assert!(!can_execute(&h, cx, history_commands::OPEN_FILE_EXTERNALLY));
+    assert!(!can_execute(&h, cx, history_commands::OPEN_IN_EDITOR));
+    assert_eq!(
+        blocked(&h, cx, history_commands::OPEN_FILE_EXTERNALLY).as_deref(),
+        Some("The file does not exist in this checkout")
+    );
+    assert!(execute(&h, cx, history_commands::REVEAL_FILE));
+    assert!(pump(cx, |_| !fakes.shell.calls.lock().unwrap().is_empty()));
+    let calls = fakes.shell.calls.lock().unwrap().clone();
+    // The checkout itself is the nearest existing folder: it opens, the file is not revealed.
+    assert!(calls[0].starts_with("open_folder "), "{calls:?}");
+    assert_eq!(canonical(calls[0].trim_start_matches("open_folder ")), canonical(&repo.display().to_string()));
+}
+
+#[gpui::test]
+fn exporting_a_patch_saves_git_s_patch_and_opens_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("export");
+    let repo = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&repo, "a.txt", "one\ntwo\n");
+    let target = sandbox.path(&["out", "a.txt.patch"]);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, Some(target.clone()));
+    let item = h.unstaged(cx, "a.txt");
+    h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::EXPORT_PATCH)));
+
+    assert!(execute(&h, cx, history_commands::EXPORT_PATCH));
+    wait_notice(&h, cx, "Saved a.txt.patch");
+    let asked = fakes.files.asked.borrow().clone();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].starts_with("Save patch | a.txt.patch | "), "{asked:?}");
+    assert!(asked[0].ends_with("Patch files,All files"), "{asked:?}");
+
+    let expected = run(&repo, &["diff", "--no-ext-diff", "--no-color", "--", "a.txt"]);
+    let written = std::fs::read_to_string(&target).unwrap();
+    let body = |text: &str| text.lines().skip_while(|line| !line.starts_with("@@")).collect::<Vec<_>>().join("\n");
+    assert_eq!(body(&written), body(&expected));
+    assert!(written.contains("+two"));
+    // No temporary file is left next to it, and the editor opened the patch.
+    let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().flatten().collect();
+    assert_eq!(leftovers.len(), 1);
+    assert!(pump(cx, |_| !fakes.editor.calls.lock().unwrap().is_empty()));
+    assert_eq!(fakes.editor.calls.lock().unwrap()[0].1, target.display().to_string());
+}
+
+#[gpui::test]
+fn cancelling_the_save_dialog_exports_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("export_cancel");
+    let repo = sandbox.repository("repo", &[("a.txt", "one\n")]);
+    sandbox.write(&repo, "a.txt", "one\ntwo\n");
+    let h = Harness::open(cx, &repo);
+    let fakes = install(&h, cx, true, None);
+    let item = h.unstaged(cx, "a.txt");
+    h.changes.update(cx, |changes, cx| changes.select(Some(&item), cx));
+    assert!(pump(cx, |cx| can_execute(&h, cx, history_commands::EXPORT_PATCH)));
+    assert!(execute(&h, cx, history_commands::EXPORT_PATCH));
+    common::drain(cx, 100);
+    assert_eq!(h.notice(cx), None);
+    assert!(fakes.editor.calls.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------- the medium fixture
+
+// C#: HistoryGitTests.Medium_fixture_history_matches_the_command_line. Read-only; skipped when the fixture is absent.
+#[gpui::test]
+fn medium_fixture_history_matches_the_command_line(cx: &mut TestAppContext) {
+    let root = std::env::var_os("SIMPLE_GIT_DESKTOP_SCALE_FIXTURES")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/fixtures"));
+    let fixture = root.join("medium").join("repo");
+    if !fixture.is_dir() {
+        eprintln!("skipped: the medium fixture is not on this machine ({})", fixture.display());
+        return;
+    }
+    let h = Harness::open(cx, &fixture);
+    h.enter_history(cx);
+    let tip = h.controller.read_with(cx, |controller, _| controller.session().unwrap().status.head.clone().unwrap());
+    let cli = |args: &[&str]| -> String {
+        {
+            let mut all = vec!["--no-optional-locks"];
+            all.extend_from_slice(args);
+            run(&fixture, &all)
+        }
+    };
+
+    let expected: Vec<String> = cli(&["log", "-z", "--format=%H", "-n", "200", &tip, "--"])
+        .split('\0')
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| id.trim().to_string())
+        .collect();
+    let listed: Vec<String> =
+        h.history.read_with(cx, |history, _| history.commits().iter().map(|row| row.commit.id.clone()).collect());
+    assert_eq!(listed, expected);
+    let total: u64 = cli(&["rev-list", "--count", &tip, "--"]).trim().parse().unwrap();
+    assert!(pump(cx, |cx| h.history.read_with(cx, |history, _| history.summary().contains(" of ") || total <= 200)));
+    let summary = h.history.read_with(cx, |history, _| history.summary().to_string());
+    let digits = total.to_string();
+    let grouped: String = digits
+        .chars()
+        .rev()
+        .collect::<Vec<_>>()
+        .chunks(3)
+        .map(|chunk| chunk.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(",")
+        .chars()
+        .rev()
+        .collect();
+    assert!(summary.ends_with(&format!(" of {grouped}")), "{summary}");
+
+    let single: Vec<Arc<CommitItem>> = h.history.read_with(cx, |history, _| {
+        history.commits().iter().filter(|row| row.commit.parents.len() == 1).take(3).cloned().collect()
+    });
+    for item in single {
+        h.history.update(cx, |history, cx| history.select_commit(Some(item.clone()), cx));
+        assert!(pump(cx, |cx| !h.history.read_with(cx, |history, _| history.is_loading_files())));
+        let parent = item.commit.parents[0].clone();
+        let mut files: Vec<String> =
+            cli(&["-c", "core.quotepath=false", "diff", "--name-only", "-z", "-M", &parent, &item.commit.id, "--"])
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+                .collect();
+        files.sort();
+        let mut shown: Vec<String> =
+            h.history.read_with(cx, |history, _| history.files().iter().map(|file| file.path.clone()).collect());
+        shown.sort();
+        assert_eq!(shown, files);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- instant dialogs
+
+/// C#: InstantDialogTests.SquashReady: three commits with bodies on main, History open with the newest two selected.
+fn squash_ready(sandbox: &Sandbox, cx: &mut TestAppContext, name: &str) -> (PathBuf, Harness) {
+    let repo = sandbox.init(name);
+    sandbox.write(&repo, "README.md", "# demo\n");
+    sandbox.commit(&repo, "Initial commit");
+    for index in 1..=3 {
+        sandbox.write(&repo, &format!("f{index}.txt"), &format!("{index}\n"));
+        run(&repo, &["add", "--", &format!("f{index}.txt")]);
+        sandbox.commit_staged(&repo, &format!("Subject {index}\n\nBody of commit {index}."));
+    }
+    let h = Harness::open(cx, &repo);
+    h.enter_history(cx);
+    select(&h, cx, &["Subject 3", "Subject 2"]);
+    h.history.read_with(cx, |history, _| assert!(history.squash().allowed, "{}", history.squash().reason));
+    (repo, h)
+}
+
+// C#: InstantDialogTests.Squash_opens_at_once_on_the_subjects_and_the_full_messages_replace_them.
+#[gpui::test]
+fn squash_opens_at_once_on_the_subjects_and_the_full_messages_replace_them(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant_squash");
+    let (_, h) = squash_ready(&sandbox, cx, "instant-squash");
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    // In the same frame: before anything was pumped.
+    let dialog = h.dialog::<SquashDialog>(cx).expect("the dialog opens at once");
+    dialog.read_with(cx, |dialog, cx| {
+        assert!(dialog.dialog().is_loading());
+        assert_eq!(dialog.message(), "Subject 2\n\nSubject 3");
+        assert!(dialog.can_accept(cx));
+        assert!(!dialog.is_edited());
+    });
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.message(), "Subject 2\n\nBody of commit 2.\n\nSubject 3\n\nBody of commit 3.");
+        assert_eq!(dialog.dialog().loading_text(), None);
+    });
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    cx.update(|cx| current.cancel(cx));
+}
+
+// C#: InstantDialogTests.Squash_keeps_the_users_edits_when_the_full_messages_arrive.
+#[gpui::test]
+fn squash_keeps_the_users_edits_when_the_full_messages_arrive(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant_squash_edit");
+    let (_, h) = squash_ready(&sandbox, cx, "instant-squash-edit");
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.dialog::<SquashDialog>(cx).expect("the dialog opens at once");
+    dialog.update(cx, |dialog, cx| dialog.set_message("My own message", cx));
+    assert!(dialog.read_with(cx, |dialog, _| dialog.is_edited()));
+    assert!(pump(cx, |cx| !dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading())));
+    dialog.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.message(), "My own message");
+        assert_eq!(
+            dialog.dialog().loading_text().map(|text| text.to_string()).as_deref(),
+            Some(SquashDialog::EDITS_KEPT)
+        );
+    });
+    let current = h.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).unwrap();
+    cx.update(|cx| current.cancel(cx));
+}
+
+// C#: InstantDialogTests.Confirming_a_squash_before_the_messages_arrive_uses_the_field_as_it_is.
+#[gpui::test]
+fn confirming_a_squash_before_the_messages_arrive_uses_the_field_as_it_is(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant_squash_early");
+    let (repo, h) = squash_ready(&sandbox, cx, "instant-squash-early");
+    assert!(execute(&h, cx, history_commands::SQUASH_COMMITS));
+    let dialog = h.dialog::<SquashDialog>(cx).expect("the dialog opens at once");
+    assert!(dialog.read_with(cx, |dialog, _| dialog.dialog().is_loading()));
+    h.accept(cx);
+    assert!(dialog.read_with(cx, |dialog, _| dialog.dialog().is_closed()));
+    wait_notice(&h, cx, "Squashed 2 commits");
+    assert_eq!(run(&repo, &["log", "-1", "--format=%B"]).trim_end(), "Subject 2\n\nSubject 3");
+    assert_eq!(lines(&repo, &["log", "--format=%s"]), ["Subject 2", "Subject 1", "Initial commit"]);
+}

@@ -1,0 +1,10 @@
+[package]
+name = "sgd_model"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+sgd_core.workspace = true
+anyhow.workspace = true

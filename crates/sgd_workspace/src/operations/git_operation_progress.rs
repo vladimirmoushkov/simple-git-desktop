@@ -1,0 +1,127 @@
+//! Port of `Operations/GitOperationProgress.cs`. The sign-in hint is `settings::SignInWatch` (`Settings/SignInWatch.cs`).
+//!
+//! Shows Core's `Progress` for a long Git operation in the status row: Git's phase and percent while data moves
+//! ("Fetching origin · Receiving objects" 45%), "Waiting for sign-in…" when a transfer that may prompt has not started
+//! after 2 s (`SignInWatch`), and "Finishing…" without Cancel once Core says the operation must run to completion. For
+//! a local write that never offered Cancel (switch, merge, new worktree) the operation keeps its own text and only
+//! Git's phase is added ("Switching to main · Updating files" 45%). Reports arrive on Git's reader threads; the
+//! `OperationHandle` coalesces them per frame. Pass `report` as the `progress` argument of Core's functions
+//! (`&|p| progress.report(p)`); drop it when the operation ends.
+//!
+//! Deviation: `transfer` (C#: `operation.Options.CanCancel`) is an argument, because the handle does not carry the options.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sgd_core::Progress;
+
+use super::OperationHandle;
+use crate::settings::{Mirror, SignInWatch};
+use crate::threading::Clock;
+
+/// C#: `GitOperationProgress`.
+pub struct GitOperationProgress {
+    operation: OperationHandle,
+    subject: String,
+    sign_in: SignInWatch,
+    mirror: Option<Mirror>,
+    transfer: bool,
+    finishing: AtomicBool,
+    transferring: AtomicBool,
+}
+
+impl GitOperationProgress {
+    pub const WAITING_TEXT: &'static str = "Waiting for another Git operation on this repository…";
+    pub const FINISHING_TEXT: &'static str = "Finishing…";
+
+    /// `operation`: the tracked operation. `subject`: what runs, without an ellipsis ("Fetching", "Pushing main").
+    /// `transfer`: the operation offers Cancel (a network transfer). `may_prompt`: the transport can open a
+    /// credential prompt (`AuthenticationRules::may_prompt`). `mirror`: also receives each text. `clock` times the
+    /// sign-in hint (C#: the shell's `TimeProvider`).
+    pub fn new(
+        clock: &dyn Clock,
+        operation: OperationHandle,
+        subject: &str,
+        transfer: bool,
+        may_prompt: bool,
+        mirror: Option<Mirror>,
+    ) -> Self {
+        let sign_in = SignInWatch::start(&operation, clock, may_prompt && transfer, mirror.clone());
+        Self {
+            operation,
+            subject: subject.trim_end_matches(['…', '.', ' ']).to_string(),
+            sign_in,
+            mirror,
+            transfer,
+            finishing: AtomicBool::new(false),
+            transferring: AtomicBool::new(false),
+        }
+    }
+
+    /// The operation has entered a phase that must finish (Cancel withdrawn).
+    pub fn is_finishing(&self) -> bool {
+        self.finishing.load(Ordering::SeqCst)
+    }
+
+    pub fn report(&self, value: Progress) {
+        if !value.can_cancel && !self.finishing.swap(true, Ordering::SeqCst) {
+            self.sign_in.stop();
+            if self.transfer {
+                self.operation.enter_finishing(Some(Self::FINISHING_TEXT));
+                self.mirror(Self::FINISHING_TEXT);
+            } else {
+                self.operation.enter_finishing(None);
+            }
+        }
+        let text = match value.phase.as_str() {
+            Progress::WAITING => Some(Self::WAITING_TEXT.to_string()),
+            // Keep the operation's own text; the sign-in hint replaces it if nothing arrives.
+            Progress::CONNECTING => return,
+            Progress::FINISHING => (self.is_finishing() && self.transfer).then(|| Self::FINISHING_TEXT.to_string()),
+            _ => {
+                if !self.transferring.swap(true, Ordering::SeqCst) {
+                    self.sign_in.stop();
+                }
+                Some(self.describe(&value))
+            }
+        };
+        let Some(text) = text else { return };
+        match value.percent {
+            Some(percent) => self.operation.report(Some(&text), Some(percent as f64 / 100.0)),
+            None => {
+                self.operation.report(Some(&text), None);
+                self.operation.clear_progress();
+            }
+        }
+        match value.percent {
+            Some(percent) => self.mirror(&format!("{text} {percent}%")),
+            None => self.mirror(&text),
+        }
+    }
+
+    fn mirror(&self, text: &str) {
+        if let Some(mirror) = &self.mirror {
+            mirror(text);
+        }
+    }
+
+    /// "Pushing main · Writing objects" or "Fetching · Remote: counting objects".
+    pub fn describe(&self, value: &Progress) -> String {
+        // Core names remote phases "remote: Counting objects".
+        let phase = if value.is_remote {
+            let bare = value.phase.strip_prefix("remote: ").unwrap_or(&value.phase);
+            let mut chars = bare.chars();
+            let lowered = match chars.next() {
+                Some(first) => first.to_lowercase().chain(chars).collect::<String>(),
+                None => String::new(),
+            };
+            format!("Remote: {lowered}")
+        } else {
+            value.phase.clone()
+        };
+        if self.is_finishing() && self.transfer && !value.is_remote {
+            format!("Finishing · {phase}")
+        } else {
+            format!("{} · {phase}", self.subject)
+        }
+    }
+}

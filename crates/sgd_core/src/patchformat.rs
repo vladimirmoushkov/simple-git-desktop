@@ -1,0 +1,353 @@
+//! Git's patch text around hunks computed by libgit2 (ports of `GitPatchFormat.cs` and `GitAbbreviation.cs`).
+//!
+//! libgit2's xdiff produces the same hunks as Git's. Git and libgit2 differ in two places that this module
+//! reproduces from Git's source: the "index" line abbreviations (diff.c, object-name.c) and the hunk header function
+//! context (xemit.c: the line is cut to 80 bytes first, then trailing white space is removed; libgit2 trims first).
+//! Paths that Git would quote are left to Git.
+
+use crate::process::full_path;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const FUNCTION_LINE_BYTES: usize = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Modified,
+    Added,
+    Deleted,
+}
+
+/// C#: `GitPatchFormat.NeedsQuoting`.
+pub(crate) fn needs_quoting(path: &str) -> bool {
+    path.chars().any(|c| (c as u32) < 0x20 || c == '"' || c == '\\' || c == '\u{7f}')
+}
+
+/// diff.c builtin_diff/fill_metainfo for a regular non-executable file without a mode change.
+pub(crate) fn header(path: &str, kind: Kind, old_abbreviation: &str, new_abbreviation: &str) -> String {
+    let tab = if path.contains(' ') { "\t" } else { "" };
+    let mut text = String::new();
+    text.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    match kind {
+        Kind::Added => {
+            text.push_str("new file mode 100644\n");
+            text.push_str(&format!("index {old_abbreviation}..{new_abbreviation}\n"));
+            text.push_str("--- /dev/null\n");
+            text.push_str(&format!("+++ b/{path}{tab}\n"));
+        }
+        Kind::Deleted => {
+            text.push_str("deleted file mode 100644\n");
+            text.push_str(&format!("index {old_abbreviation}..{new_abbreviation}\n"));
+            text.push_str(&format!("--- a/{path}{tab}\n"));
+            text.push_str("+++ /dev/null\n");
+        }
+        Kind::Modified => {
+            text.push_str(&format!("index {old_abbreviation}..{new_abbreviation} 100644\n"));
+            text.push_str(&format!("--- a/{path}{tab}\n"));
+            text.push_str(&format!("+++ b/{path}{tab}\n"));
+        }
+    }
+    text
+}
+
+struct Hunk<'a> {
+    range: &'a str,
+    old_start: i64,
+    old_count: i64,
+}
+
+/// `@@ -a[,b] +c[,d] @@[ context]`
+fn parse_hunk(line: &str) -> Option<Hunk<'_>> {
+    let close = line.get(3..)?.find(" @@")?;
+    let range = &line[..3 + close + 3];
+    let ranges: Vec<&str> = line[3..3 + close].split(' ').collect();
+    if ranges.len() != 2 || !ranges[0].starts_with('-') || !ranges[1].starts_with('+') {
+        return None;
+    }
+    let old: Vec<&str> = ranges[0][1..].split(',').collect();
+    let old_start: i64 = old[0].parse().ok()?;
+    if old.len() > 2 {
+        return None;
+    }
+    let old_count: i64 = if old.len() == 2 { old[1].parse().ok()? } else { 1 };
+    Some(Hunk { range, old_start, old_count })
+}
+
+/// The records of `content`: each line with its line feed.
+fn records(content: &[u8]) -> Vec<(usize, usize)> {
+    let mut records = Vec::new();
+    let mut start = 0;
+    while start < content.len() {
+        let end = match content[start..].iter().position(|b| *b == b'\n') {
+            Some(newline) => start + newline + 1,
+            None => content.len(),
+        };
+        records.push((start, end));
+        start = end;
+    }
+    records
+}
+
+/// xemit.c/xdiff def_ff: a line starting with a letter, '_' or '$'; at most 80 bytes; trailing white space removed.
+fn function_text(line: &[u8]) -> Option<String> {
+    if line.is_empty() || !(line[0].is_ascii_alphabetic() || line[0] == b'_' || line[0] == b'$') {
+        return None;
+    }
+    let mut length = line.len().min(FUNCTION_LINE_BYTES);
+    while length > 0 && matches!(line[length - 1], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        length -= 1;
+    }
+    // Git then drops a UTF-8 sequence cut by the 80-byte limit (spaces before it stay; measured on Git 2.46).
+    let mut lead = length as i64 - 1;
+    while lead >= 0 && (length as i64 - lead) <= 4 && (line[lead as usize] & 0xC0) == 0x80 {
+        lead -= 1;
+    }
+    if lead >= 0 && line[lead as usize] >= 0xC0 {
+        let byte = line[lead as usize];
+        let needed = if byte >= 0xF0 {
+            4
+        } else if byte >= 0xE0 {
+            3
+        } else {
+            2
+        };
+        if length - (lead as usize) < needed {
+            length = lead as usize;
+        }
+    }
+    Some(String::from_utf8_lossy(&line[..length]).into_owned())
+}
+
+/// Replaces libgit2's header with `header` and every hunk header's function context with Git's, computed from the old
+/// side. None when the text does not have the expected shape (C#: `GitPatchFormat.Rebuild`).
+pub(crate) fn rebuild(libgit2_patch: &str, header: &str, old_content: &[u8]) -> Option<String> {
+    let first = if libgit2_patch.starts_with("@@ ") { 0 } else { libgit2_patch.find("\n@@ ").map(|i| i + 1)? };
+    let records = records(old_content);
+    let mut result = String::with_capacity(libgit2_patch.len() + 64);
+    result.push_str(header);
+    let mut previous_start: i64 = -1;
+    let mut function = String::new();
+    let mut position = first;
+    while position < libgit2_patch.len() {
+        let end = libgit2_patch[position..].find('\n').map(|i| position + i);
+        let line_end = end.unwrap_or(libgit2_patch.len());
+        let line = &libgit2_patch[position..line_end];
+        if line.starts_with("@@ ") {
+            let hunk = parse_hunk(line)?;
+            // xemit.c: s1 is the hunk's first old line (0-based); search from s1 - 1 back to the previous hunk's s1 - 1.
+            let start = if hunk.old_count != 0 { hunk.old_start - 1 } else { hunk.old_start };
+            let mut candidate = start - 1;
+            while candidate > previous_start && candidate >= 0 && (candidate as usize) < records.len() {
+                let (from, to) = records[candidate as usize];
+                if let Some(found) = function_text(&old_content[from..to]) {
+                    function = found;
+                    break;
+                }
+                candidate -= 1;
+            }
+            previous_start = start - 1;
+            result.push_str(hunk.range);
+            if !function.is_empty() {
+                result.push(' ');
+                result.push_str(&function);
+            }
+            result.push('\n');
+        } else {
+            result.push_str(line);
+            if end.is_some() {
+                result.push('\n');
+            }
+        }
+        match end {
+            None => break,
+            Some(end) => position = end + 1,
+        }
+    }
+    Some(result)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GitAbbreviation.cs
+
+const FALLBACK_LENGTH: usize = 7;
+
+/// What `Cached` returns: the minimum abbreviation length and the pack index files (None: ask Git).
+pub(crate) type AbbreviationInfo = Option<(usize, Arc<Vec<PathBuf>>)>;
+
+#[derive(Default)]
+pub(crate) struct AbbreviationCache {
+    entries: Mutex<HashMap<String, (String, AbbreviationInfo)>>,
+}
+
+/// Git's automatic minimum length: max(7, ceil((msb(count) + 1) / 2)).
+fn minimum_length(approximate_count: i64) -> usize {
+    let msb = if approximate_count <= 0 { 0 } else { 63 - approximate_count.leading_zeros() as i64 };
+    FALLBACK_LENGTH.max(((msb + 1 + 1) / 2) as usize)
+}
+
+fn stamp(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => format!("{}:{:?}", m.len(), m.modified().ok()),
+        Ok(m) => format!("d:{:?}", m.modified().ok()),
+        Err(_) => "-".into(),
+    }
+}
+
+impl AbbreviationCache {
+    /// `inspect`, reused while the pack directory and the alternates file are unchanged.
+    pub fn cached(&self, common_directory: &Path) -> AbbreviationInfo {
+        let objects = common_directory.join("objects");
+        let current = format!("{}|{}", stamp(&objects.join("pack")), stamp(&objects.join("info").join("alternates")));
+        let key = common_directory.to_string_lossy().to_string();
+        let mut entries = self.entries.lock().unwrap();
+        if let Some((cached_stamp, value)) = entries.get(&key)
+            && *cached_stamp == current
+        {
+            return value.clone();
+        }
+        let value = inspect(common_directory);
+        entries.insert(key, (current, value.clone()));
+        value
+    }
+}
+
+/// Supported only for a plain object directory: no alternates, no multi-pack index, SHA-1.
+fn inspect(common_directory: &Path) -> AbbreviationInfo {
+    let objects = common_directory.join("objects");
+    let pack = objects.join("pack");
+    if objects.join("info").join("alternates").exists()
+        || pack.join("multi-pack-index").exists()
+        || pack.join("multi-pack-index.d").exists()
+    {
+        return None;
+    }
+    let mut count: i64 = 0;
+    let mut packs = Vec::new();
+    if pack.is_dir() {
+        let mut indexes: Vec<PathBuf> = std::fs::read_dir(&pack)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                name.starts_with("pack-") && name.ends_with(".idx")
+            })
+            .collect();
+        indexes.sort();
+        for index in indexes {
+            if !index.with_extension("pack").exists() {
+                continue;
+            }
+            count += read_count(&index)? as i64;
+            packs.push(index);
+        }
+    }
+    Some((minimum_length(count), Arc::new(packs)))
+}
+
+fn read_count(path: &Path) -> Option<i32> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    let version2 = header[..4] == [0xFF, b't', b'O', b'c'];
+    if version2 && i32::from_be_bytes(header[4..8].try_into().ok()?) != 2 {
+        return None;
+    }
+    file.seek(SeekFrom::Start((if version2 { 8 } else { 0 }) + 255 * 4)).ok()?;
+    let mut last = [0u8; 4];
+    file.read_exact(&mut last).ok()?;
+    Some(i32::from_be_bytes(last))
+}
+
+/// The entries next to where `id` sorts in a pack index (excluding the object itself).
+fn closest_in_pack(path: &Path, id: &[u8; 20]) -> Option<Vec<[u8; 20]>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).ok()?;
+    let version2 = header[..4] == [0xFF, b't', b'O', b'c'];
+    let fanout_at: u64 = if version2 { 8 } else { 0 };
+    let entry_size: u64 = if version2 { 20 } else { 24 };
+    let id_offset: u64 = if version2 { 0 } else { 4 };
+    file.seek(SeekFrom::Start(fanout_at + 255 * 4)).ok()?;
+    let mut total = [0u8; 4];
+    file.read_exact(&mut total).ok()?;
+    let count = i32::from_be_bytes(total) as i64;
+    let table_at = fanout_at + 256 * 4;
+    let mut read = |position: i64| -> Option<[u8; 20]> {
+        file.seek(SeekFrom::Start(table_at + position as u64 * entry_size + id_offset)).ok()?;
+        let mut value = [0u8; 20];
+        file.read_exact(&mut value).ok()?;
+        Some(value)
+    };
+    // Binary search over the whole table (neighbours may lie outside the first byte's range).
+    let (mut first, mut last) = (0i64, count);
+    while first < last {
+        let middle = (first + last) >> 1;
+        if read(middle)?.as_slice() < id.as_slice() {
+            first = middle + 1;
+        } else {
+            last = middle;
+        }
+    }
+    let mut neighbours = Vec::with_capacity(2);
+    let found = first < count && read(first)? == *id;
+    if first > 0 {
+        neighbours.push(read(first - 1)?);
+    }
+    let after = if found { first + 1 } else { first };
+    if after < count {
+        neighbours.push(read(after)?);
+    }
+    Some(neighbours)
+}
+
+fn common_hex_prefix(left: &[u8; 20], right: &[u8; 20]) -> usize {
+    let mut hex = 0;
+    for index in 0..20 {
+        if left[index] == right[index] {
+            hex += 2;
+            continue;
+        }
+        return if left[index] >> 4 == right[index] >> 4 { hex + 1 } else { hex };
+    }
+    hex
+}
+
+fn from_hex(id: &str) -> Option<[u8; 20]> {
+    if id.len() != 40 {
+        return None;
+    }
+    let mut raw = [0u8; 20];
+    for (index, byte) in raw.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(id.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(raw)
+}
+
+/// The shortest prefix of `id`, at least `minimum` long, that no other object shares (C#: `GitAbbreviation.Abbreviate`).
+pub(crate) fn abbreviate(common_directory: &Path, packs: &[PathBuf], id: &str, minimum: usize) -> Option<String> {
+    let raw = from_hex(id)?;
+    let mut needed = minimum;
+    for pack in packs {
+        for neighbour in closest_in_pack(pack, &raw)? {
+            needed = needed.max(common_hex_prefix(&raw, &neighbour) + 1);
+        }
+    }
+    let loose = full_path(common_directory.join("objects").join(&id[..2]));
+    if loose.is_dir() {
+        for file in std::fs::read_dir(&loose).ok()?.filter_map(|e| e.ok()) {
+            let name = file.file_name().to_string_lossy().to_string();
+            if name.len() != 38 || !name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                continue;
+            }
+            let other = format!("{}{}", &id[..2], name);
+            if other == id {
+                continue;
+            }
+            needed = needed.max(common_hex_prefix(&raw, &from_hex(&other)?) + 1);
+        }
+    }
+    Some(id[..needed.min(40)].to_string())
+}

@@ -1,0 +1,690 @@
+//! Port of `Workflow/CherryPickActions.cs`.
+//!
+//! Cherry-pick: the History command (dialog, then the write), the banner's Continue, Skip and Abort, and the conflict
+//! tools under the Changes lists. Every write goes through the operation tracker and re-reads the checkout after it.
+//!
+//! Deviations:
+//! - An entity (`CherryPickActions`) instead of a static `Attach`. Command conditions read the History workflow, the
+//!   banner and Changes, never this entity (a command refreshes while it is being updated).
+//! - Progress is the shared `GitOperationProgress` with `may_prompt` false: a cherry-pick never prompts, so there is no
+//!   sign-in hint.
+//! - "Show" selects the commits through `HistoryWorkflow::show_commits`, `WorkspaceController::set_view` (or `enter`
+//!   when History is showing) and `select_pending`, in the order C#'s `ShowCommits` does them.
+
+use std::rc::Rc;
+
+use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
+use sgd_core::{
+    Cancel, CherryPickOptions, CherryPickResult, CherryPickStop, ConflictSide, GitError, Progress, StashPushResult,
+};
+
+use super::{
+    AfterWrite, ChangeSelection, ChangesWorkflow, CherryPickBanner, CherryPickDialog, CherryPickPlan, CherryPickRules,
+    HistoryWorkflow, WorkspaceController, WorkspaceSession, WorkspaceView, group,
+};
+use crate::commands::{CommandHandler, CommandRegistry, changes_commands, cherry_pick_commands as ids};
+use crate::dialogs::{ConfirmationDialog, DialogModel, DialogService};
+use crate::header::CHECKOUT_CHANGED;
+use crate::operations::{GitOperationProgress, NoticeAction, OperationError, OperationOptions, OperationTracker};
+use crate::settings::PathKeys;
+
+/// How a write ended once the tracker is done with it.
+enum Outcome {
+    Done {
+        result: Box<CherryPickResult>,
+        stashed: bool,
+    },
+    /// Git refused before applying anything: changes would be overwritten.
+    Refused(String),
+}
+
+/// C#: `CherryPickActions`.
+pub struct CherryPickActions {
+    workspace: Entity<WorkspaceController>,
+    operations: Entity<OperationTracker>,
+    history: Entity<HistoryWorkflow>,
+    changes: Entity<ChangesWorkflow>,
+    banner: Entity<CherryPickBanner>,
+    commands: Entity<CommandRegistry>,
+    dialogs: Entity<DialogService>,
+    _subscriptions: Vec<Subscription>,
+}
+
+const BANNER_COMMANDS: [&str; 6] =
+    [ids::CONTINUE, ids::SKIP, ids::ABORT, ids::USE_OURS, ids::USE_THEIRS, ids::MARK_RESOLVED];
+
+impl CherryPickActions {
+    /// The message of the stash "Stash and cherry-pick" makes.
+    pub fn stash_message(plan: &CherryPickPlan) -> String {
+        format!("Before cherry-picking {} from {}", plan.count_text(), plan.source)
+    }
+
+    /// Git refused because changes would be overwritten: the same words for staged changes ("your local changes would be
+    /// overwritten by cherry-pick"), modified files and untracked files in the way (Git 2.39 too).
+    pub fn would_be_overwritten(message: &str) -> bool {
+        message.to_lowercase().contains("would be overwritten")
+    }
+
+    /// The files Git lists (tab-indented lines) when it refuses to overwrite them. C#: `HeaderActions.OverwrittenFiles`.
+    pub fn overwritten_files(message: &str) -> Vec<String> {
+        let mut files: Vec<String> = Vec::new();
+        for line in message.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            if line.starts_with('\t') && !line.trim().is_empty() {
+                let line = line.trim().to_string();
+                if !files.contains(&line) {
+                    files.push(line);
+                }
+            }
+        }
+        files
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        workspace: Entity<WorkspaceController>,
+        operations: Entity<OperationTracker>,
+        banner: Entity<CherryPickBanner>,
+        commands: Entity<CommandRegistry>,
+        dialogs: Entity<DialogService>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let history = workspace.read(cx).history().clone();
+        let changes = workspace.read(cx).changes().clone();
+        let subscriptions = vec![
+            cx.observe(&history, |this, _, cx| this.refresh_start(cx)),
+            cx.subscribe(&banner, |this, _, _, cx| this.refresh_banner(cx)),
+            cx.subscribe(&changes, |this, _, _, cx| this.refresh_banner(cx)),
+        ];
+        let this =
+            Self { workspace, operations, history, changes, banner, commands, dialogs, _subscriptions: subscriptions };
+        this.attach(cx);
+        this.refresh_start(cx);
+        this.refresh_banner(cx);
+        this
+    }
+
+    fn refresh_start(&self, cx: &mut Context<Self>) {
+        let history = self.history.read(cx);
+        let label = history.cherry_pick_label();
+        let other = history.is_other_branch();
+        let description = if history.cherry_pick().allowed {
+            history.cherry_pick().reason.clone()
+        } else {
+            CherryPickRules::DESCRIPTION.to_string()
+        };
+        self.commands.update(cx, |commands, cx| {
+            commands.set_label(ids::START, &label, cx);
+            // The menu offers it on another branch's history; the shortcut works everywhere and says why it can't.
+            commands.set_visible(ids::START, other, cx);
+            commands.set_description(ids::START, &description, cx);
+            commands.refresh(ids::START, cx);
+        });
+    }
+
+    fn refresh_banner(&self, cx: &mut Context<Self>) {
+        let (ours, theirs) = {
+            let banner = self.banner.read(cx);
+            (banner.use_ours_text(), banner.use_theirs_text())
+        };
+        self.commands.update(cx, |commands, cx| {
+            commands.set_label(ids::USE_OURS, &ours, cx);
+            commands.set_label(ids::USE_THEIRS, &theirs, cx);
+            for id in BANNER_COMMANDS {
+                commands.refresh(id, cx);
+            }
+        });
+    }
+
+    fn show_notice(&self, notice: String, actions: Vec<NoticeAction>, cx: &mut Context<Self>) {
+        self.operations.update(cx, |tracker, cx| tracker.show_notice(Some(SharedString::from(notice)), actions, cx));
+    }
+
+    // ------------------------------------------------------------------ start
+
+    pub fn start(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let history = self.history.read(cx);
+        let Some(plan) = history.cherry_pick_plan().cloned().filter(|_| history.cherry_pick().allowed) else {
+            return Task::ready(());
+        };
+        // Opens at once on what History holds; a merge commit's parents are named behind it.
+        let changes = &session.status.changes;
+        let dialog =
+            cx.new(|_| CherryPickDialog::new(plan.clone(), changes.len(), changes.iter().any(|c| c.is_staged())));
+        let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(dialog.clone(), cx));
+        if let Some(merge) = plan.oldest_first.iter().find(|commit| commit.parents.len() > 1) {
+            let (git, location, parents) = (session.git.clone(), session.location.clone(), merge.parents.clone());
+            dialog.update(cx, |dialog, cx| {
+                drop(dialog.load_behind(
+                    "Reading the merge commit's parents…",
+                    move |cancel: Cancel| async move { git.read_messages(&location, &parents, &cancel) },
+                    |dialog, messages, cx| {
+                        let subjects: Vec<String> = messages
+                            .iter()
+                            .map(|message| message.split('\n').next().unwrap_or("").trim().to_string())
+                            .collect();
+                        dialog.parents_loaded(&subjects, cx);
+                    },
+                    |_, _, _| {},
+                    cx,
+                ));
+            });
+        }
+        cx.spawn(async move |this, cx| {
+            if !shown.await {
+                return;
+            }
+            let (options, stash) = dialog.read_with(cx, |dialog, _| (dialog.options(), dialog.stash_first()));
+            let run = this
+                .update(cx, |this, cx| {
+                    if !this.still_the_same(&session, &plan, cx) {
+                        return None;
+                    }
+                    let current = this.workspace.read(cx).session().cloned()?;
+                    Some(this.run(current, plan, options, stash, cx))
+                })
+                .ok()
+                .flatten();
+            if let Some(run) = run {
+                run.await;
+            }
+        })
+    }
+
+    /// After a dialog: the same checkout at the same HEAD, nothing in progress and nothing writing; reports why not.
+    fn still_the_same(&self, before: &WorkspaceSession, plan: &CherryPickPlan, cx: &mut Context<Self>) -> bool {
+        let same = self.workspace.read(cx).session().is_some_and(|now| {
+            PathKeys::same(Some(&now.checkout_path()), Some(&before.checkout_path()))
+                && now.status.head.as_deref() == Some(plan.expected_head.as_str())
+                && now.status.operation.is_none()
+        }) && !self.operations.read(cx).is_writing();
+        if !same {
+            self.operations.update(cx, |tracker, cx| {
+                tracker.report_error(
+                    OperationError {
+                        summary: "The checkout changed. Select the commits again to cherry-pick them.".into(),
+                        details:
+                            "HEAD, the checkout or a running operation changed while the cherry-pick dialog was open."
+                                .into(),
+                        operation: Some("Cherry-pick".into()),
+                    },
+                    cx,
+                )
+            });
+        }
+        same
+    }
+
+    fn run(
+        &mut self,
+        session: Rc<WorkspaceSession>,
+        plan: CherryPickPlan,
+        options: CherryPickOptions,
+        stash: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let count = plan.count_text();
+        let text = if options.no_commit {
+            format!("Staging the changes of {count} from {}…", plan.source)
+        } else {
+            format!("Cherry-picking {count} to {}…", plan.target)
+        };
+        let message = Self::stash_message(&plan);
+        let operation_text =
+            if stash { "Stashing changes before the cherry-pick…".to_string() } else { text.clone() };
+        let (git, location, ids) = (session.git.clone(), session.location.clone(), plan.ids());
+        let clock = self.workspace.read(cx).clock().clone();
+        let work_options = options;
+        let run = OperationTracker::run(
+            &self.operations,
+            operation_text,
+            OperationOptions::WRITE,
+            None,
+            cx,
+            move |handle| async move {
+                let mut stashed = false;
+                if stash {
+                    let StashPushResult { created, .. } =
+                        git.stash(&location, Some(&message), true, handle.cancel())?;
+                    stashed = created;
+                    handle.report(Some(&text), None);
+                }
+                let progress =
+                    GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
+                let report = |value: Progress| progress.report(value);
+                match git.cherry_pick(&location, &ids, &work_options, Some(&report), handle.cancel()) {
+                    Ok(result) => Ok(Outcome::Done { result: Box::new(result), stashed }),
+                    Err(error) => match error.downcast_ref::<GitError>() {
+                        Some(git_error) if !stashed && Self::would_be_overwritten(&git_error.message) => {
+                            Ok(Outcome::Refused(git_error.message.clone()))
+                        }
+                        Some(git_error) if stashed => {
+                            // The explanation first, Git's output after a blank line: the status row shows the first
+                            // paragraph.
+                            Err(anyhow::Error::new(GitError {
+                                message: format!(
+                                    "Git did not cherry-pick. Your changes are safe in the stash “{message}”.\n\n{}",
+                                    git_error.message
+                                ),
+                                exit_code: git_error.exit_code,
+                            }))
+                        }
+                        _ => Err(error),
+                    },
+                }
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let outcome = run.await;
+            let next = this
+                .update(cx, |this, cx| {
+                    this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+                    match outcome {
+                        Some(Outcome::Refused(refused)) => Some(this.offer_stash(session, plan, options, refused, cx)),
+                        Some(Outcome::Done { result, stashed }) => {
+                            this.report(&result, &plan.target, options.no_commit, stashed, cx);
+                            None
+                        }
+                        None => None,
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(next) = next {
+                next.await;
+            }
+        })
+    }
+
+    /// Git refused because local changes or untracked files would be overwritten: offer to stash them and go on.
+    fn offer_stash(
+        &mut self,
+        session: Rc<WorkspaceSession>,
+        plan: CherryPickPlan,
+        options: CherryPickOptions,
+        refused: String,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        let files = Self::overwritten_files(&refused);
+        let message = format!(
+            "{} changes the cherry-pick would overwrite. Stash the changes so the cherry-pick starts clean, or cancel and keep them.",
+            match files.len() {
+                1 => "This file has",
+                0 => "This checkout has",
+                _ => "These files have",
+            }
+        );
+        let target = if files.is_empty() { OperationError::headline(&refused) } else { files.join("\n") };
+        let offer = cx.new(|_| {
+            ConfirmationDialog::new(
+                format!("Git did not cherry-pick to {}", plan.target),
+                message,
+                Some(target.into()),
+                "Stash and cherry-pick",
+                false,
+            )
+        });
+        let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(offer, cx));
+        cx.spawn(async move |this, cx| {
+            if !shown.await {
+                return;
+            }
+            let run = this
+                .update(cx, |this, cx| {
+                    if !this.still_the_same(&session, &plan, cx) {
+                        return None;
+                    }
+                    let current = this.workspace.read(cx).session().cloned()?;
+                    Some(this.run(current, plan, options, true, cx))
+                })
+                .ok()
+                .flatten();
+            if let Some(run) = run {
+                run.await;
+            }
+        })
+    }
+
+    /// The success notice's quiet Show button: this checkout's History with the new commits selected. It does nothing
+    /// once another checkout is open (the commits are not in its history).
+    fn show_action(&self, created: &[String], cx: &App) -> NoticeAction {
+        let checkout = self.workspace.read(cx).session().map(|session| session.checkout_path());
+        let (workspace, history) = (self.workspace.clone(), self.history.clone());
+        let created: Vec<String> = created.to_vec();
+        let tooltip = if created.len() == 1 {
+            "Select the new commit in History".to_string()
+        } else {
+            format!("Select the {} new commits in History", created.len())
+        };
+        // The button runs inside the tracker's own update (it clears the notice first), and showing History starts
+        // reads that use the tracker: the work is deferred to the end of that update.
+        NoticeAction::new("Show", move |_, cx| {
+            let (workspace, history, created, checkout) =
+                (workspace.clone(), history.clone(), created.clone(), checkout.clone());
+            cx.defer(move |cx| {
+                let same = workspace
+                    .read(cx)
+                    .session()
+                    .is_some_and(|session| PathKeys::same(Some(&session.checkout_path()), checkout.as_deref()));
+                if !same {
+                    return;
+                }
+                if !history.update(cx, |history, cx| history.show_commits(&created, cx)) {
+                    return;
+                }
+                if workspace.read(cx).view() != WorkspaceView::History {
+                    workspace.update(cx, |workspace, cx| workspace.set_view(WorkspaceView::History, cx));
+                } else {
+                    history.update(cx, |history, cx| history.enter(cx));
+                }
+                history.update(cx, |history, cx| history.select_pending(cx));
+            });
+        })
+        .with_tooltip(tooltip)
+    }
+
+    /// The status row after a cherry-pick write: what was done, or where it stopped (the banner has the rest).
+    fn report(
+        &mut self,
+        result: &CherryPickResult,
+        target: &str,
+        no_commit: bool,
+        stashed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let suffix = if stashed { " · changes stashed" } else { "" };
+        if result.completed() {
+            let created = &result.created;
+            let text = if no_commit {
+                "Staged the changes to commit".to_string()
+            } else if created.is_empty() {
+                "Cherry-pick finished; nothing new was committed".to_string()
+            } else {
+                format!("Cherry-picked {} to {target}", CherryPickRules::commits(created.len()))
+            };
+            let actions =
+                if no_commit || created.is_empty() { Vec::new() } else { vec![self.show_action(created, cx)] };
+            self.show_notice(format!("{text}{suffix}"), actions, cx);
+            return;
+        }
+        match result.stop {
+            Some(CherryPickStop::Conflicts) => {
+                let count = result.conflicted_paths.len();
+                let files = if count == 1 { "1 file has".to_string() } else { format!("{} files have", group(count)) };
+                self.show_notice(format!("Cherry-pick stopped: {files} conflicts{suffix}"), Vec::new(), cx);
+                // The conflicts and their tools are in Changes.
+                self.workspace.update(cx, |workspace, cx| workspace.set_view(WorkspaceView::Changes, cx));
+            }
+            Some(CherryPickStop::Empty) => self.show_notice(
+                format!("Cherry-pick stopped: {target} already has this change{suffix}"),
+                Vec::new(),
+                cx,
+            ),
+            _ => {
+                let error = OperationError::from_text(&result.message, Some("Cherry-pick"));
+                self.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ continue, skip, abort
+
+    pub fn step(&mut self, skip: bool, cx: &mut Context<Self>) -> Task<()> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let banner = self.banner.read(cx);
+        if !banner.is_visible() {
+            return Task::ready(());
+        }
+        let target = banner.target();
+        let no_commit = banner.state().is_some_and(|state| state.no_commit);
+        let text = if skip { "Skipping the commit…" } else { "Continuing the cherry-pick…" };
+        let (git, location) = (session.git.clone(), session.location.clone());
+        let clock = self.workspace.read(cx).clock().clone();
+        let run = OperationTracker::run(
+            &self.operations,
+            text,
+            OperationOptions::WRITE,
+            None,
+            cx,
+            move |handle| async move {
+                let progress =
+                    GitOperationProgress::new(&*clock, handle.clone(), text.trim_end_matches('…'), true, false, None);
+                let report = |value: Progress| progress.report(value);
+                if skip {
+                    git.skip_cherry_pick(&location, Some(&report), handle.cancel())
+                } else {
+                    git.continue_cherry_pick(&location, Some(&report), handle.cancel())
+                }
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            this.update(cx, |this, cx| {
+                this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx));
+                if let Some(result) = result {
+                    this.report(&result, &target, no_commit, false, cx);
+                }
+            })
+            .ok();
+        })
+    }
+
+    pub fn abort(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let banner = self.banner.read(cx);
+        if !banner.is_visible() {
+            return Task::ready(());
+        }
+        let message = banner.abort_message();
+        let confirm =
+            cx.new(|_| ConfirmationDialog::new("Abort the cherry-pick?", message, None, "Abort cherry-pick", true));
+        let shown = self.dialogs.update(cx, |dialogs, cx| dialogs.show(confirm, cx));
+        cx.spawn(async move |this, cx| {
+            if !shown.await {
+                return;
+            }
+            let run = this
+                .update(cx, |this, cx| {
+                    let current = this.workspace.read(cx).session().cloned();
+                    let same = current.as_ref().is_some_and(|current| {
+                        PathKeys::same(Some(&current.checkout_path()), Some(&session.checkout_path()))
+                    });
+                    let Some(current) = current.filter(|_| same && !this.operations.read(cx).is_writing()) else {
+                        this.show_notice(CHECKOUT_CHANGED.to_string(), Vec::new(), cx);
+                        return None;
+                    };
+                    let notice =
+                        format!("Cherry-pick aborted · {} is back where it was", this.banner.read(cx).target());
+                    let (git, location) = (current.git.clone(), current.location.clone());
+                    Some(OperationTracker::run(
+                        &this.operations,
+                        "Aborting the cherry-pick…",
+                        OperationOptions::UNCANCELLABLE_WRITE,
+                        Some(SharedString::from(notice)),
+                        cx,
+                        move |handle| async move { git.abort_cherry_pick(&location, None, handle.cancel()) },
+                    ))
+                })
+                .ok()
+                .flatten();
+            if let Some(run) = run {
+                run.await;
+                this.update(cx, |this, cx| this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx))).ok();
+            }
+        })
+    }
+
+    // ------------------------------------------------------------------ conflict tools
+
+    pub fn take_side(&mut self, side: ConflictSide, cx: &mut Context<Self>) -> Task<()> {
+        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
+        let Some(item) = self.changes.read(cx).selected().cloned().filter(|item| item.is_conflict()) else {
+            return Task::ready(());
+        };
+        let banner = self.banner.read(cx);
+        let label = if side == ConflictSide::Ours { banner.use_ours_text() } else { banner.use_theirs_text() };
+        // The next conflict is selected next; with none left, the resolved file in Staged.
+        let path = item.path.clone();
+        let select: AfterWrite = Box::new(move |unstaged, staged| {
+            ChangeSelection::single(
+                unstaged
+                    .iter()
+                    .find(|file| file.is_conflict() && file.path != path)
+                    .or_else(|| staged.iter().find(|file| file.path == path))
+                    .or_else(|| unstaged.first())
+                    .or_else(|| staged.first()),
+            )
+        });
+        self.changes.update(cx, |changes, _| changes.expect_after_write(select));
+        let (git, location, path) = (session.git.clone(), session.location.clone(), item.path.clone());
+        let run = OperationTracker::run(
+            &self.operations,
+            format!("{label} for {}…", item.name),
+            OperationOptions::UNCANCELLABLE_WRITE,
+            Some(SharedString::from(format!("Resolved {}", item.name))),
+            cx,
+            move |handle| async move { git.take_conflict_side(&location, &path, side, handle.cancel()) },
+        );
+        cx.spawn(async move |this, cx| {
+            run.await;
+            this.update(cx, |this, cx| this.workspace.update(cx, |workspace, cx| workspace.refresh(true, cx))).ok();
+        })
+    }
+
+    // ------------------------------------------------------------------ attaching
+
+    fn attach(&self, cx: &mut Context<Self>) {
+        let actions: WeakEntity<Self> = cx.weak_entity();
+        let (history, banner, changes, workspace) =
+            (self.history.clone(), self.banner.clone(), self.changes.clone(), self.workspace.clone());
+        let commands = self.commands.clone();
+        let task = |actions: &WeakEntity<Self>, run: fn(&mut Self, &mut Context<Self>) -> Task<()>| {
+            let actions = actions.clone();
+            CommandHandler::new(move |_, cx| {
+                actions.update(cx, |this, cx| run(this, cx).detach()).ok();
+            })
+        };
+        let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
+
+        {
+            let (when, reason) = (history.clone(), history.clone());
+            handlers.push((
+                ids::START,
+                task(&actions, Self::start)
+                    .when(move |cx| when.read(cx).cherry_pick().allowed)
+                    .disabled_reason(move |cx| Some(reason.read(cx).cherry_pick().reason.clone())),
+            ));
+        }
+        {
+            let (when, reason) = (banner.clone(), banner.clone());
+            handlers.push((
+                ids::CONTINUE,
+                CommandHandler::new({
+                    let actions = actions.clone();
+                    move |_, cx| {
+                        actions.update(cx, |this, cx| this.step(false, cx).detach()).ok();
+                    }
+                })
+                .when(move |cx| when.read(cx).can_continue())
+                .disabled_reason(move |cx| Some(reason.read(cx).continue_reason())),
+            ));
+        }
+        {
+            let when = banner.clone();
+            handlers.push((
+                ids::SKIP,
+                CommandHandler::new({
+                    let actions = actions.clone();
+                    move |_, cx| {
+                        actions.update(cx, |this, cx| this.step(true, cx).detach()).ok();
+                    }
+                })
+                .when(move |cx| when.read(cx).is_visible())
+                .disabled_reason(|_| Some("No cherry-pick is in progress".into())),
+            ));
+        }
+        {
+            let when = banner.clone();
+            handlers.push((
+                ids::ABORT,
+                task(&actions, Self::abort)
+                    .when(move |cx| when.read(cx).is_visible())
+                    .disabled_reason(|_| Some("No cherry-pick is in progress".into())),
+            ));
+        }
+
+        // Conflict tools: they act on the one selected conflicted file; during a cherry-pick they name the two sides.
+        let selected_conflict = {
+            let (workspace, changes) = (workspace.clone(), changes.clone());
+            Rc::new(move |cx: &App| workspace.read(cx).has_session() && changes.read(cx).selected_is_conflict())
+        };
+        let no_conflict = || Some("Select a file with a conflict".to_string());
+        for (id, side) in [(ids::USE_OURS, ConflictSide::Ours), (ids::USE_THEIRS, ConflictSide::Theirs)] {
+            let when = selected_conflict.clone();
+            handlers.push((
+                id,
+                CommandHandler::new({
+                    let actions = actions.clone();
+                    move |_, cx| {
+                        actions.update(cx, |this, cx| this.take_side(side, cx).detach()).ok();
+                    }
+                })
+                .when(move |cx| when(cx))
+                .disabled_reason(move |_| no_conflict()),
+            ));
+        }
+        {
+            let when = selected_conflict.clone();
+            let registry = commands.clone();
+            handlers.push((
+                ids::MARK_RESOLVED,
+                CommandHandler::new(move |window, cx| {
+                    CommandRegistry::execute(&registry, changes_commands::STAGE_FILE, window, cx);
+                })
+                .when(move |cx| when(cx))
+                .disabled_reason(move |_| no_conflict()),
+            ));
+        }
+        self.commands.update(cx, |commands, cx| {
+            for (id, handler) in handlers {
+                commands.set_handler(id, handler, cx);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_overwritten_files_are_git_s_tab_indented_lines() {
+        let message = "error: Your local changes to the following files would be overwritten by merge:\n\tsrc/a.txt\n\tsrc/b.txt\n\tsrc/a.txt\nPlease commit your changes or stash them before you merge.\nAborting";
+        assert_eq!(CherryPickActions::overwritten_files(message), vec!["src/a.txt", "src/b.txt"]);
+        assert!(CherryPickActions::overwritten_files("fatal: no").is_empty());
+        assert_eq!(CherryPickActions::overwritten_files("x\r\n\t one \r\n   not indented"), vec!["one"]);
+    }
+
+    #[test]
+    fn git_s_refusal_is_recognised_in_any_case() {
+        assert!(CherryPickActions::would_be_overwritten(
+            "error: Your local changes would be overwritten by cherry-pick."
+        ));
+        assert!(CherryPickActions::would_be_overwritten(
+            "The following untracked working tree files would be OVERWRITTEN by merge"
+        ));
+        assert!(!CherryPickActions::would_be_overwritten("error: could not apply 1a2b3c4"));
+    }
+
+    #[test]
+    fn the_stash_message_names_the_commits_and_their_source() {
+        let plan = CherryPickPlan {
+            oldest_first: Vec::new(),
+            already_there: Vec::new(),
+            source: "feature/x".into(),
+            target: "main".into(),
+            expected_head: "0".repeat(40),
+        };
+        assert_eq!(CherryPickActions::stash_message(&plan), "Before cherry-picking 0 commits from feature/x");
+    }
+}

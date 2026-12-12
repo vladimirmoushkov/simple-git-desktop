@@ -13,6 +13,13 @@
 #     --scenario NAME        bench scenario for the start-up run (default: cold-launch)
 #     --keep                 keep the working folder
 #     --quick                skip --selfcheck and --shots (for a second display server run)
+#     --edition NAME         csharp, rust or auto (default: the manifest's "edition", else rust when the package has
+#                            app/licenses/THIRD-PARTY-LICENSES.txt). The Rust edition runs `--version` and the
+#                            self-check (the view tests' own steps on GPUI's test platform: no display needed), has no
+#                            render step (GPUI at its pin cannot read a Linux window back as an image) and starts on a
+#                            disposable repository made with git alone (no pwsh). Its start-up run needs a GPU or a
+#                            software Vulkan driver (mesa-vulkan-drivers). --with-selfcheck is accepted and does nothing:
+#                            the self-check always runs unless --quick.
 #
 # Steps: package SHA-256 and size against the manifest (or SHA256SUMS); unpack into a fresh folder; every file's size,
 # SHA-256 and mode against the manifest, no extra files; ldd on every ELF file (no "not found"); --selfcheck --area all;
@@ -21,7 +28,7 @@
 # script), and Xvfb or weston+Xwayland for the display modes that start one.
 set -eu
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
 [ $# -ge 1 ] || { usage >&2; exit 2; }
 case "$1" in -h|--help) usage; exit 0 ;; esac
 pkg=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
@@ -35,6 +42,7 @@ render=default
 scenario=cold-launch
 keep=0
 quick=0
+edition=auto
 while [ $# -gt 0 ]; do
   case "$1" in
     --manifest) manifest=$2; shift 2 ;;
@@ -46,6 +54,8 @@ while [ $# -gt 0 ]; do
     --scenario) scenario=$2; shift 2 ;;
     --keep) keep=1; shift ;;
     --quick) quick=1; shift ;;
+    --edition) edition=$2; shift 2 ;;
+    --with-selfcheck) shift ;;   # the Rust self-check always runs now
     *) echo "smoke-linux.sh: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -98,6 +108,12 @@ tar -xzf "$pkg" -C "$work/pkg"
 root=$(ls "$work/pkg")
 base="$work/pkg/$root"
 app="$base/app"
+if [ "$edition" = auto ]; then
+  if [ -f "$manifest" ] && grep -q '"edition": "rust"' "$manifest"; then edition=rust
+  elif [ -f "$app/licenses/THIRD-PARTY-LICENSES.txt" ]; then edition=rust
+  else edition=csharp; fi
+fi
+info "edition: $edition"
 if [ ! -f "$manifest" ]; then
   info "no manifest: the $(cd "$work/pkg" && find . -type f | wc -l) unpacked files' sizes, SHA-256 and modes are not checked"
 else
@@ -133,6 +149,37 @@ if [ "$missing" -eq 0 ]; then pass "ldd: $elfs ELF files, no missing libraries";
 info "direct shared libraries: $(grep -o '^\s*lib[^ ]*' "$work/ldd.txt" | tr -d '\t ' | LC_ALL=C sort -u | tr '\n' ' ')"
 
 # ---------------------------------------------------------------- 4. headless checks and a render
+if [ "$edition" = rust ]; then
+  version=$(basename "$base" | sed -n 's/^SimpleGitDesktop-\(.*\)-linux-x64$/\1/p')
+  out=$("$base/simple-git-desktop" --version 2>&1); code=$?
+  case "$out" in
+    "Simple Git Desktop $version"*) [ "$code" -eq 0 ] && pass "simple-git-desktop --version (the launcher): $out" || fail "--version exit $code: $out" ;;
+    *) fail "--version (exit $code) printed: $out" ;;
+  esac
+  for f in LICENSE NOTICE THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.txt Inter-OFL.txt JetBrainsMono-OFL.txt Lucide-LICENSE.txt; do
+    [ -s "$app/licenses/$f" ] || fail "app/licenses/$f is missing"
+  done
+  [ "$(LC_ALL=C ls "$app" | tr '\n' ' ')" = "SimpleGitDesktop licenses " ] && pass "app/ is the executable and licenses/" || fail "app/ holds: $(LC_ALL=C ls "$app" | tr '\n' ' ')"
+  if [ "$quick" -eq 0 ]; then
+    start=$(date +%s)
+    if (cd "$work" && TMPDIR="$work" timeout 1800 "$app/SimpleGitDesktop" --selfcheck --area all) >"$work/selfcheck.log" 2>&1; then
+      pass "--selfcheck --area all ($(( $(date +%s) - start )) s): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s; ", $2, $1}')"
+    else
+      fail "--selfcheck --area all (exit $?): $(grep -E '^(PASS|FAIL)  [a-z]+ +exit' "$work/selfcheck.log" | awk '{printf "%s %s %s %s; ", $2, $1, $3, $4}')"
+      grep -v '^PASS' "$work/selfcheck.log" | tail -n 40 | sed 's/^/  | /'
+    fi
+    info "--shots: not run on Linux (GPUI at this pin cannot read a Linux window back as an image)"
+  else
+    info "--quick: --selfcheck skipped"
+  fi
+  # A disposable repository, fictional names; Git with a private global configuration.
+  checkout="$work/fixture/work"
+  mkdir -p "$checkout"
+  printf '[user]\n\tname = Smoke Test\n\temail = smoke@example.com\n[init]\n\tdefaultBranch = main\n' >"$work/fixture/gitconfig"
+  export GIT_CONFIG_GLOBAL="$work/fixture/gitconfig" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+  git -C "$checkout" init -q && printf 'smoke\n' >"$checkout/README.md" && git -C "$checkout" add -A && git -C "$checkout" commit -q -m 'Initial commit' &&
+    printf 'smoke\nchanged\n' >"$checkout/README.md" || { fail "fixture repository"; finish; }
+else
 if ! command -v pwsh >/dev/null 2>&1; then fail "pwsh not found: the checks' fixture script needs PowerShell 7"; finish; fi
 [ -f "$fixture_script" ] || { fail "fixture script not found: $fixture_script"; finish; }
 # --selfcheck --area all makes its fixture with Shots/New-ChangesFixture.ps1 next to the executable (a test-only
@@ -163,6 +210,7 @@ elif timeout 600 "$app/SimpleGitDesktop" --shots "$work/shots" --area shell --re
   [ "$count" -gt 0 ] && pass "--shots --area shell: $count PNG files" || fail "--shots wrote no PNG files"
 else
   fail "--shots exit $?"; tail -n 15 "$work/shots.log" | sed 's/^/  | /'
+fi
 fi
 
 # ---------------------------------------------------------------- 5. display server
@@ -203,7 +251,10 @@ esac
 # ---------------------------------------------------------------- 6. one bench scenario through the launcher
 mkdir -p "$work/bench"
 [ "$render" = software ] && export SIMPLE_GIT_DESKTOP_RENDER=software
-SIMPLE_GIT_DESKTOP_BENCH="$scenario" SIMPLE_GIT_DESKTOP_PERF_TRACE="$work/bench/trace.jsonl" SIMPLE_GIT_DESKTOP_SETTINGS_PATH="$work/bench/settings.json" \
+# The C# app reads SIMPLE_GIT_DESKTOP_BENCH and _PERF_TRACE; the Rust app, SIMPLE_GIT_DESKTOP_BENCH_SCENARIO and _TRACE.
+if [ "$edition" = rust ]; then bench_scenario=SIMPLE_GIT_DESKTOP_BENCH_SCENARIO; bench_trace=SIMPLE_GIT_DESKTOP_BENCH_TRACE
+else bench_scenario=SIMPLE_GIT_DESKTOP_BENCH; bench_trace=SIMPLE_GIT_DESKTOP_PERF_TRACE; fi
+env "$bench_scenario=$scenario" "$bench_trace=$work/bench/trace.jsonl" SIMPLE_GIT_DESKTOP_SETTINGS_PATH="$work/bench/settings.json" \
   timeout 300 "$base/simple-git-desktop" "$checkout" >"$work/bench/app.log" 2>&1 &
 app_pid=$!
 # Which OpenGL libraries the app maps (timeout runs the app as its child; the launcher execs it).

@@ -1,0 +1,688 @@
+//! Staging and unstaging single lines of one file's changes, as `git add -p` and `git reset -p` do. New in the Rust
+//! edition: the C# app stages whole files only.
+//!
+//! The comparison names the picked lines by their line numbers (a removed line by its old number, an added line by its
+//! new one) and the text it showed for them. The write reads the file's patch again from Git as bytes, so CRLF line
+//! ends, tabs, a missing final newline and any encoding pass through untouched; checks that every picked line is still
+//! there with the same text (the file may have changed since it was shown); cuts the patch down to the picked lines;
+//! and applies it to the index with `git apply --cached` (`--reverse` to unstage). Nothing writes the index but Git.
+//!
+//! Cutting the patch down, for staging (the unstaged comparison: index → working file):
+//! - a picked `+` line stays and an unpicked one is dropped; a picked `-` line stays and an unpicked one becomes
+//!   context, so the preimage is the index exactly as Git printed it;
+//! - unstaging (the staged comparison: HEAD → index, applied in reverse) mirrors it: an unpicked `+` line becomes
+//!   context and an unpicked `-` line is dropped, so the postimage is the index;
+//! - the side Git applies to keeps each hunk's start and count; the other side's count is what is left and its start
+//!   moves by what the earlier hunks gained or lost. A hunk left without changes is dropped;
+//! - "\ No newline at end of file" stays with its line. A last line without a newline that stays as context while
+//!   lines are added after it would make an impossible file, so it is replaced by itself with a newline (as removed
+//!   and added again);
+//! - mode changes are left out: the index keeps its mode, as `git add -p` does when its mode question is answered no;
+//! - an untracked file is first marked with `git add --intent-to-add` and its patch read from the index, exactly as
+//!   `git add -N` followed by `git add -p`; when the write fails the mark is taken back;
+//! - a new file stays a creation (its preimage is empty either way) unless unstaging only some of its lines, which
+//!   edits the staged file; a deleted file stays a deletion when all of it is staged, or when unstaging (the index has
+//!   no such file, so the picked lines recreate it); otherwise the patch edits the file in place. A staged rename is
+//!   edited under its new name, so the rename stays staged.
+//!
+//! Binary files, submodules, symbolic links, conflicts and files Git filters (`filter`, LFS) or converts for
+//! comparison (`textconv`) are refused; the workspace disables line staging for them first and says why.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::{DiffKind, DiffRequest, RepositoryLocation};
+use crate::parse::hunk_header;
+use crate::process::{RunOptions, git_error};
+use crate::repository::require_worktree;
+
+/// A line the user picked: its number on its side of the comparison and the text the comparison showed for it (the
+/// patch line without its marker and final CR, tabs expanded to 4-column stops: `sgd_model::Row::text`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedLine {
+    pub number: u32,
+    pub text: String,
+}
+
+/// The lines of one file's comparison to stage (or unstage).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinePick {
+    /// Removed lines (`-`), by their old line number.
+    pub removed: Vec<PickedLine>,
+    /// Added lines (`+`), by their new line number.
+    pub added: Vec<PickedLine>,
+}
+
+impl LinePick {
+    pub fn len(&self) -> usize {
+        self.removed.len() + self.added.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The tab stops of the comparison's text (`sgd_model::TAB_SIZE`).
+const TAB_SIZE: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Context,
+    Removed,
+    Added,
+}
+
+/// One line of a hunk: its text after the marker (with the patch's own line feed), the "\ No newline at end of
+/// file" line that follows it, and its numbers.
+struct Line<'a> {
+    kind: Kind,
+    body: &'a [u8],
+    no_newline: Option<&'a [u8]>,
+    old: u32,
+    new: u32,
+}
+
+struct Hunk<'a> {
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+    /// What follows the second "@@" (the function context), without the line feed.
+    section: &'a [u8],
+    lines: Vec<Line<'a>>,
+}
+
+/// One file's patch as Git printed it.
+struct FilePatch<'a> {
+    diff_line: &'a [u8],
+    new_file_mode: Option<&'a [u8]>,
+    deleted_file_mode: Option<&'a [u8]>,
+    /// The names after "--- " and "+++ " (quoted as Git quotes them, with any trailing tab), None for /dev/null.
+    old_name: Option<&'a [u8]>,
+    new_name: Option<&'a [u8]>,
+    binary: bool,
+    submodule: bool,
+    symlink: bool,
+    hunks: Vec<Hunk<'a>>,
+}
+
+/// Lines with their line feeds (the last one may have none).
+fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(&bytes[start..=index]);
+            start = index + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&bytes[start..]);
+    }
+    lines
+}
+
+fn without_line_feed(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\n").unwrap_or(line)
+}
+
+fn name_after<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    let name = without_line_feed(line.strip_prefix(prefix)?);
+    (name != b"/dev/null").then_some(name)
+}
+
+fn mode_is(line: &[u8], mode: &[u8]) -> bool {
+    without_line_feed(line).ends_with(mode)
+}
+
+/// Parses the patch of one file. Errors when it is not a patch of exactly one file.
+fn parse(bytes: &[u8]) -> Result<FilePatch<'_>> {
+    let lines = split_lines(bytes);
+    let Some(first) = lines.first().filter(|line| line.starts_with(b"diff --git ")) else {
+        return Err(git_error("The file has no changes to stage.", -1));
+    };
+    let mut patch = FilePatch {
+        diff_line: first,
+        new_file_mode: None,
+        deleted_file_mode: None,
+        old_name: None,
+        new_name: None,
+        binary: false,
+        submodule: false,
+        symlink: false,
+        hunks: Vec::new(),
+    };
+    let mut index = 1;
+    while index < lines.len() && !lines[index].starts_with(b"@@ ") {
+        let line = lines[index];
+        if line.starts_with(b"diff --git ") {
+            return Err(git_error("The comparison holds more than one file.", -1));
+        }
+        if line.starts_with(b"new file mode ") {
+            patch.new_file_mode = Some(line);
+        } else if line.starts_with(b"deleted file mode ") {
+            patch.deleted_file_mode = Some(line);
+        } else if line.starts_with(b"--- ") {
+            patch.old_name = name_after(line, b"--- ");
+        } else if line.starts_with(b"+++ ") {
+            patch.new_name = name_after(line, b"+++ ");
+        } else if line.starts_with(b"Binary files ") || without_line_feed(line) == b"GIT binary patch" {
+            patch.binary = true;
+        }
+        if (line.starts_with(b"index ")
+            || line.starts_with(b"new file mode ")
+            || line.starts_with(b"deleted file mode ")
+            || line.starts_with(b"old mode ")
+            || line.starts_with(b"new mode "))
+            && (mode_is(line, b" 160000") || mode_is(line, b" 120000"))
+        {
+            if mode_is(line, b" 160000") {
+                patch.submodule = true;
+            } else {
+                patch.symlink = true;
+            }
+        }
+        index += 1;
+    }
+    while index < lines.len() {
+        let header = String::from_utf8_lossy(without_line_feed(lines[index]));
+        let Some((old_start, old_count, new_start, new_count)) = hunk_header(&header) else {
+            return Err(git_error("Git's patch could not be read.", -1));
+        };
+        let raw = without_line_feed(lines[index]);
+        // "@@ -a,b +c,d @@ section": the section starts after the second "@@".
+        let section = raw[2..].windows(2).position(|pair| pair == b"@@").map_or(&raw[raw.len()..], |at| &raw[at + 4..]);
+        let mut hunk = Hunk {
+            old_start,
+            old_count: old_count.unwrap_or(1),
+            new_start,
+            new_count: new_count.unwrap_or(1),
+            section,
+            lines: Vec::new(),
+        };
+        index += 1;
+        let (mut old, mut new) = (old_start, new_start);
+        let (mut old_left, mut new_left) = (hunk.old_count, hunk.new_count);
+        while (old_left > 0 || new_left > 0) && index < lines.len() {
+            let line = lines[index];
+            let (kind, body) = match line.first() {
+                Some(b' ') => (Kind::Context, &line[1..]),
+                Some(b'-') => (Kind::Removed, &line[1..]),
+                Some(b'+') => (Kind::Added, &line[1..]),
+                // An empty context line (some tools strip the space; Git does not).
+                Some(b'\n') => (Kind::Context, line),
+                Some(b'\\') => {
+                    index += 1;
+                    continue;
+                }
+                _ => return Err(git_error("Git's patch could not be read.", -1)),
+            };
+            hunk.lines.push(Line { kind, body, no_newline: None, old, new });
+            match kind {
+                Kind::Context => {
+                    old += 1;
+                    new += 1;
+                    old_left = old_left.saturating_sub(1);
+                    new_left = new_left.saturating_sub(1);
+                }
+                Kind::Removed => {
+                    old += 1;
+                    old_left = old_left.saturating_sub(1);
+                }
+                Kind::Added => {
+                    new += 1;
+                    new_left = new_left.saturating_sub(1);
+                }
+            }
+            index += 1;
+            if let Some(marker) = lines.get(index).filter(|next| next.first() == Some(&b'\\')) {
+                hunk.lines.last_mut().unwrap().no_newline = Some(marker);
+                index += 1;
+            }
+        }
+        patch.hunks.push(hunk);
+    }
+    Ok(patch)
+}
+
+/// The text the comparison shows for a patch line's body: decoded (invalid bytes replaced), without the line feed and
+/// a final CR, tabs expanded to 4-column stops (C#: `DiffRow`'s text; `sgd_model`'s builder).
+fn shown_text(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(without_line_feed(body));
+    let text = text.strip_suffix('\r').unwrap_or(&text);
+    if !text.contains('\t') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut column = 0;
+    for c in text.chars() {
+        if c == '\t' {
+            let pad = TAB_SIZE - column % TAB_SIZE;
+            out.extend(std::iter::repeat_n(' ', pad));
+            column += pad;
+        } else {
+            out.push(c);
+            column += 1;
+        }
+    }
+    out
+}
+
+/// The patch cut down to the picked lines (see the module's description), or None when no picked line is a change
+/// of `patch`. `reverse`: unstaging (the patch is applied with `--reverse`). Errors when a picked line is not in the
+/// patch or shows another text: the file changed since the comparison was read.
+fn cut(patch: &FilePatch<'_>, pick: &LinePick, reverse: bool, name: &str) -> Result<Option<Vec<u8>>> {
+    let changed = || git_error(format!("{name} changed since it was shown. Select the lines again."), -1);
+    let mut removed: HashMap<u32, &str> = HashMap::with_capacity(pick.removed.len());
+    for line in &pick.removed {
+        removed.insert(line.number, &line.text);
+    }
+    let mut added: HashMap<u32, &str> = HashMap::with_capacity(pick.added.len());
+    for line in &pick.added {
+        added.insert(line.number, &line.text);
+    }
+    let (mut found, mut all) = (0usize, true);
+    for line in patch.hunks.iter().flat_map(|hunk| &hunk.lines) {
+        let expected = match line.kind {
+            Kind::Context => continue,
+            Kind::Removed => removed.get(&line.old),
+            Kind::Added => added.get(&line.new),
+        };
+        match expected {
+            Some(text) if *text == shown_text(line.body) => found += 1,
+            Some(_) => return Err(changed()),
+            None => all = false,
+        }
+    }
+    if found != pick.len() {
+        return Err(changed());
+    }
+    if found == 0 {
+        return Ok(None);
+    }
+    let picked = |line: &Line<'_>| match line.kind {
+        Kind::Context => false,
+        Kind::Removed => removed.contains_key(&line.old),
+        Kind::Added => added.contains_key(&line.new),
+    };
+
+    // The header: a creation, a deletion or an edit of the file under its (new) name.
+    let creation = patch.new_file_mode.is_some() && (!reverse || all);
+    let deletion = patch.deleted_file_mode.is_some() && (reverse || all);
+    let mut out: Vec<u8> = Vec::new();
+    if creation {
+        out.extend_from_slice(patch.diff_line);
+        out.extend_from_slice(patch.new_file_mode.unwrap());
+        out.extend_from_slice(b"--- /dev/null\n");
+        out.extend_from_slice(b"+++ ");
+        out.extend_from_slice(patch.new_name.ok_or_else(|| git_error("Git's patch names no file.", -1))?);
+        out.push(b'\n');
+    } else if deletion {
+        out.extend_from_slice(patch.diff_line);
+        out.extend_from_slice(patch.deleted_file_mode.unwrap());
+        out.extend_from_slice(b"--- ");
+        out.extend_from_slice(patch.old_name.ok_or_else(|| git_error("Git's patch names no file.", -1))?);
+        out.extend_from_slice(b"\n+++ /dev/null\n");
+    } else {
+        // "b/name" (or "\"b/name\"", with a tab after a name with spaces): the same name on both sides.
+        let (new_side, old_side) = match (patch.new_name, patch.old_name) {
+            (Some(name), _) => (name.to_vec(), swap_prefix(name, b'b', b'a')),
+            (None, Some(name)) => (swap_prefix(name, b'a', b'b'), name.to_vec()),
+            (None, None) => return Err(git_error("Git's patch names no file.", -1)),
+        };
+        let trim = |name: &[u8]| name.strip_suffix(b"\t").map(<[u8]>::to_vec).unwrap_or_else(|| name.to_vec());
+        out.extend_from_slice(b"diff --git ");
+        out.extend_from_slice(&trim(&old_side));
+        out.push(b' ');
+        out.extend_from_slice(&trim(&new_side));
+        out.extend_from_slice(b"\n--- ");
+        out.extend_from_slice(&old_side);
+        out.extend_from_slice(b"\n+++ ");
+        out.extend_from_slice(&new_side);
+        out.push(b'\n');
+    }
+
+    // The hunks. `delta`: what the earlier hunks changed on the side that is counted again.
+    let mut delta: i64 = 0;
+    let mut any = false;
+    let mut body: Vec<u8> = Vec::new();
+    for hunk in &patch.hunks {
+        body.clear();
+        let (mut old_count, mut new_count, mut changes) = (0u32, 0u32, 0usize);
+        let emit = |body: &mut Vec<u8>, marker: u8, line: &Line<'_>, with_note: bool| {
+            body.push(marker);
+            body.extend_from_slice(line.body);
+            if !line.body.ends_with(b"\n") {
+                body.push(b'\n');
+            }
+            if with_note && let Some(note) = line.no_newline {
+                body.extend_from_slice(note);
+                if !note.ends_with(b"\n") {
+                    body.push(b'\n');
+                }
+            }
+        };
+        for (position, line) in hunk.lines.iter().enumerate() {
+            let chosen = picked(line);
+            // The kind that stays as context when not picked, and the one that is dropped.
+            let (kept, dropped) = if reverse { (Kind::Added, Kind::Removed) } else { (Kind::Removed, Kind::Added) };
+            match line.kind {
+                Kind::Context => {
+                    emit(&mut body, b' ', line, true);
+                    old_count += 1;
+                    new_count += 1;
+                }
+                kind if chosen => {
+                    emit(&mut body, if kind == Kind::Removed { b'-' } else { b'+' }, line, true);
+                    if kind == Kind::Removed {
+                        old_count += 1;
+                    } else {
+                        new_count += 1;
+                    }
+                    changes += 1;
+                }
+                kind if kind == dropped => {}
+                _ => {
+                    debug_assert_eq!(line.kind, kept);
+                    // Kept as context. A last line without a newline cannot be followed by lines the patch adds on the
+                    // side being built: it gets its newline instead (removed, and added again with one).
+                    let followed = line.no_newline.is_some()
+                        && hunk.lines[position + 1..].iter().any(|later| later.kind == dropped && picked(later));
+                    if followed {
+                        let (first, second) = if reverse { (b'+', b'-') } else { (b'-', b'+') };
+                        emit(&mut body, first, line, true);
+                        emit(&mut body, second, line, false);
+                        old_count += 1;
+                        new_count += 1;
+                        changes += 2;
+                    } else {
+                        emit(&mut body, b' ', line, true);
+                        old_count += 1;
+                        new_count += 1;
+                    }
+                }
+            }
+        }
+        if changes == 0 {
+            continue;
+        }
+        any = true;
+        // The side Git applies to keeps its numbers; the other follows from the lines before the hunk.
+        let (fixed_start, fixed_count, counted) = if reverse {
+            (hunk.new_start, hunk.new_count, old_count)
+        } else {
+            (hunk.old_start, hunk.old_count, new_count)
+        };
+        let before = i64::from(if fixed_count > 0 { fixed_start.saturating_sub(1) } else { fixed_start }) + delta;
+        let counted_start = if counted > 0 { before + 1 } else { before }.max(0) as u32;
+        delta += i64::from(counted) - i64::from(fixed_count);
+        let (old_start, new_start) = if reverse { (counted_start, fixed_start) } else { (fixed_start, counted_start) };
+        out.extend_from_slice(format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@").as_bytes());
+        out.extend_from_slice(hunk.section);
+        out.push(b'\n');
+        out.extend_from_slice(&body);
+    }
+    Ok(any.then_some(out))
+}
+
+/// "b/x" → "a/x", "\"b/x\"" → "\"a/x\"".
+fn swap_prefix(name: &[u8], from: u8, to: u8) -> Vec<u8> {
+    let mut name = name.to_vec();
+    let at = usize::from(name.first() == Some(&b'"'));
+    if name.get(at) == Some(&from) && name.get(at + 1) == Some(&b'/') {
+        name[at] = to;
+    }
+    name
+}
+
+fn file_name(path: &str) -> &str {
+    &path[path.rfind('/').map_or(0, |slash| slash + 1)..]
+}
+
+impl Git {
+    /// Why the lines of `path` cannot be staged one by one, or None: Git runs a clean or smudge filter on it (LFS), or
+    /// converts it with a diff driver's `textconv` for comparison.
+    pub fn line_staging_blocker(&self, location: &RepositoryLocation, path: &str) -> Result<Option<String>> {
+        let worktree = require_worktree(location)?;
+        self.line_staging_blocker_in(&worktree, path)
+    }
+
+    fn line_staging_blocker_in(&self, worktree: &std::path::Path, path: &str) -> Result<Option<String>> {
+        let result = self.run(worktree, &["check-attr", "-z", "filter", "diff", "--", path])?;
+        result.ensure_success(&[])?;
+        let fields: Vec<&str> = result.output.split('\0').collect();
+        let name = file_name(path);
+        let named = |value: &str| !matches!(value, "unspecified" | "unset" | "set" | "");
+        for record in fields.chunks(3) {
+            let [_, attribute, value] = record else { continue };
+            if *attribute == "filter" && named(value) {
+                return Ok(Some(format!(
+                    "Lines of {name} can't be staged one by one: Git runs the “{value}” filter on it. Stage the whole \
+                     file."
+                )));
+            }
+            if *attribute == "diff" && named(value) {
+                let key = format!("diff.{value}.textconv");
+                let config = self.run(worktree, &["config", "--get", &key])?;
+                config.ensure_success(&[1])?;
+                if config.exit_code == 0 && !config.output.trim().is_empty() {
+                    return Ok(Some(format!(
+                        "Lines of {name} can't be staged one by one: Git converts it with the “{value}” diff driver. \
+                         Stage the whole file."
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Stages the picked lines of an unstaged comparison (`DiffKind::Worktree` or `Untracked`), or unstages those of
+    /// a staged one (`DiffKind::Index`), under the repository's write lock. See the module's description.
+    pub fn apply_lines(&self, location: &RepositoryLocation, request: &DiffRequest, pick: &LinePick) -> Result<()> {
+        let reverse = match request.kind {
+            DiffKind::Worktree | DiffKind::Untracked => false,
+            DiffKind::Index => true,
+            DiffKind::Conflict => {
+                return Err(git_error("Resolve the conflict first: a conflicted file is staged whole.", -1));
+            }
+            DiffKind::Commit => {
+                return Err(git_error("Only the lines of a change in this checkout can be staged.", -1));
+            }
+        };
+        if pick.is_empty() {
+            return Err(git_error("Select the lines to stage first.", -1));
+        }
+        let worktree = require_worktree(location)?;
+        let name = file_name(&request.path).to_string();
+        self.in_write_lock(location, &Cancel::new(), None, || {
+            if let Some(reason) = self.line_staging_blocker_in(&worktree, &request.path)? {
+                return Err(git_error(reason, -1));
+            }
+            let untracked = request.kind == DiffKind::Untracked;
+            let path = request.path.clone();
+            if untracked {
+                self.run_mutation(&worktree, &strings(&["add", "--intent-to-add", "--", &path]), true, None)?;
+            }
+            let applied = (|| {
+                // The patch as the comparison reads it, without its display options (context, whitespace).
+                let read = DiffRequest {
+                    kind: if untracked { DiffKind::Worktree } else { request.kind },
+                    full_context: false,
+                    ignore_whitespace: false,
+                    ..request.clone()
+                };
+                let args = crate::patch_arguments(&read)?;
+                let options = RunOptions { literal_paths: true, ..Default::default() };
+                let (exit_code, output, error) = self.process().run_bytes(&worktree, &args, &options)?;
+                if exit_code != 0 {
+                    let message = String::from_utf8_lossy(&error).trim().to_string();
+                    return Err(git_error(message, exit_code));
+                }
+                let patch = parse(&output)?;
+                if patch.binary {
+                    return Err(git_error(format!("{name} is a binary file: it is staged whole."), -1));
+                }
+                if patch.submodule {
+                    return Err(git_error(format!("{name} is a submodule: it is staged whole."), -1));
+                }
+                if patch.symlink {
+                    return Err(git_error(format!("{name} is a symbolic link: it is staged whole."), -1));
+                }
+                let Some(cut) = cut(&patch, pick, reverse, &name)? else {
+                    return Err(git_error(format!("{name} changed since it was shown. Select the lines again."), -1));
+                };
+                let mut args = strings(&["apply", "--cached", "--whitespace=nowarn"]);
+                if reverse {
+                    args.push("--reverse".into());
+                }
+                args.push("-".into());
+                let options = RunOptions { input: Some(cut), ..Default::default() };
+                self.run_write(&worktree, &args, &options)?.ensure_success(&[])
+            })();
+            if applied.is_err() && untracked {
+                // Back to untracked, as before (the intent-to-add entry is the only thing the write added).
+                let undo = strings(&["rm", "--cached", "--force", "--quiet", "--", &path]);
+                let _ = self.run_mutation(&worktree, &undo, true, None);
+            }
+            applied
+        })
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pick(removed: &[(u32, &str)], added: &[(u32, &str)]) -> LinePick {
+        let lines = |items: &[(u32, &str)]| {
+            items.iter().map(|(number, text)| PickedLine { number: *number, text: text.to_string() }).collect()
+        };
+        LinePick { removed: lines(removed), added: lines(added) }
+    }
+
+    fn cut_text(patch: &str, pick: &LinePick, reverse: bool) -> Option<String> {
+        let parsed = parse(patch.as_bytes()).unwrap();
+        cut(&parsed, pick, reverse, "f.txt").unwrap().map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    const TWO_HUNKS: &str = "diff --git a/f.txt b/f.txt\nindex 1111111..2222222 100644\n--- a/f.txt\n+++ b/f.txt\n\
+        @@ -1,4 +1,5 @@ top\n a\n-b\n+B\n+B2\n c\n d\n@@ -10,3 +11,3 @@\n j\n-k\n+K\n l\n";
+
+    #[test]
+    fn unpicked_added_lines_are_dropped_and_unpicked_removed_lines_become_context() {
+        let out = cut_text(TWO_HUNKS, &pick(&[], &[(2, "B")]), false).unwrap();
+        assert_eq!(
+            out,
+            "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,5 @@ top\n a\n b\n+B\n c\n d\n"
+        );
+    }
+
+    #[test]
+    fn later_hunks_move_by_what_earlier_hunks_gained() {
+        let out = cut_text(TWO_HUNKS, &pick(&[(2, "b"), (11, "k")], &[(2, "B"), (3, "B2"), (12, "K")]), false).unwrap();
+        assert!(
+            out.contains("@@ -1,4 +1,5 @@ top\n a\n-b\n+B\n+B2\n c\n d\n@@ -10,3 +11,3 @@\n j\n-k\n+K\n l\n"),
+            "{out}"
+        );
+        // Only the second hunk: it keeps its old start, and its new start is the old one (nothing gained before).
+        let out = cut_text(TWO_HUNKS, &pick(&[(11, "k")], &[]), false).unwrap();
+        assert!(out.ends_with("@@ -10,3 +10,2 @@\n j\n-k\n l\n"), "{out}");
+    }
+
+    #[test]
+    fn unstaging_mirrors_staging_and_keeps_the_new_side() {
+        // Unstage only "+B2": "+B" stays as context, "-b" is dropped; the new side (the index) keeps its numbers.
+        let out = cut_text(TWO_HUNKS, &pick(&[], &[(3, "B2")]), true).unwrap();
+        assert!(out.ends_with("@@ -1,4 +1,5 @@ top\n a\n B\n+B2\n c\n d\n"), "{out}");
+        let out = cut_text(TWO_HUNKS, &pick(&[(11, "k")], &[]), true).unwrap();
+        assert!(out.ends_with("@@ -11,4 +11,3 @@\n j\n-k\n K\n l\n"), "{out}");
+    }
+
+    #[test]
+    fn a_changed_text_or_a_missing_line_is_refused() {
+        let parsed = parse(TWO_HUNKS.as_bytes()).unwrap();
+        assert!(cut(&parsed, &pick(&[], &[(2, "b")]), false, "f.txt").is_err());
+        assert!(cut(&parsed, &pick(&[], &[(7, "x")]), false, "f.txt").is_err());
+    }
+
+    #[test]
+    fn a_last_line_without_newline_gets_one_when_lines_follow_it() {
+        let patch = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n a\n-b\n\
+            \\ No newline at end of file\n+b\n+c\n\\ No newline at end of file\n";
+        let out = cut_text(patch, &pick(&[], &[(3, "c")]), false).unwrap();
+        assert!(
+            out.ends_with(
+                "@@ -1,2 +1,3 @@\n a\n-b\n\\ No newline at end of file\n+b\n+c\n\\ No newline at end of file\n"
+            ),
+            "{out}"
+        );
+        // The removal alone: the old last line goes, the note goes with it.
+        let out = cut_text(patch, &pick(&[(2, "b")], &[]), false).unwrap();
+        assert!(out.ends_with("@@ -1,2 +1,1 @@\n a\n-b\n\\ No newline at end of file\n"), "{out}");
+    }
+
+    #[test]
+    fn tabs_and_carriage_returns_match_the_shown_text_and_pass_through() {
+        let patch = "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1,2 @@\n a\r\n+\tx\r\n";
+        let out = cut_text(patch, &pick(&[], &[(2, "    x")]), false).unwrap();
+        assert!(out.ends_with("@@ -1,1 +1,2 @@\n a\r\n+\tx\r\n"), "{out:?}");
+    }
+
+    #[test]
+    fn new_files_stay_creations_and_deletions_stay_deletions_when_whole() {
+        let new = "diff --git a/n.txt b/n.txt\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n\
+            +++ b/n.txt\n@@ -0,0 +1,3 @@\n+x\n+y\n+z\n";
+        let out = cut_text(new, &pick(&[], &[(1, "x"), (3, "z")]), false).unwrap();
+        assert_eq!(
+            out,
+            "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+x\n+z\n"
+        );
+        // Unstaging part of a staged new file edits it; all of it undoes the creation.
+        let out = cut_text(new, &pick(&[], &[(2, "y")]), true).unwrap();
+        assert_eq!(out, "diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1,3 @@\n x\n+y\n z\n");
+        let out = cut_text(new, &pick(&[], &[(1, "x"), (2, "y"), (3, "z")]), true).unwrap();
+        assert!(out.starts_with("diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n"), "{out}");
+
+        let deleted = "diff --git a/d.txt b/d.txt\ndeleted file mode 100644\nindex 1234567..0000000\n--- a/d.txt\n\
+            +++ /dev/null\n@@ -1,3 +0,0 @@\n-x\n-y\n-z\n";
+        let out = cut_text(deleted, &pick(&[(2, "y")], &[]), false).unwrap();
+        assert_eq!(out, "diff --git a/d.txt b/d.txt\n--- a/d.txt\n+++ b/d.txt\n@@ -1,3 +1,2 @@\n x\n-y\n z\n");
+        let out = cut_text(deleted, &pick(&[(1, "x"), (2, "y"), (3, "z")], &[]), false).unwrap();
+        assert!(out.contains("deleted file mode 100644\n--- a/d.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n"), "{out}");
+        // Unstaging lines of a staged deletion recreates the file with them.
+        let out = cut_text(deleted, &pick(&[(1, "x"), (3, "z")], &[]), true).unwrap();
+        assert!(out.ends_with("+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-z\n"), "{out}");
+    }
+
+    #[test]
+    fn a_rename_is_edited_under_its_new_name_and_modes_are_left_out() {
+        let patch = "diff --git a/old name.txt b/new name.txt\nold mode 100644\nnew mode 100755\n\
+            similarity index 80%\nrename from old name.txt\nrename to new name.txt\nindex 1..2\n\
+            --- a/old name.txt\t\n+++ b/new name.txt\t\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n";
+        let out = cut_text(patch, &pick(&[], &[(2, "c")]), true).unwrap();
+        assert_eq!(
+            out,
+            "diff --git a/new name.txt b/new name.txt\n--- a/new name.txt\t\n+++ b/new name.txt\t\n\
+             @@ -1,1 +1,2 @@\n a\n+c\n"
+        );
+        assert_eq!(swap_prefix(b"\"b/caf\\303\\251\"", b'b', b'a'), b"\"a/caf\\303\\251\"");
+    }
+
+    #[test]
+    fn binary_submodule_and_link_patches_are_recognized() {
+        let binary = parse(b"diff --git a/x b/x\nindex 1..2 100644\nBinary files a/x and b/x differ\n").unwrap();
+        assert!(binary.binary && binary.hunks.is_empty());
+        let link = parse(b"diff --git a/l b/l\nindex 1..2 120000\n--- a/l\n+++ b/l\n@@ -1 +1 @@\n-x\n+y\n").unwrap();
+        assert!(link.symlink);
+        let module = parse(b"diff --git a/m b/m\nindex 1..2 160000\n--- a/m\n+++ b/m\n@@ -1 +1 @@\n-x\n+y\n").unwrap();
+        assert!(module.submodule);
+    }
+}

@@ -7,13 +7,15 @@ Guidance for AI coding agents (and humans who like checklists) working on **Simp
 
 A cross-platform desktop Git client (Windows x64, macOS on Apple silicon, Linux x64), built with .NET 10 and Avalonia 12,
 drawn with Skia, no Electron. It is built around Git worktrees: the title bar holds **repository → worktree → branch**
-selectors. It drives the user's installed Git (2.36 or later) and, on Windows, reads some data in-process with libgit2.
-Licence: Apache-2.0. R32 is the earlier Windows-only WPF release, kept in `src/SimpleGit.R32` as a reference.
+selectors. It drives the user's installed Git (2.36 or later) and reads some data in-process with libgit2 where that is
+provably identical to Git.
+Licence: GPL-3.0-or-later (0.34.3 and earlier: Apache-2.0). R32 is the earlier Windows-only WPF release, kept in `src/SimpleGit.R32` as a reference.
 
 ## Repository map
 
 | Path | What it is |
 | --- | --- |
+| `crates/` | The Rust/GPUI edition being ported from `src/` (`sgd_core`, `sgd_model`, `sgd_workspace`, `sgd_app`, `sgd_trace`). Its layout, porting rules and commands are in `docs/RUST.md`; CI is `.github/workflows/rust.yml`. |
 | `src/SimpleGit.Core` | Git access: process runner, reads, writes, caches. No UI. Public API is `GitRepository` (partial class, one file per topic: `GitRepository.Stash.cs`, `.SyncCommits.cs`, …). |
 | `src/SimpleGit.Workspace` | UI-free application layer: view models, workflows (`Workflow/`), commands (`Commands/`), dialogs (`Dialogs/`), the operation tracker (`Operations/`), settings (`Settings/`), formatting (`Formatting/`) and platform interfaces (`Platform/`). |
 | `src/SimpleGit.Desktop` | Avalonia app: views (`Views/*.axaml`), controls (`Controls/`, including the drawn diff), theme (`Theme/`), platform implementations (`Platform/`), headless self-checks and screenshot renders (`Shots/`), benchmarks (`Bench/`). |
@@ -75,6 +77,11 @@ dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --selfcheck 
 dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --selfcheck --area all
 dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --shots artifacts/shots --area changes
 ```
+
+**The Rust edition** (`crates/`, on `gpui/*` branches) has the same two modes in its own binary, `simple-git-desktop
+--selfcheck --area <name>` and `--shots <dir> --area <name>`, with the same exit-code rule. Its self-checks are the view
+tests themselves (`#[sgd_selfcheck_macros::view_test]`) run on GPUI's test platform, its renders are windows that are never
+shown; see `docs/RUST.md`, "Headless self-checks and renders". The rest of this section describes the C# app.
 
 Which area covers what:
 
@@ -213,7 +220,8 @@ Git behavior:
   existing classifiers, for example `GitRepository.IsMissingUpstream`.
 - **Older Git answers differently.** Git 2.39 (Debian 12, Apple's Command Line Tools on macOS 14 and 15) exits 128
   with a message where newer Git exits 1 quietly, for example `rev-parse --verify --quiet @{upstream}` on a branch
-  without an upstream. Linux and macOS read through the Git command line, so these cases matter there.
+  without an upstream. Every system falls back to the Git command line for what the in-process route cannot read
+  exactly, and some reads always use it, so these cases matter everywhere.
   `pwsh packaging/test-linux.ps1 <tar.gz> -Distros debian-12` runs the self-checks against Git 2.39 in a container.
 - **Newer Git answers differently too.** CI runners have the newest Git (2.56.1 in December 2026), often newer than a
   development machine. Git 2.56 with `fetch --atomic` prints `From` and the reference lines only after the reference
@@ -262,8 +270,10 @@ project and the tools that drive it, and in the one-time settings import. Do not
   how the macOS bundle of 0.33.0 and 0.34.0, which did not start at all, reached a release.
 - `.github/workflows/release-smoke.yml` tests a published release from its downloaded files on all three systems,
   with `packaging/verify-sums.sh`, `smoke-windows.ps1`, `smoke-linux.sh`, `smoke-macos.sh` and
-  `linux/package-test.sh` (see `docs/PACKAGING.md`, "Smoke tests"). It runs when a release is published, or by hand:
-  `gh workflow run release-smoke.yml -f tag=v0.33.0`.
+  `linux/package-test.sh` or, for the Rust edition (1.0.0 and later, told apart by the tag's version), `rust/linux-package-test.sh`
+  (see `docs/PACKAGING.md`, "Smoke tests"). It runs when a release or pre-release is published, or by hand:
+  `gh workflow run release-smoke.yml -f tag=v1.0.0-rc.1`. How a Rust release is assembled and published:
+  `docs/PACKAGING.md`, "Publishing a release" (`packaging/publish-release.ps1`).
 - Every action is pinned to a full commit SHA with its version in a comment. When you change one, look the SHA up
   (`gh api repos/<owner>/<action>/git/ref/tags/<tag>`, and the tag object behind it if the tag is annotated) and
   update the comment too. Check workflow changes with [actionlint](https://github.com/rhysd/actionlint), which also
@@ -277,6 +287,7 @@ project and the tools that drive it, and in the one-time settings import. Do not
 - After a release is published, check the **Release smoke test** run (see "Continuous integration").
 - Do not run `packaging/build.ps1` (20-40 minutes, needs Docker) or the MSI install test in
   `packaging/windows/INSTALLER.md` (it installs into the current user's profile) unless the machine's owner asks.
+- **Licences:** every package carries `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md` and the font licences in its `licenses` folder, and the Rust edition's also `THIRD-PARTY-LICENSES.txt` (generated, committed, `python tools/gpui/licences.py check` in CI; see `docs/RUST.md`, "Licences"). A change to `Cargo.lock` regenerates it. A new dependency with a license the audit rejects is not added.
 - Release packages need a clean tree with LF line endings. On Windows, `* text=auto` checks text out with CRLF, so set
   `git config core.eol lf` and check the files out again first.
 - The version is `<Version>` in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj`.
@@ -329,8 +340,8 @@ project and the tools that drive it, and in the one-time settings import. Do not
   processes). Reduce it only where that costs no speed: measure the start, the first History row, opening a diff,
   a refresh and dialog openings before and after, on a generated fixture, and drop changes that slow them.
 - **Next (0.35 candidates):** the memory work above; a CI job that builds the macOS package and starts it on the Mac
-  runner; repeating the suites on CI to flush out timing-sensitive tests; Compare two commits; code signing
-  waits until SignPath accepts the project; winget, Homebrew and AUR.
+  runner; repeating the suites on CI to flush out timing-sensitive tests; Compare two commits; winget, Homebrew and
+  AUR. Code signing waits until SignPath accepts the project.
 
 ## Commits and pull requests
 

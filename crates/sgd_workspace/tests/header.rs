@@ -1,0 +1,1529 @@
+//! Port of `HeaderGitTests.cs` (with `HeaderHarness.cs`), `FetchRemoteTests.cs`, the header cases of
+//! `InstantDialogTests.cs` and the worktree case of `OperationErrorTests.cs`: the title bar's flows over real Git on
+//! disposable repositories, through the real shell view model and its commands, compared with the Git command line.
+//!
+//! The transport tests use only local bare repositories; the cancel tests use Git's `ext::` transport with a command
+//! that sleeps (no network, no credential helper). Nothing here reaches a real remote.
+//!
+//! Left out: the `Squash_*` cases of `InstantDialogTests` (History, not the header) and the settings-owned part of
+//! the removal test (`AuthorByRepository`; `RemoteAuthentications` is checked).
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::{AppContext as _, Entity, Task, TestAppContext};
+use sgd_core::Worktree;
+use sgd_workspace::commands::{CommandRegistry, repository_commands as ids};
+use sgd_workspace::dialogs::form::edit;
+use sgd_workspace::dialogs::{AnyDialog, ConfirmationDialog, DialogModel, DialogService, FieldId, FormModel};
+use sgd_workspace::header::{
+    CloneDialog, LockWorktreeDialog, MoveWorktreeDialog, NewBranchDialog, NewWorktreeDialog, NoHeaderHooks,
+    PublishDialog, RepositoryRegistry, RewriteRemoteDialog, RowTarget, SwitchWithChangesDialog, SyncRules, SyncVerb,
+};
+use sgd_workspace::operations::OperationTracker;
+use sgd_workspace::platform::{FileFilter, FilePicker, OsInfo};
+use sgd_workspace::selectors::{BranchItem, RepositoryItem, SelectorRow, SelectorViewModel, WorktreeItem};
+use sgd_workspace::settings::{
+    GitAuthentication, GitAuthenticationKind, PathKeys, SavedRemoteAuthentication, SettingsLocation, SettingsStore,
+};
+use sgd_workspace::shell::{ShellOptions, ShellViewModel, TitleBarViewModel};
+use sgd_workspace::workflow::WorkspaceController;
+
+use common::{Sandbox, TestDiscovery, drain, head, pump, run};
+
+// ---------------------------------------------------------------------------------------------- the harness
+
+/// C#: `TestFiles`.
+#[derive(Default)]
+struct TestFiles {
+    folders: RefCell<VecDeque<Option<String>>>,
+}
+
+impl FilePicker for TestFiles {
+    fn pick_folder(
+        &self,
+        _title: &str,
+        _start_directory: Option<&str>,
+        _cx: &mut gpui::App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(self.folders.borrow_mut().pop_front().flatten()))
+    }
+
+    fn pick_file(
+        &self,
+        _title: &str,
+        _start_directory: Option<&str>,
+        _filters: &[FileFilter],
+        _cx: &mut gpui::App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(None))
+    }
+
+    fn pick_save_file(
+        &self,
+        _title: &str,
+        _suggested_name: Option<&str>,
+        _start_directory: Option<&str>,
+        _filters: &[FileFilter],
+        _cx: &mut gpui::App,
+    ) -> Task<anyhow::Result<Option<String>>> {
+        Task::ready(Ok(None))
+    }
+}
+
+/// C#: `HeaderHarness`: the real shell over real Git with the header's actions attached, a test file picker and
+/// throwaway settings.
+struct Header {
+    shell: Entity<ShellViewModel>,
+    controller: Entity<WorkspaceController>,
+    operations: Entity<OperationTracker>,
+    settings: Entity<SettingsStore>,
+    commands: Entity<CommandRegistry>,
+    dialogs: Entity<DialogService>,
+    title: Entity<TitleBarViewModel>,
+    files: Rc<TestFiles>,
+    _settings_folder: Sandbox,
+}
+
+fn text_of(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl Header {
+    /// The shell with nothing open (the welcome screen).
+    fn new(cx: &mut TestAppContext) -> Header {
+        let folder = Sandbox::new("header-settings");
+        let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
+        settings.load();
+        // Git's speed-ups start file monitor daemons: off.
+        settings.update(|settings| {
+            settings.speed_up_git = Some(false);
+            settings.speed_up_git_offered = true;
+        });
+        let shell = cx.new(|cx| {
+            ShellViewModel::new(
+                ShellOptions {
+                    discovery: Arc::new(TestDiscovery),
+                    watcher: None,
+                    settings,
+                    comparisons: None,
+                    os: OsInfo::current(),
+                    clock: sgd_workspace::threading::ManualClock::new(),
+                },
+                cx,
+            )
+        });
+        let files = Rc::new(TestFiles::default());
+        shell.update(cx, |shell, cx| {
+            shell.attach_header_actions(files.clone(), Rc::new(NoHeaderHooks), cx);
+            shell.start(None, cx);
+        });
+        let (controller, operations, settings, commands, dialogs, title) = shell.read_with(cx, |shell, _| {
+            (
+                shell.workspace().clone(),
+                shell.operations().clone(),
+                shell.settings().clone(),
+                shell.commands().clone(),
+                shell.dialogs().clone(),
+                shell.title().clone(),
+            )
+        });
+        let header = Header {
+            shell,
+            controller,
+            operations,
+            settings,
+            commands,
+            dialogs,
+            title,
+            files,
+            _settings_folder: folder,
+        };
+        header.settle(cx);
+        header
+    }
+
+    /// A shell with `checkout` open, its status and remotes read.
+    fn opened(cx: &mut TestAppContext, checkout: &Path) -> Header {
+        let header = Header::new(cx);
+        header.open(cx, checkout);
+        header
+    }
+
+    /// C#: `Open`.
+    fn open(&self, cx: &mut TestAppContext, path: &Path) {
+        self.controller.update(cx, |controller, cx| controller.open(path, cx));
+        self.wait_for_checkout(cx, path);
+    }
+
+    /// C#: `WaitForCheckout`: the checkout (compared by its folder name: Git reports long paths) is open and its
+    /// remotes are read.
+    fn wait_for_checkout(&self, cx: &mut TestAppContext, path: &Path) {
+        let wanted = name_of(path);
+        let opened = pump(cx, |cx| {
+            let open = self.controller.read_with(cx, |c, _| {
+                c.session().is_some_and(|session| name_of(Path::new(&session.checkout_path())) == wanted)
+                    && !c.is_opening()
+            });
+            open && self.title.read_with(cx, |title, cx| title.remotes(cx).is_some())
+                && self.operations.read_with(cx, |o, _| o.running().is_empty())
+        });
+        assert!(
+            opened,
+            "{} did not open: {:?}; session {:?}",
+            path.display(),
+            self.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone())),
+            self.controller.read_with(cx, |c, _| c.session().map(|s| s.checkout_path())),
+        );
+    }
+
+    /// C#: `Settle`: the background work a write started (refresh, list reads) has finished.
+    fn settle(&self, cx: &mut TestAppContext) {
+        drain(cx, 30);
+        assert!(pump(cx, |cx| self.is_idle(cx)), "work did not settle");
+        drain(cx, 150);
+        assert!(pump(cx, |cx| self.is_idle(cx)), "work did not settle");
+    }
+
+    fn is_idle(&self, cx: &mut TestAppContext) -> bool {
+        self.operations.read_with(cx, |o, _| o.running().is_empty())
+            && !self.controller.read_with(cx, |c, _| c.is_opening())
+            && (self.controller.read_with(cx, |c, _| !c.has_session())
+                || self.title.read_with(cx, |title, cx| title.remotes(cx).is_some()))
+    }
+
+    /// Runs a command like the keyboard or a menu does; false when it could not run (disabled or unknown).
+    fn execute(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        let registry = self.commands.clone();
+        let window = cx.add_empty_window();
+        window.update(|window, cx| CommandRegistry::execute(&registry, id, window, cx))
+    }
+
+    fn can_execute(&self, cx: &mut TestAppContext, id: &str) -> bool {
+        self.commands.read_with(cx, |registry, cx| registry.can_execute(id, cx))
+    }
+
+    fn label(&self, cx: &mut TestAppContext, id: &str) -> String {
+        self.commands.read_with(cx, |registry, _| registry.get(id).map(|c| c.label().to_string()).unwrap_or_default())
+    }
+
+    /// A row's action (the flyout's per-row buttons).
+    fn row_action(&self, cx: &mut TestAppContext, id: &str, row: RowTarget) -> bool {
+        let actions = self.title.read_with(cx, |title, _| title.actions().cloned()).expect("the actions are attached");
+        actions.update(cx, |actions, cx| actions.run_row_action(id, row, cx))
+    }
+
+    fn current_dialog(&self, cx: &mut TestAppContext) -> Option<AnyDialog> {
+        self.dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned())
+    }
+
+    /// The dialog the command showed before returning (nothing was pumped, so no read has finished).
+    fn shown_at_once<D: DialogModel>(&self, cx: &mut TestAppContext) -> Entity<D> {
+        self.current_dialog(cx)
+            .and_then(|dialog| dialog.downcast::<D>())
+            .unwrap_or_else(|| panic!("expected {} at once", std::any::type_name::<D>()))
+    }
+
+    /// C#: `Dialog<T>`.
+    fn dialog<D: DialogModel>(&self, cx: &mut TestAppContext) -> Entity<D> {
+        let found = pump(cx, |cx| self.current_dialog(cx).and_then(|dialog| dialog.downcast::<D>()).is_some());
+        assert!(
+            found,
+            "expected {}, got a different dialog; error: {:?}",
+            std::any::type_name::<D>(),
+            self.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone()))
+        );
+        self.shown_at_once(cx)
+    }
+
+    /// C#: `Accept`: accepts and waits until the dialog closed or showed its error.
+    fn accept<D: DialogModel>(&self, cx: &mut TestAppContext, dialog: &Entity<D>) {
+        let any = self.current_dialog(cx).expect("a dialog is open");
+        assert_eq!(any.entity_id(), dialog.entity_id(), "another dialog is on top");
+        let (can, error) = dialog.read_with(cx, |d, cx| (d.can_accept(cx), d.dialog().error.clone()));
+        assert!(can, "the dialog cannot be accepted: {error:?}");
+        cx.update(|cx| any.accept(cx));
+        pump(cx, |cx| {
+            dialog.read_with(cx, |d, _| d.dialog().is_closed() || (d.dialog().has_error() && !d.dialog().is_busy()))
+        });
+    }
+
+    fn cancel<D: DialogModel>(&self, cx: &mut TestAppContext, dialog: &Entity<D>) {
+        let any = self.current_dialog(cx).expect("a dialog is open");
+        assert_eq!(any.entity_id(), dialog.entity_id());
+        cx.update(|cx| any.cancel(cx));
+    }
+
+    fn set_text<D: FormModel>(&self, cx: &mut TestAppContext, dialog: &Entity<D>, field: FieldId, text: &str) {
+        dialog.update(cx, |dialog, cx| {
+            edit(dialog, cx, |form| form.set_text(field, text));
+        });
+    }
+
+    fn operation_text(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.operations.read_with(cx, |o, _| o.current().map(|op| op.text().to_string()))
+    }
+
+    fn notice(&self, cx: &mut TestAppContext) -> Option<String> {
+        self.operations.read_with(cx, |o, _| o.notice().map(|n| n.to_string()))
+    }
+
+    fn error_details(&self, cx: &mut TestAppContext) -> String {
+        self.operations.read_with(cx, |o, _| o.error().map(|e| e.details.clone()).unwrap_or_default())
+    }
+
+    fn error_summary(&self, cx: &mut TestAppContext) -> String {
+        self.operations.read_with(cx, |o, _| o.error().map(|e| e.summary.clone()).unwrap_or_default())
+    }
+
+    fn has_error(&self, cx: &mut TestAppContext) -> bool {
+        self.operations.read_with(cx, |o, _| o.has_error())
+    }
+
+    fn verb(&self, cx: &mut TestAppContext) -> SyncVerb {
+        self.title.read_with(cx, |title, _| title.sync().verb())
+    }
+
+    fn refresh(&self, cx: &mut TestAppContext) {
+        self.controller.update(cx, |controller, cx| controller.refresh(false, cx));
+        self.settle(cx);
+    }
+
+    // ---- selectors
+
+    fn worktree_rows(&self, cx: &mut TestAppContext) -> Vec<Arc<WorktreeItem>> {
+        let selector = self.title.read_with(cx, |title, _| title.worktree_selector().clone());
+        rows(cx, &selector)
+    }
+
+    fn branch_rows(&self, cx: &mut TestAppContext) -> Vec<Arc<BranchItem>> {
+        let selector = self.title.read_with(cx, |title, _| title.branch_selector().clone());
+        rows(cx, &selector)
+    }
+
+    fn worktree_row(&self, cx: &mut TestAppContext, folder: &Path) -> Arc<WorktreeItem> {
+        let wanted = name_of(folder);
+        self.worktree_rows(cx)
+            .into_iter()
+            .find(|row| name_of(&row.tree.path) == wanted)
+            .unwrap_or_else(|| panic!("no worktree row for {}", folder.display()))
+    }
+
+    fn branch_row(&self, cx: &mut TestAppContext, name: &str) -> Arc<BranchItem> {
+        self.branch_rows(cx)
+            .into_iter()
+            .find(|row| row.item.title == name)
+            .unwrap_or_else(|| panic!("no branch {name}"))
+    }
+}
+
+/// C#: `Rows`: opens the flyout, waits for its rows, closes it.
+fn rows<T: SelectorRow>(cx: &mut TestAppContext, selector: &Entity<SelectorViewModel<T>>) -> Vec<Arc<T>> {
+    cx.update(|cx| SelectorViewModel::opened(selector, cx));
+    let loaded = pump(cx, |cx| selector.read_with(cx, |s, _| !s.is_loading() && !s.items().is_empty()));
+    assert!(loaded, "the selector did not load: {:?}", selector.read_with(cx, |s, _| s.message()));
+    let items = selector.read_with(cx, |s, _| s.items().to_vec());
+    selector.update(cx, |s, cx| s.closed(cx));
+    items
+}
+
+// ---------------------------------------------------------------------------------------------- repositories
+
+fn cli(directory: &Path, args: &[&str]) -> String {
+    run(directory, args).trim().to_string()
+}
+
+/// C#: `GitSandbox.Init`: a repository with one commit on main.
+fn init(sandbox: &Sandbox, name: &str) -> PathBuf {
+    sandbox.repository(name, &[("README.md", &format!("# {name}\n"))])
+}
+
+/// C#: `GitSandbox.Published`: a bare origin with main, and a clone of it tracking origin/main.
+fn published(sandbox: &Sandbox, name: &str) -> (PathBuf, PathBuf) {
+    let source = init(sandbox, name);
+    let origin = sandbox.path(&[&format!("{name}-origin.git")]);
+    run(&sandbox.root, &["init", "--bare", "--quiet", "--initial-branch=main", &text_of(&origin)]);
+    run(&source, &["remote", "add", "origin", &text_of(&origin)]);
+    run(&source, &["push", "--quiet", "-u", "origin", "main"]);
+    (origin, source)
+}
+
+fn clone_of(sandbox: &Sandbox, origin: &Path, name: &str) -> PathBuf {
+    let path = sandbox.path(&[name]);
+    run(&sandbox.root, &["clone", "--quiet", &text_of(origin), &text_of(&path)]);
+    path
+}
+
+fn commit(sandbox: &Sandbox, directory: &Path, file: &str, content: &str, message: &str) -> String {
+    sandbox.write(directory, file, content);
+    sandbox.commit(directory, message)
+}
+
+fn sibling(path: &Path, name: &str) -> PathBuf {
+    path.parent().expect("a parent folder").join(name)
+}
+
+fn assert_names(rows: &[Arc<WorktreeItem>], expected: &[String]) {
+    let names: Vec<String> = rows.iter().map(|row| name_of(&row.tree.path)).collect();
+    assert_eq!(names, expected);
+}
+
+// ---------------------------------------------------------------------------------------------- worktree rows
+
+#[gpui::test]
+fn linked_locked_detached_and_missing_worktrees_match_git(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("rows");
+    let main = init(&sandbox, "rows");
+    let wt = |name: &str| sibling(&main, name);
+    cli(&main, &["worktree", "add", "--quiet", "-b", "linked", &text_of(&wt("linked"))]);
+    cli(&main, &["worktree", "add", "--quiet", "-b", "locked", &text_of(&wt("locked"))]);
+    cli(&main, &["worktree", "lock", "--reason", "usb drive", &text_of(&wt("locked"))]);
+    cli(&main, &["worktree", "add", "--quiet", "--detach", &text_of(&wt("detached")), "HEAD"]);
+    cli(&main, &["worktree", "add", "--quiet", "-b", "gone", &text_of(&wt("gone"))]);
+    common::try_delete(&wt("gone"));
+
+    let header = Header::opened(cx, &main);
+    let rows = header.worktree_rows(cx);
+    let porcelain: Vec<String> = cli(&main, &["worktree", "list", "--porcelain"])
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(|path| name_of(Path::new(path.trim())))
+        .collect();
+    assert_names(&rows, &porcelain);
+    let row = |name: &str| rows.iter().find(|row| row.item.title == name).unwrap_or_else(|| panic!("no row {name}"));
+    let main_name = name_of(&main);
+    assert!(row(&main_name).item.is_current);
+    assert_eq!(row(&main_name).item.tags, ["Main"]);
+    assert_eq!(row("locked").item.tags, ["Locked"]);
+    assert!(row("locked").item.tooltip.as_deref().unwrap().contains("usb drive"));
+    let commands =
+        |name: &str| -> Vec<String> { row(name).item.actions.iter().map(|a| a.command.to_string()).collect() };
+    assert_eq!(commands("locked"), [ids::UNLOCK_WORKTREE]);
+    assert!(row("detached").item.detail.as_deref().unwrap().ends_with("(detached)"));
+    assert_eq!(row("gone").item.tags, ["Missing"]);
+    assert!(!row("gone").item.is_enabled);
+    assert!(row("gone").item.actions.is_empty());
+    assert_eq!(commands("linked"), [ids::LOCK_WORKTREE, ids::MOVE_WORKTREE, ids::DELETE_WORKTREE]);
+}
+
+#[gpui::test]
+fn a_bare_repository_with_linked_worktrees_has_no_branch_chip_and_lists_its_worktrees(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("bare");
+    let (origin, _) = published(&sandbox, "bare");
+    let linked = sibling(&origin, "bare-linked");
+    cli(&origin, &["worktree", "add", "--quiet", "-b", "feature", &text_of(&linked), "main"]);
+
+    let header = Header::opened(cx, &origin);
+    assert!(header.controller.read_with(cx, |c, _| c.session().unwrap().location.is_bare));
+    assert!(!header.title.read_with(cx, |title, _| title.show_branch()));
+    assert!(!header.can_execute(cx, ids::NEW_BRANCH));
+    let rows = header.worktree_rows(cx);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].item.tags, ["Main", "Bare"]);
+    assert!(rows[0].item.actions.is_empty());
+    assert_eq!(rows[1].item.detail.as_deref(), Some("feature"));
+    assert!(rows[1].item.has_actions());
+    // No remote in the bare repository itself: the verb is "Add remote…".
+    assert_eq!(header.verb(cx), SyncVerb::Configure);
+
+    // Opening the linked worktree shows its branch.
+    header.open(cx, &linked);
+    assert!(header.title.read_with(cx, |title, _| title.show_branch()));
+    assert_eq!(header.title.read_with(cx, |title, _| title.branch_text().to_string()), "feature");
+}
+
+#[gpui::test]
+fn an_empty_repository_shows_its_unborn_branch_and_add_remote(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("empty");
+    let path = sandbox.init("empty");
+    let header = Header::opened(cx, &path);
+    let rows = header.branch_rows(cx);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item.title, "main");
+    assert!(rows[0].item.is_current);
+    assert_eq!(header.verb(cx), SyncVerb::Configure);
+    assert!(!header.can_execute(cx, ids::PUSH));
+}
+
+#[gpui::test]
+fn a_detached_head_fetches_and_the_branch_chip_names_the_commit(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("detached");
+    let (_, clone) = published(&sandbox, "detached");
+    let tip = head(&clone);
+    cli(&clone, &["switch", "--quiet", "--detach"]);
+    let header = Header::opened(cx, &clone);
+    assert_eq!(
+        header.title.read_with(cx, |title, _| title.branch_text().to_string()),
+        format!("Detached at {}", &tip[..8])
+    );
+    assert_eq!(header.verb(cx), SyncVerb::Fetch);
+    assert!(!header.can_execute(cx, ids::PULL));
+    assert_eq!(header.worktree_rows(cx)[0].item.detail.as_deref(), Some(format!("{} (detached)", &tip[..8]).as_str()));
+    assert!(!header.can_execute(cx, ids::MERGE_BRANCH));
+}
+
+// ---------------------------------------------------------------------------------------------- routing
+
+#[gpui::test]
+fn a_branch_checked_out_in_another_worktree_opens_that_worktree(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("route");
+    let main = init(&sandbox, "route");
+    let other = sibling(&main, "route-other");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "busy", &text_of(&other)]);
+    let header = Header::opened(cx, &main);
+    let busy = header.branch_row(cx, "busy");
+    assert!(!busy.item.actions.iter().any(|a| a.command == ids::DELETE_BRANCH));
+    let selector = header.title.read_with(cx, |title, _| title.branch_selector().clone());
+    cx.update(|cx| SelectorViewModel::accept(&selector, Some(busy), cx));
+    header.wait_for_checkout(cx, &other);
+    header.settle(cx);
+    let notice = header.notice(cx).unwrap_or_default();
+    assert!(notice.starts_with("busy is already checked out in "), "{notice}");
+    assert!(notice.ends_with("route-other."), "{notice}");
+    // The branch of the main checkout is unchanged (no switch happened).
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+
+    // New worktree on an occupied branch routes too.
+    assert!(header.execute(cx, ids::NEW_WORKTREE));
+    let dialog = header.dialog::<NewWorktreeDialog>(cx);
+    let branch = dialog.read_with(cx, |d, _| d.branch);
+    header.set_text(cx, &dialog, branch, "main");
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().primary_text.to_string()), "Open worktree");
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    header.wait_for_checkout(cx, &main);
+}
+
+// ---------------------------------------------------------------------------------------------- worktree writes
+
+#[gpui::test]
+fn new_worktree_lock_move_unlock_and_delete_with_real_git(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("wt");
+    let main = init(&sandbox, "wt");
+    let header = Header::opened(cx, &main);
+
+    assert!(header.execute(cx, ids::NEW_WORKTREE));
+    let create = header.dialog::<NewWorktreeDialog>(cx);
+    let (branch, folder_field, lock) = create.read_with(cx, |d, _| (d.branch, d.folder, d.lock));
+    header.set_text(cx, &create, branch, "feature/one");
+    let suggested = create.read_with(cx, |d, _| d.folder_text());
+    assert_eq!(name_of(Path::new(&suggested)), "wt-one");
+    assert_eq!(Path::new(&suggested).parent().map(name_of), main.parent().map(name_of));
+    let _ = folder_field;
+    assert_eq!(create.read_with(cx, |d, _| d.start_point_text()).as_deref(), Some("main"));
+    create.update(cx, |d, cx| {
+        edit(d, cx, |form| form.set_checked(lock, true));
+    });
+    header.accept(cx, &create);
+    header.settle(cx);
+    let folder = PathBuf::from(&suggested);
+    header.wait_for_checkout(cx, &folder);
+    assert_eq!(cli(&folder, &["branch", "--show-current"]), "feature/one");
+    let listing = cli(&main, &["worktree", "list", "--porcelain"]);
+    assert!(listing.contains("wt-one"), "{listing}");
+    assert!(listing.contains("locked"));
+
+    header.open(cx, &main);
+    let row = header.worktree_row(cx, &folder);
+    assert!(header.row_action(cx, ids::UNLOCK_WORKTREE, RowTarget::Worktree(row)));
+    header.settle(cx);
+    assert!(!cli(&main, &["worktree", "list", "--porcelain"]).contains("locked"));
+
+    let row = header.worktree_row(cx, &folder);
+    assert!(header.row_action(cx, ids::LOCK_WORKTREE, RowTarget::Worktree(row)));
+    let lock_dialog = header.dialog::<LockWorktreeDialog>(cx);
+    let reason = lock_dialog.read_with(cx, |d, _| d.reason);
+    header.set_text(cx, &lock_dialog, reason, "external disk");
+    header.accept(cx, &lock_dialog);
+    header.settle(cx);
+    assert!(cli(&main, &["worktree", "list", "--porcelain"]).contains("locked external disk"));
+    let row = header.worktree_row(cx, &folder);
+    assert!(header.row_action(cx, ids::UNLOCK_WORKTREE, RowTarget::Worktree(row)));
+    header.settle(cx);
+
+    let parent = sandbox.path(&["moved"]);
+    std::fs::create_dir_all(&parent).unwrap();
+    let row = header.worktree_row(cx, &folder);
+    assert!(header.row_action(cx, ids::MOVE_WORKTREE, RowTarget::Worktree(row)));
+    let move_dialog = header.dialog::<MoveWorktreeDialog>(cx);
+    let target = move_dialog.read_with(cx, |d, _| d.target);
+    header.set_text(cx, &move_dialog, target, &text_of(&parent));
+    header.accept(cx, &move_dialog);
+    header.settle(cx);
+    let moved = parent.join("wt-one");
+    assert!(moved.is_dir());
+    assert_eq!(cli(&moved, &["branch", "--show-current"]), "feature/one");
+
+    // A dirty worktree is explained in the confirmation, which cannot delete it.
+    std::fs::write(moved.join("notes.txt"), "x").unwrap();
+    let row = header.worktree_row(cx, &moved);
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let refused = header.dialog::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(pump(cx, |cx| refused.read_with(cx, |d, _| d.is_checked())));
+    assert!(refused.read_with(cx, |d, _| d.dialog().error.clone()).unwrap().contains("uncommitted changes"));
+    assert!(!refused.read_with(cx, |d, cx| d.can_accept(cx)));
+    header.cancel(cx, &refused);
+    header.settle(cx);
+    assert!(moved.is_dir());
+
+    std::fs::remove_file(moved.join("notes.txt")).unwrap();
+    let row = header.worktree_row(cx, &moved);
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let confirm = header.dialog::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(confirm.read_with(cx, |d, _| d.dialog().destructive));
+    assert_eq!(
+        confirm.read_with(cx, |d, _| d.dialog().default_button()),
+        sgd_workspace::dialogs::DialogDefault::Cancel
+    );
+    assert_eq!(name_of(Path::new(confirm.read_with(cx, |d, _| d.target.clone()).unwrap().as_ref())), "wt-one");
+    assert!(pump(cx, |cx| confirm.read_with(cx, |d, _| d.is_checked())));
+    header.accept(cx, &confirm);
+    header.settle(cx);
+    assert!(!moved.exists());
+    assert!(!cli(&main, &["worktree", "list"]).contains("wt-one"));
+}
+
+#[gpui::test]
+fn deleting_the_open_worktree_runs_from_the_main_checkout_and_opens_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("active");
+    let main = init(&sandbox, "active");
+    let linked = sibling(&main, "active-linked");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    let header = Header::opened(cx, &linked);
+    let row = header.worktree_rows(cx).into_iter().find(|item| item.item.is_current).expect("the open worktree");
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let confirm = header.dialog::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(pump(cx, |cx| confirm.read_with(cx, |d, _| d.is_checked())));
+    header.accept(cx, &confirm);
+    header.settle(cx);
+    header.wait_for_checkout(cx, &main);
+    assert!(!linked.exists());
+}
+
+// ---------------------------------------------------------------------------------------------- branches
+
+#[gpui::test]
+fn switch_new_merge_and_delete_branches_with_real_git(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("branches");
+    let main = init(&sandbox, "branches");
+    cli(&main, &["branch", "merged"]);
+    cli(&main, &["switch", "--quiet", "-c", "unmerged"]);
+    commit(&sandbox, &main, "u.txt", "u", "Unmerged work");
+    cli(&main, &["switch", "--quiet", "main"]);
+    let header = Header::opened(cx, &main);
+
+    assert!(header.execute(cx, ids::NEW_BRANCH));
+    let create = header.dialog::<NewBranchDialog>(cx);
+    let name = create.read_with(cx, |d, _| d.name);
+    header.set_text(cx, &create, name, "main");
+    assert!(!create.read_with(cx, |d, cx| d.can_accept(cx)));
+    header.set_text(cx, &create, name, "topic");
+    header.accept(cx, &create);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "topic");
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to topic"));
+
+    let row = header.branch_row(cx, "main");
+    assert!(header.row_action(cx, ids::SWITCH_BRANCH, RowTarget::Branch(row)));
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+
+    // Merge fast-forwards main to the unmerged branch.
+    let row = header.branch_row(cx, "unmerged");
+    assert!(header.row_action(cx, ids::MERGE_BRANCH, RowTarget::Branch(row)));
+    let merge = header.dialog::<ConfirmationDialog>(cx);
+    assert_eq!(merge.read_with(cx, |d, _| d.target.clone()).as_deref(), Some("unmerged → main"));
+    header.accept(cx, &merge);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["rev-parse", "unmerged"]), cli(&main, &["rev-parse", "HEAD"]));
+
+    // Delete: a merged branch goes; an unmerged one is refused by Git and stays.
+    cli(&main, &["branch", "lonely", "HEAD~1"]);
+    commit(&sandbox, &main, "m.txt", "m", "Main moves on");
+    cli(&main, &["switch", "--quiet", "-c", "ahead"]);
+    commit(&sandbox, &main, "a.txt", "a", "Ahead work");
+    cli(&main, &["switch", "--quiet", "main"]);
+    header.refresh(cx);
+    let row = header.branch_row(cx, "merged");
+    assert!(header.row_action(cx, ids::DELETE_BRANCH, RowTarget::Branch(row)));
+    let confirm = header.dialog::<ConfirmationDialog>(cx);
+    header.accept(cx, &confirm);
+    header.settle(cx);
+    let branches = cli(&main, &["branch", "--format=%(refname:short)"]);
+    assert!(!branches.lines().any(|line| line == "merged"), "{branches}");
+    let row = header.branch_row(cx, "ahead");
+    assert!(header.row_action(cx, ids::DELETE_BRANCH, RowTarget::Branch(row)));
+    let confirm = header.dialog::<ConfirmationDialog>(cx);
+    header.accept(cx, &confirm);
+    header.settle(cx);
+    let branches = cli(&main, &["branch", "--format=%(refname:short)"]);
+    assert!(branches.lines().any(|line| line == "ahead"), "{branches}");
+    assert!(header.error_details(cx).contains("not fully merged"), "{}", header.error_details(cx));
+}
+
+// ---------------------------------------------------------------------------------------------- sync
+
+#[gpui::test]
+fn the_first_push_publishes_and_sets_the_upstream(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("publish");
+    let (origin, clone) = published(&sandbox, "publish");
+    cli(&clone, &["switch", "--quiet", "-c", "feature"]);
+    commit(&sandbox, &clone, "f.txt", "f", "Feature");
+    let header = Header::opened(cx, &clone);
+    assert_eq!(header.verb(cx), SyncVerb::Publish);
+    assert_eq!(header.label(cx, ids::PUSH), "Publish…");
+    assert!(header.execute(cx, ids::SYNC_PRIMARY));
+    let dialog = header.dialog::<PublishDialog>(cx);
+    assert_eq!(dialog.read_with(cx, |d, _| d.selected_remote()).as_deref(), Some("origin"));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&clone, &["rev-parse", "--abbrev-ref", "feature@{upstream}"]), "origin/feature");
+    assert_eq!(cli(&clone, &["rev-parse", "HEAD"]), cli(&origin, &["rev-parse", "feature"]));
+    assert_eq!(header.notice(cx).as_deref(), Some("Published feature to origin"));
+    // Published and level with its upstream: the button offers Fetch.
+    assert_eq!(header.verb(cx), SyncVerb::Fetch);
+}
+
+#[gpui::test]
+fn pull_fast_forwards_and_a_diverged_pull_is_rejected_leaving_head_unchanged(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("pull");
+    let (origin, clone) = published(&sandbox, "pull");
+    let other = clone_of(&sandbox, &origin, "pull-other");
+    let remote_tip = commit(&sandbox, &other, "r.txt", "r", "Remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+
+    let header = Header::opened(cx, &clone);
+    // Not fetched yet, so level with origin/main as far as this checkout knows: Fetch is the verb, Pull is in the menu.
+    assert_eq!(header.verb(cx), SyncVerb::Fetch);
+    assert!(header.execute(cx, ids::PULL));
+    header.settle(cx);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_eq!(cli(&clone, &["rev-parse", "HEAD"]), remote_tip);
+    assert_eq!(header.notice(cx).as_deref(), Some("Pull completed"));
+
+    // Diverge: a local commit, and a remote one this checkout has not fetched yet.
+    let local_tip = commit(&sandbox, &clone, "l.txt", "l", "Local work");
+    cli(&other, &["pull", "--quiet", "--ff-only"]);
+    commit(&sandbox, &other, "r2.txt", "r2", "More remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    header.refresh(cx);
+    assert_eq!(header.verb(cx), SyncVerb::Push);
+    assert!(header.execute(cx, ids::PULL));
+    header.settle(cx);
+    assert!(header.has_error(cx));
+    assert_eq!(cli(&clone, &["rev-parse", "HEAD"]), local_tip);
+    assert_eq!(cli(&clone, &["status", "--porcelain"]), "");
+    // After the failed pull the refreshed status knows it diverged: Resolve, with Rewrite offered (1 ahead, 1 behind).
+    assert_eq!(header.verb(cx), SyncVerb::Resolve);
+    assert!(header.can_execute(cx, ids::REWRITE_REMOTE));
+    assert!(!header.can_execute(cx, ids::PULL));
+}
+
+#[gpui::test]
+fn rewrite_pins_the_lease_to_the_last_fetch_and_a_stale_lease_is_rejected(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lease");
+    let (origin, clone) = published(&sandbox, "lease");
+    let other = clone_of(&sandbox, &origin, "lease-other");
+    commit(&sandbox, &other, "r.txt", "r", "Remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    cli(&clone, &["fetch", "--quiet"]);
+    let local_tip = commit(&sandbox, &clone, "l.txt", "l", "Local replacement");
+
+    let header = Header::opened(cx, &clone);
+    assert!(header.title.read_with(cx, |title, _| title.sync().can_rewrite_remote()));
+
+    // Prepared and confirmed while the remote moves on: the push must be refused.
+    assert!(header.execute(cx, ids::REWRITE_REMOTE));
+    let dialog = header.dialog::<RewriteRemoteDialog>(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().destructive));
+    assert_eq!(dialog.read_with(cx, |d, _| d.remote_branch()), "main");
+    let confirmation = dialog.read_with(cx, |d, _| d.confirmation);
+    header.set_text(cx, &dialog, confirmation, "Main");
+    assert!(!dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+    header.set_text(cx, &dialog, confirmation, "main");
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.rewrite().is_some())));
+    commit(&sandbox, &other, "r2.txt", "r2", "Remote moved after the fetch");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    let moved_tip = cli(&origin, &["rev-parse", "main"]);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), moved_tip);
+    assert!(header.error_summary(cx).contains("moved after your last fetch"), "{}", header.error_summary(cx));
+    assert!(header.error_details(cx).contains("stale info"), "{}", header.error_details(cx));
+
+    // After fetching, the lease matches and the rewrite goes through.
+    assert!(header.execute(cx, ids::FETCH));
+    header.settle(cx);
+    assert!(header.execute(cx, ids::REWRITE_REMOTE));
+    let dialog = header.dialog::<RewriteRemoteDialog>(cx);
+    header.set_text(cx, &dialog, confirmation, "main");
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.rewrite().is_some())));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), local_tip);
+}
+
+/// The transport that never answers: Git waits until it is cancelled (a local command, no network).
+const SLEEPING_TRANSPORT: &str = "ext::sh -c sleep% 120";
+
+/// The test executor runs a background task on the test thread, so a Git process that waits blocks the pump and the
+/// test cannot press Cancel from it. This cancels the next write that starts (`text_starts`), from a thread of its
+/// own, `after_ms` after it started: the same token the Cancel button cancels (C# `Operations.Cancel()`).
+fn cancel_next_write(
+    cx: &mut TestAppContext,
+    header: &Header,
+    text_starts: &'static str,
+    after_ms: u64,
+) -> gpui::Subscription {
+    let done = Rc::new(std::cell::Cell::new(false));
+    cx.update(|cx| {
+        cx.subscribe(&header.operations, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
+            if done.get() {
+                return;
+            }
+            let operation = tracker.read(cx).running().iter().find(|op| op.text().starts_with(text_starts));
+            if let Some(operation) = operation {
+                assert!(operation.can_cancel(), "{} offers Cancel", operation.text());
+                done.set(true);
+                let token = operation.cancel_token().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(after_ms));
+                    token.cancel();
+                });
+            }
+        })
+    })
+}
+
+#[gpui::test]
+fn cancelling_a_fetch_mid_transfer_leaves_the_repository_consistent(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("cancel");
+    let (_, clone) = published(&sandbox, "cancel");
+    cli(&clone, &["remote", "set-url", "origin", SLEEPING_TRANSPORT]);
+    let refs_before = cli(&clone, &["for-each-ref"]);
+    let header = Header::opened(cx, &clone);
+    let _cancel = cancel_next_write(cx, &header, "Fetching", 700);
+    let started = Instant::now();
+    assert!(header.execute(cx, ids::FETCH));
+    assert_eq!(header.operation_text(cx).as_deref(), Some("Fetching…"));
+    header.settle(cx);
+    assert!(started.elapsed().as_secs() < 15, "cancel took {:?}", started.elapsed());
+    assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"));
+    assert!(!header.has_error(cx), "{}", header.error_details(cx));
+    assert_eq!(cli(&clone, &["for-each-ref"]), refs_before);
+    run(&clone, &["fsck", "--no-progress", "--no-dangling"]);
+    assert!(lock_files(&clone.join(".git")).is_empty());
+}
+
+fn lock_files(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(folder) else { return found };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(lock_files(&path));
+        } else if path.extension().is_some_and(|extension| extension == "lock") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[gpui::test]
+fn pull_can_be_cancelled_during_its_network_phase(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("pullcancel");
+    let (_, clone) = published(&sandbox, "pullcancel");
+    cli(&clone, &["remote", "set-url", "origin", SLEEPING_TRANSPORT]);
+    let tip = cli(&clone, &["rev-parse", "HEAD"]);
+    let header = Header::opened(cx, &clone);
+    let _cancel = cancel_next_write(cx, &header, "Pulling", 500);
+    assert!(header.execute(cx, ids::PULL));
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"));
+    assert_eq!(cli(&clone, &["rev-parse", "HEAD"]), tip);
+}
+
+#[gpui::test]
+fn rewrite_can_be_cancelled_while_it_sends(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("rewritecancel");
+    let (origin, clone) = published(&sandbox, "rewritecancel");
+    let other = clone_of(&sandbox, &origin, "rewritecancel-other");
+    commit(&sandbox, &other, "r.txt", "r", "Remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    cli(&clone, &["fetch", "--quiet"]);
+    commit(&sandbox, &clone, "l.txt", "l", "Local replacement");
+    // The push goes to a transport that never answers; the lease and the checks are unchanged.
+    cli(&clone, &["remote", "set-url", "--push", "origin", SLEEPING_TRANSPORT]);
+    let remote_tip = cli(&origin, &["rev-parse", "main"]);
+
+    let header = Header::opened(cx, &clone);
+    assert!(header.title.read_with(cx, |title, _| title.sync().can_rewrite_remote()));
+    assert!(header.execute(cx, ids::REWRITE_REMOTE));
+    let dialog = header.dialog::<RewriteRemoteDialog>(cx);
+    let confirmation = dialog.read_with(cx, |d, _| d.confirmation);
+    header.set_text(cx, &dialog, confirmation, "main");
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.rewrite().is_some())));
+    let _cancel = cancel_next_write(cx, &header, "Rewriting", 700);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"));
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), remote_tip);
+}
+
+// ---------------------------------------------------------------------------------------------- registry
+
+#[gpui::test]
+fn clone_runs_in_the_dialog_opens_the_clone_and_a_cancelled_clone_leaves_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("clones");
+    let (origin, _) = published(&sandbox, "cloneme");
+    let parent = sandbox.path(&["clones"]);
+    std::fs::create_dir_all(&parent).unwrap();
+    let header = Header::new(cx);
+
+    // Cancelled: the transport waits, Cancel stops Git and removes the folder.
+    assert!(header.execute(cx, ids::CLONE));
+    let dialog = header.dialog::<CloneDialog>(cx);
+    let (url, destination) = dialog.read_with(cx, |d, _| (d.url, d.destination));
+    header.set_text(cx, &dialog, url, SLEEPING_TRANSPORT);
+    header.set_text(cx, &dialog, destination, &text_of(&parent.join("slow")));
+    let _cancel = cancel_next_write(cx, &header, "Cloning", 800);
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"));
+    assert!(!parent.join("slow").exists());
+
+    // A real clone from a local origin opens and is registered.
+    assert!(header.execute(cx, ids::CLONE));
+    let dialog = header.dialog::<CloneDialog>(cx);
+    header.set_text(cx, &dialog, url, &text_of(&origin));
+    header.set_text(cx, &dialog, destination, &text_of(&parent.join("copy")));
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    let copy = parent.join("copy");
+    header.wait_for_checkout(cx, &copy);
+    assert_eq!(header.notice(cx).as_deref(), Some("Repository cloned"));
+    assert_eq!(cli(&origin, &["rev-parse", "main"]), cli(&copy, &["rev-parse", "HEAD"]));
+    let recent = header.settings.read_with(cx, |s, _| s.current().recent.clone());
+    assert!(recent.iter().any(|entry| name_of(Path::new(&entry.main_path)) == "copy"), "{recent:?}");
+}
+
+#[gpui::test]
+fn initialize_creates_a_repository_or_opens_an_existing_one(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("init");
+    let folder = sandbox.path(&["fresh"]);
+    std::fs::create_dir_all(&folder).unwrap();
+    let header = Header::new(cx);
+    header.files.folders.borrow_mut().push_back(Some(text_of(&folder)));
+    assert!(header.execute(cx, ids::INITIALIZE));
+    header.settle(cx);
+    header.wait_for_checkout(cx, &folder);
+    assert!(folder.join(".git").is_dir());
+    assert_eq!(header.notice(cx).as_deref(), Some("Repository initialized"));
+}
+
+#[gpui::test]
+fn removing_the_open_repository_closes_it_and_forgets_what_was_saved_for_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("remove");
+    let (_, clone) = published(&sandbox, "remove");
+    let header = Header::opened(cx, &clone);
+    let common = header
+        .controller
+        .read_with(cx, |c, _| c.session().unwrap().location.common_directory.to_string_lossy().into_owned());
+    assert!(pump(cx, |cx| header.settings.read_with(cx, |s, _| s.current().recent.len() == 1)));
+    header.settings.update(cx, |settings, cx| {
+        settings.update_in(cx, |settings| {
+            settings.remote_authentications.push(SavedRemoteAuthentication {
+                common_directory: common.clone(),
+                remote: "origin".into(),
+                authentication: GitAuthentication {
+                    kind: GitAuthenticationKind::HttpsGcm,
+                    client_path: None,
+                    key_path: None,
+                },
+            });
+        })
+    });
+    let removed = Rc::new(RefCell::new(None::<String>));
+    let _subscription = {
+        let removed = removed.clone();
+        cx.update(|cx| {
+            cx.subscribe(&header.title, move |_, event: &sgd_workspace::shell::TitleBarEvent, _| {
+                let sgd_workspace::shell::TitleBarEvent::RepositoryRemoved(directory) = event;
+                *removed.borrow_mut() = Some(directory.clone());
+            })
+        })
+    };
+
+    assert!(header.execute(cx, ids::REMOVE_REPOSITORY));
+    let confirm = header.dialog::<ConfirmationDialog>(cx);
+    assert!(confirm.read_with(cx, |d, _| d.dialog().destructive));
+    assert_eq!(name_of(Path::new(confirm.read_with(cx, |d, _| d.target.clone()).unwrap().as_ref())), "remove");
+    header.accept(cx, &confirm);
+    header.settle(cx);
+    assert!(!header.controller.read_with(cx, |c, _| c.has_session()));
+    assert!(header.shell.read_with(cx, |shell, cx| shell.show_welcome(cx)));
+    assert!(header.settings.read_with(cx, |s, _| s.current().recent.is_empty()));
+    assert!(header.settings.read_with(cx, |s, _| s.current().remote_authentications.is_empty()));
+    assert!(PathKeys::same(removed.borrow().as_deref(), Some(&common)));
+    assert!(header.notice(cx).unwrap_or_default().starts_with("Removed remove"));
+    assert!(clone.is_dir());
+}
+
+#[gpui::test]
+fn a_new_repository_shows_pending_never_add_remote_and_worktree_switches_keep_the_verb(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("flicker");
+    let (_, clone) = published(&sandbox, "flicker");
+    let linked = sibling(&clone, "flicker-linked");
+    cli(&clone, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    commit(&sandbox, &clone, "x.txt", "x", "Ahead");
+    let header = Header::new(cx);
+    let verbs = Rc::new(RefCell::new(Vec::<SyncVerb>::new()));
+    let _subscription = {
+        let verbs = verbs.clone();
+        cx.update(|cx| {
+            cx.observe(&header.title, move |title, cx| {
+                let verb = title.read(cx).sync().verb();
+                if verbs.borrow().last() != Some(&verb) {
+                    verbs.borrow_mut().push(verb);
+                }
+            })
+        })
+    };
+    header.open(cx, &clone);
+    assert!(!verbs.borrow().contains(&SyncVerb::Configure), "{:?}", verbs.borrow());
+    assert_eq!(verbs.borrow().last(), Some(&SyncVerb::Push));
+    let mark = verbs.borrow().len();
+    header.open(cx, &linked);
+    // side has no upstream: Publish at once, from the cached remotes.
+    assert_eq!(verbs.borrow()[mark..], [SyncVerb::Publish]);
+}
+
+// ---------------------------------------------------------------------------------------------- FetchRemoteTests
+
+fn status_with(upstream: Option<&str>) -> sgd_core::RepositoryStatus {
+    sgd_core::RepositoryStatus {
+        head: Some("0123456789012345678901234567890123456789".into()),
+        branch: Some("main".into()),
+        upstream: upstream.map(String::from),
+        ..sgd_core::RepositoryStatus::default()
+    }
+}
+
+/// "Fetch" runs one plain `git fetch`, which contacts the branch's remote, not every remote (QA D13): the command's
+/// description and the sync tooltip name the remote Git actually contacts, checked against `git fetch --dry-run -v`.
+#[test]
+fn the_fetch_text_names_the_remote_git_contacts() {
+    let sandbox = Sandbox::new("fetch-remote");
+    let main = init(&sandbox, "fetch-remote");
+    let bare = |name: &str| {
+        let path = sandbox.path(&[&format!("{name}.git")]);
+        run(&sandbox.root, &["clone", "--quiet", "--bare", &text_of(&main), &text_of(&path)]);
+        path
+    };
+    let origin = bare("origin");
+    let slow = bare("slow");
+    run(&main, &["remote", "add", "origin", &text_of(&origin)]);
+    run(&main, &["remote", "add", "slow", &text_of(&slow)]);
+    run(&main, &["fetch", "--quiet", "--all"]);
+    let both = vec!["origin".to_string(), "slow".to_string()];
+
+    let check = |status: &sgd_core::RepositoryStatus, remotes: &[String], expected: &str, url: &Path| {
+        // `git fetch --dry-run -v` reports on stderr; the helper returns stdout only, so run it directly.
+        let output = std::process::Command::new(common::git_executable())
+            .current_dir(&main)
+            .args(["fetch", "--dry-run", "-v"])
+            .env("LC_ALL", "C")
+            .output()
+            .expect("start git");
+        assert!(output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        let contacted: Vec<String> =
+            error.lines().filter_map(|line| line.strip_prefix("From ")).map(|rest| rest.trim().to_string()).collect();
+        assert_eq!(contacted.len(), 1, "{error}");
+        // Git shows the URL without its ".git" suffix.
+        let key =
+            |path: &str| path.trim_end_matches(['\\', '/']).trim_end_matches(".git").replace('\\', "/").to_lowercase();
+        assert_eq!(name_of(Path::new(&key(&contacted[0]))), name_of(Path::new(&key(&text_of(url)))));
+        assert_eq!(SyncRules::fetch_remote(status, remotes).as_deref(), Some(expected));
+        assert_eq!(
+            SyncRules::compute(Some(status), true, Some(remotes)).fetch_description,
+            format!("Fetch from {expected}")
+        );
+    };
+
+    // Tracking origin/main, as in QA's repository: "Fetch from origin", and Git contacts origin only.
+    run(&main, &["branch", "--quiet", "--set-upstream-to=origin/main"]);
+    check(&status_with(Some("origin/main")), &both, "origin", &origin);
+    // Tracking slow/main: the branch's remote.
+    run(&main, &["branch", "--quiet", "--set-upstream-to=slow/main"]);
+    check(&status_with(Some("slow/main")), &both, "slow", &slow);
+    // No upstream: origin.
+    run(&main, &["branch", "--quiet", "--unset-upstream"]);
+    check(&status_with(None), &both, "origin", &origin);
+    // No upstream and a single remote that is not origin: that remote.
+    run(&main, &["remote", "remove", "origin"]);
+    check(&status_with(None), &["slow".to_string()], "slow", &slow);
+}
+
+#[test]
+fn the_description_before_the_remotes_are_known_promises_no_more_than_one_fetch() {
+    let pending = SyncRules::compute(Some(&status_with(Some("origin/main"))), true, None);
+    assert_eq!(pending.fetch_description, SyncRules::FETCH_DEFAULT);
+    assert!(!SyncRules::FETCH_DEFAULT.contains("every"));
+    let remotes = vec!["upstream".to_string(), "upstream/team".to_string()];
+    assert_eq!(
+        SyncRules::fetch_remote(&status_with(Some("upstream/team/feature")), &remotes).as_deref(),
+        Some("upstream/team")
+    );
+    let two = vec!["one".to_string(), "two".to_string()];
+    assert_eq!(SyncRules::fetch_remote(&status_with(None), &two), None);
+    let bare_status = sgd_core::RepositoryStatus {
+        head: Some("0123456789012345678901234567890123456789".into()),
+        ..sgd_core::RepositoryStatus::default()
+    };
+    let bare = SyncRules::compute(Some(&bare_status), false, Some(&["origin".to_string(), "slow".to_string()]));
+    assert_eq!(bare.verb, SyncVerb::Fetch);
+    assert!(bare.tooltip.starts_with("Fetch from origin"));
+}
+
+// ---------------------------------------------------------------------------------------------- InstantDialogTests
+
+#[gpui::test]
+fn new_branch_opens_before_the_branches_are_read_and_validation_follows_the_fresh_list(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-branch");
+    let main = init(&sandbox, "instant-branch");
+    let header = Header::opened(cx, &main);
+    // A branch made outside the app after the cached list was read.
+    cli(&main, &["branch", "made-outside"]);
+
+    assert!(header.execute(cx, ids::NEW_BRANCH));
+    let dialog = header.shown_at_once::<NewBranchDialog>(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_loading()));
+    assert!(dialog.read_with(cx, |d, _| d.dialog().loading_text().is_none()));
+
+    // While the read runs, validation uses the cached names: "main" is taken, "made-outside" is not known yet.
+    let name = dialog.read_with(cx, |d, _| d.name);
+    header.set_text(cx, &dialog, name, "main");
+    assert!(!dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+    header.set_text(cx, &dialog, name, "made-outside");
+    assert!(dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+
+    // The fresh list arrives behind the dialog and the field is checked again.
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| !d.dialog().is_loading())));
+    assert!(!dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+    assert_eq!(
+        dialog.read_with(cx, |d, _| d.form().field(name).shown_error()).as_deref(),
+        Some("A branch named made-outside already exists.")
+    );
+    assert!(dialog.read_with(cx, |d, _| d.dialog().loading_text().is_none()));
+
+    header.set_text(cx, &dialog, name, "topic");
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "topic");
+}
+
+#[gpui::test]
+fn confirming_a_new_branch_before_the_read_ends_goes_ahead_and_git_rejects_a_real_conflict(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-early");
+    let main = init(&sandbox, "instant-early");
+    let header = Header::opened(cx, &main);
+    cli(&main, &["branch", "made-outside"]);
+
+    assert!(header.execute(cx, ids::NEW_BRANCH));
+    let dialog = header.shown_at_once::<NewBranchDialog>(cx);
+    let name = dialog.read_with(cx, |d, _| d.name);
+    header.set_text(cx, &dialog, name, "made-outside");
+    // Accepted at once: the dialog does not wait for the read.
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert!(header.error_details(cx).contains("already exists"), "{}", header.error_details(cx));
+}
+
+#[gpui::test]
+fn new_worktree_opens_at_once_and_branches_and_remote_start_points_arrive_behind_it(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-wt");
+    let (_, clone) = published(&sandbox, "instant-wt");
+    let header = Header::opened(cx, &clone);
+    cli(&clone, &["branch", "made-outside"]);
+
+    assert!(header.execute(cx, ids::NEW_WORKTREE));
+    let dialog = header.shown_at_once::<NewWorktreeDialog>(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_loading()));
+    let branch = dialog.read_with(cx, |d, _| d.branch);
+    header.set_text(cx, &dialog, branch, "made-outside");
+    assert!(dialog.read_with(cx, |d, _| d.existing()).is_none());
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().primary_text.to_string()), "Create worktree");
+
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| !d.dialog().is_loading())));
+    assert_eq!(dialog.read_with(cx, |d, _| d.existing()).map(|b| b.name), Some("made-outside".to_string()));
+    let start_point = dialog.read_with(cx, |d, _| d.start_point);
+    assert!(!dialog.read_with(cx, |d, _| d.form().field(start_point).enabled));
+    let items: Vec<String> = dialog.read_with(cx, |d, _| match d.form().field(start_point).kind() {
+        sgd_workspace::dialogs::FieldKind::Choice(choice) => choice.items().iter().map(|i| i.key.to_string()).collect(),
+        _ => Vec::new(),
+    });
+    assert!(items.iter().any(|item| item == "origin/main"), "{items:?}");
+    assert_eq!(dialog.read_with(cx, |d, _| d.start_point_text()).as_deref(), Some("main"));
+
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+}
+
+#[gpui::test]
+fn delete_worktree_confirms_at_once_and_its_check_refuses_a_dirty_worktree_inside_the_dialog(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-dirty");
+    let main = init(&sandbox, "instant-dirty");
+    let linked = sibling(&main, "instant-dirty-linked");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    std::fs::write(linked.join("notes.txt"), "work in progress").unwrap();
+    let header = Header::opened(cx, &main);
+    let row = header.worktree_row(cx, &linked);
+
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_loading()));
+    assert!(!dialog.read_with(cx, |d, _| d.is_checked()));
+    assert_eq!(
+        name_of(Path::new(dialog.read_with(cx, |d, _| d.target.clone()).unwrap().as_ref())),
+        "instant-dirty-linked"
+    );
+    assert_eq!(dialog.read_with(cx, |d, _| d.dialog().default_button()), sgd_workspace::dialogs::DialogDefault::Cancel);
+
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.is_checked())));
+    assert_eq!(
+        dialog.read_with(cx, |d, _| d.dialog().error.clone()).as_deref(),
+        Some(
+            "instant-dirty-linked has uncommitted changes. Git deletes only clean worktrees: commit, stash or discard \
+             the 1 changed file first."
+        )
+    );
+    assert!(!dialog.read_with(cx, |d, cx| d.can_accept(cx)));
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    assert!(!dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+    assert!(linked.is_dir());
+}
+
+#[gpui::test]
+fn confirming_a_delete_before_its_check_ends_waits_for_the_check(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-clean");
+    let main = init(&sandbox, "instant-clean");
+    let clean = sibling(&main, "instant-clean-a");
+    let dirty = sibling(&main, "instant-clean-b");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "a", &text_of(&clean)]);
+    cli(&main, &["worktree", "add", "--quiet", "-b", "b", &text_of(&dirty)]);
+    std::fs::write(dirty.join("notes.txt"), "x").unwrap();
+    let header = Header::opened(cx, &main);
+
+    // A dirty worktree confirmed at once: the accept waits for the check, which refuses; nothing is deleted.
+    let row = header.worktree_row(cx, &dirty);
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let refused = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    assert!(refused.read_with(cx, |d, _| d.dialog().is_busy()));
+    assert_eq!(
+        refused.read_with(cx, |d, _| d.dialog().busy_text().map(|t| t.to_string())).as_deref(),
+        Some("Checking instant-clean-b…")
+    );
+    assert!(pump(cx, |cx| refused.read_with(cx, |d, _| d.is_checked() && !d.dialog().is_busy())));
+    assert!(!refused.read_with(cx, |d, _| d.dialog().is_closed()));
+    assert!(refused.read_with(cx, |d, _| d.dialog().error.clone()).unwrap().contains("uncommitted changes"));
+    header.cancel(cx, &refused);
+    header.settle(cx);
+    assert!(dirty.is_dir());
+
+    // A clean one confirmed at once is deleted once the check passes.
+    let row = header.worktree_row(cx, &clean);
+    assert!(header.row_action(cx, ids::DELETE_WORKTREE, RowTarget::Worktree(row)));
+    let dialog = header.shown_at_once::<sgd_workspace::header::DeleteWorktreeDialog>(cx);
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_busy()));
+    header.settle(cx);
+    assert!(dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+    assert!(!clean.exists());
+    assert_eq!(header.notice(cx).as_deref(), Some("Deleted worktree instant-clean-a"));
+}
+
+#[gpui::test]
+fn lock_and_move_open_at_once_from_a_row(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-lock");
+    let main = init(&sandbox, "instant-lock");
+    let linked = sibling(&main, "instant-lock-linked");
+    cli(&main, &["worktree", "add", "--quiet", "-b", "side", &text_of(&linked)]);
+    let header = Header::opened(cx, &main);
+    let row = header.worktree_row(cx, &linked);
+
+    assert!(header.row_action(cx, ids::LOCK_WORKTREE, RowTarget::Worktree(row.clone())));
+    let lock = header.shown_at_once::<LockWorktreeDialog>(cx);
+    header.cancel(cx, &lock);
+    header.settle(cx);
+    assert!(header.row_action(cx, ids::MOVE_WORKTREE, RowTarget::Worktree(row)));
+    let moving = header.shown_at_once::<MoveWorktreeDialog>(cx);
+    header.cancel(cx, &moving);
+    header.settle(cx);
+}
+
+#[gpui::test]
+fn rewrite_remote_opens_at_once_and_names_the_remote_commit_once_prepared(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-rewrite");
+    let (origin, clone) = published(&sandbox, "instant-rewrite");
+    let other = clone_of(&sandbox, &origin, "instant-rewrite-other");
+    commit(&sandbox, &other, "r.txt", "r", "Remote work");
+    cli(&other, &["push", "--quiet", "origin", "main"]);
+    cli(&clone, &["fetch", "--quiet"]);
+    let local_tip = commit(&sandbox, &clone, "l.txt", "l", "Local replacement");
+    let remote_tip = cli(&clone, &["rev-parse", "origin/main"]);
+    let header = Header::opened(cx, &clone);
+
+    assert!(header.execute(cx, ids::REWRITE_REMOTE));
+    let dialog = header.shown_at_once::<RewriteRemoteDialog>(cx);
+    assert!(dialog.read_with(cx, |d, _| d.rewrite().is_none()));
+    assert_eq!(dialog.read_with(cx, |d, _| d.remote_branch()), "main");
+    assert_eq!(
+        dialog.read_with(cx, |d, _| d.dialog().subtitle.clone()).as_deref(),
+        Some(format!("Replace origin/main with {}.", &local_tip[..8]).as_str())
+    );
+
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| d.rewrite().is_some())));
+    assert_eq!(
+        dialog.read_with(cx, |d, _| d.dialog().subtitle.clone()).as_deref(),
+        Some(format!("Replace origin/main at {} with {}.", &remote_tip[..8], &local_tip[..8]).as_str())
+    );
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+}
+
+#[gpui::test]
+fn publish_opens_at_once_with_the_cached_remotes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("instant-publish");
+    let (_, clone) = published(&sandbox, "instant-publish");
+    cli(&clone, &["switch", "--quiet", "-c", "feature"]);
+    let header = Header::opened(cx, &clone);
+
+    assert!(header.execute(cx, ids::PUSH));
+    let dialog = header.shown_at_once::<PublishDialog>(cx);
+    assert_eq!(dialog.read_with(cx, |d, _| d.selected_remote()).as_deref(), Some("origin"));
+    assert!(pump(cx, |cx| dialog.read_with(cx, |d, _| !d.dialog().is_loading())));
+    assert_eq!(dialog.read_with(cx, |d, _| d.remotes()), ["origin"]);
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+}
+
+// ---------------------------------------------------------------------------------------------- OperationErrorTests
+
+/// A worktree that cannot be created is summarised by Git's `fatal:` line (QA D6).
+#[test]
+fn a_worktree_that_cannot_be_created_is_summarised_by_gits_fatal_line() {
+    use sgd_core::Cancel;
+    use sgd_workspace::operations::OperationError;
+    let sandbox = Sandbox::new("bad-worktree");
+    let main = init(&sandbox, "bad-worktree");
+    let blocker = sibling(&main, "blocker");
+    std::fs::write(&blocker, "a file, not a folder").unwrap();
+    let git = common::git();
+    let location = git.open(&main).expect("open the repository");
+
+    let failure = git
+        .add_worktree(&location, &blocker.join("wt"), "qa-wt2", Some("HEAD"), None, &Cancel::new())
+        .expect_err("the worktree cannot be created");
+    let error = OperationError::from_error(&failure, None);
+    assert!(error.summary.starts_with("fatal:"), "{}", error.summary);
+    let first_fatal =
+        format!("{failure:#}").lines().map(str::trim).find(|line| line.starts_with("fatal:")).map(String::from);
+    assert_eq!(Some(error.summary.clone()), first_fatal);
+    assert!(error.details.contains("Preparing worktree"), "{}", error.details);
+}
+
+// ---------------------------------------------------------------------------------------------- StashGitTests (switching)
+
+/// Accepts the dialog's secondary button ("Bring changes") and waits until the dialog is gone.
+fn accept_secondary<D: DialogModel>(header: &Header, cx: &mut TestAppContext, dialog: &Entity<D>) {
+    let any = header.current_dialog(cx).expect("a dialog is open");
+    assert_eq!(any.entity_id(), dialog.entity_id(), "another dialog is on top");
+    cx.update(|cx| any.accept_secondary(cx));
+    pump(cx, |cx| dialog.read_with(cx, |d, _| d.dialog().is_closed()));
+}
+
+fn switch_to(header: &Header, cx: &mut TestAppContext, branch: &str) {
+    let row = header.branch_row(cx, branch);
+    assert!(header.row_action(cx, ids::SWITCH_BRANCH, RowTarget::Branch(row)));
+}
+
+#[gpui::test]
+fn switching_with_changes_asks_and_stash_and_switch_starts_the_branch_clean(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("switchstash");
+    let main = init(&sandbox, "switchstash");
+    cli(&main, &["branch", "feature/y"]);
+    sandbox.write(&main, "README.md", "# work on main\n");
+    sandbox.write(&main, "scratch.txt", "scratch\n");
+    let header = Header::opened(cx, &main);
+
+    switch_to(&header, cx, "feature/y");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    dialog.read_with(cx, |d, _| {
+        let state = d.dialog();
+        assert_eq!(state.title.as_ref(), "Switch to feature/y with uncommitted changes?");
+        assert_eq!(
+            d.message.as_ref(),
+            "2 changed files on main. Stash them so feature/y starts clean, or bring them along if they don't conflict."
+        );
+        assert_eq!(state.primary_text.as_ref(), "Stash and switch");
+        assert_eq!(state.secondary_text.as_deref(), Some("Bring changes"));
+        assert_eq!(state.cancel_text.as_deref(), Some("Cancel"));
+        assert_eq!(state.default_button(), sgd_workspace::dialogs::DialogDefault::Primary);
+    });
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "feature/y");
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "");
+    assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to feature/y");
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to feature/y · changes stashed"));
+    let stashes = header.controller.read_with(cx, |controller, _| controller.stashes().clone());
+    assert!(pump(cx, |cx| stashes.read_with(cx, |s, _| s.count() == 1)), "the stash list was not read");
+    assert_eq!(stashes.read_with(cx, |s, _| (s.count(), s.from_current_branch())), (1, 0));
+
+    // Switching back (a clean checkout: no prompt) shows the reminder; nothing is applied.
+    switch_to(&header, cx, "main");
+    header.settle(cx);
+    assert!(header.current_dialog(cx).is_none());
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert!(pump(cx, |cx| stashes.read_with(cx, |s, _| s.from_current_branch() == 1)), "the reminder did not appear");
+    assert_eq!(stashes.read_with(cx, |s, _| s.row_caption()), "1 from this branch");
+    assert_eq!(cli(&main, &["status", "--porcelain"]), "");
+}
+
+#[gpui::test]
+fn bring_changes_switches_with_them_and_cancel_changes_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("bring");
+    let main = init(&sandbox, "bring");
+    cli(&main, &["branch", "feature/z"]);
+    sandbox.write(&main, "notes.txt", "notes\n");
+    let header = Header::opened(cx, &main);
+
+    switch_to(&header, cx, "feature/z");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    header.cancel(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(
+        (
+            cli(&main, &["branch", "--show-current"]),
+            cli(&main, &["status", "--porcelain"]),
+            cli(&main, &["stash", "list"])
+        ),
+        ("main".to_string(), "?? notes.txt".to_string(), String::new())
+    );
+
+    switch_to(&header, cx, "feature/z");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    accept_secondary(&header, cx, &dialog);
+    assert!(dialog.read_with(cx, |d, _| d.bring_changes()));
+    header.settle(cx);
+    assert_eq!(
+        (
+            cli(&main, &["branch", "--show-current"]),
+            cli(&main, &["status", "--porcelain"]),
+            cli(&main, &["stash", "list"])
+        ),
+        ("feature/z".to_string(), "?? notes.txt".to_string(), String::new())
+    );
+    assert_eq!(header.notice(cx).as_deref(), Some("Switched to feature/z"));
+}
+
+#[gpui::test]
+fn bring_changes_that_would_be_overwritten_shows_gits_files_and_offers_to_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("overwrite");
+    let main = init(&sandbox, "overwrite");
+    cli(&main, &["switch", "--quiet", "-c", "other"]);
+    commit(&sandbox, &main, "README.md", "# other\n", "Other readme");
+    cli(&main, &["switch", "--quiet", "main"]);
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let header = Header::opened(cx, &main);
+
+    switch_to(&header, cx, "other");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    accept_secondary(&header, cx, &dialog);
+    let offer = header.dialog::<ConfirmationDialog>(cx);
+    offer.read_with(cx, |d, _| {
+        assert_eq!(d.dialog().title.as_ref(), "Git did not switch to other");
+        assert_eq!(d.target.as_deref(), Some("README.md"));
+        assert_eq!(d.dialog().primary_text.as_ref(), "Stash and switch");
+        assert!(!d.dialog().destructive);
+        assert!(d.message.contains("other would overwrite"), "{}", d.message);
+    });
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    header.accept(cx, &offer);
+    header.settle(cx);
+    assert_eq!(
+        (cli(&main, &["branch", "--show-current"]), cli(&main, &["status", "--porcelain"])),
+        ("other".into(), String::new())
+    );
+    assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to other");
+}
+
+#[gpui::test]
+fn a_failed_switch_after_stashing_says_the_changes_are_safe_in_the_stash(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("failswitch");
+    let main = init(&sandbox, "failswitch");
+    cli(&main, &["branch", "target"]);
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let header = Header::opened(cx, &main);
+    switch_to(&header, cx, "target");
+    let dialog = header.dialog::<SwitchWithChangesDialog>(cx);
+    // The branch disappears after the dialog opened: the stash is made, the switch fails.
+    cli(&main, &["branch", "-D", "target"]);
+    header.accept(cx, &dialog);
+    header.settle(cx);
+    assert_eq!(cli(&main, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        header.error_summary(cx),
+        "Git did not switch to target. Your changes are safe in the stash “Before switching to target”."
+    );
+    assert_eq!(cli(&main, &["stash", "list"]), "stash@{0}: On main: Before switching to target");
+}
+
+#[gpui::test]
+fn a_new_branch_keeps_the_changes_without_asking(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("newbranch");
+    let main = init(&sandbox, "newbranch");
+    sandbox.write(&main, "README.md", "# local edit\n");
+    let header = Header::opened(cx, &main);
+    assert!(header.execute(cx, ids::NEW_BRANCH));
+    let create = header.dialog::<NewBranchDialog>(cx);
+    let name = create.read_with(cx, |d, _| d.name);
+    header.set_text(cx, &create, name, "topic");
+    header.accept(cx, &create);
+    header.settle(cx);
+    // (The `cli` helper trims its output: " M README.md" reads "M README.md".)
+    assert_eq!(
+        (
+            cli(&main, &["branch", "--show-current"]),
+            cli(&main, &["status", "--porcelain"]),
+            cli(&main, &["stash", "list"])
+        ),
+        ("topic".to_string(), "M README.md".to_string(), String::new())
+    );
+}
+
+// The registry's rules (names from URLs, branch names) are in header_rules.rs.
+#[allow(dead_code)]
+fn _uses(_: Option<&Worktree>, _: Option<&RepositoryItem>, _: Option<&RepositoryRegistry>) {}

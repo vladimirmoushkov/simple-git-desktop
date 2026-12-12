@@ -23,7 +23,7 @@
   Exits non-zero on any failure; a format that failed leaves no package behind.
 
 .PARAMETER License
-  The project licence as an SPDX expression for the package metadata. Default: Apache-2.0.
+  The project licence as an SPDX expression for the package metadata. Default: GPL-3.0-or-later.
 
 .PARAMETER LicenseFile
   The project licence text, only for an archive without app/licenses/LICENSE (the app's build puts the project's
@@ -42,7 +42,7 @@ param(
     [Parameter(Mandatory)] [string] $Archive,
     [Parameter(Mandatory)] [string] $OutputDirectory,
     [string[]] $Formats = @('deb', 'rpm', 'archlinux'),
-    [string] $License = 'Apache-2.0',
+    [string] $License = 'GPL-3.0-or-later',
     [string] $LicenseFile,
     [ValidatePattern('^\d+\.\d+(\.\d+)?$')] [string] $MinimumGitVersion = '2.36',
     [string] $Copyright = 'Vladimir Moushkov',
@@ -77,6 +77,8 @@ if ($source.package.file -ne (Split-Path $Archive -Leaf)) { throw "$sourceManife
 $problems = Test-PackageAgainstManifest -Package $Archive -ManifestPath $sourceManifestPath
 if ($problems.Count) { throw "$(Split-Path $Archive -Leaf) does not match its manifest: $($problems -join '; ')" }
 $root = ($source.executable -split '/')[0]   # the archive's root folder
+# "rust" for the GPUI edition (packaging/build.ps1 -Edition rust); older manifests have no edition and are the C# app.
+$edition = $source.PSObject.Properties['edition']?.Value ?? 'csharp'
 $paths = @($source.files | ForEach-Object { $_.path })
 foreach ($required in 'app/SimpleGitDesktop', 'simple-git-desktop', 'share/applications/simple-git-desktop.desktop') {
     if ("$root/$required" -notin $paths) { throw "The archive has no $root/$required" }
@@ -152,6 +154,13 @@ $body = @(
     '/opt/simple-git-desktop. It is an X11 client; on Wayland it runs through'
     'Xwayland.'
 )
+if ($edition -eq 'rust') {
+    $body = @(
+        $body[0..4]
+        'The app is one native executable, installed in /opt/simple-git-desktop. It'
+        'draws on the GPU (Vulkan) and runs natively on Wayland and X11.'
+    )
+}
 function Format-YamlBlock([string[]] $Lines) { ($Lines | ForEach-Object { if ($_) { "  $_" } else { '' } }) -join "`n" }
 function ConvertTo-YamlString([string] $Value) { $Value | ConvertTo-Json -Compress }
 
@@ -208,7 +217,7 @@ if ($LicenseFile) {
     $licenceLines += Get-LicenceContent '/work/gen/LICENSE' 'LICENSE'
 }
 
-$template = Join-Path $packaging 'linux/nfpm.yaml'
+$template = Join-Path $packaging $(if ($edition -eq 'rust') { 'rust/nfpm.yaml' } else { 'linux/nfpm.yaml' })
 foreach ($format in $Formats) {
     $target = $targets[$format]
     $description = switch ($format) {
@@ -261,8 +270,11 @@ $licenceSection = "Licence: $License"
 if ($licenceTexts.Contains('NOTICE')) { $licenceSection += "`n`n$($licenceTexts['NOTICE'])" }
 $licenceSection += if ($projectLicence) { "`n`n$projectLicence" } else { "`n`nSee $Homepage for the licence text." }
 $thirdPartyNames = @($licenceTexts.Keys | Where-Object { $_ -notin $projectNames })
-$thirdPartyList = ($thirdPartyNames | ForEach-Object { "  $_" }) -join "`n"
-$thirdPartyTexts = ($thirdPartyNames | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
+# The Rust edition's THIRD-PARTY-LICENSES.txt (every crate with its licence text, about 1 MB) is named with its
+# installed path instead of being copied into this file; the small texts are inlined.
+$largeLicences = @('THIRD-PARTY-LICENSES.txt')
+$thirdPartyList = ($thirdPartyNames | ForEach-Object { if ($_ -in $largeLicences) { "  $_ (in full: /opt/simple-git-desktop/app/licenses/$_)" } else { "  $_" } }) -join "`n"
+$thirdPartyTexts = ($thirdPartyNames | Where-Object { $_ -notin $largeLicences } | ForEach-Object { "`n---------------------------------------------------------------- $_`n`n$($licenceTexts[$_])" }) -join "`n"
 Copy-TextTemplate (Join-Path $packaging 'linux/copyright') (Join-Path $stage 'copyright') @{
     VERSION = $version; HOMEPAGE = $Homepage; ARCHIVE = (Split-Path $Archive -Leaf); COMMIT = $source.commit
     COPYRIGHT = "$($commitTime.Year) $Copyright"; LICENSE_SECTION = $licenceSection
@@ -288,7 +300,15 @@ $arguments = @('run', '--rm', '--network', 'none',
 & $docker @arguments 2>&1 | Tee-Object -FilePath $log -Append | ForEach-Object {
     if ("$_" -match '^(===|  ->|  contents:|  depends:|FAIL|nfpm |source:)') { Write-Host "  $_" }
 }
-if ($LASTEXITCODE -ne 0) { throw "Building the Linux installer packages failed (exit code $LASTEXITCODE, see $log)" }
+$dockerExit = $LASTEXITCODE
+# The container runs as root and wrote the stage folder and the packages: hand them back to the user who runs this
+# script (on a Linux CI runner nothing else could delete the stage folder). Windows and macOS Docker mounts map the
+# owner themselves.
+if ($IsLinux) {
+    & $docker run --rm --network none -v "${stage}:/stage" -v "${out}:/out" $Image chown -R "$(& id -u):$(& id -g)" /stage /out 2>&1 | Tee-Object -FilePath $log -Append | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Could not give $stage and $out back to the current user (exit code $LASTEXITCODE)" }
+}
+if ($dockerExit -ne 0) { throw "Building the Linux installer packages failed (exit code $dockerExit, see $log)" }
 $nfpmVersion = (Select-String -LiteralPath $log -Pattern '^nfpm (\S+)' | Select-Object -First 1).Matches[0].Groups[1].Value
 
 # ---------------------------------------------------------------- manifests
@@ -319,8 +339,9 @@ $built = foreach ($format in $Formats) {
         buildHost = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
         builtWith = "nFPM $nfpmVersion in Docker ($Image, packaging/docker/nfpm.Dockerfile)"
         source = [ordered]@{ file = $source.package.file; size = $source.package.size; sha256 = $source.package.sha256 }
-        dotnetRuntimeVersion = $source.dotnetRuntimeVersion
-        avaloniaVersion = $source.avaloniaVersion
+        dotnetRuntimeVersion = $source.PSObject.Properties['dotnetRuntimeVersion']?.Value
+        avaloniaVersion = $source.PSObject.Properties['avaloniaVersion']?.Value
+        edition = $edition
         glibcFloor = $glibc
         license = $License
         depends = & $read 'depends'
@@ -331,6 +352,8 @@ $built = foreach ($format in $Formats) {
         unpackedSize = [long](($entries | ForEach-Object { $_.size } | Measure-Object -Sum).Sum)
         files = '__FILES__'
     }
+    # The .NET facts exist only for the C# edition.
+    foreach ($key in 'dotnetRuntimeVersion', 'avaloniaVersion') { if ($null -eq $header[$key]) { $header.Remove($key) } }
     $lines = foreach ($item in $entries) { '    ' + ($item | ConvertTo-Json -Compress) }
     $json = ($header | ConvertTo-Json -Depth 6).Replace('"__FILES__"', "[`n" + ($lines -join ",`n") + "`n  ]")
     $manifest = Get-ManifestPath $out $target.File
@@ -339,7 +362,14 @@ $built = foreach ($format in $Formats) {
 }
 
 if (-not $KeepStage) {
-    Remove-Item -Recurse -Force $stage
-    if (-not (Get-ChildItem -LiteralPath $stageParent -Force)) { Remove-Item -LiteralPath $stageParent }
+    # Cleanup of temporary files must not fail a build whose packages are done and checked. On Linux, files the
+    # container wrote as root are handed back above; if something is still not removable, say what and carry on.
+    try {
+        Remove-Item -Recurse -Force $stage
+        if (-not (Get-ChildItem -LiteralPath $stageParent -Force)) { Remove-Item -LiteralPath $stageParent }
+    } catch {
+        Write-Warning "Could not remove the stage folder: $($_.Exception.Message)"
+        if (-not $IsWindows) { & ls -ldn $out $stageParent $stage 2>&1 | ForEach-Object { Write-Host "  $_" }; & id 2>&1 | ForEach-Object { Write-Host "  $_" } }
+    }
 }
 $built | Format-Table Format, Package, @{ n = 'MB'; e = { '{0:N1}' -f ($_.Size / 1MB) } }, Files, Sha256 -AutoSize | Out-String -Width 220 | Write-Host

@@ -1,0 +1,133 @@
+# Builds the GPUI (Rust) edition in crates/ and runs its tests on Windows x64, Linux x64 and macOS on Apple silicon,
+# with the commands docs/RUST.md gives contributors. The toolchain comes from rust-toolchain.toml (rustup installs it
+# on the first cargo call; every runner image has rustup).
+name: Rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Line tables only: the runners' disks are small, and CI needs no full debug information.
+  CARGO_PROFILE_DEV_OPT_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: rustfmt
+        run: cargo fmt --all --check
+
+  licences:
+    name: Licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # Every crate of the lock file, for all targets: the audit reads their licence files.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      # Fails on a licence that cannot ship with GPL-3.0-or-later, and when licenses/THIRD-PARTY-LICENSES.txt does not
+      # match Cargo.lock (regenerate with `python tools/gpui/licences.py generate`).
+      - name: Licence audit and bundle
+        run: |
+          python3 tools/gpui/licences.py audit
+          python3 tools/gpui/licences.py check
+
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: Linux x64
+            os: ubuntu-24.04
+          - name: macOS arm64
+            os: macos-15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # GPUI's own list (.github/actions/linux-deps in zed-industries/gpui).
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+          git --version
+
+      # macOS: /var is a symbolic link to /private/var and Git reports resolved paths, so repositories under the
+      # default TMPDIR (/var/folders/...) would not compare equal to the paths the tests made them at.
+      - name: Temporary folder
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=$RUNNER_TEMP/" >> "$GITHUB_ENV"
+
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked --profile dev-opt -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
+
+      # The binary's own headless checks on the built executable: the shell area (the window's rules, the status row,
+      # the dialog host and the checks of the executable's assets, version and Git discovery; about 2 minutes on a
+      # quiet machine). The other areas are the same view tests that `cargo test` just ran, so every push does not
+      # repeat them (`--area all` took 34 minutes on a loaded machine, 5 areas of it Git-heavy); the packages'
+      # smoke tests run `--selfcheck --area all` on the packaged executable of each system.
+      - name: Self-check
+        run: cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell

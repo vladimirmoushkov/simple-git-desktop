@@ -29,6 +29,12 @@
 
   SHA256SUMS lists every package and installer in the version folder.
 
+  -Edition rust packages the GPUI (Rust) app instead of the .NET one, with the same names, identities, icons and
+  layout (docs/PACKAGING.md, "The Rust edition"). The Rust app cannot be cross-compiled, so it is built on the system
+  it is for (win-x64 on Windows, linux-x64 on Linux, osx-arm64 on an Apple-silicon Mac) with
+  `cargo build --profile dist`, or -Binary names a finished executable. The macOS bundle is signed and zipped by
+  packaging/rust/macos-sign-and-zip.sh with the Mac's own tools, and its DMG built by packaging/rust/macos-dmg.sh.
+
 .EXAMPLE
   pwsh packaging/build.ps1                      # all three, version from the project file
   pwsh packaging/build.ps1 -Runtime linux-x64 -Version 0.33.1
@@ -42,7 +48,9 @@ param(
     [string] $PackagerImage = 'simplegit-packager:1',
     [switch] $NoDocker,
     [switch] $NoInstallers,
-    [switch] $KeepStage
+    [switch] $KeepStage,
+    [ValidateSet('csharp', 'rust')] [string] $Edition = 'csharp',
+    [string] $Binary
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,10 +74,28 @@ $assemblyName = 'SimpleGit.Desktop'
 $exeName = 'SimpleGitDesktop'
 $wmClass = 'SimpleGit.Desktop'   # X11 WM_CLASS Avalonia sets (entry assembly name), for StartupWMClass
 $runtimes = if ($Runtime -eq 'all') { @('win-x64', 'linux-x64', 'osx-arm64') } else { @($Runtime) }
+$rust = $Edition -eq 'rust'
+if ($rust) {
+    $hostRuntime = if ($IsWindows) { 'win-x64' } elseif ($IsLinux) { 'linux-x64' } elseif ($IsMacOS) { 'osx-arm64' } else { throw 'Unknown system' }
+    if ($Binary) {
+        if ($Runtime -eq 'all') { throw '-Binary is one executable: name its -Runtime.' }
+        if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) { throw "-Binary $Binary does not exist" }
+        $Binary = (Resolve-Path -LiteralPath $Binary).Path
+    } elseif ($Runtime -eq 'all') { $runtimes = @($hostRuntime) }
+    elseif ($Runtime -ne $hostRuntime) { throw "The Rust edition is built on the system it is for: $Runtime needs $(@{ 'win-x64' = 'Windows'; 'linux-x64' = 'Linux'; 'osx-arm64' = 'macOS' }[$Runtime]) (or -Binary with a finished executable)." }
+}
+$wmClass = if ($rust) { 'simple-git-desktop' } else { $wmClass }   # GPUI's app id (crates/sgd_app/src/app.rs), also the Wayland app id
+$icoPath = Join-Path $root 'packaging/windows/SimpleGitDesktop.ico'   # the app icon, the same bytes as the C# project's
 
 if (-not $Version) {
-    $match = Select-String -LiteralPath $project -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1
-    if (-not $match) { throw "No -Version given and no <Version> in $project" }
+    if ($rust) {
+        # [workspace.package] version in Cargo.toml: the product version, the same as <Version> while both apps exist.
+        $match = Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^version = "([^"]+)"' | Select-Object -First 1
+        if (-not $match) { throw 'No -Version given and no version in Cargo.toml' }
+    } else {
+        $match = Select-String -LiteralPath $project -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1
+        if (-not $match) { throw "No -Version given and no <Version> in $project" }
+    }
     $Version = $match.Matches[0].Groups[1].Value
 }
 if ($Version -notmatch '^(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$') { throw "Version '$Version' is not major.minor.patch[-suffix]" }
@@ -82,7 +108,10 @@ $out = (Resolve-Path $out).Path
 function Invoke-Native([string] $File, [string[]] $Arguments, [string] $Log) {
     if ($Log) { & $File @Arguments 2>&1 | Tee-Object -FilePath $Log -Append | Out-Null }
     else { & $File @Arguments }
-    if ($LASTEXITCODE -ne 0) { throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE$(if ($Log) { " (see $Log)" })" }
+    if ($LASTEXITCODE -ne 0) {
+        if ($Log -and (Test-Path -LiteralPath $Log)) { Write-Host "---- last lines of ${Log}:"; Get-Content -LiteralPath $Log -Tail 40 | ForEach-Object { Write-Host "  | $_" } }
+        throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE$(if ($Log) { " (see $Log)" })"
+    }
 }
 
 # ---------------------------------------------------------------- source facts
@@ -90,9 +119,9 @@ $commit = (& git -C $root rev-parse HEAD).Trim()
 $commitShort = $commit.Substring(0, 10)
 $dirty = [bool](& git -C $root status --porcelain --untracked-files=no)
 $epoch = [long](& git -C $root log -1 --format=%ct).Trim()
-$sdkVersion = (& dotnet --version).Trim()
+$sdkVersion = if ($rust) { ((& rustc --version) -join ' ').Trim() } else { (& dotnet --version).Trim() }
 $buildTime = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-Write-Host "Simple Git Desktop $Version from $commitShort$(if ($dirty) { ' (uncommitted changes)' }), SDK $sdkVersion -> $out"
+Write-Host "Simple Git Desktop $Version ($Edition edition) from $commitShort$(if ($dirty) { ' (uncommitted changes)' }), $(if ($rust) { 'rustc' } else { 'SDK' }) $sdkVersion -> $out"
 
 $docker = $null
 function Initialize-Packager {
@@ -135,6 +164,38 @@ function Invoke-PackagerOutput([hashtable] $Mounts, [string[]] $Command) {
     return ($output -join "`n")
 }
 
+<#
+The Rust edition's "publish folder": SimpleGitDesktop(.exe) (built with `cargo build --profile dist`, or the -Binary
+given) and licenses/ (staged by tools/gpui/licences.py: the project's licence and notices, every crate's licence text, the fonts' and icons' licences). The app embeds its fonts and icons, so nothing else ships beside the executable.
+#>
+function Publish-RustApp([string] $Rid, [string] $Publish, [string] $Log) {
+    New-Item -ItemType Directory -Force $Publish | Out-Null
+    $suffix = if ($Rid -like 'win-*') { '.exe' } else { '' }
+    $source = $Binary
+    if (-not $source) {
+        # The commit goes into --version and the Windows version resources (crates/sgd_app/build.rs). Paths in the
+        # executable (panic messages, debug records) are rewritten so no build machine's folder names are in it.
+        $env:SGD_COMMIT = "$commitShort$(if ($dirty) { '.dirty' })"
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cargo' }
+        $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$root=/_", "--remap-path-prefix=$cargoHome=/cargo") -join [char]0x1f
+        # The C code built by the -sys crates (libgit2, tree-sitter) puts __FILE__ into assertion messages: the same
+        # rewrite for the C compiler, which the cc crate reads from CFLAGS.
+        $env:CFLAGS = if ($IsWindows) { "/d1trimfile:$cargoHome\ /d1trimfile:$root\" } else { "-ffile-prefix-map=$cargoHome=/cargo -ffile-prefix-map=$root=/_" }
+        Push-Location $root
+        try { Invoke-Native 'cargo' @('build', '--profile', 'dist', '--locked', '-p', 'sgd_app') $Log }
+        finally { Pop-Location; Remove-Item Env:SGD_COMMIT, Env:CARGO_ENCODED_RUSTFLAGS, Env:CFLAGS -ErrorAction SilentlyContinue }
+        $source = Join-Path $root "target/dist/simple-git-desktop$suffix"
+    }
+    if (-not (Test-Path -LiteralPath $source)) { throw "[$Rid] the executable $source is missing" }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $Publish "$exeName$suffix")
+
+    # The licence folder comes from tools/gpui/licences.py (Python 3 and the repository only): LICENSE, NOTICE,
+    # THIRD-PARTY-NOTICES.md, THIRD-PARTY-LICENSES.txt (every crate with its licence text), and the font and icon licences.
+    $python = (Get-Command @($(if ($IsWindows) { 'python', 'python3' } else { 'python3', 'python' })) -ErrorAction SilentlyContinue | Select-Object -First 1)?.Source
+    if (-not $python) { throw "[$Rid] Python 3 is needed to stage the licences (tools/gpui/licences.py)" }
+    Invoke-Native $python @((Join-Path $root 'tools/gpui/licences.py'), 'stage', (Join-Path $Publish 'licenses')) $Log
+}
+
 # ---------------------------------------------------------------- per runtime
 $built = @()
 foreach ($rid in $runtimes) {
@@ -147,6 +208,26 @@ foreach ($rid in $runtimes) {
     $publish = Join-Path $root "artifacts/build/packaging/publish/$rid"
     if (Test-Path $publish) { Remove-Item -Recurse -Force $publish }
 
+    $hostSuffix = if ($rid -like 'win-*') { '.exe' } else { '' }
+    if ($rust) {
+        Write-Host "[$rid] $(if ($Binary) { 'binary' } else { 'cargo build --profile dist' })"
+        Publish-RustApp -Rid $rid -Publish $publish -Log $log
+        $facts = [ordered]@{
+            product = 'Simple Git Desktop'
+            edition = 'rust'
+            version = $Version
+            runtime = $rid
+            commit = $commit
+            commitDirty = $dirty
+            commitTimeUtc = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            buildTimeUtc = $buildTime
+            buildHost = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
+            rustVersion = $sdkVersion
+            cargoProfile = $(if ($Binary) { 'prebuilt (-Binary)' } else { 'dist' })
+            selfContained = $true
+            executable = $null
+        }
+    } else {
     Write-Host "[$rid] publish"
     $arguments = @('publish', $project, '-c', 'Release', '-r', $rid, '--self-contained', '-o', $publish,
         '--artifacts-path', (Join-Path $root 'artifacts/build/packaging/msbuild'), '-nologo',
@@ -164,7 +245,6 @@ foreach ($rid in $runtimes) {
     $lttng = Join-Path $publish 'libcoreclrtraceptprovider.so'
     if (Test-Path $lttng) { Add-Content $log "removed $lttng (LTTng provider)"; Remove-Item -LiteralPath $lttng }
 
-    $hostSuffix = if ($rid -like 'win-*') { '.exe' } else { '' }
     $apphost = Join-Path $publish "$assemblyName$hostSuffix"
     if (-not (Test-Path $apphost)) { throw "[$rid] apphost $apphost is missing" }
     Move-Item -LiteralPath $apphost -Destination (Join-Path $publish "$exeName$hostSuffix")
@@ -189,6 +269,7 @@ foreach ($rid in $runtimes) {
         selfContained = $true
         executable = $null
     }
+    }
 
     $packageRoot = Join-Path $stage $name
     New-Item -ItemType Directory -Force $packageRoot | Out-Null
@@ -198,7 +279,7 @@ foreach ($rid in $runtimes) {
     switch ($rid) {
         'win-x64' {
             Copy-Item -Recurse (Join-Path $publish '*') $packageRoot
-            Copy-TextTemplate (Join-Path $PSScriptRoot 'windows/README.txt') (Join-Path $packageRoot 'README.txt') $tokens "`r`n"
+            Copy-TextTemplate (Join-Path $PSScriptRoot $(if ($rust) { 'rust/README.windows.txt' } else { 'windows/README.txt' })) (Join-Path $packageRoot 'README.txt') $tokens "`r`n"
             $exe = Join-Path $packageRoot "$exeName.exe"
             if ($IsWindows) {
                 $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
@@ -228,14 +309,14 @@ foreach ($rid in $runtimes) {
             if ($glibc -notmatch '^\d+\.\d+') { throw "[$rid] could not determine the glibc floor ($glibc)" }
             $facts['glibcFloor'] = $glibc
             $tokens['GLIBC'] = $glibc
-            $tokens['RUNTIME_PACKAGES'] = (Get-Content (Join-Path $PSScriptRoot 'linux/runtime-packages.txt') |
+            $tokens['RUNTIME_PACKAGES'] = (Get-Content (Join-Path $PSScriptRoot $(if ($rust) { 'rust/runtime-packages.txt' } else { 'linux/runtime-packages.txt' })) |
                 Where-Object { $_ -match '^[a-z]' } | ForEach-Object { "    $_" }) -join "`n"
             Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/simple-git-desktop') (Join-Path $packageRoot 'simple-git-desktop') $tokens
             Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/install.sh') (Join-Path $packageRoot 'install.sh') $tokens
             Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/uninstall.sh') (Join-Path $packageRoot 'uninstall.sh') $tokens
-            Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/README.txt') (Join-Path $packageRoot 'README.txt') $tokens
+            Copy-TextTemplate (Join-Path $PSScriptRoot $(if ($rust) { 'rust/README.linux.txt' } else { 'linux/README.txt' })) (Join-Path $packageRoot 'README.txt') $tokens
             Copy-TextTemplate (Join-Path $PSScriptRoot 'linux/simple-git-desktop.desktop') (Join-Path $packageRoot 'share/applications/simple-git-desktop.desktop') $tokens
-            $images = Get-IcoPngImages (Join-Path $root 'src/SimpleGit.Desktop/Assets/SimpleGitDesktop.ico')
+            $images = Get-IcoPngImages $icoPath
             foreach ($size in 16, 24, 32, 48, 64, 96, 128, 256) {
                 if (-not $images.Contains($size)) { continue }
                 $dir = Join-Path $packageRoot "share/icons/hicolor/${size}x$size/apps"
@@ -254,23 +335,46 @@ foreach ($rid in $runtimes) {
         'osx-arm64' {
             $app = Join-Path $packageRoot 'Simple Git Desktop.app'
             $contents = Join-Path $app 'Contents'
-            New-Item -ItemType Directory -Force (Join-Path $contents 'Resources') | Out-Null
-            Copy-Item -Recurse $publish (Join-Path $contents 'MacOS')
+            New-Item -ItemType Directory -Force (Join-Path $contents 'Resources'), (Join-Path $contents 'MacOS') | Out-Null
+            if ($rust) {
+                # One Mach-O (SimpleGitDesktop) in MacOS, the licences with the other resources: nothing to link or move.
+                Copy-Item -LiteralPath (Join-Path $publish $exeName) -Destination (Join-Path $contents 'MacOS')
+                Copy-Item -Recurse (Join-Path $publish 'licenses') (Join-Path $contents 'Resources/licenses')
+            } else {
+                Remove-Item -Recurse -Force (Join-Path $contents 'MacOS')
+                Copy-Item -Recurse $publish (Join-Path $contents 'MacOS')
+            }
             Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/Info.plist') (Join-Path $contents 'Info.plist') $tokens
             [System.IO.File]::WriteAllText((Join-Path $contents 'PkgInfo'), 'APPL????')
             # The approved icon (design/icon/README.md), copied as it is; Info.plist's CFBundleIconFile names this file.
             $icns = Join-Path $PSScriptRoot 'macos/SimpleGitDesktop.icns'
             Copy-Item -LiteralPath $icns -Destination (Join-Path $contents 'Resources/SimpleGitDesktop.icns')
             Add-Content $log "icns: packaging/macos/SimpleGitDesktop.icns, sha256 $(Get-Sha256 $icns)"
-            Copy-TextTemplate (Join-Path $PSScriptRoot 'macos/README.txt') (Join-Path $packageRoot 'README.txt') $tokens
+            Copy-TextTemplate (Join-Path $PSScriptRoot $(if ($rust) { 'rust/README.macos.txt' } else { 'macos/README.txt' })) (Join-Path $packageRoot 'README.txt') $tokens
             $facts['executable'] = "$name/Simple Git Desktop.app/Contents/MacOS/$exeName"
             $facts['bundleIdentifier'] = $BundleId
-            $facts['signature'] = 'ad-hoc (rcodesign), not notarized'
             $package = Join-Path $out "$name.zip"
-            Write-Host "[$rid] thin, sign, zip"
-            Initialize-Packager
             $report = "$name.verify.txt"
-            Invoke-Packager @{ $stage = '/stage'; $out = '/out' } @('sh', '/scripts/macos/sign-and-zip.sh', '/stage', "/out/$name.zip", "$epoch", "/out/$report") $log
+            if ($rust) {
+                # With the Mac's own tools (codesign, ditto, zip): the Rust app cannot be built anywhere else, so the
+                # bundle is finished where it was built, without Docker.
+                $facts['signature'] = 'ad-hoc (codesign), not notarized'
+                Write-Host "[$rid] sign, zip"
+                $env:SGD_TRACE = '1'
+                # A syntax check first: macOS's sh is bash 3.2, which rejects some forms newer shells accept, and a script
+                # that does not parse ends with a status the EXIT trap cannot always report.
+                Invoke-Native 'sh' @('-n', (Join-Path $PSScriptRoot 'rust/macos-sign-and-zip.sh'))
+                Invoke-Native 'sh' @((Join-Path $PSScriptRoot 'rust/macos-sign-and-zip.sh'), $stage, $package, "$epoch", (Join-Path $out $report)) $log
+                if (-not (Test-Path -LiteralPath $package)) {
+                    Write-Host "---- $log"; Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  | $_" }
+                    throw "[$rid] macos-sign-and-zip.sh ended without writing $package"
+                }
+            } else {
+                $facts['signature'] = 'ad-hoc (rcodesign), not notarized'
+                Write-Host "[$rid] thin, sign, zip"
+                Initialize-Packager
+                Invoke-Packager @{ $stage = '/stage'; $out = '/out' } @('sh', '/scripts/macos/sign-and-zip.sh', '/stage', "/out/$name.zip", "$epoch", "/out/$report") $log
+            }
             $facts['staticVerification'] = $report
         }
     }
@@ -289,6 +393,24 @@ if (-not $KeepStage -and (Test-Path (Join-Path $out '.stage'))) { Remove-Item -R
 if (-not $NoInstallers) {
     $pwsh = (Get-Process -Id $PID).Path
     foreach ($item in $built) {
+        if ($rust -and $item.Runtime -eq 'osx-arm64') {
+            Write-Host '[osx-arm64] disk image (rust/macos-dmg.sh)'
+            $dmg = Join-Path $out ("SimpleGitDesktop-$Version-osx-arm64.dmg")
+            Remove-Item -LiteralPath $dmg, "$dmg.manifest.json" -ErrorAction SilentlyContinue
+            $env:SGD_TRACE = '1'
+            Invoke-Native 'sh' @('-n', (Join-Path $PSScriptRoot 'rust/macos-dmg.sh'))
+            Invoke-Native 'sh' @((Join-Path $PSScriptRoot 'rust/macos-dmg.sh'), $item.Package, $dmg, "$epoch", 'Simple Git Desktop', "$dmg.verify.txt") (Join-Path $out 'build-osx-arm64.log')
+            if (-not (Test-Path -LiteralPath $dmg)) { throw "[osx-arm64] macos-dmg.sh ended without writing $dmg" }
+            $sidecar = [ordered]@{
+                schema = 'simplegit-package-manifest/1'; product = 'Simple Git Desktop'; edition = 'rust'; version = $Version; runtime = 'osx-arm64'
+                commit = $commit; commitDirty = $dirty; format = 'UDIF read-only, zlib-compressed (UDZO), HFS+'
+                source = [ordered]@{ file = (Split-Path $item.Package -Leaf); sha256 = $item.Sha256 }
+                verification = (Split-Path "$dmg.verify.txt" -Leaf)
+                package = [ordered]@{ file = (Split-Path $dmg -Leaf); size = (Get-Item -LiteralPath $dmg).Length; sha256 = (Get-Sha256 $dmg) }
+            }
+            [System.IO.File]::WriteAllText("$dmg.manifest.json", (($sidecar | ConvertTo-Json -Depth 5) + "`n"), [System.Text.UTF8Encoding]::new($false))
+            continue
+        }
         $installer = @{ 'win-x64' = 'windows.ps1'; 'osx-arm64' = 'macos.ps1'; 'linux-x64' = 'linux.ps1' }[$item.Runtime]
         if ($item.Runtime -eq 'win-x64' -and -not $IsWindows) { Write-Warning '[win-x64] the MSI is built on Windows only: skipped'; continue }
         Write-Host "[$($item.Runtime)] installer ($installer)"

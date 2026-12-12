@@ -1,0 +1,296 @@
+//! Per-instance state of the write side: the write locks (`GitRepository._writes`, `_writeWaiters`, `_writeHolders`
+//! and `InWriteLockAsync` from `GitRepository.cs`) and the caches of `GitRepository.Unpushed.cs` and
+//! `GitRepository.Settings.cs`.
+
+use crate::Git;
+use crate::cancel::{Cancel, Cancelled};
+use crate::model::{ConfiguredAuthor, RepositoryLocation, RepositoryStamp, UnpushedCommits};
+use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// A binary semaphore (C#: `SemaphoreSlim(1, 1)`).
+#[derive(Default)]
+struct Gate {
+    busy: Mutex<bool>,
+    free: Condvar,
+}
+
+impl Gate {
+    fn is_busy(&self) -> bool {
+        *self.busy.lock().unwrap()
+    }
+
+    /// Waits for the gate; a cancelled token ends the wait (C#: `SemaphoreSlim.WaitAsync(token)`, which also throws
+    /// for a token that is cancelled already).
+    fn acquire(self: &Arc<Self>, cancel: &Cancel) -> Result<(), Cancelled> {
+        cancel.check()?;
+        let gate = self.clone();
+        let _wake = cancel.on_cancel(move || {
+            // Taking the lock first means a waiter between its check and its wait cannot miss the wake-up.
+            drop(gate.busy.lock().unwrap());
+            gate.free.notify_all();
+        });
+        let mut busy = self.busy.lock().unwrap();
+        while *busy {
+            cancel.check()?;
+            busy = self.free.wait(busy).unwrap();
+        }
+        cancel.check()?;
+        *busy = true;
+        Ok(())
+    }
+
+    fn release(&self) {
+        *self.busy.lock().unwrap() = false;
+        self.free.notify_all();
+    }
+}
+
+/// Releases the gate and clears the holder when the write ends, however it ends.
+struct Held<'a> {
+    state: &'a State,
+    key: String,
+    gate: Arc<Gate>,
+    holder: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if self.holder {
+            self.state.holders.lock().unwrap().remove(&self.key);
+        }
+        self.gate.release();
+    }
+}
+
+/// The answer of `list_unpushed_commits` with the stamp and limit it was read for.
+type UnpushedEntry = (RepositoryStamp, usize, Arc<UnpushedCommits>);
+
+#[derive(Default)]
+pub(crate) struct State {
+    gates: Mutex<HashMap<String, Arc<Gate>>>,
+    waiters: Mutex<HashMap<String, usize>>,
+    holders: Mutex<HashMap<String, String>>,
+    pub(crate) unpushed: Mutex<HashMap<String, UnpushedEntry>>,
+    pub(crate) authors: Mutex<HashMap<String, (i64, i64, ConfiguredAuthor)>>,
+    /// The gitlinks of the last indexes read (`GitRepository.Submodules.cs`).
+    pub(crate) gitlinks: crate::submodules::GitlinkCache,
+    /// Where Git's file monitor can run (`GitRepository.SpeedUp.cs`; tests replace it), and the build features of the
+    /// selected Git once they were read.
+    pub(crate) speed_up: crate::speed_up::SpeedUpState,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("State")
+    }
+}
+
+/// Keys compare ignoring case on Windows, as the C# dictionaries do (`OperatingSystem.IsWindows()`).
+fn key_of(text: &str) -> String {
+    if cfg!(windows) { text.to_lowercase() } else { text.to_string() }
+}
+
+impl Git {
+    /// Runs `action` while holding the repository's write lock (C#: `InWriteLockAsync`). One write at a time per
+    /// repository (keyed by its common directory); writers wait in turn.
+    ///
+    /// Long-lived readers keep pack files and Git directories open; Windows cannot delete or move open files, so a
+    /// write (and the automatic maintenance it may start) never runs alongside them: the readers are released first.
+    ///
+    /// `holder` names a long write (C#: `SpeedUpWrite`) so `writes_waiting_behind` can count the writes queued
+    /// behind it.
+    ///
+    /// `cancel` ends only the wait for the lock (C#: the `token` of `InWriteLockAsync`); once the write runs, it runs
+    /// to completion (the actions that can be cancelled check the token themselves).
+    pub(crate) fn in_write_lock<T>(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        holder: Option<&str>,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.in_write_lock_with_progress(location, cancel, None, holder, action)
+    }
+
+    /// As `in_write_lock`; with `progress`, "Waiting" is reported first when another write holds the lock (C#:
+    /// `GitProgress.Waiting`).
+    pub(crate) fn in_write_lock_with_progress<T>(
+        &self,
+        location: &RepositoryLocation,
+        cancel: &Cancel,
+        progress: Option<&dyn Fn(crate::progress::Progress)>,
+        holder: Option<&str>,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let state = &self.inner.state;
+        let key = key_of(&location.common_directory.to_string_lossy());
+        let gate = state.gates.lock().unwrap().entry(key.clone()).or_default().clone();
+        if let Some(progress) = progress
+            && gate.is_busy()
+        {
+            progress(crate::progress::Progress::phase(crate::progress::Progress::WAITING, true));
+        }
+        *state.waiters.lock().unwrap().entry(key.clone()).or_insert(0) += 1;
+        let acquired = gate.acquire(cancel);
+        if let Some(count) = state.waiters.lock().unwrap().get_mut(&key) {
+            *count = count.saturating_sub(1);
+        }
+        acquired?;
+        if let Some(holder) = holder {
+            state.holders.lock().unwrap().insert(key.clone(), holder.to_string());
+        }
+        let _held = Held { state, key, gate, holder: holder.is_some() };
+        self.release_readers(location);
+        action()
+    }
+
+    /// True while a write holds the repository's write lock (for tests and diagnostics).
+    pub fn write_in_progress(&self, location: &RepositoryLocation) -> bool {
+        let key = key_of(&location.common_directory.to_string_lossy());
+        self.inner.state.gates.lock().unwrap().get(&key).is_some_and(|gate| gate.is_busy())
+    }
+
+    /// How many writes to `location` (a commit, a stage...) wait for its write lock while a write started as `holder`
+    /// (for example the speed-up) holds it; 0 when that write does not hold it. C#: `WritesWaitingBehind`.
+    pub fn writes_waiting_behind(&self, location: &RepositoryLocation, holder: &str) -> usize {
+        let key = key_of(&location.common_directory.to_string_lossy());
+        let state = &self.inner.state;
+        if state.holders.lock().unwrap().get(&key).is_some_and(|current| current == holder) {
+            state.waiters.lock().unwrap().get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// C#: `ReleaseReaders`: stops the helper processes and closes the cached handles of the repository.
+    pub(crate) fn release_readers(&self, location: &RepositoryLocation) {
+        self.close_repository(location);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn location(name: &str) -> RepositoryLocation {
+        let folder = std::env::temp_dir().join(format!("simplegit-no-such-repository-{name}"));
+        RepositoryLocation {
+            common_directory: folder.join(".git"),
+            git_directory: folder.join(".git"),
+            worktree_path: Some(folder),
+            is_bare: false,
+        }
+    }
+
+    fn git() -> Git {
+        // Never started: the write lock starts no process.
+        Git::with_executable(PathBuf::from("git"))
+    }
+
+    #[test]
+    fn writes_to_one_repository_run_one_at_a_time_in_turn() {
+        let git = git();
+        let place = location("serial");
+        let (started, first_started) = mpsc::channel();
+        let (release, first_release) = mpsc::channel::<()>();
+        let first_release = Mutex::new(first_release);
+        let order = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                git.in_write_lock(&place, &Cancel::new(), Some("holder"), || {
+                    started.send(()).unwrap();
+                    first_release.lock().unwrap().recv().unwrap();
+                    order.lock().unwrap().push("first");
+                    Ok(())
+                })
+                .unwrap();
+            });
+            first_started.recv().unwrap();
+            assert!(git.write_in_progress(&place));
+            let second = scope.spawn(|| {
+                git.in_write_lock(&place, &Cancel::new(), None, || {
+                    order.lock().unwrap().push("second");
+                    Ok(())
+                })
+                .unwrap();
+            });
+            // The second write is counted as waiting only behind the write that holds the lock under that name.
+            let started = std::time::Instant::now();
+            while git.writes_waiting_behind(&place, "holder") != 1 {
+                assert!(started.elapsed() < Duration::from_secs(10), "the second write never queued");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(git.writes_waiting_behind(&place, "someone else"), 0);
+            assert!(order.lock().unwrap().is_empty());
+            release.send(()).unwrap();
+            second.join().unwrap();
+        });
+        assert_eq!(*order.lock().unwrap(), ["first", "second"]);
+        assert!(!git.write_in_progress(&place));
+        assert_eq!(git.writes_waiting_behind(&place, "holder"), 0);
+    }
+
+    #[test]
+    fn another_repository_is_not_held_up_and_a_failed_write_releases_the_lock() {
+        let git = git();
+        let (one, two) = (location("one"), location("two"));
+        let failed: Result<()> = git.in_write_lock(&one, &Cancel::new(), Some("holder"), || {
+            // A different repository's write runs inside this one.
+            git.in_write_lock(&two, &Cancel::new(), None, || Ok(()))?;
+            Err(anyhow::anyhow!("failed"))
+        });
+        assert!(failed.is_err());
+        assert!(!git.write_in_progress(&one));
+        assert_eq!(git.in_write_lock(&one, &Cancel::new(), None, || Ok(7)).unwrap(), 7);
+    }
+
+    #[test]
+    fn cancelling_ends_the_wait_for_the_write_lock_and_leaves_the_holder_alone() {
+        let git = git();
+        let place = location("cancelled-wait");
+        let (started, first_started) = mpsc::channel();
+        let (release, first_release) = mpsc::channel::<()>();
+        let first_release = Mutex::new(first_release);
+        let waiting = Cancel::new();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                git.in_write_lock(&place, &Cancel::new(), Some("holder"), || {
+                    started.send(()).unwrap();
+                    first_release.lock().unwrap().recv().unwrap();
+                    Ok(())
+                })
+            });
+            first_started.recv().unwrap();
+            let waiter = scope.spawn(|| {
+                git.in_write_lock(&place, &waiting, None, || {
+                    ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            });
+            let began = std::time::Instant::now();
+            while git.writes_waiting_behind(&place, "holder") != 1 {
+                assert!(began.elapsed() < Duration::from_secs(10), "the second write never queued");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            waiting.cancel();
+            let error = waiter.join().unwrap().unwrap_err();
+            assert!(crate::is_cancelled(&error), "{error}");
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+            // The cancelled write is no longer counted, and the holder still holds the lock.
+            assert_eq!(git.writes_waiting_behind(&place, "holder"), 0);
+            assert!(git.write_in_progress(&place));
+            release.send(()).unwrap();
+            holder.join().unwrap().unwrap();
+        });
+        assert!(!git.write_in_progress(&place));
+        // The lock still works afterwards, and a token that is cancelled already never starts the write.
+        assert_eq!(git.in_write_lock(&place, &Cancel::new(), None, || Ok(3)).unwrap(), 3);
+        assert!(git.in_write_lock(&place, &waiting, None, || Ok(4)).is_err());
+    }
+}

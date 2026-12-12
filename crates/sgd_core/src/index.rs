@@ -1,0 +1,217 @@
+//! Git's index file, read-only (port of `GitIndexFile.cs` and `IndexCache.cs`): versions 2, 3 and 4, SHA-1.
+//! It never writes and never takes the index lock.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+/// One index entry as stored in `.git/index` (only the fields the read paths need).
+pub(crate) struct IndexEntry {
+    pub path: String,
+    pub mode: u32,
+    pub id: [u8; 20],
+    pub stage: u8,
+    pub assume_valid: bool,
+    pub skip_worktree: bool,
+    pub intent_to_add: bool,
+}
+
+impl IndexEntry {
+    pub fn is_regular_file(&self) -> bool {
+        self.mode == 0o100644 || self.mode == 0o100755
+    }
+}
+
+pub(crate) struct IndexFile {
+    pub version: u32,
+    /// Sorted by path bytes, then stage.
+    pub entries: Vec<IndexEntry>,
+    /// Four-letter signatures of the extensions after the entries (TREE, link, sdir, UNTR ...).
+    pub extensions: Vec<String>,
+}
+
+impl IndexFile {
+    /// Binary search for the stage-0 entry of `path` (entries are sorted by path bytes, then stage).
+    pub fn find(&self, path: &str) -> Option<&IndexEntry> {
+        let target = path.as_bytes();
+        let (mut low, mut high) = (0i64, self.entries.len() as i64 - 1);
+        while low <= high {
+            let mut middle = (low + high) >> 1;
+            match self.entries[middle as usize].path.as_bytes().cmp(target) {
+                std::cmp::Ordering::Equal => {
+                    // Entries for one path are ordered by stage; walk back to stage 0 if present.
+                    while middle > 0 && self.entries[middle as usize - 1].path == path {
+                        middle -= 1;
+                    }
+                    let entry = &self.entries[middle as usize];
+                    return if entry.stage == 0 { Some(entry) } else { None };
+                }
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle - 1,
+            }
+        }
+        None
+    }
+
+    pub fn has_extension(&self, signature: &str) -> bool {
+        self.extensions.iter().any(|e| e == signature)
+    }
+}
+
+/// Version and entry count from the 12-byte header of `.git/index` (C#: `GitIndexFile.ReadHeader`).
+pub(crate) fn read_index_header(path: &Path) -> Option<(u32, usize)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
+    let count = u32::from_be_bytes(header[8..12].try_into().unwrap());
+    ((2..=4).contains(&version) && count <= i32::MAX as u32).then_some((version, count as usize))
+}
+
+pub(crate) fn index_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+/// Git's "offset" varint (varint.c): big-endian groups of seven bits with an implicit +1 per continuation.
+fn read_offset_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = (*data.get(*offset)? & 0x7F) as u64;
+    loop {
+        let byte = *data.get(*offset)?;
+        *offset += 1;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        if value > i32::MAX as u64 {
+            return None;
+        }
+        value = ((value + 1) << 7) | (*data.get(*offset)? & 0x7F) as u64;
+    }
+}
+
+/// Reads every entry. None for unknown formats or a torn read (C#: `GitIndexFile.Read`).
+pub(crate) fn read_index(path: &Path) -> Option<IndexFile> {
+    let before = std::fs::metadata(path).ok()?;
+    let data = std::fs::read(path).ok()?;
+    let after = std::fs::metadata(path).ok()?;
+    if before.len() != data.len() as u64
+        || after.len() != before.len()
+        || after.modified().ok()? != before.modified().ok()?
+    {
+        return None;
+    }
+    parse(&data)
+}
+
+fn parse(data: &[u8]) -> Option<IndexFile> {
+    const ID: usize = 20;
+    if data.len() < 12 + ID || &data[..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes(data[4..8].try_into().ok()?);
+    let count = u32::from_be_bytes(data[8..12].try_into().ok()?) as usize;
+    if !(2..=4).contains(&version) {
+        return None;
+    }
+    let end = data.len() - ID;
+    let mut entries = Vec::with_capacity(count.min(1 << 22));
+    let mut offset = 12usize;
+    let mut previous: Vec<u8> = Vec::new();
+    for _ in 0..count {
+        let start = offset;
+        if offset + 40 + ID + 2 > end {
+            return None;
+        }
+        let mode = u32::from_be_bytes(data[offset + 24..offset + 28].try_into().ok()?);
+        let mut id = [0u8; ID];
+        id.copy_from_slice(&data[offset + 40..offset + 40 + ID]);
+        offset += 40 + ID;
+        let flags = u16::from_be_bytes(data[offset..offset + 2].try_into().ok()?);
+        offset += 2;
+        let mut extended = 0u16;
+        if flags & 0x4000 != 0 {
+            if version < 3 {
+                return None;
+            }
+            extended = u16::from_be_bytes(data.get(offset..offset + 2)?.try_into().ok()?);
+            offset += 2;
+        }
+        let name: String;
+        if version == 4 {
+            // Prefix compression: varint N = bytes to drop from the previous path, then a NUL-terminated suffix.
+            let strip = read_offset_varint(data, &mut offset)? as usize;
+            if strip > previous.len() {
+                return None;
+            }
+            let terminator = data[offset..end].iter().position(|b| *b == 0)?;
+            let mut bytes = previous[..previous.len() - strip].to_vec();
+            bytes.extend_from_slice(&data[offset..offset + terminator]);
+            offset += terminator + 1;
+            name = String::from_utf8(bytes.clone()).ok()?;
+            previous = bytes;
+        } else {
+            let terminator = data[offset..end].iter().position(|b| *b == 0)?;
+            name = std::str::from_utf8(&data[offset..offset + terminator]).ok()?.to_string();
+            // Entries are padded with 1..8 NULs to a multiple of eight bytes.
+            offset = start + ((offset - start + terminator + 8) & !7);
+            if offset > end {
+                return None;
+            }
+        }
+        entries.push(IndexEntry {
+            path: name,
+            mode,
+            id,
+            stage: ((flags >> 12) & 3) as u8,
+            assume_valid: flags & 0x8000 != 0,
+            skip_worktree: extended & 0x4000 != 0,
+            intent_to_add: extended & 0x2000 != 0,
+        });
+    }
+    let mut extensions = Vec::new();
+    while offset + 8 <= end {
+        let signature = String::from_utf8_lossy(&data[offset..offset + 4]).into_owned();
+        let size = u32::from_be_bytes(data[offset + 4..offset + 8].try_into().ok()?) as usize;
+        extensions.push(signature);
+        if size > end - offset - 8 {
+            return None;
+        }
+        offset += 8 + size;
+    }
+    (offset == end).then_some(IndexFile { version, entries, extensions })
+}
+
+type Stamp = (u64, SystemTime);
+
+/// Parsed indexes by path, reused while the file's length and write time are unchanged (C#: `IndexCache`).
+#[derive(Default)]
+pub(crate) struct IndexCache {
+    entries: Mutex<HashMap<PathBuf, (Stamp, Arc<IndexFile>)>>,
+}
+
+impl IndexCache {
+    pub fn read(&self, path: &Path) -> Option<Arc<IndexFile>> {
+        let stamp = index_stamp(path)?;
+        if let Some((cached, index)) = self.entries.lock().unwrap().get(path)
+            && *cached == stamp
+        {
+            return Some(index.clone());
+        }
+        let index = Arc::new(read_index(path)?);
+        // The stamp must not have moved while parsing (read_index checks the file too).
+        if index_stamp(path)? != stamp {
+            return None;
+        }
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() >= 4 {
+            entries.clear();
+        }
+        entries.insert(path.to_path_buf(), (stamp, index.clone()));
+        Some(index)
+    }
+}

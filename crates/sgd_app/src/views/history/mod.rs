@@ -1,0 +1,408 @@
+//! The History tab: the branch row, the search box, the commit list with its selection bar and pager, the shown
+//! commit's header, the file filter and the commit's files. Port of `Views/HistoryView.axaml(.cs)`. Owner: agent D.
+//!
+//! | C# | Rust |
+//! | --- | --- |
+//! | `HistoryView.axaml` (layout, the pager) | `mod.rs` |
+//! | `BranchRow`, `BranchPicker`, `OtherBranchNote` | `branch_row.rs` |
+//! | `SearchBox`, Clear search, `MarksLegend` | `search.rs` |
+//! | the `Commits` item template, the selection logic, the context menu | `commit_list.rs` |
+//! | `SquashBar` | `selection_bar.rs` |
+//! | the commit header, `ParentPicker`, `FileFilterBox`, `CommitFiles` and its context menu | `files.rs` |
+//! | `EmptyState` over the lists | `state.rs` |
+//!
+//! An entity embedded as a cached area (`views::area`): it reads the `HistoryWorkflow` and owns the two text boxes
+//! (search and file filter), the two pickers, the two context menus and the lists' scroll positions. The window
+//! forwards Up and Down to `move_selection`, Primary+F to `focus_search` and the bench's scrolls to
+//! `scroll_into_view`. Like `HistoryView.axaml.cs`, it keeps the list and the workflow in step: the workflow owns the
+//! selection, a click or a key changes it through `set_selection`, and a selection the workflow makes by itself (a
+//! restore, a cherry-pick's result) is scrolled into view.
+
+mod branch_row;
+mod commit_list;
+mod files;
+mod search;
+mod selection_bar;
+mod state;
+#[cfg(any(test, feature = "selfcheck"))]
+pub(crate) mod tests;
+
+use std::sync::Arc;
+
+use gpui::{
+    Context, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement, Render, Styled, Subscription,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+};
+use sgd_workspace::commands::history_commands;
+use sgd_workspace::workflow::{CommitItem, FileItem, HistoryWorkflow};
+
+use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
+use crate::controls::{CommandMenu, Dropdown, DropdownEvent};
+use crate::kit::{self, hline, ic, tip};
+use crate::palette::Palette;
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::views::probe::probe_scope;
+use crate::views::rows::grow;
+use crate::views::{SelectionShown, redraw_on};
+
+/// C#: `MaxLength="240"` of the search box.
+const SEARCH_MAX_LENGTH: usize = 240;
+
+/// Which History list a row index belongs to (the bounds ids `commit:<i>` and `file:<i>`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HistoryList {
+    Commits,
+    Files,
+}
+
+pub struct HistoryTab {
+    history: Entity<HistoryWorkflow>,
+    search: Entity<TextInput>,
+    file_filter: Entity<TextInput>,
+    branch_picker: Entity<Dropdown>,
+    parent_picker: Entity<Dropdown>,
+    commit_menu: Entity<CommandMenu>,
+    file_menu: Entity<CommandMenu>,
+    commits_scroll: UniformListScrollHandle,
+    files_scroll: UniformListScrollHandle,
+    selection_shown: SelectionShown,
+    /// The window's focus handle of the lists (the sidebar column's): a right press hands it focus before its menu
+    /// opens, so the menu returns there (docs/RUST.md, "Focus and keys").
+    focus: FocusHandle,
+    /// The row a Shift-click extends from (the last plain or Ctrl-click).
+    anchor: Option<usize>,
+    /// The user changed the selection in the list: it is on screen already, so it is not scrolled to.
+    suppress_scroll: bool,
+    /// What the last change of the workflow showed, to tell a new selection or a new file list from other changes.
+    last_shown: Option<Arc<CommitItem>>,
+    last_files: Arc<Vec<Arc<FileItem>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl HistoryTab {
+    pub fn new(
+        history: Entity<HistoryWorkflow>,
+        selection_shown: SelectionShown,
+        focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| TextInput::new("Search commits by ID or message", cx).label("Search commits"));
+        let file_filter = cx.new(|cx| TextInput::new("Filter changed files", cx).label("Filter changed files"));
+        let branch_picker = cx.new(|cx| Dropdown::new("branch-picker-box", "History of", cx));
+        let parent_picker = cx.new(|cx| Dropdown::new("parent-picker-box", "Compare with parent", cx));
+        let commit_menu = cx.new(|cx| CommandMenu::new("Commit actions", cx));
+        let file_menu = cx.new(|cx| CommandMenu::new("File actions", cx));
+        let (commits_state, files_state, last_shown, last_files) = {
+            let history = history.read(cx);
+            (
+                history.commits_state().clone(),
+                history.files_state().clone(),
+                history.selected_commit().cloned(),
+                history.files().clone(),
+            )
+        };
+        let mut subscriptions = vec![
+            redraw_on(&history, cx),
+            redraw_on(&commits_state, cx),
+            redraw_on(&files_state, cx),
+            cx.subscribe(&search, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    if text.chars().count() > SEARCH_MAX_LENGTH {
+                        let kept: String = text.chars().take(SEARCH_MAX_LENGTH).collect();
+                        input.update(cx, |input, cx| input.set_text(&kept, cx));
+                        this.history.update(cx, |history, cx| history.set_search_text(&kept, cx));
+                        return;
+                    }
+                    this.history.update(cx, |history, cx| history.set_search_text(&text, cx));
+                }
+                TextInputEvent::Confirm => {
+                    let text = input.read(cx).text().to_string();
+                    this.history.update(cx, |history, cx| {
+                        history.set_search_text(&text, cx);
+                        history.search(cx);
+                    });
+                }
+                TextInputEvent::Cancel => {
+                    // Esc clears while there is text or a search (the box's own Esc has nothing else to do).
+                    input.update(cx, |input, cx| input.set_text("", cx));
+                    this.history.update(cx, |history, cx| history.clear_search(cx));
+                }
+            }),
+            cx.subscribe(&file_filter, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    this.history.update(cx, |history, cx| history.set_file_filter(&text, cx));
+                }
+                TextInputEvent::Cancel => input.update(cx, |input, cx| input.set_text("", cx)),
+                TextInputEvent::Confirm => {}
+            }),
+            cx.subscribe(&branch_picker, |this, _, event: &DropdownEvent, cx| {
+                let DropdownEvent::Selected(key) = event;
+                let branch = this
+                    .history
+                    .read(cx)
+                    .branches()
+                    .iter()
+                    .find(|branch| &branch_row::branch_key(branch) == key)
+                    .cloned();
+                if let Some(branch) = branch {
+                    this.history.update(cx, |history, cx| history.select_branch(&branch, cx));
+                }
+            }),
+            cx.subscribe(&parent_picker, |this, _, event: &DropdownEvent, cx| {
+                let DropdownEvent::Selected(key) = event;
+                let choice = this
+                    .history
+                    .read(cx)
+                    .parent_choices()
+                    .iter()
+                    .find(|choice| choice.id.as_str() == key.as_ref())
+                    .cloned();
+                if choice.is_some() {
+                    this.history.update(cx, |history, cx| history.set_selected_parent(choice, cx));
+                }
+            }),
+            // The search box follows the workflow when it clears the search itself (Esc, Clear search, a new
+            // checkout); a selection the workflow makes by itself is scrolled to; another commit's or parent's
+            // files start at the top (C#: `OnWorkflowChanged`).
+            cx.observe(&history, |this, history, cx| {
+                if history.read(cx).search_text().is_empty() && !this.search.read(cx).is_empty() {
+                    this.search.update(cx, |input, cx| input.set_text("", cx));
+                }
+                this.follow_workflow(cx);
+            }),
+        ];
+        if let Some(registry) = crate::views::command::registry(cx) {
+            subscriptions.push(redraw_on(&registry, cx));
+        }
+        HistoryTab {
+            history,
+            search,
+            file_filter,
+            branch_picker,
+            parent_picker,
+            commit_menu,
+            file_menu,
+            commits_scroll: UniformListScrollHandle::new(),
+            files_scroll: UniformListScrollHandle::new(),
+            selection_shown,
+            focus,
+            anchor: None,
+            suppress_scroll: false,
+            last_shown,
+            last_files,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// The layout the window gives the cached area.
+    pub fn area_style() -> gpui::StyleRefinement {
+        gpui::StyleRefinement::default().flex_1().min_h(px(0.)).w_full()
+    }
+
+    /// Primary+F: the search box takes the keyboard.
+    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    /// The search box has the keyboard (Down there moves into the results, C#: `OnSearchKeyDown`).
+    pub fn search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.search.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Whether the list has commits to move into.
+    pub fn has_commits(&self, cx: &gpui::App) -> bool {
+        !self.history.read(cx).commits().is_empty()
+    }
+
+    /// The workflow changed: scroll to a selection it made, and start a new file list at the top.
+    fn follow_workflow(&mut self, cx: &mut Context<Self>) {
+        let user = std::mem::take(&mut self.suppress_scroll);
+        let history = self.history.read(cx);
+        let shown = history.selected_commit().cloned();
+        let same = match (&shown, &self.last_shown) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let files = history.files().clone();
+        let new_files = !Arc::ptr_eq(&files, &self.last_files);
+        let index = shown
+            .as_ref()
+            .filter(|_| !same && !user)
+            .and_then(|shown| history.commits().iter().position(|item| Arc::ptr_eq(item, shown)));
+        self.last_shown = shown;
+        self.last_files = files;
+        if let Some(index) = index {
+            self.commits_scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        }
+        if new_files {
+            self.files_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        }
+    }
+
+    /// Up and down: the next or previous commit.
+    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let history = self.history.read(cx);
+        let commits = history.commits().clone();
+        if commits.is_empty() {
+            return;
+        }
+        let current =
+            history.selected_commit().and_then(|selected| commits.iter().position(|item| Arc::ptr_eq(item, selected)));
+        let next = match current {
+            Some(i) => (i as isize + delta).clamp(0, commits.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.click_commit(next, gpui::Modifiers::none(), cx);
+        self.commits_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Shift+Up and Shift+Down: the selection grows (or shrinks) by a commit from its anchor.
+    pub fn extend_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let history = self.history.read(cx);
+        let commits = history.commits().clone();
+        let Some(shown) =
+            history.selected_commit().and_then(|selected| commits.iter().position(|item| Arc::ptr_eq(item, selected)))
+        else {
+            return;
+        };
+        let next = (shown as isize + delta).clamp(0, commits.len() as isize - 1) as usize;
+        self.click_commit(next, gpui::Modifiers::shift(), cx);
+        self.commits_scroll.scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Scrolls a list so its row `index` is drawn (C#: `ListBox.ScrollIntoView`).
+    pub fn scroll_into_view(&mut self, list: HistoryList, index: usize, cx: &mut Context<Self>) {
+        let handle = match list {
+            HistoryList::Commits => &self.commits_scroll,
+            HistoryList::Files => &self.files_scroll,
+        };
+        handle.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        cx.notify();
+    }
+}
+
+impl Render for HistoryTab {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        // What updates a child entity first (the pickers, the filter), then what only reads.
+        let branch_row = self.branch_row(&palette, window, cx);
+        let header = self.commit_header(&palette, window, cx);
+        let history_entity = self.history.clone();
+        let history = history_entity.read(cx);
+        let count = history.commits().len();
+        let files_count = history.visible_files().len();
+        let summary = history.summary().clone();
+        let summary_tooltip = history.summary_tooltip().clone();
+        let commits_state = state::state_overlay("commits-state", history.commits_state(), &palette, cx);
+        let files_state = state::state_overlay("files-state", history.files_state(), &palette, cx);
+
+        let search = search::search_box(&self.search, history, &palette, window, cx);
+        let legend = search::marks_legend(history, &palette);
+        let selection_bar = self.selection_bar(history, &palette, cx);
+
+        let commit_list = uniform_list(
+            "commits",
+            count,
+            cx.processor(|this: &mut HistoryTab, range: std::ops::Range<usize>, _window, cx| {
+                let palette = *Palette::get(cx);
+                range.filter_map(|index| this.render_commit_row(index, &palette, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.commits_scroll)
+        .size_full();
+        let files_list = uniform_list(
+            "commit-files",
+            files_count,
+            cx.processor(|this: &mut HistoryTab, range: std::ops::Range<usize>, _window, cx| {
+                let palette = *Palette::get(cx);
+                let history = this.history.read(cx);
+                let files = history.visible_files().clone();
+                let shown = history.selected_file().cloned();
+                let tooltips = !this.file_menu.read(cx).is_open();
+                range
+                    .filter_map(|index| {
+                        let row = files.get(index)?;
+                        let selected = shown.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, row));
+                        Some(files::commit_file_row(index, files.len(), row, selected, tooltips, &palette, cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.files_scroll)
+        .size_full();
+
+        let commits_bar = kit::scrollbar(&self.commits_scroll, &palette);
+        let files_bar = kit::scrollbar(&self.files_scroll, &palette);
+        let content = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(branch_row)
+            .child(search)
+            .children(legend)
+            .child(
+                grow(div().relative().min_h(px(132.)).overflow_hidden(), 3.)
+                    .id("commits-panel")
+                    .a11y(A11y::list("Commits", count))
+                    .child(commit_list)
+                    .children(commits_bar)
+                    .children(commits_state),
+            )
+            .children(selection_bar)
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(28.))
+                    .ml(px(12.))
+                    .mr(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("history-summary")
+                            .a11y(A11y::status(summary.clone(), LiveSetting::Polite))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .tooltip(tip(summary_tooltip))
+                            .child(summary),
+                    )
+                    .child(commit_list::pager_button(
+                        "newer",
+                        ic::CHEVRON_LEFT,
+                        history_commands::NEWER_COMMITS,
+                        &palette,
+                        cx,
+                    ))
+                    .child(commit_list::pager_button(
+                        "older",
+                        ic::CHEVRON_RIGHT,
+                        history_commands::OLDER_COMMITS,
+                        &palette,
+                        cx,
+                    )),
+            )
+            .child(hline(palette.line))
+            .child(header)
+            .child(
+                grow(div().relative().min_h(px(78.)).overflow_hidden(), 2.)
+                    .id("files-panel")
+                    .a11y(A11y::list("Changed files", files_count))
+                    .child(files_list)
+                    .children(files_bar)
+                    .children(files_state),
+            )
+            .child(self.commit_menu.clone())
+            .child(self.file_menu.clone());
+        probe_scope(cx.entity_id(), content)
+    }
+}

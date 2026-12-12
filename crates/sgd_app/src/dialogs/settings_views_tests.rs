@@ -1,0 +1,261 @@
+//! The settings dialogs' views over a real shell with throwaway settings and fake platform parts: they open in the
+//! frame of their command, take the keyboard, and edit the model the way the C# views do.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use sgd_workspace::commands::{CommandRegistry, settings_commands};
+use sgd_workspace::dialogs::{AnyDialog, DialogModel as _, DialogService};
+use sgd_workspace::platform::fake_probe::FakeProbe;
+use sgd_workspace::platform::{GitDiscovery, OsFamily, OsInfo, ThemePreference, ToolDiscovery};
+use sgd_workspace::settings::{
+    IdentitiesDialog, IdentityFormDialog, ReleaseVersion, SettingsDialog, SettingsLocation, SettingsStore,
+};
+use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
+use sgd_workspace::threading::ManualClock;
+
+use super::host::DialogHost;
+use crate::palette::Palette;
+
+struct NoGit;
+
+impl GitDiscovery for NoGit {
+    fn find_git(&self) -> Option<String> {
+        None
+    }
+    fn candidates(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct Fixture {
+    shell: Entity<ShellViewModel>,
+    host: Entity<DialogHost>,
+    cx: &'static mut VisualTestContext,
+    folder: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// `profiles`: how many identity profiles the saved settings start with.
+fn fixture(cx: &mut TestAppContext, profiles: usize) -> Fixture {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let folder = std::env::temp_dir().join(format!(
+        "simplegit-dialog-views-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&folder).unwrap();
+    let profiles: Vec<String> = (0..profiles)
+        .map(|index| format!(r#"{{"Name":"Person {index}","Email":"person{index}@example.com"}}"#))
+        .collect();
+    std::fs::write(
+        folder.join("settings.json"),
+        format!(r#"{{"AuthorProfiles":[{}],"CheckForUpdates":false}}"#, profiles.join(",")),
+    )
+    .unwrap();
+    let mut settings = SettingsStore::new(SettingsLocation::new(folder.join("settings.json")));
+    settings.load();
+    cx.update(|cx| {
+        cx.set_global(Palette::light());
+        crate::text_input::bind_keys(cx);
+        crate::controls::bind_keys(cx);
+        crate::dialogs::bind_keys(cx);
+    });
+    let shell = cx.update(|cx| {
+        let services = crate::platform::create_platform_services(ThemePreference::System, Some(Arc::new(NoGit)), cx);
+        cx.new(|cx| {
+            let mut shell = ShellViewModel::new(
+                ShellOptions {
+                    discovery: services.git.clone(),
+                    watcher: None,
+                    settings,
+                    comparisons: None,
+                    os: OsInfo::current(),
+                    clock: ManualClock::new(),
+                },
+                cx,
+            );
+            shell.attach_settings(
+                SettingsOptions {
+                    platform: services,
+                    discovery: Arc::new(ToolDiscovery::new(Arc::new(FakeProbe::new(OsFamily::Windows)))),
+                    running: ReleaseVersion::parse("0.34.3"),
+                    packaged: false,
+                },
+                cx,
+            );
+            shell
+        })
+    });
+    let service = shell.read_with(cx, |shell, _| shell.dialogs().clone());
+    let commands = shell.read_with(cx, |shell, _| shell.commands().clone());
+    cx.update(|cx| cx.set_global(super::DialogCommands(commands)));
+    let (host, visual) = cx.add_window_view(move |window, cx| DialogHost::new(service, window, cx));
+    let visual: &'static mut VisualTestContext = Box::leak(Box::new(visual.clone()));
+    Fixture { shell, host, cx: visual, folder }
+}
+
+fn run(f: &mut Fixture, id: &str) -> bool {
+    let commands = f.shell.read_with(f.cx, |shell, _| shell.commands().clone());
+    f.cx.update(|window, cx| CommandRegistry::execute(&commands, id, window, cx))
+}
+
+fn current<D: sgd_workspace::dialogs::DialogModel>(f: &mut Fixture) -> Option<Entity<D>> {
+    let service: Entity<DialogService> = f.shell.read_with(f.cx, |shell, _| shell.dialogs().clone());
+    service.read_with(f.cx, |service, _| service.current().and_then(AnyDialog::downcast::<D>))
+}
+
+fn is_closed<D: sgd_workspace::dialogs::DialogModel>(f: &mut Fixture, dialog: &Entity<D>) -> bool {
+    dialog.read_with(f.cx, |dialog, _| dialog.dialog().is_closed())
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn settings_is_in_the_window_in_the_frame_of_its_command_and_typing_edits_the_git_path(cx: &mut TestAppContext) {
+    let mut f = fixture(cx, 0);
+    assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
+    // No frame and no executor turn in between: the host has the dialog and its body.
+    f.host.read_with(f.cx, |host, _| {
+        assert!(host.shown().is_some());
+        assert_eq!(host.bodies.len(), 1);
+    });
+    f.cx.run_until_parked();
+    let dialog = current::<SettingsDialog>(&mut f).expect("the settings dialog is shown");
+    // Focus starts in the Git executable box.
+    f.cx.simulate_input(r"C:\Tools\git.exe");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.git_path().to_string()), r"C:\Tools\git.exe");
+    // Esc cancels; the typed path is not kept.
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(is_closed(&mut f, &dialog));
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_about_group_carries_the_licence_and_the_theme_follows_the_keyboard(cx: &mut TestAppContext) {
+    let mut f = fixture(cx, 0);
+    assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
+    f.cx.run_until_parked();
+    let dialog = current::<SettingsDialog>(&mut f).unwrap();
+    let notices = dialog.read_with(f.cx, |dialog, _| dialog.licence_text());
+    assert!(notices.starts_with("Copyright \u{a9} 2026 "));
+    assert!(notices.contains("GNU General Public License, version 3 or later"));
+    assert!(notices.contains("no warranty"));
+    // From the Git box: Browse, Editor box, Browse, identity, Edit identities, then the three theme segments.
+    for _ in 0..6 {
+        f.cx.simulate_keystrokes("tab");
+    }
+    f.cx.simulate_keystrokes("space");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.theme()), ThemePreference::System);
+    f.cx.simulate_keystrokes("tab space");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.theme()), ThemePreference::Light);
+    f.cx.simulate_keystrokes("tab space");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.theme()), ThemePreference::Dark);
+    // Esc cancels (the model restores the theme service itself; the dialog keeps what was chosen).
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(is_closed(&mut f, &dialog));
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.theme()), ThemePreference::Dark);
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_identities_list_moves_with_the_arrows_and_enter_edits_the_selected_profile(cx: &mut TestAppContext) {
+    let mut f = fixture(cx, 3);
+    assert!(run(&mut f, settings_commands::EDIT_IDENTITIES));
+    f.cx.run_until_parked();
+    let dialog = current::<IdentitiesDialog>(&mut f).expect("the identities dialog is shown");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor.selected()), Some(0));
+    // The list has the focus when the dialog opens.
+    f.cx.simulate_keystrokes("down down");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor.selected()), Some(2));
+    f.cx.simulate_keystrokes("down");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor.selected()), Some(2));
+    f.cx.simulate_keystrokes("up");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor.selected()), Some(1));
+    // Enter edits the selected profile: the form opens over the manager, filled with it.
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    let form = current::<IdentityFormDialog>(&mut f).expect("the edit form is shown over the list");
+    assert_eq!(form.read_with(f.cx, |form, _| form.dialog().title.to_string()), "Edit identity");
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(current::<IdentitiesDialog>(&mut f).is_some());
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_profile_is_removed_after_its_confirmation(cx: &mut TestAppContext) {
+    let mut f = fixture(cx, 2);
+    assert!(run(&mut f, settings_commands::EDIT_IDENTITIES));
+    f.cx.run_until_parked();
+    let dialog = current::<IdentitiesDialog>(&mut f).unwrap();
+    f.cx.simulate_keystrokes("delete");
+    f.cx.run_until_parked();
+    // The confirmation opens on Cancel (it is destructive): Enter keeps the profile.
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor.entries().len()), 2);
+    f.cx.simulate_keystrokes("delete");
+    f.cx.run_until_parked();
+    f.cx.simulate_keystrokes("tab enter");
+    f.cx.run_until_parked();
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor.entries().len()), 1);
+}
+
+// -------------------------------------------------------------------------------------------------------------------
+// What a screen reader gets (C#'s names: `SettingsDialogView.axaml`, `IdentitiesDialogView.axaml`).
+
+#[sgd_selfcheck_macros::view_test]
+fn a_screen_reader_hears_the_settings_names_of_the_csharp_app(cx: &mut TestAppContext) {
+    use gpui::Role;
+
+    use crate::controls::a11y::testing::A11yTree;
+
+    let mut f = fixture(cx, 0);
+    assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
+    f.cx.run_until_parked();
+    let tree = A11yTree::of(f.cx);
+    tree.expect(Role::Dialog, "Settings");
+    // The Git box is an editable combo box; its text field has the focus and the same name.
+    tree.expect(Role::ComboBox, "Git executable");
+    let focused = tree.focused().unwrap();
+    assert!(focused.is(Role::TextInput) && focused.name() == "Git executable", "{}", tree.outline());
+    tree.expect(Role::Button, "Choose the Git executable");
+    tree.expect(Role::ComboBox, "Default commit identity");
+    tree.expect(Role::RadioGroup, "Theme");
+    let system = tree.expect(Role::RadioButton, "System theme");
+    assert_eq!(system.toggled.as_deref(), Some("True"));
+    assert_eq!(tree.expect(Role::RadioButton, "Dark theme").toggled.as_deref(), Some("False"));
+    tree.expect(Role::Heading, "About");
+    // A command's button: its label, and its description as the help text (C#: `CommandBinder`).
+    let copy = tree.expect(Role::Button, "Copy diagnostics");
+    assert!(copy.description.as_deref().is_some_and(|text| text.starts_with("Copy the app")), "{copy:?}");
+    assert!(tree.unnamed_controls().is_empty(), "unnamed controls in\n{}", tree.outline());
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn the_identities_list_announces_the_selected_profile_with_its_place(cx: &mut TestAppContext) {
+    use gpui::Role;
+
+    use crate::controls::a11y::testing::A11yTree;
+
+    let mut f = fixture(cx, 3);
+    assert!(run(&mut f, settings_commands::EDIT_IDENTITIES));
+    f.cx.run_until_parked();
+    let tree = A11yTree::of(f.cx);
+    let list = tree.expect(Role::ListBox, "Commit identity profiles");
+    assert_eq!(list.size, Some(3));
+    // Focus is on the list; the selected row is reported as the focused node (GPUI's active descendant).
+    let focused = tree.focused().unwrap();
+    assert!(focused.is(Role::ListBoxOption), "{}", tree.outline());
+    assert_eq!(focused.name(), "Person 0, person0@example.com");
+    assert_eq!((focused.position, focused.size, focused.selected), (Some(0), Some(3), Some(true)));
+    f.cx.simulate_keystrokes("down");
+    let tree = A11yTree::of(f.cx);
+    let focused = tree.focused().unwrap();
+    assert_eq!(focused.name(), "Person 1, person1@example.com");
+    assert_eq!(focused.position, Some(1));
+}

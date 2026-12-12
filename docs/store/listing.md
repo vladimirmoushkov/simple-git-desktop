@@ -32,7 +32,7 @@ Simple Git Desktop works with the Git you install. It requires Git for Windows 2
 https://git-scm.com/downloads/win. Without it, the app says so on its first screen and links to the download.
 
 The app collects no data and has no account or server: it reaches the network only through the Git commands you run.
-It is open source under the Apache License 2.0.
+It is open source under the GNU General Public License, version 3 or later.
 
 ## What's new in this version (0.34.3)
 
@@ -81,7 +81,7 @@ Seven terms (Partner Center allows up to seven):
 
 ## Copyright and trademark info
 
-Copyright 2026 Vladimir Moushkov. Licensed under the Apache License 2.0. Git and the Git logo are trademarks of
+Copyright 2026 Vladimir Moushkov. Licensed under the GNU General Public License, version 3 or later. Git and the Git logo are trademarks of
 Software Freedom Conservancy; Simple Git Desktop is not affiliated with the Git project.
 
 ## URLs
@@ -131,7 +131,7 @@ caption.
 > The app runs as the signed-in user without elevation. It installs no services, drivers or startup tasks and does
 > not change system settings. It collects no data and has no account or server; the Store edition makes no network
 > requests of its own, and all network traffic is Git talking to the remotes the user configured. The source code is
-> public under the Apache License 2.0: https://github.com/vladimirmoushkov/simple-git-desktop
+> public under the GNU General Public License, version 3 or later: https://github.com/vladimirmoushkov/simple-git-desktop
 
 ## Notes for certification
 

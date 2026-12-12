@@ -1,0 +1,1180 @@
+//! The in-process route: libgit2 through the `git2` crate. Ports `RouteSelector.cs`, `GitReadOptions.cs`,
+//! `NativeRepositoryPool.cs`, `GitIndexFile.cs` and the native parts of `GitRepository.WorkspaceStatus.cs` and
+//! `GitRepository.CommitRead.cs`, with the same conditions: a read the in-process route cannot prove identical to
+//! Git's own answer returns `None`, and the caller runs the command route instead.
+
+use crate::Git;
+use crate::model::*;
+use crate::parse::operation;
+use crate::process::full_path;
+use git2::{Delta, Oid, Repository, StatusOptions};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// How a read is performed (C#: `ReadRoute`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadRoute {
+    Auto,
+    /// In-process libgit2, with the usual guards (falls back to Git when a guard fails).
+    Native,
+    /// A new Git process per request.
+    Command,
+    /// A long-lived `git diff-tree --stdin` process (commit file lists only; other reads treat it as Auto).
+    Helper,
+}
+
+/// Strategy switches (C#: `GitReadOptions`). The defaults are the measured choices.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadOptions {
+    pub status: ReadRoute,
+    pub history: ReadRoute,
+    pub commit_files: ReadRoute,
+    /// Patches and blob sides (C#: `Patch`; Command skips the in-process attempt).
+    pub patch: ReadRoute,
+    /// HEAD and its upstream for the sync ranges: in-process unless forced to Command (C#: `SyncTips`).
+    pub sync_tips: ReadRoute,
+    /// The stash list: in-process from the stash reflog unless forced to Command (C#: `Stash`).
+    pub stash: ReadRoute,
+    /// Branches, worktrees and remotes: in-process unless forced to `Command` (C#: `Inventory`).
+    pub inventory: ReadRoute,
+    /// Reuse the unpushed-commits answer while HEAD, references and configuration are unchanged
+    /// (C#: `CacheUnpushed`).
+    pub cache_unpushed: bool,
+    /// Largest index (entry count) for which the workspace status may be read in-process (C#: 12,000). Above it
+    /// Git's own status was faster on every measured repository.
+    pub native_status_entry_limit: usize,
+    /// Largest side (bytes) of a patch made in-process (C#: `NativePatchByteLimit`, 512 KiB).
+    pub native_patch_byte_limit: u64,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        ReadOptions {
+            status: ReadRoute::Auto,
+            history: ReadRoute::Auto,
+            commit_files: ReadRoute::Auto,
+            patch: ReadRoute::Auto,
+            sync_tips: ReadRoute::Auto,
+            stash: ReadRoute::Auto,
+            inventory: ReadRoute::Auto,
+            cache_unpushed: true,
+            native_status_entry_limit: 12_000,
+            native_patch_byte_limit: crate::native_patch::NATIVE_PATCH_BYTE_LIMIT,
+        }
+    }
+}
+
+/// Commits read in-process before `git log --skip` takes over (C#: `RecentHistoryLimit`).
+pub(crate) const RECENT_HISTORY_LIMIT: usize = 256;
+pub(crate) const SMALL_WORKING_FILE_LIMIT: u64 = 64 * 1024;
+
+pub(crate) struct RecentHistory {
+    pub commits: Vec<Commit>,
+    pub complete: bool,
+}
+
+pub(crate) struct Native {
+    pub routes: RouteSelector,
+    pool: Pool,
+    pub indexes: crate::index::IndexCache,
+    pub abbreviations: crate::patchformat::AbbreviationCache,
+    /// libgit2 handles opened so far (tests; C#: `NativeHandlesOpened`).
+    pub opened: AtomicUsize,
+}
+
+impl std::fmt::Debug for Native {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Native")
+    }
+}
+
+impl Native {
+    /// Closes the idle handles (C#: `NativeRepositoryPool.Release`).
+    pub fn release_handles(&self) {
+        self.pool.idle.lock().unwrap().clear();
+    }
+
+    pub fn new() -> Self {
+        Native {
+            routes: RouteSelector::new(100.0),
+            pool: Pool::default(),
+            indexes: Default::default(),
+            abbreviations: Default::default(),
+            opened: AtomicUsize::new(0),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// RouteSelector.cs
+
+/// Per-repository choice between an in-process read and Git's own command, by measurement. The cheaper route
+/// (exponentially weighted mean of observed wall times) is used; the other is re-measured every 16 reads. A native
+/// read that declines counts as infinitely slow until the next probe. The first native read is a warm-up: the next
+/// one replaces it before the routes are compared.
+#[derive(Debug)]
+pub(crate) struct RouteSelector {
+    native_fast_enough_ms: f64,
+    repositories: Mutex<HashMap<String, Timings>>,
+}
+
+#[derive(Debug, Default)]
+struct Timings {
+    native: Option<f64>,
+    command: Option<f64>,
+    reads: u32,
+    native_samples: u32,
+}
+
+const PROBE_INTERVAL: u32 = 16;
+const WEIGHT: f64 = 0.3;
+
+impl RouteSelector {
+    pub fn new(native_fast_enough_ms: f64) -> Self {
+        RouteSelector { native_fast_enough_ms, repositories: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn prefer_native(&self, key: &str) -> bool {
+        let mut map = self.repositories.lock().unwrap();
+        let timings = map.entry(key.to_string()).or_default();
+        timings.reads += 1;
+        let read = timings.reads;
+        let Some(native) = timings.native else { return true };
+        // Measure native once more after the warm-up read (a declined read is a guard, not a timing).
+        if timings.native_samples == 1 && !native.is_infinite() {
+            return true;
+        }
+        // A process-based read cannot be faster than starting a process; do not probe it then.
+        if native <= self.native_fast_enough_ms {
+            return true;
+        }
+        let Some(command) = timings.command else { return false };
+        let prefer_native = native <= command;
+        if read.is_multiple_of(PROBE_INTERVAL) { !prefer_native } else { prefer_native }
+    }
+
+    pub fn record(&self, key: &str, native: bool, milliseconds: f64) {
+        let mut map = self.repositories.lock().unwrap();
+        let timings = map.entry(key.to_string()).or_default();
+        if native {
+            timings.native_samples += 1;
+            timings.native = match timings.native {
+                Some(warm_up) if timings.native_samples == 2 && !warm_up.is_infinite() => Some(milliseconds),
+                previous => Some(blend(previous, milliseconds)),
+            };
+        } else {
+            timings.command = Some(blend(timings.command, milliseconds));
+        }
+    }
+}
+
+impl RouteSelector {
+    /// The measured times of `key` in milliseconds: (native, command). C#: `Snapshot`, for the tests.
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self, key: &str) -> (Option<f64>, Option<f64>) {
+        let map = self.repositories.lock().unwrap();
+        map.get(key).map_or((None, None), |timings| (timings.native, timings.command))
+    }
+}
+
+fn blend(previous: Option<f64>, sample: f64) -> f64 {
+    match previous {
+        Some(value) if !value.is_infinite() => value + WEIGHT * (sample - value),
+        _ => sample,
+    }
+}
+
+pub(crate) use crate::index::{IndexEntry, IndexFile, index_stamp, read_index_header};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Where Git reads its configuration (GitProcess.StandardAttributeFiles, GitLocations, LibGit2Search)
+
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+impl Git {
+    /// The system and global attribute files Git reads, when the in-process route may run: the selected Git's file
+    /// locations are known, libgit2 reads the same configuration files, and no environment variable changes what Git
+    /// reads. None means "use Git's command line" (C#: `GitProcess.StandardAttributeFiles`).
+    pub(crate) fn standard_attribute_files(&self) -> Option<Vec<PathBuf>> {
+        const CHANGING: [&str; 13] = [
+            "GIT_CONFIG",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_ATTR_SYSTEM",
+            "GIT_ATTR_GLOBAL",
+            "GIT_ATTR_SOURCE",
+            "GIT_ATTR_NOSYSTEM",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_SHALLOW_FILE",
+            "GIT_GRAFT_FILE",
+        ];
+        // C#: `Variable`: this instance's environment first, then the process's.
+        let variable = |key: &str| self.variable(key).filter(|v| !v.is_empty());
+        if CHANGING.iter().any(|key| variable(key).is_some()) {
+            return None;
+        }
+        if let Some(count) = variable("GIT_CONFIG_COUNT").and_then(|c| c.parse::<i32>().ok()) {
+            if !(0..=64).contains(&count) {
+                return None;
+            }
+            for index in 0..count {
+                let key = variable(&format!("GIT_CONFIG_KEY_{index}"))?.to_ascii_lowercase();
+                let allowed = matches!(key.as_str(), "core.fsmonitor" | "core.hookspath" | "core.untrackedcache")
+                    || ["protocol.", "maintenance.", "gc.", "credential."].iter().any(|prefix| key.starts_with(prefix));
+                if !allowed {
+                    return None;
+                }
+            }
+        }
+        if let Some(program_data) = env("ProgramData")
+            && Path::new(&program_data).join("Git").join("config").exists()
+        {
+            return None; // Read by one implementation and not necessarily the other.
+        }
+        // Known from `git var -l` (or its cache file, or Git for Windows' layout) on every system; until then the
+        // command line answers (C#: `_locations.Current`).
+        let locations = self.locations().current()?;
+        let system = locations.attributes_system.clone()?;
+        if !align_search_paths(&locations) {
+            return None;
+        }
+        let mut files = vec![system];
+        files.extend(locations.attributes_global.clone());
+        // Git for Windows before 2.24 kept system files under <mingw>\etc; checking it too only adds caution.
+        if let Some(client) = self.local_client_path()
+            && let Some(mingw) = client.parent().and_then(|bin| bin.parent())
+        {
+            files.push(full_path(mingw.join("etc").join("gitattributes")));
+        }
+        Some(files)
+    }
+
+    /// The configuration files every repository's handle and helper depend on (C#: `SharedConfigFiles`).
+    pub(crate) fn shared_config_files(&self) -> Vec<PathBuf> {
+        match self.locations().current() {
+            Some(locations) => {
+                let mut files = locations.config_global.clone();
+                files.push(locations.config_system.clone().unwrap_or_default());
+                files
+            }
+            None => vec![],
+        }
+    }
+}
+
+/// Keeps libgit2's process-wide configuration search paths equal to the selected Git's (C#: `LibGit2Search.TryAlign`):
+/// the system file is named `gitconfig` and the global files are exactly `<home>/.gitconfig` and
+/// `<xdg>/git/config`. A second Git that needs other folders is refused: the first one stays.
+fn align_search_paths(locations: &crate::locations::GitLocations) -> bool {
+    static ALIGNED: Mutex<Option<(PathBuf, PathBuf, PathBuf)>> = Mutex::new(None);
+    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
+    let Some(system) = locations.config_system.as_deref().filter(|path| name(path).as_deref() == Some("gitconfig"))
+    else {
+        return false;
+    };
+    let home = locations.config_global.iter().find(|path| name(path).as_deref() == Some(".gitconfig"));
+    let xdg = locations.config_global.iter().find(|path| {
+        name(path).as_deref() == Some("config")
+            && path.parent().and_then(|parent| parent.file_name()).is_some_and(|folder| folder == "git")
+    });
+    let (Some(home), Some(xdg)) = (home, xdg) else { return false };
+    if locations.config_global.len() != 2 {
+        return false;
+    }
+    let (Some(system), Some(home), Some(xdg)) = (system.parent(), home.parent(), xdg.parent()) else { return false };
+    let wanted = (system.to_path_buf(), home.to_path_buf(), xdg.to_path_buf());
+    let mut aligned = ALIGNED.lock().unwrap();
+    if let Some(current) = aligned.as_ref() {
+        return *current == wanted;
+    }
+    // SAFETY: libgit2's search paths are process-wide; this runs under the lock, once, before the first handle is
+    // opened with them.
+    let set = unsafe {
+        use git2::{ConfigLevel, opts::set_search_path};
+        set_search_path(ConfigLevel::System, &wanted.0).is_ok()
+            && set_search_path(ConfigLevel::Global, &wanted.1).is_ok()
+            && set_search_path(ConfigLevel::XDG, &wanted.2).is_ok()
+    };
+    if set {
+        *aligned = Some(wanted);
+    }
+    set
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// NativeRepositoryPool.cs
+
+const MAX_IDLE_PER_DIRECTORY: usize = 2;
+const IDLE_LIFETIME: Duration = Duration::from_secs(30);
+
+struct Handle {
+    repository: Repository,
+    stamp: String,
+    last_use: Instant,
+}
+
+#[derive(Default)]
+struct Pool {
+    idle: Mutex<HashMap<String, Vec<Handle>>>,
+}
+
+pub(crate) struct Lease<'a> {
+    pool: &'a Pool,
+    key: String,
+    handle: Option<Handle>,
+}
+
+impl Lease<'_> {
+    pub fn repository(&self) -> &Repository {
+        &self.handle.as_ref().unwrap().repository
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(mut handle) = self.handle.take() {
+            handle.last_use = Instant::now();
+            let mut idle = self.pool.idle.lock().unwrap();
+            let handles = idle.entry(self.key.clone()).or_default();
+            if handles.len() < MAX_IDLE_PER_DIRECTORY {
+                handles.push(handle);
+            }
+        }
+    }
+}
+
+/// Sizes and write times of everything libgit2 reads once per handle.
+fn pool_stamp(git: &Git, location: &RepositoryLocation) -> String {
+    let mut files = vec![
+        location.common_directory.join("config"),
+        location.git_directory.join("config.worktree"),
+        location.common_directory.join("objects").join("info").join("alternates"),
+        location.common_directory.join("info").join("grafts"),
+        location.common_directory.join("shallow"),
+        location.common_directory.join("commondir"),
+        location.git_directory.join("commondir"),
+        location.common_directory.join("objects").join("pack"),
+    ];
+    files.extend(git.shared_config_files());
+    files.iter().map(|f| file_stamp(f)).collect::<Vec<_>>().join("|")
+}
+
+pub(crate) fn file_stamp(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => format!("{}:{:?}", m.len(), m.modified().ok()),
+        Ok(m) => format!("d:{:?}", m.modified().ok()),
+        Err(_) => "-".into(),
+    }
+}
+
+impl Native {
+    /// Leases a handle for `directory` (a checkout or a Git directory). A handle is reused while the files whose
+    /// contents libgit2 caches for the life of a handle are unchanged; idle handles older than 30 s are closed.
+    pub(crate) fn open<'a>(&'a self, git: &Git, directory: &Path, location: &RepositoryLocation) -> Option<Lease<'a>> {
+        let key = full_path(directory).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        let stamp = pool_stamp(git, location);
+        {
+            let mut idle = self.pool.idle.lock().unwrap();
+            for handles in idle.values_mut() {
+                handles.retain(|h| h.last_use.elapsed() < IDLE_LIFETIME);
+            }
+            if let Some(handles) = idle.get_mut(&key) {
+                if let Some(position) = handles.iter().rposition(|h| h.stamp == stamp) {
+                    let handle = handles.remove(position);
+                    handles.retain(|h| h.stamp == stamp);
+                    return Some(Lease { pool: &self.pool, key, handle: Some(handle) });
+                }
+                handles.clear();
+            }
+        }
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let repository = Repository::open(&key).ok()?;
+        // A handle on a linked worktree must see the repository's own configuration; otherwise config-dependent
+        // reads cannot be trusted (C#: libgit2 0.32 did not load it).
+        if !same_path(&location.common_directory, &location.git_directory)
+            && repository.config().ok()?.open_level(git2::ConfigLevel::Local).is_err()
+        {
+            return None;
+        }
+        Some(Lease { pool: &self.pool, key, handle: Some(Handle { repository, stamp, last_use: Instant::now() }) })
+    }
+}
+
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    let normalise = |p: &Path| {
+        let text = full_path(p).to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        if cfg!(windows) || cfg!(target_os = "macos") { text.to_lowercase() } else { text }
+    };
+    if normalise(left) == normalise(right) {
+        return true;
+    }
+    // libgit2 reports long names where the caller may have used a short (8.3) one: compare what both resolve to.
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => normalise(&a) == normalise(&b),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Attributes (GitRepository.Preview.cs HasSimpleAttributes)
+
+pub(crate) fn is_reparse_point(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
+            }
+            #[cfg(not(windows))]
+            {
+                metadata.file_type().is_symlink()
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+/// Only text and eol attributes are "simple": they cannot change what a status or a patch shows. A plain extension
+/// glob cannot affect a file with a different suffix (`name` is the file's name; None for the status check).
+pub(crate) fn has_simple_attribute_text(text: &str, name: Option<&str>) -> bool {
+    for line in text.lines() {
+        let rule = line.trim();
+        if rule.is_empty() || rule.starts_with('#') {
+            continue;
+        }
+        let mut fields = rule.split([' ', '\t']).filter(|f| !f.is_empty());
+        let pattern = fields.next().unwrap_or("");
+        if let Some(name) = name
+            && pattern.len() > 2
+            && pattern.starts_with("*.")
+            && pattern[2..].bytes().all(|b| b.is_ascii_alphanumeric())
+            && !name.to_lowercase().ends_with(&pattern[1..].to_lowercase())
+        {
+            continue;
+        }
+        if fields.any(|value| {
+            !(matches!(value, "text" | "-text" | "text=auto" | "eol=lf" | "eol=crlf")
+                || (name.is_none() && value == "diff=astextplain"))
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn has_simple_attribute_file(path: &Path, name: Option<&str>) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else { return true };
+    if !metadata.is_file() {
+        return true; // File.Exists is false
+    }
+    if metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
+        return false;
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|text| has_simple_attribute_text(&text, name))
+}
+
+pub(crate) fn shared_attribute_files(location: &RepositoryLocation, system_files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = system_files.to_vec();
+    files.push(location.common_directory.join("info").join("attributes"));
+    if !same_path(&location.common_directory, &location.git_directory) {
+        files.push(location.git_directory.join("info").join("attributes"));
+    }
+    let user = env("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    let home = env("HOME").map(PathBuf::from).unwrap_or_else(|| user.clone());
+    let config_home = env("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    files.push(config_home.join("git").join("attributes"));
+    if !same_path(&config_home, &user.join(".config")) {
+        files.push(user.join(".config").join("git").join("attributes"));
+    }
+    files
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Status (GitRepository.WorkspaceStatus.cs)
+
+pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
+    config.get_entry(key).is_ok()
+}
+
+fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
+    config.get_bool(key).ok()
+}
+
+fn supports_workspace_status(config: &git2::Config) -> bool {
+    if config_bool(config, "core.sparsecheckout") == Some(true)
+        || config_bool(config, "core.splitindex") == Some(true)
+        || config_bool(config, "core.ignorestat") == Some(true)
+        || config_bool(config, "extensions.worktreeconfig") == Some(true)
+        || config_bool(config, "core.trustctime") == Some(false)
+    {
+        return false;
+    }
+    for key in [
+        "extensions.objectformat",
+        "core.attributesfile",
+        "core.excludesfile",
+        "core.checkstat",
+        "status.renames",
+        "diff.renames",
+    ] {
+        if config_has(config, key) {
+            return false;
+        }
+    }
+    let Ok(mut entries) = config.entries(Some("^filter\\.")) else { return false };
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else { return false };
+        let name = entry.name().unwrap_or("").to_ascii_lowercase();
+        if name.starts_with("filter.") && !name.starts_with("filter.lfs.") {
+            return false;
+        }
+    }
+    true
+}
+
+fn supports_workspace_attributes(
+    repo: &Repository,
+    location: &RepositoryLocation,
+    index: &IndexFile,
+    system_files: &[PathBuf],
+) -> bool {
+    for file in shared_attribute_files(location, system_files) {
+        if !has_simple_attribute_file(&file, None) {
+            return false;
+        }
+    }
+    let worktree = location.worktree_path.as_ref().unwrap();
+    // The working .gitattributes at each ancestor of a tracked path, including files Git's untracked list excludes.
+    let mut directories: HashSet<String> = HashSet::new();
+    directories.insert(String::new());
+    let mut attribute_entries: HashMap<&str, &IndexEntry> = HashMap::new();
+    for entry in &index.entries {
+        if entry.stage != 0 || entry.assume_valid || !entry.is_regular_file() {
+            return false;
+        }
+        if entry.path == ".gitattributes" || entry.path.ends_with("/.gitattributes") {
+            attribute_entries.insert(&entry.path, entry);
+        }
+        let mut relative = entry.path.as_str();
+        while let Some(split) = relative.rfind('/') {
+            relative = &relative[..split];
+            if !directories.insert(relative.to_string()) {
+                break;
+            }
+        }
+    }
+    // The directory checks are independent file-system queries (a few per directory, about 0.1 ms each on Windows),
+    // so they run on several threads; the rare attribute blob of a missing working file is read afterwards, here.
+    let directories: Vec<&String> = directories.iter().collect();
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let chunk = directories.len().div_ceil(threads).max(32);
+    let missing: Vec<&IndexEntry> = std::thread::scope(|scope| {
+        let workers: Vec<_> = directories
+            .chunks(chunk)
+            .map(|part| {
+                let (failed, attribute_entries) = (&failed, &attribute_entries);
+                scope.spawn(move || {
+                    let mut missing = Vec::new();
+                    for relative in part {
+                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        match check_attribute_directory(worktree, relative, attribute_entries) {
+                            Some(Some(entry)) => missing.push(entry),
+                            Some(None) => {}
+                            None => failed.store(true, std::sync::atomic::Ordering::Relaxed),
+                        }
+                    }
+                    missing
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
+    });
+    if failed.into_inner() {
+        return false;
+    }
+    for entry in missing {
+        let Ok(oid) = Oid::from_bytes(&entry.id) else { return false };
+        let Ok(blob) = repo.find_blob(oid) else { return false };
+        if blob.size() as u64 > SMALL_WORKING_FILE_LIMIT || blob.is_binary() {
+            return false;
+        }
+        match std::str::from_utf8(blob.content()) {
+            Ok(text) if has_simple_attribute_text(text, None) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// One directory of `supports_workspace_attributes`: None when it rules the in-process route out (a linked
+/// directory, a working attribute file that is not simple); Some(Some(entry)) when its attribute file is tracked but
+/// missing on disk, so the tracked blob must be checked.
+fn check_attribute_directory<'a>(
+    worktree: &Path,
+    relative: &str,
+    attribute_entries: &HashMap<&str, &'a IndexEntry>,
+) -> Option<Option<&'a IndexEntry>> {
+    let directory = if relative.is_empty() { worktree.to_path_buf() } else { worktree.join(relative) };
+    let index_path =
+        || if relative.is_empty() { ".gitattributes".to_string() } else { format!("{relative}/.gitattributes") };
+    // Windows: one attribute query per path instead of opening handles (std's metadata opens each file, about four
+    // times per directory). Anything unusual (a link on the way) takes the full checks below.
+    #[cfg(windows)]
+    {
+        const DIRECTORY: u32 = 0x10;
+        const REPARSE_POINT: u32 = 0x400;
+        let directory_attributes = file_attributes(&directory);
+        if directory_attributes.is_none_or(|a| a & DIRECTORY != 0 && a & REPARSE_POINT == 0) {
+            match file_attributes(&directory.join(".gitattributes")) {
+                None => return Some(attribute_entries.get(index_path().as_str()).copied()),
+                Some(a) if a & (DIRECTORY | REPARSE_POINT) == DIRECTORY => return Some(None),
+                Some(a) if a & REPARSE_POINT == 0 => {
+                    return has_simple_attribute_file(&directory.join(".gitattributes"), None).then_some(None);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if directory.is_dir() && is_reparse_point(&directory) {
+        return None;
+    }
+    let path = directory.join(".gitattributes");
+    if !has_simple_attribute_file(&path, None) {
+        return None;
+    }
+    if path.exists() {
+        return Some(None);
+    }
+    Some(attribute_entries.get(index_path().as_str()).copied())
+}
+
+/// `GetFileAttributesW`: None when the path does not exist (or cannot be queried).
+#[cfg(windows)]
+fn file_attributes(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated wide string that outlives the call.
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    (attributes != u32::MAX).then_some(attributes)
+}
+
+/// Distance in first-parent steps (at most 12) from `from` to `to`, or None (C#: `TryCountLinearTracking`).
+fn linear_distance(repo: &Repository, from: Oid, to: Oid) -> Option<u32> {
+    let mut current = repo.find_commit(from).ok()?;
+    for count in 0..=12u32 {
+        if current.id() == to {
+            return Some(count);
+        }
+        if current.parent_count() != 1 {
+            return None;
+        }
+        current = current.parent(0).ok()?;
+    }
+    None
+}
+
+/// The workspace status read in-process, or None where Git could answer differently (C#: `TryReadWorkspaceStatus`).
+pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Option<RepositoryStatus> {
+    let system_files = git.standard_attribute_files()?;
+    let git_directory = &location.git_directory;
+    if operation(git_directory).is_some() {
+        return None;
+    }
+    let directory = location.worktree_path.as_ref()?;
+    let index_path = git_directory.join("index");
+    let stamp = index_stamp(&index_path)?;
+    let lock = PathBuf::from(format!("{}.lock", index_path.display()));
+    if lock.exists() {
+        return None;
+    }
+    let index = git.native().indexes.read(&index_path)?;
+    if index.version != 2
+        || index.has_extension("link")
+        || index.has_extension("sdir")
+        || index_stamp(&index_path)? != stamp
+    {
+        return None;
+    }
+    let lease = git.native().open(git, directory, location)?;
+    let repo = lease.repository();
+    if repo.is_bare()
+        || repo.is_shallow()
+        || repo.workdir().is_none_or(|w| !same_path(w, directory))
+        || !same_path(repo.path(), git_directory)
+    {
+        return None;
+    }
+    let config = repo.config().ok()?;
+    if !supports_workspace_status(&config) || !supports_workspace_attributes(repo, location, &index, &system_files) {
+        return None;
+    }
+    // HEAD must exist (an unborn branch is Git's), and a detached HEAD has no branch.
+    let head = repo.head().ok()?;
+    let tip = head.peel_to_commit().ok()?.id();
+    let detached = repo.head_detached().ok()?;
+    let branch = if detached { None } else { head.shorthand().map(str::to_string) };
+    let mut upstream_name = None;
+    let (mut ahead, mut behind) = (0u32, 0u32);
+    if let Some(branch_name) = &branch {
+        let local = git2::Branch::wrap(repo.find_reference(head.name()?).ok()?);
+        match local.upstream() {
+            Ok(tracked) => {
+                let upstream_tip = tracked.get().peel_to_commit().ok()?.id();
+                upstream_name = Some(tracked.name().ok()??.to_string());
+                if let Some(distance) = linear_distance(repo, tip, upstream_tip) {
+                    ahead = distance;
+                } else {
+                    let distance = linear_distance(repo, upstream_tip, tip)?;
+                    behind = distance;
+                }
+            }
+            Err(_) => {
+                if config_has(&config, &format!("branch.{branch_name}.merge")) {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut options = StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false)
+        .renames_head_to_index(true)
+        .renames_index_to_workdir(false);
+    let statuses = repo.statuses(Some(&mut options)).ok()?;
+    let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
+    for entry in statuses.iter() {
+        changes.push(workspace_change(entry.path()?, entry.status())?);
+    }
+    // Report Git's rename pairing when both sides of a staged move may be present.
+    if changes.iter().any(|c| c.index_code == 'A') && changes.iter().any(|c| c.index_code == 'D') {
+        return None;
+    }
+    if index_stamp(&index_path)? != stamp || lock.exists() || operation(git_directory).is_some() {
+        return None;
+    }
+    changes.sort_by(|a, b| a.is_untracked.cmp(&b.is_untracked).then_with(|| a.path.as_bytes().cmp(b.path.as_bytes())));
+    Some(RepositoryStatus {
+        head: Some(tip.to_string()),
+        branch,
+        upstream: upstream_name,
+        ahead,
+        behind,
+        changes,
+        operation: None,
+        // Declines what has gitlinks it cannot answer for; its answer is the whole status, as C# (the default).
+        submodule_content: true,
+    })
+}
+
+/// C#: `WorkspaceChange`: None when the entry is anything but a plain add, modify, delete or untracked file.
+fn workspace_change(path: &str, state: git2::Status) -> Option<Change> {
+    use git2::Status as S;
+    if path.ends_with('/') {
+        return None;
+    }
+    if state == S::WT_NEW {
+        return Some(Change {
+            path: path.to_string(),
+            old_path: None,
+            index_code: '?',
+            worktree_code: '?',
+            is_untracked: true,
+            is_unmerged: false,
+            is_submodule: false,
+            changed_inside: false,
+            commit_moved: false,
+            head_object: None,
+            index_object: None,
+        });
+    }
+    let index_changes = S::INDEX_NEW | S::INDEX_MODIFIED | S::INDEX_DELETED;
+    let working_changes = S::WT_MODIFIED | S::WT_DELETED;
+    if state.is_empty() || !(state & !(index_changes | working_changes)).is_empty() {
+        return None;
+    }
+    let index = match state & index_changes {
+        s if s == S::INDEX_NEW => 'A',
+        s if s == S::INDEX_MODIFIED => 'M',
+        s if s == S::INDEX_DELETED => 'D',
+        s if s.is_empty() => '.',
+        _ => return None,
+    };
+    let working = match state & working_changes {
+        s if s == S::WT_MODIFIED => 'M',
+        s if s == S::WT_DELETED => 'D',
+        s if s.is_empty() => '.',
+        _ => return None,
+    };
+    Some(Change {
+        path: path.to_string(),
+        old_path: None,
+        index_code: index,
+        worktree_code: working,
+        is_untracked: false,
+        is_unmerged: false,
+        is_submodule: false,
+        changed_inside: false,
+        commit_moved: false,
+        head_object: None,
+        index_object: None,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Commit reads (GitRepository.CommitRead.cs)
+
+/// Where commit, object and reference reads open libgit2: the common directory of a linked worktree (a handle on the
+/// worktree lacks the repository configuration), otherwise the checkout or Git directory.
+pub(crate) fn object_directory(location: &RepositoryLocation) -> PathBuf {
+    if same_path(&location.common_directory, &location.git_directory) {
+        location.command_directory().clone()
+    } else {
+        location.common_directory.clone()
+    }
+}
+
+pub(crate) fn can_read_commit_objects(repo: &Repository, location: &RepositoryLocation) -> bool {
+    let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
+    let at_common = same_path(repo.path(), &location.common_directory)
+        && !same_path(&location.common_directory, &location.git_directory);
+    (at_git_directory || at_common)
+        && !repo.is_shallow()
+        && !location.common_directory.join("info").join("grafts").exists()
+        && repo.references_glob("refs/replace/*").map(|mut r| r.next().is_none()).unwrap_or(false)
+}
+
+/// The first parent of `commit` (outer None: unknown, the caller asks Git; inner None: a root commit).
+pub(crate) fn first_parent(git: &Git, location: &RepositoryLocation, commit: &str) -> Option<Option<String>> {
+    git.standard_attribute_files()?;
+    let lease = git.native().open(git, &object_directory(location), location)?;
+    let repo = lease.repository();
+    if !can_read_commit_objects(repo, location) {
+        return None;
+    }
+    let commit = repo.find_commit(Oid::from_str(commit).ok()?).ok()?;
+    Some(commit.parent_ids().next().map(|id| id.to_string()))
+}
+
+/// C#: `PorcelainDiffMatchesPlumbing`: `git diff A B` differs from `diff-tree` only through these settings.
+pub(crate) fn porcelain_diff_matches_plumbing(git: &Git, location: &RepositoryLocation) -> bool {
+    (|| -> Option<bool> {
+        git.standard_attribute_files()?;
+        let lease = git.native().open(git, &object_directory(location), location)?;
+        let config = lease.repository().config().ok()?;
+        if ["diff.relative", "diff.orderfile", "diff.ignoresubmodules", "diff.external"]
+            .iter()
+            .any(|key| config_has(&config, key))
+        {
+            return Some(false);
+        }
+        let mut ignored = false;
+        config
+            .entries(None)
+            .ok()?
+            .for_each(|entry| {
+                if let Some(name) = entry.name() {
+                    let name = name.to_ascii_lowercase();
+                    ignored |= name.starts_with("submodule.") && name.ends_with(".ignore");
+                }
+            })
+            .ok()?;
+        Some(!ignored)
+    })()
+    .unwrap_or(false)
+}
+
+/// `%aI`: ISO 8601 with the author's offset. Git prints UTC as `Z` from 2.46 and as `+00:00` up to 2.43.
+fn iso_date(seconds: i64, offset_minutes: i32, zulu: bool) -> String {
+    let local = seconds + offset_minutes as i64 * 60;
+    let days = local.div_euclid(86_400);
+    let second_of_day = local.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+    let month = if month_part < 10 { month_part + 3 } else { month_part - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let zone = if zulu && offset_minutes == 0 {
+        "Z".to_string()
+    } else {
+        let sign = if offset_minutes < 0 { '-' } else { '+' };
+        format!("{sign}{:02}:{:02}", offset_minutes.abs() / 60, offset_minutes.abs() % 60)
+    };
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{zone}",
+        second_of_day / 3600,
+        second_of_day % 3600 / 60,
+        second_of_day % 60
+    )
+}
+
+/// pretty.c `format_subject` for `%s`: skip blank lines, then join the lines of the first paragraph with one space,
+/// each without trailing white space (C#: `GitSubject`).
+fn git_subject(message: &str) -> String {
+    const WHITESPACE: [char; 5] = [' ', '\t', '\r', '\u{b}', '\u{c}'];
+    let lines: Vec<&str> = message.split('\n').collect();
+    let mut index = 0;
+    while index < lines.len() && lines[index].trim_matches(&WHITESPACE[..]).is_empty() {
+        index += 1;
+    }
+    let mut subject = String::new();
+    for line in &lines[index.min(lines.len())..] {
+        let line = line.trim_end_matches(&WHITESPACE[..]);
+        if line.is_empty() {
+            break;
+        }
+        if !subject.is_empty() {
+            subject.push(' ');
+        }
+        subject.push_str(line);
+    }
+    subject
+}
+
+fn is_utf8_encoding(commit: &git2::Commit) -> bool {
+    match commit.message_encoding() {
+        None | Some("") => true,
+        Some(encoding) => encoding.eq_ignore_ascii_case("UTF-8"),
+    }
+}
+
+/// The first commits of History in Git's default order (revision.c, no limiting options): pop the newest commit from
+/// a list sorted by committer date, where a parent is inserted after every queued commit with the same or a newer
+/// date; parents are queued once. `git log --skip=N` continues the same walk (C#: `TryReadRecentHistory`).
+pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, tip: &str) -> Option<RecentHistory> {
+    let t0 = Instant::now();
+    let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
+    git.standard_attribute_files()?;
+    let version = git.version()?;
+    let zulu = if version >= (2, 46, 0) {
+        Some(true)
+    } else if version < (2, 44, 0) {
+        Some(false)
+    } else {
+        None
+    };
+    if trace {
+        eprintln!("  [history] guards {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let lease = git.native().open(git, &object_directory(location), location)?;
+    if trace {
+        eprintln!("  [history] open {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let repo = lease.repository();
+    if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
+        return None;
+    }
+    if trace {
+        eprintln!("  [history] can_read {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let first = repo.find_commit(Oid::from_str(tip).ok()?).ok()?;
+    let mut commits: Vec<Commit> = Vec::with_capacity(RECENT_HISTORY_LIMIT);
+    let first_date = first.committer().when().seconds();
+    let mut queue: Vec<(git2::Commit, i64)> = vec![(first.clone(), first_date)];
+    let mut seen: HashSet<Oid> = HashSet::new();
+    seen.insert(first.id());
+    while !queue.is_empty() && commits.len() < RECENT_HISTORY_LIMIT {
+        let offset = queue[0].0.author().when().offset_minutes();
+        if !is_utf8_encoding(&queue[0].0) || (zulu.is_none() && offset == 0) {
+            break;
+        }
+        let (current, _) = queue.remove(0);
+        let author = current.author();
+        let when = author.when();
+        let parents: Vec<git2::Commit> = current.parents().collect();
+        commits.push(Commit {
+            id: current.id().to_string(),
+            parents: parents.iter().map(|p| p.id().to_string()).collect(),
+            author: author.name()?.to_string(),
+            date: iso_date(when.seconds(), when.offset_minutes(), zulu == Some(true)),
+            subject: git_subject(current.message()?),
+        });
+        for parent in parents {
+            if !seen.insert(parent.id()) {
+                continue;
+            }
+            let date = parent.committer().when().seconds();
+            // After every queued commit with the same or a newer date.
+            let position = queue.iter().position(|(_, d)| *d < date).unwrap_or(queue.len());
+            queue.insert(position, (parent, date));
+        }
+    }
+    if trace {
+        eprintln!("  [history] walked {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let complete = queue.is_empty() && !commits.is_empty();
+    (!commits.is_empty()).then_some(RecentHistory { commits, complete })
+}
+
+/// The History search for a commit ID, in-process: what `git rev-parse --verify --quiet <search>^{commit}` followed by
+/// `git log --max-count=1 <id>` returns, without starting either process (C#: `TryReadCommitById`). libgit2's
+/// revparse resolves refs before abbreviated object names, as Git does. None (the caller uses Git) when the native
+/// read is not provably the same (the guards of `try_read_recent_history`), when the name is ambiguous or when
+/// nothing matches (Git then searches the messages).
+pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, search: &str) -> Option<Commit> {
+    git.standard_attribute_files()?;
+    let version = git.version()?;
+    let zulu = if version >= (2, 46, 0) {
+        Some(true)
+    } else if version < (2, 44, 0) {
+        Some(false)
+    } else {
+        None
+    };
+    let lease = git.native().open(git, &object_directory(location), location)?;
+    let repo = lease.repository();
+    if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
+        return None;
+    }
+    let commit = repo.revparse_single(&format!("{search}^{{commit}}")).ok()?.peel_to_commit().ok()?;
+    let author = commit.author();
+    let when = author.when();
+    if !is_utf8_encoding(&commit) || (zulu.is_none() && when.offset_minutes() == 0) {
+        return None;
+    }
+    Some(Commit {
+        id: commit.id().to_string(),
+        parents: commit.parent_ids().map(|id| id.to_string()).collect(),
+        author: author.name()?.to_string(),
+        date: iso_date(when.seconds(), when.offset_minutes(), zulu == Some(true)),
+        subject: git_subject(commit.message()?),
+    })
+}
+
+/// Files changed by a commit, by a tree comparison without rename detection (C#: `TryListPlainCommitFiles`).
+/// None where Git supplies rename pairing, type changes or submodule metadata.
+pub(crate) fn try_list_commit_files(
+    git: &Git,
+    location: &RepositoryLocation,
+    commit: &str,
+    parent: Option<&str>,
+) -> Option<Vec<CommitFile>> {
+    git.standard_attribute_files()?;
+    let lease = git.native().open(git, &object_directory(location), location)?;
+    let repo = lease.repository();
+    let config = repo.config().ok()?;
+    if !can_read_commit_objects(repo, location)
+        || config_has(&config, "diff.orderFile")
+        || config.get_bool("diff.relative").unwrap_or(false)
+    {
+        return None;
+    }
+    let after = repo.find_commit(Oid::from_str(commit).ok()?).ok()?;
+    let before = match parent {
+        Some(parent) => Some(repo.find_commit(Oid::from_str(parent).ok()?).ok()?.tree().ok()?),
+        None => match after.parents().next() {
+            Some(first_parent) => Some(first_parent.tree().ok()?),
+            None => None,
+        },
+    };
+    let mut options = git2::DiffOptions::new();
+    options.include_typechange(true);
+    let diff = repo.diff_tree_to_tree(before.as_ref(), Some(&after.tree().ok()?), Some(&mut options)).ok()?;
+    let deltas: Vec<_> = diff.deltas().collect();
+    if deltas.iter().any(|d| d.status() == Delta::Added) && deltas.iter().any(|d| d.status() == Delta::Deleted) {
+        return None;
+    }
+    let mut files = Vec::with_capacity(deltas.len());
+    for delta in deltas {
+        let gitlink = |mode: git2::FileMode| mode == git2::FileMode::Commit;
+        if gitlink(delta.new_file().mode()) || gitlink(delta.old_file().mode()) {
+            return None;
+        }
+        let (code, file) = match delta.status() {
+            Delta::Added => ('A', delta.new_file()),
+            Delta::Modified => ('M', delta.new_file()),
+            Delta::Deleted => ('D', delta.old_file()),
+            _ => return None,
+        };
+        files.push(CommitFile { path: file.path()?.to_str()?.to_string(), old_path: None, code });
+    }
+    Some(files)
+}
+
+/// `open` without a process, for the common case of the checkout's own folder with a `.git` directory (C#:
+/// `TryReopenWorkspace`): not a linked worktree, no `core.worktree`, no links on the way. None means "ask Git".
+pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
+    git.standard_attribute_files()?;
+    let directory = PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']));
+    let git_directory = directory.join(".git");
+    if !git_directory.is_dir()
+        || git_directory.join("commondir").exists()
+        || is_reparse_point(&directory)
+        || is_reparse_point(&git_directory)
+    {
+        return None;
+    }
+    git.native().opened.fetch_add(1, Ordering::Relaxed);
+    let repo = Repository::open(&directory).ok()?;
+    if repo.is_bare()
+        || repo.workdir().is_none_or(|w| !same_path(w, &directory))
+        || !same_path(repo.path(), &git_directory)
+        || config_has(&repo.config().ok()?, "core.worktree")
+    {
+        return None;
+    }
+    // The names libgit2 reports (long names), as Git's rev-parse would.
+    let directory = PathBuf::from(full_path(repo.workdir()?).to_string_lossy().trim_end_matches(['\\', '/']));
+    let git_directory = directory.join(".git");
+    Some(RepositoryLocation {
+        common_directory: git_directory.clone(),
+        git_directory,
+        worktree_path: Some(directory),
+        is_bare: false,
+    })
+}
+
+#[cfg(test)]
+mod format_tests {
+    //! `Dates_follow_strict_iso_8601` and `Subjects_follow_format_subject` of `HistoryTests.cs`.
+    use super::{git_subject, iso_date};
+
+    #[test]
+    fn dates_follow_strict_iso_8601() {
+        let moment = 1_600_000_000; // 2020-09-13T12:26:40Z
+        assert_eq!(iso_date(moment, 0, true), "2020-09-13T12:26:40Z");
+        assert_eq!(iso_date(moment, 0, false), "2020-09-13T12:26:40+00:00");
+        // The same wall-clock time at other offsets, as C# builds them: UTC moment minus the offset.
+        assert_eq!(iso_date(moment - 330 * 60, 330, true), "2020-09-13T12:26:40+05:30");
+        assert_eq!(iso_date(moment + 7 * 3600, -420, true), "2020-09-13T12:26:40-07:00");
+    }
+
+    #[test]
+    fn subjects_follow_format_subject() {
+        for (message, subject) in [
+            ("subject", "subject"),
+            ("\n \t\nfirst\nsecond  \n\nbody", "first second"),
+            ("a\r\nb\r\n\r\nc", "a b"),
+            ("  indented\n", "  indented"),
+            ("", ""),
+        ] {
+            assert_eq!(git_subject(message), subject, "{message:?}");
+        }
+    }
+}

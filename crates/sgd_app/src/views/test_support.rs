@@ -1,0 +1,228 @@
+//! The harness for view tests (`#[sgd_selfcheck_macros::view_test]`): the real window (`Workspace` with every area) over a real shell on a
+//! disposable checkout, in a `VisualTestContext`. The view agents' equivalents of the C# self-checks use it.
+//!
+//! - Git: `common` is sgd_workspace's test harness (`crates/sgd_workspace/tests/common`, included by path): its
+//!   module initializer gives this test binary a private Git configuration once, and `Sandbox` makes throwaway
+//!   repositories. Never set environment variables in a test.
+//! - The shell is built as `app::run` builds it (`attach_settings` included), with temporary settings
+//!   (`CheckForUpdates` off), no file watcher, a `ManualClock` (`clock`) and no HTTP client: the update check
+//!   never runs.
+//! - The test window draws whenever something changed (GPUI's test mode draws dirty windows when effects flush), so
+//!   the bounds probes (`views::probe`) are those of the latest frame; `click` presses the middle of a probe.
+//!
+//! ```ignore
+//! #[sgd_selfcheck_macros::view_test]
+//! fn the_changes_list_shows_the_files(cx: &mut TestAppContext) {
+//!     let sandbox = Sandbox::new("changes_list");
+//!     let checkout = sandbox.repository("repo", &[("a.txt", "one\n")]);
+//!     let mut view = ViewHarness::open(cx, &checkout);
+//!     view.click("tab:history");
+//! }
+//! ```
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{App, AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, Window, point};
+use sgd_workspace::commands::CommandRegistry;
+use sgd_workspace::platform::fake_probe::FakeProbe;
+use sgd_workspace::platform::{GitDiscovery, OsFamily, OsInfo, ThemePreference, ToolDiscovery};
+use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
+use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
+use sgd_workspace::threading::ManualClock;
+
+use crate::palette::Palette;
+use crate::views::probe::UiBounds;
+use crate::workspace::Workspace;
+
+#[allow(clippy::all, unused_imports)]
+#[path = "../../../sgd_workspace/tests/common/mod.rs"]
+pub mod common;
+
+pub use common::Sandbox;
+
+/// Git discovery that finds nothing until `set` gives it a path (the Welcome view's "no Git" state, and Check again).
+#[derive(Default)]
+pub struct SwitchableGit(Mutex<Option<String>>);
+
+impl SwitchableGit {
+    pub fn set(&self, path: Option<String>) {
+        *self.0.lock().unwrap() = path;
+    }
+}
+
+impl GitDiscovery for SwitchableGit {
+    fn find_git(&self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn candidates(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+/// The window over a disposable checkout.
+pub struct ViewHarness {
+    pub workspace: Entity<Workspace>,
+    pub shell: Entity<ShellViewModel>,
+    /// The shell's clock: advance it for the shell's timed waits (debounces, retries).
+    pub clock: Arc<ManualClock>,
+    pub cx: VisualTestContext,
+    _settings: Sandbox,
+}
+
+impl ViewHarness {
+    /// Opens `checkout` in a new window (1270 × 810, light) and waits until it is open, its reads have settled and
+    /// the window has drawn them.
+    pub fn open(cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
+        let mut harness = Self::build(cx, Some(checkout), Arc::new(common::TestDiscovery));
+        let opened = harness.wait_until(|workspace, cx| {
+            let controller = workspace.shell().read(cx).workspace().read(cx);
+            controller.has_session() && !controller.is_opening()
+        });
+        assert!(opened, "the checkout did not open");
+        harness.settle();
+        harness
+    }
+
+    /// The window with nothing to open: the welcome view. `git` is what the app's Git discovery finds
+    /// (`SwitchableGit` for a machine without Git).
+    pub fn open_welcome(cx: &mut TestAppContext, git: Arc<dyn GitDiscovery>) -> ViewHarness {
+        let mut harness = Self::build(cx, None, git);
+        harness.settle();
+        harness
+    }
+
+    fn build(cx: &mut TestAppContext, checkout: Option<&Path>, git: Arc<dyn GitDiscovery>) -> ViewHarness {
+        let settings_folder = Sandbox::new("view-settings");
+        let settings_path = settings_folder.path(&["settings.json"]);
+        std::fs::write(&settings_path, r#"{"CheckForUpdates":false}"#).expect("write the test settings");
+        let mut settings = SettingsStore::new(SettingsLocation::new(settings_path));
+        settings.load();
+        cx.update(|cx| {
+            cx.set_global(Palette::light());
+            crate::text_input::bind_keys(cx);
+            crate::views::title_bar::selector::bind_keys(cx);
+            crate::workspace::bind_keys(cx);
+            crate::controls::bind_keys(cx);
+            crate::dialogs::bind_keys(cx);
+        });
+        let clock = ManualClock::new();
+        let shell = cx.update(|cx| {
+            let services = crate::platform::create_platform_services(ThemePreference::System, Some(git), cx);
+            cx.set_global(crate::dialogs::DialogPlatform { files: services.files.clone() });
+            let clock = clock.clone();
+            cx.new(|cx| {
+                let mut shell = ShellViewModel::new(
+                    ShellOptions {
+                        discovery: services.git.clone(),
+                        watcher: None,
+                        settings,
+                        comparisons: None,
+                        os: OsInfo::current(),
+                        clock,
+                    },
+                    cx,
+                );
+                shell.attach_settings(
+                    SettingsOptions {
+                        platform: services,
+                        discovery: Arc::new(ToolDiscovery::new(Arc::new(FakeProbe::new(OsFamily::Windows)))),
+                        running: ReleaseVersion::parse(env!("CARGO_PKG_VERSION")),
+                        packaged: false,
+                    },
+                    cx,
+                );
+                shell
+            })
+        });
+        let checkout = checkout.map(Path::to_path_buf);
+        let window_shell = shell.clone();
+        let (workspace, visual) =
+            cx.add_window_view(move |window, cx| Workspace::new(window_shell, checkout, window, cx));
+        let harness = ViewHarness { workspace, shell, clock, cx: visual.clone(), _settings: settings_folder };
+        harness.cx.simulate_resize(gpui::size(gpui::px(1270.), gpui::px(810.)));
+        harness
+    }
+
+    /// Runs the app's tasks and timers until `done` holds (true) or 30 s of real time pass (false).
+    pub fn wait_until(&mut self, mut done: impl FnMut(&Workspace, &App) -> bool) -> bool {
+        let workspace = self.workspace.clone();
+        common::pump(&mut self.cx, move |cx| workspace.read_with(cx, |workspace, cx| done(workspace, cx)))
+    }
+
+    /// Waits until no read of the shell is in flight, then lets the window draw.
+    pub fn settle(&mut self) {
+        common::drain(&mut self.cx, 30);
+        assert!(self.wait_until(|workspace, cx| workspace.is_idle(cx)), "the shell did not become idle");
+        common::drain(&mut self.cx, 150);
+        self.draw();
+    }
+
+    /// Draws the window now (it draws by itself after any change; this forces one more frame).
+    pub fn draw(&mut self) {
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+    }
+
+    /// Reads the window's state.
+    pub fn read<R>(&mut self, f: impl FnOnce(&Workspace, &App) -> R) -> R {
+        self.workspace.read_with(&self.cx, |workspace, cx| f(workspace, cx))
+    }
+
+    /// The window bounds of the probe `id` in the latest frame, if it was drawn.
+    pub fn bounds(&mut self, id: &str) -> Option<Bounds<Pixels>> {
+        self.cx.update(|_, cx| UiBounds::of(cx).get(id))
+    }
+
+    /// The ids of the drawn probes that start with `prefix` ("unstaged:"), in row order.
+    pub fn probes(&mut self, prefix: &str) -> Vec<String> {
+        self.cx.update(|_, cx| UiBounds::of(cx).with_prefix(prefix).into_iter().map(|(id, _)| id.to_string()).collect())
+    }
+
+    /// Clicks the middle of the probe `id` (left button, no modifiers) and runs what it started.
+    pub fn click(&mut self, id: &str) {
+        let bounds = self.bounds(id).unwrap_or_else(|| panic!("the probe {id} is not drawn"));
+        self.click_point(bounds.center());
+    }
+
+    /// Clicks the window at `x`, `y` (logical pixels).
+    pub fn click_at(&mut self, x: f32, y: f32) {
+        self.click_point(point(gpui::px(x), gpui::px(y)));
+    }
+
+    /// The pointer moves there first, as a real one does: GPUI's `on_click` (every `Button`) fires only for an element
+    /// that is hovered when the press arrives.
+    fn click_point(&mut self, position: gpui::Point<Pixels>) {
+        self.cx.simulate_mouse_move(position, None, Modifiers::none());
+        self.cx.simulate_click(position, Modifiers::none());
+        self.cx.run_until_parked();
+    }
+
+    /// Presses keys as GPUI writes them ("f5", "ctrl-shift-b", "down down"); Primary is "ctrl" here and "cmd" on
+    /// macOS, see `primary`.
+    pub fn press(&mut self, keystrokes: &str) {
+        self.cx.simulate_keystrokes(keystrokes);
+        self.cx.run_until_parked();
+    }
+
+    /// Runs the command `id` as its button or gesture would; false when it could not execute.
+    pub fn command(&mut self, id: &str) -> bool {
+        let commands = self.shell.read_with(&self.cx, |shell, _| shell.commands().clone());
+        let ran = self.cx.update(|window: &mut Window, cx| CommandRegistry::execute(&commands, id, window, cx));
+        self.cx.run_until_parked();
+        ran
+    }
+
+    /// Advances the shell's clock and runs what became due.
+    pub fn advance(&mut self, by: Duration) {
+        self.clock.advance(by);
+        common::drain(&mut self.cx, by.as_millis() as u64);
+    }
+}
+
+/// The platform's Primary modifier in GPUI's keystroke syntax ("ctrl", or "cmd" on macOS).
+pub fn primary() -> &'static str {
+    if cfg!(target_os = "macos") { "cmd" } else { "ctrl" }
+}

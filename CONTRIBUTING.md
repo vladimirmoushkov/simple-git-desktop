@@ -54,4 +54,4 @@ Commit subjects are short, in the present tense, and say what the change does fo
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [Apache License 2.0](LICENSE), the same license as the project.
+By contributing, you agree that your contributions are licensed under the [GNU General Public License, version 3 or later](LICENSE), the same license as the project.

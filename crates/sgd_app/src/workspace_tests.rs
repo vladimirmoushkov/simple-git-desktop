@@ -446,3 +446,31 @@ fn access_keys_inside_a_dialog_act_on_the_dialog_and_check_boxes_take_them_too(c
     view.press("alt-h");
     assert_eq!(view.read(|workspace, cx| workspace.current_tab(cx)), tab);
 }
+
+// ------------------------------------------------------------------------------------------------ every gesture
+
+/// A key handler that updates the window while the window's own key listener holds it panics ("cannot update
+/// Workspace while it is already being updated"): Ctrl+F, F6 and F7 once did. Every gesture goes through the same
+/// path, so pressing each one proves none of the registered handlers re-enters the window.
+#[gpui::test]
+fn pressing_every_registered_gesture_once_does_not_panic(cx: &mut TestAppContext) {
+    let (_sandbox, mut view) = open(cx, "keys_every_gesture");
+    let os = sgd_workspace::platform::OsInfo::current();
+    let gestures: Vec<(String, String)> = view.shell.read_with(&view.cx, |shell, cx| {
+        shell
+            .commands()
+            .read(cx)
+            .all()
+            .iter()
+            .filter_map(|command| command.gesture().map(|gesture| (command.id().to_string(), gesture.keystroke(os))))
+            .collect()
+    });
+    assert!(gestures.len() >= 15, "the registry's gestures: {gestures:?}");
+    for (id, keystroke) in gestures {
+        view.press(&keystroke);
+        // Whatever it opened (a dialog, a flyout) is closed before the next one.
+        view.press("escape escape");
+        let _ = id;
+    }
+    view.settle();
+}

@@ -9,3 +9,6 @@
 pub mod detail;
 pub mod submodules_pane;
 pub mod submodules_row;
+
+#[cfg(test)]
+mod tests;

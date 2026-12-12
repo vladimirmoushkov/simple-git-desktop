@@ -127,6 +127,8 @@ pub struct Workspace {
     /// while the other tab is shown, so switching back draws it in the same frame.
     changes_comparison: Entity<ComparisonPane>,
     history_comparison: Entity<ComparisonPane>,
+    /// The open stash's file, in the Changes tab while the stash pane covers the lists (C#: `StashComparison`).
+    stash_comparison: Entity<ComparisonPane>,
     /// The sidebar column's focus (a tab stop): the lists' keys, and where focus returns from a flyout. The column
     /// is where C#'s sidebar lists are, so Tab reaches it between the status row and the comparison; every
     /// descendant's focus counts as "in the sidebar" (F6).
@@ -185,6 +187,8 @@ impl Workspace {
         let history_workflow = history.read(cx).comparison().clone();
         let changes_comparison = cx.new(|cx| ComparisonPane::new(changes_workflow, cx));
         let history_comparison = cx.new(|cx| ComparisonPane::new(history_workflow, cx));
+        let stash_workflow = controller.read(cx).stashes().read(cx).comparison().clone();
+        let stash_comparison = cx.new(|cx| ComparisonPane::new(stash_workflow, cx));
         let focus = cx.focus_handle().tab_stop(true);
         let selection_shown = SelectionShown::default();
         // The registry and the sidebar's width first: the areas read them (their bound commands, the columns that
@@ -271,6 +275,7 @@ impl Workspace {
             submodule_detail,
             changes_comparison,
             history_comparison,
+            stash_comparison,
             focus,
             title_scope: cx.focus_handle(),
             comparison_scope: cx.focus_handle(),
@@ -389,8 +394,14 @@ impl Workspace {
         Tab::from(self.view(cx))
     }
 
+    /// The stash pane covers the Changes lists, so its file's comparison takes the Changes comparison's place.
+    fn stash_open(&self, cx: &App) -> bool {
+        self.controller.read(cx).stashes().read(cx).is_open()
+    }
+
     fn active_pane(&self, cx: &App) -> Entity<ComparisonPane> {
         match self.view(cx) {
+            WorkspaceView::Changes if self.stash_open(cx) => self.stash_comparison.clone(),
             WorkspaceView::Changes => self.changes_comparison.clone(),
             WorkspaceView::History => self.history_comparison.clone(),
         }
@@ -532,6 +543,12 @@ impl Workspace {
         if dialog.is_some() {
             return;
         }
+        // Esc, Backspace, Alt+Left and Enter in the stash pane and the Submodules list (agent C).
+        let changes_tab = this.read(cx).changes_tab.clone();
+        if this.read(cx).tab(cx) == Tab::Changes && changes_tab.update(cx, |tab, cx| tab.handle_key(event, cx)) {
+            cx.stop_propagation();
+            return;
+        }
         if CommandRegistry::dispatch_keystroke(&commands, &event.keystroke, window, cx) {
             cx.stop_propagation();
         }
@@ -615,6 +632,16 @@ impl Workspace {
     /// The History tab's comparison pane.
     pub fn history_comparison(&self) -> Option<&Entity<ComparisonPane>> {
         Some(&self.history_comparison)
+    }
+
+    /// A submodule's detail is in the comparison column (C#: `MainWindow.ShowComparison`).
+    pub fn shows_submodule_detail(&self, cx: &App) -> bool {
+        self.tab(cx) == Tab::Changes && !self.stash_open(cx) && self.submodule_detail.read(cx).is_shown(cx)
+    }
+
+    /// The open stash's comparison pane.
+    pub fn stash_comparison(&self) -> Option<&Entity<ComparisonPane>> {
+        Some(&self.stash_comparison)
     }
 
     /// The areas, for tests that drive one.
@@ -722,14 +749,14 @@ impl Workspace {
         let controller = self.controller.read(cx);
         let has_session = controller.has_session();
         let changes_count = controller.session().map(|session| session.status.changes.len());
-        let pane = has_session.then(|| {
-            if self.submodule_detail.read(cx).is_shown(cx) {
-                return self.submodule_detail.clone().into_any_element();
+        // C#: `MainWindow.ShowComparison`: History's, else the open stash's, else a submodule's detail, else Changes'.
+        let pane = has_session.then(|| match tab {
+            Tab::History => self.history_comparison.clone().into_any_element(),
+            Tab::Changes if self.stash_open(cx) => self.stash_comparison.clone().into_any_element(),
+            Tab::Changes if self.submodule_detail.read(cx).is_shown(cx) => {
+                self.submodule_detail.clone().into_any_element()
             }
-            match tab {
-                Tab::Changes => self.changes_comparison.clone().into_any_element(),
-                Tab::History => self.history_comparison.clone().into_any_element(),
-            }
+            Tab::Changes => self.changes_comparison.clone().into_any_element(),
         });
         let shown = match tab {
             Tab::Changes => area(&self.changes_tab, ChangesTab::area_style()).into_any_element(),
@@ -842,7 +869,7 @@ impl Render for Workspace {
                     .child(area(&self.status_bar, StatusBar::area_style())),
             )
             // Level 2: a stopped cherry-pick's band across the window.
-            .child(self.cherry_pick_banner.clone())
+            .child(div().flex_none().w_full().child(self.cherry_pick_banner.clone()))
             // Level 3: sidebar, seam, comparison.
             .child(self.render_body(tab, &palette, cx))
             .child(crate::views::title_bar::app_icon(&palette))

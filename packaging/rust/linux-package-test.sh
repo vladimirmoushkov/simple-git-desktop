@@ -20,6 +20,17 @@ info() { echo "INFO  $*"; }
 . /etc/os-release 2>/dev/null || true
 info "system: ${PRETTY_NAME:-unknown}, $(uname -m); package: $package"
 
+# Container images leave documentation (the man page) out of what a package installs: Ubuntu's and Debian's through
+# dpkg's path-exclude, Fedora's through tsflags=nodocs, Arch's through NoExtract. A desktop system installs it, so the
+# test undoes that first (as packaging/linux/package-test.sh does).
+case "$format" in
+  deb) for f in $(grep -l '^path-exclude' /etc/dpkg/dpkg.cfg.d/* 2>/dev/null); do mv "$f" /tmp/; info "dpkg exclusion removed: $f"; done ;;
+  rpm) for f in /etc/dnf/dnf.conf /etc/dnf/libdnf5.conf.d/*.conf /usr/share/dnf5/libdnf.conf.d/*.conf; do
+         [ -f "$f" ] && grep -q '^tsflags *= *nodocs' "$f" && { sed -i 's/^tsflags *= *nodocs/# &/' "$f"; info "nodocs removed: $f"; }
+       done ;;
+  archlinux) grep -q '^NoExtract' /etc/pacman.conf && { sed -i 's/^NoExtract/# &/' /etc/pacman.conf; info "NoExtract removed: /etc/pacman.conf"; } ;;
+esac
+
 case "$format" in
   deb)
     export DEBIAN_FRONTEND=noninteractive
@@ -52,7 +63,7 @@ case "$format" in
   *) licence=/usr/share/licenses/simple-git-desktop/LICENSE ;;
 esac
 [ -s "$licence" ] && pass "licence $licence" || fail "$licence is missing"
-[ -s /opt/simple-git-desktop/app/licenses/THIRD-PARTY-RUST.md ] && pass "third-party list THIRD-PARTY-RUST.md" || fail "THIRD-PARTY-RUST.md is missing"
+for f in THIRD-PARTY-LICENSES.txt Inter-OFL.txt JetBrainsMono-OFL.txt Lucide-LICENSE.txt; do [ -s "/opt/simple-git-desktop/app/licenses/$f" ] || fail "app/licenses/$f is missing"; done
 grep -q '^StartupWMClass=simple-git-desktop$' "$desktop" && pass "StartupWMClass matches the app id (simple-git-desktop)" || fail "StartupWMClass is not simple-git-desktop"
 grep -q '^Icon=simple-git-desktop$' "$desktop" && grep -q '^Exec=simple-git-desktop ' "$desktop" && pass "menu entry names the command and the icon" || fail "menu entry Exec or Icon"
 

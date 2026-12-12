@@ -14,11 +14,15 @@ fn main() {
     let commit = std::env::var("SGD_COMMIT").unwrap_or_default();
     println!("cargo:rustc-env=SGD_COMMIT={commit}");
 
+    // `embed-resource` is a build dependency on Windows hosts only (Cargo.toml), and the app is never cross-compiled,
+    // so the host's cfg decides; the target check stays for clarity.
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         windows::embed(&commit);
     }
 }
 
+#[cfg(windows)]
 mod windows {
     use std::path::PathBuf;
 

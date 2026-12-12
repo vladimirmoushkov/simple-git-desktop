@@ -311,11 +311,14 @@ fn command_button(
     focus: &FocusHandle,
     cx: &App,
 ) -> ChromeButton {
-    ChromeButton::bound(id, focus, Shape::Icon, icon_glyph(icon, 14.), command_id, None, cx)
+    let enabled = command::command(command_id, cx).enabled;
+    ChromeButton::bound(id, focus, Shape::Icon, icon_glyph(icon, 14., enabled, Palette::get(cx)), command_id, None, cx)
         .probe(if command_id == workspace_commands::OPEN_FOLDER { "status:folder" } else { "status:terminal" })
 }
 
-/// An icon drawn in the button's text colour (`currentColor`): the button sets the colour and hover changes it.
-pub(super) fn icon_glyph(path: &'static str, size: f32) -> gpui::Svg {
-    gpui::svg().path(path).size(px(size)).flex_none()
+/// An icon for a chrome button: muted, brighter while the button is hovered (`ChromeButton` is the "chrome-button"
+/// group), the chrome line colour while it cannot run.
+pub(super) fn icon_glyph(path: &'static str, size: f32, enabled: bool, palette: &Palette) -> gpui::Svg {
+    let color = if enabled { palette.chrome_muted } else { palette.chrome_line };
+    crate::kit::icon(path, size, color)
 }

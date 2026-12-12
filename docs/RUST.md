@@ -237,12 +237,37 @@ be cached itself.
 
 ### Focus and keys
 
-The window's root owns the focus handle of the lists (`SgWorkspace` key context): Up and Down go to the shown tab's
-`move_selection`, and every other key reaches `CommandRegistry::dispatch_keystroke` (C#: `KeyboardShortcuts`),
-except while a dialog is open. F6 and Shift+F6 move focus between that handle and the shown comparison pane. A
-flyout returns focus to the root handle when it closes (`TitleBar::new` takes it); dialogs return focus themselves
-(`DialogHost`). A view's own keys are GPUI actions bound in its key context with a `bind_keys` called from
-`app::run` (see `title_bar::selector`).
+The **sidebar column** owns the window's focus handle (`Workspace::focus`, a tab stop): it is where the C# sidebar's lists
+are. The root carries the `SgWorkspace` key context and its handlers, so they see every key whatever has focus inside
+the window: Up and Down go to the shown tab's `move_selection`, Shift+Up and Shift+Down to History's `extend_selection`,
+Tab and Shift+Tab to `Window::focus_next` and `focus_prev` over the tab stops in paint order (title, status row,
+view tabs, sidebar, splitter, comparison), and every other key reaches `CommandRegistry::dispatch_keystroke` (C#:
+`KeyboardShortcuts`), except while a dialog is open. That key handler is a plain window closure, **not** a
+`cx.listener`: the handlers of the window's own commands (F6, search, the flyouts) update `Workspace`, which a listener
+holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` guards it.
+
+- **F6 and Shift+F6** (`Workspace::panes`) visit title, sidebar and comparison (title and welcome view while nothing is
+  open); a pane without a target (the title, until `TitleBar::focus_target` exists) is skipped. "Focus is in a pane"
+  means its scope handle contains the focused element (`title_scope`, `focus`, `comparison_scope`).
+- **Focus that returns:** when the focused element leaves the tree, `on_focus_lost` moves focus to the closest
+  ancestor that can take it, else to the sidebar's handle (the welcome view's first action while it shows). Flyouts
+  return focus to the sidebar handle when they close (`TitleBar::new` takes it); dialogs return focus themselves
+  (`DialogHost`). Start-up focus on the welcome view's first action is placed only until the user types or clicks.
+- **The view tabs** are one tab stop (a named tab list); Left and Right switch the tab through the commands.
+- **The sidebar's splitter** (`views::splitter`): `SidebarWidth` is the model (382, 258 to 540), a global the title bar
+  and status row read (`sidebar_width`, `sidebar_column_width`); the handle drags (GPUI drag) and takes Left, Right,
+  Home and End; the width goes to the settings 400 ms after it stops changing.
+- **Access keys** (`controls::access_keys`): `Button::marked("_Add…")`, `CheckBox::marked` and command buttons (the
+  registry's `access_text`) register their key while they render; the window clears the list each frame and
+  `Workspace::on_key_down` asks `AccessKeys::activate` first (inside the open dialog, or the window). The letter is
+  underlined while Alt is held, the help text ends "(Alt+A)" (UI Automation has no accelerator key here). Windows and
+  Linux only. Field labels (`Label.field` targets) are not ported (`docs/RUST-GAPS.md`). Underscores in text that
+  comes from the user must go through `Button::new`, which never parses.
+- `SGD_STATUS_DEMO=busy|busy-plain|busy-long|error|error-long|notice|notice-two|notice-long` puts the status row into a
+  state 1.5 s after the window opens, for `tools/gpui/capture.cs` (`views/status_bar/demo.rs`).
+
+A view's own keys are GPUI actions bound in its key context with a `bind_keys` called from `app::run` (see
+`title_bar::selector`; the window's own are in `workspace::bind_keys`).
 The stash pane and the Submodules list have no focus handle of their own: their Esc, Backspace, Alt+Left and Enter go through
 `Workspace::on_key_down` to `ChangesTab::handle_key`, and Up and Down through `ChangesTab::move_selection`.
 

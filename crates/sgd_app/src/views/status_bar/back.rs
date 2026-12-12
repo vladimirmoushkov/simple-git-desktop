@@ -7,7 +7,7 @@ use gpui::{AnyElement, App, FocusHandle, IntoElement, ParentElement, Styled, Win
 use sgd_workspace::commands::submodule_commands;
 use sgd_workspace::shell::StatusViewModel;
 
-use super::{ChromeButton, Shape, icon_glyph};
+use super::{ChromeButton, Shape};
 use crate::kit::ic;
 
 /// The Back button, while a submodule is open and the row shows the path or a notice.
@@ -20,7 +20,7 @@ pub(super) fn button(status: &StatusViewModel, focus: &FocusHandle, _window: &Wi
         .flex_row()
         .items_center()
         .gap(px(4.))
-        .child(icon_glyph(ic::CHEVRON_LEFT, 12.))
+        .child(crate::kit::icon(ic::CHEVRON_LEFT, 12., crate::palette::Palette::get(cx).chrome_accent))
         .child(status.back_text().clone());
     // The accessible name is the command's label ("Back"), as in C# (`CommandBinder` names the button); the text beside
     // the chevron says where to.

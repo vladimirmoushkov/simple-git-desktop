@@ -474,3 +474,25 @@ fn pressing_every_registered_gesture_once_does_not_panic(cx: &mut TestAppContext
     }
     view.settle();
 }
+
+#[gpui::test]
+fn shift_down_and_shift_up_extend_the_commit_selection_in_history(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("keys_extend");
+    let checkout = sandbox.repository("orchard", &[("a.txt", "one\n")]);
+    for n in 2..=4 {
+        sandbox.write(&checkout, "a.txt", &format!("v{n}\n"));
+        sandbox.commit(&checkout, &format!("change {n}"));
+    }
+    let mut view = ViewHarness::open(cx, &checkout);
+    view.press(&format!("{}-2", primary()));
+    assert!(view.wait_until(|workspace, cx| !workspace.history_commits(cx).is_empty()));
+    view.settle();
+    view.click("commit:0");
+    assert_eq!(view.read(|workspace, cx| workspace.history_selected_count(cx)), 1);
+    view.press("shift-down");
+    assert_eq!(view.read(|workspace, cx| workspace.history_selected_count(cx)), 2, "Shift+Down grows the selection");
+    view.press("shift-down");
+    assert_eq!(view.read(|workspace, cx| workspace.history_selected_count(cx)), 3);
+    view.press("shift-up");
+    assert_eq!(view.read(|workspace, cx| workspace.history_selected_count(cx)), 2, "Shift+Up shrinks it");
+}

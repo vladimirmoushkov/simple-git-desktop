@@ -16,6 +16,8 @@ pub const UNDO_COMMIT: &str = "history.undoCommit";
 pub const SQUASH_COMMITS: &str = "history.squash";
 
 // The comparison's commands (both tabs).
+pub const FIND: &str = "comparison.find";
+pub const FIND_PREVIOUS: &str = "comparison.findPrevious";
 pub const PREVIOUS_CHANGE: &str = "comparison.previousChange";
 pub const NEXT_CHANGE: &str = "comparison.nextChange";
 pub const REVEAL_FILE: &str = "comparison.revealFile";
@@ -102,6 +104,19 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .access_scope(MENU_SCOPE),
     )?;
 
+    registry.register(
+        CommandSpec::new(FIND, "Find in comparison")
+            .description("Search the displayed code or go to the next match")
+            .gesture("F3")
+            .icon("IconSearch")
+            .flags(needs),
+    )?;
+    registry.register(
+        CommandSpec::new(FIND_PREVIOUS, "Previous match")
+            .description("Go to the previous match in the comparison")
+            .gesture("Shift+F3")
+            .flags(needs),
+    )?;
     registry.register(
         CommandSpec::new(PREVIOUS_CHANGE, "Previous change")
             .description("Go to the previous change")

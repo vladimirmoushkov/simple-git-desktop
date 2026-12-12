@@ -237,6 +237,12 @@ The Staged comparison marks its changed source rows directly. Only a file presen
 second patch. `LineStaging` reads that index patch on a worker and maps its added line numbers to the old line
 numbers in the working comparison. A new document retires the old task. The result is a bitset indexed by source
 row, separate from the picks for the next operation. The drawing code and the visible AccessKit nodes share it.
+### Comparison search
+
+The comparison creates its Find field only when opened. The worker in `sgd_workspace::comparison::find` searches
+the current layout’s display rows with a cancellation token. The pane retires the task and advances a generation on
+every query, layout and document change. Only the current hit goes to the drawn element. Limit the result list to
+20,000 hits. The status shows a plus sign if the query needs narrowing.
 
 ### Bounds probes
 

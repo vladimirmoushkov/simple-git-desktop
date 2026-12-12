@@ -7,6 +7,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+mod find;
 pub(crate) mod icons;
 mod line_bar;
 #[cfg(any(test, feature = "selfcheck"))]
@@ -175,6 +176,8 @@ pub struct ComparisonPane {
     pending_shown: Option<(DiffRequest, usize)>,
     /// Line staging (the Changes pane only): the bar in the header and the line commands in the menu.
     lines: Option<Entity<LineStaging>>,
+    find: Option<find::FindBar>,
+    find_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -237,6 +240,8 @@ impl ComparisonPane {
             more_bounds: Rc::default(),
             pending_shown: None,
             lines: None,
+            find: None,
+            find_generation: 0,
             _subscriptions: subscriptions,
         };
         let pane = cx.weak_entity();
@@ -377,6 +382,7 @@ impl ComparisonPane {
             }
             None => self.diff.update(cx, |diff, cx| diff.set_document(None, false, cx)),
         }
+        self.search_again(cx);
         cx.notify();
     }
 
@@ -419,6 +425,7 @@ impl ComparisonPane {
     pub fn is_idle(&self, cx: &App) -> bool {
         self.workflow.read(cx).is_idle()
             && !self.lines.as_ref().is_some_and(|lines| lines.read(cx).reading_staged_lines())
+            && !self.finding()
     }
 
     /// The row count of the rows on screen (None while there are no rows, e.g. a notice).
@@ -435,9 +442,12 @@ impl ComparisonPane {
 
     /// The layout (Unified, Split, Stacked), shared with the settings by the shell.
     pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
-        self.layout = layout;
-        self.diff.update(cx, |diff, cx| diff.set_layout(layout, cx));
-        cx.notify();
+        if self.layout != layout {
+            self.layout = layout;
+            self.diff.update(cx, |diff, cx| diff.set_layout(layout, cx));
+            self.search_again(cx);
+            cx.notify();
+        }
     }
 
     pub fn layout(&self) -> Layout {
@@ -531,8 +541,7 @@ impl Render for ComparisonPane {
             .absolute()
             .size_0()
         });
-        let _ = window;
-
+        let find = self.find_bar(window, cx);
         let header = self.render_header(&palette, cx);
         let content = match body {
             Body::Rows => {
@@ -584,6 +593,7 @@ impl Render for ComparisonPane {
             .text_color(palette.text)
             .child(header)
             .child(div().h(px(1.0)).w_full().bg(palette.line))
+            .children(find)
             .child(content)
             .child(self.menu.clone())
             .child(self.context_menu.clone())
@@ -783,6 +793,8 @@ impl ComparisonPane {
                 .tooltip(tip(if enabled { view.tooltip.clone() } else { view.description.clone() }))
         };
 
+        let find = command::command(history_commands::FIND, cx);
+        let searchable = self.diff.read(cx).has_rows();
         let more_bounds = self.more_bounds.clone();
         let toolbar = div()
             .flex()
@@ -861,6 +873,30 @@ impl ComparisonPane {
                     .relative()
                     .child(crate::kit::probe("diff:next"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.next_change(cx))),
+            )
+            .child(
+                div()
+                    .id("find-in-comparison")
+                    .a11y(find.a11y().disabled(!searchable).expanded(self.find.is_some()))
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .when(self.find.is_some(), |d| d.bg(palette.accent_soft))
+                    .when(searchable, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(palette.row_hover))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_find(window, cx)))
+                    })
+                    .child(crate::kit::icon(
+                        crate::kit::ic::SEARCH,
+                        16.,
+                        if searchable { palette.text_muted } else { palette.text_disabled },
+                    ))
+                    .relative()
+                    .child(crate::kit::probe("toolbar:find"))
+                    .tooltip(tip(find.tooltip)),
             )
             .child(
                 div()

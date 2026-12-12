@@ -30,6 +30,7 @@ use gpui::{
 };
 use sgd_model::{Document, FILLER, Layout, Row, RowKind};
 use sgd_workspace::commands::changes_commands;
+use sgd_workspace::comparison::find::Match;
 use sgd_workspace::workflow::{LineAction, LineStaging, StagedLines, line_id};
 
 use super::selection::{self, Extend, Selection};
@@ -203,6 +204,7 @@ pub struct DiffView {
     restore: Option<Restore>,
     signalled_first: bool,
     selection: Option<Selection>,
+    found: Option<Match>,
     on_context_menu: Option<ContextMenuHandler>,
     /// Line staging (the Changes comparison only).
     staging: Option<Entity<LineStaging>>,
@@ -263,6 +265,7 @@ impl DiffView {
             restore: None,
             signalled_first: false,
             selection: None,
+            found: None,
             on_context_menu: None,
             staging: None,
             marks: LineMarks::default(),
@@ -727,6 +730,26 @@ impl DiffView {
             cx.emit(DiffEvent::Viewport);
             cx.notify();
         }
+    }
+
+    /// Only the active hit is painted. It is independent of the copy selection and picked Git lines.
+    pub(super) fn show_match(&mut self, found: Option<Match>, cx: &mut Context<Self>) {
+        self.found = found;
+        if let Some(hit) = found {
+            self.reveal_row(hit.row, cx);
+            let start = hit.start as f32 * self.cw;
+            let end = hit.end as f32 * self.cw;
+            let width = self.code_viewport_width() - CODE_PADDING;
+            let x = if start < self.offset_x {
+                start
+            } else if end > self.offset_x + width {
+                (end - width).min(start)
+            } else {
+                self.offset_x
+            };
+            self.scroll_to(self.offset_y, Some(x), cx);
+        }
+        cx.notify();
     }
 
     // ----- change navigation -----
@@ -1886,6 +1909,21 @@ impl DiffView {
                     inline,
                     origin,
                 );
+                if let Some(hit) = self.found
+                    && hit.pane == usize::from(!is_before)
+                    && hit.row == index
+                {
+                    let left = x + hit.start as f32 * self.cw;
+                    let width = (hit.end - hit.start) as f32 * self.cw;
+                    window.paint_quad(quad(
+                        rel(left - 1., top + 1., width + 2., LINE_HEIGHT - 2.),
+                        px(2.),
+                        Hsla::transparent_black(),
+                        1.5,
+                        palette.focus_ring,
+                        BorderStyle::default(),
+                    ));
+                }
             });
             index += 1;
         }

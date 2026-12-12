@@ -120,6 +120,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "line-sides",
                 vec![
                     // publishing.md has one staged replacement. Let the comparison finish before Space.
+                    Step::Click("layout:split"),
                     Step::Click("staged:0"),
                     Step::Shot("ready"),
                     Step::Keys("f6 space"),
@@ -130,9 +131,21 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                     Step::Shot("added"),
                     Step::Click("layout:stacked"),
                     Step::Shot("stacked"),
+                    // Layout is shared across windows. Leave the following size and scene in Split.
+                    Step::Click("layout:split"),
                 ],
             ));
             scenes.push(scene("partial", vec![Step::Click("unstaged:1"), Step::Shot("staged-context")]));
+            scenes.push(scene(
+                "find",
+                vec![
+                    Step::Click("toolbar:find"),
+                    Step::Keys("s e e"),
+                    Step::Shot("match"),
+                    Step::Keys("x"),
+                    Step::Shot("empty"),
+                ],
+            ));
             scenes.push(scene("file-actions", vec![Step::Click("toolbar:more"), Step::Shot("")]));
             scenes
         }

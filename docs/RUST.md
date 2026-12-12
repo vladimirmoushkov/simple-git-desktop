@@ -30,9 +30,10 @@ everyone porting the rest. AGENTS.md still applies in full, in particular "Keep 
 Rules of thumb: a type that a view only displays lives in `sgd_workspace`; anything that draws lives in `sgd_app`;
 anything that runs Git lives in `sgd_core`. `sgd_workspace` never imports `ui`, `theme` or a `Render` impl.
 
-The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version, the same as `<Version>`
-in `src/SimpleGit.Desktop/SimpleGit.Desktop.csproj` while both apps exist: the update check, About and Copy
-diagnostics read it (`CARGO_PKG_VERSION`), and a lower one would offer the current release as an update.
+The crates' version (`[workspace.package] version` in `Cargo.toml`) is the product version: the update check, About,
+Copy diagnostics and the packages read it (`CARGO_PKG_VERSION`). The Rust edition is version 1.0 (pre-releases
+`1.0.0-rc.N`, written `rc.N` so that rc.10 sorts after rc.2, and ordered before 1.0.0 as Semantic Versioning orders
+them); the C# app stays at 0.34.3 and gets no further release.
 
 ## Porting
 

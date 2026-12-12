@@ -288,6 +288,11 @@ descendant, so a screen reader reads that row.
   Shift+F10 (`ShowContextMenu`, bound in `SgWorkspace`) open it by the selected row while the lists hold the focus:
   `ChangesTab::open_context_menu` (a Changes file, or the open stash's file), `HistoryTab::open_context_menu` (the shown
   commit). A new context menu must do the same; the diff's (C#: `DiffView`) is not ported yet.
+- **Text fields per OS** (`text_input::bindings`, `controls::text_area::bindings`, unit-tested for both): Select all and the
+  clipboard are Ctrl+A, C, V and X on Windows and Linux, and Cmd+A, C, V and X on macOS, where Ctrl+A is the line start and
+  Ctrl+E the line end (Cocoa). Primary+Enter (the composer's Commit) is Cmd+Enter on the Mac through the command registry's
+  chord (`CommandRegistry::dispatch_keystroke`, unit-tested for `OsFamily::MacOs`); the text area's own Enter is a newline only
+  without a modifier. None of this was run on a Mac (no Mac here).
 - **Down in History's search box** moves into the commit list without changing the selection and Up there does nothing
   (C#: `OnSearchKeyDown`, `Workspace::search_box_arrow`).
 

@@ -108,7 +108,13 @@ impl Focusable for CommandMenu {
 impl CommandMenu {
     /// `name` is the accessible name of the menu ("Commit actions").
     pub fn new(name: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
-        Self { name: name.into(), min_width: DEFAULT_MIN_WIDTH, focus: cx.focus_handle(), open: None, return_focus: None }
+        Self {
+            name: name.into(),
+            min_width: DEFAULT_MIN_WIDTH,
+            focus: cx.focus_handle(),
+            open: None,
+            return_focus: None,
+        }
     }
 
     /// The least width the menu has from now on (default 180 px; C#'s sync menu is about 300).
@@ -188,8 +194,9 @@ impl CommandMenu {
                         tooltip: command.tooltip,
                         gesture: command.gesture,
                         icon: own_icon.or_else(|| {
-                            command::registry(cx)
-                                .and_then(|registry| registry.read(cx).get(id).and_then(|command| command.icon().cloned()))
+                            command::registry(cx).and_then(|registry| {
+                                registry.read(cx).get(id).and_then(|command| command.icon().cloned())
+                            })
                         }),
                         enabled: command.enabled,
                     });
@@ -441,9 +448,9 @@ fn menu_icon(key: &str) -> Option<MenuIcon> {
         ),
         "IconPull" => MenuIcon::Path("M12 17 V3 M6 11 l6 6 l6 -6 M19 21 H5"),
         "IconPush" => MenuIcon::Path("M18 9 l-6 -6 l-6 6 M12 3 v14 M5 21 h14"),
-        "IconPublish" => MenuIcon::Path(
-            "M12 13 v8 M5 16.75 A7 7 0 1 1 15.71 9 h1.79 a4.5 4.5 0 0 1 1.5 8.742 M9 16 l3 -3 l3 3",
-        ),
+        "IconPublish" => {
+            MenuIcon::Path("M12 13 v8 M5 16.75 A7 7 0 1 1 15.71 9 h1.79 a4.5 4.5 0 0 1 1.5 8.742 M9 16 l3 -3 l3 3")
+        }
         "IconSquash" => MenuIcon::Path(crate::comparison::icons::SQUASH),
         "IconCommit" => MenuIcon::Path(crate::comparison::icons::COMMIT),
         "IconOpenExternal" => MenuIcon::Path(

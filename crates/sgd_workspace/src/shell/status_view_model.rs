@@ -187,7 +187,9 @@ impl StatusViewModel {
         let idle_text = match (&notice, session) {
             (Some(notice), _) => notice.clone(),
             (None, Some(session)) => match &session.status.operation {
-                Some(operation) if operation != CHERRY_PICK_IN_PROGRESS => format!("{operation}. Continue in Terminal.").into(),
+                Some(operation) if operation != CHERRY_PICK_IN_PROGRESS => {
+                    format!("{operation}. Continue in Terminal.").into()
+                }
                 _ => session.checkout_path().into(),
             },
             (None, None) => "No repository is open".into(),

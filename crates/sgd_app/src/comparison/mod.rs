@@ -606,7 +606,8 @@ impl ComparisonPane {
 
         // It takes what the toolbar leaves, less 8 px: the name and the folder trim (C#: `ShrinkPanel`), the counts and
         // the tag keep their width, and nothing touches the layout segments.
-        let mut left = div().id("comparison-title").flex().flex_1().items_center().min_w_0().mr(px(8.0)).overflow_hidden();
+        let mut left =
+            div().id("comparison-title").flex().flex_1().items_center().min_w_0().mr(px(8.0)).overflow_hidden();
         if let Some(request) = &request {
             let (name, directory) = split_path(&request.path);
             let renamed = request.old_path.as_ref().filter(|old| *old != &request.path);

@@ -3,7 +3,9 @@
 //! `Views/HistoryView.axaml`, over `HistoryWorkflow`'s branch choice (the checked-out branch first). Above the search
 //! box. The ● mark and the muted rows of commits the checked-out branch already has belong to `commit_list.rs`.
 
-use gpui::{Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px};
+use gpui::{
+    Context, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px,
+};
 use sgd_workspace::workflow::HistoryBranch;
 
 use super::HistoryTab;
@@ -21,7 +23,12 @@ pub(super) fn branch_key(branch: &HistoryBranch) -> SharedString {
 
 impl HistoryTab {
     /// The branch row (margin 12, 8, 8, 0): "History of", the picker (230 px at most) and the note.
-    pub(super) fn branch_row(&self, palette: &Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn branch_row(
+        &self,
+        palette: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let (items, selected, note) = {
             let history = self.history.read(cx);
             let items: Vec<DropItem> = history

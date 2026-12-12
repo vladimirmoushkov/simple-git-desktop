@@ -418,6 +418,7 @@ impl ComparisonPane {
     /// Nothing is being read, built or coloured.
     pub fn is_idle(&self, cx: &App) -> bool {
         self.workflow.read(cx).is_idle()
+            && !self.lines.as_ref().is_some_and(|lines| lines.read(cx).reading_staged_lines())
     }
 
     /// The row count of the rows on screen (None while there are no rows, e.g. a notice).

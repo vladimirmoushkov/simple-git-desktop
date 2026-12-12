@@ -231,6 +231,13 @@ global (`dialogs::DialogCommands`). When the accessibility layer lands, it sets 
 (description) and accelerator key (gesture) in `bind_command`, so every bound control gets them. Hard-coded tooltips on
 command buttons are a bug.
 
+### Staged status in the gutter
+
+The Staged comparison marks its changed source rows directly. Only a file present in both Changes lists needs a
+second patch. `LineStaging` reads that index patch on a worker and maps its added line numbers to the old line
+numbers in the working comparison. A new document retires the old task. The result is a bitset indexed by source
+row, separate from the picks for the next operation. The drawing code and the visible AccessKit nodes share it.
+
 ### Bounds probes
 
 `kit::probe(id)` (defined in `views/probe.rs`) records its parent's window bounds under `id` for the bench, the view

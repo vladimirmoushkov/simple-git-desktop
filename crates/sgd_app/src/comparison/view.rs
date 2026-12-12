@@ -30,7 +30,7 @@ use gpui::{
 };
 use sgd_model::{Document, FILLER, Layout, Row, RowKind};
 use sgd_workspace::commands::changes_commands;
-use sgd_workspace::workflow::{LineAction, LineStaging, line_id};
+use sgd_workspace::workflow::{LineAction, LineStaging, StagedLines, line_id};
 
 use super::selection::{self, Extend, Selection};
 use crate::controls::a11y::{A11y, AccessibleExt as _, LiveSetting};
@@ -110,6 +110,7 @@ struct LineMarks {
     doc: usize,
     enabled: bool,
     picked: Vec<u64>,
+    staged: StagedLines,
     /// `LineStaging::revision` of `picked`.
     revision: Option<u64>,
     count: usize,
@@ -216,6 +217,7 @@ pub struct DiffView {
     hover_line: Option<GutterLine>,
     /// The number writes one line. The box and marker toggle the selection.
     hover_number: bool,
+    hover_staged: bool,
     /// The row under the pointer, any column (its hunk shows the hunk action).
     hover_row: Option<usize>,
     /// Where the hunk action was drawn (window coordinates): a press there is the button's, not the diff's.
@@ -269,6 +271,7 @@ impl DiffView {
             line_anchor: None,
             hover_line: None,
             hover_number: false,
+            hover_staged: false,
             hover_row: None,
             hunk_button: Rc::default(),
             _lines_observer: None,
@@ -290,6 +293,7 @@ impl DiffView {
         let marks = &mut self.marks;
         marks.doc = staging.shown().map_or(0, |shown| Arc::as_ptr(&shown.document) as usize);
         marks.enabled = staging.enabled();
+        marks.staged = staging.staged_lines().clone();
         if marks.revision != Some(staging.revision()) {
             marks.revision = Some(staging.revision());
             marks.picked.clear();
@@ -320,6 +324,7 @@ impl DiffView {
         self.line_anchor = None;
         self.hover_line = None;
         self.hover_number = false;
+        self.hover_staged = false;
         self.hover_row = None;
         if matches!(self.drag, Drag::Lines { .. } | Drag::Number { .. }) {
             self.drag = Drag::None;
@@ -616,7 +621,13 @@ impl DiffView {
     fn gutter_width(&self, doc: &Document) -> f32 {
         let numbers = if self.layout == Layout::Unified { 2.0 } else { 1.0 };
         let pick = if self.staging_on() { PICK_WIDTH } else { 0.0 };
-        pick + numbers * self.number_width(doc) + MARKER_WIDTH
+        let status = if self.has_staged_column() { MARKER_WIDTH } else { 0.0 };
+        pick + numbers * self.number_width(doc) + status + MARKER_WIDTH
+    }
+
+    fn has_staged_column(&self) -> bool {
+        !matches!(self.marks.staged, StagedLines::None)
+            && self.doc.as_ref().is_some_and(|doc| Arc::as_ptr(doc) as usize == self.marks.doc)
     }
 
     fn extent_width(&self, doc: &Document) -> f32 {
@@ -973,9 +984,14 @@ impl DiffView {
         self.changed_gutter_line(x, rect, line).map(|line| (rect, line))
     }
 
+    fn in_status_slot(&self, x: f32, rect: PaneRect, doc: &Document) -> bool {
+        let end = rect.x + self.gutter_width(doc) - MARKER_WIDTH;
+        self.has_staged_column() && (end - MARKER_WIDTH..end).contains(&x)
+    }
+
     fn changed_gutter_line(&self, x: f32, rect: PaneRect, line: GutterLine) -> Option<GutterLine> {
         let doc = self.doc.as_ref()?;
-        if x >= rect.x + self.gutter_width(doc) {
+        if x >= rect.x + self.gutter_width(doc) || self.in_status_slot(x, rect, doc) {
             return None;
         }
         let source = doc.row(self.source_line(line)?);
@@ -1086,6 +1102,34 @@ impl DiffView {
         for (pane, rect) in self.pane_rects().into_iter().enumerate() {
             let end = ((self.offset_y + rect.h) / LINE_HEIGHT).ceil() as usize;
             for row in first..end.min(self.row_count()) {
+                let visible = doc.pane_rows(layout, pane)[row];
+                if visible != FILLER && self.has_staged_column() {
+                    let source = doc.row(visible);
+                    if self.marks.staged.contains(visible, source.is_change()) {
+                        let label = if source.is_added() {
+                            format!("Staged addition, line {}", source.new_line())
+                        } else if source.is_change() {
+                            format!("Staged removal, line {}", source.old_line())
+                        } else {
+                            format!("Staged line {}", source.old_line())
+                        };
+                        let top = row as f32 * LINE_HEIGHT - self.offset_y;
+                        nodes.push(
+                            div()
+                                .id(("diff-staged", row * 2 + pane))
+                                .a11y(A11y::text(label))
+                                .absolute()
+                                .left(px(rect.x + self.gutter_width(doc) - 2. * MARKER_WIDTH))
+                                .top(px(rect.y + top.max(0.)))
+                                .w(px(MARKER_WIDTH))
+                                .h(px((top + LINE_HEIGHT).min(rect.h) - top.max(0.)))
+                                .into_any_element(),
+                        );
+                    }
+                }
+                if !self.staging_on() {
+                    continue;
+                }
                 let Some(id) = line_id(doc, layout, pane, row) else { continue };
                 let source = doc.row(id);
                 let (kind, number) =
@@ -1153,7 +1197,20 @@ impl DiffView {
         let row = hit.map(|(_, line)| line.row).filter(|&row| row < self.row_count());
         let line = hit.and_then(|(rect, line)| self.changed_gutter_line(x, rect, line));
         let number = hit.is_some_and(|(rect, hit)| line.is_some() && self.on_number(x, rect, hit));
-        if row == self.hover_row && line == self.hover_line && number == self.hover_number {
+        let staged = hit.is_some_and(|(rect, hit)| {
+            let Some(doc) = &self.doc else { return false };
+            if !self.in_status_slot(x, rect, doc) {
+                return false;
+            }
+            doc.pane_rows(self.layout, hit.pane)
+                .get(hit.row)
+                .is_some_and(|&id| id != FILLER && self.marks.staged.contains(id, doc.row(id).is_change()))
+        });
+        if row == self.hover_row
+            && line == self.hover_line
+            && number == self.hover_number
+            && staged == self.hover_staged
+        {
             return;
         }
         // Redraw only for what shows: the gutter's hover tint, and the hunk action (its hunk, or none).
@@ -1161,9 +1218,11 @@ impl DiffView {
             let lines = view.staging.as_ref()?.read(cx);
             row.map(|row| lines.hunk_of(view.layout, row))
         };
-        let visible_change = line != self.hover_line
+        let visible_change = staged != self.hover_staged
+            || line != self.hover_line
             || number != self.hover_number
             || hunk_of(self, row) != hunk_of(self, self.hover_row);
+        self.hover_staged = staged;
         self.hover_number = number;
         self.hover_row = row;
         self.hover_line = line;
@@ -1672,6 +1731,7 @@ impl DiffView {
         let last = (first + visible).min(count - 1);
         let numbers_left = pane.x + if staging { PICK_WIDTH } else { 0.0 };
         let code_left = pane.x + gutter;
+        let status_left = code_left - 2. * MARKER_WIDTH;
         let code_w = (pane.w - gutter).max(0.0);
 
         window.paint_quad(fill(rel(pane.x, pane.y, gutter, pane.h), palette.diff_gutter_bg));
@@ -1763,6 +1823,12 @@ impl DiffView {
                     palette.focus_ring,
                     BorderStyle::default(),
                 ));
+            }
+
+            // The unboxed tick is index status, independent of the checkbox for the next operation.
+            if self.has_staged_column() && self.marks.staged.contains(id, row.is_change()) {
+                let check = rel(status_left + 1., top + 3., 14., 14.);
+                let _ = window.paint_svg(check, ic::CHECK.into(), None, Default::default(), palette.accent, cx);
             }
 
             // Line numbers and marker.
@@ -2407,6 +2473,7 @@ impl Render for DiffView {
         div()
             .id("diff")
             .a11y(comparison)
+            .when(self.hover_staged, |d| d.tooltip(crate::kit::tip("Already staged")))
             .when(self.staging_on() && self.hover_line.is_some(), |d| {
                 if self.hover_number {
                     let id = self.single_command();
@@ -2429,7 +2496,9 @@ impl Render for DiffView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.key_down(event, window, cx)))
             .child(DiffElement { view: cx.entity() })
-            .when(window.is_a11y_active() && self.staging_on(), |d| d.children(self.accessible_lines(cx)))
+            .when(window.is_a11y_active() && (self.staging_on() || self.has_staged_column()), |d| {
+                d.children(self.accessible_lines(cx))
+            })
             .children(hunk_action)
             .children(status)
     }

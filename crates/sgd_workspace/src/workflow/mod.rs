@@ -54,7 +54,7 @@ pub use history_workflow::{
 };
 pub use items::{CommitItem, FileItem, FileStatusKind};
 pub use line_staging::{
-    LineAction, LineStaging, LineStagingEvent, action_for, band_rows, hunk_of, hunk_rows, line_id, pick_of,
+    LineAction, LineStaging, LineStagingEvent, StagedLines, action_for, band_rows, hunk_of, hunk_rows, line_id, pick_of,
 };
 pub use startup_read::StartupRead;
 pub use stash_actions::{StashActions, StashDialog};

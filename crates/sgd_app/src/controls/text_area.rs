@@ -196,6 +196,17 @@ impl TextArea {
         }
     }
 
+    /// Puts the caret (no selection) at the byte `offset`, or the end of the text when that is beyond it.
+    pub fn set_caret(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let mut offset = offset.min(self.content.len());
+        while !self.content.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        self.selected_range = offset..offset;
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.content.as_ref() != text {
             self.sync_text(text, cx);

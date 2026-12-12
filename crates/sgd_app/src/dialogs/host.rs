@@ -28,6 +28,7 @@ use sgd_workspace::dialogs::{AnyDialog, DialogDefault, DialogService, DialogServ
 
 use super::ModalOpen;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
+use crate::controls::button::{clear_host_ring, focus_with_ring};
 use crate::controls::{Button, ButtonKind, scroll_thumb};
 use crate::palette::Palette;
 
@@ -161,18 +162,18 @@ impl DialogHost {
             (state.default_button() == DialogDefault::Cancel, state.has_cancel())
         };
         if default_cancel && has_cancel {
-            window.focus(&self.cancel_button, cx);
+            focus_with_ring(&self.cancel_button, window, cx);
             return;
         }
         let field = self.bodies.get(&dialog.entity_id()).and_then(|(_, body)| (body.first_focus)(cx));
         if let Some(handle) = field {
-            window.focus(&handle, cx);
+            focus_with_ring(&handle, window, cx);
         } else if dialog.can_accept(cx) {
-            window.focus(&self.primary_button, cx);
+            focus_with_ring(&self.primary_button, window, cx);
         } else if has_cancel {
-            window.focus(&self.cancel_button, cx);
+            focus_with_ring(&self.cancel_button, window, cx);
         } else {
-            window.focus(&self.primary_button, cx);
+            focus_with_ring(&self.primary_button, window, cx);
         }
     }
 
@@ -411,6 +412,7 @@ impl Render for DialogHost {
             // Whatever is clicked, focus stays in the dialog: the window's own focusable ancestors must not take it
             // (a control that is clicked focuses itself in its own handler). A click on the scrim does nothing.
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                clear_host_ring(cx);
                 window.prevent_default();
                 if !this.surface.contains_focused(window, cx) {
                     window.focus(&this.surface, cx);

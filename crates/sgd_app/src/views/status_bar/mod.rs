@@ -12,6 +12,7 @@
 //! window. The buttons are real tab stops with focus handles of their own; the entity owns them.
 
 mod back;
+pub mod demo;
 mod live;
 mod location;
 mod notice;

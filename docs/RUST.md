@@ -278,6 +278,14 @@ pane, as `Sidebar.OnStashPageChanged` and `OnSubmodulesPageChanged` do: an opene
 handle), a pane closed with Back (a Submodules list: any way) returns it to its row. The sidebar's handle is an accessible
 group named for what it holds ("Changes", "Commits", "Stashes"), and the selected row of the shown list claims the active
 descendant, so a screen reader reads that row.
+- **Context menus** open on the press, as C#'s `ContextFlyout` does: the row's right-press handler gives the sidebar's handle
+  the focus, selects the row, opens the `CommandMenu` and calls `window.prevent_default()` (a press otherwise moves focus
+  to the window's root, which takes it from the menu; the menu returns focus to the handle when it closes). The menu key and
+  Shift+F10 (`ShowContextMenu`, bound in `SgWorkspace`) open it by the selected row while the lists hold the focus:
+  `ChangesTab::open_context_menu` (a Changes file, or the open stash's file), `HistoryTab::open_context_menu` (the shown
+  commit). A new context menu must do the same; the diff's (C#: `DiffView`) is not ported yet.
+- **Down in History's search box** moves into the commit list without changing the selection and Up there does nothing
+  (C#: `OnSearchKeyDown`, `Workspace::search_box_arrow`).
 
 ### Test harness
 

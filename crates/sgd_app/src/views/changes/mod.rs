@@ -135,7 +135,7 @@ impl ChangesTab {
             redraw_on(&menu, cx),
             redraw_on(&submodule_list, cx),
         ];
-        let stash_pane = cx.new(|cx| StashPane::new(stashes.clone(), cx));
+        let stash_pane = cx.new(|cx| StashPane::new(stashes.clone(), focus.clone(), cx));
         let submodule_actions = shell.read(cx).submodule_actions().clone();
         let submodules_pane = cx.new(|cx| SubmodulesPane::new(submodule_list, submodule_actions, cx));
         ChangesTab {

@@ -277,6 +277,29 @@ impl ChangesTab {
         window.prevent_default();
     }
 
+    /// The menu key and Shift+F10 while the lists have focus (C#: Avalonia opens the focused control's
+    /// `ContextFlyout`): the file menu opens by the row the comparison shows; in the stash pane, by the open stash's
+    /// selected file. False when there is no such row on screen.
+    pub fn open_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.stash_pane.read(cx).is_shown(cx) {
+            return self.stash_pane.update(cx, |pane, cx| pane.open_context_menu(window, cx));
+        }
+        if self.submodules_pane.read(cx).is_shown(cx) {
+            return false;
+        }
+        let changes = self.changes.read(cx);
+        let section = changes.selection().section();
+        let Some(index) = changes.selected().and_then(|selected| position(changes.list_of(section), selected)) else {
+            return false;
+        };
+        let Some(bounds) = crate::views::probe::UiBounds::of(cx).get(&format!("{}:{index}", probe_prefix(section)))
+        else {
+            return false;
+        };
+        self.right_click(section, index, point(bounds.left() + px(48.), bounds.center().y), window, cx);
+        true
+    }
+
     /// The More (or Selection) menu of a section header.
     pub(super) fn open_section_menu(&mut self, section: ChangeSection, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = crate::views::probe::UiBounds::of(cx).get(&format!("more:{}", probe_prefix(section))) else {

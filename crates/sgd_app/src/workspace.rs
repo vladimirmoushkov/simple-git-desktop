@@ -48,7 +48,10 @@ use crate::views::{SelectionShown, area};
 pub use crate::views::sidebar::Tab;
 pub use crate::views::title_bar::FlyoutKind;
 
-actions!(sg_workspace, [SelectNextRow, SelectPrevRow, ExtendNextRow, ExtendPrevRow, NextTabStop, PreviousTabStop]);
+actions!(
+    sg_workspace,
+    [SelectNextRow, SelectPrevRow, ExtendNextRow, ExtendPrevRow, NextTabStop, PreviousTabStop, ShowContextMenu]
+);
 
 /// Up and down move the selection of the shown list (the lists' own keys in C#); Tab and Shift+Tab move through the
 /// window's tab stops (a dialog's own bindings, in its deeper context, win while one is open). Every other shortcut is
@@ -62,6 +65,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendPrevRow, Some("SgWorkspace")),
         KeyBinding::new("tab", NextTabStop, Some("SgWorkspace")),
         KeyBinding::new("shift-tab", PreviousTabStop, Some("SgWorkspace")),
+        // The menu key and Shift+F10 open the context menu of the row the lists have selected (C#: Avalonia opens the
+        // focused control's `ContextFlyout`).
+        KeyBinding::new("menu", ShowContextMenu, Some("SgWorkspace")),
+        KeyBinding::new("shift-f10", ShowContextMenu, Some("SgWorkspace")),
     ]);
     splitter::bind_keys(cx);
     crate::views::sidebar::bind_keys(cx);
@@ -220,7 +227,7 @@ impl Workspace {
                 cx,
             )
         });
-        let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), cx));
+        let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), focus.clone(), cx));
         let cherry_pick_banner = {
             let banner = shell.read(cx).cherry_pick().clone();
             cx.new(|cx| CherryPickBannerView::new(banner, cx))
@@ -550,12 +557,50 @@ impl Workspace {
         self.extend_selection(-1, window, cx);
     }
 
-    fn on_next_row(&mut self, _: &SelectNextRow, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Down in History's search box moves into the results (C#: `OnSearchKeyDown`: the selected row, or the first,
+    /// takes focus; the selection does not change); Up there does nothing. True when the key was the search box's.
+    fn search_box_arrow(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.dialog_open(cx) || self.tab(cx) != Tab::History {
+            return false;
+        }
+        let history = self.history_tab.read(cx);
+        if !history.search_focused(window, cx) {
+            return false;
+        }
+        if down && history.has_commits(cx) {
+            window.focus(&self.focus, cx);
+        }
+        true
+    }
+
+    fn on_next_row(&mut self, _: &SelectNextRow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_box_arrow(true, window, cx) {
+            return;
+        }
         self.move_selection(1, cx);
     }
 
-    fn on_prev_row(&mut self, _: &SelectPrevRow, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_prev_row(&mut self, _: &SelectPrevRow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_box_arrow(false, window, cx) {
+            return;
+        }
         self.move_selection(-1, cx);
+    }
+
+    /// The menu key and Shift+F10: the context menu of the shown list's selected row while the lists have the
+    /// keyboard. Anywhere else the key goes on (a text box, a button: nothing to open).
+    fn on_show_context_menu(&mut self, _: &ShowContextMenu, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open(cx) || !self.focus.is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let opened = match self.tab(cx) {
+            Tab::Changes => self.changes_tab.update(cx, |changes, cx| changes.open_context_menu(window, cx)),
+            Tab::History => self.history_tab.update(cx, |history, cx| history.open_context_menu(window, cx)),
+        };
+        if !opened {
+            cx.propagate();
+        }
     }
 
     /// Tab and Shift+Tab: the window's next and previous tab stop (a dialog's own bindings win while one is open).
@@ -905,6 +950,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_prev_row))
             .on_action(cx.listener(Self::on_extend_next))
             .on_action(cx.listener(Self::on_extend_prev))
+            .on_action(cx.listener(Self::on_show_context_menu))
             // The access keys show while Alt is held.
             .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
                 if std::mem::replace(&mut this.alt_down, event.modifiers.alt) != event.modifiers.alt {

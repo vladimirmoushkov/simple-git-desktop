@@ -7,24 +7,35 @@
 
 #![allow(clippy::too_many_arguments)]
 
-mod icons;
+pub(crate) mod icons;
+#[cfg(test)]
+mod tests;
 mod view;
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, Render, SharedString,
-    Subscription, Window, canvas, div, prelude::*, px,
+    App, Bounds, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, Hsla, IntoElement, Pixels,
+    Render, SharedString, Subscription, Window, canvas, div, prelude::*, px,
 };
 use sgd_core::DiffRequest;
 use sgd_model::Status;
+use sgd_workspace::commands::history_commands;
+use sgd_workspace::settings::{SettingsChanged, SettingsStore};
 use sgd_workspace::workflow::{ComparisonEvent as WorkflowEvent, ComparisonWorkflow};
 use ui::Tooltip;
 
 pub use self::view::ViewProbe;
 use self::view::{DiffEvent, DiffView};
+use crate::controls::a11y::{self, A11y, AccessibleExt as _, LiveSetting};
+use crate::controls::{CommandMenu, MenuEntry};
+use crate::kit::tip;
 use crate::palette::Palette;
+use crate::views::command;
 
 pub use sgd_model::Layout;
 pub use sgd_workspace::workflow::Timings;
@@ -55,6 +66,88 @@ pub fn init(cx: &mut App) {
     }
 }
 
+/// The layout choice every pane of the window shares and the settings remember (C#: `ComparisonPane.Panes` and
+/// `OnLayoutPicked`, which saves `ComparisonLayout`). The window calls `share_layout` once; panes made after that follow
+/// it. Without it (a pane drawn alone, the diff example) a pane keeps its own layout.
+pub struct LayoutChoice {
+    layout: Layout,
+    settings: Entity<SettingsStore>,
+    _settings_changed: Subscription,
+}
+
+/// The shared layout changed (the user picked one, or the settings changed elsewhere).
+pub struct LayoutChanged(pub Layout);
+
+impl EventEmitter<LayoutChanged> for LayoutChoice {}
+
+struct SharedLayout(Entity<LayoutChoice>);
+
+impl Global for SharedLayout {}
+
+fn parse_layout(text: Option<&str>) -> Layout {
+    match text.map(str::to_ascii_lowercase).as_deref() {
+        Some("unified") => Layout::Unified,
+        Some("stacked") => Layout::Stacked,
+        _ => Layout::Split,
+    }
+}
+
+fn layout_name(layout: Layout) -> &'static str {
+    match layout {
+        Layout::Unified => "Unified",
+        Layout::Split => "Split",
+        Layout::Stacked => "Stacked",
+    }
+}
+
+impl LayoutChoice {
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// The user picked a layout: all panes follow, and the settings keep it.
+    pub fn pick(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        if layout == self.layout {
+            return;
+        }
+        self.layout = layout;
+        cx.emit(LayoutChanged(layout));
+        self.settings.update(cx, |settings, cx| {
+            settings.update_in(cx, |settings| settings.comparison_layout = Some(layout_name(layout).to_string()))
+        });
+        cx.notify();
+    }
+}
+
+/// Makes the layout choice of the window's panes follow `settings` and be saved in them. Call it before the panes are
+/// made.
+pub fn share_layout(settings: Entity<SettingsStore>, cx: &mut App) {
+    let choice = cx.new(|cx| {
+        let layout = parse_layout(settings.read(cx).current().comparison_layout.as_deref());
+        // The settings may still be loading at start-up: follow them when they arrive (or change elsewhere).
+        let changed = cx.subscribe(&settings, |this: &mut LayoutChoice, settings, _: &SettingsChanged, cx| {
+            let layout = parse_layout(settings.read(cx).current().comparison_layout.as_deref());
+            if layout != this.layout {
+                this.layout = layout;
+                cx.emit(LayoutChanged(layout));
+                cx.notify();
+            }
+        });
+        LayoutChoice { layout, settings: settings.clone(), _settings_changed: changed }
+    });
+    cx.set_global(SharedLayout(choice));
+}
+
+const MORE_MENU: &[MenuEntry] = &[
+    MenuEntry::Command(history_commands::REVEAL_FILE),
+    MenuEntry::Command(history_commands::OPEN_TERMINAL_HERE),
+    MenuEntry::Command(history_commands::COPY_PATH),
+    MenuEntry::Command(history_commands::OPEN_IN_EDITOR),
+    MenuEntry::Command(history_commands::OPEN_FILE_EXTERNALLY),
+    MenuEntry::Separator,
+    MenuEntry::Command(history_commands::EXPORT_PATCH),
+];
+
 /// What the body shows.
 enum Body {
     Rows,
@@ -65,6 +158,11 @@ pub struct ComparisonPane {
     workflow: Entity<ComparisonWorkflow>,
     diff: Entity<DiffView>,
     layout: Layout,
+    /// The window's shared layout choice, when it has one (`share_layout`).
+    shared: Option<Entity<LayoutChoice>>,
+    /// The "More" menu and where its button was drawn last frame.
+    menu: Entity<CommandMenu>,
+    more_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A notice, an error or a reused comparison that must report `Shown` once it is on screen.
     pending_shown: Option<(DiffRequest, usize)>,
     _subscriptions: Vec<Subscription>,
@@ -94,7 +192,10 @@ impl Focusable for ComparisonPane {
 impl ComparisonPane {
     pub fn new(workflow: Entity<ComparisonWorkflow>, cx: &mut Context<Self>) -> Self {
         let diff = cx.new(DiffView::new);
-        let subscriptions = vec![
+        let menu = cx.new(|cx| CommandMenu::new("More comparison actions", cx));
+        let shared = cx.try_global::<SharedLayout>().map(|shared| shared.0.clone());
+        let layout = shared.as_ref().map_or(Layout::Split, |shared| shared.read(cx).layout());
+        let mut subscriptions = vec![
             cx.subscribe(&diff, |this, _diff, event: &DiffEvent, cx| match event {
                 DiffEvent::Viewport => cx.notify(),
                 DiffEvent::FirstRows { rows } => {
@@ -112,10 +213,16 @@ impl ComparisonPane {
             cx.subscribe(&workflow, |this, _workflow, event: &WorkflowEvent, cx| this.on_workflow(event, cx)),
             cx.observe(&workflow, |_, _, cx| cx.notify()),
         ];
+        if let Some(shared) = &shared {
+            subscriptions.push(cx.subscribe(shared, |this, _, event: &LayoutChanged, cx| this.set_layout(event.0, cx)));
+        }
         let mut this = ComparisonPane {
             workflow,
             diff,
-            layout: Layout::Split,
+            layout,
+            shared,
+            menu,
+            more_bounds: Rc::default(),
             pending_shown: None,
             _subscriptions: subscriptions,
         };
@@ -248,6 +355,20 @@ impl ComparisonPane {
         self.layout
     }
 
+    /// The user picked a layout in the toolbar: every pane follows and the settings keep it.
+    fn pick_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        match self.shared.clone() {
+            Some(shared) => shared.update(cx, |choice, cx| choice.pick(layout, cx)),
+            None => self.set_layout(layout, cx),
+        }
+    }
+
+    /// The "More" menu: this file's actions, then the patch (C#: the `MoreButton`'s flyout).
+    fn open_more_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = self.more_bounds.get();
+        self.menu.update(cx, |menu, cx| menu.open_below(bounds, true, MORE_MENU, window, cx));
+    }
+
     pub fn last_timings(&self, cx: &App) -> Timings {
         self.workflow.read(cx).last_timings()
     }
@@ -375,10 +496,13 @@ impl Render for ComparisonPane {
             .child(header)
             .child(div().h(px(1.0)).w_full().bg(palette.line))
             .child(content)
+            .child(self.menu.clone())
     }
 }
 
 impl ComparisonPane {
+    /// The header (`ComparisonPane.axaml`, 40 px): the file name, its folder, the counts and the state tag at the left;
+    /// the layout segments, the two toggles, the change navigation with its position and the More menu at the right.
     fn render_header(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let palette = *palette;
         let workflow = self.workflow.read(cx);
@@ -389,12 +513,17 @@ impl ComparisonPane {
             .filter(|shown| Some(&shown.request) == request.as_ref() || request.is_none())
             .map(|shown| shown.document.clone());
         let counted = document.as_ref().filter(|doc| doc.status() != Status::TooLarge);
+        // A conflicted file names its unmerged state ("Conflict · both modified") whatever the comparison shows.
+        let state =
+            workflow.conflict().map(|conflict| conflict.label()).or_else(|| counted.and_then(|doc| doc.state_label()));
 
         let mut left = div().flex().items_center().min_w_0().overflow_hidden().gap(px(0.0));
         if let Some(request) = &request {
             let (name, directory) = split_path(&request.path);
-            let title: String = match &request.old_path {
-                Some(old) if old != &request.path => {
+            let renamed = request.old_path.as_ref().filter(|old| *old != &request.path);
+            // Renames read "old → new"; the old directory shows only when it differs.
+            let title: String = match renamed {
+                Some(old) => {
                     let (old_name, old_directory) = split_path(old);
                     if old_directory == directory {
                         format!("{old_name} → {name}")
@@ -402,28 +531,33 @@ impl ComparisonPane {
                         format!("{old} → {name}")
                     }
                 }
-                _ => name.to_string(),
+                None => name.to_string(),
+            };
+            let full = match renamed {
+                Some(old) => format!("{old} → {}", request.path),
+                None => request.path.clone(),
             };
             left = left
                 .child(
                     div()
+                        .id("file-name")
                         .min_w(px(40.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_size(px(13.0))
-                        .child(title),
+                        .tooltip(tip(full))
+                        .child(a11y::text("file-name-text", title)),
                 )
                 .child(
                     div()
                         .min_w(px(40.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .ml(px(8.0))
                         .text_size(px(13.0))
                         .text_color(palette.text_muted)
-                        .child(directory.to_string()),
+                        .child(a11y::text("file-directory", directory.to_string())),
                 );
+            // "+10 −2" with a true minus sign; a side with nothing is omitted.
             if let Some(doc) = counted {
                 if doc.additions > 0 {
                     left = left.child(
@@ -433,7 +567,7 @@ impl ComparisonPane {
                             .font_family("JetBrains Mono")
                             .text_size(px(12.0))
                             .text_color(palette.diff_added_mark)
-                            .child(format!("+{}", group(doc.additions))),
+                            .child(a11y::text("additions", format!("+{}", group(doc.additions)))),
                     );
                 }
                 if doc.removals > 0 {
@@ -444,27 +578,28 @@ impl ComparisonPane {
                             .font_family("JetBrains Mono")
                             .text_size(px(12.0))
                             .text_color(palette.diff_removed_mark)
-                            .child(format!("−{}", group(doc.removals))),
+                            .child(a11y::text("removals", format!("−{}", group(doc.removals)))),
                     );
                 }
-                if let Some(state) = doc.state_label() {
-                    left = left.child(
-                        div()
-                            .flex_none()
-                            .ml(px(10.0))
-                            .h(px(16.0))
-                            .px(px(5.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(palette.line_strong)
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child(state),
-                    );
-                }
+            }
+            if let Some(state) = state {
+                left = left.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(260.0))
+                        .ml(px(10.0))
+                        .h(px(16.0))
+                        .px(px(5.0))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(palette.line_strong)
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(div().truncate().child(a11y::text("state-tag", state))),
+                );
             }
         }
 
@@ -481,43 +616,55 @@ impl ComparisonPane {
             format!("{} / {}", group(current as u32), group(total as u32))
         };
 
-        let segment = |id: &'static str, icon: &'static str, layout: Layout, tip: &'static str| {
-            let checked = self.layout == layout;
-            div()
-                .id(id)
-                .w(px(28.0))
-                .h(px(24.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .when(checked, |d| d.bg(palette.surface_bg))
-                .when(!checked, |d| d.hover(|s| s.bg(palette.row_hover)))
-                .child(icons::icon(icon, if checked { palette.accent } else { palette.text_muted }, 15.0))
-                .tooltip(Tooltip::text(tip))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.set_layout(layout, cx);
-                }))
-        };
-        let toggle = |id: &'static str, icon: &'static str, checked: bool, tip: &'static str| {
-            div()
-                .id(id)
-                .size(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .when(checked, |d| d.bg(palette.accent_soft))
-                .when(!checked, |d| d.hover(|s| s.bg(palette.row_hover)))
-                .child(icons::icon(icon, if checked { palette.accent } else { palette.text_muted }, 15.0))
-                .tooltip(Tooltip::text(tip))
-        };
-        let button = |id: &'static str, icon: &'static str, enabled: bool, tip: &'static str| {
+        let segment =
+            |id: &'static str, icon: &'static str, layout: Layout, tip_text: &'static str, name: &'static str| {
+                let checked = self.layout == layout;
+                div()
+                    .id(id)
+                    .a11y(A11y::radio(name, checked))
+                    .w(px(28.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .cursor_pointer()
+                    .when(checked, |d| d.bg(palette.surface_bg))
+                    .when(!checked, |d| d.hover(|s| s.bg(palette.row_hover)))
+                    .child(icons::icon(icon, if checked { palette.accent } else { palette.text_muted }, 15.0))
+                    .relative()
+                    .child(crate::kit::probe(format!("layout:{id}")))
+                    .tooltip(Tooltip::text(tip_text))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.pick_layout(layout, cx);
+                    }))
+            };
+        let toggle =
+            |id: &'static str, icon: &'static str, checked: bool, tip_text: &'static str, name: &'static str| {
+                div()
+                    .id(id)
+                    .a11y(A11y::button(name).toggled(checked))
+                    .size(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(checked, |d| d.bg(palette.accent_soft))
+                    .when(!checked, |d| d.hover(|s| s.bg(palette.row_hover)))
+                    .child(icons::icon(icon, if checked { palette.accent } else { palette.text_muted }, 15.0))
+                    .relative()
+                    .child(crate::kit::probe(format!("toolbar:{id}")))
+                    .tooltip(Tooltip::text(tip_text))
+            };
+        // The change buttons are the commands' (tooltip with the gesture, name, help text); the pane decides whether
+        // there is a change to go to.
+        let step = |id: &'static str, icon: &'static str, command_id: &'static str, enabled: bool| {
+            let view = command::command(command_id, cx);
             let color: Hsla = if enabled { palette.text_muted } else { palette.text_disabled };
             div()
                 .id(id)
+                .a11y(view.a11y().disabled(!enabled))
                 .size(px(28.0))
                 .flex()
                 .items_center()
@@ -525,9 +672,12 @@ impl ComparisonPane {
                 .rounded(px(6.0))
                 .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(palette.row_hover)))
                 .child(icons::icon(icon, color, 15.0))
-                .tooltip(Tooltip::text(tip))
+                .relative()
+                .child(crate::kit::probe(format!("toolbar:{id}")))
+                .tooltip(tip(if enabled { view.tooltip.clone() } else { view.description.clone() }))
         };
 
+        let more_bounds = self.more_bounds.clone();
         let toolbar = div()
             .flex()
             .flex_none()
@@ -535,6 +685,8 @@ impl ComparisonPane {
             .gap(px(2.0))
             .child(
                 div()
+                    .id("layout-segments")
+                    .a11y(A11y::group("Layout"))
                     .flex()
                     .items_center()
                     .mr(px(6.0))
@@ -546,47 +698,82 @@ impl ComparisonPane {
                         icons::UNIFIED,
                         Layout::Unified,
                         "Unified: one column, removed lines above added lines",
+                        "Unified layout",
                     ))
                     .child(segment(
                         "split",
                         icons::SPLIT,
                         Layout::Split,
                         "Side by side: before on the left, after on the right",
+                        "Side by side layout",
                     ))
-                    .child(segment("stacked", icons::STACKED, Layout::Stacked, "Stacked: before above, after below")),
+                    .child(segment(
+                        "stacked",
+                        icons::STACKED,
+                        Layout::Stacked,
+                        "Stacked: before above, after below",
+                        "Stacked layout",
+                    )),
             )
-            .child(toggle("whitespace", icons::WHITESPACE, ignore_whitespace, "Ignore whitespace changes").on_click(
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
+            .child(
+                toggle(
+                    "whitespace",
+                    icons::WHITESPACE,
+                    ignore_whitespace,
+                    "Ignore whitespace changes",
+                    "Ignore whitespace changes",
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                     this.workflow.update(cx, |workflow, cx| workflow.set_ignore_whitespace(!ignore_whitespace, cx));
-                }),
-            ))
-            .child(toggle("fullcontext", icons::FULL_CONTEXT, full_context, "Show the whole file").on_click(
-                cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                    this.workflow.update(cx, |workflow, cx| workflow.set_full_context(!full_context, cx));
-                }),
-            ))
+                })),
+            )
+            .child(
+                toggle("fullcontext", icons::FULL_CONTEXT, full_context, "Show the whole file", "Show the whole file")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.workflow.update(cx, |workflow, cx| workflow.set_full_context(!full_context, cx));
+                    })),
+            )
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(6.0)).bg(palette.line))
             .child(
-                button("previous", icons::ARROW_UP, can_previous, "Previous change")
+                step("previous", icons::ARROW_UP, history_commands::PREVIOUS_CHANGE, can_previous)
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.previous_change(cx))),
             )
             .child(
                 div()
+                    .id("change-position")
+                    .a11y(A11y::status(position.clone(), LiveSetting::Polite))
                     .min_w(px(36.0))
                     .mx(px(2.0))
                     .flex()
                     .justify_center()
-                    .text_size(px(12.0))
+                    .text_size(px(11.0))
                     .text_color(palette.text_muted)
                     .child(SharedString::from(position)),
             )
             .child(
-                button("next", icons::ARROW_DOWN, can_next, "Next change")
+                step("next", icons::ARROW_DOWN, history_commands::NEXT_CHANGE, can_next)
                     .relative()
                     .child(crate::kit::probe("diff:next"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| this.next_change(cx))),
             )
-            .child(button("more", icons::MORE, true, "More actions for this file"));
+            .child(
+                div()
+                    .id("more")
+                    .a11y(A11y::button("More comparison actions").expanded(self.menu.read(cx).is_open()))
+                    .relative()
+                    .size(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.row_hover))
+                    .child(icons::icon(icons::MORE, palette.text_muted, 15.0))
+                    .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().size_full())
+                    .child(crate::kit::probe("toolbar:more"))
+                    .when(!self.menu.read(cx).is_open(), |d| d.tooltip(Tooltip::text("More actions for this file")))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_more_menu(window, cx))),
+            );
 
         div()
             .h(px(40.0))

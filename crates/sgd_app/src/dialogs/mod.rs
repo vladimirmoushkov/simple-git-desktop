@@ -66,7 +66,8 @@ pub fn command_button(
     let Some(command) = registry.get(command_id) else {
         return Button::new(id, fallback_label.to_string()).enabled(false);
     };
-    let mut button = Button::new(id, command.label().clone())
+    // The command's access key (C#: `registry.AccessText`) marks the label.
+    let mut button = Button::marked(id, &registry.access_text(command_id))
         .enabled(registry.can_execute(command_id, cx))
         .tooltip(command.tooltip().clone())
         .help(command.description().clone())

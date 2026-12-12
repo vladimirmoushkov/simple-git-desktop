@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use super::a11y::{A11y, AccessibleExt as _};
+use super::access_keys::{self, AccessKeys, Marked};
 use crate::kit::{icon, tip};
 use crate::palette::Palette;
 
@@ -56,6 +57,8 @@ pub struct Button {
     shortcut: Option<SharedString>,
     expanded: Option<bool>,
     compact: bool,
+    /// The label's access key (`Button::marked`).
+    marked: Option<Marked>,
 }
 
 impl Button {
@@ -75,7 +78,18 @@ impl Button {
             shortcut: None,
             expanded: None,
             compact: false,
+            marked: None,
         }
+    }
+
+    /// A button whose label carries an access-key marker ("_Add…", C#'s `AccessText`): Alt plus the key presses it,
+    /// the letter is underlined while Alt is held, and the name is the plain text. Only for fixed texts: an
+    /// underscore in text that comes from the user must stay one (`new`).
+    pub fn marked(id: impl Into<ElementId>, label: &str) -> Self {
+        let marked = Marked::parse(label);
+        let mut button = Self::new(id, marked.text.clone());
+        button.marked = Some(marked).filter(|marked| marked.key().is_some());
+        button
     }
 
     /// The small button of an inline strip: 22 px high, 8 px padding, 12 px text.
@@ -218,9 +232,19 @@ impl RenderOnce for Button {
         let focus = self.focus.map(|focus| focus.tab_stop(enabled));
         let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window)) && window.last_input_was_keyboard();
         let on_press: Option<std::rc::Rc<PressHandler>> = self.on_press.map(std::rc::Rc::new);
+        let help = match &self.marked {
+            Some(marked) => access_keys::help_with(self.help.as_ref(), marked),
+            None => self.help.clone(),
+        };
+        if let (Some(marked), true, Some(handler)) = (&self.marked, enabled, &on_press)
+            && let Some(key) = marked.key()
+        {
+            let handler = handler.clone();
+            AccessKeys::register(cx, key, focus.as_ref(), std::rc::Rc::new(move |window, cx| handler(window, cx)));
+        }
         let mut a11y = A11y::button(self.accessible_name.clone().unwrap_or_else(|| self.label.clone()))
             .disabled(!enabled)
-            .help(self.help.clone().unwrap_or_default());
+            .help(help.unwrap_or_default());
         if let Some(shortcut) = self.shortcut.clone() {
             a11y = a11y.shortcut(shortcut);
         }
@@ -282,7 +306,11 @@ impl RenderOnce for Button {
             })
             .child(match self.content {
                 Some(content) => content,
-                None => div().flex_none().child(self.label).into_any_element(),
+                None => match &self.marked {
+                    Some(marked) => div().flex_none().child(marked.element(access_keys::shown(window))),
+                    None => div().flex_none().child(self.label),
+                }
+                .into_any_element(),
             })
     }
 }

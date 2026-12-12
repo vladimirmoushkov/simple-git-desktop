@@ -10,3 +10,6 @@ pub use selector_item::{SelectorFilter, SelectorItem, SelectorRowAction};
 pub use selector_view_model::{
     Accept, BeforeOpen, Job, PrepareRead, PrepareStamp, SelectorEvent, SelectorRow, SelectorSource, SelectorViewModel,
 };
+
+#[cfg(test)]
+mod tests;

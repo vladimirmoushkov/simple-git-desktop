@@ -4,7 +4,8 @@
 //! Left out: `LruCacheTests` (already ported next to `caching::LruCache`) and `LatestRequestTests` (Rust has no
 //! `LatestRequest`: the latest request wins by replacing the read's `Task` and checking a generation, which
 //! `latest_selection_wins_and_an_older_result_is_never_shown` covers). The newline tests read through the comparison
-//! service's one route (C# checks the in-process preview route and the command route).
+//! service, which reads patches through `Git::patch`: each test runs once with the in-process route (`ReadRoute::Auto`)
+//! and once with the command route (`ReadRoute::Command`), as C# checks the preview route and the command route.
 
 mod common;
 
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui::{AppContext as _, TestAppContext};
-use sgd_core::{DiffKind, DiffRequest, RepositoryLocation};
+use sgd_core::{DiffKind, DiffRequest, ReadOptions, ReadRoute, RepositoryLocation};
 use sgd_model::{Document, FILLER, NO_NEWLINE_NOTE, Row, RowKind, Status};
 use sgd_workspace::comparison::ComparisonService;
 use sgd_workspace::workflow::{ComparisonEvent, ComparisonWorkflow};
@@ -201,32 +202,35 @@ fn a_retargeted_symbolic_link_shows_its_targets_without_a_newline_note_or_band()
     let second = common::head(&repo);
     assert!(run(&repo, &["diff", &first, &second, "--", "link.txt"]).contains("\\ No newline at end of file"));
 
-    let git = common::git();
-    let location = git.open(&repo).unwrap();
-    let service = ComparisonService::default();
-    for (path, removed, added) in
-        [("link.txt", Some("targets/one.txt"), "targets/two.txt"), ("new-link.txt", None, "targets/new.txt")]
-    {
-        let mut request = request(&repo, path, DiffKind::Commit);
-        request.commit = Some(second.clone());
-        request.parent = Some(first.clone());
-        let document = service.read(&git, &location, &request, None).unwrap().document;
-        assert!(document.header.is_symlink, "{path}");
-        let after: Vec<&str> = rows(&document, document.new_side())
-            .iter()
-            .filter(|r| r.kind() == RowKind::Added)
-            .map(|r| r.text())
-            .collect();
-        assert_eq!(after, [added]);
-        let before: Vec<&str> = rows(&document, document.old_side())
-            .iter()
-            .filter(|r| r.kind() == RowKind::Removed)
-            .map(|r| r.text())
-            .collect();
-        assert_eq!(before, removed.into_iter().collect::<Vec<_>>());
-        assert!(!unified_has_note(&document, false), "{path}");
-        let sides = rows(&document, document.old_side()).into_iter().chain(rows(&document, document.new_side()));
-        assert!(sides.into_iter().all(|row| row.invisible_change().is_none()), "{path}");
+    for route in [ReadRoute::Auto, ReadRoute::Command] {
+        let git = common::git();
+        git.set_read_options(ReadOptions { patch: route, ..ReadOptions::default() });
+        let location = git.open(&repo).unwrap();
+        let service = ComparisonService::default();
+        for (path, removed, added) in
+            [("link.txt", Some("targets/one.txt"), "targets/two.txt"), ("new-link.txt", None, "targets/new.txt")]
+        {
+            let mut request = request(&repo, path, DiffKind::Commit);
+            request.commit = Some(second.clone());
+            request.parent = Some(first.clone());
+            let document = service.read(&git, &location, &request, None).unwrap().document;
+            assert!(document.header.is_symlink, "{path}");
+            let after: Vec<&str> = rows(&document, document.new_side())
+                .iter()
+                .filter(|r| r.kind() == RowKind::Added)
+                .map(|r| r.text())
+                .collect();
+            assert_eq!(after, [added]);
+            let before: Vec<&str> = rows(&document, document.old_side())
+                .iter()
+                .filter(|r| r.kind() == RowKind::Removed)
+                .map(|r| r.text())
+                .collect();
+            assert_eq!(before, removed.into_iter().collect::<Vec<_>>());
+            assert!(!unified_has_note(&document, false), "{path}");
+            let sides = rows(&document, document.old_side()).into_iter().chain(rows(&document, document.new_side()));
+            assert!(sides.into_iter().all(|row| row.invisible_change().is_none()), "{path}");
+        }
     }
 }
 
@@ -241,7 +245,6 @@ fn the_side_without_a_final_newline_is_tagged_where_git_marks_it() {
         ("none-both-unchanged.txt", "first\nlast", "changed\nlast", false, false),
     ];
     let sandbox = Sandbox::new("newline");
-    let git = common::git();
     for (file, committed, working, before_tagged, after_tagged) in cases {
         let repo = sandbox.repository(file.trim_end_matches(".txt"), &[]);
         sandbox.write(&repo, file, committed);
@@ -259,31 +262,35 @@ fn the_side_without_a_final_newline_is_tagged_where_git_marks_it() {
         assert_eq!(marked.contains(&'-'), before_tagged, "{file}");
         assert_eq!(marked.contains(&'+'), after_tagged, "{file}");
 
-        let location = git.open(&repo).unwrap();
-        let document = ComparisonService::default()
-            .read(&git, &location, &request(&repo, file, DiffKind::Worktree), None)
-            .unwrap()
-            .document;
-        assert_eq!(document.status(), Status::Complete, "{file}");
-        let tagged = |side: &[u32]| -> Vec<(RowKind, String)> {
-            rows(&document, side)
-                .into_iter()
-                .filter(|row| row.invisible_change() == Some(NO_NEWLINE_NOTE))
-                .map(|row| (row.kind(), row.text().to_string()))
-                .collect()
-        };
-        let before = tagged(document.old_side());
-        let after = tagged(document.new_side());
-        assert_eq!(before.len(), usize::from(before_tagged), "{file}");
-        assert_eq!(after.len(), usize::from(after_tagged), "{file}");
-        assert!(before.iter().all(|(kind, _)| *kind == RowKind::Removed), "{file}");
-        assert!(after.iter().all(|(kind, _)| *kind == RowKind::Added), "{file}");
-        assert!(before.iter().chain(&after).all(|(_, text)| text.split(' ').next_back() == Some("last")), "{file}");
-        let sides = rows(&document, document.old_side()).into_iter().chain(rows(&document, document.new_side()));
-        assert!(
-            sides.into_iter().all(|row| !matches!(row.invisible_change(), Some("CRLF → LF" | "LF → CRLF"))),
-            "{file}"
-        );
-        assert!(!unified_has_note(&document, true), "{file}");
+        for route in [ReadRoute::Auto, ReadRoute::Command] {
+            let git = common::git();
+            git.set_read_options(ReadOptions { patch: route, ..ReadOptions::default() });
+            let location = git.open(&repo).unwrap();
+            let document = ComparisonService::default()
+                .read(&git, &location, &request(&repo, file, DiffKind::Worktree), None)
+                .unwrap()
+                .document;
+            assert_eq!(document.status(), Status::Complete, "{file}");
+            let tagged = |side: &[u32]| -> Vec<(RowKind, String)> {
+                rows(&document, side)
+                    .into_iter()
+                    .filter(|row| row.invisible_change() == Some(NO_NEWLINE_NOTE))
+                    .map(|row| (row.kind(), row.text().to_string()))
+                    .collect()
+            };
+            let before = tagged(document.old_side());
+            let after = tagged(document.new_side());
+            assert_eq!(before.len(), usize::from(before_tagged), "{file}");
+            assert_eq!(after.len(), usize::from(after_tagged), "{file}");
+            assert!(before.iter().all(|(kind, _)| *kind == RowKind::Removed), "{file}");
+            assert!(after.iter().all(|(kind, _)| *kind == RowKind::Added), "{file}");
+            assert!(before.iter().chain(&after).all(|(_, text)| text.split(' ').next_back() == Some("last")), "{file}");
+            let sides = rows(&document, document.old_side()).into_iter().chain(rows(&document, document.new_side()));
+            assert!(
+                sides.into_iter().all(|row| !matches!(row.invisible_change(), Some("CRLF → LF" | "LF → CRLF"))),
+                "{file}"
+            );
+            assert!(!unified_has_note(&document, true), "{file}");
+        }
     }
 }

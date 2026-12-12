@@ -109,7 +109,7 @@ impl Render for GitHubAccountsView {
         let (sign_in_dialog, forget_dialog, cancel_dialog) =
             (self.dialog.clone(), self.dialog.clone(), self.dialog.clone());
         let cancel = signing_in.then(|| {
-            Button::new("github-cancel-sign-in", "Cancel sign-in")
+            Button::marked("github-cancel-sign-in", "_Cancel sign-in")
                 .compact()
                 .focus(&self.cancel)
                 .on_press(move |_, cx| cancel_dialog.update(cx, |dialog, _| dialog.cancel_sign_in()))
@@ -132,14 +132,14 @@ impl Render for GitHubAccountsView {
                     .flex_row()
                     .gap(px(6.))
                     .child(
-                        Button::new("github-sign-in", "Sign in with browser")
+                        Button::marked("github-sign-in", "_Sign in with browser")
                             .focus(&self.sign_in)
                             .enabled(can_sign_in)
                             .tooltip("Git Credential Manager opens github.com in your browser")
                             .on_press(move |_, cx| sign_in_dialog.update(cx, |dialog, cx| dialog.sign_in(cx))),
                     )
                     .child(
-                        Button::new("github-forget", "Forget…")
+                        Button::marked("github-forget", "_Forget…")
                             .focus(&self.forget)
                             .enabled(can_forget)
                             .tooltip("Forget the selected account's saved sign-in")

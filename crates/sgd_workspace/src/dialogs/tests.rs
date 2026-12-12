@@ -103,6 +103,35 @@ async fn a_dialog_shown_over_another_returns_to_it(cx: &mut TestAppContext) {
     assert_eq!(form.read_with(cx, |f, _| f.closed), Some(true));
 }
 
+// C#: SettingsDialogTests.Nested_dialogs_return_to_the_covered_one_and_queued_ones_wait.
+#[gpui::test]
+async fn nested_dialogs_return_to_the_covered_one_and_queued_ones_wait(cx: &mut TestAppContext) {
+    let dialogs = service(cx);
+    let (outer, queued, over) = dialogs.update(cx, |d, cx| {
+        let outer = d.confirm("Outer", "m", None, "OK", false, cx);
+        let queued = d.confirm("Queued", "m", None, "OK", false, cx);
+        let over = d.confirm_over("Over", "m", None, "OK", false, cx);
+        (outer, queued, over)
+    });
+    let title = |cx: &mut TestAppContext| {
+        current_is::<ConfirmationDialog>(&dialogs, cx)
+            .map(|dialog| dialog.read_with(cx, |d, _| d.dialog().title.to_string()))
+    };
+    assert_eq!(title(cx).as_deref(), Some("Over"));
+    let current = current_is::<ConfirmationDialog>(&dialogs, cx).unwrap();
+    cx.update(|cx| current.cancel(cx));
+    assert!(!over.await);
+    assert_eq!(title(cx).as_deref(), Some("Outer"));
+    let current = current_is::<ConfirmationDialog>(&dialogs, cx).unwrap();
+    cx.update(|cx| current.accept(cx));
+    assert!(outer.await);
+    assert_eq!(title(cx).as_deref(), Some("Queued"));
+    let current = current_is::<ConfirmationDialog>(&dialogs, cx).unwrap();
+    cx.update(|cx| current.cancel(cx));
+    assert!(!queued.await);
+    assert!(dialogs.read_with(cx, |d, _| !d.is_open()));
+}
+
 #[gpui::test]
 async fn a_dialog_cancelled_while_it_waited_is_skipped(cx: &mut TestAppContext) {
     let dialogs = service(cx);

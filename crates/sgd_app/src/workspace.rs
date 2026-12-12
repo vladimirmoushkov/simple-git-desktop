@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, Subscription,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, Render, Subscription, Task,
     Window, actions, div, prelude::*, px,
 };
 use sgd_core::Commit;
@@ -28,6 +28,7 @@ use sgd_workspace::workflow::{
 };
 
 use crate::comparison::ComparisonPane;
+use crate::controls::access_keys::AccessKeys;
 use crate::dialogs::DialogHost;
 use crate::kit::UiBounds;
 use crate::palette::Palette;
@@ -35,24 +36,31 @@ use crate::views::changes::ChangesTab;
 use crate::views::cherry_pick_banner::CherryPickBannerView;
 use crate::views::history::{HistoryList, HistoryTab};
 use crate::views::sidebar::SidebarTabs;
+use crate::views::splitter::{self, SidebarLayout, SidebarWidth, Splitter, SplitterDrag, WidthChanged};
 use crate::views::status_bar::StatusBar;
 use crate::views::submodules::detail::SubmoduleDetailView;
 use crate::views::title_bar::TitleBar;
-use crate::views::{SelectionShown, area, splitter, welcome};
+use crate::views::welcome::WelcomeView;
+use crate::views::{SelectionShown, area};
 
 pub use crate::views::sidebar::Tab;
 pub use crate::views::title_bar::FlyoutKind;
 
-actions!(sg_workspace, [SelectNextRow, SelectPrevRow]);
+actions!(sg_workspace, [SelectNextRow, SelectPrevRow, NextTabStop, PreviousTabStop]);
 
-/// Up and down move the selection of the shown list (the lists' own keys in C#). Every other shortcut is a command
-/// (`sgd_workspace::commands`), dispatched by the root's key handler.
+/// Up and down move the selection of the shown list (the lists' own keys in C#); Tab and Shift+Tab move through the
+/// window's tab stops (a dialog's own bindings, in its deeper context, win while one is open). Every other shortcut is
+/// a command (`sgd_workspace::commands`), dispatched by the root's key handler.
 pub fn bind_keys(cx: &mut App) {
     use gpui::KeyBinding;
     cx.bind_keys([
         KeyBinding::new("down", SelectNextRow, Some("SgWorkspace")),
         KeyBinding::new("up", SelectPrevRow, Some("SgWorkspace")),
+        KeyBinding::new("tab", NextTabStop, Some("SgWorkspace")),
+        KeyBinding::new("shift-tab", PreviousTabStop, Some("SgWorkspace")),
     ]);
+    splitter::bind_keys(cx);
+    crate::views::sidebar::bind_keys(cx);
 }
 
 /// Timing events for the bench. `Workspace::render` decides that a frame shows something and schedules the event
@@ -92,6 +100,14 @@ struct Milestones {
     refresh_started: bool,
 }
 
+/// A pane F6 visits (`Workspace::panes`).
+struct Pane {
+    /// Focus on any of these (or inside them) means focus is in the pane.
+    within: Vec<FocusHandle>,
+    /// Where F6 takes focus in it; none: the pane is skipped.
+    target: Option<FocusHandle>,
+}
+
 pub struct Workspace {
     shell: Entity<ShellViewModel>,
     controller: Entity<WorkspaceController>,
@@ -113,15 +129,31 @@ pub struct Workspace {
     history_comparison: Entity<ComparisonPane>,
     /// The open stash's file, in the Changes tab while the stash pane covers the lists (C#: `StashComparison`).
     stash_comparison: Entity<ComparisonPane>,
-    /// The window's own focus: the lists' keys, and where focus returns from a flyout.
+    /// The sidebar column's focus (a tab stop): the lists' keys, and where focus returns from a flyout. The column
+    /// is where C#'s sidebar lists are, so Tab reaches it between the status row and the comparison; every
+    /// descendant's focus counts as "in the sidebar" (F6).
     focus: FocusHandle,
+    /// The areas F6 moves between hold focus handles that only mark them (C#: `IsKeyboardFocusWithin` of the title,
+    /// the sidebar and the comparison).
+    title_scope: FocusHandle,
+    comparison_scope: FocusHandle,
+    /// The tab strip's focus (one tab stop; Left and Right switch the tab).
+    tabs_focus: FocusHandle,
+    /// The sidebar's width and its splitter (`views::splitter`); the width is kept in the settings once it stops moving.
+    sidebar: Entity<SidebarWidth>,
+    splitter: Entity<Splitter>,
+    save_width: Task<()>,
+    /// What the window shows while no checkout is open.
+    welcome: Entity<WelcomeView>,
+    /// Until the user types or clicks, the first open (or the welcome view) places focus (C#: `_initialFocusPending`).
+    initial_focus_pending: bool,
+    /// Alt is held: the access keys draw underlined (the window draws again when it changes).
+    alt_down: bool,
     /// The dialog over the window (nothing drawn while no dialog is open).
     dialog_host: Entity<DialogHost>,
 
     /// An F5 runs (between `RefreshStarted` and `Refreshed`).
     refresh_pending: bool,
-    /// The last open failed (the comparison column says so; the error is in the status row).
-    open_failed: bool,
     milestones: Milestones,
     selection_shown: SelectionShown,
     /// Events of the frame being rendered; the root's painted marker sends them after the frame is presented.
@@ -153,16 +185,27 @@ impl Workspace {
         };
         let changes_workflow = changes.read(cx).comparison().clone();
         let history_workflow = history.read(cx).comparison().clone();
+        // One layout choice for every comparison pane, kept in the settings (C#: `ComparisonPane.OnLayoutPicked`).
+        crate::comparison::share_layout(shell.read(cx).settings().clone(), cx);
         let changes_comparison = cx.new(|cx| ComparisonPane::new(changes_workflow, cx));
         let history_comparison = cx.new(|cx| ComparisonPane::new(history_workflow, cx));
         let stash_workflow = controller.read(cx).stashes().read(cx).comparison().clone();
         let stash_comparison = cx.new(|cx| ComparisonPane::new(stash_workflow, cx));
-        let focus = cx.focus_handle();
+        let focus = cx.focus_handle().tab_stop(true);
         let selection_shown = SelectionShown::default();
-        // The registry first: the areas observe it (their bound commands).
+        // The registry and the sidebar's width first: the areas read them (their bound commands, the columns that
+        // follow the sidebar).
         cx.set_global(crate::dialogs::DialogCommands(commands.clone()));
+        let sidebar = {
+            let saved = shell.read(cx).settings().read(cx).current().sidebar_width;
+            cx.new(|_| SidebarWidth::restored(saved))
+        };
+        cx.set_global(SidebarLayout(sidebar.clone()));
+        let splitter = cx.new(|cx| Splitter::new(sidebar.clone(), cx));
+        let welcome = cx.new(|cx| WelcomeView::new(shell.clone(), cx));
         let title_bar = cx.new(|_| TitleBar::new(controller.clone(), title.clone(), focus.clone()));
-        let status_bar = cx.new(|cx| StatusBar::new(status, cx));
+        let operations = shell.read(cx).operations().clone();
+        let status_bar = cx.new(|cx| StatusBar::new(status, operations, cx));
         let changes_tab = cx
             .new(|cx| ChangesTab::new(shell.clone(), controller.clone(), changes.clone(), selection_shown.clone(), cx));
         let history_tab = cx.new(|cx| HistoryTab::new(history.clone(), selection_shown.clone(), cx));
@@ -176,6 +219,10 @@ impl Workspace {
         };
         let mut subscriptions = vec![
             cx.subscribe(&controller, |this, _, event: &WorkspaceEvent, cx| this.on_workspace_event(event, cx)),
+            cx.observe(&sidebar, |_, _, cx| cx.notify()),
+            cx.subscribe(&sidebar, |this, _, _: &WidthChanged, cx| this.save_sidebar_width_soon(cx)),
+            // The welcome view takes over when nothing is open; its first action is where focus starts.
+            cx.observe(&shell, |_, _, cx| cx.notify()),
             cx.subscribe(&history, |this, _, event: &HistoryEvent, cx| match event {
                 HistoryEvent::CommitsApplied | HistoryEvent::SearchResultsApplied => {
                     this.milestones.history_rows = true;
@@ -206,6 +253,9 @@ impl Workspace {
             })
         };
         subscriptions.push(activation);
+        // Nothing focused (the focused element left the tree: a closed flyout's row, a button that went away): focus
+        // returns to where the keyboard is at home, so the window's shortcuts keep working.
+        subscriptions.push(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         window.focus(&focus, cx);
         let dialog_host = {
             let service = shell.read(cx).dialogs().clone();
@@ -229,9 +279,17 @@ impl Workspace {
             history_comparison,
             stash_comparison,
             focus,
+            title_scope: cx.focus_handle(),
+            comparison_scope: cx.focus_handle(),
+            tabs_focus: cx.focus_handle().tab_stop(true),
+            sidebar,
+            splitter,
+            save_width: Task::ready(()),
+            welcome,
+            initial_focus_pending: true,
+            alt_down: false,
             dialog_host,
             refresh_pending: false,
-            open_failed: false,
             milestones: Milestones::default(),
             selection_shown,
             frame_events: Rc::default(),
@@ -245,12 +303,10 @@ impl Workspace {
     fn on_workspace_event(&mut self, event: &WorkspaceEvent, cx: &mut Context<Self>) {
         match event {
             WorkspaceEvent::Opened => {
-                self.open_failed = false;
                 self.milestones.usable = true;
                 cx.notify();
             }
             WorkspaceEvent::OpenFailed(message) => {
-                self.open_failed = true;
                 cx.emit(ShellEvent::OpenFailed(message.clone()));
                 cx.notify();
             }
@@ -306,8 +362,8 @@ impl Workspace {
             })
         };
         let handlers = [
-            (workspace_commands::NEXT_PANE, view(|this, window, cx| this.move_pane_focus(window, cx))),
-            (workspace_commands::PREVIOUS_PANE, view(|this, window, cx| this.move_pane_focus(window, cx))),
+            (workspace_commands::NEXT_PANE, view(|this, window, cx| this.move_pane_focus(1, window, cx))),
+            (workspace_commands::PREVIOUS_PANE, view(|this, window, cx| this.move_pane_focus(-1, window, cx))),
             (
                 history_commands::NEXT_CHANGE,
                 view(|this, _, cx| this.active_pane(cx).update(cx, |pane, cx| pane.next_change(cx))),
@@ -353,15 +409,83 @@ impl Workspace {
         }
     }
 
-    /// F6 and Shift+F6: between the lists and the comparison.
-    fn move_pane_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.active_pane(cx);
-        if pane.read(cx).focus_handle(cx).contains_focused(window, cx) {
-            window.focus(&self.focus, cx);
+    /// The panes F6 visits, in order (C#: `MainWindow.MovePaneFocus`): title, sidebar, comparison; with nothing open,
+    /// title and the welcome view. A pane has the handles that mean "focus is in it" and the one it takes focus on
+    /// (none: skipped, as C# skips a target that is hidden or disabled).
+    fn panes(&self, cx: &App) -> Vec<Pane> {
+        let title = Pane { within: vec![self.title_scope.clone()], target: self.title_target(cx) };
+        if self.shell.read(cx).show_welcome(cx) {
+            let welcome = self.welcome.read(cx);
+            [title, Pane { within: welcome.tab_stops(cx), target: Some(welcome.focus_target()) }].into()
         } else {
-            let handle = pane.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
+            let comparison = self.active_pane(cx).read(cx).focus_handle(cx);
+            vec![
+                title,
+                Pane { within: vec![self.focus.clone()], target: Some(self.focus.clone()) },
+                Pane { within: vec![self.comparison_scope.clone()], target: Some(comparison) },
+            ]
         }
+    }
+
+    /// Where F6 takes focus in the title: the repository chip (agent A's `TitleBar::focus_target`; none until chips
+    /// take focus).
+    fn title_target(&self, _cx: &App) -> Option<FocusHandle> {
+        None
+    }
+
+    /// F6 (`direction` 1) and Shift+F6 (-1): the next or previous pane. From outside every pane (the status row, a
+    /// dialog's button that went away) F6 goes to the first and Shift+F6 to the last.
+    fn move_pane_focus(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let panes = self.panes(cx);
+        let count = panes.len() as isize;
+        let current =
+            panes.iter().position(|pane| pane.within.iter().any(|handle| handle.contains_focused(window, cx)));
+        let next = match current {
+            None if direction > 0 => 0,
+            None => count - 1,
+            Some(current) => (current as isize + direction + count) % count,
+        };
+        for attempt in 0..count {
+            let index = (next + attempt * direction + count * 2) % count;
+            if let Some(target) = &panes[index as usize].target {
+                window.focus(target, cx);
+                return;
+            }
+        }
+    }
+
+    /// Nothing has focus any more (see `on_focus_lost`): the closest ancestor that can take it, else where the keyboard
+    /// is at home, the welcome view's first action or the sidebar's lists.
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let home = if self.shell.read(cx).show_welcome(cx) {
+            self.welcome.read(cx).focus_target()
+        } else {
+            self.focus.clone()
+        };
+        let target = window.focus_lost_restore_target(cx).unwrap_or(home);
+        window.focus(&target, cx);
+    }
+
+    /// Start-up focus on the welcome view's first action (C#: `PlaceInitialFocus`): only until the user types or
+    /// clicks, and never taken from something else (a dialog at start-up).
+    fn place_initial_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.initial_focus_pending || self.dialog_open(cx) || !self.shell.read(cx).show_welcome(cx) {
+            return;
+        }
+        let target = self.welcome.read(cx).focus_target();
+        if !target.is_focused(window) {
+            window.focus(&target, cx);
+        }
+    }
+
+    /// Keeps the sidebar's width in the settings once it has stopped moving for a moment.
+    fn save_sidebar_width_soon(&mut self, cx: &mut Context<Self>) {
+        let width = self.sidebar.read(cx).width();
+        let settings = self.shell.read(cx).settings().clone();
+        self.save_width = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+            settings.update(cx, |store, cx| store.update_in(cx, |s| s.sidebar_width = Some(f64::from(width.round()))));
+        });
     }
 
     /// Primary+F: History's search box.
@@ -396,17 +520,37 @@ impl Workspace {
         self.move_selection(-1, cx);
     }
 
-    /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`).
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open(cx) {
-            return;
-        }
-        // Esc, Backspace, Alt+Left and Enter in the stash pane and the Submodules list (agent C).
-        if self.tab(cx) == Tab::Changes && self.changes_tab.update(cx, |tab, cx| tab.handle_key(event, cx)) {
+    /// Tab and Shift+Tab: the window's next and previous tab stop (a dialog's own bindings win while one is open).
+    fn on_next_tab_stop(&mut self, _: &NextTabStop, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn on_previous_tab_stop(&mut self, _: &PreviousTabStop, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
+
+    /// Unhandled keys reach the command registry (C#: `KeyboardShortcuts`). Not a `cx.listener`: the handlers of the
+    /// window's own commands (F6, search, the flyouts) update the window, which a listener holds while it runs.
+    fn on_key_down(this: &Entity<Self>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+        let (commands, dialog) = {
+            let this = this.read(cx);
+            (this.commands.clone(), this.dialog_open(cx).then(|| this.dialog_host.read(cx).surface().clone()))
+        };
+        // Alt plus a letter: the access key of a button or check box in the scope the keyboard is in (inside the open
+        // dialog, or the window).
+        if AccessKeys::activate(&event.keystroke, dialog.as_ref(), window, cx) {
             cx.stop_propagation();
             return;
         }
-        let commands = self.commands.clone();
+        if dialog.is_some() {
+            return;
+        }
+        // Esc, Backspace, Alt+Left and Enter in the stash pane and the Submodules list (agent C).
+        let changes_tab = this.read(cx).changes_tab.clone();
+        if this.read(cx).tab(cx) == Tab::Changes && changes_tab.update(cx, |tab, cx| tab.handle_key(event, cx)) {
+            cx.stop_propagation();
+            return;
+        }
         if CommandRegistry::dispatch_keystroke(&commands, &event.keystroke, window, cx) {
             cx.stop_propagation();
         }
@@ -598,8 +742,12 @@ impl Workspace {
     // ---------------------------------------------------------------------------------------------------------
     // Layout
 
-    /// The body under the chrome: the sidebar (tab strip over the shown tab), the seam, the comparison column.
-    fn render_body(&self, tab: Tab, palette: &Palette, cx: &App) -> impl IntoElement + use<> {
+    /// The body under the chrome: the sidebar (tab strip over the shown tab), the seam with its splitter, the comparison
+    /// column; or the welcome view over all of it while nothing is open.
+    fn render_body(&self, tab: Tab, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        if self.shell.read(cx).show_welcome(cx) {
+            return div().flex_1().min_h(px(0.)).w_full().child(self.welcome.clone()).into_any_element();
+        }
         let controller = self.controller.read(cx);
         let has_session = controller.has_session();
         let changes_count = controller.session().map(|session| session.status.changes.len());
@@ -612,44 +760,60 @@ impl Workspace {
             }
             Tab::Changes => self.changes_comparison.clone().into_any_element(),
         });
-        let message = if has_session || controller.is_opening() {
-            None
-        } else {
-            welcome::column_message(self.open_failed, self.shell.read(cx).show_welcome(cx))
-        };
         let shown = match tab {
             Tab::Changes => area(&self.changes_tab, ChangesTab::area_style()).into_any_element(),
             Tab::History => area(&self.history_tab, HistoryTab::area_style()).into_any_element(),
         };
+        let width = self.sidebar.read(cx).width();
         div()
+            .relative()
             .flex_1()
             .min_h(px(0.))
             .w_full()
             .flex()
             .flex_row()
+            // The splitter's drag: the seam follows the pointer wherever it goes while the button is down.
+            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<SplitterDrag>, _, cx| {
+                let x = f32::from(event.event.position.x);
+                this.sidebar.update(cx, |sidebar, cx| sidebar.drag_to(x, cx));
+            }))
             .child(
                 div()
-                    .w(px(382.))
+                    .id("sidebar")
+                    .track_focus(&self.focus)
+                    .w(px(width))
                     .flex_none()
                     .h_full()
                     .flex()
                     .flex_col()
                     .bg(palette.panel_bg)
-                    .child(SidebarTabs { current: tab, changes_count })
+                    .child(SidebarTabs { current: tab, changes_count, focus: self.tabs_focus.clone() })
                     .child(shown),
             )
             .child(splitter::seam(palette))
-            .child(div().flex_1().min_w(px(0.)).h_full().bg(palette.surface_bg).children(match (pane, message) {
-                (Some(pane), _) => Some(div().size_full().child(pane).into_any_element()),
-                (None, Some(message)) => Some(welcome::message_view(message, palette).into_any_element()),
-                (None, None) => None,
-            }))
+            .child(
+                div()
+                    .id("comparison")
+                    .track_focus(&self.comparison_scope)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .bg(palette.surface_bg)
+                    .children(pane.map(|pane| div().size_full().child(pane))),
+            )
+            .child(self.splitter.clone())
+            .into_any_element()
     }
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab(cx);
+        AccessKeys::begin_frame(cx);
+        if self.initial_focus_pending && self.shell.read(cx).show_welcome(cx) {
+            // Not now: focus changes are not made while the frame is built.
+            cx.defer_in(window, |this, window, cx| this.place_initial_focus(window, cx));
+        }
         // The probes of the cached areas this frame shows stay; everything else is drawn again (views::probe).
         let shown_tab = match tab {
             Tab::Changes => self.changes_tab.entity_id(),
@@ -661,13 +825,29 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .key_context("SgWorkspace")
-            .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_next_row))
             .on_action(cx.listener(Self::on_prev_row))
-            .on_key_down(cx.listener(Self::on_key_down))
-            .capture_any_mouse_down(|_, window, _| sgd_workspace::latency::draw_soon(window))
+            // The access keys show while Alt is held.
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                if std::mem::replace(&mut this.alt_down, event.modifiers.alt) != event.modifiers.alt {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(Self::on_next_tab_stop))
+            .on_action(cx.listener(Self::on_previous_tab_stop))
+            .on_key_down({
+                let this = cx.entity();
+                move |event, window, cx| Self::on_key_down(&this, event, window, cx)
+            })
+            .capture_any_mouse_down(cx.listener(|this, _, window, _| {
+                this.initial_focus_pending = false;
+                sgd_workspace::latency::draw_soon(window)
+            }))
             .capture_any_mouse_up(|_, window, _| sgd_workspace::latency::draw_soon(window))
-            .capture_key_down(|_, window, _| sgd_workspace::latency::draw_soon(window))
+            .capture_key_down(cx.listener(|this, _, window, _| {
+                this.initial_focus_pending = false;
+                sgd_workspace::latency::draw_soon(window)
+            }))
             .relative()
             .size_full()
             .flex()
@@ -687,7 +867,7 @@ impl Render for Workspace {
                     .flex_col()
                     .bg(palette.chrome_bg)
                     .text_color(palette.chrome_text)
-                    .child(self.title_bar.clone())
+                    .child(div().flex_none().w_full().track_focus(&self.title_scope).child(self.title_bar.clone()))
                     .child(area(&self.status_bar, StatusBar::area_style())),
             )
             // Level 2: a stopped cherry-pick's band across the window.
@@ -699,3 +879,42 @@ impl Render for Workspace {
             .child(self.frame_marker(cx))
     }
 }
+
+#[cfg(test)]
+impl Workspace {
+    /// Where focus is, for the view tests (what C#'s self-checks read from `FocusManager`).
+    pub(crate) fn focus_in(&self, place: FocusPlace, window: &Window, cx: &App) -> bool {
+        match place {
+            FocusPlace::Sidebar => self.focus.contains_focused(window, cx),
+            FocusPlace::Comparison => self.comparison_scope.contains_focused(window, cx),
+            FocusPlace::Welcome => self.welcome.read(cx).tab_stops(cx).iter().any(|handle| handle.is_focused(window)),
+            FocusPlace::Dialog => self.dialog_host.read(cx).surface().contains_focused(window, cx),
+        }
+    }
+
+    pub(crate) fn tabs_focus(&self) -> &FocusHandle {
+        &self.tabs_focus
+    }
+
+    pub(crate) fn splitter(&self) -> &Entity<Splitter> {
+        &self.splitter
+    }
+
+    pub(crate) fn sidebar_width(&self, cx: &App) -> f32 {
+        self.sidebar.read(cx).width()
+    }
+}
+
+/// The places the view tests ask about focus.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusPlace {
+    Sidebar,
+    Comparison,
+    Welcome,
+    Dialog,
+}
+
+#[cfg(test)]
+#[path = "workspace_tests.rs"]
+mod tests;

@@ -8,8 +8,6 @@
 //! dialog's authentication fields are checked offline (a mode that does not fit the URL). Nothing here reaches a
 //! network or the user's credentials. The GitHub accounts command is only checked for being registered and enabled:
 //! running it would read the machine's Git Credential Manager.
-//!
-//! Left out: `The_offer_…` reload of the saved settings file (`SettingsStore` persistence is tested in its module).
 
 mod common;
 
@@ -23,10 +21,12 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{App, AppContext as _, Entity, Task, TestAppContext};
 use sgd_core::{Git, GitSpeedUpResult, RepositoryLocation};
-use sgd_workspace::commands::{CommandRegistry, repository_commands, settings_commands};
-use sgd_workspace::dialogs::{AnyDialog, DialogModel, DialogService};
+use sgd_workspace::commands::{
+    CommandHandler, CommandRegistry, repository_commands, settings_commands, workspace_commands,
+};
+use sgd_workspace::dialogs::{AnyDialog, DialogModel, DialogService, MessageDialog};
 use sgd_workspace::header::{CloneDialog, RowTarget};
-use sgd_workspace::operations::{OperationOptions, OperationTracker};
+use sgd_workspace::operations::{OperationError, OperationOptions, OperationTracker};
 use sgd_workspace::platform::fake_probe::FakeProbe;
 use sgd_workspace::platform::{
     ClipboardService, EditorLauncher, FileFilter, FilePicker, GitDiscovery, OsFamily, OsInfo, PlatformServices,
@@ -990,6 +990,12 @@ fn the_offer_asks_once_after_the_startup_open_and_counts_folders_that_exist(cx: 
     assert!(rig.notice_buttons(cx).is_empty());
     assert!(!rig.operations.read_with(cx, |o, _| o.is_busy()));
     assert!(rig.recorder.applied().is_empty());
+
+    // Asked once: the saved settings remember it.
+    rig.settings.read_with(cx, |store, _| store.flush());
+    let mut reloaded = SettingsStore::new(SettingsLocation::new(rig._folder.path(&["settings.json"])));
+    reloaded.load();
+    assert!(reloaded.current().speed_up_git_offered);
 }
 
 #[gpui::test]
@@ -1103,4 +1109,104 @@ fn a_write_waiting_behind_a_speed_up_names_it_after_300_ms_and_gets_its_text_bac
     cx.update(|cx| watch.end(cx));
     assert_eq!(text(cx), "Committing…");
     rig.operations.update(cx, |tracker, cx| tracker.complete(commit.id(), None, Vec::new(), cx));
+}
+
+// C#: UpdateCheckTests.The_shell_never_checks_by_itself.
+#[gpui::test]
+fn the_shell_never_checks_by_itself(cx: &mut TestAppContext) {
+    use sgd_workspace::settings::UpdateCheckOutcome;
+
+    // Tests, self-checks and renders build the shell without the desktop app's start: no client, no request.
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    let updates = rig.shell.read_with(cx, |shell, _| shell.updates().cloned()).expect("the update check is attached");
+    assert!(!updates.read_with(cx, |check, _| check.is_enabled()));
+    let task = updates.update(cx, |check, cx| check.check_if_due(cx));
+    assert_eq!(common::Slot::of(task, cx).wait(cx), UpdateCheckOutcome::NotEnabled);
+    assert_eq!(updates.read_with(cx, |check, _| check.scheduled_runs()), 0);
+    let settings = rig.current_settings(cx);
+    assert!(settings.check_for_updates);
+    assert_eq!(settings.last_update_check, None);
+}
+
+// ---------------------------------------------------------------------------------------------- the status row's commands
+
+// C#: the `Platform.Shell` handlers of `ShellViewModel.AttachHandlers` (the status row's folder and terminal, the
+// Welcome view's Get Git, the app icon) and the Details command.
+#[gpui::test]
+fn the_folder_terminal_project_page_and_get_git_commands_launch_through_the_platform(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("status-commands");
+    let checkout = repository(&sandbox, "orchard");
+    let rig = Rig::new(cx, |_| {});
+    // Nothing is open: the folder and terminal commands need a checkout, the others do not.
+    rig.start(cx, None);
+    assert!(!rig.can_execute(cx, workspace_commands::OPEN_FOLDER));
+    assert!(!rig.can_execute(cx, workspace_commands::OPEN_TERMINAL));
+    assert!(rig.execute(cx, workspace_commands::GET_GIT));
+    assert!(rig.execute(cx, workspace_commands::OPEN_PROJECT_PAGE));
+    assert!(pump(cx, |_| rig.launcher.calls().len() == 2), "{:?}", rig.launcher.calls());
+    let download = match OsInfo::current() {
+        OsFamily::Windows => "https://git-scm.com/downloads/win",
+        OsFamily::MacOs => "https://git-scm.com/downloads/mac",
+        OsFamily::Linux => "https://git-scm.com/downloads/linux",
+    };
+    assert_eq!(
+        rig.launcher.calls(),
+        [format!("uri {download}"), "uri https://github.com/vladimirmoushkov/simple-git-desktop".to_string()]
+    );
+
+    rig.open(cx, &checkout);
+    let path = rig.controller.read_with(cx, |c, _| c.session().unwrap().checkout_path());
+    assert!(rig.execute(cx, workspace_commands::OPEN_FOLDER));
+    assert!(rig.execute(cx, workspace_commands::OPEN_TERMINAL));
+    assert!(pump(cx, |_| rig.launcher.calls().len() == 4), "{:?}", rig.launcher.calls());
+    assert_eq!(rig.launcher.calls()[2..], [format!("folder {path}"), format!("terminal {path}")]);
+    assert!(!rig.operations.read_with(cx, |o, _| o.has_error()));
+}
+
+#[gpui::test]
+fn the_welcome_notice_names_the_git_to_install(cx: &mut TestAppContext) {
+    let rig = Rig::with_git(cx, Arc::new(NoGit), |_| {});
+    rig.start(cx, None);
+    let notice = rig.shell.read_with(cx, |shell, _| shell.git_missing_notice());
+    assert!(notice.contains("Check again"), "{notice}");
+    assert!(notice.contains(sgd_workspace::platform::GitRequirement::git_name(OsInfo::current())), "{notice}");
+    assert!(pump(cx, |cx| rig.controller.read_with(cx, |c, _| c.git_missing())));
+    // Check again looks once more (the registered handler).
+    assert!(rig.can_execute(cx, workspace_commands::CHECK_GIT));
+}
+
+#[gpui::test]
+fn details_opens_the_full_error_and_needs_one(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    assert!(!rig.can_execute(cx, workspace_commands::SHOW_ERROR_DETAILS));
+    let error = OperationError::from_text("fatal: not a git repository\nhint: run git init", Some("Fetching origin…"));
+    rig.operations.update(cx, |tracker, cx| tracker.report_error(error, cx));
+    cx.run_until_parked();
+    assert!(rig.can_execute(cx, workspace_commands::SHOW_ERROR_DETAILS));
+    assert!(rig.execute(cx, workspace_commands::SHOW_ERROR_DETAILS));
+    let dialog = rig.dialog::<MessageDialog>(cx);
+    assert_eq!(dialog.read_with(cx, |dialog, _| dialog.dialog().title.to_string()), "Fetching origin");
+    assert!(dialog.read_with(cx, |dialog, _| dialog.has_details()));
+    // The error stays in the status row until it is dismissed.
+    assert!(rig.operations.read_with(cx, |o, _| o.has_error()));
+}
+
+#[gpui::test]
+fn a_command_that_fails_is_reported_in_the_status_row_under_its_label(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx, |_| {});
+    rig.start(cx, None);
+    rig.commands.update(cx, |commands, cx| {
+        commands.set_handler(
+            workspace_commands::GET_GIT,
+            CommandHandler::fallible(|_, _| anyhow::bail!("The browser could not be started.")),
+            cx,
+        );
+    });
+    assert!(!rig.execute(cx, workspace_commands::GET_GIT));
+    cx.run_until_parked();
+    let error = rig.operations.read_with(cx, |o, _| o.error().cloned()).expect("the failure is shown");
+    assert_eq!(error.summary, "The browser could not be started.");
+    assert_eq!(error.operation.as_deref(), Some("Get Git…"));
 }

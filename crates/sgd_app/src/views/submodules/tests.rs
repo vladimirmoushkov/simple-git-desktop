@@ -278,7 +278,8 @@ fn update_all_asks_first_and_the_menu_lists_the_submodule_commands(cx: &mut Test
     // Initialize all, from the menu (a moment after it closed: see the stash test).
     std::thread::sleep(std::time::Duration::from_millis(200));
     view.click("submodules:more");
-    view.press("down");
+    // The menu opens with its first enabled item (Add submodule…) highlighted, as C#'s MenuFlyout does: one Down
+    // reaches Initialize all.
     view.press("down");
     view.press("enter");
     assert!(view.wait_until(|_, cx| list.read(cx).items().iter().all(|item| item.is_initialized())));

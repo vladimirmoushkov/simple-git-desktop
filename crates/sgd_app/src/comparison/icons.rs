@@ -14,6 +14,10 @@ pub const FULL_CONTEXT: &str =
     "M10 12 H8 M12 16 v6 M12 2 v6 M16 12 h-2 M22 12 h-2 M4 12 H2 M9 19 l3 3 l3 -3 M9 5 l3 -3 l3 3";
 pub const ARROW_UP: &str = "M5 12 l7 -7 l7 7 M12 19 V5";
 pub const ARROW_DOWN: &str = "M12 5 v14 M19 12 l-7 7 l-7 -7";
+/// History's selection bar: squash (`IconSquash`) and cherry-pick (`IconCommit`).
+pub const SQUASH: &str =
+    "M10 12 H8 M12 22 v-6 M12 8 V2 M15 19 l-3 -3 l-3 3 M15 5 l-3 3 l-3 -3 M16 12 h-2 M22 12 h-2 M4 12 H2";
+pub const COMMIT: &str = "M9,12 A3,3 0 1 0 15,12 A3,3 0 1 0 9,12 Z M3,12 L9,12 M15,12 L21,12";
 /// Three dots (drawn as filled circles, not as path data).
 pub const MORE: &str = "more";
 

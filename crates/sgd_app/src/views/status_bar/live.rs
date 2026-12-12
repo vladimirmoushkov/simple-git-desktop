@@ -1,47 +1,194 @@
-//! The status row's right part, over the comparison (C#: `StatusBar.axaml`'s `Live`): busy (its text; the spinner,
-//! progress bar and Cancel are not ported yet) and the error, which stays until it is dismissed.
+//! The status row's right part, over the comparison (C#: `StatusBar.axaml`'s `Busy` and `Error` panels).
+//!
+//! - Busy (the operation after 150 ms, and only while it runs): a spinner turning once in 0.9 s, the operation's text
+//!   (at most 520 px, trimmed), a determinate 120 × 3 bar with its percent where Git reports progress, and Cancel while
+//!   the operation can be cancelled (`workspace.cancelOperation`).
+//! - Error: the warning icon, the headline (at most 640 px, trimmed; its tooltip is the full text), Details
+//!   (`workspace.showErrorDetails`) and a Dismiss icon button ("Dismiss the error"). It stays until it is dismissed
+//!   or the next operation starts.
+//!
+//! The left part's path stays where it is while this part works.
 
-use gpui::{App, IntoElement, ParentElement, SharedString, Styled, div, prelude::*, px};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt as _, App, IntoElement, ParentElement, SharedString, Styled, Transformation, Window, div,
+    percentage, prelude::*, px,
+};
 use sgd_workspace::commands::workspace_commands;
+use sgd_workspace::shell::StatusViewModel;
 
-use super::status_button;
-use crate::kit::{ic, icon, tip};
+use super::{ChromeButton, Focuses, Shape, icon_glyph};
+use crate::controls::a11y::{A11y, AccessibleExt as _};
+use crate::kit::{ic, icon, probe, tip};
 use crate::palette::Palette;
-use crate::views::command::BindCommand as _;
 
-pub(super) fn live(
-    error: Option<(SharedString, SharedString)>,
-    busy: Option<SharedString>,
-    palette: &Palette,
-    cx: &App,
-) -> impl IntoElement {
+struct Busy {
+    text: SharedString,
+    /// The bar's value (0 to 100) and the percent text, where Git reports progress.
+    progress: Option<(f32, SharedString)>,
+    cancel: Option<ChromeButton>,
+}
+
+struct Failure {
+    text: SharedString,
+    tooltip: SharedString,
+    details: ChromeButton,
+    dismiss: ChromeButton,
+}
+
+/// What the right part shows: busy, an error, or nothing (the view model's mode decides which).
+pub(super) struct Right {
+    busy: Option<Busy>,
+    error: Option<Failure>,
+}
+
+impl Right {
+    pub(super) fn of(status: &StatusViewModel, focus: &Focuses, _window: &Window, cx: &App) -> Right {
+        let busy = status.is_busy().then(|| Busy {
+            text: status.busy_text().clone(),
+            progress: status
+                .has_progress()
+                .then(|| (status.progress_value() as f32, SharedString::from(status.progress_percent()))),
+            cancel: status.can_cancel().then(|| {
+                ChromeButton::bound(
+                    "cancel-operation",
+                    &focus.cancel,
+                    Shape::Text,
+                    "Cancel",
+                    workspace_commands::CANCEL_OPERATION,
+                    None,
+                    cx,
+                )
+                .probe("status:cancel")
+            }),
+        });
+        let error = status.is_error().then(|| Failure {
+            text: status.error_text().clone(),
+            tooltip: status.error_tooltip().clone(),
+            details: ChromeButton::bound(
+                "error-details",
+                &focus.details,
+                Shape::Text,
+                "Details",
+                workspace_commands::SHOW_ERROR_DETAILS,
+                None,
+                cx,
+            )
+            .probe("status:details"),
+            dismiss: ChromeButton::bound(
+                "dismiss-error",
+                &focus.dismiss,
+                Shape::Icon,
+                icon_glyph(ic::CLOSE, 12.),
+                workspace_commands::DISMISS_ERROR,
+                Some("Dismiss the error"),
+                cx,
+            )
+            .probe("status:dismiss"),
+        });
+        Right { busy, error }
+    }
+
+    pub(super) fn render(self, palette: &Palette) -> impl IntoElement + use<> {
+        let palette = *palette;
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .pl(px(12.))
+            .pr(px(6.))
+            .pb(px(4.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .children(self.busy.map(|busy| busy_row(busy, &palette)))
+            .children(self.error.map(|error| error_row(error, &palette)))
+    }
+}
+
+fn busy_row(busy: Busy, palette: &Palette) -> gpui::Div {
     let palette = *palette;
     div()
-        .flex_1()
         .min_w(px(0.))
-        .pl(px(12.))
-        .pr(px(6.))
-        .pb(px(4.))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.))
-        .when_some(error, |d, (text, tooltip)| {
-            d.child(icon(ic::WARNING, 13., palette.chrome_danger))
+        .child(spinner(&palette))
+        .child(
+            div()
+                .id("busy-text")
+                .a11y(A11y::text(busy.text.clone()))
+                .min_w(px(0.))
+                .max_w(px(520.))
+                .truncate()
+                .text_color(palette.chrome_text)
+                .child(probe("status:busy"))
+                .child(busy.text),
+        )
+        .children(busy.progress.map(|(value, percent)| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
                 .child(
                     div()
-                        .id("error-text")
-                        .min_w(px(0.))
-                        .max_w(px(640.))
-                        .truncate()
-                        .text_color(palette.chrome_danger)
-                        .tooltip(tip(tooltip))
-                        .child(text),
+                        .id("busy-progress")
+                        .a11y(A11y::new(gpui::Role::ProgressIndicator, "Progress").value(percent.clone()))
+                        .relative()
+                        .w(px(120.))
+                        .h(px(3.))
+                        .flex_none()
+                        .rounded(px(1.5))
+                        .bg(palette.selector_bg)
+                        .overflow_hidden()
+                        .child(probe("status:progress"))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative((value / 100.).clamp(0., 1.)))
+                                .rounded(px(1.5))
+                                .bg(palette.chrome_accent),
+                        ),
                 )
-                .child(
-                    status_button("dismiss-error", ic::CLOSE, None, &palette)
-                        .bind_command(workspace_commands::DISMISS_ERROR, cx),
-                )
-        })
-        .when_some(busy, |d, text| d.child(div().truncate().text_color(palette.chrome_text).child(text)))
+                .child(div().text_color(palette.chrome_muted).child(percent))
+        }))
+        .children(busy.cancel)
+}
+
+fn error_row(error: Failure, palette: &Palette) -> gpui::Div {
+    let palette = *palette;
+    div()
+        .min_w(px(0.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(icon(ic::ERROR, 13., palette.chrome_danger))
+        .child(
+            div()
+                .id("error-text")
+                .a11y(A11y::text(error.text.clone()))
+                .min_w(px(0.))
+                .max_w(px(640.))
+                .truncate()
+                .text_color(palette.chrome_danger)
+                .tooltip(tip(error.tooltip))
+                .child(probe("status:error"))
+                .child(error.text),
+        )
+        .child(error.details)
+        .child(error.dismiss)
+}
+
+/// The accent arc that turns while Git works (C#: `Arc Classes="spinner"`, one turn in 0.9 s, linear).
+fn spinner(palette: &Palette) -> impl IntoElement {
+    icon(ic::SPINNER, 12., palette.chrome_accent).with_animation(
+        "status-spinner",
+        Animation::new(Duration::from_millis(900)).repeat(),
+        |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
+    )
 }

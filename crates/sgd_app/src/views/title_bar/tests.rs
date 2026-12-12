@@ -435,6 +435,25 @@ fn the_worktree_flyout_lists_five_rows_with_their_tags_actions_and_names(cx: &mu
     for name in ["Lock orchard-redirects", "Move orchard-redirects", "Delete orchard-redirects"] {
         tree.expect(Role::Button, name);
     }
+    // C#: a row's action buttons are visible (so in the tree) only while the row is highlighted or hovered: the other
+    // rows' buttons are laid out but not announced; the pointer on a row announces its buttons.
+    let announced = |tree: &crate::controls::a11y::testing::A11yTree| -> Vec<String> {
+        tree.all(Role::Button)
+            .into_iter()
+            .map(|node| node.name().to_string())
+            .filter(|name| ["Lock ", "Unlock ", "Move ", "Delete "].iter().any(|prefix| name.starts_with(prefix)))
+            .collect()
+    };
+    assert_eq!(announced(&tree).len(), 3, "only the highlighted row's actions are announced: {:?}", announced(&tree));
+    let hotfix = rows.iter().position(|r| name_of(&r.tree.path) == name_of(&header.hotfix)).unwrap();
+    mouse_to(&mut view, &format!("selector:worktree:row:{hotfix}"));
+    view.draw();
+    let hovered = self::tree(&mut view);
+    hovered.expect(Role::Button, &format!("Unlock {}", name_of(&header.hotfix)));
+    assert_eq!(announced(&hovered).len(), 4, "the hovered row's button joins them: {:?}", announced(&hovered));
+    rest(&mut view);
+    view.draw();
+    assert_eq!(announced(&self::tree(&mut view)).len(), 3, "and leaves with the pointer");
     view.press("escape");
 }
 
@@ -560,6 +579,20 @@ fn a_footer_command_opens_its_dialog_in_the_same_frame_and_the_flyout_goes(cx: &
     view.click("selector:worktree:footer:0");
     assert_eq!(flyout(&mut view), None);
     self::tree(&mut view).expect(Role::Dialog, "New worktree");
+}
+
+// C#: a footer command's `AccessText` ("C_lone…"): its help text names the key and Alt plus the letter presses it
+// while the flyout is open.
+#[sgd_selfcheck_macros::view_test]
+fn a_footer_command_has_an_access_key_that_presses_it(cx: &mut TestAppContext) {
+    let header = Header::new("footer_access");
+    let mut view = header.open(cx, &header.main);
+    open_flyout(&mut view, "r", FlyoutKind::Repository);
+    let help = tree(&mut view).expect(Role::Button, "Clone…").description.clone().unwrap_or_default();
+    assert!(help.ends_with("(Alt+L)"), "{help}");
+    view.press("alt-l");
+    assert_eq!(flyout(&mut view), None, "the flyout closes for the dialog");
+    assert_eq!(tree(&mut view).all(Role::Dialog).len(), 1, "Clone opened its dialog");
 }
 
 // ------------------------------------------------------------------------------------------------ writes
@@ -715,6 +748,33 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
     // which GPUI's test window does not implement.
     view.click_at(700., 400.);
     assert!(!menu_open(&mut view));
+}
+
+// C#: the menu items carry the registry's access text ("_Fetch"): the letter is underlined, the help text says
+// "(Alt+F)", and typing the letter while the menu is open chooses the item.
+#[sgd_selfcheck_macros::view_test]
+fn the_sync_menu_names_its_access_keys_and_typing_a_letter_chooses_the_item(cx: &mut TestAppContext) {
+    let header = Header::new("sync_menu_access");
+    let mut view = header.open(cx, &header.main);
+    view.click("sync:menu-button");
+    assert!(menu_open(&mut view));
+    let tree = tree(&mut view);
+    for (item, key) in [("Fetch", "Alt+F"), ("Pull", "Alt+P"), ("Push", "Alt+U"), ("Rewrite remote branch…", "Alt+R")]
+    {
+        let help = tree.expect(Role::MenuItem, item).description.clone().unwrap_or_default();
+        assert!(help.ends_with(&format!("({key})")), "{item}: {help}");
+    }
+    // A letter that is no item's key does nothing; F runs Fetch and closes the menu.
+    view.press("x");
+    assert!(menu_open(&mut view));
+    view.press("f");
+    assert!(!menu_open(&mut view), "the letter chose Fetch");
+    assert!(
+        view.wait_until(|workspace, cx| {
+            workspace.shell().read(cx).operations().read(cx).notice().is_some_and(|notice| notice == "Fetch completed")
+        }),
+        "Fetch did not run"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ the commits card

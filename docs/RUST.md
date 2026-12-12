@@ -245,8 +245,10 @@ view tabs, sidebar, splitter, comparison), and every other key reaches `CommandR
 `cx.listener`: the handlers of the window's own commands (F6, search, the flyouts) update `Workspace`, which a listener
 holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` guards it.
 
-- **F6 and Shift+F6** (`Workspace::panes`) visit title, sidebar and comparison (title and welcome view while nothing is
-  open); a pane without a target (the title, until `TitleBar::focus_target` exists) is skipped. "Focus is in a pane"
+- **F6 and Shift+F6** (`Workspace::panes`) visit title (the repository chip, `TitleBar::focus_target`), sidebar and
+  comparison (title and welcome view while nothing is open; a submodule's detail takes the comparison's place, and its
+  target is its first action, the primary one first, else its body: `SubmoduleDetailView::focus_target`); a pane without a target (the title while a write runs) is
+  skipped, as C#'s `MovePaneFocus` skips a disabled one. "Focus is in a pane"
   means its scope handle contains the focused element (`title_scope`, `focus`, `comparison_scope`).
 - **Focus that returns:** when the focused element leaves the tree, `on_focus_lost` moves focus to the closest
   ancestor that can take it, else to the sidebar's handle (the welcome view's first action while it shows). Flyouts
@@ -268,11 +270,34 @@ holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` gua
   underlined while Alt is held, the help text ends "(Alt+A)" (UI Automation has no accelerator key here). Windows and
   Linux only. Field labels (`Label.field` targets) are not ported (`docs/RUST-GAPS.md`). Underscores in text that
   comes from the user must go through `Button::new`, which never parses.
+  **Menus and flyout footers:** a `CommandMenu` item takes the registry's `access_text` for its command ("_Fetch"): the
+  letter is drawn underlined while the menu is open, the help text ends "(Alt+F)" and typing the letter (no modifier)
+  chooses the item (`CommandMenu::on_key_down`, which stops the key). A selector flyout's footer commands register their
+  keys with `AccessKeys` like buttons (Alt+letter, underline while Alt is held).
 
 A view's own keys are GPUI actions bound in its key context with a `bind_keys` called from `app::run` (see
 `title_bar::selector`; the window's own are in `workspace::bind_keys`).
 The stash pane and the Submodules list have no focus handle of their own: their Esc, Backspace, Alt+Left and Enter go through
 `Workspace::on_key_down` to `ChangesTab::handle_key`, and Up and Down through `ChangesTab::move_selection`.
+The stash row and the Submodules row are buttons (C#): each has a focus handle (a tab stop, a ring for keyboard focus) and
+Enter or Space press it (`sidebar_row`, the `SgButton` context). `ChangesTab::follow_pane_focus` moves the keyboard with the
+pane, as `Sidebar.OnStashPageChanged` and `OnSubmodulesPageChanged` do: an opened pane takes it in the lists (the sidebar's
+handle), a pane closed with Back (a Submodules list: any way) returns it to its row. The sidebar's handle is an accessible
+group named for what it holds ("Changes", "Commits", "Stashes"), and the selected row of the shown list claims the active
+descendant, so a screen reader reads that row.
+- **Context menus** open on the press, as C#'s `ContextFlyout` does: the row's right-press handler gives the sidebar's handle
+  the focus, selects the row, opens the `CommandMenu` and calls `window.prevent_default()` (a press otherwise moves focus
+  to the window's root, which takes it from the menu; the menu returns focus to the handle when it closes). The menu key and
+  Shift+F10 (`ShowContextMenu`, bound in `SgWorkspace`) open it by the selected row while the lists hold the focus:
+  `ChangesTab::open_context_menu` (a Changes file, or the open stash's file), `HistoryTab::open_context_menu` (the shown
+  commit). A new context menu must do the same; the diff's (C#: `DiffView`) is not ported yet.
+- **Text fields per OS** (`text_input::bindings`, `controls::text_area::bindings`, unit-tested for both): Select all and the
+  clipboard are Ctrl+A, C, V and X on Windows and Linux, and Cmd+A, C, V and X on macOS, where Ctrl+A is the line start and
+  Ctrl+E the line end (Cocoa). Primary+Enter (the composer's Commit) is Cmd+Enter on the Mac through the command registry's
+  chord (`CommandRegistry::dispatch_keystroke`, unit-tested for `OsFamily::MacOs`); the text area's own Enter is a newline only
+  without a modifier. None of this was run on a Mac (no Mac here).
+- **Down in History's search box** moves into the commit list without changing the selection and Up there does nothing
+  (C#: `OnSearchKeyDown`, `Workspace::search_box_arrow`).
 
 ### Test harness
 

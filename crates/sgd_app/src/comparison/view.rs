@@ -1618,7 +1618,7 @@ impl DiffView {
 }
 
 /// What the view tests need to find text on screen and to read the selection.
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 impl DiffView {
     pub(super) fn selection(&self) -> Option<Selection> {
         self.selection

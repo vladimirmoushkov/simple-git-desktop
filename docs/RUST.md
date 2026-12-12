@@ -155,7 +155,9 @@ The main window uses the same helpers as dialogs. The drawn diff exposes a focus
 selected side and the range in display rows and columns. It does not construct the selected text on each frame.
 Picking changed lines has a separate polite status node. Each gutter targets a specific pane and row.
 `line_id` maps that position to a source id for the selection bitset. Only when an accessibility client is
-connected does the diff expose the visible line checkboxes as individual controls. GPUI still lacks text runs for individual diff characters.
+connected does the diff expose the visible line checkboxes and numbers as individual controls. A number press
+arms a one-line write and a release on the same number runs it. Moving 4 px switches to range selection. The
+direct commands use an explicit source id, cleared on document change, and the same tracked write as a selection. GPUI still lacks text runs for individual diff characters.
 
 ## Tests
 

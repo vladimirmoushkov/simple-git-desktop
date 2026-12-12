@@ -309,6 +309,7 @@ impl ComparisonPane {
     /// The menu key and Shift+F10 with the diff focused (C#: Avalonia opens the focused control's `ContextFlyout`): the
     /// menu opens near the top-left of the diff. False when the diff is not drawn yet.
     pub fn open_context_menu_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.diff.update(cx, |diff, cx| diff.target_keyboard_line(cx));
         let diff = self.diff.read(cx);
         let Some(bounds) = diff.probe().bounds else { return false };
         let has_selection = diff.has_selection();

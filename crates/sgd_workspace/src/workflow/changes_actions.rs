@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult};
+use sgd_core::{Cancel, Change, Git, Identity, LinePick, Progress, RepositoryLocation, UndoCommitResult};
 
 use super::{
     AfterWrite, ChangeSection, ChangeSelection, ChangesEvent, ChangesWorkflow, CommitEditorDialog, FileItem,
@@ -37,6 +37,13 @@ use crate::dialogs::DialogService;
 use crate::operations::{OperationOptions, OperationTracker};
 use crate::settings::PathKeys;
 use crate::shell::{ComposerEvent, ComposerViewModel};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineScope {
+    Single,
+    Selected,
+    Hunk,
+}
 
 /// C#: `ChangesActions`.
 pub struct ChangesActions {
@@ -97,13 +104,30 @@ impl ChangesActions {
     /// viewport, and the selection of lines is cleared.
     pub fn apply_lines(&mut self, hunk: Option<usize>, cx: &mut Context<Self>) -> Task<bool> {
         let lines = self.lines.read(cx);
-        let (Some(shown), Ok(action)) = (lines.shown().cloned(), lines.action()) else { return Task::ready(false) };
         let pick = match hunk {
             Some(hunk) => lines.hunk_pick(hunk),
             None => lines.pick(),
         };
-        let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(false) };
-        if pick.is_empty() || self.operations.read(cx).is_writing() {
+        self.write_lines(pick, true, cx)
+    }
+
+    /// Keyboard, checkbox, hunk and direct writes share one tracker and refresh. Recheck the
+    /// active request in case a navigation started while a number was pressed or a menu was open.
+    fn write_lines(&mut self, pick: LinePick, clear_selection: bool, cx: &mut Context<Self>) -> Task<bool> {
+        let workspace = self.workspace.read(cx);
+        let Some(session) = workspace.session().cloned() else { return Task::ready(false) };
+        let comparison = self.changes.read(cx).comparison();
+        let current = comparison.read(cx);
+        let lines = self.lines.read(cx);
+        let (Some(shown), Ok(action)) = (current.document(), lines.action()) else { return Task::ready(false) };
+        if pick.is_empty()
+            || self.operations.read(cx).is_writing()
+            || workspace.is_opening()
+            || workspace.active_comparison(cx) != *comparison
+            || !current.is_current()
+            || !lines.is_for(&shown.document)
+            || current.checkout().map(|location| &location.git_directory) != Some(&session.location.git_directory)
+        {
             return Task::ready(false);
         }
         let request = shown.request.clone();
@@ -130,7 +154,7 @@ impl ChangesActions {
         );
         cx.spawn(async move |this, cx| {
             let ok = write.await.is_some();
-            if ok {
+            if ok && clear_selection {
                 this.update(cx, |this, cx| this.lines.update(cx, |lines, cx| lines.clear(cx))).ok();
             }
             ok
@@ -144,6 +168,8 @@ impl ChangesActions {
         let unstaging = self.lines.read(cx).side() == LineAction::Unstage;
         self.commands.update(cx, |commands, cx| {
             for (id, visible) in [
+                (changes_commands::STAGE_LINE, !unstaging),
+                (changes_commands::UNSTAGE_LINE, unstaging),
                 (changes_commands::STAGE_LINES, !unstaging),
                 (changes_commands::STAGE_HUNK, !unstaging),
                 (changes_commands::UNSTAGE_LINES, unstaging),
@@ -152,6 +178,8 @@ impl ChangesActions {
                 commands.set_visible(id, visible, cx);
             }
             for id in [
+                changes_commands::STAGE_LINE,
+                changes_commands::UNSTAGE_LINE,
                 changes_commands::STAGE_LINES,
                 changes_commands::UNSTAGE_LINES,
                 changes_commands::STAGE_HUNK,
@@ -163,16 +191,21 @@ impl ChangesActions {
         });
     }
 
-    /// Why the line command for `action` (lines, or a hunk when `hunk`) cannot run now; None when it can.
-    pub fn line_command_reason(lines: &LineStaging, action: LineAction, hunk: bool) -> Option<String> {
+    /// Why the line command cannot run now, or None when it can.
+    fn line_command_reason(lines: &LineStaging, action: LineAction, scope: LineScope) -> Option<String> {
         let side = if action == LineAction::Stage { "an unstaged" } else { "a staged" };
         match lines.action() {
             Err(reason) if !reason.is_empty() => Some(reason.to_string()),
             Err(_) => Some(format!("Select {side} file to pick its lines")),
             Ok(current) if current != action => Some(format!("Select {side} file to pick its lines")),
-            Ok(_) if hunk && lines.target_hunk().is_none() => Some("Point at a hunk in the comparison".to_string()),
-            Ok(_) if !hunk && lines.count() == 0 => {
-                Some("Select lines first: click their line numbers in the comparison".to_string())
+            Ok(_) if scope == LineScope::Single && lines.target_line().is_none() => {
+                Some("Choose a changed line".into())
+            }
+            Ok(_) if scope == LineScope::Hunk && lines.target_hunk().is_none() => {
+                Some("Point at a hunk in the comparison".to_string())
+            }
+            Ok(_) if scope == LineScope::Selected && lines.count() == 0 => {
+                Some("Select lines first using the checkboxes beside their numbers".to_string())
             }
             Ok(_) => None,
         }
@@ -501,26 +534,35 @@ impl ChangesActions {
         let (changes, composer) = (self.changes.clone(), self.composer.clone());
         let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
 
-        // Line staging: the picked lines, or the target hunk, of the Changes comparison.
-        for (id, action, hunk) in [
-            (changes_commands::STAGE_LINES, LineAction::Stage, false),
-            (changes_commands::UNSTAGE_LINES, LineAction::Unstage, false),
-            (changes_commands::STAGE_HUNK, LineAction::Stage, true),
-            (changes_commands::UNSTAGE_HUNK, LineAction::Unstage, true),
+        // The direct target is independent of the checkbox selection and the hovered hunk.
+        for (id, action, scope) in [
+            (changes_commands::STAGE_LINE, LineAction::Stage, LineScope::Single),
+            (changes_commands::UNSTAGE_LINE, LineAction::Unstage, LineScope::Single),
+            (changes_commands::STAGE_LINES, LineAction::Stage, LineScope::Selected),
+            (changes_commands::UNSTAGE_LINES, LineAction::Unstage, LineScope::Selected),
+            (changes_commands::STAGE_HUNK, LineAction::Stage, LineScope::Hunk),
+            (changes_commands::UNSTAGE_HUNK, LineAction::Unstage, LineScope::Hunk),
         ] {
-            let (run, lines, when, reason) =
-                (actions.clone(), self.lines.clone(), self.lines.clone(), self.lines.clone());
+            let (run, when, reason) = (actions.clone(), self.lines.clone(), self.lines.clone());
             handlers.push((
                 id,
                 CommandHandler::new(move |_, cx| {
-                    let target = if hunk { lines.read(cx).target_hunk() } else { None };
-                    if hunk && target.is_none() {
-                        return;
-                    }
-                    run.update(cx, |actions, cx| actions.apply_lines(target, cx).detach()).ok();
+                    run.update(cx, |actions, cx| {
+                        let lines = actions.lines.read(cx);
+                        let task = match scope {
+                            LineScope::Single => actions.write_lines(lines.target_pick(), false, cx),
+                            LineScope::Selected => actions.apply_lines(None, cx),
+                            LineScope::Hunk => {
+                                let Some(hunk) = lines.target_hunk() else { return };
+                                actions.apply_lines(Some(hunk), cx)
+                            }
+                        };
+                        task.detach();
+                    })
+                    .ok();
                 })
-                .when(move |cx| Self::line_command_reason(when.read(cx), action, hunk).is_none())
-                .disabled_reason(move |cx| Self::line_command_reason(reason.read(cx), action, hunk)),
+                .when(move |cx| Self::line_command_reason(when.read(cx), action, scope).is_none())
+                .disabled_reason(move |cx| Self::line_command_reason(reason.read(cx), action, scope)),
             ));
         }
         {

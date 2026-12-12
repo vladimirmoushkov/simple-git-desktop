@@ -24,7 +24,7 @@ mod files;
 mod search;
 mod selection_bar;
 mod state;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 pub(crate) mod tests;
 
 use std::sync::Arc;

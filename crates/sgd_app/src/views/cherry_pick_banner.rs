@@ -146,5 +146,5 @@ impl Render for CherryPickBannerView {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;

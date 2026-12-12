@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod cli;
+use sgd_app::cli;
 
 fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -9,9 +9,22 @@ fn main() {
     if arguments.first().is_some_and(|first| first.to_str().is_some_and(|first| first.starts_with('-'))) {
         cli::attach_parent_console();
     }
-    if let cli::Action::Print(text) = cli::parse(&arguments) {
-        println!("{text}");
-        return;
+    match cli::parse(&arguments) {
+        cli::Action::Print(text) => println!("{text}"),
+        cli::Action::Usage(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+        cli::Action::Headless(options) => {
+            #[cfg(feature = "selfcheck")]
+            std::process::exit(sgd_app::selfcheck::run(&options));
+            #[cfg(not(feature = "selfcheck"))]
+            {
+                let _ = options;
+                eprintln!("This build has no --selfcheck or --shots (built without the `selfcheck` feature).");
+                std::process::exit(2);
+            }
+        }
+        cli::Action::Run => sgd_app::app::run(),
     }
-    sgd_app::app::run();
 }

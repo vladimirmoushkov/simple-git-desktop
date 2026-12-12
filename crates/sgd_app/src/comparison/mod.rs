@@ -8,7 +8,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub(crate) mod icons;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 mod view;
 

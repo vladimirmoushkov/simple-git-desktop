@@ -2251,6 +2251,7 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2383,6 +2384,7 @@ dependencies = [
  "gpui_linux",
  "gpui_macos",
  "gpui_web",
+ "gpui_wgpu",
  "gpui_windows",
 ]
 
@@ -2448,6 +2450,7 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "log",
@@ -5401,6 +5404,8 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "icons",
+ "image",
+ "inventory",
  "log",
  "menu",
  "notify",
@@ -5409,6 +5414,7 @@ dependencies = [
  "serde_json",
  "sgd_core",
  "sgd_model",
+ "sgd_selfcheck_macros",
  "sgd_trace",
  "sgd_workspace",
  "tempfile",
@@ -5434,6 +5440,15 @@ version = "0.34.3"
 dependencies = [
  "anyhow",
  "sgd_core",
+]
+
+[[package]]
+name = "sgd_selfcheck_macros"
+version = "0.34.3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]

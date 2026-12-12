@@ -22,9 +22,9 @@ pub mod submodules;
 pub mod title_bar;
 pub mod welcome;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 pub mod test_support;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod view_tests;
 
 use std::cell::Cell;

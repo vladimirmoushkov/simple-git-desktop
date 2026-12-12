@@ -5,8 +5,8 @@
 //! The selection is a set of source rows of the shown `sgd_model::Document`, kept as a bitset so the drawn diff tests
 //! one bit per visible row and nothing is allocated until the first line is picked. It belongs to that document: a
 //! re-read of the same file keeps the picked lines whose side, number and text are unchanged; any other document
-//! clears it. In Split and Stacked a row is one unit (its removed and its added line together, as the eye reads it);
-//! Unified has one line per row, for finer picks.
+//! clears it. In Split and Stacked each gutter picks only its own side of a replacement. A single picked
+//! source row stays picked across layout changes, including in Unified where the two sides are separate rows.
 //!
 //! A hunk is what the comparison shows between two collapsed-context bands (all of the file with full context on).
 //! Hunks are counted the same way in every layout: the bands sit between the same rows.
@@ -40,17 +40,6 @@ pub enum LineAction {
 pub enum LineStagingEvent {
     /// The file turned out to be one whose lines cannot be staged (a filter or `textconv`): the selection was cleared.
     Blocked(String),
-}
-
-/// The state of a row for the gutter: whether it has lines to pick and whether they are picked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowPick {
-    /// Context, a band, filler: nothing to pick.
-    None,
-    Unpicked,
-    /// Some of the row's lines (Split: only one side of a replaced line, picked in Unified).
-    Partly,
-    Picked,
 }
 
 pub struct LineStaging {
@@ -178,18 +167,11 @@ impl LineStaging {
         self.document().is_some_and(|shown| Arc::ptr_eq(shown, doc))
     }
 
-    /// The pick state of row `row` of `layout`.
-    pub fn row_pick(&self, layout: Layout, row: usize) -> RowPick {
-        let (Ok(_), Some(doc)) = (&self.action, self.document()) else { return RowPick::None };
-        let ids = row_ids(doc, layout, row);
-        let changed = ids.iter().filter(|&&id| id != FILLER).count();
-        let picked = ids.iter().filter(|&&id| self.is_picked(id)).count();
-        match (changed, picked) {
-            (0, _) => RowPick::None,
-            (_, 0) => RowPick::Unpicked,
-            (all, some) if some == all => RowPick::Picked,
-            _ => RowPick::Partly,
-        }
+    /// The pick state of the line in one gutter. A context row, folded band or filler has no switch.
+    pub fn line_picked(&self, layout: Layout, pane: usize, row: usize) -> Option<bool> {
+        self.action.as_ref().ok()?;
+        let id = line_id(self.document()?, layout, pane, row)?;
+        Some(self.is_picked(id))
     }
 
     /// Row indexes of the collapsed-context bands of `layout`'s first pane.
@@ -237,23 +219,18 @@ impl LineStaging {
 
     // ------------------------------------------------------------------ changing
 
-    /// Picks or unpicks the lines of row `row` (both sides of a replaced line in Split): picked unless it was picked
-    /// whole. Returns the new state, None when the row has nothing to pick.
-    pub fn toggle_row(&mut self, layout: Layout, row: usize, cx: &mut Context<Self>) -> Option<bool> {
-        let state = match self.row_pick(layout, row) {
-            RowPick::None => return None,
-            RowPick::Picked => false,
-            _ => true,
-        };
-        self.set_rows(layout, row..row + 1, state, cx);
+    /// Toggles a single added or removed line, even when both share one display row.
+    pub fn toggle_line(&mut self, layout: Layout, pane: usize, row: usize, cx: &mut Context<Self>) -> Option<bool> {
+        let state = !self.line_picked(layout, pane, row)?;
+        self.set_rows(layout, pane, row..row + 1, state, cx);
         Some(state)
     }
 
-    /// Picks (or unpicks) every line of the rows `rows`.
-    pub fn set_rows(&mut self, layout: Layout, rows: Range<usize>, state: bool, cx: &mut Context<Self>) {
+    /// Picks (or unpicks) the changed lines of one pane in the given range.
+    pub fn set_rows(&mut self, layout: Layout, pane: usize, rows: Range<usize>, state: bool, cx: &mut Context<Self>) {
         let Some(doc) = self.document().cloned().filter(|_| self.action.is_ok()) else { return };
         let before = self.count;
-        let changed = self.apply(&doc, layout, rows.clone(), state);
+        let changed = self.apply(&doc, layout, pane, rows, state);
         if changed.is_empty() && before == self.count {
             return;
         }
@@ -269,15 +246,15 @@ impl LineStaging {
     }
 
     /// The drag covers `rows` now (from where it started to the pointer).
-    pub fn drag_to(&mut self, layout: Layout, rows: Range<usize>, state: bool, cx: &mut Context<Self>) {
+    pub fn drag_to(&mut self, layout: Layout, pane: usize, rows: Range<usize>, state: bool, cx: &mut Context<Self>) {
         let Some((base, count)) = self.drag_base.clone() else {
-            self.set_rows(layout, rows, state, cx);
+            self.set_rows(layout, pane, rows, state, cx);
             return;
         };
         let Some(doc) = self.document().cloned().filter(|_| self.action.is_ok()) else { return };
         self.picked = base;
         self.count = count;
-        let changed = self.apply(&doc, layout, rows, state);
+        let changed = self.apply(&doc, layout, pane, rows, state);
         self.announce(&doc, &changed, state);
         self.revision += 1;
         self.after_pick(cx);
@@ -310,24 +287,23 @@ impl LineStaging {
     }
 
     /// Sets the changed lines of `rows` to `state`; returns the source rows that changed.
-    fn apply(&mut self, doc: &Document, layout: Layout, rows: Range<usize>, state: bool) -> Vec<u32> {
+    fn apply(&mut self, doc: &Document, layout: Layout, pane: usize, rows: Range<usize>, state: bool) -> Vec<u32> {
         if self.picked.is_empty() {
             self.picked = vec![0; doc.source_count().div_ceil(64)];
         }
         let end = rows.end.min(doc.row_count(layout));
         let mut changed = Vec::new();
-        for row in rows.start..end {
-            for id in row_ids(doc, layout, row) {
-                if id != FILLER && bit(&self.picked, id) != state {
-                    set_bit(&mut self.picked, id, state);
-                    if state {
-                        self.count += 1;
-                    } else {
-                        self.count -= 1;
-                    }
-                    changed.push(id);
-                }
+        for id in (rows.start..end).filter_map(|row| line_id(doc, layout, pane, row)) {
+            if bit(&self.picked, id) == state {
+                continue;
             }
+            set_bit(&mut self.picked, id, state);
+            if state {
+                self.count += 1;
+            } else {
+                self.count -= 1;
+            }
+            changed.push(id);
         }
         changed
     }
@@ -350,6 +326,15 @@ impl LineStaging {
             None => format!("{total}."),
         }
         .into();
+    }
+
+    /// Moving between gutters moves the focus ring without changing the selection.
+    pub fn announce_cursor(&mut self, layout: Layout, pane: usize, row: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.document() else { return };
+        let Some(id) = line_id(doc, layout, pane, row) else { return };
+        let state = if self.is_picked(id) { "selected" } else { "not selected" };
+        self.announcement = format!("{}, {state}.", capitalize(&line_name(doc, id))).into();
+        cx.notify();
     }
 
     /// The first pick in a document asks Git whether the file is filtered (once per document, on a worker).
@@ -473,17 +458,13 @@ pub fn action_for(shown: &ComparisonDocument) -> Result<LineAction, String> {
     Ok(action)
 }
 
-/// The changed source rows a row of `layout` shows (`FILLER` where there is none): the one line of a Unified row, or
-/// both sides of a Split or Stacked row.
-pub fn row_ids(doc: &Document, layout: Layout, row: usize) -> [u32; 2] {
-    let changed = |id: u32| if id != FILLER && doc.row(id).is_change() { id } else { FILLER };
-    match layout {
-        Layout::Unified => [doc.pane_rows(layout, 0).get(row).copied().map_or(FILLER, changed), FILLER],
-        _ => [
-            doc.pane_rows(layout, 0).get(row).copied().map_or(FILLER, changed),
-            doc.pane_rows(layout, 1).get(row).copied().map_or(FILLER, changed),
-        ],
+/// The changed source row at one line number, or None for a missing pane, filler, band or context.
+pub fn line_id(doc: &Document, layout: Layout, pane: usize, row: usize) -> Option<u32> {
+    if pane > 1 || (layout == Layout::Unified && pane != 0) {
+        return None;
     }
+    let id = *doc.pane_rows(layout, pane).get(row)?;
+    (id != FILLER && doc.row(id).is_change()).then_some(id)
 }
 
 /// Row indexes of the collapsed-context bands of `layout`'s first pane.
@@ -666,18 +647,21 @@ mod tests {
     }
 
     #[test]
-    fn a_split_row_holds_both_sides_of_a_replaced_line_and_unified_one_line() {
+    fn each_gutter_maps_to_one_source_line_across_layouts() {
         let doc = shown(DiffKind::Worktree).document;
-        // Split: one context row, the replaced pair, the added line beside filler, then context.
-        let split: Vec<[bool; 2]> = (0..doc.row_count(Layout::Split))
-            .map(|row| row_ids(&doc, Layout::Split, row).map(|id| id != FILLER))
-            .collect();
-        assert_eq!(split[0], [false, false]);
-        assert_eq!(split[1], [true, true]);
-        assert_eq!(split[2], [false, true]);
-        let unified: Vec<bool> =
-            (0..doc.row_count(Layout::Unified)).map(|row| row_ids(&doc, Layout::Unified, row)[0] != FILLER).collect();
-        assert_eq!(unified.iter().filter(|changed| **changed).count(), 4, "two removed and two added lines");
+        // A replaced pair followed by an addition beside filler.
+        let removed = line_id(&doc, Layout::Unified, 0, 1).unwrap();
+        let added = line_id(&doc, Layout::Unified, 0, 2).unwrap();
+        assert_ne!(removed, added);
+        assert_eq!(line_id(&doc, Layout::Unified, 1, 1), None);
+        for layout in [Layout::Split, Layout::Stacked] {
+            assert_eq!(line_id(&doc, layout, 0, 0), None);
+            assert_eq!(line_id(&doc, layout, 0, 1), Some(removed));
+            assert_eq!(line_id(&doc, layout, 1, 1), Some(added));
+            assert_eq!(line_id(&doc, layout, 0, 2), None);
+            assert!(line_id(&doc, layout, 1, 2).is_some());
+            assert_eq!(line_id(&doc, layout, 0, doc.row_count(layout)), None);
+        }
     }
 
     #[test]

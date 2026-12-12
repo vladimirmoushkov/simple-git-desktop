@@ -33,7 +33,8 @@ log "bundle: $root/Simple Git Desktop.app, macOS $(sw_vers -productVersion), $(c
 
 exe=SimpleGitDesktop
 machos=$(find "$app" -type f | while IFS= read -r f; do
-  case "$(file -b "$f")" in *Mach-O*) printf '%s\n' "$f" ;; esac
+  # (*Mach-O*) with its own opening parenthesis: macOS's bash 3.2 cannot parse a bare `pattern)` inside $( ).
+  case "$(file -b "$f")" in (*Mach-O*) printf '%s\n' "$f" ;; esac
 done)
 [ "$machos" = "$app/Contents/MacOS/$exe" ] || fail "the bundle must hold exactly one Mach-O, Contents/MacOS/$exe; found: $machos"
 archs=$(lipo -archs "$app/Contents/MacOS/$exe")

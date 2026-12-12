@@ -1,4 +1,4 @@
-//! Bench driver (lead-owned): trace contract v1 for `simplegit-bench`, mirroring the C# app's
+//! Bench driver (lead-owned; one file for every system, see `win32`): trace contract v1 for `simplegit-bench`, mirroring the C# app's
 //! `Desktop/Bench/BenchDriver*.cs` (same scenarios, steps, waits, action names and event fields) with real input
 //! posted to the window as Win32 messages, as the C# `InputInjector` does. Everything is a no-op unless the runner
 //! traces this process (`sgd_trace::enabled()`).
@@ -260,8 +260,21 @@ mod win32 {
     }
 }
 
-/// The bench's input injection is Win32 messages only (the bench runner is Windows-only, as the C# one is): on the
-/// other systems nothing is posted, and scenarios that need input would time out, which no runner asks for there.
+/// Seconds since the process started, from the text of `/proc/<pid>/stat` and `/proc/uptime`: the stat's field 22
+/// is the start in clock ticks since boot (100 per second on every Linux the app runs on).
+#[cfg(any(target_os = "linux", test))]
+fn age_from_proc(stat: &str, uptime: &str) -> Option<f64> {
+    // The command name (field 2) is in parentheses and may hold spaces: count the fields after the last ')'.
+    let after_name = stat.get(stat.rfind(')')? + 1..)?;
+    let ticks: f64 = after_name.split_whitespace().nth(19)?.parse().ok()?;
+    let up: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    let age = up - ticks / 100.0;
+    (age >= 0.0).then_some(age)
+}
+
+/// Outside Windows there is no input injection: nothing is posted, and a scenario that needs input ends at once with
+/// an `error` event (`Driver::scenario`). What works everywhere is `cold-launch`, which needs none: the trace from
+/// `launch` to `usable`, the startup diff and `end`, then the app quits (the packaging smoke tests start it so).
 #[cfg(not(windows))]
 mod win32 {
     use super::Window;
@@ -272,12 +285,53 @@ mod win32 {
         (x, y)
     }
 
-    pub fn process_start_utc() -> f64 {
-        sgd_trace::utc_now()
-    }
-
     pub fn window_hwnd(_window: &Window) -> isize {
         0
+    }
+
+    /// The process's start, Unix milliseconds. Linux: `/proc/self/stat`'s start time against `/proc/uptime` (10 ms
+    /// steps). macOS: `proc_pidinfo`'s `proc_bsdinfo` (microseconds). Anything unreadable: now, so `launch` then
+    /// shows no start-up time rather than a wrong one.
+    pub fn process_start_utc() -> f64 {
+        process_start().unwrap_or_else(sgd_trace::utc_now)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_start() -> Option<f64> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+        super::age_from_proc(&stat, &uptime).map(|age| sgd_trace::utc_now() - age * 1000.0)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn process_start() -> Option<f64> {
+        // struct proc_bsdinfo (sys/proc_info.h), 136 bytes; only the last two fields are used.
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcBsdInfo {
+            head: [u32; 12],
+            comm: [u8; 16],
+            name: [u8; 32],
+            tail: [u32; 6],
+            start_sec: u64,
+            start_usec: u64,
+        }
+        unsafe extern "C" {
+            fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut core::ffi::c_void, size: i32) -> i32;
+        }
+        const PROC_PIDTBSDINFO: i32 = 3;
+        let mut info = ProcBsdInfo::default();
+        let size = std::mem::size_of::<ProcBsdInfo>() as i32;
+        // SAFETY: a buffer of the structure's own size for this process; the call reports how much it filled in.
+        let filled = unsafe {
+            proc_pidinfo(std::process::id() as i32, PROC_PIDTBSDINFO, 0, (&mut info as *mut ProcBsdInfo).cast(), size)
+        };
+        (filled == size && info.start_sec > 0).then(|| info.start_sec as f64 * 1000.0 + info.start_usec as f64 / 1000.0)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn process_start() -> Option<f64> {
+        None
     }
 }
 
@@ -422,6 +476,11 @@ impl Driver {
     }
 
     async fn scenario(&mut self, scenario: &str, launch: Launch, cx: &mut AsyncApp) -> Result<()> {
+        if !cfg!(windows) && scenario != "cold-first-diff" {
+            bail!(
+                "Bench scenario '{scenario}' needs input injection, which exists on Windows only; cold-launch runs everywhere."
+            );
+        }
         self.cold_first_diff(launch, cx).await?;
         // Frame cadence with nothing changing: shows whether this desktop throttles presentation.
         self.sample_start(cx);
@@ -1014,5 +1073,20 @@ impl Driver {
         }
         self.sample_stop("thumb", Some(&jumps), None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::age_from_proc;
+
+    #[test]
+    fn the_age_of_a_process_comes_from_its_stat_start_and_the_uptime() {
+        // Field 22 is the first value after "... 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" past the state: here 150000 ticks.
+        let stat = "123 (simple git (desktop)) S 1 123 123 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 12 0 150000 1000 2000";
+        // 3000.5 s of uptime, started at 1500 s: 1500.5 s ago.
+        assert_eq!(age_from_proc(stat, "3000.50 9000.00\n"), Some(1500.5));
+        assert_eq!(age_from_proc("garbage", "1.0 2.0"), None);
+        assert_eq!(age_from_proc(stat, "10.0 20.0"), None, "a start after the uptime is not an age");
     }
 }

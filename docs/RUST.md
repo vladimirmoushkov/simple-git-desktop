@@ -182,6 +182,7 @@ dialog host, the window's keys and the bench's hooks. Every area of the C# windo
 | Stash | `views/stash/` (`stash_row.rs`, `stash_pane.rs`) | `Sidebar.axaml` (`StashRow`), `StashView.axaml` |
 | Submodules | `views/submodules/` (`submodules_row.rs`, `submodules_pane.rs`, `detail.rs`) | `Sidebar.axaml` (`SubmodulesRow`), `SubmodulesView.axaml`, `SubmoduleDetailView.axaml` |
 | Cherry-pick banner | `views/cherry_pick_banner.rs` | `CherryPickBannerView.axaml` |
+| Row under the lists, list rows, command buttons, menu flyout (stash and Submodules panes) | `views/sidebar_pane.rs` | `Button.stash-row`, `MenuFlyout` with `CommandBinder` |
 | History tab | `views/history/` (`mod.rs`, `branch_row.rs`, `search.rs`, `commit_list.rs`, `selection_bar.rs`, `files.rs`, `state.rs`) | `HistoryView.axaml`, `Controls/EmptyState.axaml` |
 | Comparison | `comparison/` (`mod.rs`: header, toolbar, the layout shared by the panes and saved in the settings, the More menu; `view.rs`: the drawn diff) | `ComparisonPane.axaml`, `Controls/DiffView.cs` |
 | Welcome | `views/welcome.rs` | `WelcomeView.axaml` |
@@ -238,6 +239,8 @@ except while a dialog is open. F6 and Shift+F6 move focus between that handle an
 flyout returns focus to the root handle when it closes (`TitleBar::new` takes it); dialogs return focus themselves
 (`DialogHost`). A view's own keys are GPUI actions bound in its key context with a `bind_keys` called from
 `app::run` (see `title_bar::selector`).
+The stash pane and the Submodules list have no focus handle of their own: their Esc, Backspace, Alt+Left and Enter go through
+`Workspace::on_key_down` to `ChangesTab::handle_key`, and Up and Down through `ChangesTab::move_selection`.
 
 ### Test harness
 

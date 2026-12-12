@@ -155,13 +155,19 @@ impl ViewHarness {
     /// Clicks the middle of the probe `id` (left button, no modifiers) and runs what it started.
     pub fn click(&mut self, id: &str) {
         let bounds = self.bounds(id).unwrap_or_else(|| panic!("the probe {id} is not drawn"));
-        self.cx.simulate_click(bounds.center(), Modifiers::none());
-        self.cx.run_until_parked();
+        self.click_point(bounds.center());
     }
 
     /// Clicks the window at `x`, `y` (logical pixels).
     pub fn click_at(&mut self, x: f32, y: f32) {
-        self.cx.simulate_click(point(gpui::px(x), gpui::px(y)), Modifiers::none());
+        self.click_point(point(gpui::px(x), gpui::px(y)));
+    }
+
+    /// The pointer moves there first, as a real one does: GPUI's `on_click` (every `Button`) fires only for an element
+    /// that is hovered when the press arrives.
+    fn click_point(&mut self, position: gpui::Point<Pixels>) {
+        self.cx.simulate_mouse_move(position, None, Modifiers::none());
+        self.cx.simulate_click(position, Modifiers::none());
         self.cx.run_until_parked();
     }
 

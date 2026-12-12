@@ -362,7 +362,14 @@ $built = foreach ($format in $Formats) {
 }
 
 if (-not $KeepStage) {
-    Remove-Item -Recurse -Force $stage
-    if (-not (Get-ChildItem -LiteralPath $stageParent -Force)) { Remove-Item -LiteralPath $stageParent }
+    # Cleanup of temporary files must not fail a build whose packages are done and checked. On Linux, files the
+    # container wrote as root are handed back above; if something is still not removable, say what and carry on.
+    try {
+        Remove-Item -Recurse -Force $stage
+        if (-not (Get-ChildItem -LiteralPath $stageParent -Force)) { Remove-Item -LiteralPath $stageParent }
+    } catch {
+        Write-Warning "Could not remove the stage folder: $($_.Exception.Message)"
+        if (-not $IsWindows) { & ls -ldn $out $stageParent $stage 2>&1 | ForEach-Object { Write-Host "  $_" }; & id 2>&1 | ForEach-Object { Write-Host "  $_" } }
+    }
 }
 $built | Format-Table Format, Package, @{ n = 'MB'; e = { '{0:N1}' -f ($_.Size / 1MB) } }, Files, Sha256 -AutoSize | Out-String -Width 220 | Write-Host

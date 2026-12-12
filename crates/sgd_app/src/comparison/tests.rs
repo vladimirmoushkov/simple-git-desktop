@@ -462,6 +462,7 @@ mod selection_tests {
         // Unified shows removed and added lines of one file in order, without markers.
         assert_eq!(copied, nl("line 2\nline 3\nline three\nline 4"));
     }
+}
 
 // C#: `ShrinkPanel` with `KeepWidth` on the counts and the state tag, `MinItemWidth` 40 on the name and the folder.
 #[sgd_selfcheck_macros::view_test]

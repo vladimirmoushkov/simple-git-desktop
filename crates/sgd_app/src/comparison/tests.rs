@@ -14,7 +14,7 @@ fn settings_layout(view: &mut crate::views::test_support::ViewHarness) -> Option
     view.shell.read_with(&view.cx, |shell, cx| shell.settings().read(cx).current().comparison_layout.clone())
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_header_names_the_file_its_folder_and_its_counts(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_header");
     let dir = fixture(&sandbox);
@@ -35,7 +35,7 @@ fn the_header_names_the_file_its_folder_and_its_counts(cx: &mut TestAppContext) 
     tree.expect(Role::Label, "−2");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_layout_is_shared_by_both_panes_and_saved_in_the_settings(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_layout");
     let dir = fixture(&sandbox);
@@ -60,7 +60,7 @@ fn the_layout_is_shared_by_both_panes_and_saved_in_the_settings(cx: &mut TestApp
     assert_eq!(settings_layout(&mut view).as_deref(), Some("Stacked"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_toggles_reread_the_comparison_and_say_whether_they_are_on(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_toggles");
     let dir = fixture(&sandbox);
@@ -79,7 +79,7 @@ fn the_toggles_reread_the_comparison_and_say_whether_they_are_on(cx: &mut TestAp
     assert_eq!(tree.expect(Role::Button, "Show the whole file").toggled.as_deref(), Some("True"));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_change_buttons_and_f7_move_through_the_changes_and_the_position_follows(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_changes");
     let dir = fixture(&sandbox);
@@ -109,7 +109,7 @@ fn the_change_buttons_and_f7_move_through_the_changes_and_the_position_follows(c
     assert_eq!(position(&mut view), "1 / 2");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_more_menu_lists_the_files_commands(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_cmp_more");
     let dir = fixture(&sandbox);
@@ -217,7 +217,7 @@ mod selection_tests {
         view.press(&format!("{}-{key}", primary()));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_drag_selects_text_across_rows_and_copy_puts_it_on_the_clipboard(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_drag");
         assert_eq!(selection(&mut view), None, "nothing is selected at first");
@@ -238,7 +238,7 @@ mod selection_tests {
         assert_eq!(clipboard(&mut view).as_deref(), Some(nl("2\nline three\nline").as_str()));
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn copy_without_a_selection_leaves_the_clipboard_alone(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_nocopy");
         let row = row_of(&mut view, 1, "line 4");
@@ -253,7 +253,7 @@ mod selection_tests {
         );
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn shift_click_extends_the_selection_and_a_double_click_takes_the_line(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_extend");
         let (first, second) = (row_of(&mut view, 1, "line 2"), row_of(&mut view, 1, "line 4"));
@@ -283,7 +283,7 @@ mod selection_tests {
         assert_eq!(selection(&mut view).unwrap().pane, 0);
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn primary_a_selects_every_line_of_a_pane_and_copy_gets_them_all(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_all");
         // Focus the diff without selecting (a click on a row is a caret), then Select all.
@@ -313,7 +313,7 @@ mod selection_tests {
         assert!(!copied.contains('\u{22ef}'), "the collapsed bands are not text");
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn the_context_menu_offers_copy_and_select_all(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_menu");
         let pane = view.read(|workspace, _| workspace.history_comparison().unwrap().clone());
@@ -368,7 +368,7 @@ mod selection_tests {
         );
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn escape_clears_the_selection_and_shift_arrows_extend_it(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_keys");
         let row = row_of(&mut view, 1, "line 2");
@@ -386,7 +386,7 @@ mod selection_tests {
         assert_eq!(selection(&mut view), None);
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn a_new_document_or_a_layout_change_clears_the_selection_but_a_reread_keeps_it(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_reset");
         let row = row_of(&mut view, 1, "line three");
@@ -431,7 +431,7 @@ mod selection_tests {
         assert_eq!(selection(&mut view), None, "another layout");
     }
 
-    #[gpui::test]
+    #[sgd_selfcheck_macros::view_test]
     fn unified_selects_removed_then_added_lines_of_its_one_pane(cx: &mut TestAppContext) {
         let (_sandbox, mut view) = open_bump(cx, "view_cmp_select_unified");
         view.click("layout:unified");

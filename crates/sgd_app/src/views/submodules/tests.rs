@@ -112,7 +112,7 @@ fn paths(view: &mut ViewHarness, list: &Entity<SubmodulesWorkflow>) -> Vec<Strin
 }
 
 // C#: the Submodules row of the Changes tab ("Submodules 4 · 1 not initialized").
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_submodules_row_counts_them_and_names_those_not_initialized(cx: &mut TestAppContext) {
     let (_fixture, mut view, list) = open(cx, "sm_row_view");
     list.read_with(&view.cx, |list, _| {
@@ -129,7 +129,7 @@ fn the_submodules_row_counts_them_and_names_those_not_initialized(cx: &mut TestA
 }
 
 // The list, its rows and their tags, the detail that follows the selection, and the keys.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_list_shows_rows_by_attention_and_the_detail_follows_the_selection(cx: &mut TestAppContext) {
     let (fixture, mut view, list) = open(cx, "sm_list_view");
     open_list(&mut view, &list);
@@ -199,7 +199,7 @@ fn the_list_shows_rows_by_attention_and_the_detail_follows_the_selection(cx: &mu
 }
 
 // An uninitialized submodule: Initialize in its detail, in its row and with Enter.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn initialize_works_from_the_detail_the_row_and_the_keyboard(cx: &mut TestAppContext) {
     let (fixture, mut view, list) = open(cx, "sm_initialize_view");
     open_list(&mut view, &list);
@@ -243,7 +243,7 @@ fn initialize_works_from_the_detail_the_row_and_the_keyboard(cx: &mut TestAppCon
 }
 
 // "Update all" asks first (web would move); the menu holds Add, Initialize all, Sync URL and Remove.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn update_all_asks_first_and_the_menu_lists_the_submodule_commands(cx: &mut TestAppContext) {
     let (_fixture, mut view, list) = open(cx, "sm_menu_view");
     open_list(&mut view, &list);
@@ -286,7 +286,7 @@ fn update_all_asks_first_and_the_menu_lists_the_submodule_commands(cx: &mut Test
 }
 
 // A submodule's row in Changes: its detail replaces the comparison and Stage the new pointer is the primary action.
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_moved_submodule_in_changes_shows_its_commits_and_stages_the_new_pointer(cx: &mut TestAppContext) {
     let (fixture, mut view, list) = open(cx, "sm_changes_view");
     let index = view

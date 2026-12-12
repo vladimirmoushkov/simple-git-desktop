@@ -105,7 +105,7 @@ fn wait_history_idle(view: &mut ViewHarness) {
     view.settle();
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn history_shows_the_commits_selects_the_newest_and_its_first_file(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_rows");
     let dir = fixture(&sandbox);
@@ -127,7 +127,7 @@ fn history_shows_the_commits_selects_the_newest_and_its_first_file(cx: &mut Test
     assert!(view.bounds("undo:1").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_click_on_a_commit_shows_its_files_and_a_click_on_a_file_shows_that_file(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_click");
     let dir = fixture(&sandbox);
@@ -149,7 +149,7 @@ fn a_click_on_a_commit_shows_its_files_and_a_click_on_a_file_shows_that_file(cx:
     assert_eq!(selected_subjects(&mut view), ["Bump the version"]);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn shift_and_ctrl_clicks_select_several_commits_and_the_squash_bar_follows(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_multi");
     let dir = fixture(&sandbox);
@@ -192,7 +192,7 @@ fn shift_and_ctrl_clicks_select_several_commits_and_the_squash_bar_follows(cx: &
     assert!(tree.find(Role::Group, "Selection").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_context_menu_counts_the_selection_and_leaves_out_what_does_not_apply(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_menu");
     let dir = fixture(&sandbox);
@@ -220,7 +220,7 @@ fn the_context_menu_counts_the_selection_and_leaves_out_what_does_not_apply(cx: 
     assert!(menu_labels(&mut view).is_empty(), "choosing closes the menu");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn search_with_enter_and_esc(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_search");
     let dir = fixture(&sandbox);
@@ -257,7 +257,7 @@ fn search_with_enter_and_esc(cx: &mut TestAppContext) {
     assert!(tree.find(Role::Button, "Clear search").is_none());
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn a_merge_commit_offers_its_parents_and_other_commits_do_not(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_parents");
     let dir = fixture(&sandbox);
@@ -293,7 +293,7 @@ fn a_merge_commit_offers_its_parents_and_other_commits_do_not(cx: &mut TestAppCo
     assert_ne!(first_parent_files, second_parent_files, "another parent compares with other files");
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn another_branchs_history_marks_its_commits_and_offers_the_cherry_pick(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_other_branch");
     let dir = fixture(&sandbox);
@@ -352,7 +352,7 @@ fn another_branchs_history_marks_its_commits_and_offers_the_cherry_pick(cx: &mut
     );
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_undo_row_action_selects_its_row_and_asks_for_confirmation(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_undo");
     let dir = fixture(&sandbox);
@@ -371,7 +371,7 @@ fn the_undo_row_action_selects_its_row_and_asks_for_confirmation(cx: &mut TestAp
     assert_eq!(selected_subjects(&mut view), ["Polish the wording"]);
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn every_control_of_history_has_a_name_and_the_rows_say_where_they_are(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_a11y");
     let dir = fixture(&sandbox);
@@ -395,7 +395,7 @@ fn every_control_of_history_has_a_name_and_the_rows_say_where_they_are(cx: &mut 
     assert_eq!(row.size, Some(8));
 }
 
-#[gpui::test]
+#[sgd_selfcheck_macros::view_test]
 fn the_menu_highlights_its_first_item_and_keys_move_and_choose(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("view_history_menu_keys");
     let dir = fixture(&sandbox);

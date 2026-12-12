@@ -28,7 +28,7 @@ pub mod identities_view;
 pub mod repository_settings_view;
 pub mod samples;
 pub mod settings_view;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod settings_views_tests;
 pub mod squash_view;
 pub mod standard_views;

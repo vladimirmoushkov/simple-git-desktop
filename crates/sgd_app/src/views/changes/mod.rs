@@ -23,7 +23,7 @@ mod composer;
 mod conflicts;
 mod identity_picker;
 mod lists;
-#[cfg(test)]
+#[cfg(any(test, feature = "selfcheck"))]
 mod tests;
 
 use std::sync::Arc;

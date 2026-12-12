@@ -332,6 +332,10 @@ impl ChangesTab {
     /// of the lists' keys: Shift+Up and Shift+Down extend the selection from the anchor, Ctrl+A selects the section,
     /// Space and Enter stage or unstage the selection (or say why nothing can be staged).
     pub fn on_key(&mut self, keystroke: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // While the stash pane or the Submodules list replace the lists, the lists' keys are not theirs to take.
+        if self.stash_pane.read(cx).is_shown(cx) || self.submodules_pane.read(cx).is_shown(cx) {
+            return false;
+        }
         let modifiers = &keystroke.modifiers;
         match keystroke.key.as_str() {
             "down" | "up" if modifiers.shift && !secondary(modifiers) && !modifiers.alt => {

@@ -155,7 +155,10 @@ jobs:
       - name: tar.gz (packaging/smoke-linux.sh)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb mesa-vulkan-drivers libvulkan1
+          # The tar.gz relies on the system's libraries: the README's list for Ubuntu 24.04 (the same line the README and
+          # the deb's dependencies come from), plus the display server.
+          libs=$(sed -n 's/^ubuntu-24.04: //p' packaging/rust/runtime-packages.txt)
+          sudo apt-get install -y -qq xvfb $libs
           tar=$(ls artifacts/packages/*/SimpleGitDesktop-*-linux-x64.tar.gz)
           sh packaging/smoke-linux.sh "$tar" --edition rust --display xvfb --work "$RUNNER_TEMP/smoke"
 

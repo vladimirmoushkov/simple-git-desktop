@@ -624,7 +624,11 @@ fn a_stopped_cherry_pick_names_the_sides_adds_the_note_and_hides_the_composer(cx
     let buttons: Vec<String> = tree.all(Role::Button).iter().map(|node| node.name().to_string()).collect();
     assert!(buttons.contains(&"Use main's version".to_string()), "{buttons:?}");
     assert!(buttons.contains(&format!("Use {short}'s version")), "{buttons:?}");
-    let note = tree.all(Role::Label).iter().map(|node| node.name().to_string()).find(|name| name.starts_with("Commit message: the original's"));
+    let note = tree
+        .all(Role::Label)
+        .iter()
+        .map(|node| node.name().to_string())
+        .find(|name| name.starts_with("Commit message: the original's"));
     assert!(note.is_some_and(|note| note.contains("(cherry picked from commit")), "the note is shown");
     assert!(tree.all(Role::MultilineTextInput).is_empty(), "the composer steps aside");
 }
@@ -659,8 +663,8 @@ fn a_submodule_changed_only_inside_has_a_disabled_stage_button_with_its_reason(c
     // Space says why in the status row instead of staging.
     view.press("space");
     wait_idle(&mut view);
-    let notice = view.shell.read_with(&view.cx, |shell, cx| {
-        shell.operations().read(cx).notice().map(|notice| notice.to_string())
-    });
+    let notice = view
+        .shell
+        .read_with(&view.cx, |shell, cx| shell.operations().read(cx).notice().map(|notice| notice.to_string()));
     assert_eq!(notice.as_deref(), Some(reason.as_str()));
 }

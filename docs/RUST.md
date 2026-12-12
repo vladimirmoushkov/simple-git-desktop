@@ -257,6 +257,12 @@ holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` gua
 - **The sidebar's splitter** (`views::splitter`): `SidebarWidth` is the model (382, 258 to 540), a global the title bar
   and status row read (`sidebar_width`, `sidebar_column_width`); the handle drags (GPUI drag) and takes Left, Right,
   Home and End; the width goes to the settings 400 ms after it stops changing.
+- **Tooltips and popups:** C# hides a trigger's tooltip when its menu opens. An open `CommandMenu` registers itself
+  with `kit::set_popup_open` and draws a `kit::popup_bounds` child; while any popup is open, a `kit::tip` tooltip is
+  empty unless the pointer is over a popup, so the items' own tooltips still show. A new kind of popup (not a
+  `CommandMenu`) calls the same two functions. **Dialog focus:** the host focuses its first control with
+  `controls::button::focus_with_ring`, as C#'s `Focus(NavigationMethod.Tab)`: a button shows its ring and a text field
+  selects its text until the next mouse press, even when no key was pressed.
 - **Access keys** (`controls::access_keys`): `Button::marked("_Add…")`, `CheckBox::marked` and command buttons (the
   registry's `access_text`) register their key while they render; the window clears the list each frame and
   `Workspace::on_key_down` asks `AccessKeys::activate` first (inside the open dialog, or the window). The letter is

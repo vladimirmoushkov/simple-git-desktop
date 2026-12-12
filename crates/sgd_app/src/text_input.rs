@@ -71,6 +71,8 @@ pub struct TextInput {
     /// The accessible name (the placeholder when empty) and help text.
     label: SharedString,
     help: SharedString,
+    /// Whether the last frame had the focus (a field the dialog host focuses selects its text, as Avalonia does).
+    had_focus: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -90,6 +92,7 @@ impl TextInput {
             disabled: false,
             label: SharedString::default(),
             help: SharedString::default(),
+            had_focus: false,
         }
     }
 
@@ -651,7 +654,14 @@ impl gpui::Element for TextElement {
 
 impl Render for TextInput {
     /// The text line only (the owner draws the field's frame, icon and clear button around it).
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // C#: a TextBox focused by `Focus(NavigationMethod.Tab)` (the dialog's first focus) selects its text.
+        let focused = self.focus_handle.is_focused(window);
+        if focused && !self.had_focus && crate::controls::button::is_host_focus(&self.focus_handle, cx) {
+            self.selected_range = 0..self.content.len();
+            self.selection_reversed = false;
+        }
+        self.had_focus = focused;
         let a11y = A11y::text_input(self.accessible_name().clone(), self.content.clone())
             .placeholder(self.placeholder.clone())
             .help(self.help.clone())

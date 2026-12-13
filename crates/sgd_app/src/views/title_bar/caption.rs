@@ -45,11 +45,14 @@ pub(super) fn caption_button(
         .justify_center()
         .w(px(46.))
         .h_full()
-        .text_color(palette.chrome_text)
+        .group("caption-button")
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .active(move |s| s.bg(pressed).text_color(hover_fg))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(action, |d, action| d.cursor_pointer().on_click(move |_, window, cx| action(window, cx)))
         .child(probe(format!("caption:{id}")))
-        .child(gpui::svg().path(path).size(px(10.)).flex_none())
+        .child(
+            crate::kit::icon(path, 10., palette.chrome_text)
+                .group_hover("caption-button", move |s| s.text_color(hover_fg)),
+        )
 }

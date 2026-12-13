@@ -8,6 +8,7 @@ worktree workflow and settings file as 0.34.3.
 ### Changed
 
 - **Rebuilt in Rust on GPUI.** Settings and drafts carry over from 0.34.3. Packages run without .NET. The README documents the benchmark method and the builds compared.
+- Title buttons show press and keyboard focus feedback. Settings and dropdown chevrons respond with short animations that respect reduced motion.
 - Long Unicode lines and collapsed context are indexed when the comparison is built. Staging a large hunk prepares the selected text on a worker.
 - **In-process reads on every system**: macOS and Linux read status, History and diffs in-process where that is exactly what Git would answer, as Windows did.
 

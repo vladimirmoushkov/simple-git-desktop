@@ -513,7 +513,15 @@ impl Render for TitleBar {
         }
         // The hit area never moves. Only the glyph turns, so an edge click cannot
         // fall through to a title-bar drag while the pointer is over the gear.
-        let gear = gpui::svg().path(ic::SETTINGS).size(px(18.)).flex_none();
+        let focused = self.settings_focus.is_focused(window) && window.last_input_was_keyboard();
+        let ink = if !settings.enabled {
+            palette.chrome_line
+        } else if self.settings_hovered || focused {
+            palette.chrome_text
+        } else {
+            palette.chrome_muted
+        };
+        let gear = crate::kit::icon(ic::SETTINGS, 18., ink);
         let gear = if settings.enabled && self.settings_hovered && !cx.reduce_motion() {
             use gpui::AnimationExt as _;
             gear.with_animation("settings-turn", gpui::Animation::new(Duration::from_millis(130)), |svg, t| {
@@ -524,7 +532,6 @@ impl Render for TitleBar {
         } else {
             gear.into_any_element()
         };
-        let focused = self.settings_focus.is_focused(window) && window.last_input_was_keyboard();
         let settings_button = div()
             .id("settings")
             .a11y(settings_a11y)
@@ -539,17 +546,20 @@ impl Render for TitleBar {
             .size(px(30.))
             .mr(px(4.))
             .rounded(px(8.))
-            .border_1()
-            .border_color(if focused { palette.chrome_accent } else { gpui::transparent_black() })
-            .text_color(if settings.enabled { palette.chrome_muted } else { palette.chrome_line })
+            .when(focused || self.settings_hovered, |d| {
+                // Inset the outline without changing either layout or hit bounds.
+                d.child(
+                    div().absolute().top_0().left_0().size_full().rounded(px(8.)).border_1().border_color(if focused {
+                        palette.chrome_accent
+                    } else {
+                        palette.selector_line
+                    }),
+                )
+            })
             .when(settings.enabled, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| {
-                        s.bg(palette.chrome_hover)
-                            .text_color(palette.chrome_text)
-                            .when(!focused, |s| s.border_color(palette.selector_line))
-                    })
-                    .active(move |s| s.bg(palette.selector_open).text_color(palette.chrome_text))
+                    .hover(move |s| s.bg(palette.chrome_hover))
+                    .active(move |s| s.bg(palette.selector_open))
                     .on_hover(cx.listener(|this, hover: &bool, _, cx| {
                         if this.settings_hovered != *hover {
                             this.settings_hovered = *hover;

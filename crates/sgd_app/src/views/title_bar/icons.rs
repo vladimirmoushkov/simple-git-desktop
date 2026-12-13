@@ -53,6 +53,26 @@ pub fn icon_path(key: &str) -> Option<&'static str> {
     })
 }
 
+/// Turn only the chevron while opening the popover. Its target and popover are
+/// present immediately, including when reduced motion is enabled.
+pub(super) fn chevron(id: &'static str, open: bool, color: gpui::Hsla, cx: &gpui::App) -> gpui::AnyElement {
+    use crate::kit::{ic, icon};
+    use gpui::{Animation, AnimationExt as _, IntoElement as _, Transformation, percentage};
+    let glyph = icon(ic::CHEVRON_DOWN, 14., color);
+    if !open {
+        return glyph.into_any_element();
+    }
+    if cx.reduce_motion() {
+        return glyph.with_transformation(Transformation::rotate(percentage(0.5))).into_any_element();
+    }
+    glyph
+        .with_animation(id, Animation::new(std::time::Duration::from_millis(110)), |svg, t| {
+            let eased = 1. - (1. - t).powi(3);
+            svg.with_transformation(Transformation::rotate(percentage(0.5 * eased)))
+        })
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,24 +111,4 @@ mod tests {
         }
         assert_eq!(icon_path("IconNothing"), None);
     }
-}
-
-/// Turn only the chevron while opening the popover. Its target and popover are
-/// present immediately, including when reduced motion is enabled.
-pub(super) fn chevron(id: &'static str, open: bool, color: gpui::Hsla, cx: &gpui::App) -> gpui::AnyElement {
-    use crate::kit::{ic, icon};
-    use gpui::{Animation, AnimationExt as _, IntoElement as _, Transformation, percentage};
-    let glyph = icon(ic::CHEVRON_DOWN, 14., color);
-    if !open {
-        return glyph.into_any_element();
-    }
-    if cx.reduce_motion() {
-        return glyph.with_transformation(Transformation::rotate(percentage(0.5))).into_any_element();
-    }
-    glyph
-        .with_animation(id, Animation::new(std::time::Duration::from_millis(110)), |svg, t| {
-            let eased = 1. - (1. - t).powi(3);
-            svg.with_transformation(Transformation::rotate(percentage(0.5 * eased)))
-        })
-        .into_any_element()
 }

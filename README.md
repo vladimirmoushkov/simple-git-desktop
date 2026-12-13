@@ -191,7 +191,7 @@ Windows SmartScreen or macOS Gatekeeper may prompt on first use. See the [instal
 Store users get updates from Microsoft. Other editions can check GitHub for updates once a day. You can turn
 that off in Settings. The app has no telemetry. [Privacy](docs/PRIVACY.md)
 
-Choose the system, light or dark theme. **Settings → About → Copy diagnostics** collects version and platform
+Choose the system, light or dark theme. The Settings gear and dropdown arrows animate without moving their click targets. Reduced motion skips the transitions. **Settings → About → Copy diagnostics** collects version and platform
 information for a [bug report](https://github.com/vladimirmoushkov/simple-git-desktop/issues).
 Review the [known gaps](docs/RUST-GAPS.md) and [physical desktop checklist](docs/RUST-REAL-MACHINES.md) for RC1.
 

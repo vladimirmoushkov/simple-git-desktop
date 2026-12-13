@@ -247,6 +247,7 @@ impl RenderOnce for ChromeButton {
         let press = self.on_press;
         let mut button = div()
             .id(self.id)
+            .group("status-button")
             .key_context("SgButton")
             .a11y(self.a11y)
             .relative()
@@ -311,11 +312,15 @@ fn command_button(
     focus: &FocusHandle,
     cx: &App,
 ) -> ChromeButton {
-    ChromeButton::bound(id, focus, Shape::Icon, icon_glyph(icon, 14.), command_id, None, cx)
+    let enabled = command::command(command_id, cx).enabled;
+    ChromeButton::bound(id, focus, Shape::Icon, icon_glyph(icon, 14., enabled, Palette::get(cx)), command_id, None, cx)
         .probe(if command_id == workspace_commands::OPEN_FOLDER { "status:folder" } else { "status:terminal" })
 }
 
-/// Inherit the foreground from the button for its rest, hover and disabled states.
-pub(super) fn icon_glyph(path: &'static str, size: f32) -> gpui::Svg {
-    gpui::svg().path(path).size(px(size)).flex_none()
+/// GPUI SVG paths need an explicit foreground even when the parent sets its text color.
+pub(super) fn icon_glyph(path: &'static str, size: f32, enabled: bool, palette: &Palette) -> gpui::Svg {
+    let bright = palette.chrome_text;
+    let color = if enabled { palette.chrome_muted } else { palette.chrome_line };
+    crate::kit::icon(path, size, color)
+        .when(enabled, |icon| icon.group_hover("status-button", move |style| style.text_color(bright)))
 }

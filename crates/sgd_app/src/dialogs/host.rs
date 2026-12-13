@@ -137,7 +137,7 @@ impl DialogHost {
         match next {
             Some(dialog) => {
                 if !self.bodies.contains_key(&dialog.entity_id())
-                    && let Some(body) = super::bodies::build_body(&dialog, &self.scroll, window, cx)
+                    && let Some(body) = super::bodies::build_body(&dialog, &self.scroll, cx)
                 {
                     self.bodies.insert(dialog.entity_id(), (dialog.clone(), body));
                 }

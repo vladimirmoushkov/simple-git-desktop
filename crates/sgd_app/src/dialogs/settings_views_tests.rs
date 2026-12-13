@@ -372,9 +372,10 @@ fn minimum_window_keeps_about_actions_reachable_and_reports_copying(cx: &mut Tes
     f.cx.run_until_parked();
     let tree = A11yTree::of(f.cx);
     tree.expect(Role::Label, SettingsDialog::DIAGNOSTICS_COPIED_TEXT);
-    f.cx.simulate_keystrokes("tab space");
+    f.cx.simulate_keystrokes("tab");
     f.cx.run_until_parked();
-    assert!(dialog.read_with(f.cx, |dialog, _| dialog.check_for_updates()));
+    let tree = A11yTree::of(f.cx);
+    assert_eq!(tree.focused().map(|n| n.name()), Some("Check for updates"), "{}", tree.outline());
     f.cx.update(|_, cx| {
         let bounds = crate::kit::UiBounds::of(cx);
         let copy = bounds.get("settings:copy-diagnostics").expect("Copy diagnostics is visible");
@@ -382,6 +383,9 @@ fn minimum_window_keeps_about_actions_reachable_and_reports_copying(cx: &mut Tes
         assert!(copy.size.height >= px(26.) && updates.size.height >= px(24.));
         assert!(copy.bottom() < updates.top());
     });
+    f.cx.simulate_keystrokes("space");
+    f.cx.run_until_parked();
+    assert!(dialog.read_with(f.cx, |dialog, _| dialog.check_for_updates()));
     f.cx.simulate_keystrokes("escape");
     f.cx.run_until_parked();
     assert!(is_closed(&mut f, &dialog));

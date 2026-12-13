@@ -27,12 +27,7 @@ use super::standard_views::{FnBody, confirmation, message_body, undo_commit};
 use crate::palette::Palette;
 
 /// Builds the view of `dialog`'s body (`None` when the dialog type has no view yet).
-pub fn build_body(
-    dialog: &AnyDialog,
-    scroll: &gpui::ScrollHandle,
-    window: &mut gpui::Window,
-    cx: &mut Context<DialogHost>,
-) -> Option<DialogBody> {
+pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Context<DialogHost>) -> Option<DialogBody> {
     macro_rules! forms {
         ($($ty:ty),* $(,)?) => {$(
             if let Some(model) = dialog.downcast::<$ty>() {
@@ -94,7 +89,7 @@ pub fn build_body(
         return Some(DialogBody::new(view, |view: &CherryPickView, _| view.first_focus()));
     }
     if let Some(model) = dialog.downcast::<SettingsDialog>() {
-        let view = cx.new(|cx| SettingsView::new(model, scroll, window, cx));
+        let view = cx.new(|cx| SettingsView::new(model, scroll, cx));
         return Some(DialogBody::new(view, |view: &SettingsView, cx| view.first_focus(cx)));
     }
     if let Some(model) = dialog.downcast::<RepositorySettingsDialog>() {

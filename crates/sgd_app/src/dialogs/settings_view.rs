@@ -30,16 +30,13 @@ pub struct SettingsView {
     themes: [FocusHandle; 3],
     copy_diagnostics: FocusHandle,
     updates: FocusHandle,
+    scroll: gpui::ScrollHandle,
+    last_focus: Option<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SettingsView {
-    pub fn new(
-        dialog: Entity<SettingsDialog>,
-        scroll: &gpui::ScrollHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(dialog: Entity<SettingsDialog>, scroll: &gpui::ScrollHandle, cx: &mut Context<Self>) -> Self {
         let (git_placeholder, editor_placeholder) = {
             let dialog = dialog.read(cx);
             (dialog.git_placeholder(), dialog.editor_placeholder())
@@ -74,26 +71,6 @@ impl SettingsView {
         }));
         let copy_diagnostics = cx.focus_handle().tab_stop(true);
         let updates = cx.focus_handle().tab_stop(true);
-        // Keep the focused About action and its explanation visible behind the fixed footer
-        // at minimum height. Returning to the top fields must reveal them again.
-        for (focus, bottom) in [
-            (copy_diagnostics.clone(), true),
-            (updates.clone(), true),
-            (git.read(cx).focus_handle(cx), false),
-            (editor.read(cx).focus_handle(cx), false),
-        ] {
-            let scroll = scroll.clone();
-            subscriptions.push(cx.on_focus(&focus, window, move |_, window, cx| {
-                if window.last_input_was_keyboard() {
-                    if bottom {
-                        scroll.scroll_to_bottom();
-                    } else {
-                        scroll.set_offset(Default::default());
-                    }
-                    cx.notify();
-                }
-            }));
-        }
         Self {
             dialog,
             git,
@@ -105,6 +82,8 @@ impl SettingsView {
             themes: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             copy_diagnostics,
             updates,
+            scroll: scroll.clone(),
+            last_focus: None,
             _subscriptions: subscriptions,
         }
     }
@@ -117,6 +96,22 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The scroll surface belongs to DialogHost. Request the new offset before its
+        // prepaint, including when a headless/inactive window receives no native focus events.
+        // Only act on a focus transition so the user can still scroll freely afterwards.
+        let focus = window.focused(cx);
+        if self.last_focus != focus {
+            self.last_focus = focus;
+            if self.copy_diagnostics.is_focused(window) || self.updates.is_focused(window) {
+                self.scroll.scroll_to_bottom();
+            } else if self.git.read(cx).focus_handle(cx).is_focused(window)
+                || self.editor.read(cx).focus_handle(cx).is_focused(window)
+                || self.browse_git.is_focused(window)
+                || self.browse_editor.is_focused(window)
+            {
+                self.scroll.set_offset(Default::default());
+            }
+        }
         let palette = *Palette::get(cx);
         let (
             git_path,
@@ -335,6 +330,9 @@ impl Render for SettingsView {
             .children(show_updates.then(|| {
                 let dialog = self.dialog.clone();
                 div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
                     .relative()
                     .child(crate::kit::probe("settings:updates"))
                     .child(

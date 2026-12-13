@@ -2,18 +2,17 @@
 //! the start-up read begins before GPUI, the settings load on the main thread meanwhile, and the window hosts the
 //! shell (`sgd_workspace::shell::ShellViewModel`).
 //!
-//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
+//! Environment: `SGD_THEME=light|dark` overrides the saved theme, `SGD_WINDOW=<w>x<h>` (default 1270x810).
 //! The renders of dialogs and states are `--shots` (`selfcheck::shots`), not environment variables.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, WindowAppearance, WindowBounds, WindowOptions,
-    font, px, size,
+    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, WindowBounds, WindowOptions, font, px, size,
 };
 use gpui_platform::application;
-use sgd_workspace::platform::{OsInfo, PackagedApp, ToolDiscovery};
+use sgd_workspace::platform::{OsInfo, PackagedApp, ThemeChanged, ThemeService, ToolDiscovery};
 use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
 use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
 use sgd_workspace::workflow::StartupRead;
@@ -87,31 +86,34 @@ fn preferred_environment(wayland_override: bool, detected: &gpui::GraphicalEnvir
     }
 }
 
-fn palette_for(cx: &App) -> Palette {
+fn theme_override() -> Option<bool> {
     match std::env::var("SGD_THEME").ok().as_deref() {
-        Some("dark") => Palette::dark(),
-        Some("light") => Palette::light(),
-        _ => match cx.window_appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Palette::dark(),
-            _ => Palette::light(),
-        },
+        Some("dark") => Some(true),
+        Some("light") => Some(false),
+        _ => None,
     }
 }
 
-/// The palette of the theme in effect: the `SGD_THEME` override, or the service's — the settings' choice, or the OS
-/// appearance while the choice is `System`.
-fn palette_from(dark: bool) -> Palette {
-    match std::env::var("SGD_THEME").ok().as_deref() {
-        Some("dark") => Palette::dark(),
-        Some("light") => Palette::light(),
-        _ => {
-            if dark {
-                Palette::dark()
-            } else {
-                Palette::light()
-            }
-        }
+fn palette(dark: bool) -> Palette {
+    if dark { Palette::dark() } else { Palette::light() }
+}
+
+/// Initialize before the first frame and follow the saved choice, live previews and cancellations.
+/// A preference change can leave the effective colors unchanged, e.g. System to Light on a light OS.
+fn follow_theme(theme: &gpui::Entity<ThemeService>, forced_dark: Option<bool>, cx: &mut App) {
+    if let Some(dark) = forced_dark {
+        cx.set_global(palette(dark));
+        return;
     }
+    cx.set_global(palette(theme.read(cx).is_dark()));
+    cx.subscribe(theme, |theme, _: &ThemeChanged, cx| {
+        let dark = theme.read(cx).is_dark();
+        if dark != Palette::get(cx).is_dark {
+            cx.set_global(palette(dark));
+            cx.refresh_windows();
+        }
+    })
+    .detach();
 }
 
 fn window_size() -> (f32, f32) {
@@ -154,7 +156,8 @@ pub fn init_globals(cx: &mut App) {
         Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
         cx,
     );
-    cx.set_global(palette_for(cx));
+    let dark = theme_override().unwrap_or_else(|| crate::platform::theme_service::is_dark(cx.window_appearance()));
+    cx.set_global(palette(dark));
     crate::text_input::bind_keys(cx);
     crate::views::title_bar::selector::bind_keys(cx);
     crate::workspace::bind_keys(cx);
@@ -168,7 +171,7 @@ pub fn build_shell(
     settings: SettingsStore,
     startup: Option<Arc<StartupRead>>,
     cx: &mut App,
-) -> (gpui::Entity<ShellViewModel>, gpui::Entity<sgd_workspace::platform::ThemeService>) {
+) -> (gpui::Entity<ShellViewModel>, gpui::Entity<ThemeService>) {
     build_shell_with_discovery(settings, startup, None, cx)
 }
 
@@ -178,7 +181,7 @@ pub(crate) fn build_shell_with_discovery(
     startup: Option<Arc<StartupRead>>,
     discovery: Option<Arc<dyn sgd_workspace::platform::GitDiscovery>>,
     cx: &mut App,
-) -> (gpui::Entity<ShellViewModel>, gpui::Entity<sgd_workspace::platform::ThemeService>) {
+) -> (gpui::Entity<ShellViewModel>, gpui::Entity<ThemeService>) {
     let services = create_platform_services(settings.current().theme, discovery, cx);
     let theme = services.theme.clone();
     cx.set_global(DialogPlatform { files: services.files.clone() });
@@ -265,12 +268,7 @@ pub fn run() {
             // The OS appearance feeds the theme service (which the settings' choice may override), and the palette
             // follows the service: a change redraws every window.
             crate::platform::theme_service::follow_os_appearance(&theme, window, cx).detach();
-            cx.set_global(palette_from(theme.read(cx).is_dark()));
-            cx.subscribe(&theme, |theme, _: &sgd_workspace::platform::ThemeChanged, cx| {
-                cx.set_global(palette_from(theme.read(cx).is_dark()));
-                cx.refresh_windows();
-            })
-            .detach();
+            follow_theme(&theme, theme_override(), cx);
             // The update check is the app's only network access besides Git: only this start hands it the HTTP
             // client (never the bench, the tests or the renders).
             if !sgd_trace::enabled()
@@ -316,6 +314,47 @@ fn log_events(workspace: &gpui::Entity<Workspace>, path: std::path::PathBuf, cx:
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::{Palette, ThemeService, follow_theme};
+    use gpui::{AppContext as _, TestAppContext};
+    use sgd_workspace::platform::ThemePreference;
+
+    #[gpui::test]
+    fn the_palette_applies_a_saved_theme_and_tracks_preview_cancel_and_os_changes(cx: &mut TestAppContext) {
+        let theme = cx.new(|_| ThemeService::new(ThemePreference::Dark, false));
+        cx.update(|cx| follow_theme(&theme, None, cx));
+        assert!(cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::System, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::Dark, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::System, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_os_is_dark(true, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| Palette::get(cx).is_dark));
+    }
+
+    #[gpui::test]
+    fn a_forced_palette_stays_in_effect_during_preference_changes(cx: &mut TestAppContext) {
+        let theme = cx.new(|_| ThemeService::new(ThemePreference::Dark, false));
+        cx.update(|cx| follow_theme(&theme, Some(false), cx));
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::Light, cx));
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::Dark, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

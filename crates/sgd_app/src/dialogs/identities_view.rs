@@ -1,6 +1,6 @@
 //! The body of the commit identities manager: the profiles list with Add, Edit and Remove, and the identities detected
 //! on this computer. Port of `Views/Dialogs/IdentitiesDialogView.axaml(.cs)`. Double click or Enter on a row edits it,
-//! Delete removes it. (The access keys of the labels have no counterpart in GPUI.)
+//! Delete removes it.
 //!
 //! Accessibility: the list is "Commit identity profiles" (C#'s name), each row named "name, email"; each detected
 //! identity is a group named by its caption, with its "Add <caption>" button.
@@ -12,7 +12,7 @@ use gpui::{
 use sgd_workspace::settings::IdentitiesDialog;
 
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
-use crate::controls::{Button, ListBox, field_label, hint_line};
+use crate::controls::{Button, ListBox, field_label, hint_line, target_label};
 use crate::palette::Palette;
 
 pub struct IdentitiesView {
@@ -197,7 +197,7 @@ impl Render for IdentitiesView {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().child(field_label("Profiles", &palette)).child(list).child(buttons))
+            .child(div().child(target_label("_Profiles", self.list.clone(), true)).child(list).child(buttons))
             .children(detected)
     }
 }

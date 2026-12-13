@@ -1,5 +1,5 @@
 //! The body of the squash dialog: the exact range, the commits it replaces and the combined message to edit. Port of
-//! `Views/Dialogs/SquashDialogView.axaml`. (The access key of "Commit _message" has no counterpart in GPUI.)
+//! `Views/Dialogs/SquashDialogView.axaml`.
 //! Accessibility: the range is text, each commit a line of text, the box is "Commit message" and the hint is text.
 
 use gpui::{
@@ -11,7 +11,7 @@ use sgd_workspace::workflow::SquashDialog;
 use super::standard_views::target_box;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::text_area::AreaHeight;
-use crate::controls::{TextArea, TextAreaEvent, field_label, hint_line};
+use crate::controls::{TextArea, TextAreaEvent, hint_line, target_label};
 use crate::palette::Palette;
 
 pub struct SquashView {
@@ -86,7 +86,7 @@ impl Render for SquashView {
             ))
             .child(
                 div()
-                    .child(field_label("Commit message", &palette))
+                    .child(target_label("Commit _message", self.area.read(cx).focus_handle(cx), !busy))
                     .child(self.area.clone())
                     .child(hint_line(hint, missing, false, &palette)),
             )

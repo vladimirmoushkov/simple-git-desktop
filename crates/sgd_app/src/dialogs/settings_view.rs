@@ -1,5 +1,5 @@
 //! The body of the Settings dialog: Git executable, Editor, default commit identity, Theme and the About group. Port of
-//! `Views/Dialogs/SettingsDialogView.axaml`. (The access keys of the labels have no counterpart in GPUI.)
+//! `Views/Dialogs/SettingsDialogView.axaml`.
 
 use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
@@ -13,8 +13,8 @@ use sgd_workspace::settings::SettingsDialog;
 use super::command_button;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::{
-    Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, Segment, field_label,
-    group_heading, hint_line, icon_button, live_hint_line, segments,
+    Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, Segment, group_heading, hint_line,
+    icon_button, live_hint_line, segments, target_label,
 };
 use crate::kit::ic;
 use crate::palette::Palette;
@@ -34,7 +34,12 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    pub fn new(dialog: Entity<SettingsDialog>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        dialog: Entity<SettingsDialog>,
+        scroll: &gpui::ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (git_placeholder, editor_placeholder) = {
             let dialog = dialog.read(cx);
             (dialog.git_placeholder(), dialog.editor_placeholder())
@@ -67,6 +72,28 @@ impl SettingsView {
                 }
             });
         }));
+        let copy_diagnostics = cx.focus_handle().tab_stop(true);
+        let updates = cx.focus_handle().tab_stop(true);
+        // Keep the focused About action and its explanation visible behind the fixed footer
+        // at minimum height. Returning to the top fields must reveal them again.
+        for (focus, bottom) in [
+            (copy_diagnostics.clone(), true),
+            (updates.clone(), true),
+            (git.read(cx).focus_handle(cx), false),
+            (editor.read(cx).focus_handle(cx), false),
+        ] {
+            let scroll = scroll.clone();
+            subscriptions.push(cx.on_focus(&focus, window, move |_, window, cx| {
+                if window.last_input_was_keyboard() {
+                    if bottom {
+                        scroll.scroll_to_bottom();
+                    } else {
+                        scroll.set_offset(Default::default());
+                    }
+                    cx.notify();
+                }
+            }));
+        }
         Self {
             dialog,
             git,
@@ -76,8 +103,8 @@ impl SettingsView {
             browse_editor: cx.focus_handle().tab_stop(true),
             edit_identities: cx.focus_handle().tab_stop(true),
             themes: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
-            copy_diagnostics: cx.focus_handle().tab_stop(true),
-            updates: cx.focus_handle().tab_stop(true),
+            copy_diagnostics,
+            updates,
             _subscriptions: subscriptions,
         }
     }
@@ -181,7 +208,7 @@ impl Render for SettingsView {
         };
 
         let git_box = div()
-            .child(field_label("Git executable", &palette))
+            .child(target_label("_Git executable", self.git.read(cx).focus_handle(cx), true))
             .child(path_row(
                 &self.git,
                 "browse-git",
@@ -193,7 +220,7 @@ impl Render for SettingsView {
             ))
             .children(message(git_error, git_hint));
         let editor_box = div()
-            .child(field_label("Editor", &palette))
+            .child(target_label("_Editor", self.editor.read(cx).focus_handle(cx), true))
             .child(path_row(
                 &self.editor,
                 "browse-editor",
@@ -207,7 +234,7 @@ impl Render for SettingsView {
 
         let dialog_entity = self.dialog.clone();
         let identity_box = div()
-            .child(field_label("Default commit identity", &palette))
+            .child(target_label("Default commit _identity", self.identity.read(cx).focus_handle(cx), true))
             .child(
                 div()
                     .flex()
@@ -249,7 +276,7 @@ impl Render for SettingsView {
                 .on_press(move |_, cx| dialog.update(cx, |dialog, cx| dialog.set_theme(value, cx)))
         };
         let theme_box = div()
-            .child(field_label("Theme", &palette))
+            .child(target_label("T_heme", self.themes[0].clone(), true))
             .child(div().flex().flex_row().child(segments("theme", "Theme", &palette).children([
                 theme_segment(
                     0,
@@ -293,7 +320,14 @@ impl Render for SettingsView {
                                     .a11y(A11y::text(edition.clone()))
                                     .child(edition),
                             )
-                            .child(div().flex_none().ml(px(8.)).child(copy_diagnostics)),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .ml(px(8.))
+                                    .relative()
+                                    .child(crate::kit::probe("settings:copy-diagnostics"))
+                                    .child(copy_diagnostics),
+                            ),
                     )
                     // C#: `LiveSetting="Polite"`, so "Copied" is announced.
                     .child(live_hint_line("diagnostics-hint", diagnostics_hint, &palette)),
@@ -301,6 +335,8 @@ impl Render for SettingsView {
             .children(show_updates.then(|| {
                 let dialog = self.dialog.clone();
                 div()
+                    .relative()
+                    .child(crate::kit::probe("settings:updates"))
                     .child(
                         CheckBox::marked(
                             "check-for-updates",

@@ -160,6 +160,24 @@ pub fn of_area(area: &str) -> Vec<Scene> {
         // C#: `SettingsShots`.
         "settings" => vec![
             command("settings", settings::OPEN_SETTINGS),
+            scene(
+                "about",
+                vec![
+                    Step::Command(settings::OPEN_SETTINGS),
+                    Step::Wait(300),
+                    Step::Keys("tab tab tab tab tab tab tab tab tab tab"),
+                    Step::Shot(""),
+                ],
+            ),
+            scene(
+                "field-focus",
+                vec![
+                    Step::Command(settings::OPEN_SETTINGS),
+                    Step::Wait(300),
+                    Step::Keys(if cfg!(target_os = "macos") { "tab tab" } else { "alt-e" }),
+                    Step::Shot(""),
+                ],
+            ),
             command("repository-settings", repo::REPOSITORY_SETTINGS),
             command("identities", settings::EDIT_IDENTITIES),
             command("github-accounts", settings::GITHUB_ACCOUNTS),

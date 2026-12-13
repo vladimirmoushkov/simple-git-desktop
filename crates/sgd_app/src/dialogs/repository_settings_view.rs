@@ -1,19 +1,18 @@
 //! The body of the Repository settings dialog: alias, commit identity, "Speed up Git" and the remote (its choice, name,
 //! URL, authentication, HTTPS account and the connection check). Port of
 //! `Views/Dialogs/RepositorySettingsDialogView.axaml(.cs)`; the account list loads when its list opens.
-//! (The access keys of the labels have no counterpart in GPUI.)
 
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, div, px,
+    AppContext as _, Context, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Window, div, px,
 };
 use sgd_workspace::dialogs::DialogActions as _;
 use sgd_workspace::settings::RepositorySettingsDialog;
 
 use super::authentication_view::{AuthenticationView, AuthenticationViewEvent};
 use crate::controls::{
-    Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, field_label, group_heading,
-    hint_line, icon_button, status_strip, text_field,
+    Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, group_heading, hint_line,
+    icon_button, status_strip, target_label, text_field,
 };
 use crate::kit::ic;
 use crate::palette::Palette;
@@ -184,7 +183,7 @@ impl Render for RepositorySettingsView {
 
         let dialog_entity = self.dialog.clone();
         let identity_box = div()
-            .child(field_label("Commit identity", &palette))
+            .child(target_label("Commit _identity", self.identity.read(cx).focus_handle(cx), true))
             .child(
                 div()
                     .flex()
@@ -231,12 +230,18 @@ impl Render for RepositorySettingsView {
             .flex()
             .flex_row()
             .gap(px(12.))
-            .child(div().flex_1().min_w(px(0.)).child(field_label("Remote", &palette)).child(self.remote.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(target_label("_Remote", self.remote.read(cx).focus_handle(cx), !is_working))
+                    .child(self.remote.clone()),
+            )
             .children(is_new_remote.then(|| {
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(field_label("Remote name", &palette))
+                    .child(target_label("Remote _name", self.remote_name.read(cx).focus_handle(cx), can_edit))
                     .child(text_field(&self.remote_name, false, window, cx))
                     .children(
                         name_error
@@ -245,12 +250,13 @@ impl Render for RepositorySettingsView {
                     )
             }));
 
-        let url_box =
-            div().child(field_label("Repository URL", &palette)).child(text_field(&self.url, true, window, cx));
+        let url_box = div()
+            .child(target_label("Repository _URL", self.url.read(cx).focus_handle(cx), can_edit))
+            .child(text_field(&self.url, true, window, cx));
 
         let account_box = show_account.then(|| {
             div()
-                .child(field_label("HTTPS account", &palette))
+                .child(target_label("HTTPS a_ccount", self.account.read(cx).focus_handle(cx), can_edit))
                 .child(self.account.clone())
                 .child(hint_line(
                     if loading_accounts {
@@ -304,14 +310,17 @@ impl Render for RepositorySettingsView {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().child(field_label("Alias", &palette)).child(text_field(&self.alias, false, window, cx)).child(
-                hint_line(
-                    "The name shown in the repository list and the title. Empty uses the folder name.",
-                    false,
-                    false,
-                    &palette,
-                ),
-            ))
+            .child(
+                div()
+                    .child(target_label("_Alias", self.alias.read(cx).focus_handle(cx), true))
+                    .child(text_field(&self.alias, false, window, cx))
+                    .child(hint_line(
+                        "The name shown in the repository list and the title. Empty uses the folder name.",
+                        false,
+                        false,
+                        &palette,
+                    )),
+            )
             .child(identity_box)
             .child(speed_box)
             .child(

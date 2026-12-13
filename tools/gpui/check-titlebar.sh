@@ -17,8 +17,8 @@ echo change >>"$work/repo/README.md"
 launch_check() {
   local name=$1
   SIMPLE_GIT_DESKTOP_BENCH_SCENARIO=cold-launch SIMPLE_GIT_DESKTOP_BENCH_TRACE="$work/$name.jsonl" \
-    "$app" "$work/repo"
-  grep '"ev":"chrome"' "$work/$name.jsonl"
+    "$app" "$work/repo" || return 1
+  grep '"ev":"chrome"' "$work/$name.jsonl" || return 1
   grep -q '"ev":"end"' "$work/$name.jsonl"
 }
 
@@ -92,9 +92,10 @@ wait_for exited
 wait "$app_pid"
 app_pid=
 
-# Exercise native Wayland with both display variables set.
-weston --backend=headless-backend.so --socket=title-check --idle-time=0 --width=1600 --height=960 >"$work/weston.log" 2>&1 &
+# Nest Weston on the private Xvfb display. The plain headless backend has no wl_seat,
+# which GPUI needs even for a cold launch. The app connects to Wayland, not to the outer X server.
+weston --backend=x11-backend.so --socket=title-check --idle-time=0 --width=1600 --height=960 >"$work/weston.log" 2>&1 &
 weston_pid=$!
 wait_for test -S "$XDG_RUNTIME_DIR/title-check" || { cat "$work/weston.log"; exit 1; }
 export WAYLAND_DISPLAY=title-check SIMPLE_GIT_DESKTOP_WAYLAND=1
-launch_check wayland
+launch_check wayland || { cat "$work/weston.log"; exit 1; }

@@ -6,12 +6,13 @@
 use crate::Git;
 use crate::cancel::{Cancel, invalid_argument, is_cancelled};
 use crate::model::RepositoryLocation;
-use crate::network::remove_clone;
-use crate::process::full_path;
+use crate::process::{full_path, git_error};
 use crate::progress::{Progress, TrackedOperation};
 use crate::repository::require_worktree;
 use crate::submodules::submodule_path;
 use anyhow::Result;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -78,10 +79,9 @@ impl Git {
     }
 
     /// `git submodule add [-b <branch>] -- <url> <path>`: clones the repository into `path` (relative to the checkout,
-    /// '/'), records it in `.gitmodules` and stages both. Cancel works while data moves; Git writes `.gitmodules` and
-    /// the index only after the clone, so a stopped add removes the folder and the submodule's Git directory it had
-    /// made and leaves nothing staged. C#: `AddSubmoduleAsync`.
-    /// The cleanup runs for any error that is a cancellation.
+    /// '/'), records it in `.gitmodules` and stages both. Cancel works while data moves, before Git stages anything.
+    /// Unlike C#'s `AddSubmoduleAsync`, only newly created empty directories can be removed after cancellation.
+    /// A concurrent writer may have put files in either the checkout or its Git directory during the transfer.
     pub fn add_submodule(
         &self,
         checkout: &RepositoryLocation,
@@ -104,8 +104,7 @@ impl Git {
             let location = self.run(&worktree, &["rev-parse", "--path-format=absolute", "--git-path", &git_path])?;
             location.ensure_success(&[])?;
             let modules = full_path(location.output.trim());
-            let folder_existed = folder.is_dir();
-            let modules_existed = modules.is_dir();
+            let destinations = [folder.as_path(), modules.as_path()].map(|path| (path, missing(path)));
             let mut args = strings(&["submodule", "add", "--progress"]);
             if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
                 args.extend(strings(&["-b", branch]));
@@ -113,13 +112,21 @@ impl Git {
             args.extend(strings(&["--", url, &relative]));
             match self.run_tracked(checkout, &worktree, &args, progress, cancel) {
                 Err(error) if is_cancelled(&error) => {
-                    if !modules_existed {
-                        remove_clone(&modules);
+                    let remaining: Vec<_> = destinations
+                        .into_iter()
+                        .filter(|&(path, was_missing)| needs_review_after_cancel(path, was_missing))
+                        .map(|(path, _)| path.display().to_string())
+                        .collect();
+                    if remaining.is_empty() {
+                        return Err(error);
                     }
-                    if !folder_existed {
-                        remove_clone(&folder);
-                    }
-                    Err(error)
+                    // As for leftover Git locks, the status row must show the problem and offer Details
+                    // instead of reducing the error to the generic Cancelled notice.
+                    let paths = remaining.join("\n");
+                    Err(git_error(
+                        format!("Submodule add cancelled. Review these paths before retrying.\n\n{paths}"),
+                        -1,
+                    ))
                 }
                 other => other,
             }
@@ -149,5 +156,50 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         self.run_tracked_command(location, directory, args, TrackedOperation::Fetch, progress, Some(cancel), None)
+    }
+}
+
+fn missing(path: &Path) -> bool {
+    path.symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+/// A missing path is safe to retry. An empty folder that the user supplied must stay in place.
+/// Only `remove_dir` can decide atomically that a new directory is still empty. Never recursively
+/// delete either public path, clear read-only flags, or treat a failed metadata read as absence.
+fn needs_review_after_cancel(path: &Path, was_missing: bool) -> bool {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return error.kind() != ErrorKind::NotFound,
+    };
+    if !metadata.is_dir() {
+        return true;
+    }
+    if was_missing {
+        return fs::remove_dir(path).is_err_and(|error| error.kind() != ErrorKind::NotFound);
+    }
+    !fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_add_preserves_pre_existing_empty_folders() {
+        let root = std::env::temp_dir().join(format!("simplegit-add-{}", crate::revisions::unique_name()));
+        fs::create_dir(&root).unwrap();
+        let supplied = root.join("supplied");
+        let created = root.join("created");
+        fs::create_dir(&supplied).unwrap();
+        let before = [supplied.as_path(), created.as_path()].map(|path| (path, missing(path)));
+        fs::create_dir(&created).unwrap();
+
+        for (path, was_missing) in before {
+            assert!(!needs_review_after_cancel(path, was_missing));
+        }
+        assert!(supplied.is_dir());
+        assert!(!created.exists());
+        fs::remove_dir(supplied).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }

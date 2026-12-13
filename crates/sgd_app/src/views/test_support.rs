@@ -141,6 +141,13 @@ impl ViewHarness {
         let window_shell = shell.clone();
         let (workspace, visual) =
             cx.add_window_view(move |window, cx| Workspace::new(window_shell, checkout, window, cx));
+        // TestWindow defaults to a server frame. Start Linux tests with the requested frame, then
+        // exercise compositor-initiated changes explicitly in the title-bar tests.
+        #[cfg(target_os = "linux")]
+        if crate::views::title_bar::chrome::Chrome::current().shows_caption_buttons() {
+            let handle = visual.update(|window, _| window.window_handle());
+            visual.simulate_window_decorations_change(handle, gpui::Decorations::Client { tiling: Default::default() });
+        }
         let harness = ViewHarness { workspace, shell, clock, cx: visual.clone(), _settings: settings_folder };
         harness.cx.simulate_resize(gpui::size(gpui::px(1270.), gpui::px(810.)));
         harness

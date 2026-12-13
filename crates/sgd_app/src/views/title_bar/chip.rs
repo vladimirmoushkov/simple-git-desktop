@@ -50,24 +50,14 @@ impl TitleBar {
             .a11y(A11y::button(name).help(text.clone()).expanded(open).disabled(!enabled))
             .track_focus(&focus)
             .occlude()
-            // The chip occludes the title row, so the row's press and move handlers never see events over it:
-            // the chip reports them to the row, which drags the window from a motion and maximizes on a second
-            // press, while a click that never moves still toggles the flyout below.
+            // Keep clicks on the selector, but allow a real drag to start from it.
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(
-                    |this: &mut TitleBar,
-                     event: &gpui::MouseDownEvent,
-                     window,
-                     cx: &mut gpui::Context<'_, TitleBar>| {
-                        if event.button == gpui::MouseButton::Left {
-                            this.title_pressed(event, window);
-                        }
-                        cx.stop_propagation()
-                    },
-                ),
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.drag.pressed(this.chrome, event, window);
+                    cx.stop_propagation();
+                }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, _| this.title_moved(event, window)))
             .relative()
             .flex()
             .flex_row()
@@ -109,7 +99,11 @@ impl TitleBar {
             )
             .when(!open, |d| d.tooltip(tip(tooltip)))
             .when(enabled, |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| this.toggle_flyout(kind, window, cx)))
+                d.on_click(cx.listener(move |this, click, window, cx| {
+                    if !this.drag.consumes(click) {
+                        this.toggle_flyout(kind, window, cx);
+                    }
+                }))
             });
         let view = self.flyout.as_ref().filter(|f| f.kind == kind).map(|f| f.view.any_view());
         div()

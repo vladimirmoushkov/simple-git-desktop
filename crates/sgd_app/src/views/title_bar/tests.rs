@@ -1113,3 +1113,73 @@ fn settings_responds_once_at_the_edge_and_never_opens_on_an_aborted_press(cx: &m
         assert_eq!(view.bounds("settings"), Some(before));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[sgd_selfcheck_macros::view_test]
+fn the_title_follows_the_frame_the_compositor_provides(cx: &mut TestAppContext) {
+    let header = Header::new("title_decorations");
+    let mut view = header.open(cx, &header.main);
+    let handle = view.cx.update(|window, _| window.window_handle());
+    for client in [false, true, false] {
+        let decorations =
+            if client { gpui::Decorations::Client { tiling: Default::default() } } else { gpui::Decorations::Server };
+        view.cx.simulate_window_decorations_change(handle, decorations);
+        view.cx.run_until_parked();
+        for button in ["caption:minimize", "caption:maximize", "caption:close"] {
+            assert_eq!(view.bounds(button).is_some(), client, "{button} in {decorations:?}");
+        }
+        assert!(view.bounds("chip:repository").is_some());
+        assert!(view.bounds("settings").is_some());
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn window_moves_start_on_the_two_rows_and_chips_but_never_on_actions(cx: &mut TestAppContext) {
+    use gpui::MouseButton;
+
+    let header = Header::new("title_gestures");
+    let mut view = header.open(cx, &header.main);
+    let title = title_bar(&mut view);
+    let manual = super::chrome::Chrome::current().moves_by_hand();
+    let pending = |view: &ViewHarness| title.read_with(&view.cx, |title, _| title.drag.pending());
+    let release = point(px(500.), px(150.));
+    let before_sync = view.bounds("sync:group").unwrap().left() - px(16.);
+    let title_gap = point(before_sync, px(21.));
+    let status_gap = point(px(510.), px(56.));
+    let chip = view.bounds("chip:repository").unwrap().center();
+    let mut presses = vec![(title_gap, manual), (status_gap, manual), (chip, manual)];
+    for id in [
+        "settings",
+        "status:terminal",
+        "status:folder",
+        "sync:primary",
+        "sync:menu-button",
+        "app-icon",
+        "caption:minimize",
+        "caption:maximize",
+        "caption:close",
+    ] {
+        if let Some(bounds) = view.bounds(id) {
+            presses.push((bounds.center(), false));
+        }
+    }
+    for (position, expected) in presses {
+        view.cx.simulate_mouse_move(position, None, Modifiers::none());
+        view.cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(pending(&view), expected, "press at {position:?}");
+        // Release outside controls, but on the same plain row for a background press.
+        let up = if position == title_gap || position == status_gap { position } else { release };
+        if up != position {
+            view.cx.simulate_mouse_move(up, None, Modifiers::none());
+        }
+        view.cx.simulate_mouse_up(up, MouseButton::Left, Modifiers::none());
+        assert!(!pending(&view), "released press at {position:?}");
+    }
+    view.cx.simulate_mouse_move(chip, None, Modifiers::none());
+    view.cx.simulate_mouse_down(chip, MouseButton::Left, Modifiers::none());
+    view.cx.simulate_mouse_move(chip + point(px(2.), px(1.)), MouseButton::Left, Modifiers::none());
+    view.cx.simulate_mouse_up(chip, MouseButton::Left, Modifiers::none());
+    view.cx.run_until_parked();
+    assert!(title.read_with(&view.cx, |title, _| title.flyout.is_some()));
+    assert!(!pending(&view));
+}

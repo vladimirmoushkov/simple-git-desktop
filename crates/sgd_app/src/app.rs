@@ -53,12 +53,8 @@ const MIN_SIZE: (f32, f32) = (1040., 608.);
 
 /// The display server the app starts in, on Linux.
 ///
-/// Both backends stay supported: native Wayland when the session names none but Wayland (or
-/// `SIMPLE_GIT_DESKTOP_WAYLAND=1` asks for it), X11 otherwise. X11 is the default where both exist
-/// because a compositor rounds the corners and draws the shadow and the frame of the windows it
-/// decorates itself, and does not round a bare Wayland surface: under Wayland the app would be the
-/// only square window on the desktop (GTK applications draw their own rounded client decorations,
-/// XWayland applications get the compositor's frame). The C# edition ran on X11 too.
+/// Prefer X11 when both displays are set, matching the previous desktop edition. Native Wayland
+/// remains available with SIMPLE_GIT_DESKTOP_WAYLAND=1, or automatically in a Wayland-only session.
 #[cfg(target_os = "linux")]
 fn graphical_environment() -> gpui::WindowingRequest {
     gpui::WindowingRequest::Windowed(preferred_environment(
@@ -244,23 +240,14 @@ pub fn run() {
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         // The title row over the system's frame: per OS (`views::title_bar::chrome`, C#: `WindowChrome`).
         let chrome = crate::views::title_bar::chrome::Chrome::current();
-        let mut options = WindowOptions {
+        let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(chrome.titlebar_options()),
-            window_decorations: chrome.decorations(),
             window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
             // Linux: the Wayland application ID and the X11 window class, which the desktop entry's `StartupWMClass`
             // names so the launcher groups the window under the app's icon (the entry is `simple-git-desktop.desktop`).
             app_id: Some("simple-git-desktop".into()),
-            ..Default::default()
+            ..chrome.options()
         };
-        // Linux draws its own rounded corners (`views::workspace`'s rounded root over a transparent window): a
-        // compositor rounds only the windows it frames itself, and the frame brings a title bar the app does not
-        // want. The other systems keep their opaque windows.
-        #[cfg(target_os = "linux")]
-        {
-            options.window_background = gpui::WindowBackgroundAppearance::Transparent;
-        }
         cx.open_window(options, move |window, cx| {
             // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
             // system's Git discovery), then the shell with the watcher and the Git discovery they carry.

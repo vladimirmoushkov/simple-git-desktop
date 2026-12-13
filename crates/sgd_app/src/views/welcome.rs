@@ -82,7 +82,7 @@ impl Focusable for WelcomeView {
 }
 
 impl Render for WelcomeView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
         let git_missing = self.workspace.read(cx).git_missing();
         let notice = git_missing.then(|| self.shell.read(cx).git_missing_notice());
@@ -113,7 +113,7 @@ impl Render for WelcomeView {
             .items_center()
             .justify_center()
             // The welcome screen reaches the window's bottom corners, which the root rounds on Linux.
-            .when(cfg!(target_os = "linux"), |d| d.rounded_b(px(crate::workspace::WINDOW_RADIUS)))
+            .rounded_b(crate::views::title_bar::chrome::Chrome::current().corner_radius(window))
             .bg(palette.panel_bg)
             .child(
                 div()

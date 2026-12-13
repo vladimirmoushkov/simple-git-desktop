@@ -20,9 +20,8 @@ mod notice;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
-    prelude::*, px,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div, prelude::*, px,
 };
 use sgd_workspace::commands::workspace_commands;
 use sgd_workspace::operations::OperationTracker;
@@ -43,8 +42,6 @@ pub struct StatusBar {
     operations: Entity<OperationTracker>,
     sidebar: Option<Entity<SidebarWidth>>,
     focus: Focuses,
-    /// The row drags and double-click-maximizes the window, as the title row above it does.
-    drag: crate::views::title_bar::chrome::TitleDrag,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,7 +83,7 @@ impl StatusBar {
             subscriptions.push(crate::views::redraw_on(sidebar, cx));
         }
         let focus = Focuses::new(cx);
-        StatusBar { status, operations, sidebar, focus, drag: Default::default(), _subscriptions: subscriptions }
+        StatusBar { status, operations, sidebar, focus, _subscriptions: subscriptions }
     }
 
     /// The layout the window gives the cached area.
@@ -122,7 +119,6 @@ impl Render for StatusBar {
             ),
         };
         let right = live::Right::of(status, &self.focus, window, cx);
-        let chrome = crate::views::title_bar::chrome::Chrome::current();
         probe_scope(
             cx.entity_id(),
             div()
@@ -133,20 +129,6 @@ impl Render for StatusBar {
                 .flex()
                 .flex_row()
                 .text_size(px(12.))
-                // The row is a drag region for the window, as the title row above it is; the capture phase sees
-                // the presses the row's own buttons stop.
-                .capture_any_mouse_down(cx.listener(move |this, event: &gpui::MouseDownEvent, window, _| {
-                    if event.button == MouseButton::Left {
-                        this.drag.pressed(chrome, event, window);
-                    }
-                }))
-                .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, window, _| {
-                    this.drag.moved(chrome, event, window)
-                }))
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drag.released()),
-                )
                 .child(left.render(&palette))
                 .child(right.render(&palette)),
         )
@@ -266,6 +248,7 @@ impl RenderOnce for ChromeButton {
         let mut button = div()
             .id(self.id)
             .group("status-button")
+            .occlude()
             .key_context("SgButton")
             .a11y(self.a11y)
             .relative()

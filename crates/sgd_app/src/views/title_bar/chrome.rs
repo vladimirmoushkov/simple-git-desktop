@@ -2,22 +2,21 @@
 //!
 //! - **Windows**: our own 46 × 44 caption buttons. Their window control areas give the system's hit-testing, so snap
 //!   layouts on maximize, dragging the title and double-click maximize come from Windows itself.
-//! - **macOS**: the native traffic lights at the left, the title content inset 78 px after them and no app icon (the
-//!   traffic lights take its corner), no custom buttons. The title drags the window by hand (`start_window_move`) and
-//!   a double click zooms. Unverified (no Mac at hand), as in the C# app.
-//! - **Linux**: client decorations by default — custom buttons and resize edges over the move and maximize
-//!   handling — because the app draws its own title row and a window manager's frame would add a second one.
-//!   `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1` asks for the system frame instead (some compositors round and
-//!   shadow the windows they frame; Mutter, for one, does not round a window it leaves undecorated). The title
-//!   row moves the window by hand under either frame, as it is the drag region on Windows. Unverified across
-//!   window managers, as in the C# app.
+//! - **macOS**: extend content into the native titlebar, keep the traffic lights at the left and let the app
+//!   recognize drags. A double click uses the system's titlebar preference.
+//! - **Linux**: request client decorations unless SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1. The compositor
+//!   decides which frame actually appears. Re-evaluate the controls and resize regions when that changes.
 //!
 //! Not ported: `X11Frame.cs` (it reads `_NET_FRAME_EXTENTS` through Xlib to fit a window to the screen before Avalonia
 //! knows its frame; GPUI sizes the window from the work area it is given, and the frame is the compositor's).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    Anchor, CursorStyle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, ResizeEdge,
-    Styled as _, TitlebarOptions, Window, WindowDecorations, div, point, px,
+    Anchor, CursorStyle, Decorations, DispatchPhase, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ResizeEdge, Styled as _, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowDecorations, WindowOptions, canvas, div, point, px,
 };
 use sgd_workspace::platform::{OsFamily, OsInfo};
 
@@ -28,13 +27,14 @@ pub enum ChromeKind {
     CustomRight,
     /// The system's traffic lights at the left (macOS).
     NativeLeft,
-    /// The window manager draws the frame and its buttons (Linux by default).
+    /// The window manager draws the frame and its buttons (Linux fallback).
     SystemFrame,
 }
 
 /// The chrome of this OS (C#: `WindowChrome.Current`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chrome {
+    os: OsFamily,
     pub kind: ChromeKind,
 }
 
@@ -53,11 +53,12 @@ impl Chrome {
             OsFamily::Linux if linux_system_frame => ChromeKind::SystemFrame,
             OsFamily::Linux => ChromeKind::CustomRight,
         };
-        Chrome { kind }
+        Chrome { os, kind }
     }
 
     pub fn current() -> Chrome {
-        let system_frame = std::env::var("SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME").is_ok_and(|value| value == "1");
+        let system_frame = cfg!(target_os = "linux")
+            && std::env::var("SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME").is_ok_and(|value| value == "1");
         Chrome::for_os(OsInfo::current(), system_frame)
     }
 
@@ -76,11 +77,52 @@ impl Chrome {
         if self.kind == ChromeKind::NativeLeft { TRAFFIC_LIGHT_INSET } else { ICON_INSET }
     }
 
-    /// The window's own move and maximize handling is ours everywhere but Windows, where the system hit-tests the
-    /// caption. On Linux the title row is the drag region under the system frame too, as the row is on Windows: the
-    /// frame's title bar is outside the client area, so nothing there would move the window from the row.
+    /// Windows performs native non-client hit testing. The other platforms need a manual drag.
     pub fn moves_by_hand(self) -> bool {
-        !cfg!(target_os = "windows")
+        self.os != OsFamily::Windows
+    }
+
+    /// The compositor may choose a different frame, including after the first configure event.
+    pub fn configured(self, decorations: Decorations) -> Self {
+        if self.os == OsFamily::Linux {
+            Self::for_os(self.os, matches!(decorations, Decorations::Server))
+        } else {
+            self
+        }
+    }
+
+    /// Apply the same titlebar options to interactive windows and off-screen renders.
+    pub fn options(self) -> WindowOptions {
+        WindowOptions {
+            titlebar: Some(self.titlebar_options()),
+            window_decorations: self.decorations(),
+            // AppKit still owns the traffic lights and the double-click preference. It shouldn't also
+            // begin a native drag or hold up clicks destined for controls in our title row.
+            app_owns_titlebar_drag: self.os == OsFamily::MacOs,
+            window_background: if self.os == OsFamily::Linux {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
+            ..Default::default()
+        }
+    }
+
+    fn rounded(self, decorations: Decorations, maximized: bool, fullscreen: bool) -> bool {
+        self.os == OsFamily::Linux
+            && !maximized
+            && !fullscreen
+            && matches!(decorations, Decorations::Client { tiling } if !tiling.is_tiled())
+    }
+
+    pub fn corner_radius(self, window: &Window) -> Pixels {
+        if self.os == OsFamily::Linux
+            && self.rounded(window.window_decorations(), window.is_maximized(), window.is_fullscreen())
+        {
+            px(12.)
+        } else {
+            px(0.)
+        }
     }
 
     /// What the window is opened with (`WindowOptions::titlebar`).
@@ -96,92 +138,146 @@ impl Chrome {
 
     /// Client or server decorations (`WindowOptions::window_decorations`; X11 and Wayland).
     pub fn decorations(self) -> Option<WindowDecorations> {
-        match (self.kind, OsInfo::current()) {
+        match (self.kind, self.os) {
             (ChromeKind::CustomRight, OsFamily::Linux) => Some(WindowDecorations::Client),
             (ChromeKind::SystemFrame, OsFamily::Linux) => Some(WindowDecorations::Server),
             _ => None,
         }
     }
+}
 
-    /// The press on the title row, which the caller sees in the capture phase so it counts under the chips too: a
-    /// second press without motion maximizes or restores the window. A single press does not move the window yet — the
-    /// window manager's move would take the pointer and swallow that second press, so the move starts on the first
-    /// motion past a few pixels ([`Chrome::drag_title`]) instead.
-    pub fn press_title(self, click_count: usize, window: &mut Window) {
-        if !self.moves_by_hand() {
-            return;
+/// One gesture spans the title, selector chips and status row. An occluding button never arms it.
+/// Keep the consumed state through mouse-up so GPUI's subsequent click cannot open a selector.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Gesture {
+    #[default]
+    Idle,
+    Pressed(Point<Pixels>),
+    Consumed,
+}
+
+impl Gesture {
+    fn moved(&mut self, position: Point<Pixels>, left: bool) -> bool {
+        let Self::Pressed(origin) = *self else { return false };
+        if !left {
+            *self = Self::Idle;
+            return false;
         }
-        if click_count == 2 {
-            if cfg!(target_os = "macos") {
-                window.titlebar_double_click();
-            } else {
-                window.zoom_window();
-            }
+        let delta = position - origin;
+        if delta.x.abs().max(delta.y.abs()) <= px(4.) {
+            return false;
         }
+        *self = Self::Consumed;
+        true
     }
 
-    /// The pointer moved far enough with the title's press held: the window starts moving under the window manager.
-    pub fn drag_title(self, window: &mut Window) {
-        if self.moves_by_hand() {
-            window.start_window_move();
+    fn released(&mut self) {
+        if matches!(self, Self::Pressed(_)) {
+            *self = Self::Idle;
         }
     }
 }
 
-/// How far the pointer must travel with a drag region's press held before the window starts moving: enough that a
-/// click's jitter stays a click, and the double click's second press arrives.
-const DRAG_START: f32 = 4.;
-
-/// The press-and-drag state of a row that moves and maximizes the window: the title row and the status row both
-/// are one, and the chips over the title row occlude it, so they report their presses here too.
-#[derive(Default)]
-pub struct TitleDrag {
-    press: Option<gpui::Point<gpui::Pixels>>,
-}
+#[derive(Clone, Default)]
+pub(crate) struct TitleDrag(Rc<Cell<Gesture>>);
 
 impl TitleDrag {
-    /// A press on the row (in the capture phase, or reported by an occluding child): a single press only
-    /// remembers where it started, so a double click's second press still arrives; a second press maximizes or
-    /// restores the window.
-    pub fn pressed(&mut self, chrome: Chrome, event: &gpui::MouseDownEvent, window: &mut Window) {
-        self.press = (event.click_count == 1).then_some(event.position);
-        chrome.press_title(event.click_count, window);
+    #[cfg(any(test, feature = "selfcheck"))]
+    pub(super) fn pending(&self) -> bool {
+        matches!(self.0.get(), Gesture::Pressed(_))
     }
 
-    /// A pointer move over the row: once the held press has travelled past [`DRAG_START`], the window starts
-    /// moving under the window manager, which then swallows the release — a drag never fires the control under
-    /// the pointer.
-    pub fn moved(&mut self, chrome: Chrome, event: &gpui::MouseMoveEvent, window: &mut Window) {
-        if event.pressed_button == Some(MouseButton::Left)
-            && let Some(origin) = self.press
-            && (event.position.x - origin.x).abs() + (event.position.y - origin.y).abs() > px(DRAG_START)
-        {
-            self.press = None;
-            chrome.drag_title(window);
+    pub fn pressed(&self, chrome: Chrome, event: &MouseDownEvent, window: &mut Window) {
+        if !chrome.moves_by_hand() || window.is_fullscreen() || window.is_simple_fullscreen() {
+            return;
+        }
+        match event.click_count {
+            1 => self.0.set(Gesture::Pressed(event.position)),
+            2 => {
+                self.0.set(Gesture::Consumed);
+                if chrome.os == OsFamily::MacOs {
+                    window.titlebar_double_click();
+                } else if window.is_resizable() && window.window_controls().maximize {
+                    window.zoom_window();
+                }
+            }
+            _ => self.0.set(Gesture::Idle),
         }
     }
 
-    /// The held press ended without a move: whatever is under the pointer gets its click.
-    pub fn released(&mut self) {
-        self.press = None;
+    pub fn consumes(&self, click: &gpui::ClickEvent) -> bool {
+        matches!(click, gpui::ClickEvent::Mouse(_)) && self.0.get() == Gesture::Consumed
+    }
+
+    /// Capture motion and release anywhere, even when the first move crosses the row boundary.
+    /// The next down also resets a previous native drag whose mouse-up the window manager took.
+    pub fn watch(&self) -> impl IntoElement + use<> {
+        let drag = self.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let state = drag.0.clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture {
+                        state.set(Gesture::Idle);
+                    }
+                });
+                let state = drag.0.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let mut gesture = state.get();
+                    let start = gesture.moved(event.position, event.pressed_button == Some(MouseButton::Left));
+                    state.set(gesture);
+                    if start && !window.is_fullscreen() && !window.is_simple_fullscreen() {
+                        window.start_window_move();
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        let mut gesture = drag.0.get();
+                        gesture.released();
+                        drag.0.set(gesture);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 }
 
 /// The edges and corners that resize a client-decorated window (C#: `WindowDecorations.BorderOnly` gave Avalonia's
 /// resize border); nothing for a window the system frames.
 pub fn resize_edges(chrome: Chrome, window: &Window) -> Option<impl IntoElement> {
-    use gpui::Decorations;
-    if chrome.kind != ChromeKind::CustomRight || !matches!(window.window_decorations(), Decorations::Client { .. }) {
+    if chrome.os != OsFamily::Linux || !window.is_resizable() || window.is_maximized() || window.is_fullscreen() {
         return None;
     }
-    if window.is_maximized() || window.is_fullscreen() {
+    let Decorations::Client { tiling } = window.window_decorations() else { return None };
+    if tiling == gpui::Tiling::tiled() {
         return None;
     }
     let edge = |id: &'static str, resize: ResizeEdge, cursor: CursorStyle, anchor: Anchor| {
         let size = px(RESIZE_EDGE);
-        let base = div().id(id).absolute().cursor(cursor).on_mouse_down(MouseButton::Left, move |_, window, _| {
-            window.start_window_resize(resize);
-        });
+        let blocked = match anchor {
+            Anchor::TopLeft => tiling.top || tiling.left,
+            Anchor::TopRight => tiling.top || tiling.right,
+            Anchor::BottomLeft => tiling.bottom || tiling.left,
+            Anchor::BottomRight => tiling.bottom || tiling.right,
+            Anchor::TopCenter => tiling.top,
+            Anchor::BottomCenter => tiling.bottom,
+            Anchor::LeftCenter => tiling.left,
+            Anchor::RightCenter => tiling.right,
+        };
+        let base =
+            div().id(id).absolute().occlude().cursor(cursor).on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                window.start_window_resize(resize);
+            });
+        if blocked {
+            return base.hidden();
+        }
         match anchor {
             Anchor::TopLeft => base.top_0().left_0().size(size),
             Anchor::TopRight => base.top_0().right_0().size(size),
@@ -228,6 +324,11 @@ mod tests {
         assert_eq!(chrome.kind, ChromeKind::CustomRight);
         assert!(chrome.shows_caption_buttons() && chrome.shows_app_icon());
         assert_eq!(chrome.leading_inset(), 72.);
+        let options = chrome.options();
+        assert!(!chrome.moves_by_hand() && !options.app_owns_titlebar_drag);
+        assert!(options.titlebar.unwrap().appears_transparent);
+        assert!(options.window_decorations.is_none());
+        assert_eq!(options.window_background, WindowBackgroundAppearance::Opaque);
     }
 
     #[test]
@@ -236,7 +337,14 @@ mod tests {
         assert_eq!(chrome.kind, ChromeKind::NativeLeft);
         assert!(!chrome.shows_caption_buttons() && !chrome.shows_app_icon());
         assert_eq!(chrome.leading_inset(), 78.);
-        assert!(chrome.titlebar_options().traffic_light_position.is_some());
+        let options = chrome.options();
+        assert!(chrome.moves_by_hand() && options.app_owns_titlebar_drag && options.is_movable);
+        assert!(options.window_decorations.is_none());
+        assert_eq!(options.window_background, WindowBackgroundAppearance::Opaque);
+        let bar = options.titlebar.unwrap();
+        assert!(bar.appears_transparent);
+        assert_eq!(bar.traffic_light_position, Some(point(px(14.), px(14.))));
+        assert_eq!(chrome.configured(Decorations::Server), chrome);
     }
 
     #[test]
@@ -252,5 +360,45 @@ mod tests {
         assert!(!system.titlebar_options().appears_transparent);
         // The row is the drag region under the system frame too, as on Windows.
         assert!(system.moves_by_hand());
+        assert_eq!(client.options().window_decorations, Some(WindowDecorations::Client));
+        assert_eq!(system.options().window_decorations, Some(WindowDecorations::Server));
+        assert_eq!(client.options().window_background, WindowBackgroundAppearance::Transparent);
+        assert_eq!(client.configured(Decorations::Server), system);
+        assert_eq!(system.configured(Decorations::Client { tiling: Default::default() }), client);
+    }
+
+    #[test]
+    fn only_a_floating_client_frame_rounds_its_corners() {
+        let chrome = Chrome::for_os(OsFamily::Linux, false);
+        let floating = Decorations::Client { tiling: Default::default() };
+        let tiled = Decorations::Client { tiling: gpui::Tiling { left: true, ..Default::default() } };
+        assert!(chrome.rounded(floating, false, false));
+        assert!(!chrome.rounded(Decorations::Server, false, false));
+        assert!(!chrome.rounded(floating, true, false));
+        assert!(!chrome.rounded(floating, false, true));
+        assert!(!chrome.rounded(tiled, false, false));
+        for os in [OsFamily::MacOs, OsFamily::Windows] {
+            assert!(!Chrome::for_os(os, false).rounded(floating, false, false));
+        }
+    }
+
+    #[test]
+    fn releases_cancel_pending_moves_and_a_real_drag_only_starts_once() {
+        let origin = point(px(100.), px(20.));
+        let near = point(px(103.), px(22.));
+        let far = point(px(101.), px(95.));
+        let mut gesture = Gesture::Pressed(origin);
+        assert!(!gesture.moved(near, true));
+        gesture.released();
+        assert!(!gesture.moved(far, true));
+        assert_eq!(gesture, Gesture::Idle);
+        let mut gesture = Gesture::Pressed(origin);
+        assert!(!gesture.moved(far, false));
+        assert!(!gesture.moved(far, true));
+        let mut gesture = Gesture::Pressed(origin);
+        assert!(gesture.moved(far, true));
+        assert!(!gesture.moved(far, true));
+        gesture.released();
+        assert_eq!(gesture, Gesture::Consumed);
     }
 }

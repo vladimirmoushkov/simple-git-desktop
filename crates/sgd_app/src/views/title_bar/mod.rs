@@ -141,27 +141,13 @@ pub struct TitleBar {
     chip_focus: [FocusHandle; 3],
     settings_focus: FocusHandle,
     settings_hovered: bool,
-    /// The press-and-drag state of the row: it moves and maximizes the window, and the chips over it occlude the
-    /// row, so they report their presses here too (`chrome::TitleDrag`).
-    drag: chrome::TitleDrag,
+    /// Shared by the two rows and the selectors that cover part of the title row.
+    pub(crate) drag: chrome::TitleDrag,
     primary_focus: FocusHandle,
     menu_focus: FocusHandle,
     /// The widths of the three chips as the last render laid them out (the flyouts are as wide as their chip).
     chip_widths: [f32; 3],
     _subscriptions: Vec<Subscription>,
-}
-
-impl TitleBar {
-    /// A left press on the title row — on the row itself, or on a chip over it, which occludes the row and so
-    /// reports its press here.
-    fn title_pressed(&mut self, event: &gpui::MouseDownEvent, window: &mut Window) {
-        self.drag.pressed(self.chrome, event, window)
-    }
-
-    /// A pointer move over the title row, from the row or from a chip over it.
-    fn title_moved(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window) {
-        self.drag.moved(self.chrome, event, window)
-    }
 }
 
 /// The close guard's rule (C#: `MainWindow.Closing` and `CloseGuard`): true when the window may close now. While a
@@ -428,7 +414,7 @@ impl TitleBar {
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let chrome = self.chrome;
+        let chrome = self.chrome.configured(window.window_decorations());
         let has_session = self.controller.read(cx).has_session();
         let viewport: f32 = window.viewport_size().width.into();
 
@@ -446,7 +432,15 @@ impl Render for TitleBar {
             )
         };
         let sync = (has_session && sync_state.is_visible()).then(|| sync_layout(sync_state, window));
-        let caption_width = if chrome.shows_caption_buttons() { 3. * 46. } else { 0. };
+        let captions_visible = chrome.shows_caption_buttons();
+        let controls = window.window_controls();
+        let minimize_visible = !chrome.moves_by_hand() || (controls.minimize && window.is_minimizable());
+        let maximize_visible = !chrome.moves_by_hand() || (controls.maximize && window.is_resizable());
+        let caption_width = if captions_visible {
+            (1 + usize::from(minimize_visible) + usize::from(maximize_visible)) as f32 * 46.
+        } else {
+            0.
+        };
         let sync_total = sync.as_ref().map_or(0., |sync| sync.width + 6.);
         let sidebar_width: f32 = crate::views::splitter::sidebar_width(cx).into();
         self.sidebar_width = sidebar_width;
@@ -592,7 +586,7 @@ impl Render for TitleBar {
             .child(probe("settings"))
             .child(gear);
 
-        let captions = chrome.shows_caption_buttons().then(|| {
+        let captions = captions_visible.then(|| {
             let by_hand = chrome.moves_by_hand();
             let title_vm = self.title.clone();
             let maximized = window.is_maximized();
@@ -612,24 +606,28 @@ impl Render for TitleBar {
                 .flex_row()
                 .h_full()
                 .flex_none()
-                .child(caption_button(
-                    "minimize",
-                    "Minimize",
-                    ic::CAPTION_MIN,
-                    WindowControlArea::Min,
-                    false,
-                    &palette,
-                    minimize,
-                ))
-                .child(caption_button(
-                    "maximize",
-                    if maximized { "Restore" } else { "Maximize" },
-                    if maximized { ic::CAPTION_RESTORE } else { ic::CAPTION_MAX },
-                    WindowControlArea::Max,
-                    false,
-                    &palette,
-                    maximize,
-                ))
+                .when(minimize_visible, |d| {
+                    d.child(caption_button(
+                        "minimize",
+                        "Minimize",
+                        ic::CAPTION_MIN,
+                        WindowControlArea::Min,
+                        false,
+                        &palette,
+                        minimize,
+                    ))
+                })
+                .when(maximize_visible, |d| {
+                    d.child(caption_button(
+                        "maximize",
+                        if maximized { "Restore" } else { "Maximize" },
+                        if maximized { ic::CAPTION_RESTORE } else { ic::CAPTION_MAX },
+                        WindowControlArea::Max,
+                        false,
+                        &palette,
+                        maximize,
+                    ))
+                })
                 .child(caption_button(
                     "close",
                     "Close",
@@ -644,18 +642,6 @@ impl Render for TitleBar {
         div()
             .id("title")
             .window_control_area(WindowControlArea::Drag)
-            // The capture phase, so the press is seen under the chips and the app icon too, which stop the
-            // propagation of their own: the whole row drags and double-clicks, while a click that never moves
-            // still reaches the control under it (a move the window manager takes swallows the release, so the
-            // chip's flyout stays shut). A single press only remembers where it started: the move begins on the
-            // first real motion below, so a second press here still arrives as the double click's.
-            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, window, _| {
-                if event.button == MouseButton::Left {
-                    this.title_pressed(event, window);
-                }
-            }))
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, _| this.title_moved(event, window)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drag.released()))
             .flex_none()
             .w_full()
             .h(px(44.))

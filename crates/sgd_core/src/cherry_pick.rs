@@ -210,7 +210,15 @@ impl Git {
         let range = since.map_or_else(|| "HEAD".to_string(), |since| format!("{since}..HEAD"));
         match self.run(directory, &["rev-list", "--reverse", &range, "--"]) {
             Ok(result) if result.exit_code == 0 => lines(&result.output).into_iter().map(String::from).collect(),
-            _ => Vec::new(),
+            // An unreadable list is not "nothing was created": say so in the log instead of showing an empty one.
+            Ok(result) => {
+                log::warn!("cherry-pick: rev-list {range} failed ({}): {}", result.exit_code, result.error.trim());
+                Vec::new()
+            }
+            Err(error) => {
+                log::warn!("cherry-pick: rev-list {range} could not run: {error}");
+                Vec::new()
+            }
         }
     }
 

@@ -95,11 +95,19 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
         } else if let Some(value) = entry.strip_prefix("# branch.upstream ") {
             upstream = Some(value.to_string());
         } else if let Some(value) = entry.strip_prefix("# branch.ab ") {
-            let values: Vec<&str> = value.split(' ').collect();
-            if values.len() == 2 {
-                ahead = values[0].parse::<i64>().unwrap_or(0).unsigned_abs() as u32;
-                behind = values[1].parse::<i64>().unwrap_or(0).unsigned_abs() as u32;
-            }
+            // Git writes two integers here; anything else is output this cannot trust. Reading it as 0 0 would
+            // report a diverged branch as up to date, so the read fails and the caller shows that instead.
+            let count = |what: &str| -> Result<u32> {
+                what.trim()
+                    .parse::<i64>()
+                    .ok()
+                    .map(i64::unsigned_abs)
+                    .and_then(|count| u32::try_from(count).ok())
+                    .ok_or_else(|| anyhow::anyhow!("Git reported an unreadable branch comparison."))
+            };
+            let mut values = value.split(' ');
+            ahead = count(values.next().unwrap_or_default())?;
+            behind = count(values.next().unwrap_or_default())?;
         } else if let Some(path) = entry.strip_prefix("? ") {
             changes.push(Change {
                 path: path.to_string(),

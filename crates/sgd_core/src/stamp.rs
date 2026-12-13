@@ -177,7 +177,16 @@ pub(crate) fn includes(file: &Path) -> Vec<PathBuf> {
             continue;
         }
         let Some(equals) = line.find('=') else { continue };
-        let mut value = line[equals + 1..].trim().trim_matches('"').to_string();
+        // A quoted value keeps its escapes; only a matched pair of quotes comes off (trim_matches would also
+        // strip unbalanced or doubled ones and read a different path than Git does).
+        let quoted = line[equals + 1..].trim();
+        let mut value = match quoted.strip_prefix('"') {
+            Some(rest) => {
+                let rest = rest.strip_suffix('"').unwrap_or(rest);
+                rest.replace("\\\"", "\"").replace("\\\\", "\\")
+            }
+            None => quoted.to_string(),
+        };
         if let Some(rest) = value.strip_prefix("~/") {
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))

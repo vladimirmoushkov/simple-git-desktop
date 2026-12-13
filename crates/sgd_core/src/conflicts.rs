@@ -48,8 +48,10 @@ impl Git {
                 let checkout: Vec<String> = ["checkout", option, "--", path].iter().map(|s| s.to_string()).collect();
                 self.run_mutation(&directory, &checkout, true, None)?;
             } else {
+                // The path comes from Git's own listing, but the one place this deletes a working file stays
+                // inside the checkout whatever it says (the same guard `side_text` uses).
                 let full = directory.join(path);
-                if full.is_file() {
+                if full.starts_with(&directory) && full.is_file() {
                     std::fs::remove_file(full)?;
                 }
             }

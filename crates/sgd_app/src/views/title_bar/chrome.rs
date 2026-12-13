@@ -128,6 +128,45 @@ impl Chrome {
     }
 }
 
+/// How far the pointer must travel with a drag region's press held before the window starts moving: enough that a
+/// click's jitter stays a click, and the double click's second press arrives.
+const DRAG_START: f32 = 4.;
+
+/// The press-and-drag state of a row that moves and maximizes the window: the title row and the status row both
+/// are one, and the chips over the title row occlude it, so they report their presses here too.
+#[derive(Default)]
+pub struct TitleDrag {
+    press: Option<gpui::Point<gpui::Pixels>>,
+}
+
+impl TitleDrag {
+    /// A press on the row (in the capture phase, or reported by an occluding child): a single press only
+    /// remembers where it started, so a double click's second press still arrives; a second press maximizes or
+    /// restores the window.
+    pub fn pressed(&mut self, chrome: Chrome, event: &gpui::MouseDownEvent, window: &mut Window) {
+        self.press = (event.click_count == 1).then_some(event.position);
+        chrome.press_title(event.click_count, window);
+    }
+
+    /// A pointer move over the row: once the held press has travelled past [`DRAG_START`], the window starts
+    /// moving under the window manager, which then swallows the release — a drag never fires the control under
+    /// the pointer.
+    pub fn moved(&mut self, chrome: Chrome, event: &gpui::MouseMoveEvent, window: &mut Window) {
+        if event.pressed_button == Some(MouseButton::Left)
+            && let Some(origin) = self.press
+            && (event.position.x - origin.x).abs() + (event.position.y - origin.y).abs() > px(DRAG_START)
+        {
+            self.press = None;
+            chrome.drag_title(window);
+        }
+    }
+
+    /// The held press ended without a move: whatever is under the pointer gets its click.
+    pub fn released(&mut self) {
+        self.press = None;
+    }
+}
+
 /// The edges and corners that resize a client-decorated window (C#: `WindowDecorations.BorderOnly` gave Avalonia's
 /// resize border); nothing for a window the system frames.
 pub fn resize_edges(chrome: Chrome, window: &Window) -> Option<impl IntoElement> {

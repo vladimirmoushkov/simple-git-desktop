@@ -124,10 +124,6 @@ const REOPEN_GUARD: Duration = Duration::from_millis(200);
 /// Focus the closing menu hands back to the sync button is not a visit: the commits card does not open for it.
 const HANDED_BACK: Duration = Duration::from_millis(500);
 
-/// How far the pointer must travel with the title's press held before the window starts moving: enough that a
-/// click's jitter stays a click, and the double click's second press arrives.
-const DRAG_START: f32 = 4.;
-
 pub struct TitleBar {
     controller: Entity<WorkspaceController>,
     title: Entity<TitleBarViewModel>,
@@ -145,10 +141,9 @@ pub struct TitleBar {
     chip_focus: [FocusHandle; 3],
     settings_focus: FocusHandle,
     settings_hovered: bool,
-    /// Where the title's empty part was last pressed with the left button, until the pointer moves far enough to
-    /// start the window's move (a press alone must not take the pointer, or a double click never arrives), or the
-    /// button is released.
-    title_press: Option<gpui::Point<gpui::Pixels>>,
+    /// The press-and-drag state of the row: it moves and maximizes the window, and the chips over it occlude the
+    /// row, so they report their presses here too (`chrome::TitleDrag`).
+    drag: chrome::TitleDrag,
     primary_focus: FocusHandle,
     menu_focus: FocusHandle,
     /// The widths of the three chips as the last render laid them out (the flyouts are as wide as their chip).
@@ -157,26 +152,15 @@ pub struct TitleBar {
 }
 
 impl TitleBar {
-    /// A left press on the title row — on the row itself, or on a chip over it. A chip occludes the row, so its
-    /// own hitbox hides the row's handlers from the hit test; the chip reports its press here. A single press only
-    /// remembers where it started (the window's move begins on the first real motion, so a double click's second
-    /// press still arrives); a second press maximizes or restores the window.
+    /// A left press on the title row — on the row itself, or on a chip over it, which occludes the row and so
+    /// reports its press here.
     fn title_pressed(&mut self, event: &gpui::MouseDownEvent, window: &mut Window) {
-        self.title_press = (event.click_count == 1).then_some(event.position);
-        self.chrome.press_title(event.click_count, window);
+        self.drag.pressed(self.chrome, event, window)
     }
 
-    /// A pointer move while the title's press is held: once it has travelled past [`DRAG_START`], the window
-    /// starts moving under the window manager, which then swallows the release — a drag never opens the chip's
-    /// flyout under the pointer.
+    /// A pointer move over the title row, from the row or from a chip over it.
     fn title_moved(&mut self, event: &gpui::MouseMoveEvent, window: &mut Window) {
-        if event.pressed_button == Some(MouseButton::Left)
-            && let Some(origin) = self.title_press
-            && (event.position.x - origin.x).abs() + (event.position.y - origin.y).abs() > px(DRAG_START)
-        {
-            self.title_press = None;
-            self.chrome.drag_title(window);
-        }
+        self.drag.moved(self.chrome, event, window)
     }
 }
 
@@ -267,7 +251,7 @@ impl TitleBar {
             ],
             settings_focus: cx.focus_handle().tab_stop(true),
             settings_hovered: false,
-            title_press: None,
+            drag: Default::default(),
             primary_focus,
             menu_focus: cx.focus_handle().tab_stop(true),
             chip_widths: [303., 240., 300.],
@@ -671,10 +655,7 @@ impl Render for TitleBar {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, _| this.title_moved(event, window)))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.title_press = None),
-            )
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.drag.released()))
             .flex_none()
             .w_full()
             .h(px(44.))

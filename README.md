@@ -8,7 +8,7 @@
 Windows x64 · macOS on Apple silicon · Linux x64</p>
 
 <p align="center">
-  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.1"><b>Download RC1+BUILD001</b></a> ·
+  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.2"><b>Download RC1+BUILD002</b></a> ·
   <a href="#performance">Performance</a> ·
   <a href="#features">Features</a> ·
   <a href="#how-to-install">Install</a> ·
@@ -77,7 +77,7 @@ The dash marks an F5 refresh for which we had no equivalent GitHub Desktop measu
 **Where results varied.** RC1 refreshed 5% faster than 0.34.3 in this run, below our 25% goal.
 On [another machine](docs/perf/GPUI.md#six-series-release-comparison), RC1 still started faster but
 took longer than 0.34.3 to refresh and open the large rewrite. The table covers the original RC1,
-before BUILD001.
+before the maintenance builds.
 
 [Full results and method](docs/perf/GPUI.md) · [840 measurements](docs/perf/desktop-rc1.csv) ·
 [Benchmark run](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49129710140) ·
@@ -194,6 +194,11 @@ Commit identities are configured separately. [Authentication design](docs/AUTH-D
 
 ### Appearance and shortcuts
 
+On Linux and macOS, drag the title row, the status row or a selector to move the window.
+A click opens the selector. Double-click empty space to maximize or restore on Linux, or use
+the configured title-bar action on macOS. See [Linux window options](docs/INSTALL.md#linux)
+to switch display protocol or request a system frame.
+
 Choose light, dark or system colors. The Settings gear and dropdown arrows respond to clicks with
 short transitions and respect reduced motion. The app has no telemetry. You can turn off the daily
 update check in Settings. Microsoft handles updates for the Store edition. [Privacy](docs/PRIVACY.md)
@@ -241,24 +246,25 @@ The difference is easiest to see when you switch between a terminal and a graphi
 
 ## How to install
 
-**RC1+BUILD001** checks the selected stash before deleting it, warns when Git cannot count
-detached submodule commits and reports incomplete reads. [See all fixes](CHANGELOG.md).
+**RC1+BUILD002** lets you drag from the top bar on Linux and macOS. Linux uses one set of window
+controls, and the Mac keeps its native traffic lights. Light, Dark and System now follow your saved
+preference. [See all fixes](CHANGELOG.md).
 
 1. Install [Git 2.36 or later](https://git-scm.com/downloads). The Rust packages include the app and require no .NET runtime.
-2. Choose a package below for **[1.0 RC1+BUILD001](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.1)**. Prefer a stable release? Get [0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest) or the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R).
+2. Choose a package below for **[1.0 RC1+BUILD002](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.2)**. Prefer a stable release? Get [0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest) or the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R).
 3. [Verify the checksum](docs/INSTALL.md#verify-a-download), close the old app and install or extract the package. Settings, repositories, identities and drafts carry over from 0.34.3.
 
 | Platform | Installer | Portable |
 | --- | --- | --- |
-| Windows 10 or 11, x64 | [Per-user MSI](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-win-x64.msi) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-win-x64.zip) |
-| macOS 14 or newer, Apple silicon | [DMG](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-osx-arm64.dmg) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-osx-arm64.zip) |
-| Debian 12+ or Ubuntu 24.04+, x64 | [DEB](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/simple-git-desktop_1.0.0.rc.1.build.1_amd64.deb) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-linux-x64.tar.gz) |
-| Fedora, x64 | [RPM](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/simple-git-desktop-1.0.0.rc.1.build.1-1.x86_64.rpm) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-linux-x64.tar.gz) |
-| Arch Linux, x64 | [pkg.tar.zst](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/simple-git-desktop-1.0.0rc.1.build.1-1-x86_64.pkg.tar.zst) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-linux-x64.tar.gz) |
+| Windows 10 or 11, x64 | [Per-user MSI](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-win-x64.msi) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-win-x64.zip) |
+| macOS 14 or newer, Apple silicon | [DMG](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-osx-arm64.dmg) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-osx-arm64.zip) |
+| Debian 12+ or Ubuntu 24.04+, x64 | [DEB](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/simple-git-desktop_1.0.0.rc.1.build.2_amd64.deb) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-linux-x64.tar.gz) |
+| Fedora, x64 | [RPM](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/simple-git-desktop-1.0.0.rc.1.build.2-1.x86_64.rpm) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-linux-x64.tar.gz) |
+| Arch Linux, x64 | [pkg.tar.zst](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/simple-git-desktop-1.0.0rc.1.build.2-1-x86_64.pkg.tar.zst) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-linux-x64.tar.gz) |
 
 These pre-release downloads lack trusted publisher signatures. See the [installation guide](docs/INSTALL.md)
-for Windows SmartScreen and macOS Gatekeeper instructions. [SHA256SUMS](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SHA256SUMS) ·
-[What changed in BUILD001](CHANGELOG.md) · [Original RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
+for Windows SmartScreen and macOS Gatekeeper instructions. [SHA256SUMS](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SHA256SUMS) ·
+[What changed in BUILD002](CHANGELOG.md) · [Original RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
 
 **On first launch**, choose **Add existing** for a checkout on disk, **Clone** for a remote repository
 or **Initialize** for a new project.
@@ -281,7 +287,7 @@ or **Initialize** for a new project.
 ### Build and test
 
 Use the [pinned Rust toolchain](rust-toolchain.toml), Git and the [native build prerequisites](docs/RUST.md#commands).
-The default branch contains the Rust edition. The release tag is `v1.0.0-rc.1.build.1`.
+The default branch contains the Rust edition. The release tag is `v1.0.0-rc.1.build.2`.
 
 ```sh
 git clone https://github.com/vladimirmoushkov/simple-git-desktop.git

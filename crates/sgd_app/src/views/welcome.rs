@@ -106,30 +106,39 @@ impl Render for WelcomeView {
                 command_button("initialize", repository_commands::INITIALIZE, "Initialize…", cx)
                     .focus(&self.initialize),
             ));
-        div().id("welcome").size_full().flex().items_center().justify_center().bg(palette.panel_bg).child(
-            div()
-                .w(px(420.))
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .children(notice.map(|notice| self.git_missing_panel(notice, &palette, cx)))
-                // C#: `Icon Size="32" Stroke="1.5"` with an 8 px margin under it, on top of the stack's 6 px spacing.
-                .child(div().mb(px(8.)).child(icon(WELCOME_ICON, 32., palette.accent)))
-                .child(
-                    div()
-                        .id("welcome-title")
-                        .a11y(A11y::heading("Open a repository", 1))
-                        .text_size(px(16.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("Open a repository"),
-                )
-                .child(div().text_color(palette.text_muted).child(crate::controls::a11y::text(
-                    "welcome-hint",
-                    "Add a checkout you already have, clone one, or start a new repository. Its worktrees and \
+        div()
+            .id("welcome")
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            // The welcome screen reaches the window's bottom corners, which the root rounds on Linux.
+            .when(cfg!(target_os = "linux"), |d| d.rounded_b(px(crate::workspace::WINDOW_RADIUS)))
+            .bg(palette.panel_bg)
+            .child(
+                div()
+                    .w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(notice.map(|notice| self.git_missing_panel(notice, &palette, cx)))
+                    // C#: `Icon Size="32" Stroke="1.5"` with an 8 px margin under it, on top of the stack's 6 px spacing.
+                    .child(div().mb(px(8.)).child(icon(WELCOME_ICON, 32., palette.accent)))
+                    .child(
+                        div()
+                            .id("welcome-title")
+                            .a11y(A11y::heading("Open a repository", 1))
+                            .text_size(px(16.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Open a repository"),
+                    )
+                    .child(div().text_color(palette.text_muted).child(crate::controls::a11y::text(
+                        "welcome-hint",
+                        "Add a checkout you already have, clone one, or start a new repository. Its worktrees and \
                          branches appear in the title bar.",
-                )))
-                .child(actions),
-        )
+                    )))
+                    .child(actions),
+            )
     }
 }
 

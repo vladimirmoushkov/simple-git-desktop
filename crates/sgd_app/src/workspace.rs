@@ -901,14 +901,7 @@ impl Workspace {
     /// column; or the welcome view over all of it while nothing is open.
     fn render_body(&self, tab: Tab, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         if self.shell.read(cx).show_welcome(cx) {
-            return div()
-                .flex_1()
-                .min_h(px(0.))
-                .w_full()
-                // The body reaches the window's bottom corners, which the root rounds; clip to them.
-                .when(cfg!(target_os = "linux"), |d| d.rounded_b(px(WINDOW_RADIUS)).overflow_hidden())
-                .child(self.welcome.clone())
-                .into_any_element();
+            return div().flex_1().min_h(px(0.)).w_full().child(self.welcome.clone()).into_any_element();
         }
         let controller = self.controller.read(cx);
         let has_session = controller.has_session();
@@ -935,8 +928,6 @@ impl Workspace {
             .w_full()
             .flex()
             .flex_row()
-            // The body reaches the window's bottom corners, which the root rounds; clip to them.
-            .when(cfg!(target_os = "linux"), |d| d.rounded_b(px(WINDOW_RADIUS)).overflow_hidden())
             // The splitter's drag: the seam follows the pointer wherever it goes while the button is down.
             .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<SplitterDrag>, _, cx| {
                 let x = f32::from(event.event.position.x);
@@ -954,6 +945,8 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
+                    // Its background reaches the window's bottom-left corner, which the root rounds.
+                    .when(cfg!(target_os = "linux"), |d| d.rounded_bl(px(WINDOW_RADIUS)))
                     .bg(palette.panel_bg)
                     .child(SidebarTabs { current: tab, changes_count, focus: self.tabs_focus.clone() })
                     .child(shown),
@@ -966,6 +959,8 @@ impl Workspace {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
+                    // Its background reaches the window's bottom-right corner, which the root rounds.
+                    .when(cfg!(target_os = "linux"), |d| d.rounded_br(px(WINDOW_RADIUS)))
                     .bg(palette.surface_bg)
                     .children(pane.map(|pane| div().size_full().child(pane))),
             )
@@ -976,7 +971,7 @@ impl Workspace {
 
 /// The radius of the window's own rounded corners on Linux, over its transparent window.
 #[cfg(target_os = "linux")]
-const WINDOW_RADIUS: f32 = 12.;
+pub(crate) const WINDOW_RADIUS: f32 = 12.;
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1029,7 +1024,7 @@ impl Render for Workspace {
             .flex_col()
             // The window's own rounded corners on Linux, over the transparent window the app opens with, where a
             // compositor would otherwise draw a frame — and its title bar.
-            .when(cfg!(target_os = "linux"), |d| d.rounded(px(WINDOW_RADIUS)).overflow_hidden())
+            .when(cfg!(target_os = "linux"), |d| d.rounded(px(WINDOW_RADIUS)))
             .bg(palette.panel_bg)
             .text_color(palette.text)
             .font_family(crate::assets::UI_FONT)

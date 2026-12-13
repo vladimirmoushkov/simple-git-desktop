@@ -30,11 +30,14 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: Option<&Cancel>,
         authentication: Option<&GitAuthentication>,
+        extra_environment: &[(String, String)],
     ) -> Result<()> {
-        let environment = match authentication {
+        let mut environment = match authentication {
             Some(profile) => profile.command_environment()?.unwrap_or_default(),
             None => Vec::new(),
         };
+        // The caller's own variables (a commit identity, for example) win over the profile's.
+        environment.extend(extra_environment.iter().cloned());
         let args = match authentication {
             Some(profile) => profile.command_arguments(args),
             None => args.to_vec(),

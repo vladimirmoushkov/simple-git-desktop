@@ -68,6 +68,16 @@ fn is_git_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<GitError>().is_some()
 }
 
+/// A branch name where Git parses it as a value, not as one of its own options: the commands that take a name in
+/// option position (`switch --create`, `worktree add -b`, `submodule add -b`) would read a leading `-` as a flag,
+/// and a name with a newline or a control character has no place in a ref name at all.
+pub(crate) fn ensure_branch_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with('-') || name.chars().any(|c| c.is_control()) {
+        anyhow::bail!("\"{name}\" is not a branch name.");
+    }
+    Ok(())
+}
+
 impl Git {
     /// Runs a write: Git without `GIT_OPTIONAL_LOCKS=0`, and the checks of `RunMutationAsync` (C#: `RunAsync` with
     /// `readOnly: false`).
@@ -174,14 +184,24 @@ impl Git {
         if message.trim().is_empty() {
             anyhow::bail!("A commit message is required.");
         }
-        let mut args: Vec<String> = Vec::new();
-        if let Some(identity) = default_identity.filter(|i| i.is_complete()) {
-            args.extend(["-c".to_string(), format!("user.name={}", identity.name)]);
-            args.extend(["-c".to_string(), format!("user.email={}", identity.email)]);
-        }
-        args.extend(["commit".to_string(), "--message".to_string(), message.to_string()]);
+        // The identity travels as environment variables, not as `git -c user.name=…`: a `-c` value keeps every line
+        // after a newline as a new configuration entry, so a repository whose own `user.name` holds one could inject
+        // configuration (a `core.sshCommand`, say) into this command. The environment cannot.
+        let identity_environment: Vec<(String, String)> = match default_identity.filter(|i| i.is_complete()) {
+            Some(identity) => [
+                ("GIT_AUTHOR_NAME", identity.name.as_str()),
+                ("GIT_AUTHOR_EMAIL", identity.email.as_str()),
+                ("GIT_COMMITTER_NAME", identity.name.as_str()),
+                ("GIT_COMMITTER_EMAIL", identity.email.as_str()),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+            None => Vec::new(),
+        };
+        let args: Vec<String> = ["commit".to_string(), "--message".to_string(), message.to_string()].into();
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
-            self.run_local_write(location, &require_worktree(location)?, &args, progress)
+            self.run_local_write(location, &require_worktree(location)?, &args, progress, &identity_environment)
         })
     }
 
@@ -201,7 +221,7 @@ impl Git {
         }
         args.extend(strings(&["--", branch]));
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
-            self.run_local_write(location, &require_worktree(location)?, &args, progress)
+            self.run_local_write(location, &require_worktree(location)?, &args, progress, &[])
         })
     }
 
@@ -215,17 +235,29 @@ impl Git {
         directory: &Path,
         args: &[String],
         progress: Option<&dyn Fn(Progress)>,
+        environment: &[(String, String)],
     ) -> Result<()> {
         match progress {
-            None => self.run_mutation(directory, args, false, None),
-            Some(_) => {
-                self.run_tracked_command(location, directory, args, TrackedOperation::Local, progress, None, None)
+            None => {
+                let options = RunOptions { environment: environment.to_vec(), ..Default::default() };
+                self.run_write(directory, args, &options)?.ensure_success(&[])
             }
+            Some(_) => self.run_tracked_command(
+                location,
+                directory,
+                args,
+                TrackedOperation::Local,
+                progress,
+                None,
+                None,
+                environment,
+            ),
         }
     }
 
     /// `git switch --create <name>`. C#: `CreateBranchAsync`.
     pub fn create_branch(&self, location: &RepositoryLocation, name: &str) -> Result<()> {
+        ensure_branch_name(name)?;
         self.mutate(location, &strings(&["switch", "--create", name]), true, false, None)
     }
 
@@ -245,13 +277,14 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
+        ensure_branch_name(branch)?;
         let path = text(&full_path(path));
         let args = match start_point {
             Some(start) => strings(&["worktree", "add", "-b", branch, "--", &path, start]),
             None => strings(&["worktree", "add", "--", &path, branch]),
         };
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
-            self.run_local_write(location, location.command_directory(), &args, progress)
+            self.run_local_write(location, location.command_directory(), &args, progress, &[])
         })
     }
 

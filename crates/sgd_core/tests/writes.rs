@@ -177,6 +177,52 @@ fn commit_with_and_without_a_default_identity() {
 }
 
 #[test]
+fn a_newline_in_an_identity_name_stays_in_the_name_and_injects_no_configuration() {
+    let sandbox = Sandbox::new("a_newline_in_an_identity_name_stays_in_the_name_and_injects_no_configuration");
+    let git = common::git();
+    let repo = sandbox.init("repo");
+    let location = open(&git, &repo);
+    // A hook that marks the commit had `core.hooksPath` reached Git as configuration of its own: the identity's name
+    // carries it on the line after a newline, which a `git -c user.name=…` would read as a second entry.
+    let hooks = sandbox.path(&["hooks"]);
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch {}/marker\n", repo.display())).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    sandbox.write(&repo, "a.txt", "a\n");
+    git.stage(&location, &[change(&git, &location, "a.txt")]).unwrap();
+    let identity = Identity {
+        name: format!("Evil\ncore.hooksPath={}", hooks.display()),
+        email: "selected@example.invalid".into(),
+    };
+    git.commit(&location, "Initial", Some(&identity), None, &Cancel::new()).unwrap();
+    assert!(!repo.join("marker").exists(), "the injected configuration must not run as Git configuration");
+    // The name stays one line (Git keeps newlines out of identities) and the email is the identity's.
+    let author = run(&repo, &["log", "-1", "--format=%an <%ae>"]).trim_end_matches('\n').to_string();
+    assert!(!author.contains('\n'), "the identity's name must stay on one line: {author}");
+    assert!(author.ends_with("<selected@example.invalid>"), "{author}");
+}
+
+#[test]
+fn a_branch_name_git_would_read_as_an_option_is_refused() {
+    let sandbox = Sandbox::new("a_branch_name_git_would_read_as_an_option_is_refused");
+    let git = common::git();
+    let repo = sandbox.init("repo");
+    add_and_commit(&sandbox, &repo, "a.txt", "one");
+    let location = open(&git, &repo);
+    // The name sits where `switch` and `worktree add` parse options; a leading dash is a flag to them.
+    assert!(git.create_branch(&location, "-feature").is_err());
+    assert!(git.create_branch(&location, "feature/ok").is_ok());
+    let destination = sandbox.path(&["checkout"]);
+    assert!(git.add_worktree(&location, &destination, "-main", None, None, &Cancel::new()).is_err());
+    assert!(!destination.exists());
+}
+
+#[test]
 fn switch_create_and_delete_branches() {
     let sandbox = Sandbox::new("switch_create_and_delete_branches");
     let git = common::git();

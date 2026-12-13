@@ -84,7 +84,12 @@ fn sync_menu() -> Scene {
     Scene {
         name: "sync-menu",
         fixture: Some(FixtureKind::Sync),
-        steps: vec![Step::Click("sync:menu-button"), Step::Expect("menu:sync.fetch"), Step::Shot("")],
+        steps: vec![
+            Step::Click("sync:menu-button"),
+            Step::Expect("menu:sync.fetch"),
+            Step::Shot(""),
+            Step::Keys("escape"),
+        ],
     }
 }
 
@@ -152,7 +157,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                     Step::Message("Adjust watering time for dry soil"),
                     Step::Keys("f6 space right space"),
                     Step::Expect("lines:apply"),
-                    Step::Status("notice"),
+                    Step::Status("copied-path"),
                     Step::Shot(""),
                 ],
             });
@@ -264,7 +269,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
             Scene {
                 name: "chevron",
                 fixture: Some(FixtureKind::Sync),
-                steps: vec![Step::Hover("sync:menu-button"), Step::Wait(1000), Step::Shot("tooltip")],
+                steps: vec![Step::Hover("sync:menu-button"), Step::Expect("tooltip:text"), Step::Shot("tooltip")],
             },
             Scene {
                 name: "commits",

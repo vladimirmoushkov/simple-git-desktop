@@ -16,7 +16,7 @@ impl gpui::Global for Running {}
 
 /// The states `apply` knows.
 pub const STATES: &[&str] =
-    &["busy", "busy-plain", "busy-long", "error", "error-long", "notice", "notice-two", "notice-long"];
+    &["busy", "busy-plain", "busy-long", "error", "error-long", "notice", "notice-two", "notice-long", "copied-path"];
 
 /// Puts the status row into `state`; false for an unknown name.
 pub fn apply(state: &str, operations: &Entity<OperationTracker>, cx: &mut App) -> bool {
@@ -46,6 +46,11 @@ pub fn apply(state: &str, operations: &Entity<OperationTracker>, cx: &mut App) -
             };
             operations
                 .update(cx, |tracker, cx| tracker.report_error(OperationError::from_text(&text, Some("Pushing…")), cx));
+        }
+        // The Copy relative path confirmation, without touching the system clipboard.
+        "copied-path" => {
+            operations
+                .update(cx, |tracker, cx| tracker.show_notice(Some("Copied src/Irrigation.cs".into()), Vec::new(), cx));
         }
         "notice" | "notice-two" | "notice-long" => {
             let (text, actions): (SharedString, Vec<NoticeAction>) = match state {

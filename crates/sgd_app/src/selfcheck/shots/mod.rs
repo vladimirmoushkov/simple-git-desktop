@@ -315,6 +315,14 @@ async fn run_steps(
                 let position = probe_center(handle, probe, cx).await?;
                 if !matches!(step, Step::Expect(_)) {
                     pointer(handle, position, matches!(step, Step::Click(_)), cx)?;
+                    // A hidden window has no frame pump to update the hovered hitbox.
+                    if matches!(step, Step::Hover(_)) {
+                        in_window(handle, cx, |window, cx| {
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                        })?;
+                        pointer(handle, position, false, cx)?;
+                    }
                 }
             }
             Step::NoGit => {}

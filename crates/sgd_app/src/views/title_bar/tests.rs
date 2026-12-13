@@ -748,9 +748,14 @@ fn down_on_the_sync_button_opens_the_menu_with_its_first_enabled_item_focused(cx
 fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mut TestAppContext) {
     let header = Header::new("sync_menu_click");
     let mut view = header.open(cx, &header.main);
+    mouse_to(&mut view, "sync:menu-button");
+    view.advance(Duration::from_millis(750));
+    assert!(view.bounds("tooltip:text").is_some(), "hovering the chevron shows the shortcut");
+    assert!(!card_open(&mut view), "the commits card belongs to the primary button");
     view.click("sync:menu-button");
     assert!(menu_open(&mut view));
     view.draw();
+    assert!(view.bounds("tooltip:text").is_none(), "opening the menu dismisses its tooltip");
     assert!(view.bounds("menu:sync.fetch").is_some(), "Fetch is actually painted");
     let chevron = tree(&mut view);
     let options = chevron.expect(gpui::Role::Button, "Sync options");

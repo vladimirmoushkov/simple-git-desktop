@@ -111,15 +111,15 @@ pub fn orchard() -> Fixture {
 
 public static class Irrigation
 {
-    const int MaxMinutes = 20;
+    const int Limit = 20;
     const int Target = 30;
 
-    public static int Minutes(int moisture)
+    public static int Minutes(int level)
     {
-        if (moisture >= Target)
+        if (level >= Target)
             return 0;
 
-        int deficit = Target - moisture;
+        int deficit = Target - level;
         return deficit * 2;
     }
 }
@@ -133,15 +133,15 @@ public static class Irrigation
     run(&repo, &["branch", "--set-upstream-to=origin/feature/irrigation"]);
     sandbox.write(&repo, "docs/weather.md", "# Weather station\n");
     sandbox.commit(&repo, "Read soil moisture from the weather station");
-    let staged = original.replace("MaxMinutes = 20", "MaxMinutes = 25");
+    let staged = original.replace("Limit = 20", "Limit = 25");
     sandbox.write(&repo, file, &staged);
     sandbox.write(&repo, "tests/IrrigationTests.cs", "namespace Orchard.Tests;\n");
     sandbox.write(&repo, "docs/weather.md", "# Weather station\n\nMoisture readings are percentages.\n");
     run(&repo, &["add", "-A"]);
     let edited = staged
         .replace("Target = 30", "Target = 36")
-        .replace("if (moisture >= Target)", "if (moisture < 0 || moisture >= Target)")
-        .replace("return deficit * 2;", "int minutes = deficit * 2;\n        return Math.Min(minutes, MaxMinutes);");
+        .replace("if (level >= Target)", "if (level < 0 || level >= Target)")
+        .replace("return deficit * 2;", "int minutes = deficit * 2;\n        return Math.Min(minutes, Limit);");
     sandbox.write(&repo, file, &edited);
     sandbox.write(&repo, "src/Weather.cs", "namespace Orchard;\n\nrecord Forecast(bool IsHot);\n");
     Fixture { _sandbox: sandbox, checkout: repo }

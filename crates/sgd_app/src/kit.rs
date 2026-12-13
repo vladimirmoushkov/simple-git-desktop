@@ -82,6 +82,8 @@ impl Render for TextTip {
             .text_color(palette.tooltip_text)
             .text_size(px(12.))
             .max_w(px(420.))
+            .relative()
+            .child(probe("tooltip:text"))
             .child(self.0.clone())
             .into_any_element()
     }

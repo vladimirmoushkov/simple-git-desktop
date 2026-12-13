@@ -58,13 +58,7 @@ pub fn columns_of(doc: &Document, id: u32) -> usize {
     if row.is_note() {
         return 0;
     }
-    let text = row.text();
-    if row.is_ascii() { text.len() } else { text.chars().count() }
-}
-
-/// The byte offset of character `column` of `text` (the end of the text past its last character).
-fn byte_at(text: &str, ascii: bool, column: usize) -> usize {
-    if ascii { column.min(text.len()) } else { text.char_indices().nth(column).map_or(text.len(), |(index, _)| index) }
+    row.character_count()
 }
 
 /// The selected text (one side): partial first and last lines, filler and collapsed bands skipped, lines joined with
@@ -85,9 +79,8 @@ pub fn selected_text(doc: &Document, rows: &[u32], selection: &Selection) -> Str
             continue;
         }
         let shown = row.text();
-        let ascii = row.is_ascii();
-        let from = if index == range.anchor_row { byte_at(shown, ascii, range.anchor_col) } else { 0 };
-        let to = if index == range.caret_row { byte_at(shown, ascii, range.caret_col) } else { shown.len() };
+        let from = if index == range.anchor_row { row.byte_at(range.anchor_col) } else { 0 };
+        let to = if index == range.caret_row { row.byte_at(range.caret_col) } else { shown.len() };
         if !first_line {
             text.push_str(NEWLINE);
         }

@@ -8,8 +8,8 @@ mod document;
 mod inline;
 
 pub use document::{
-    Document, FILLER, FileHeader, Layout, MAX_ESTIMATED_BYTES, MAX_SOURCE_ROWS, NO_NEWLINE_NOTE, Row, RowKind, Span,
-    Status, TAB_SIZE,
+    CHARACTER_STEP, Document, FILLER, FileHeader, Layout, MAX_ESTIMATED_BYTES, MAX_SOURCE_ROWS, NO_NEWLINE_NOTE, Row,
+    RowKind, Span, Status, TAB_SIZE,
 };
 
 #[cfg(test)]

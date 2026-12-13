@@ -15,7 +15,6 @@
 //! with whitespace ignored, or in a file Git filters or converts for comparison (`Git::line_staging_blocker`, asked
 //! on a worker when the first line of a document is picked); `action` says why.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -81,8 +80,6 @@ pub struct LineStaging {
     target_hunk: Option<usize>,
     /// A number press or context-menu invocation in this document. Hover never changes it.
     target_line: Option<u32>,
-    /// Row indexes of the collapsed-context bands of each layout (Unified, Split, Stacked), computed on first use.
-    bands: RefCell<[Option<Arc<Vec<u32>>>; 3]>,
     /// Why the shown document's file cannot be staged by line (a filter or `textconv`), once asked; the document it was
     /// asked for (its address).
     blocked: Option<(usize, Option<String>)>,
@@ -119,7 +116,6 @@ impl LineStaging {
             drag_base: None,
             target_hunk: None,
             target_line: None,
-            bands: RefCell::default(),
             blocked: None,
             check: None,
             announcement: SharedString::default(),
@@ -225,47 +221,28 @@ impl LineStaging {
         Some(self.is_picked(id))
     }
 
-    /// Row indexes of the collapsed-context bands of `layout`'s first pane.
-    pub fn bands(&self, layout: Layout) -> Arc<Vec<u32>> {
-        let slot = layout_slot(layout);
-        if let Some(bands) = &self.bands.borrow()[slot] {
-            return bands.clone();
-        }
-        let bands = Arc::new(self.document().map(|doc| band_rows(doc, layout)).unwrap_or_default());
-        self.bands.borrow_mut()[slot] = Some(bands.clone());
-        bands
-    }
-
     /// The hunk row `row` of `layout` is in (None on a band).
     pub fn hunk_of(&self, layout: Layout, row: usize) -> Option<usize> {
         let doc = self.document()?;
         if row >= doc.row_count(layout) {
             return None;
         }
-        hunk_of(&self.bands(layout), row)
+        hunk_of(doc.bands(layout), row)
     }
 
     /// The rows of hunk `hunk` in `layout`.
     pub fn hunk_rows(&self, layout: Layout, hunk: usize) -> Option<Range<usize>> {
         let doc = self.document()?;
-        hunk_rows(&self.bands(layout), doc.row_count(layout), hunk)
+        hunk_rows(doc.bands(layout), doc.row_count(layout), hunk)
     }
 
-    /// The picked lines, as Git's side wants them.
-    pub fn pick(&self) -> LinePick {
-        let Some(doc) = self.document() else { return LinePick::default() };
-        let ids = (0..doc.source_count() as u32).filter(|&id| self.is_picked(id));
-        pick_of(doc, ids)
-    }
-
-    /// Every changed line of hunk `hunk`.
-    pub fn hunk_pick(&self, hunk: usize) -> LinePick {
-        let Some(doc) = self.document() else { return LinePick::default() };
-        let Some(range) = hunk_rows(&self.bands(Layout::Unified), doc.row_count(Layout::Unified), hunk) else {
-            return LinePick::default();
-        };
-        let rows = &doc.pane_rows(Layout::Unified, 0)[range];
-        pick_of(doc, rows.iter().copied().filter(|&id| id != FILLER && doc.row(id).is_change()))
+    /// Snapshot just the source IDs and range at dispatch. The writer copies text on its worker.
+    pub(super) fn write_selection(&self, hunk: Option<usize>) -> Option<WriteSelection> {
+        match hunk {
+            Some(hunk) => self.hunk_rows(Layout::Unified, hunk).map(WriteSelection::Hunk),
+            None if self.count > 0 => Some(WriteSelection::Picked(self.picked.clone(), self.count)),
+            _ => None,
+        }
     }
 
     // ------------------------------------------------------------------ changing
@@ -513,7 +490,6 @@ impl LineStaging {
         self.drag_base = None;
         self.target_hunk = None;
         self.target_line = None;
-        self.bands = RefCell::default();
         self.check = None;
         self.action = match &self.shown {
             Some(shown) => action_for(shown),
@@ -597,10 +573,42 @@ pub fn line_id(doc: &Document, layout: Layout, pane: usize, row: usize) -> Optio
 
 /// Row indexes of the collapsed-context bands of `layout`'s first pane.
 pub fn band_rows(doc: &Document, layout: Layout) -> Vec<u32> {
-    let rows = doc.pane_rows(layout, 0);
-    (0..rows.len() as u32)
-        .filter(|&index| rows[index as usize] != FILLER && doc.row(rows[index as usize]).is_note())
-        .collect()
+    doc.bands(layout).to_vec()
+}
+
+/// An immutable selection for the worker. A direct click leaves the other picks intact.
+pub(super) enum WriteSelection {
+    One(u32),
+    Picked(Vec<u64>, usize),
+    Hunk(Range<usize>),
+}
+
+impl WriteSelection {
+    pub(super) fn collect(self, doc: &Document) -> LinePick {
+        match self {
+            Self::One(id) => pick_of(doc, std::iter::once(id)),
+            Self::Picked(words, _) => pick_of(doc, picked_ids(&words)),
+            Self::Hunk(range) => {
+                let rows = &doc.pane_rows(Layout::Unified, 0)[range];
+                pick_of(doc, rows.iter().copied().filter(|&id| id != FILLER && doc.row(id).is_change()))
+            }
+        }
+    }
+}
+
+/// Iterate only set bits, low to high, preserving source order.
+fn picked_ids(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
+    words.iter().enumerate().flat_map(|(i, &word)| {
+        let mut rest = word;
+        std::iter::from_fn(move || {
+            if rest == 0 {
+                return None;
+            }
+            let id = (i as u32) * 64 + rest.trailing_zeros();
+            rest &= rest - 1;
+            Some(id)
+        })
+    })
 }
 
 /// The hunk of row `row` (None on a band itself).
@@ -636,17 +644,17 @@ pub fn pick_of(doc: &Document, ids: impl Iterator<Item = u32>) -> LinePick {
 
 /// The picked rows of `old` that `new` has too: same side, same line number, same text.
 fn remap(old: &Document, picked: &[u64], new: &Document) -> Vec<u64> {
-    let key = |doc: &Document, id: u32| {
-        let row = doc.row(id);
-        let number = if row.kind() == RowKind::Added { row.new_line() } else { row.old_line() };
-        (row.kind() == RowKind::Added, number, row.text().to_string())
-    };
-    let keys: HashSet<(bool, u32, String)> =
-        (0..old.source_count() as u32).filter(|&id| bit(picked, id)).map(|id| key(old, id)).collect();
     let mut out = vec![0u64; new.source_count().div_ceil(64)];
-    for id in 0..new.source_count() as u32 {
-        if new.row(id).is_change() && keys.contains(&key(new, id)) {
-            set_bit(&mut out, id, true);
+    for id in picked_ids(picked) {
+        let original = old.row(id);
+        let added = original.is_added();
+        let number = |row: sgd_model::Row<'_>| if added { row.new_line() } else { row.old_line() };
+        let side = if added { new.new_side() } else { new.old_side() };
+        if let Ok(index) = side.binary_search_by_key(&number(original), |&id| number(new.row(id))) {
+            let current = new.row(side[index]);
+            if current.kind() == original.kind() && current.text() == original.text() {
+                set_bit(&mut out, side[index], true);
+            }
         }
     }
     out
@@ -678,14 +686,6 @@ fn capitalize(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
-    }
-}
-
-fn layout_slot(layout: Layout) -> usize {
-    match layout {
-        Layout::Unified => 0,
-        Layout::Split => 1,
-        Layout::Stacked => 2,
     }
 }
 

@@ -26,8 +26,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Context, Entity, SharedString, Subscription, Task, WeakEntity};
-use sgd_core::{Cancel, Change, Git, Identity, LinePick, Progress, RepositoryLocation, UndoCommitResult};
+use sgd_core::{Cancel, Change, Git, Identity, Progress, RepositoryLocation, UndoCommitResult};
 
+use super::line_staging::WriteSelection;
 use super::{
     AfterWrite, ChangeSection, ChangeSelection, ChangesEvent, ChangesWorkflow, CommitEditorDialog, FileItem,
     LineAction, LineStaging, LineStagingEvent, UndoCommitDialog, WorkspaceController, WorkspaceSession, WorkspaceView,
@@ -103,25 +104,20 @@ impl ChangesActions {
     /// `hunk`. The file stays selected (in the list it is still in), the comparison is read again and keeps its
     /// viewport, and the selection of lines is cleared.
     pub fn apply_lines(&mut self, hunk: Option<usize>, cx: &mut Context<Self>) -> Task<bool> {
-        let lines = self.lines.read(cx);
-        let pick = match hunk {
-            Some(hunk) => lines.hunk_pick(hunk),
-            None => lines.pick(),
-        };
-        self.write_lines(pick, true, cx)
+        let Some(selection) = self.lines.read(cx).write_selection(hunk) else { return Task::ready(false) };
+        self.write_lines(selection, cx)
     }
 
     /// Keyboard, checkbox, hunk and direct writes share one tracker and refresh. Recheck the
     /// active request in case a navigation started while a number was pressed or a menu was open.
-    fn write_lines(&mut self, pick: LinePick, clear_selection: bool, cx: &mut Context<Self>) -> Task<bool> {
+    fn write_lines(&mut self, selection: WriteSelection, cx: &mut Context<Self>) -> Task<bool> {
         let workspace = self.workspace.read(cx);
         let Some(session) = workspace.session().cloned() else { return Task::ready(false) };
         let comparison = self.changes.read(cx).comparison();
         let current = comparison.read(cx);
         let lines = self.lines.read(cx);
         let (Some(shown), Ok(action)) = (current.document(), lines.action()) else { return Task::ready(false) };
-        if pick.is_empty()
-            || self.operations.read(cx).is_writing()
+        if self.operations.read(cx).is_writing()
             || workspace.is_opening()
             || workspace.active_comparison(cx) != *comparison
             || !current.is_current()
@@ -133,8 +129,13 @@ impl ChangesActions {
         let request = shown.request.clone();
         let path = request.path.clone();
         let section = if action == LineAction::Stage { ChangeSection::Unstaged } else { ChangeSection::Staged };
-        let count = pick.len();
-        let noun = if count == 1 { "1 line".to_string() } else { format!("{} lines", super::group(count)) };
+        let doc = shown.document.clone();
+        let clear_selection = !matches!(selection, WriteSelection::One(_));
+        let noun = match &selection {
+            WriteSelection::One(_) | WriteSelection::Picked(_, 1) => "1 line".to_string(),
+            WriteSelection::Picked(_, count) => format!("{} lines", super::group(*count)),
+            WriteSelection::Hunk(_) => "hunk".to_string(),
+        };
         let verb = if action == LineAction::Stage { "Staging" } else { "Unstaging" };
         let text = format!("{verb} {noun} of {}…", name(&path));
         // The same file stays selected: in the list it was in while it still has changes there, else in the other.
@@ -148,7 +149,7 @@ impl ChangesActions {
         let write = self.write(
             &session,
             text,
-            move |git, location| git.apply_lines(&location, &request, &pick),
+            move |git, location| git.apply_lines(&location, &request, &selection.collect(&doc)),
             Some(select),
             cx,
         );
@@ -550,7 +551,10 @@ impl ChangesActions {
                     run.update(cx, |actions, cx| {
                         let lines = actions.lines.read(cx);
                         let task = match scope {
-                            LineScope::Single => actions.write_lines(lines.target_pick(), false, cx),
+                            LineScope::Single => {
+                                let Some(id) = lines.target_line() else { return };
+                                actions.write_lines(WriteSelection::One(id), cx)
+                            }
                             LineScope::Selected => actions.apply_lines(None, cx),
                             LineScope::Hunk => {
                                 let Some(hunk) = lines.target_hunk() else { return };

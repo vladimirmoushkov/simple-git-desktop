@@ -197,6 +197,55 @@ impl<'a> Row<'a> {
         self.doc.columns[self.id]
     }
 
+    /// The painter counts Unicode scalars, which differ from byte offsets and wide glyph columns.
+    pub fn character_count(&self) -> usize {
+        let text = self.text();
+        if self.is_ascii() {
+            return text.len();
+        }
+        self.offsets().map_or_else(|| text.chars().count(), |index| index.count as usize)
+    }
+
+    fn offsets(&self) -> Option<&'a CharacterOffsets> {
+        if self.doc.text_len[self.id] as usize <= CHARACTER_STEP {
+            return None;
+        }
+        let rows = &self.doc.long_lines;
+        rows.binary_search_by_key(&self.id(), |entry| entry.id).ok().map(|pos| &rows[pos])
+    }
+
+    /// Byte offset of a character, clamped to the end. At most one partial chunk is scanned.
+    pub fn byte_at(&self, character: usize) -> usize {
+        let text = self.text();
+        if self.is_ascii() || character == 0 {
+            return character.min(text.len());
+        }
+        let (start, remaining) = if let Some(index) = self.offsets() {
+            if character >= index.count as usize {
+                return text.len();
+            }
+            (index.bytes[character / CHARACTER_STEP] as usize, character % CHARACTER_STEP)
+        } else {
+            (0, character)
+        };
+        if remaining == 0 {
+            return start;
+        }
+        text[start..].char_indices().nth(remaining).map_or(text.len(), |(offset, _)| start + offset)
+    }
+
+    /// Character offset of a byte boundary in a highlighted span.
+    pub fn character_at(&self, byte: usize) -> usize {
+        let text = self.text();
+        let byte = text.floor_char_boundary(byte.min(text.len()));
+        if self.is_ascii() || byte == 0 {
+            return byte;
+        }
+        let Some(index) = self.offsets() else { return text[..byte].chars().count() };
+        let chunk = index.bytes.partition_point(|&offset| offset as usize <= byte) - 1;
+        chunk * CHARACTER_STEP + text[index.bytes[chunk] as usize..byte].chars().count()
+    }
+
     /// The changed words of a replaced line.
     pub fn spans(&self) -> &'a [Span] {
         let start = self.doc.span_start[self.id] as usize;
@@ -211,6 +260,16 @@ impl<'a> Row<'a> {
             index => Some(self.doc.notes[index as usize - 1].as_str()),
         }
     }
+}
+
+/// One checkpoint per shaping chunk, allocated only for long non-ASCII lines.
+pub const CHARACTER_STEP: usize = 256;
+
+#[derive(Debug)]
+pub(crate) struct CharacterOffsets {
+    id: u32,
+    count: u32,
+    bytes: Box<[u32]>,
 }
 
 /// A comparison: rows of both Split panes, the Unified list, change blocks and counts. Immutable once built.
@@ -242,6 +301,9 @@ pub struct Document {
     pub(crate) span_len: Vec<u32>,
     pub(crate) note: Vec<u8>,
     pub(crate) columns: Vec<u32>,
+    pub(crate) long_lines: Vec<CharacterOffsets>,
+    pub(crate) split_bands: Vec<u32>,
+    pub(crate) unified_bands: Vec<u32>,
     pub(crate) spans: Vec<Span>,
     pub(crate) notes: Vec<String>,
 
@@ -264,6 +326,30 @@ impl Document {
 
     pub fn status(&self) -> Status {
         self.status.unwrap_or(Status::Complete)
+    }
+
+    /// Collapsed-context rows are recorded during the worker build, before the first hover.
+    pub fn bands(&self, layout: Layout) -> &[u32] {
+        if layout == Layout::Unified { &self.unified_bands } else { &self.split_bands }
+    }
+
+    pub(crate) fn index_line(&mut self, id: u32, text: &str) -> u32 {
+        if text.len() <= CHARACTER_STEP {
+            return display_columns(text);
+        }
+        let mut bytes = Vec::new();
+        let mut count = 0u32;
+        let mut columns = 0;
+        for (byte, ch) in text.char_indices() {
+            if (count as usize).is_multiple_of(CHARACTER_STEP) {
+                bytes.push(byte as u32);
+            }
+            count += 1;
+            columns += character_width(ch);
+        }
+        self.estimated_bytes += (std::mem::size_of::<CharacterOffsets>() + bytes.len() * 4) as u64;
+        self.long_lines.push(CharacterOffsets { id, count, bytes: bytes.into_boxed_slice() });
+        columns
     }
 
     /// The source row `id` (never `FILLER`).
@@ -414,19 +500,19 @@ impl Document {
 /// Monospace columns: wide CJK, Hangul and fullwidth forms take two; astral characters count as wide (C#:
 /// `DiffRow.DisplayColumns`, which counts a surrogate pair as 2); combining marks and format characters take none.
 pub fn display_columns(text: &str) -> u32 {
-    let mut columns = 0;
-    for c in text.chars() {
-        let code = c as u32;
-        if code > 0xFFFF {
-            columns += 2;
-        } else if crate::inline::is_zero_width(c) {
-        } else if is_wide(c) {
-            columns += 2;
-        } else {
-            columns += 1;
-        }
+    text.chars().map(character_width).sum()
+}
+
+fn character_width(c: char) -> u32 {
+    if c as u32 > 0xFFFF {
+        2
+    } else if crate::inline::is_zero_width(c) {
+        0
+    } else if is_wide(c) {
+        2
+    } else {
+        1
     }
-    columns
 }
 
 pub(crate) fn is_wide(c: char) -> bool {

@@ -901,7 +901,14 @@ impl Workspace {
     /// column; or the welcome view over all of it while nothing is open.
     fn render_body(&self, tab: Tab, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         if self.shell.read(cx).show_welcome(cx) {
-            return div().flex_1().min_h(px(0.)).w_full().child(self.welcome.clone()).into_any_element();
+            return div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                // The body reaches the window's bottom corners, which the root rounds; clip to them.
+                .when(cfg!(target_os = "linux"), |d| d.rounded_b(px(WINDOW_RADIUS)).overflow_hidden())
+                .child(self.welcome.clone())
+                .into_any_element();
         }
         let controller = self.controller.read(cx);
         let has_session = controller.has_session();
@@ -928,6 +935,8 @@ impl Workspace {
             .w_full()
             .flex()
             .flex_row()
+            // The body reaches the window's bottom corners, which the root rounds; clip to them.
+            .when(cfg!(target_os = "linux"), |d| d.rounded_b(px(WINDOW_RADIUS)).overflow_hidden())
             // The splitter's drag: the seam follows the pointer wherever it goes while the button is down.
             .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<SplitterDrag>, _, cx| {
                 let x = f32::from(event.event.position.x);

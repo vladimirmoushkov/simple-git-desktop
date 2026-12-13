@@ -123,15 +123,19 @@ pub(super) fn menu_entries(lines: Option<&Entity<LineStaging>>, cx: &App) -> Vec
     let Some(staging) = lines.map(|lines| lines.read(cx)).filter(|staging| staging.shown().is_some()) else {
         return Vec::new();
     };
-    let (apply, hunk) = if staging.side() == LineAction::Unstage {
-        (changes_commands::UNSTAGE_LINES, changes_commands::UNSTAGE_HUNK)
+    let (single, apply, hunk) = if staging.side() == LineAction::Unstage {
+        (changes_commands::UNSTAGE_LINE, changes_commands::UNSTAGE_LINES, changes_commands::UNSTAGE_HUNK)
     } else {
-        (changes_commands::STAGE_LINES, changes_commands::STAGE_HUNK)
+        (changes_commands::STAGE_LINE, changes_commands::STAGE_LINES, changes_commands::STAGE_HUNK)
     };
-    vec![
-        MenuChoice::Separator,
+    let mut entries = vec![MenuChoice::Separator];
+    if staging.target_line().is_some() {
+        entries.push(MenuChoice::Command(single));
+    }
+    entries.extend([
         MenuChoice::Command(apply),
         MenuChoice::Command(hunk),
         MenuChoice::Command(changes_commands::CLEAR_LINES),
-    ]
+    ]);
+    entries
 }

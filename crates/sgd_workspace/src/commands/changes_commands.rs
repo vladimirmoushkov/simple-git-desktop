@@ -19,6 +19,9 @@ pub const COMMIT: &str = "changes.commit";
 pub const EXPAND_EDITOR: &str = "changes.expandEditor";
 pub const CHOOSE_IDENTITY: &str = "changes.chooseIdentity";
 pub const UNDO_LAST_COMMIT: &str = "changes.undoLastCommit";
+/// A single changed line under a number click or context menu.
+pub const STAGE_LINE: &str = "changes.stageLine";
+pub const UNSTAGE_LINE: &str = "changes.unstageLine";
 /// The lines picked in the comparison of an unstaged file (Enter in the comparison).
 pub const STAGE_LINES: &str = "changes.stageLines";
 /// The lines picked in the comparison of a staged file (Enter in the comparison).
@@ -84,6 +87,18 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
         .register(CommandSpec::new(UNDO_LAST_COMMIT, "Undo the latest local commit").icon("IconUndo").flags(write))?;
     // Line staging: Space, Enter and Esc in the comparison are its keys (reserved for lists and dialogs elsewhere, so
     // the comparison handles them itself and the descriptions name them).
+    registry.register(
+        CommandSpec::new(STAGE_LINE, "Stage line")
+            .description("Stage just this line and leave other selected lines for later")
+            .icon("IconPlus")
+            .flags(write),
+    )?;
+    registry.register(
+        CommandSpec::new(UNSTAGE_LINE, "Unstage line")
+            .description("Unstage just this line and leave other selected lines for later")
+            .icon("IconMinus")
+            .flags(write),
+    )?;
     registry.register(
         CommandSpec::new(STAGE_LINES, "Stage selected lines")
             .description("Stage the lines selected in the comparison (Enter)")

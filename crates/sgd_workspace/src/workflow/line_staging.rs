@@ -56,6 +56,8 @@ pub struct LineStaging {
     drag_base: Option<(Vec<u64>, usize)>,
     /// The hunk "Stage hunk" acts on: under the pointer, at the keyboard's line or where the menu was opened.
     target_hunk: Option<usize>,
+    /// A number press or context-menu invocation in this document. Hover never changes it.
+    target_line: Option<u32>,
     /// Row indexes of the collapsed-context bands of each layout (Unified, Split, Stacked), computed on first use.
     bands: RefCell<[Option<Arc<Vec<u32>>>; 3]>,
     /// Why the shown document's file cannot be staged by line (a filter or `textconv`), once asked; the document it was
@@ -90,6 +92,7 @@ impl LineStaging {
             revision: 0,
             drag_base: None,
             target_hunk: None,
+            target_line: None,
             bands: RefCell::default(),
             blocked: None,
             check: None,
@@ -147,6 +150,28 @@ impl LineStaging {
 
     pub fn target_hunk(&self) -> Option<usize> {
         self.target_hunk
+    }
+
+    /// The one line that a number click or the menu's Stage line / Unstage line acts on.
+    pub fn target_line(&self) -> Option<u32> {
+        self.target_line
+    }
+
+    pub fn set_target_line(&mut self, id: Option<u32>, cx: &mut Context<Self>) {
+        let target = id.filter(|&id| {
+            self.enabled()
+                && self.document().is_some_and(|doc| (id as usize) < doc.source_count() && doc.row(id).is_change())
+        });
+        if target != self.target_line {
+            self.target_line = target;
+            cx.notify();
+        }
+    }
+
+    /// The explicit target goes to Git on its own. Leave the checkbox selection for a later write.
+    pub fn target_pick(&self) -> LinePick {
+        let Some(doc) = self.document() else { return LinePick::default() };
+        pick_of(doc, self.target_line.into_iter())
     }
 
     pub fn announcement(&self) -> &SharedString {
@@ -386,6 +411,7 @@ impl LineStaging {
         self.revision += 1;
         self.drag_base = None;
         self.target_hunk = None;
+        self.target_line = None;
         self.bands = RefCell::default();
         self.check = None;
         self.action = match &self.shown {

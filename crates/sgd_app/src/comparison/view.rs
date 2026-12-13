@@ -9,10 +9,11 @@
 //! The element structure (a custom `Element` that paints into the window and registers mouse listeners during
 //! paint) follows Zed's `crates/editor/src/element.rs` at 1ca4abb (GPL-3.0-or-later).
 //!
-//! Line staging (new; the Changes comparison only, `set_line_staging`): a press in the gutter of a changed row picks or
-//! unpicks that pane's line. A drag and Shift+click extend a range in the starting gutter. Space picks the keyboard's
-//! line (a ring in its gutter). Up and Down move between changed rows, Left and Right between the two sides of a
-//! replacement. Enter stages the picked lines, Esc clears them. The hunk under the pointer or the keyboard's
+//! Line staging (new; the Changes comparison only, `set_line_staging`): clicking a changed line number stages or
+//! unstages that one line. The box and marker toggle a pick. A drag and Shift+click extend a range in the starting
+//! gutter. Space picks the keyboard's line (a ring in its gutter). Up and Down move between changed rows,
+//! Left and Right between the two sides of a replacement. Enter stages the picked lines, Esc clears them.
+//! The hunk under the pointer or the keyboard's
 //! line shows a hunk action beside the scrollbar. The painter reads its own copy of the selection bits.
 
 use std::cell::Cell;
@@ -90,6 +91,11 @@ enum Drag {
     },
     /// A drag that extends the text selection.
     Select,
+    /// Only a release on this same number writes. Movement turns this into a range selection.
+    Number {
+        start: GutterLine,
+        origin: (f32, f32),
+    },
     /// A drag along the gutter that sets the rows from `start` to the pointer to `state` (picked or not).
     Lines {
         start: GutterLine,
@@ -208,6 +214,8 @@ pub struct DiffView {
     line_anchor: Option<GutterLine>,
     /// The changed row whose gutter the pointer is over (drawn with the hover tint).
     hover_line: Option<GutterLine>,
+    /// The number writes one line. The box and marker toggle the selection.
+    hover_number: bool,
     /// The row under the pointer, any column (its hunk shows the hunk action).
     hover_row: Option<usize>,
     /// Where the hunk action was drawn (window coordinates): a press there is the button's, not the diff's.
@@ -260,6 +268,7 @@ impl DiffView {
             line_cursor_keyed: false,
             line_anchor: None,
             hover_line: None,
+            hover_number: false,
             hover_row: None,
             hunk_button: Rc::default(),
             _lines_observer: None,
@@ -310,8 +319,9 @@ impl DiffView {
         self.line_cursor = None;
         self.line_anchor = None;
         self.hover_line = None;
+        self.hover_number = false;
         self.hover_row = None;
-        if matches!(self.drag, Drag::Lines { .. }) {
+        if matches!(self.drag, Drag::Lines { .. } | Drag::Number { .. }) {
             self.drag = Drag::None;
         }
     }
@@ -770,6 +780,12 @@ impl DiffView {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let page = (self.pane_height(self.content().1) - LINE_HEIGHT).max(LINE_HEIGHT);
         let modifiers = event.keystroke.modifiers;
+        if event.keystroke.key == "escape" && matches!(self.drag, Drag::Number { .. }) {
+            self.drag = Drag::None;
+            self.target_line(None, cx);
+            cx.stop_propagation();
+            return;
+        }
         let ctrl = modifiers.control || modifiers.platform;
         // Primary+C and Primary+A, exactly: Primary+Shift+C is the cherry-pick command's.
         let primary_only = if cfg!(target_os = "macos") { modifiers.platform } else { modifiers.control }
@@ -949,17 +965,63 @@ impl DiffView {
     }
 
     /// The changed line under this pane's own selection box, number or marker.
-    fn gutter_line(&self, x: f32, y: f32) -> Option<GutterLine> {
+    fn gutter_line(&self, x: f32, y: f32) -> Option<(PaneRect, GutterLine)> {
         if !self.staging_on() {
             return None;
         }
         let (rect, line) = self.row_at(x, y)?;
-        self.changed_gutter_line(x, rect, line)
+        self.changed_gutter_line(x, rect, line).map(|line| (rect, line))
     }
 
     fn changed_gutter_line(&self, x: f32, rect: PaneRect, line: GutterLine) -> Option<GutterLine> {
-        let gutter = self.gutter_width(self.doc.as_ref()?);
-        (x < rect.x + gutter && self.source_line(line).is_some()).then_some(line)
+        let doc = self.doc.as_ref()?;
+        if x >= rect.x + self.gutter_width(doc) {
+            return None;
+        }
+        let source = doc.row(self.source_line(line)?);
+        if self.layout == Layout::Unified {
+            // A Unified addition has no old number, a removal no new number.
+            let numbers = x - rect.x - PICK_WIDTH;
+            let width = self.number_width(doc);
+            if (0.0..2.0 * width).contains(&numbers) && (numbers >= width) != source.is_added() {
+                return None;
+            }
+        }
+        Some(line)
+    }
+
+    /// Only the populated number column is a direct action. In Unified, the other column is blank.
+    fn number_left(&self, rect: PaneRect, line: GutterLine) -> Option<f32> {
+        let doc = self.doc.as_ref()?;
+        let source = doc.row(self.source_line(line)?);
+        let second = self.layout == Layout::Unified && source.is_added();
+        Some(rect.x + PICK_WIDTH + if second { self.number_width(doc) } else { 0.0 })
+    }
+
+    fn on_number(&self, x: f32, rect: PaneRect, line: GutterLine) -> bool {
+        let Some(doc) = self.doc.as_ref() else { return false };
+        self.number_left(rect, line).is_some_and(|left| x >= left && x < left + self.number_width(doc))
+    }
+
+    /// Keep the source id fixed while the user moves through the menu. LineStaging clears
+    /// the target when the document changes and the command checks that it is still current.
+    fn target_line(&self, line: Option<GutterLine>, cx: &mut Context<Self>) {
+        let Some(lines) = &self.staging else { return };
+        let id = line
+            .and_then(|line| self.source_line(line))
+            .filter(|_| self.staging_on() && self.doc.as_ref().is_some_and(|doc| lines.read(cx).is_for(doc)));
+        lines.update(cx, |lines, cx| lines.set_target_line(id, cx));
+    }
+
+    pub(super) fn target_keyboard_line(&self, cx: &mut Context<Self>) {
+        self.target_line(self.line_cursor, cx);
+    }
+
+    fn single_command(&self) -> &'static str {
+        match self.marks.action {
+            Some(LineAction::Unstage) => changes_commands::UNSTAGE_LINE,
+            _ => changes_commands::STAGE_LINE,
+        }
     }
 
     fn press_line(&mut self, line: GutterLine, shift: bool, cx: &mut Context<Self>) {
@@ -1010,48 +1072,64 @@ impl DiffView {
         cx.notify();
     }
 
-    /// Only while a screen reader is connected: expose the visible check marks without creating
+    /// Only while a screen reader is connected: expose the visible checkboxes and numbers without creating
     /// controls for the rest of the document. Their pointer handling stays with the drawn diff.
     fn accessible_lines(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let mut nodes = Vec::new();
         let Some(doc) = &self.doc else { return nodes };
         let first = (self.offset_y / LINE_HEIGHT).floor() as usize;
         let (doc_id, layout) = (self.doc_id, self.layout);
-        let width = self.gutter_width(doc);
+        let width = self.number_width(doc);
+        let command_id = self.single_command();
+        let blocked = command::registry(cx).and_then(|registry| registry.read(cx).blocked_reason(command_id, cx));
+        let action = command::command(command_id, cx);
         for (pane, rect) in self.pane_rects().into_iter().enumerate() {
             let end = ((self.offset_y + rect.h) / LINE_HEIGHT).ceil() as usize;
             for row in first..end.min(self.row_count()) {
                 let Some(id) = line_id(doc, layout, pane, row) else { continue };
                 let source = doc.row(id);
-                let name = if source.is_added() {
-                    format!("Added line {}", source.new_line())
-                } else {
-                    format!("Removed line {}", source.old_line())
-                };
-                let spec = A11y::check_box(name, self.marks.is_picked(id)).help("Space toggles this line");
+                let (kind, number) =
+                    if source.is_added() { ("Added", source.new_line()) } else { ("Removed", source.old_line()) };
+                let name = format!("{kind} line {number}");
+                let line = GutterLine { pane, row };
+                let Some(left) = self.number_left(rect, line) else { continue };
+                let picker = A11y::check_box(name, self.marks.is_picked(id)).help("Space toggles this line");
+                let single = A11y::button(format!("{} {number}, {}", action.label, kind.to_lowercase()))
+                    .help(blocked.clone().map(SharedString::from).unwrap_or_else(|| action.description.clone()))
+                    .disabled(blocked.is_some());
                 let top = row as f32 * LINE_HEIGHT - self.offset_y;
-                let view = cx.weak_entity();
-                nodes.push(
-                    div()
-                        .id(("diff-pick", id as usize))
-                        .a11y(spec)
-                        .absolute()
-                        .left(px(rect.x))
-                        .top(px(rect.y + top.max(0.0)))
-                        .w(px(width))
-                        .h(px((top + LINE_HEIGHT).min(rect.h) - top.max(0.0)))
-                        .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                            view.update(cx, |view, cx| {
-                                if view.doc_id == doc_id && view.layout == layout && view.staging_on() {
+                for (key, spec, x, w, direct) in
+                    [("diff-pick", picker, rect.x, PICK_WIDTH, false), ("diff-apply", single, left, width, true)]
+                {
+                    let view = cx.weak_entity();
+                    nodes.push(
+                        div()
+                            .id((key, id as usize))
+                            .a11y(spec)
+                            .absolute()
+                            .left(px(x))
+                            .top(px(rect.y + top.max(0.0)))
+                            .w(px(w))
+                            .h(px((top + LINE_HEIGHT).min(rect.h) - top.max(0.0)))
+                            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                                view.update(cx, |view, cx| {
+                                    if view.doc_id != doc_id || view.layout != layout || !view.staging_on() {
+                                        return;
+                                    }
                                     window.focus(&view.focus, cx);
-                                    view.line_cursor = Some(GutterLine { pane, row });
-                                    view.line_key("space", window, cx);
-                                }
+                                    if direct {
+                                        view.target_line(Some(line), cx);
+                                        command::execute(command_id, window, cx);
+                                    } else {
+                                        view.line_cursor = Some(line);
+                                        view.line_key("space", window, cx);
+                                    }
+                                })
+                                .ok();
                             })
-                            .ok();
-                        })
-                        .into_any_element(),
-                );
+                            .into_any_element(),
+                    );
+                }
             }
         }
         nodes
@@ -1074,7 +1152,8 @@ impl DiffView {
         let hit = inside.then(|| self.row_at(x.min(width - 1.0), y)).flatten();
         let row = hit.map(|(_, line)| line.row).filter(|&row| row < self.row_count());
         let line = hit.and_then(|(rect, line)| self.changed_gutter_line(x, rect, line));
-        if row == self.hover_row && line == self.hover_line {
+        let number = hit.is_some_and(|(rect, hit)| line.is_some() && self.on_number(x, rect, hit));
+        if row == self.hover_row && line == self.hover_line && number == self.hover_number {
             return;
         }
         // Redraw only for what shows: the gutter's hover tint, and the hunk action (its hunk, or none).
@@ -1082,7 +1161,10 @@ impl DiffView {
             let lines = view.staging.as_ref()?.read(cx);
             row.map(|row| lines.hunk_of(view.layout, row))
         };
-        let visible_change = line != self.hover_line || hunk_of(self, row) != hunk_of(self, self.hover_row);
+        let visible_change = line != self.hover_line
+            || number != self.hover_number
+            || hunk_of(self, row) != hunk_of(self, self.hover_row);
+        self.hover_number = number;
         self.hover_row = row;
         self.hover_line = line;
         if let Some(row) = row {
@@ -1194,7 +1276,7 @@ impl DiffView {
     fn mouse_down(
         &mut self,
         position: (f32, f32),
-        shift: bool,
+        modifiers: gpui::Modifiers,
         clicks: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1204,6 +1286,7 @@ impl DiffView {
             return;
         }
         let (px_, py) = position;
+        let shift = modifiers.shift;
         let v = self.vertical_track();
         if px_ >= v.x && px_ <= v.x + v.w && py >= v.y && py <= v.y + v.h {
             let (thumb_top, thumb_h) = self.vertical_thumb(&v);
@@ -1235,8 +1318,17 @@ impl DiffView {
                 return;
             }
         }
-        if let Some(line) = self.gutter_line(px_, py) {
-            self.press_line(line, shift, cx);
+        if let Some((rect, line)) = self.gutter_line(px_, py) {
+            if !shift && self.on_number(px_, rect, line) {
+                if clicks == 1 && !modifiers.modified() {
+                    self.target_line(Some(line), cx);
+                    if command::command(self.single_command(), cx).enabled {
+                        self.drag = Drag::Number { start: line, origin: position };
+                    }
+                }
+            } else {
+                self.press_line(line, shift, cx);
+            }
             return;
         }
         // A press in the text leaves the keyboard's line (the picked lines stay).
@@ -1269,6 +1361,8 @@ impl DiffView {
             let local = position - bounds.origin;
             self.row_at(f32::from(local.x), f32::from(local.y)).map(|(_, line)| line)
         });
+        self.drag = Drag::None;
+        self.target_line(hit, cx);
         self.point_at(hit.map(|line| line.row), cx);
         if let Some(handler) = &self.on_context_menu {
             window.prevent_default();
@@ -1295,6 +1389,16 @@ impl DiffView {
             }
             Drag::Select if left_down => {
                 self.drag_select(x, y, cx);
+                return;
+            }
+            Drag::Number { start, origin } if left_down => {
+                if !Self::near_press(position, origin) && self.staging_on() {
+                    self.target_line(None, cx);
+                    self.press_line(start, false, cx);
+                    if let Drag::Lines { state, .. } = self.drag {
+                        self.drag_lines(y, start, state, cx);
+                    }
+                }
                 return;
             }
             Drag::Lines { start, state } if left_down => {
@@ -1347,7 +1451,32 @@ impl DiffView {
         }
     }
 
-    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+    fn near_press((x, y): (f32, f32), origin: (f32, f32)) -> bool {
+        (x - origin.0).abs() < 4.0 && (y - origin.1).abs() < 4.0
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Drag::Number { start, origin } = self.drag
+            && event.button == MouseButton::Left
+            && !event.modifiers.modified()
+            && !crate::dialogs::modal_open(cx)
+            && !crate::kit::popup_open(cx)
+            && let Some(bounds) = self.window_bounds
+        {
+            let local = event.position - bounds.origin;
+            let position = (f32::from(local.x), f32::from(local.y));
+            if Self::near_press(position, origin)
+                && let Some((rect, line)) = self.gutter_line(position.0, position.1)
+                && line == start
+                && self.on_number(position.0, rect, line)
+                && self.staging.as_ref().is_some_and(|lines| lines.read(cx).target_line() == self.source_line(line))
+            {
+                command::execute(self.single_command(), window, cx);
+            }
+        }
+        if matches!(self.drag, Drag::Number { .. }) {
+            self.target_line(None, cx);
+        }
         if matches!(self.drag, Drag::Lines { .. }) {
             self.end_line_drag(cx);
         }
@@ -2137,7 +2266,7 @@ impl DiffView {
                 view.update(cx, |view, cx| {
                     view.mouse_down(
                         (f32::from(local.x), f32::from(local.y)),
-                        event.modifiers.shift,
+                        event.modifiers,
                         event.click_count,
                         window,
                         cx,
@@ -2158,11 +2287,11 @@ impl DiffView {
                 view.update(cx, |view, cx| view.mouse_move((f32::from(local.x), f32::from(local.y)), left_down, cx));
             }
         });
-        window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
-            view.update(cx, |view, cx| view.mouse_up(cx));
+            view.update(cx, |view, cx| view.mouse_up(event, window, cx));
         });
     }
 }
@@ -2194,6 +2323,14 @@ impl DiffView {
         let y = rect.y + row as f32 * LINE_HEIGHT - self.offset_y + LINE_HEIGHT / 2.0;
         assert!(y >= 0.0 && y < rect.y + rect.h, "row {row} is not on screen");
         point(bounds.origin.x + px(rect.x + 6.0), bounds.origin.y + px(y))
+    }
+
+    /// The populated number column, excluding the checkbox and +/- marker.
+    pub(super) fn number_point(&self, pane: usize, row: usize) -> Point<Pixels> {
+        let rect = self.pane_rects()[pane];
+        let left = self.number_left(rect, GutterLine { pane, row }).expect("a changed line");
+        let x = left + self.number_width(self.doc.as_ref().unwrap()) - 8.0 - self.cw / 2.0;
+        point(self.window_bounds.unwrap().origin.x + px(x), self.gutter_point(pane, row).y)
     }
 
     /// The gutter currently highlighted under the pointer.
@@ -2242,7 +2379,7 @@ impl Render for DiffView {
         // Expose the range without building a copy of the selected text on every frame. Row
         // positions include folded context and alignment fillers, so these are display rows.
         let mut comparison = A11y::group("Comparison").help(if self.staging_on() {
-            "Space selects one changed line. Left and Right switch sides. Enter applies the selection. Esc clears it."
+            "Space selects a line. Left and Right switch sides. Enter applies the selection. Shift+F10 offers the current line."
         } else {
             "Select text to copy."
         });
@@ -2271,6 +2408,12 @@ impl Render for DiffView {
             .id("diff")
             .a11y(comparison)
             .when(self.staging_on() && self.hover_line.is_some(), |d| {
+                if self.hover_number {
+                    let id = self.single_command();
+                    let reason = command::registry(cx).and_then(|registry| registry.read(cx).blocked_reason(id, cx));
+                    let text = reason.map(SharedString::from).unwrap_or_else(|| command::command(id, cx).description);
+                    return d.tooltip(crate::kit::tip(text));
+                }
                 let text = match self.hover_line.and_then(|line| self.source_line(line)) {
                     Some(id) if self.marks.is_picked(id) => "Deselect this line",
                     _ if self.marks.action == Some(LineAction::Unstage) => {

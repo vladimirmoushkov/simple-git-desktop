@@ -99,7 +99,7 @@ fn picked_lines_are_staged_through_the_tracker_and_the_file_stays_selected(cx: &
     // Nothing picked: Stage selected lines is there, disabled, and says what to do; the Unstage commands are hidden.
     let (enabled, visible, tooltip) = command(&app, cx, changes_commands::STAGE_LINES);
     assert!(!enabled && visible);
-    assert_eq!(tooltip, "Select lines first: click their line numbers in the comparison");
+    assert_eq!(tooltip, "Select lines first using the checkboxes beside their numbers");
     assert!(!command(&app, cx, changes_commands::UNSTAGE_LINES).1);
     assert!(!command(&app, cx, changes_commands::CLEAR_LINES).0);
 
@@ -163,6 +163,28 @@ fn picked_lines_of_a_staged_file_are_unstaged(cx: &mut TestAppContext) {
     assert_eq!(index_text(&repo, "f.txt"), FIVE);
     assert_eq!(selection(&app, cx), (ChangeSection::Unstaged, Some("f.txt".to_string())));
     assert!(app.staged_paths(cx).is_empty());
+}
+
+#[gpui::test]
+fn a_direct_line_target_expires_when_the_file_changes(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_direct_target");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE), ("g.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", FIVE_CHANGED);
+    sandbox.write(&repo, "g.txt", FIVE_CHANGED);
+    let app = Harness::open(cx, &repo);
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    let lines = lines(&app, cx);
+    let row = row_with(&doc, Layout::Split, 1, "TWO");
+    let id = doc.pane_rows(Layout::Split, 1)[row];
+    assert!(!command(&app, cx, changes_commands::STAGE_LINE).0);
+    lines.update(cx, |lines, cx| lines.set_target_line(Some(id), cx));
+    assert!(command(&app, cx, changes_commands::STAGE_LINE).0);
+    assert_eq!(lines.read_with(cx, |lines, _| lines.target_pick().len()), 1);
+    let other = app.unstaged(cx, "g.txt");
+    app.changes.update(cx, |changes, cx| changes.select(Some(&other), cx));
+    wait_shown(&app, cx, "g.txt", DiffKind::Worktree);
+    assert!(!command(&app, cx, changes_commands::STAGE_LINE).0);
+    assert!(lines.read_with(cx, |lines, _| lines.target_pick().is_empty()));
 }
 
 #[gpui::test]

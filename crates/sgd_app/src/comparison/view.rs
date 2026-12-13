@@ -53,7 +53,7 @@ const RULER_WIDTH: f32 = 4.0;
 const RULER_OPACITY: f32 = 0.5;
 const CODE_SIZE: f32 = 12.5;
 /// Characters per shaped chunk.
-const CHUNK: usize = 256;
+const CHUNK: usize = sgd_model::CHARACTER_STEP;
 const MAX_CACHED_LINES: usize = 4000;
 
 /// Events of the drawn diff, for the pane around it.
@@ -1962,7 +1962,7 @@ impl DiffView {
         top: f32,
         origin: Point<Pixels>,
     ) {
-        let columns = if row.is_ascii() { row.text().len() } else { row.text().chars().count() };
+        let columns = row.character_count();
         let from = if index == range.anchor_row { range.anchor_col.min(columns) } else { 0 };
         let to = if index == range.caret_row { range.caret_col.min(columns) } else { columns };
         let left = x + from as f32 * self.cw;
@@ -2079,8 +2079,7 @@ impl DiffView {
     ) {
         let text = row.text();
         let cw = self.cw;
-        let ascii = row.is_ascii();
-        let char_index = |byte: usize| if ascii { byte } else { text[..byte.min(text.len())].chars().count() };
+        let char_index = |byte: usize| row.character_at(byte);
         let rel_rect =
             |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
         if let Some(inline) = inline {
@@ -2094,7 +2093,7 @@ impl DiffView {
                 }
             }
         }
-        let char_len = if ascii { text.len() } else { text.chars().count() };
+        let char_len = row.character_count();
         if !text.is_empty() {
             let first_char = (((clip_left - x) / cw).floor().max(0.0)) as usize;
             let last_char = (((clip_right - x) / cw).ceil().max(0.0) as usize).min(char_len.saturating_sub(1));
@@ -2108,7 +2107,7 @@ impl DiffView {
                         if self.lines.len() > MAX_CACHED_LINES {
                             self.lines.clear();
                         }
-                        if let Some(line) = self.build_chunk(window, palette, text, ascii, chunk, spans) {
+                        if let Some(line) = self.build_chunk(window, palette, row, chunk, spans) {
                             self.lines.insert(key, line);
                         } else {
                             continue;
@@ -2160,18 +2159,13 @@ impl DiffView {
         &self,
         window: &Window,
         palette: &Palette,
-        text: &str,
-        ascii: bool,
+        row: &Row<'_>,
         chunk: usize,
         spans: &[TokenSpan],
     ) -> Option<ShapedLine> {
-        let (start, end) = if ascii {
-            (chunk * CHUNK, ((chunk + 1) * CHUNK).min(text.len()))
-        } else {
-            let start = text.char_indices().nth(chunk * CHUNK)?.0;
-            let end = text[start..].char_indices().nth(CHUNK).map_or(text.len(), |(i, _)| start + i);
-            (start, end)
-        };
+        let text = row.text();
+        let start = row.byte_at(chunk * CHUNK);
+        let end = row.byte_at((chunk + 1) * CHUNK);
         if start >= end {
             return None;
         }

@@ -460,3 +460,43 @@ fn a_ten_thousand_character_line_aligns_and_diffs_without_the_lcs_budget() {
     assert_eq!(document.row(after(&document)[0]).spans(), [span(6_000, 1)]);
     assert_eq!(document.max_columns, 12_000);
 }
+
+#[test]
+fn long_unicode_rows_map_chunk_boundaries_without_confusing_wide_characters_with_offsets() {
+    for text in ["a".repeat(513), "з".repeat(512), "a界🍎e\u{301}".repeat(103), "α".repeat(65)] {
+        let doc = build(&[hunk("@@ -1 +1 @@"), context(&text, 1, 1)]);
+        let row = doc.row(before(&doc)[0]);
+        assert_eq!(row.columns(), display_columns(&text));
+        assert_eq!(row.character_count(), text.chars().count());
+        for (index, (byte, _)) in text.char_indices().enumerate() {
+            assert_eq!(row.byte_at(index), byte);
+            assert_eq!(row.character_at(byte), index);
+        }
+        assert_eq!(row.byte_at(row.character_count()), text.len());
+        assert_eq!(row.byte_at(usize::MAX), text.len());
+        assert_eq!(row.character_at(usize::MAX), row.character_count());
+    }
+}
+
+#[test]
+fn band_positions_match_each_layout_after_a_replacement() {
+    let doc = build(&[
+        hunk("@@ -1 +1,2 @@"),
+        removed("old", 1),
+        added("new", 1),
+        added("extra", 2),
+        hunk("@@ -20 +21 @@"),
+        context("end", 20, 21),
+    ]);
+    for layout in [Layout::Split, Layout::Stacked, Layout::Unified] {
+        let expected = doc
+            .pane_rows(layout, 0)
+            .iter()
+            .enumerate()
+            .filter(|&(_, &id)| id != crate::FILLER && doc.row(id).is_note())
+            .map(|(i, _)| i as u32)
+            .collect::<Vec<_>>();
+        assert!(!expected.is_empty());
+        assert_eq!(doc.bands(layout), expected);
+    }
+}

@@ -231,6 +231,35 @@ fn stage_hunk_stages_every_change_of_the_hunk_it_points_at(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_large_hunk_snapshots_the_request_and_stages_only_its_lines(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_large_hunk");
+    let base = "start\nunchanged\n".to_string() + &"context\n".repeat(12) + "last\n";
+    let repo = sandbox.repository("repo", &[("f.txt", base.as_str())]);
+    let extra: String = (0..4096).map(|i| format!("item {i} αβ\n")).collect();
+    let first = base.replacen("start\n", &format!("start\n{extra}"), 1);
+    sandbox.write(&repo, "f.txt", &first.replace("last\n", "other change\n"));
+    let app = Harness::open(cx, &repo);
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    let lines = lines(&app, cx);
+    let row = row_with(&doc, Layout::Split, 1, "item 2048 αβ");
+    let hunk = lines.read_with(cx, |lines, _| lines.hunk_of(Layout::Split, row));
+    assert_eq!(hunk, Some(0));
+    // Include a high word in the selection bitmap, then test the separate whole-hunk action.
+    let picked = std::time::Instant::now();
+    assert_eq!(toggle(&app, cx, Layout::Split, 1, row), Some(true));
+    let pick_us = picked.elapsed().as_micros();
+    let started = std::time::Instant::now();
+    let task = app.actions.update(cx, |actions, cx| actions.apply_lines(hunk, cx));
+    let dispatch_us = started.elapsed().as_micros();
+    assert!(Slot::of(task, cx).wait(cx));
+    app.when_idle(cx);
+    let total_ms = started.elapsed().as_secs_f64() * 1000.;
+    println!("4096 lines: pick={pick_us}us dispatch={dispatch_us}us write_and_refresh={total_ms:.2}ms");
+    assert_eq!(index_text(&repo, "f.txt"), first);
+    assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), first.replace("last\n", "other change\n"));
+}
+
+#[gpui::test]
 fn lines_of_a_new_file_are_staged_and_the_file_shows_in_both_lists(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lines_new");
     let repo = sandbox.repository("repo", &[("a.txt", "a\n")]);

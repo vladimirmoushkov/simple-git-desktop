@@ -8,7 +8,6 @@ use sgd_core::{PatchLine, PatchLineKind};
 use crate::align::{Aligned, align};
 use crate::document::{
     Document, FILLER, FLAG_ASCII, FLAG_CR, MAX_ESTIMATED_BYTES, NO_NEWLINE_NOTE, RowKind, Span, Status, TAB_SIZE,
-    display_columns,
 };
 use crate::inline::{INLINE_SIMILARITY, InlineScratch};
 
@@ -113,7 +112,7 @@ impl Builder {
             return None;
         }
         let ascii = is_printable_ascii(text);
-        let columns = if ascii { text.len() as u32 } else { display_columns(text) };
+        let columns = if ascii { text.len() as u32 } else { doc.index_line(id as u32, text) };
         doc.text_start.push(doc.text.len() as u32);
         doc.text_len.push(text.len() as u32);
         doc.text.push_str(text);
@@ -187,6 +186,9 @@ impl Builder {
             let Some(id) = self.record(&text, RowKind::Note, row.hidden_lines, 0, false, &[], None) else {
                 return false;
             };
+            self.doc.split_bands.push(self.doc.before.len() as u32);
+            self.doc.unified_bands.push(self.doc.unified.len() as u32);
+            self.doc.estimated_bytes += 8;
             self.add_both(id);
             return true;
         }

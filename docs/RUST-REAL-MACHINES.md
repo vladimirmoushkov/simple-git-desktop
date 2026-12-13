@@ -1,7 +1,7 @@
 # Rust edition: checks on a real Mac and a real Linux desktop
 
-CI builds every package, installs the Linux ones on four distributions and starts the macOS app on the runner's
-desktop, but nothing has been used by a person on macOS or Linux yet. These checks need a real machine. Use the
+CI checks real window geometry on a hosted Mac, simulates frame changes and exercises Linux on
+virtual X11 and Wayland displays. These checks complement the following hands-on desktop checks. Use the
 packages from the `Rust packages` workflow's artifacts (or a release), a throwaway repository, and a temporary settings
 file (`SIMPLE_GIT_DESKTOP_SETTINGS_PATH`, see AGENTS.md "Keep the user's data out of it").
 
@@ -23,7 +23,9 @@ file (`SIMPLE_GIT_DESKTOP_SETTINGS_PATH`, see AGENTS.md "Keep the user's data ou
 ## macOS
 
 1. The menu bar shows "Simple Git Desktop" and "Window"; Cmd+Q, Cmd+H, Alt+Cmd+H, Cmd+M and Cmd+W work.
-2. The traffic lights sit in the title bar's left inset; the app icon is not shown there.
+2. Verify a single title area with native traffic lights and no app icon. Click the repository selector once,
+   then drag it and release. A click opens the selector. Dragging moves the window and leaves the menu closed.
+   Double-click a free area and check the macOS titlebar preference. Check native fullscreen and Window menu tiling.
 3. Git discovery: `/usr/bin/git` is offered only when the Xcode Command Line Tools exist, and no install prompt
    appears; Homebrew's Git is found.
 4. The DMG opens and the app can be dragged to Applications; Gatekeeper asks once (the app is not notarized).
@@ -32,7 +34,9 @@ file (`SIMPLE_GIT_DESKTOP_SETTINGS_PATH`, see AGENTS.md "Keep the user's data ou
 
 1. Install the deb, rpm or Arch package with the distribution's tool; the menu entry starts the app and the taskbar
    groups the window under the app's icon (`StartupWMClass=simple-git-desktop`).
-2. Wayland and X11: the window has decorations (GPUI draws client-side ones on Wayland; check move, resize, maximize
-   and the caption buttons on both).
+2. Check both X11 and native Wayland (`SIMPLE_GIT_DESKTOP_WAYLAND=1`). Try the default and
+   `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1`. Expect one set of window controls. Check all resize
+   edges, tiled and maximized corners, drag from a chip and the status row, double-click and restore.
+   Click Settings, Sync and the folder button without moving the window.
 3. The portable tar.gz starts after installing the libraries its README lists.
 4. A large repository does not hit the inotify watch limit silently: a lost event leads to a refresh, not a stale list.

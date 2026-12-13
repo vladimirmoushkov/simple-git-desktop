@@ -414,6 +414,14 @@ A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one
 --locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
 a dependency change commits the lock file with it.
 
+### Native window checks
+
+The Rust workflow runs `tools/gpui/check-titlebar.sh` on hosted Mac and Linux machines. The cold-launch
+trace records the window and content heights, the repository selector's left edge and the controls that
+were drawn. The Mac check compares the native window frame with the content view. Linux exercises
+the negotiated frame, including a request for the system frame, and drives the app on a private Xvfb
+display. The older Openbox scenarios in `tools/qa/linux` target the C# edition's geometry.
+
 ## Licences
 
 The app is GPL-3.0-or-later (Zed's `ui` and `theme` crates are GPL), and every package must carry the licences of what is in it.

@@ -1,7 +1,6 @@
 #!/bin/bash
 # Window management under openbox on Xvfb (real X11 window, xdotool): size hints, minimum size, 1040x608, maximize,
-# restore, minimize, drag, close under the system frame (SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1); then the same with
-# the app's own title-bar controls (the default).
+# restore, minimize, drag, close; then the same with the app's own title-bar controls (SIMPLE_GIT_DESKTOP_LINUX_CSD=1).
 #   docker exec -u qa <container> bash /qa/scenario-window.sh
 . /qa/lib.sh
 RESULTS=/evidence/results-window.txt; : >"$RESULTS"
@@ -18,7 +17,7 @@ size() { xwininfo -id "$(win)" | sed -n 's/.*\(Width\|Height\): *\([0-9]*\)/\2/p
 wmstate() { xprop -id "$(win)" _NET_WM_STATE | sed 's/.*= *//'; }
 
 export SETTINGS=/home/qa/settings-wn.json; rm -f "$SETTINGS"
-SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1 launch ~/x/$longrepo; waitwin || exit 1
+launch ~/x/$longrepo; waitwin || exit 1
 w=$(win)
 note "WM_CLASS: $(xprop -id $w WM_CLASS | sed 's/.*= //'); title: $(xdotool getwindowname $w)"
 note "WM_NORMAL_HINTS: $(xprop -id $w WM_NORMAL_HINTS | tr -s ' \n' ' ' | cut -c1-220)"
@@ -62,10 +61,10 @@ pid=$(apppid); xdotool key alt+F4; for i in $(seq 1 40); do running "$pid" || br
 check "WN-close-wm: Alt+F4 (WM_DELETE_WINDOW) closes the app" "exited" "$(running "$pid" && echo running || echo exited)"
 note "saved window: $(jq -c .Window ~/settings.json 2>/dev/null)"
 
-# client-side decorations (the default): the X window has a 9 px transparent border around the 1270x810 content,
+# client-side decorations (SIMPLE_GIT_DESKTOP_LINUX_CSD=1): the X window has a 9 px transparent border around the 1270x810 content,
 # the app's minimize, maximize and close sit at window x = width-124, -78, -32, y = 31.
 export SETTINGS=/home/qa/settings-wn-csd.json; rm -f "$SETTINGS"
-launch ~/x/$longrepo; waitwin
+SIMPLE_GIT_DESKTOP_LINUX_CSD=1 launch ~/x/$longrepo; waitwin
 w=$(win)
 note "CSD: _MOTIF_WM_HINTS $(xprop -id $w _MOTIF_WM_HINTS | sed 's/.*= *//'); X window $(size)"
 shotroot wn-07-csd-root; shot wn-08-csd

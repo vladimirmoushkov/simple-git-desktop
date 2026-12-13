@@ -20,7 +20,7 @@ use anyhow::{Result, anyhow, bail};
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::{Either, select};
-use gpui::{App, AsyncApp, Bounds, Entity, Pixels, Window};
+use gpui::{App, AppContext as _, AsyncApp, Bounds, Entity, Pixels, Window, px};
 use serde_json::json;
 
 use crate::comparison::{ComparisonEvent, ComparisonPane, PaneProbe};
@@ -422,7 +422,8 @@ pub fn start(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
         first: on(Signal::Shown(Pane::Changes)),
         done: on(Signal::Complete(Pane::Changes)),
     };
-    let driver = Driver { workspace: workspace.clone(), hwnd, scale: scaling, next_id: 0 };
+    let driver =
+        Driver { workspace: workspace.clone(), window: window.window_handle(), hwnd, scale: scaling, next_id: 0 };
     cx.spawn(async move |cx| driver.run(launch, cx).await).detach();
 }
 
@@ -437,6 +438,7 @@ struct Launch {
 
 struct Driver {
     workspace: Entity<Workspace>,
+    window: gpui::AnyWindowHandle,
     hwnd: isize,
     scale: f32,
     next_id: u32,
@@ -487,13 +489,44 @@ impl Driver {
         self.settle(cx, 500).await;
         self.sample_stop("idle-raf", None, None);
         match scenario {
-            "cold-first-diff" => Ok(()),
+            "cold-first-diff" => self.check_window_frame(cx),
             "history-enter-return" => self.history_enter_return(cx).await,
             "file-select" => self.file_select(cx).await,
             "refresh-unchanged" => self.refresh_unchanged(cx).await,
             "history-large-diff" => self.history_large_diff(cx).await,
             other => bail!("Bench scenario '{other}' is not ported to the GPUI build."),
         }
+    }
+
+    /// The package smoke tests run this scenario on real platform windows. Inspect the painted controls
+    /// after startup, outside the measured interval. On a Mac the transparent titlebar must take no extra height.
+    fn check_window_frame(&self, cx: &mut AsyncApp) -> Result<()> {
+        if cfg!(windows) {
+            return Ok(());
+        }
+        cx.update_window(self.window, |_, window, cx| {
+            let frame = window.bounds().size.height;
+            let content = window.viewport_size().height;
+            let chrome = crate::views::title_bar::chrome::Chrome::current().configured(window.window_decorations());
+            let bounds = UiBounds::of(cx);
+            let close = bounds.get("caption:close").is_some();
+            let icon = bounds.get("app-icon").is_some();
+            let left = bounds.get("chip:repository").ok_or_else(|| anyhow!("Missing repository selector"))?.left();
+            sgd_trace::write(
+                "chrome",
+                json!({
+                    "frameHeight": f32::from(frame), "contentHeight": f32::from(content),
+                    "selectorLeft": f32::from(left), "appIcon": icon, "customClose": close,
+                }),
+            );
+            if close != chrome.shows_caption_buttons() || icon != chrome.shows_app_icon() {
+                bail!("Unexpected title controls for {:?}: close={close}, icon={icon}", chrome.kind);
+            }
+            if cfg!(target_os = "macos") && ((frame - content).abs() > px(1.) || left < px(78.)) {
+                bail!("Mac titlebar geometry: frame={frame:?}, content={content:?}, selector={left:?}");
+            }
+            Ok(())
+        })?
     }
 
     // ----- helpers -----

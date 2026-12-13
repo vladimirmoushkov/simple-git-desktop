@@ -131,3 +131,15 @@ jobs:
       # smoke tests run `--selfcheck --area all` on the packaged executable of each system.
       - name: Self-check
         run: cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell
+
+      - name: Native title bar (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: bash tools/gpui/check-titlebar.sh
+
+      - name: Native title bar (Linux X11 and Wayland)
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-utils xfwm4 dbus-daemon weston mesa-vulkan-drivers
+          xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash tools/gpui/check-titlebar.sh

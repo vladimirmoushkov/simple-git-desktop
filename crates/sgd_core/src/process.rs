@@ -256,8 +256,9 @@ impl GitProcess {
         });
         let limit = options.output_limit.unwrap_or(OUTPUT_LIMIT);
         let error_reader = std::thread::spawn(move || read_limited(&mut stderr, ERROR_LIMIT));
-        let (out, truncated) = read_limited(&mut stdout, limit);
-        let (err, _) = error_reader.join().unwrap_or_default();
+        let (out, truncated, out_failed) = read_limited(&mut stdout, limit);
+        // The error text is a courtesy; a failed standard output would hide part of Git's answer.
+        let (err, _, _) = error_reader.join().unwrap_or_default();
         let status = child.wait()?;
         exited.store(true, Ordering::SeqCst);
         drop(registration);
@@ -273,6 +274,9 @@ impl GitProcess {
             {
                 return Err(error.into());
             }
+        }
+        if out_failed {
+            return Err(git_error("Git's output could not be read in full.", exit_code));
         }
         if truncated {
             return Err(git_error("Git returned more data than this view can display.", exit_code));
@@ -320,9 +324,14 @@ impl GitProcess {
         let mut splitter = Splitter::new(delimiter, segment_limit, keep_cr);
         let mut chunk = vec![0u8; 8192];
         let mut stopped = false;
+        let mut read_failed = false;
         'read: loop {
             let read = match stdout.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(_) => {
+                    read_failed = true;
+                    break;
+                }
                 Ok(read) => read,
             };
             for record in splitter.push(&chunk[..read]) {
@@ -343,11 +352,14 @@ impl GitProcess {
         let status = child.wait()?;
         exited.store(true, Ordering::SeqCst);
         drop(registration);
-        let (err, _) = error_reader.join().unwrap_or_default();
+        let (err, _, _) = error_reader.join().unwrap_or_default();
         let exit_code = status.code().unwrap_or(-1);
         observer::completed(args, started, exit_code);
         if stopped {
             return Ok(());
+        }
+        if read_failed {
+            return Err(git_error("Git's output could not be read in full.", exit_code));
         }
         if let Some(cancel) = &options.cancel {
             cancel.check()?;
@@ -393,7 +405,7 @@ impl GitProcess {
         let status = child.wait()?;
         exited.store(true, Ordering::SeqCst);
         drop(registration);
-        let (err, _) = error_reader.join().unwrap_or_default();
+        let (err, _, _) = error_reader.join().unwrap_or_default();
         let exit_code = status.code().unwrap_or(-1);
         observer::completed(args, started, exit_code);
         if let Some(cancel) = cancel {
@@ -443,12 +455,12 @@ impl GitProcess {
         };
         let mut stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
-        let output: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+        let output: TrackedOutput = Arc::default();
         {
             let (output, open, finished) = (output.clone(), open_pipes.clone(), finished_pipe.clone());
             std::thread::spawn(move || {
-                let (data, _) = read_limited(&mut stdout, 1024 * 1024);
-                *output.lock().unwrap() = Some(data);
+                let (data, _, failed) = read_limited(&mut stdout, 1024 * 1024);
+                *output.lock().unwrap() = Some((data, failed));
                 finished(&open);
             });
         }
@@ -548,7 +560,11 @@ impl GitProcess {
         if stopped.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let stdout = output.lock().unwrap().take().map(|data| String::from_utf8_lossy(&data).into_owned());
+        let collected = output.lock().unwrap().take();
+        if let Some((_, true)) = &collected {
+            return Err(git_error("Git's output could not be read in full.", exit_code));
+        }
+        let stdout = collected.map(|(data, _)| String::from_utf8_lossy(&data).into_owned());
         let error = messages.lock().unwrap().clone();
         Ok(Some(GitResult { exit_code, output: stdout.unwrap_or_default(), error }))
     }
@@ -659,6 +675,10 @@ fn spawn_retrying_busy(command: &mut Command) -> std::io::Result<Child> {
     }
 }
 
+/// The standard output of a tracked command, collected by its reader thread: the bytes and whether the read failed
+/// part-way (which the caller must not show as the whole answer).
+type TrackedOutput = Arc<Mutex<Option<(Vec<u8>, bool)>>>;
+
 /// A variable of `overrides` (the last one wins; names compare ignoring case on Windows), else of the process.
 fn variable_in(overrides: &[(String, String)], key: &str) -> Option<String> {
     let same = |name: &str| if cfg!(windows) { name.eq_ignore_ascii_case(key) } else { name == key };
@@ -670,13 +690,21 @@ fn variable_in(overrides: &[(String, String)], key: &str) -> Option<String> {
         .or_else(|| std::env::var(key).ok())
 }
 
-fn read_limited(reader: &mut impl Read, limit: usize) -> (Vec<u8>, bool) {
+/// Reads at most `limit` bytes. The third element is true when the read failed part-way: the data is then only what
+/// arrived before the failure, and a caller that treats it as the whole output would report truncated Git data as
+/// complete. A clean end of the stream is not a failure.
+fn read_limited(reader: &mut impl Read, limit: usize) -> (Vec<u8>, bool, bool) {
     let mut data = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut truncated = false;
+    let mut failed = false;
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => {
+                failed = true;
+                break;
+            }
             Ok(read) => {
                 let take = read.min(limit.saturating_sub(data.len()));
                 data.extend_from_slice(&buffer[..take]);
@@ -684,7 +712,7 @@ fn read_limited(reader: &mut impl Read, limit: usize) -> (Vec<u8>, bool) {
             }
         }
     }
-    (data, truncated)
+    (data, truncated, failed)
 }
 
 /// Splits a byte stream into records (C#: `SplitOutputAsync` and `FinishSegment`). A record keeps at most `limit`
@@ -935,4 +963,47 @@ pub(crate) fn existing_executables() -> Vec<PathBuf> {
         })
         .filter(|p| p.is_file())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind, Read};
+
+    /// A reader that hands over `given` bytes and then fails, as a pipe whose writer died mid-answer would.
+    struct FailsAfter {
+        given: &'static [u8],
+        sent: usize,
+    }
+
+    impl Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.given.len() - self.sent;
+            if left == 0 {
+                return Err(Error::new(ErrorKind::BrokenPipe, "the writer went away"));
+            }
+            let take = left.min(buf.len());
+            buf[..take].copy_from_slice(&self.given[self.sent..self.sent + take]);
+            self.sent += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_part_way_is_reported_and_not_as_the_end_of_the_output() {
+        let (data, truncated, failed) = read_limited(&mut FailsAfter { given: b"abcd", sent: 0 }, 1024);
+        assert_eq!(data, b"abcd");
+        assert!(!truncated);
+        assert!(failed, "a failed read must not look like a clean end of the stream");
+
+        let (data, truncated, failed) = read_limited(&mut FailsAfter { given: b"abcd", sent: 0 }, 2);
+        assert_eq!(data, b"ab");
+        assert!(truncated);
+        assert!(failed);
+
+        let (data, truncated, failed) = read_limited(&mut &b"abcd"[..], 1024);
+        assert_eq!(data, b"abcd");
+        assert!(!truncated);
+        assert!(!failed);
+    }
 }

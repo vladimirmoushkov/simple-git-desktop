@@ -257,6 +257,8 @@ impl GitProcess {
         let limit = options.output_limit.unwrap_or(OUTPUT_LIMIT);
         let error_reader = std::thread::spawn(move || read_limited(&mut stderr, ERROR_LIMIT));
         let (out, truncated, out_failed) = read_limited(&mut stdout, limit);
+        // On a failed read, close the pipe before waiting for a writer that might be blocked on it.
+        drop(stdout);
         // The error text is a courtesy; a failed standard output would hide part of Git's answer.
         let (err, _, _) = error_reader.join().unwrap_or_default();
         let status = child.wait()?;
@@ -320,30 +322,9 @@ impl GitProcess {
         let mut stderr = child.stderr.take().expect("piped");
         let error_reader = std::thread::spawn(move || read_limited(&mut stderr, ERROR_LIMIT));
 
-        let keep_cr = options.keep_carriage_return;
-        let mut splitter = Splitter::new(delimiter, segment_limit, keep_cr);
-        let mut chunk = vec![0u8; 8192];
-        let mut stopped = false;
-        let mut read_failed = false;
-        'read: loop {
-            let read = match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Err(_) => {
-                    read_failed = true;
-                    break;
-                }
-                Ok(read) => read,
-            };
-            for record in splitter.push(&chunk[..read]) {
-                if !on_record(record) {
-                    stopped = true;
-                    break 'read;
-                }
-            }
-        }
-        if !stopped && let Some(record) = splitter.finish() {
-            stopped = !on_record(record);
-        }
+        let mut splitter = Splitter::new(delimiter, segment_limit, options.keep_carriage_return);
+        let read = read_records(&mut stdout, &mut splitter, on_record);
+        let stopped = matches!(read, Ok(false));
         if stopped {
             // The consumer has what it wants: end Git and what it started (C#: the `finally` block).
             process_tree::kill_tree(member);
@@ -358,11 +339,11 @@ impl GitProcess {
         if stopped {
             return Ok(());
         }
-        if read_failed {
-            return Err(git_error("Git's output could not be read in full.", exit_code));
-        }
         if let Some(cancel) = &options.cancel {
             cancel.check()?;
+        }
+        if read.is_err() {
+            return Err(git_error("Git's output could not be read in full.", exit_code));
         }
         let result = GitResult { exit_code, output: String::new(), error: String::from_utf8_lossy(&err).into_owned() };
         result.ensure_success(if options.allow_code_one { &[1] } else { &[] })
@@ -690,6 +671,27 @@ fn variable_in(overrides: &[(String, String)], key: &str) -> Option<String> {
         .or_else(|| std::env::var(key).ok())
 }
 
+/// Only a clean end of stream completes an unterminated record. False means the consumer stopped.
+fn read_records(
+    reader: &mut impl Read,
+    splitter: &mut Splitter,
+    on_record: &mut dyn FnMut(String) -> bool,
+) -> std::io::Result<bool> {
+    let mut buffer = [0; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(splitter.finish().is_none_or(on_record)),
+            Ok(n) => {
+                if !splitter.push(&buffer[..n]).into_iter().all(&mut *on_record) {
+                    return Ok(false);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Reads at most `limit` bytes. The third element is true when the read failed part-way: the data is then only what
 /// arrived before the failure, and a caller that treats it as the whole output would report truncated Git data as
 /// complete. A clean end of the stream is not a failure.
@@ -701,6 +703,7 @@ fn read_limited(reader: &mut impl Read, limit: usize) -> (Vec<u8>, bool, bool) {
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
                 failed = true;
                 break;
@@ -987,6 +990,27 @@ mod tests {
             self.sent += take;
             Ok(take)
         }
+    }
+
+    #[test]
+    fn a_failed_stream_never_emits_an_unfinished_record() {
+        let mut reader = FailsAfter { given: b"one\npart", sent: 0 };
+        let mut rows = Vec::new();
+        let result = read_records(&mut reader, &mut Splitter::new(b'\n', 100, false), &mut |line| {
+            rows.push(line);
+            true
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert_eq!(rows, ["one"]);
+
+        let mut clean = &b"one\nlast"[..];
+        let completed = read_records(&mut clean, &mut Splitter::new(b'\n', 100, false), &mut |line| {
+            rows.push(line);
+            true
+        })
+        .unwrap();
+        assert!(completed);
+        assert_eq!(rows, ["one", "one", "last"]);
     }
 
     #[test]

@@ -203,6 +203,12 @@ fn ctrl_a_ctrl_click_and_the_section_menu_commands(cx: &mut TestAppContext) {
     view.click("more:unstaged");
     let labels: Vec<String> = menu_items(&mut view).into_iter().map(|(label, _)| label).collect();
     assert_eq!(labels, ["Select all", "Clear selection", "Invert selection", "Stash changes…"]);
+    view.read(|workspace, cx| {
+        let menu = workspace.changes_tab().read(cx).menu().read(cx);
+        for id in ["changes.selectAll", "changes.invertSelection", "changes.clearSelection"] {
+            assert!(menu.has_icon(id), "missing icon for {id}");
+        }
+    });
     choose(&mut view, "changes.invertSelection");
     assert_eq!(selection(&mut view).1.len(), 6, "Invert selection");
     view.click("more:unstaged");

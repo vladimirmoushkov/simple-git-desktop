@@ -228,6 +228,16 @@ impl CommandMenu {
         self.open_custom(position, anchor, &choices, window, cx);
     }
 
+    #[cfg(any(test, feature = "selfcheck"))]
+    pub(crate) fn has_icon(&self, id: &str) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            open.rows.iter().any(|row| {
+                matches!(row,
+            Row::Item { id: key, icon: Some(icon), .. } if key.as_ref() == id && menu_icon(icon).is_some())
+            })
+        })
+    }
+
     /// Opens with commands, separators and items that carry their own action (a section's Select all, which acts on
     /// that section; the identity picker's radio items), the corner `anchor` of the menu at `position`.
     pub fn open_custom(
@@ -247,7 +257,9 @@ impl CommandMenu {
                     description: item.tooltip.clone(),
                     tooltip: item.tooltip.clone(),
                     gesture: item.gesture.clone(),
-                    icon: None,
+                    icon: command::registry(cx).and_then(|registry| {
+                        registry.read(cx).get(&item.id).and_then(|command| command.icon().cloned())
+                    }),
                     enabled: item.enabled,
                     detail: item.detail.clone(),
                     checked: item.checked,
@@ -599,6 +611,9 @@ impl MenuIcon {
 /// The command icon keys of the menus, as C#'s `CommandBinder` draws them in `MenuItem.Icon`.
 fn menu_icon(key: &str) -> Option<MenuIcon> {
     Some(match key {
+        "IconSelectAll" => MenuIcon::Path("M13 5 h8 M13 12 h8 M13 19 h8 M3 17 l2 2 l4 -4 M3 7 l2 2 l4 -4"),
+        "IconClose" => MenuIcon::File(crate::kit::ic::CLOSE),
+        "IconInvert" => MenuIcon::File("icons/refresh-cw.svg"),
         "IconCopy" => MenuIcon::File("icons/copy.svg"),
         "IconTerminal" => MenuIcon::File("icons/square-terminal.svg"),
         "IconFolderOpen" => MenuIcon::File("icons/folder-open.svg"),

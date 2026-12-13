@@ -139,6 +139,8 @@ impl WelcomeView {
         let notice: gpui::SharedString = notice.into();
         div()
             .id("git-missing")
+            .relative()
+            .child(crate::kit::probe("welcome:no-git"))
             .mb(px(16.))
             .p(px(12.))
             .rounded(px(6.))

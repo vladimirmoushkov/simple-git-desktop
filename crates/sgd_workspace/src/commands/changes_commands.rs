@@ -66,8 +66,8 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .icon("IconSelectAll")
             .flags(needs),
     )?;
-    registry.register(CommandSpec::new(INVERT_SELECTION, "Invert selection").flags(needs))?;
-    registry.register(CommandSpec::new(CLEAR_SELECTION, "Clear selection").flags(needs))?;
+    registry.register(CommandSpec::new(INVERT_SELECTION, "Invert selection").icon("IconInvert").flags(needs))?;
+    registry.register(CommandSpec::new(CLEAR_SELECTION, "Clear selection").icon("IconClose").flags(needs))?;
     registry.register(
         CommandSpec::new(COMMIT, "Commit")
             .description("Commit the staged files")

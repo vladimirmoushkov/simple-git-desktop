@@ -118,7 +118,17 @@ pub fn build_shell(
     startup: Option<Arc<StartupRead>>,
     cx: &mut App,
 ) -> gpui::Entity<ShellViewModel> {
-    let services = create_platform_services(settings.current().theme, None, cx);
+    build_shell_with_discovery(settings, startup, None, cx)
+}
+
+/// The missing-Git shot supplies the same discovery stub as the headless welcome tests.
+pub(crate) fn build_shell_with_discovery(
+    settings: SettingsStore,
+    startup: Option<Arc<StartupRead>>,
+    discovery: Option<Arc<dyn sgd_workspace::platform::GitDiscovery>>,
+    cx: &mut App,
+) -> gpui::Entity<ShellViewModel> {
+    let services = create_platform_services(settings.current().theme, discovery, cx);
     cx.set_global(DialogPlatform { files: services.files.clone() });
     cx.new(|cx| {
         let mut shell = ShellViewModel::new(

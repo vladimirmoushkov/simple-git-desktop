@@ -102,3 +102,47 @@ pub fn changes(name: &str, stash: bool, submodule: bool) -> Fixture {
     write("src/app/Large.cs", &large(true));
     Fixture { _sandbox: sandbox, checkout: repo }
 }
+
+/// A mixed-index example for the README. A real repository, with no network remote.
+pub fn orchard() -> Fixture {
+    let sandbox = Sandbox::new("shots-orchard");
+    let file = "src/Irrigation.cs";
+    let original = r#"namespace Orchard;
+
+public static class Irrigation
+{
+    const int MaxMinutes = 20;
+    const int Target = 30;
+
+    public static int Minutes(int moisture)
+    {
+        if (moisture >= Target)
+            return 0;
+
+        int deficit = Target - moisture;
+        return deficit * 2;
+    }
+}
+"#;
+    let repo = sandbox.repository("orchard", &[(file, original), ("src/Weather.cs", "namespace Orchard;\n")]);
+    run(&repo, &["config", "user.name", "Alex Morgan"]);
+    run(&repo, &["config", "user.email", "alex@example.com"]);
+    run(&repo, &["switch", "-q", "-c", "feature/irrigation"]);
+    run(&repo, &["remote", "add", "origin", "."]);
+    run(&repo, &["update-ref", "refs/remotes/origin/feature/irrigation", "HEAD"]);
+    run(&repo, &["branch", "--set-upstream-to=origin/feature/irrigation"]);
+    sandbox.write(&repo, "docs/weather.md", "# Weather station\n");
+    sandbox.commit(&repo, "Read soil moisture from the weather station");
+    let staged = original.replace("MaxMinutes = 20", "MaxMinutes = 25");
+    sandbox.write(&repo, file, &staged);
+    sandbox.write(&repo, "tests/IrrigationTests.cs", "namespace Orchard.Tests;\n");
+    sandbox.write(&repo, "docs/weather.md", "# Weather station\n\nMoisture readings are percentages.\n");
+    run(&repo, &["add", "-A"]);
+    let edited = staged
+        .replace("Target = 30", "Target = 36")
+        .replace("if (moisture >= Target)", "if (moisture < 0 || moisture >= Target)")
+        .replace("return deficit * 2;", "int minutes = deficit * 2;\n        return Math.Min(minutes, MaxMinutes);");
+    sandbox.write(&repo, file, &edited);
+    sandbox.write(&repo, "src/Weather.cs", "namespace Orchard;\n\nrecord Forecast(bool IsHot);\n");
+    Fixture { _sandbox: sandbox, checkout: repo }
+}

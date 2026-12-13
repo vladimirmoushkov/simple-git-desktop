@@ -449,7 +449,7 @@ impl SubmoduleActions {
         let branch = self.handles.list.read(cx).declared_branch(&entry.path).map(str::to_string);
         let risks = self.handles.risks(&entry, cx);
         let unknown = self.handles.unknown_risk(&entry, cx);
-        let unreferenced = self.handles.unreferenced(&entry, cx).unwrap_or(0);
+        let unreferenced = self.handles.unreferenced(&entry, cx);
         let dialog = (!risks.is_empty() || unknown).then(|| {
             let target = if latest {
                 format!("the latest commit of {}", branch.as_deref().unwrap_or("the branch it follows"))
@@ -474,7 +474,8 @@ impl SubmoduleActions {
                 message,
                 Some(SharedString::from(entry.path.clone())),
                 if latest { "Pull latest".to_string() } else { format!("Check out {recorded}") },
-                unreferenced > 0,
+                // Unread as well as positive counts ask first: an unknown may hide commits.
+                unreferenced.is_none_or(|lost| lost.is_none_or(|lost| lost > 0)),
             )
         });
         let completion = dialog.map(|dialog| {
@@ -567,7 +568,9 @@ impl SubmoduleActions {
                 message.push_str("\n\n");
                 message.push_str(&risks.join("\n"));
             }
-            let destructive = moving.iter().any(|entry| self.handles.unreferenced(entry, cx).unwrap_or(0) > 0);
+            let destructive = moving
+                .iter()
+                .any(|entry| self.handles.unreferenced(entry, cx).is_none_or(|lost| lost.is_none_or(|lost| lost > 0)));
             ConfirmationDialog::new(
                 if one {
                     "Check out the recorded commit?".to_string()
@@ -1005,19 +1008,26 @@ impl Handles {
             )),
             _ => {}
         }
-        if let Some(lost) = self.unreferenced(entry, cx).filter(|lost| *lost > 0) {
-            risks.push(format!(
+        match self.unreferenced(entry, cx) {
+            Some(Some(lost)) if lost > 0 => risks.push(format!(
                 "{} checked out in {name} {} on no branch and will be left behind; Git's reflog keeps {} for a while.",
                 if lost == 1 { "1 commit".to_string() } else { format!("{} commits", group(lost)) },
                 if lost == 1 { "is" } else { "are" },
                 if lost == 1 { "it" } else { "them" }
-            ));
+            )),
+            // An unreadable count must not read as "none would be lost".
+            Some(None) => risks.push(format!(
+                "{name} has commits checked out on no branch that Git could not count; moving away may leave some \
+                 behind. Git's reflog keeps them for a while."
+            )),
+            _ => {}
         }
         risks
     }
 
-    /// The commits on no branch the detail read for this checkout, or `None` when not read.
-    fn unreferenced(&self, entry: &SubmoduleEntry, cx: &App) -> Option<usize> {
+    /// The commits on no branch the detail read for this checkout: `None` when not read, `Some(None)` when Git could
+    /// not count them.
+    fn unreferenced(&self, entry: &SubmoduleEntry, cx: &App) -> Option<Option<usize>> {
         let list = self.list.read(cx);
         let target = list.target()?;
         let same_head = match (&target.head, &entry.head) {

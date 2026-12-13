@@ -760,7 +760,7 @@ fn a_detached_checkout_with_commits_on_no_branch_names_them_before_it_moves(cx: 
     let harness = Header::opened(cx, &fixture.root);
     harness.open_list(cx);
     harness.select_in_list(cx, "libs/infra");
-    harness.until_list(cx, "the unreferenced count", |list| list.target_unreferenced() == Some(1));
+    harness.until_list(cx, "the unreferenced count", |list| list.target_unreferenced() == Some(Some(1)));
     harness.list.read_with(cx, |list, _| {
         assert!(
             list.detail().warning.contains("1 commit checked out in infra is on no branch"),

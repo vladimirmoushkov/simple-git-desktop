@@ -282,10 +282,11 @@ impl Git {
 
     /// The commits a detached submodule checkout would leave behind if it moved: those reachable from its HEAD and
     /// from no branch, tag or remote-tracking branch. 0 on a branch (the branch keeps them) and without a commit.
+    /// `None` when Git could not answer: an unreadable checkout must not read as "none would be lost".
     /// C#: `CountUnreferencedCommitsAsync`.
-    pub fn count_unreferenced_commits(&self, submodule: &SubmoduleEntry, cancel: &Cancel) -> Result<usize> {
+    pub fn count_unreferenced_commits(&self, submodule: &SubmoduleEntry, cancel: &Cancel) -> Result<Option<usize>> {
         if !submodule.is_initialized() || submodule.branch.is_some() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         cancel.check()?;
         let result = self.run_cancellable(
@@ -295,9 +296,9 @@ impl Git {
         )?;
         cancel.check()?;
         if result.exit_code != 0 {
-            return Ok(0);
+            return Ok(None);
         }
-        Ok(result.output.trim().parse::<usize>().unwrap_or(0))
+        Ok(result.output.trim().parse::<usize>().ok())
     }
 
     /// The superproject whose index records `worktree` as a submodule, from files only: the nearest folder above it

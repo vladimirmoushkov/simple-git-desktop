@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       tier:
-        description: Fixture set
+        description: Three clients by fixture, or release for all six Simple Git Desktop scenarios
         type: choice
-        options: [all, medium, changes, large]
+        options: [all, medium, changes, large, release]
         default: all
 
 permissions:
@@ -40,15 +40,23 @@ jobs:
         run: |
           dotnet build tools/SimpleGit.Bench -c Release -o "$env:RUNNER_TEMP/bench"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pip install --only-binary=:all: --target "$env:RUNNER_TEMP/modules" psutil==7.2.2 websockets==16.0
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:TIER -ne 'release') {
+            python -m pip install --only-binary=:all: --target "$env:RUNNER_TEMP/modules" psutil==7.2.2 websockets==16.0
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           ./tools/desktop-comparison/prepare.ps1 -Tier $env:TIER
 
       - name: Alternate applications on private desktops
+        if: matrix.tier != 'release'
         shell: pwsh
         run: |
           $env:PYTHONPATH = "$env:RUNNER_TEMP/modules"
           python -u tools/desktop-comparison/compare.py $env:TIER
+
+      - name: Compare both Simple Git Desktop releases on one machine
+        if: matrix.tier == 'release'
+        shell: pwsh
+        run: python -I -u tools/desktop-comparison/release.py
 
       - name: Keep the samples
         if: always()

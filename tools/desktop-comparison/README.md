@@ -1,7 +1,13 @@
 # Comparing packaged Windows clients
 
 Run **Desktop benchmarks** from Actions on a hosted Windows runner. The workflow is manual.
-Use the default to measure all fixtures, or select one tier. Each tier uses one VM.
+Use the default for the three-client comparison, or select one fixture. Each fixture uses one VM.
+Choose **release** for the separate six-series comparison between 0.34.3 and RC1 on one VM.
+It alternates the order of the two builds each round, using 20 pairs for each series on the
+medium and changed-file fixtures and 10 on the large fixture. The app supplies all frame
+events and records private memory when usable and at the end of each run.
+
+## Three-client comparison
 The only artifact is `samples.json`. It doesn't include the fixture, app profiles or screenshots.
 
 - `medium` opens the first diff and enters History, then separately refreshes an unchanged checkout

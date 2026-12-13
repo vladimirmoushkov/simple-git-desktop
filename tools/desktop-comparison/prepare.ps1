@@ -1,5 +1,5 @@
 # Use a fresh hosted machine. Never run this script in a maintainer's GitHub Desktop profile.
-param([Parameter(Mandatory)][ValidateSet('medium', 'changes', 'large')][string]$Tier)
+param([Parameter(Mandatory)][ValidateSet('medium', 'changes', 'large', 'release')][string]$Tier)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or !$IsWindows) {
     throw 'This comparison needs a disposable Windows hosted runner.'
@@ -22,6 +22,7 @@ function Get-VerifiedApp([string]$url, [string]$sha, [string]$name, [string]$fil
 $base = 'https://github.com/vladimirmoushkov/simple-git-desktop/releases/download'
 Get-VerifiedApp "$base/v1.0.0-rc.1/SimpleGitDesktop-1.0.0-rc.1-win-x64.zip" 'ff2ae8fc0ce84774d945564ff3538c57a55803cb1f2135a651abe08ae9b4b9cd' 'rc1' 'SimpleGitDesktop.exe'
 Get-VerifiedApp "$base/v0.34.3/SimpleGitDesktop-0.34.3-win-x64.zip" '5ce5bacc5bbf03aec553d7d8d02e3ba5ca15104e756c7fd22e992c64cfb2d0b8' 'stable' 'SimpleGitDesktop.exe'
+if ($Tier -eq 'release') { return }
 Get-VerifiedApp 'https://github.com/desktop/desktop/releases/download/release-3.7.1/GitHubDesktop-3.7.1-x64-full.nupkg' '5efba3020f8866df9acda3cca6386914d9a970c72ad063a794836e6ed89c251a' 'gh' 'GitHubDesktop.exe'
 
 $fixture = Join-Path $root 'fixture'

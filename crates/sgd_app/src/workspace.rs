@@ -965,6 +965,10 @@ impl Workspace {
     }
 }
 
+/// The radius of the window's own rounded corners on Linux, over its transparent window.
+#[cfg(target_os = "linux")]
+const WINDOW_RADIUS: f32 = 12.;
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab(cx);
@@ -1014,6 +1018,9 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
+            // The window's own rounded corners on Linux, over the transparent window the app opens with, where a
+            // compositor would otherwise draw a frame — and its title bar.
+            .when(cfg!(target_os = "linux"), |d| d.rounded(px(WINDOW_RADIUS)).overflow_hidden())
             .bg(palette.panel_bg)
             .text_color(palette.text)
             .font_family(crate::assets::UI_FONT)
@@ -1027,6 +1034,8 @@ impl Render for Workspace {
                     .h(px(68.))
                     .flex()
                     .flex_col()
+                    // The band covers the root's own rounded background at the top, so it rounds with it.
+                    .when(cfg!(target_os = "linux"), |d| d.rounded_t(px(WINDOW_RADIUS)))
                     .bg(palette.chrome_bg)
                     .text_color(palette.chrome_text)
                     .child(div().flex_none().w_full().track_focus(&self.title_scope).child(self.title_bar.clone()))
@@ -1041,9 +1050,13 @@ impl Render for Workspace {
                 crate::views::title_bar::chrome::Chrome::current(),
                 window,
             ))
-            // The window's own edge: with no system frame drawing one, the accent line is what tells the desktop
-            // where the window ends. It carries no listeners, so clicks pass through it.
-            .child(div().absolute().inset_0().border_2().border_color(palette.chrome_accent))
+            // The window's edge: a thin accent line, drawn over the content so it moves no layout. It carries no
+            // listeners, so clicks pass through it.
+            .when(cfg!(target_os = "linux"), |d| {
+                d.child(
+                    div().absolute().inset_0().rounded(px(WINDOW_RADIUS)).border_1().border_color(palette.chrome_muted),
+                )
+            })
             .child(self.dialog_host.clone())
             .child(self.frame_marker(cx))
     }

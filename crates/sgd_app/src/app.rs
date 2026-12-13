@@ -223,7 +223,7 @@ pub fn run() {
         let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         // The title row over the system's frame: per OS (`views::title_bar::chrome`, C#: `WindowChrome`).
         let chrome = crate::views::title_bar::chrome::Chrome::current();
-        let options = WindowOptions {
+        let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(chrome.titlebar_options()),
             window_decorations: chrome.decorations(),
@@ -233,6 +233,13 @@ pub fn run() {
             app_id: Some("simple-git-desktop".into()),
             ..Default::default()
         };
+        // Linux draws its own rounded corners (`views::workspace`'s rounded root over a transparent window): a
+        // compositor rounds only the windows it frames itself, and the frame brings a title bar the app does not
+        // want. The other systems keep their opaque windows.
+        #[cfg(target_os = "linux")]
+        {
+            options.window_background = gpui::WindowBackgroundAppearance::Transparent;
+        }
         cx.open_window(options, move |window, cx| {
             window
                 .observe_window_appearance(|window, cx| {

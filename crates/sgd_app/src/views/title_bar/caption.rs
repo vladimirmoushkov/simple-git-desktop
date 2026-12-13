@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
-use crate::kit::{icon, probe, tip};
+use crate::kit::{probe, tip};
 use crate::palette::Palette;
 
 /// What a caption button does when it is clicked (client decorations only).
@@ -27,6 +27,7 @@ pub(super) fn caption_button(
     action: Option<CaptionAction>,
 ) -> Stateful<gpui::Div> {
     let name: SharedString = name.into();
+    let pressed = if close { palette.caption_close_hover } else { palette.selector_open };
     let (hover_bg, hover_fg): (Hsla, Hsla) = if close {
         (palette.caption_close_hover, palette.caption_close_text)
     } else {
@@ -44,9 +45,11 @@ pub(super) fn caption_button(
         .justify_center()
         .w(px(46.))
         .h_full()
-        .group("cap")
-        .hover(move |s| s.bg(hover_bg))
+        .text_color(palette.chrome_text)
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .active(move |s| s.bg(pressed).text_color(hover_fg))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .when_some(action, |d, action| d.cursor_pointer().on_click(move |_, window, cx| action(window, cx)))
         .child(probe(format!("caption:{id}")))
-        .child(icon(path, 10., palette.chrome_text).group_hover("cap", move |s| s.text_color(hover_fg)))
+        .child(gpui::svg().path(path).size(px(10.)).flex_none())
 }

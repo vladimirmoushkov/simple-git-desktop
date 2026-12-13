@@ -311,6 +311,20 @@ async fn run_steps(
                     in_window(handle, cx, |window, cx| window.dispatch_keystroke(keystroke, cx))?;
                 }
             }
+            Step::Press(probe) => {
+                let position = probe_center(handle, probe, cx).await?;
+                pointer(handle, position, false, cx)?;
+                in_window(handle, cx, |window, cx| {
+                    let event = MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    };
+                    window.dispatch_event(event.to_platform_input(), cx);
+                })?;
+            }
             Step::Click(probe) | Step::Hover(probe) | Step::Expect(probe) => {
                 let position = probe_center(handle, probe, cx).await?;
                 if !matches!(step, Step::Expect(_)) {

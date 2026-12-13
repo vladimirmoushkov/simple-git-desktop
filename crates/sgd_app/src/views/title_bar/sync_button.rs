@@ -113,6 +113,7 @@ impl TitleBar {
                 div().id("sync-primary-area").flex().child(
                     div()
                         .id("sync-primary")
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .key_context("SgSyncButton")
                         .track_focus(&focus_primary)
                         // The pointer is tracked on the segment itself (it occludes whatever is behind it).
@@ -158,6 +159,7 @@ impl TitleBar {
             .child(
                 div()
                     .id("sync-menu-button")
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .key_context("SgSyncButton")
                     .track_focus(&focus_menu)
                     .a11y({
@@ -177,7 +179,7 @@ impl TitleBar {
                     .w(px(26.))
                     .h(px(30.))
                     .rounded_r(px(6.))
-                    .bg(menu_bg)
+                    .bg(if menu_open { menu_hover } else { menu_bg })
                     .text_color(menu_fg)
                     .when(menu_command.enabled, |d| d.cursor_pointer().hover(move |s| s.bg(menu_hover)))
                     .when(!menu_open, |d| d.tooltip(tip(menu_command.tooltip.clone())))
@@ -188,7 +190,7 @@ impl TitleBar {
                         }
                     }))
                     .child(probe("sync:menu-button"))
-                    .child(icon(ic::CHEVRON_DOWN, 14., menu_fg)),
+                    .child(super::icons::chevron("sync-chevron", menu_open, menu_fg, cx)),
             )
             .child(popups)
     }

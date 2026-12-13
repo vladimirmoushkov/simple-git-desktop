@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{FlyoutKind, TitleBar};
 use crate::controls::a11y::{A11y, AccessibleExt as _};
-use crate::kit::{ic, icon, middle_text, probe, tip};
+use crate::kit::{icon, middle_text, probe, tip};
 use crate::palette::Palette;
 
 /// What a chip shows.
@@ -50,6 +50,7 @@ impl TitleBar {
             .a11y(A11y::button(name).help(text.clone()).expanded(open).disabled(!enabled))
             .track_focus(&focus)
             .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .relative()
             .flex()
             .flex_row()
@@ -64,7 +65,10 @@ impl TitleBar {
             .border_color(line)
             .bg(bg)
             .text_color(fg)
-            .when(enabled, |d| d.cursor_pointer().when(!open, |d| d.hover(move |s| s.bg(hover))))
+            .when(enabled, |d| {
+                let pressed = palette.selector_open;
+                d.cursor_pointer().when(!open, |d| d.hover(move |s| s.bg(hover))).active(move |s| s.bg(pressed))
+            })
             .child(icon(leading, 16., muted).mr(px(8.)))
             .children(parent.map(|parent| {
                 div()
@@ -84,7 +88,7 @@ impl TitleBar {
                     .flex_none()
                     .ml(px(6.))
                     .child(probe(format!("chip:{}:chevron", kind.name())))
-                    .child(icon(ic::CHEVRON_DOWN, 14., muted)),
+                    .child(super::icons::chevron("selector-chevron", open, muted, cx)),
             )
             .when(!open, |d| d.tooltip(tip(tooltip)))
             .when(enabled, |d| {

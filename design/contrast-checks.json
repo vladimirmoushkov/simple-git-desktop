@@ -2,6 +2,8 @@
   ["ChromeText","ChromeBg",7.0,"title text"],
   ["ChromeMuted","ChromeBg",4.5,"status text"],
   ["ChromeText","ChromeHover",7.0,"title button hover"],
+  ["ChromeText","SelectorOpen",4.5,"pressed title button"],
+  ["ChromeAccent","SelectorOpen",3.0,"focused settings button on press"],
   ["ChromeAccent","ChromeBg",4.5,"progress text"],
   ["ChromeAccent","ChromeHover",4.5,"status-row notice button, hovered"],
   ["ChromeDanger","ChromeBg",4.5,"error text in status"],

@@ -1050,5 +1050,66 @@ fn the_app_icon_is_the_open_project_page_command_left_of_the_chip(cx: &mut TestA
         let chip = view.bounds("chip:repository").unwrap();
         assert!(icon.right() <= chip.left() + px(0.5));
         tree(&mut view).expect(Role::Button, "Simple Git Desktop on GitHub");
+        // Exercise the real edge of the button without opening a browser on the machine.
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let recorder = calls.clone();
+        let commands = view.shell.read_with(&view.cx, |shell, _| shell.commands().clone());
+        commands.update(&mut view.cx, |commands, cx| {
+            commands.set_handler(
+                workspace_commands::OPEN_PROJECT_PAGE,
+                sgd_workspace::commands::CommandHandler::new(move |_, _| recorder.set(recorder.get() + 1)),
+                cx,
+            );
+        });
+        view.draw();
+        let at = point(icon.right() - px(3.), icon.center().y);
+        let away = point(icon.right() + px(3.), icon.center().y);
+        view.cx.simulate_mouse_move(at, None, Modifiers::none());
+        view.cx.simulate_mouse_down(at, gpui::MouseButton::Left, Modifiers::none());
+        view.cx.simulate_mouse_move(away, gpui::MouseButton::Left, Modifiers::none());
+        view.cx.simulate_mouse_up(away, gpui::MouseButton::Left, Modifiers::none());
+        view.draw();
+        assert_eq!(calls.get(), 0);
+        view.click_at(at.x.as_f32(), at.y.as_f32());
+        assert_eq!(calls.get(), 1);
+        assert!(flyout(&mut view).is_none());
+        assert_eq!(view.bounds("app-icon"), Some(icon));
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn settings_responds_once_at_the_edge_and_never_opens_on_an_aborted_press(cx: &mut TestAppContext) {
+    let header = Header::new("settings_press");
+    let mut view = header.open(cx, &header.main);
+    let dialog =
+        |view: &mut ViewHarness| view.read(|workspace, cx| workspace.shell().read(cx).dialogs().read(cx).is_open());
+    let focus = title_bar(&mut view).read_with(&view.cx, |title, _| title.settings_focus.clone());
+    for (scale, reduced) in [(1., false), (1.5, false), (2., true)] {
+        view.cx.update(|_, cx| cx.set_reduce_motion(reduced));
+        view.cx.simulate_scale_factor_change(scale);
+        view.cx.simulate_resize(size(px(1040.), px(608.)));
+        view.settle();
+        let before = view.bounds("settings").unwrap();
+        let edge = point(before.left() + px(2.), before.center().y);
+        let away = point(before.center().x, before.bottom() + px(15.));
+        view.cx.simulate_mouse_move(edge, None, Modifiers::none());
+        view.cx.simulate_mouse_down(edge, gpui::MouseButton::Left, Modifiers::none());
+        view.draw();
+        assert_eq!(view.bounds("settings"), Some(before));
+        assert!(!dialog(&mut view));
+        view.cx.simulate_mouse_move(away, gpui::MouseButton::Left, Modifiers::none());
+        view.cx.simulate_mouse_up(away, gpui::MouseButton::Left, Modifiers::none());
+        view.draw();
+        assert!(!dialog(&mut view));
+        view.click_at(edge.x.as_f32(), edge.y.as_f32());
+        assert!(dialog(&mut view), "a press at the edge runs on release");
+        view.press("escape");
+        assert!(!dialog(&mut view));
+        view.cx.update(|window, cx| window.focus(&focus, cx));
+        view.press("space");
+        assert!(dialog(&mut view));
+        view.press("escape");
+        assert!(!dialog(&mut view));
+        assert_eq!(view.bounds("settings"), Some(before));
     }
 }

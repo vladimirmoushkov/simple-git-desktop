@@ -1,6 +1,9 @@
 # Install Simple Git Desktop
 
-Download the file for your system from the [Releases page](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest). Every package includes the .NET runtime. The only other thing the app needs is Git, version 2.36 or later.
+Choose the [1.0 RC1 pre-release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
+or the [latest stable release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest).
+Install Git 2.36 or later. The Rust edition runs without a .NET runtime and uses the same settings as 0.34.3.
+[Verify the download](#verify-a-download) before running an installer. The Microsoft Store updates its own edition separately.
 
 - [Windows](#windows)
 - [macOS](#macos)
@@ -17,7 +20,9 @@ Download the file for your system from the [Releases page](https://github.com/vl
 1. Run `SimpleGitDesktop-<version>-win-x64.msi`. It installs for your user only, so no administrator rights are needed. The default folder is `%LOCALAPPDATA%\Programs\Simple Git Desktop`, and the wizard lets you choose another one.
 2. Start **Simple Git Desktop** from the Start menu.
 
-The installer is not code-signed yet. If SmartScreen says *Windows protected your PC*, choose **More info › Run anyway**.
+The MSI is unsigned. Verify the checksum and source first. If you trust this download and
+[SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app)
+shows a warning, the available steps are **More info → Run anyway**. Managed devices may block the installation.
 
 A newer installer upgrades the installed version in place. To uninstall, use **Settings › Apps › Installed apps › Simple Git Desktop › Uninstall**. Your settings are kept.
 
@@ -40,7 +45,8 @@ To remove it, delete the folder.
 
 **Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported. For Git, install the Xcode Command Line Tools (`xcode-select --install`) or Git from [Homebrew](https://brew.sh); the app finds either, and both are new enough.
 
-> **Untested on a Mac.** The macOS package is built and verified on Linux: every executable is arm64 and its signature is checked. It has not yet been started on a Mac. Please [open an issue](https://github.com/vladimirmoushkov/simple-git-desktop/issues) with what you see.
+The Rust packages are built and smoke-tested on Apple silicon in CI. The
+[physical desktop checklist](RUST-REAL-MACHINES.md) covers the remaining hands-on checks.
 
 ### Disk image (`.dmg`)
 
@@ -50,14 +56,9 @@ To remove it, delete the folder.
 
 ### First start
 
-The app is ad-hoc signed and not notarized, so macOS blocks the first start of the downloaded copy. Do **one** of these:
-
-- **Finder:** open the app once and dismiss the warning. Then go to **System Settings › Privacy & Security**, click **Open Anyway** next to the message about Simple Git Desktop, and confirm.
-- **Terminal:** remove the quarantine flag, then open the app normally:
-
-  ```sh
-  xattr -dr com.apple.quarantine "/Applications/Simple Git Desktop.app"
-  ```
+The app has an ad-hoc signature and lacks Apple notarization. Verify the checksum and source first.
+After trying to open a trusted download, follow [Apple’s instructions](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
+in **System Settings → Privacy & Security → Open Anyway** if prompted.
 
 ### Portable (`.zip`)
 
@@ -67,16 +68,21 @@ To uninstall, move the app to the Trash.
 
 ## Linux
 
-**Requires** x86-64 Linux with an X11 session, or a Wayland session with Xwayland (the app is an X11 client). The `.deb`, `.rpm` and Arch packages pull in Git and the libraries the app needs through your package manager.
+The Rust build targets x86-64 Linux with glibc 2.36 or newer, Vulkan and either X11 or Wayland.
+Native packages install dependencies through your package manager. The portable archive includes a list of the required libraries.
+
+Use the filename exactly as downloaded. RC1 uses `1.0.0.rc.1` in the DEB and RPM filenames,
+`1.0.0rc.1` in the Arch filename and `1.0.0-rc.1` in the portable archive.
 
 | Distribution | Install | Uninstall |
 | --- | --- | --- |
 | Ubuntu 24.04+, Debian 12+ | `sudo apt install ./simple-git-desktop_<version>_amd64.deb` | `sudo apt remove simple-git-desktop` |
-| Fedora, RHEL 9 and its rebuilds | `sudo dnf install ./simple-git-desktop-<version>-1.x86_64.rpm` | `sudo dnf remove simple-git-desktop` |
+| Fedora | `sudo dnf install ./simple-git-desktop-<version>-1.x86_64.rpm` | `sudo dnf remove simple-git-desktop` |
 | openSUSE Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./simple-git-desktop-<version>-1.x86_64.rpm` | `sudo zypper remove simple-git-desktop` |
 | Arch Linux | `sudo pacman -U simple-git-desktop-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -R simple-git-desktop` |
 
-These were tested on Ubuntu 24.04 and 26.04, Debian 12 and 13, Fedora 42 and 45, AlmaLinux 9, openSUSE Tumbleweed and Arch Linux. Ubuntu 22.04 ships Git 2.34, which is too old, so `apt` refuses the package there; a newer Git (for example from the `git-core` PPA) is needed first, which has not been tested.
+The Rust package checks cover Ubuntu 24.04, Debian 12, Fedora 45 and Arch Linux in clean containers.
+Other distributions may need newer system libraries. The [desktop checks](RUST-REAL-MACHINES.md) cover native window behavior.
 
 The packages install the app to `/opt/simple-git-desktop`, the `simple-git-desktop` command to `/usr/bin`, and a menu entry with icons. Start it from the application menu, or from a terminal with `simple-git-desktop [path/to/checkout]`.
 

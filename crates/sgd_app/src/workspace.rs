@@ -393,6 +393,8 @@ impl Workspace {
                 history_commands::PREVIOUS_CHANGE,
                 view(|this, _, cx| this.active_pane(cx).update(cx, |pane, cx| pane.previous_change(cx))),
             ),
+            (history_commands::FIND, view(|this, window, cx| this.find_match(false, window, cx))),
+            (history_commands::FIND_PREVIOUS, view(|this, window, cx| this.find_match(true, window, cx))),
             (history_commands::SEARCH, view(|this, window, cx| this.focus_search(window, cx))),
             (repository_commands::SHOW_REPOSITORIES, flyout(FlyoutKind::Repository)),
             (repository_commands::SHOW_WORKTREES, flyout(FlyoutKind::Worktree)),
@@ -516,8 +518,18 @@ impl Workspace {
         });
     }
 
-    /// Primary+F: History's search box.
+    fn find_match(&self, previous: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shows_submodule_detail(cx) {
+            self.active_pane(cx).update(cx, |pane, cx| pane.move_match(previous, window, cx));
+        }
+    }
+
+    /// Primary+F is local to the comparison while it has focus. Everywhere else it searches History.
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comparison_scope.contains_focused(window, cx) && !self.shows_submodule_detail(cx) {
+            self.active_pane(cx).update(cx, |pane, cx| pane.open_find(window, cx));
+            return;
+        }
         self.controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::History, cx));
         self.history_tab.update(cx, |history, cx| history.focus_search(window, cx));
     }

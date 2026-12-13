@@ -95,19 +95,17 @@ pub(crate) fn parse_status(text: &str, operation: Option<String>) -> Result<Repo
         } else if let Some(value) = entry.strip_prefix("# branch.upstream ") {
             upstream = Some(value.to_string());
         } else if let Some(value) = entry.strip_prefix("# branch.ab ") {
-            // Git writes two integers here; anything else is output this cannot trust. Reading it as 0 0 would
-            // report a diverged branch as up to date, so the read fails and the caller shows that instead.
-            let count = |what: &str| -> Result<u32> {
-                what.trim()
-                    .parse::<i64>()
-                    .ok()
-                    .map(i64::unsigned_abs)
-                    .and_then(|count| u32::try_from(count).ok())
-                    .ok_or_else(|| anyhow::anyhow!("Git reported an unreadable branch comparison."))
+            let invalid = || anyhow::anyhow!("Git reported an unreadable branch comparison.");
+            let (left, right) = value.split_once(' ').ok_or_else(invalid)?;
+            let count = |text: &str, sign: char| -> Result<u32> {
+                let digits = text.strip_prefix(sign).ok_or_else(invalid)?;
+                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                digits.parse().map_err(|_| invalid())
             };
-            let mut values = value.split(' ');
-            ahead = count(values.next().unwrap_or_default())?;
-            behind = count(values.next().unwrap_or_default())?;
+            ahead = count(left, '+')?;
+            behind = count(right, '-')?;
         } else if let Some(path) = entry.strip_prefix("? ") {
             changes.push(Change {
                 path: path.to_string(),
@@ -363,4 +361,18 @@ pub(crate) fn ensure_object_id(value: &str) -> Result<()> {
 /// `git rev-parse` output paths: `Path.GetFullPath` of each value.
 pub(crate) fn path_of(value: &str) -> PathBuf {
     full_path(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_distance_requires_two_signed_counts() {
+        let status = parse_status("# branch.ab +12 -3\0", None).unwrap();
+        assert_eq!((status.ahead, status.behind), (12, 3));
+        for value in ["+1 -", "+1", "+0 -0 extra", "-1 +2", "+2 -4294967296", "+? -?"] {
+            assert!(parse_status(&format!("# branch.ab {value}\0"), None).is_err(), "{value}");
+        }
+    }
 }

@@ -156,6 +156,31 @@ fn collect_files(root: &Path, directory: &Path, entries: &mut Vec<(String, i64, 
     }
 }
 
+/// Decode a quoted include path only if its closing quote is present.
+fn include_value(raw: &str) -> Option<String> {
+    let Some(rest) = raw.strip_prefix('"') else { return Some(raw.to_string()) };
+    let mut chars = rest.chars();
+    let mut text = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let tail = chars.as_str().trim_start();
+                return (tail.is_empty() || tail.starts_with(['#', ';'])).then_some(text);
+            }
+            '\\' => text.push(match chars.next()? {
+                '"' => '"',
+                '\\' => '\\',
+                'n' => '\n',
+                't' => '\t',
+                'b' => '\x08',
+                _ => return None,
+            }),
+            _ => text.push(c),
+        }
+    }
+    None
+}
+
 /// Literal `path =` values of `[include]` and `[includeIf]` sections (resolved like Git: relative to the file, "~/" to
 /// HOME). C#: `StampReader.Includes`.
 pub(crate) fn includes(file: &Path) -> Vec<PathBuf> {
@@ -170,23 +195,14 @@ pub(crate) fn includes(file: &Path) -> Vec<PathBuf> {
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with('[') {
-            in_include = line.len() >= 8 && line[..8].eq_ignore_ascii_case("[include");
+            in_include = line.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("[include"));
             continue;
         }
-        if !in_include || line.len() < 4 || !line[..4].eq_ignore_ascii_case("path") {
+        if !in_include || !line.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("path")) {
             continue;
         }
         let Some(equals) = line.find('=') else { continue };
-        // A quoted value keeps its escapes; only a matched pair of quotes comes off (trim_matches would also
-        // strip unbalanced or doubled ones and read a different path than Git does).
-        let quoted = line[equals + 1..].trim();
-        let mut value = match quoted.strip_prefix('"') {
-            Some(rest) => {
-                let rest = rest.strip_suffix('"').unwrap_or(rest);
-                rest.replace("\\\"", "\"").replace("\\\\", "\\")
-            }
-            None => quoted.to_string(),
-        };
+        let Some(mut value) = include_value(line[equals + 1..].trim()) else { continue };
         if let Some(rest) = value.strip_prefix("~/") {
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
@@ -208,5 +224,18 @@ impl Git {
     /// have changed. C#: `ReadRepositoryStamp`.
     pub fn read_repository_stamp(&self, location: &RepositoryLocation) -> RepositoryStamp {
         read_stamp(location, &self.shared_config_files())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_includes_need_a_closing_quote_and_preserve_escaped_characters() {
+        assert_eq!(include_value(r#""a \"file\".cfg" # note"#).as_deref(), Some("a \"file\".cfg"));
+        assert_eq!(include_value(r#""dir\\a.cfg""#).as_deref(), Some(r"dir\a.cfg"));
+        assert_eq!(include_value(r#""unfinished"#), None);
+        assert_eq!(include_value(r#""escaped end\""#), None);
     }
 }

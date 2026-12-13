@@ -5,8 +5,10 @@ Guidance for AI coding agents (and humans who like checklists) working on **Simp
 
 ## What this is
 
-A cross-platform desktop Git client (Windows x64, macOS on Apple silicon, Linux x64), built with .NET 10 and Avalonia 12,
-drawn with Skia, no Electron. It is built around Git worktrees: the title bar holds **repository → worktree → branch**
+A cross-platform desktop Git client (Windows x64, macOS on Apple silicon, Linux x64). Version 1.0 on `main`
+uses Rust and GPUI. Follow [the Rust guide](docs/RUST.md#commands) to build and test it. The .NET 10
+and Avalonia 12 instructions below cover the C# edition preserved on `c_sharp/main`.
+The app is built around Git worktrees. The title bar holds **repository → worktree → branch**
 selectors. It drives the user's installed Git (2.36 or later) and reads some data in-process with libgit2 where that is
 provably identical to Git.
 Licence: GPL-3.0-or-later (0.34.3 and earlier: Apache-2.0). R32 is the earlier Windows-only WPF release, kept in `src/SimpleGit.R32` as a reference.
@@ -15,7 +17,7 @@ Licence: GPL-3.0-or-later (0.34.3 and earlier: Apache-2.0). R32 is the earlier W
 
 | Path | What it is |
 | --- | --- |
-| `crates/` | The Rust/GPUI edition being ported from `src/` (`sgd_core`, `sgd_model`, `sgd_workspace`, `sgd_app`, `sgd_trace`). Its layout, porting rules and commands are in `docs/RUST.md`; CI is `.github/workflows/rust.yml`. |
+| `crates/` | The Rust/GPUI edition (`sgd_core`, `sgd_model`, `sgd_workspace`, `sgd_app`, `sgd_trace`, `sgd_selfcheck_macros`). See `docs/RUST.md` and `.github/workflows/rust.yml`. |
 | `src/SimpleGit.Core` | Git access: process runner, reads, writes, caches. No UI. Public API is `GitRepository` (partial class, one file per topic: `GitRepository.Stash.cs`, `.SyncCommits.cs`, …). |
 | `src/SimpleGit.Workspace` | UI-free application layer: view models, workflows (`Workflow/`), commands (`Commands/`), dialogs (`Dialogs/`), the operation tracker (`Operations/`), settings (`Settings/`), formatting (`Formatting/`) and platform interfaces (`Platform/`). |
 | `src/SimpleGit.Desktop` | Avalonia app: views (`Views/*.axaml`), controls (`Controls/`, including the drawn diff), theme (`Theme/`), platform implementations (`Platform/`), headless self-checks and screenshot renders (`Shots/`), benchmarks (`Bench/`). |
@@ -78,7 +80,7 @@ dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --selfcheck 
 dotnet run --project src/SimpleGit.Desktop -c Release --no-build -- --shots artifacts/shots --area changes
 ```
 
-**The Rust edition** (`crates/`, on `gpui/*` branches) has the same two modes in its own binary, `simple-git-desktop
+**The Rust edition** (`crates/`, on `main`) has the same two modes in its own binary, `simple-git-desktop
 --selfcheck --area <name>` and `--shots <dir> --area <name>`, with the same exit-code rule. Its self-checks are the view
 tests themselves (`#[sgd_selfcheck_macros::view_test]`) run on GPUI's test platform, its renders are windows that are never
 shown; see `docs/RUST.md`, "Headless self-checks and renders". The rest of this section describes the C# app.

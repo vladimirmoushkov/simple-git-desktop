@@ -14,6 +14,16 @@ Remove anything private (repository names, paths, remote URLs) before posting. F
 
 ## Building and testing
 
+### Rust edition on `main`
+
+Follow the [Rust build and test commands](docs/RUST.md#commands). The [README](README.md#build-and-test)
+has a short walkthrough. To reproduce the package comparisons, see [Desktop benchmarks](tools/desktop-comparison/README.md).
+
+### C# edition through 0.34.3
+
+The [C# branch](https://github.com/vladimirmoushkov/simple-git-desktop/tree/c_sharp/main)
+preserves the code before the Rust merge.
+
 You need the [.NET 10 SDK](https://dotnet.microsoft.com/download) and Git. The SDK version is pinned in `global.json`.
 
 ```sh

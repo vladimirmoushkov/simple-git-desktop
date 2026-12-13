@@ -1,19 +1,17 @@
-# The Rust/GPUI port: layout and rules
+# Rust and GPUI development guide
 
-The app is being moved from .NET/Avalonia (`src/`) to Rust on GPUI, Zed's UI framework (`crates/`). The read-only
-proof of concept passed the speed gate against 0.34.3 (start-up 59–83 % faster, History and file selection 65–76 %
-faster, refresh 26 % faster, private memory 47–55 % lower; `artifacts/bench/g1b`). This file is the contract for
-everyone porting the rest. AGENTS.md still applies in full, in particular "Keep the user's data out of it" and
-"Working on someone else's machine".
+Simple Git Desktop 1.0 uses Rust and GPUI in `crates/`. See the [RC1 measurements](perf/GPUI.md) for
+the comparison with 0.34.3 and GitHub Desktop. Follow [AGENTS.md](../AGENTS.md), especially
+"Keep the user's data out of it" and "Working on someone else's machine".
 
 ## Branches and worktrees
 
-- `gpui/main` is the integration branch, in a worktree of its own beside the checkout (for example
-  `../sgd-wt/main`). Only the lead merges into it.
-- Each task has its own branch `gpui/<topic>` from `gpui/main` and its own worktree (`../sgd-wt/<topic>`), with its
-  own `target\`. Several agents build at once: run `pwsh -NoProfile -File tools/gpui/wait-memory.ps1` before every
-  cargo command, use `CARGO_BUILD_JOBS=3` and one cargo command at a time.
-- `main` stays the C# release line until the Rust app reaches parity; then the C# projects are removed.
+- `main` now contains the Rust edition. The former `gpui/main` integration branch was merged in PR #1.
+- Branch from `main` in a dedicated worktree with its own `target\`. On the maintainer's Windows machine,
+  run `pwsh -NoProfile -File tools/gpui/wait-memory.ps1` before each Cargo command, use
+  `CARGO_BUILD_JOBS=3` and run one Cargo command at a time.
+- `c_sharp/main` preserves the C# tree before the merge. The C# sources on `main` still support
+  comparison tests and packaging tools.
 - The Rust edition is licensed under GPL-3.0-or-later. Release candidates are tagged on the verified integration commit.
 
 ## Crates

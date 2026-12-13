@@ -48,11 +48,21 @@ impl Git {
                 let checkout: Vec<String> = ["checkout", option, "--", path].iter().map(|s| s.to_string()).collect();
                 self.run_mutation(&directory, &checkout, true, None)?;
             } else {
-                // The path comes from Git's own listing, but the one place this deletes a working file stays
-                // inside the checkout whatever it says (the same guard `side_text` uses).
+                // Resolve the containing directory, leaving a final symlink as the entry to remove.
                 let full = directory.join(path);
-                if full.starts_with(&directory) && full.is_file() {
-                    std::fs::remove_file(full)?;
+                match std::fs::symlink_metadata(&full) {
+                    Ok(meta) if meta.is_file() || meta.is_symlink() => {
+                        let parent = full.parent().ok_or_else(|| git_error("Invalid conflict path.", -1))?;
+                        let parent = parent.canonicalize()?;
+                        if !parent.starts_with(directory.canonicalize()?) {
+                            return Err(git_error("The conflict is outside this checkout.", -1));
+                        }
+                        let name = full.file_name().ok_or_else(|| git_error("Invalid conflict path.", -1))?;
+                        std::fs::remove_file(parent.join(name))?;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
             let add: Vec<String> = ["add", "-A", "--", path].iter().map(|s| s.to_string()).collect();

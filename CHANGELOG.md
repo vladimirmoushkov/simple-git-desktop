@@ -8,7 +8,8 @@
 
 ### Changed
 
-- Linux starts in X11 when both display servers exist, so the compositor rounds the window corners and draws its frame; a bare Wayland surface stays square. Native Wayland remains the default when no X11 display exists, and `SIMPLE_GIT_DESKTOP_WAYLAND=1` forces it.
+- Linux windows use the app's own title row, caption buttons and resize edges by default instead of a window manager frame: a framed window showed a second title bar over the app's row. The title row drags the window and double-clicking it maximizes or restores. `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1` asks for the system frame back.
+- Linux starts in X11 when both display servers exist; native Wayland remains the default when no X11 display exists, and `SIMPLE_GIT_DESKTOP_WAYLAND=1` forces it.
 
 ## 1.0.0-rc.1.build.1 — 2026-12-13
 

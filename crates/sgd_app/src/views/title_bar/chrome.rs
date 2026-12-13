@@ -5,10 +5,12 @@
 //! - **macOS**: the native traffic lights at the left, the title content inset 78 px after them and no app icon (the
 //!   traffic lights take its corner), no custom buttons. The title drags the window by hand (`start_window_move`) and
 //!   a double click zooms. Unverified (no Mac at hand), as in the C# app.
-//! - **Linux**: the system frame, unless `SIMPLE_GIT_DESKTOP_LINUX_CSD=1` asks for client decorations: then custom
-//!   buttons and resize edges on top of the move and maximize handling both frames get. The title row moves the
-//!   window by hand under either frame, as it is the drag region on Windows. Unverified across window managers, as
-//!   in the C# app.
+//! - **Linux**: client decorations by default — custom buttons and resize edges over the move and maximize
+//!   handling — because the app draws its own title row and a window manager's frame would add a second one.
+//!   `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1` asks for the system frame instead (some compositors round and
+//!   shadow the windows they frame; Mutter, for one, does not round a window it leaves undecorated). The title
+//!   row moves the window by hand under either frame, as it is the drag region on Windows. Unverified across
+//!   window managers, as in the C# app.
 //!
 //! Not ported: `X11Frame.cs` (it reads `_NET_FRAME_EXTENTS` through Xlib to fit a window to the screen before Avalonia
 //! knows its frame; GPUI sizes the window from the work area it is given, and the frame is the compositor's).
@@ -44,19 +46,19 @@ const TRAFFIC_LIGHT_INSET: f32 = 78.;
 const RESIZE_EDGE: f32 = 6.;
 
 impl Chrome {
-    pub fn for_os(os: OsFamily, linux_csd: bool) -> Chrome {
+    pub fn for_os(os: OsFamily, linux_system_frame: bool) -> Chrome {
         let kind = match os {
             OsFamily::MacOs => ChromeKind::NativeLeft,
             OsFamily::Windows => ChromeKind::CustomRight,
-            OsFamily::Linux if linux_csd => ChromeKind::CustomRight,
-            OsFamily::Linux => ChromeKind::SystemFrame,
+            OsFamily::Linux if linux_system_frame => ChromeKind::SystemFrame,
+            OsFamily::Linux => ChromeKind::CustomRight,
         };
         Chrome { kind }
     }
 
     pub fn current() -> Chrome {
-        let csd = std::env::var("SIMPLE_GIT_DESKTOP_LINUX_CSD").is_ok_and(|value| value == "1");
-        Chrome::for_os(OsInfo::current(), csd)
+        let system_frame = std::env::var("SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME").is_ok_and(|value| value == "1");
+        Chrome::for_os(OsInfo::current(), system_frame)
     }
 
     /// The custom minimize, maximize and close buttons are drawn.
@@ -101,8 +103,10 @@ impl Chrome {
         }
     }
 
-    /// The press on the title's empty part: where the system does not hit-test the window control areas, the window
-    /// starts moving, and a second press maximizes or restores it.
+    /// The press on the title row, which the caller sees in the capture phase so it counts under the chips too: a
+    /// second press without motion maximizes or restores the window. A single press does not move the window yet — the
+    /// window manager's move would take the pointer and swallow that second press, so the move starts on the first
+    /// motion past a few pixels ([`Chrome::drag_title`]) instead.
     pub fn press_title(self, click_count: usize, window: &mut Window) {
         if !self.moves_by_hand() {
             return;
@@ -113,7 +117,12 @@ impl Chrome {
             } else {
                 window.zoom_window();
             }
-        } else {
+        }
+    }
+
+    /// The pointer moved far enough with the title's press held: the window starts moving under the window manager.
+    pub fn drag_title(self, window: &mut Window) {
+        if self.moves_by_hand() {
             window.start_window_move();
         }
     }
@@ -192,17 +201,17 @@ mod tests {
     }
 
     #[test]
-    fn linux_uses_the_system_frame_unless_client_decorations_are_asked_for() {
-        let system = Chrome::for_os(OsFamily::Linux, false);
+    fn linux_draws_its_own_chrome_unless_the_system_frame_is_asked_for() {
+        let client = Chrome::for_os(OsFamily::Linux, false);
+        assert_eq!(client.kind, ChromeKind::CustomRight);
+        assert!(client.shows_caption_buttons());
+        assert!(client.titlebar_options().appears_transparent);
+        assert!(client.moves_by_hand());
+        let system = Chrome::for_os(OsFamily::Linux, true);
         assert_eq!(system.kind, ChromeKind::SystemFrame);
         assert!(!system.shows_caption_buttons() && system.shows_app_icon());
         assert!(!system.titlebar_options().appears_transparent);
         // The row is the drag region under the system frame too, as on Windows.
         assert!(system.moves_by_hand());
-        let client = Chrome::for_os(OsFamily::Linux, true);
-        assert_eq!(client.kind, ChromeKind::CustomRight);
-        assert!(client.shows_caption_buttons());
-        assert!(client.titlebar_options().appears_transparent);
-        assert!(client.moves_by_hand());
     }
 }

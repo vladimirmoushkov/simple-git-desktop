@@ -50,7 +50,24 @@ impl TitleBar {
             .a11y(A11y::button(name).help(text.clone()).expanded(open).disabled(!enabled))
             .track_focus(&focus)
             .occlude()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The chip occludes the title row, so the row's press and move handlers never see events over it:
+            // the chip reports them to the row, which drags the window from a motion and maximizes on a second
+            // press, while a click that never moves still toggles the flyout below.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(
+                    |this: &mut TitleBar,
+                     event: &gpui::MouseDownEvent,
+                     window,
+                     cx: &mut gpui::Context<'_, TitleBar>| {
+                        if event.button == gpui::MouseButton::Left {
+                            this.title_pressed(event, window);
+                        }
+                        cx.stop_propagation()
+                    },
+                ),
+            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, _| this.title_moved(event, window)))
             .relative()
             .flex()
             .flex_row()

@@ -52,6 +52,41 @@ impl ThemeSettingsProvider for AppFonts {
 
 const MIN_SIZE: (f32, f32) = (1040., 608.);
 
+/// The display server the app starts in, on Linux.
+///
+/// Both backends stay supported: native Wayland when the session names none but Wayland (or
+/// `SIMPLE_GIT_DESKTOP_WAYLAND=1` asks for it), X11 otherwise. X11 is the default where both exist
+/// because a compositor rounds the corners and draws the shadow and the frame of the windows it
+/// decorates itself, and does not round a bare Wayland surface: under Wayland the app would be the
+/// only square window on the desktop (GTK applications draw their own rounded client decorations,
+/// XWayland applications get the compositor's frame). The C# edition ran on X11 too.
+#[cfg(target_os = "linux")]
+fn graphical_environment() -> gpui::WindowingRequest {
+    gpui::WindowingRequest::Windowed(preferred_environment(
+        std::env::var("SIMPLE_GIT_DESKTOP_WAYLAND").is_ok_and(|value| value == "1"),
+        &gpui::GraphicalEnvironment::detect(),
+    ))
+}
+
+/// The environment [`preferred_environment`] decides on; split out so the choice is testable.
+///
+/// The names it drops become `None`, so the request never carries an empty display name (which
+/// the platform would read as "no display server" anyway, but only by luck).
+#[cfg(target_os = "linux")]
+fn preferred_environment(wayland_override: bool, detected: &gpui::GraphicalEnvironment) -> gpui::GraphicalEnvironment {
+    let is_set = |value: &Option<std::ffi::OsString>| value.as_ref().is_some_and(|display| !display.is_empty());
+    let has_wayland = is_set(&detected.wayland_display);
+    let has_x11 = is_set(&detected.x11_display);
+    // Wayland when the override asks for it and it exists, or when X11 does not; X11 otherwise.
+    let want_wayland = has_wayland && (wayland_override || !has_x11);
+    let want_x11 = has_x11 && !want_wayland;
+    gpui::GraphicalEnvironment {
+        wayland_display: want_wayland.then(|| detected.wayland_display.clone()).flatten(),
+        x11_display: want_x11.then(|| detected.x11_display.clone()).flatten(),
+        ..detected.clone()
+    }
+}
+
 fn palette_for(cx: &App) -> Palette {
     match std::env::var("SGD_THEME").ok().as_deref() {
         Some("dark") => Palette::dark(),
@@ -176,7 +211,10 @@ pub fn run() {
     settings.load();
     // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
     // `ShutdownMode.OnLastWindowClose` did not).
-    application().with_assets(Assets).with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
+    let app = application();
+    #[cfg(target_os = "linux")]
+    let app = app.with_windowing(graphical_environment());
+    app.with_assets(Assets).with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
         crate::bench::init(cx);
         crate::platform::app_menu::install(cx);
         init_globals(cx);
@@ -250,4 +288,54 @@ fn log_events(workspace: &gpui::Entity<Workspace>, path: std::path::PathBuf, cx:
         }
     })
     .detach();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::preferred_environment;
+
+    fn env(wayland: Option<&str>, x11: Option<&str>) -> gpui::GraphicalEnvironment {
+        gpui::GraphicalEnvironment {
+            wayland_display: wayland.map(std::ffi::OsString::from),
+            x11_display: x11.map(std::ffi::OsString::from),
+            ..Default::default()
+        }
+    }
+
+    fn named(environment: &gpui::GraphicalEnvironment) -> (&str, &str) {
+        (
+            environment.wayland_display.as_deref().and_then(|d| d.to_str()).unwrap_or("-"),
+            environment.x11_display.as_deref().and_then(|d| d.to_str()).unwrap_or("-"),
+        )
+    }
+
+    #[test]
+    fn x11_wins_when_both_exist() {
+        let chosen = preferred_environment(false, &env(Some("wayland-0"), Some(":0")));
+        assert_eq!(named(&chosen), ("-", ":0"));
+    }
+
+    #[test]
+    fn wayland_when_no_x11() {
+        let chosen = preferred_environment(false, &env(Some("wayland-0"), None));
+        assert_eq!(named(&chosen), ("wayland-0", "-"));
+    }
+
+    #[test]
+    fn override_forces_wayland_when_it_exists() {
+        let chosen = preferred_environment(true, &env(Some("wayland-0"), Some(":0")));
+        assert_eq!(named(&chosen), ("wayland-0", "-"));
+    }
+
+    #[test]
+    fn override_without_wayland_stays_on_x11() {
+        let chosen = preferred_environment(true, &env(None, Some(":0")));
+        assert_eq!(named(&chosen), ("-", ":0"));
+    }
+
+    #[test]
+    fn empty_display_names_count_as_absent() {
+        let chosen = preferred_environment(false, &env(Some(""), Some("")));
+        assert_eq!(named(&chosen), ("-", "-"));
+    }
 }

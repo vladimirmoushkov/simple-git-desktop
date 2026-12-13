@@ -81,6 +81,7 @@
   ["DiffLineNumber","DiffLineHoverGutter",4.0,"line numbers under the pointer"],
   ["DiffAddedMark","DiffLineHoverGutter",4.5,"+ mark under the pointer"],
   ["DiffRemovedMark","DiffLineHoverGutter",4.5,"- mark under the pointer"],
+  ["Accent","DiffLinePickedGutter",3.0,"checked line selection box"],
   ["Accent","DiffAddedBg",3.0,"picked-line bar on an added line"],
   ["Accent","DiffRemovedBg",3.0,"picked-line bar on a removed line"],
   ["FocusRing","DiffLinePickedGutter",3.0,"keyboard line in a picked gutter"],

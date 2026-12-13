@@ -153,7 +153,9 @@ heading level in UIA.
 
 The main window uses the same helpers as dialogs. The drawn diff exposes a focusable Comparison group with the
 selected side and the range in display rows and columns. It does not construct the selected text on each frame.
-Picking changed lines has a separate polite status node. GPUI still lacks text runs for individual diff characters.
+Picking changed lines has a separate polite status node. Each gutter targets a specific pane and row.
+`line_id` maps that position to a source id for the selection bitset. Only when an accessibility client is
+connected does the diff expose the visible line checkboxes as individual controls. GPUI still lacks text runs for individual diff characters.
 
 ## Tests
 

@@ -56,9 +56,9 @@ fn row_with(doc: &Document, layout: Layout, pane: usize, text: &str) -> usize {
         .unwrap_or_else(|| panic!("no row shows {text:?} in pane {pane}"))
 }
 
-fn toggle(app: &Harness, cx: &mut TestAppContext, layout: Layout, row: usize) -> Option<bool> {
+fn toggle(app: &Harness, cx: &mut TestAppContext, layout: Layout, pane: usize, row: usize) -> Option<bool> {
     let lines = lines(app, cx);
-    lines.update(cx, |lines, cx| lines.toggle_row(layout, row, cx))
+    lines.update(cx, |lines, cx| lines.toggle_line(layout, pane, row, cx))
 }
 
 /// (enabled, visible, tooltip) of a command.
@@ -103,12 +103,14 @@ fn picked_lines_are_staged_through_the_tracker_and_the_file_stays_selected(cx: &
     assert!(!command(&app, cx, changes_commands::UNSTAGE_LINES).1);
     assert!(!command(&app, cx, changes_commands::CLEAR_LINES).0);
 
-    // A Split row is one unit: the replaced "two" takes its removed and its added line; "four-b" stands alone.
+    // Both sides of the replacement are needed to replace "two". The added "four-b" stands alone.
     let replaced = row_with(&doc, Layout::Split, 1, "TWO");
-    assert_eq!(toggle(&app, cx, Layout::Split, replaced), Some(true));
+    assert_eq!(toggle(&app, cx, Layout::Split, 0, replaced), Some(true));
+    assert_eq!(lines.read_with(cx, |lines, _| lines.line_picked(Layout::Stacked, 1, replaced)), Some(false));
+    assert_eq!(toggle(&app, cx, Layout::Split, 1, replaced), Some(true));
     let alone = row_with(&doc, Layout::Split, 1, "four-b");
-    assert_eq!(toggle(&app, cx, Layout::Split, alone), Some(true));
-    assert_eq!(toggle(&app, cx, Layout::Split, row_with(&doc, Layout::Split, 0, "one")), None, "context");
+    assert_eq!(toggle(&app, cx, Layout::Split, 1, alone), Some(true));
+    assert_eq!(toggle(&app, cx, Layout::Split, 0, row_with(&doc, Layout::Split, 0, "one")), None, "context");
     assert_eq!(lines.read_with(cx, |lines, _| (lines.count(), lines.summary())), (3, "3 lines selected".to_string()));
     let announcement = lines.read_with(cx, |lines, _| lines.announcement().to_string());
     assert_eq!(announcement, "Added line 5 selected. 3 lines selected in all.");
@@ -146,7 +148,7 @@ fn picked_lines_of_a_staged_file_are_unstaged(cx: &mut TestAppContext) {
 
     // Unified: one line per row; only the added "four-b" goes back.
     let row = row_with(&doc, Layout::Unified, 0, "four-b");
-    assert_eq!(toggle(&app, cx, Layout::Unified, row), Some(true));
+    assert_eq!(toggle(&app, cx, Layout::Unified, 0, row), Some(true));
     assert!(command(&app, cx, changes_commands::UNSTAGE_LINES).0);
     assert!(apply(&app, cx, None));
     assert_eq!(index_text(&repo, "f.txt"), "one\nTWO\nthree\nfour-a\nfive\n");
@@ -155,7 +157,7 @@ fn picked_lines_of_a_staged_file_are_unstaged(cx: &mut TestAppContext) {
     // Every change left: the file has nothing staged any more, and the selection follows it to Unstaged.
     let doc = wait_shown(&app, cx, "f.txt", DiffKind::Index);
     let rows = doc.row_count(Layout::Unified);
-    lines.update(cx, |lines, cx| lines.set_rows(Layout::Unified, 0..rows, true, cx));
+    lines.update(cx, |lines, cx| lines.set_rows(Layout::Unified, 0, 0..rows, true, cx));
     assert_eq!(lines.read_with(cx, |lines, _| lines.count()), 4);
     assert!(apply(&app, cx, None));
     assert_eq!(index_text(&repo, "f.txt"), FIVE);
@@ -194,7 +196,7 @@ fn lines_of_a_new_file_are_staged_and_the_file_shows_in_both_lists(cx: &mut Test
     let new = app.unstaged(cx, "n.txt");
     app.changes.update(cx, |changes, cx| changes.select(Some(&new), cx));
     let doc = wait_shown(&app, cx, "n.txt", DiffKind::Untracked);
-    toggle(&app, cx, Layout::Split, row_with(&doc, Layout::Split, 1, "y"));
+    toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "y"));
     assert!(apply(&app, cx, None));
     assert_eq!(index_text(&repo, "n.txt"), "y\n");
     assert_eq!(status(&repo), [("AM".to_string(), "n.txt".to_string())]);
@@ -236,7 +238,7 @@ fn a_filtered_file_clears_its_picked_lines_and_says_why(cx: &mut TestAppContext)
     let app = Harness::open(cx, &repo);
     let doc = wait_shown(&app, cx, "a.dat", DiffKind::Worktree);
     let lines = lines(&app, cx);
-    toggle(&app, cx, Layout::Split, row_with(&doc, Layout::Split, 1, "two"));
+    toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "two"));
     // The check runs on a worker after the first pick; its answer clears the pick and disables the commands.
     assert!(pump(cx, |cx| lines.read_with(cx, |lines, _| !lines.enabled())), "the filter was not found");
     assert_eq!(lines.read_with(cx, |lines, _| lines.count()), 0);
@@ -253,7 +255,7 @@ fn a_refresh_that_reads_the_same_file_keeps_the_picked_lines(cx: &mut TestAppCon
     let app = Harness::open(cx, &repo);
     let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
     let lines = lines(&app, cx);
-    toggle(&app, cx, Layout::Split, row_with(&doc, Layout::Split, 1, "four-b"));
+    toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
     app.refresh(cx);
     assert_eq!(lines.read_with(cx, |lines, _| lines.count()), 1, "F5 on an unchanged file keeps the selection");
     // The file changes above the picked line: the line moved, so it is no longer the line that was picked.
@@ -263,7 +265,7 @@ fn a_refresh_that_reads_the_same_file_keeps_the_picked_lines(cx: &mut TestAppCon
     assert_eq!(lines.read_with(cx, |lines, _| lines.count()), 0);
     // Changed text elsewhere keeps a picked line whose number and text stay.
     let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
-    toggle(&app, cx, Layout::Split, row_with(&doc, Layout::Split, 1, "four-b"));
+    toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
     sandbox.write(&repo, "f.txt", &format!("zero\n{}", FIVE_CHANGED.replace("TWO", "TWO!")));
     app.refresh(cx);
     assert!(pump(cx, |cx| lines.read_with(cx, |lines, _| !lines.is_for(&doc))));

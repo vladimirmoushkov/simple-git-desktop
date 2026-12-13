@@ -116,6 +116,20 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "line-selection",
                 vec![Step::Keys("f6 space"), Step::Shot("picked"), Step::Keys("shift-f10"), Step::Shot("menu")],
             ));
+            scenes.push(scene(
+                "line-sides",
+                vec![
+                    // publishing.md has one staged replacement. Let the comparison finish before Space.
+                    Step::Click("staged:0"),
+                    Step::Shot("ready"),
+                    Step::Keys("f6 space"),
+                    Step::Shot("removed"),
+                    Step::Keys("right space left space"),
+                    Step::Shot("added"),
+                    Step::Click("layout:stacked"),
+                    Step::Shot("stacked"),
+                ],
+            ));
             scenes.push(scene("file-actions", vec![Step::Click("toolbar:more"), Step::Shot("")]));
             scenes
         }

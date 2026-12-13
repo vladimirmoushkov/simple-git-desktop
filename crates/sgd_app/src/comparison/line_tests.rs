@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, Role, TestAppContext};
 use sgd_workspace::commands::changes_commands;
-use sgd_workspace::workflow::{ChangeSection, LineStaging, RowPick};
+use sgd_workspace::workflow::{ChangeSection, LineStaging};
 
 use super::ComparisonPane;
 use super::view::DiffView;
@@ -59,10 +59,10 @@ fn count(view: &mut ViewHarness) -> usize {
     lines.read_with(&view.cx, |lines, _| lines.count())
 }
 
-fn row_pick(view: &mut ViewHarness, row: usize) -> RowPick {
+fn picked(view: &mut ViewHarness, pane: usize, row: usize) -> Option<bool> {
     let (lines, diff) = (lines(view), diff(view));
     let layout = diff.read_with(&view.cx, |diff, _| diff.layout());
-    lines.read_with(&view.cx, |lines, _| lines.row_pick(layout, row))
+    lines.read_with(&view.cx, |lines, _| lines.line_picked(layout, pane, row))
 }
 
 fn row_of(view: &mut ViewHarness, pane: usize, needle: &str) -> usize {
@@ -139,20 +139,35 @@ fn announcement(view: &mut ViewHarness) -> String {
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn the_after_gutter_stages_only_the_new_line_of_a_replacement(cx: &mut TestAppContext) {
+    let (_sandbox, checkout, base, mut view) = open(cx, "view_lines_after");
+    let row = row_of(&mut view, 1, "line three");
+    let at = gutter(&mut view, 1, row);
+    click(&mut view, at, Modifiers::none());
+    assert_eq!(count(&mut view), 1, "the removal on the other side stays unpicked");
+    view.click("lines:apply");
+    wait_written(&mut view);
+    assert_eq!(index(&checkout), base.replace("line 3\n", "line 3\nline three\n"));
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn a_click_on_a_changed_lines_number_picks_it_and_another_click_unpicks_it(cx: &mut TestAppContext) {
     let (_sandbox, _checkout, _base, mut view) = open(cx, "view_lines_click");
     let row = row_of(&mut view, 1, "line three");
-    assert_eq!(row_pick(&mut view, row), RowPick::Unpicked);
-    let at = gutter(&mut view, 1, row);
-    click(&mut view, at, Modifiers::none());
-    // A Split row is one unit: the removed "line 3" and the added "line three".
-    assert_eq!((count(&mut view), row_pick(&mut view, row)), (2, RowPick::Picked));
-    assert_eq!(announcement(&mut view), "Removed line 3 and added line 3 selected. 2 lines selected in all.");
-    // The other side's gutter is the same row.
-    let at = gutter(&mut view, 0, row);
-    click(&mut view, at, Modifiers::none());
-    assert_eq!(count(&mut view), 0);
-    assert_eq!(announcement(&mut view), "Removed line 3 and added line 3 deselected. No lines selected.");
+    let (left, right) = (gutter(&mut view, 0, row), gutter(&mut view, 1, row));
+    click(&mut view, right, Modifiers::none());
+    assert_eq!((picked(&mut view, 0, row), picked(&mut view, 1, row)), (Some(false), Some(true)));
+    assert_eq!(announcement(&mut view), "Added line 3 selected. 1 line selected in all.");
+    let tree = A11yTree::of(&mut view.cx);
+    assert_eq!(tree.expect(Role::CheckBox, "Added line 3").toggled.as_deref(), Some("True"));
+    assert_eq!(tree.expect(Role::CheckBox, "Removed line 3").toggled.as_deref(), Some("False"));
+    click(&mut view, left, Modifiers::none());
+    assert_eq!(count(&mut view), 2);
+    assert_eq!(announcement(&mut view), "Removed line 3 selected. 2 lines selected in all.");
+    click(&mut view, right, Modifiers::none());
+    assert_eq!((picked(&mut view, 0, row), picked(&mut view, 1, row)), (Some(true), Some(false)));
+    click(&mut view, left, Modifiers::none());
+    assert_eq!(announcement(&mut view), "Removed line 3 deselected. No lines selected.");
     // Context has nothing to pick; a press in the text is a text caret, as before.
     let context = row_of(&mut view, 0, "line 1");
     let at = gutter(&mut view, 0, context);
@@ -162,6 +177,65 @@ fn a_click_on_a_changed_lines_number_picks_it_and_another_click_unpicks_it(cx: &
     assert_eq!(count(&mut view), 0);
     let diff = diff(&mut view);
     assert!(diff.read_with(&view.cx, |diff, _| diff.selection().is_some_and(|s| s.is_empty())));
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn a_range_stays_in_the_starting_gutter_and_keeps_its_side_across_layouts(cx: &mut TestAppContext) {
+    let (_sandbox, _checkout, _base, mut view) = open(cx, "view_lines_ranges");
+    let first = row_of(&mut view, 1, "line three");
+    let last = row_of(&mut view, 1, "line fifty");
+    let left = gutter(&mut view, 0, first);
+    let right = gutter(&mut view, 1, last);
+    drag(&mut view, left, right);
+    assert_eq!(count(&mut view), 2);
+    for row in [first, last] {
+        assert_eq!((picked(&mut view, 0, row), picked(&mut view, 1, row)), (Some(true), Some(false)));
+    }
+    view.click("layout:stacked");
+    view.settle();
+    assert_eq!(picked(&mut view, 0, first), Some(true));
+    let after = gutter(&mut view, 1, first);
+    let before = gutter(&mut view, 0, first);
+    let diff = diff(&mut view);
+    for (point, pane) in [(after, 1), (before, 0)] {
+        view.cx.simulate_mouse_move(point, None, Modifiers::none());
+        view.draw();
+        assert_eq!(diff.read_with(&view.cx, |diff, _| diff.hovered_line()), Some((pane, first)));
+    }
+    view.click("lines:clear");
+    click(&mut view, after, Modifiers::none());
+    let last_before = gutter(&mut view, 0, last);
+    click(&mut view, last_before, Modifiers::shift());
+    assert_eq!(count(&mut view), 2);
+    for row in [first, last] {
+        assert_eq!((picked(&mut view, 0, row), picked(&mut view, 1, row)), (Some(false), Some(true)));
+    }
+    view.click("layout:unified");
+    view.settle();
+    let removed = row_of(&mut view, 0, "line 3");
+    let added = row_of(&mut view, 0, "line three");
+    assert_eq!(picked(&mut view, 0, removed), Some(false));
+    assert_eq!(picked(&mut view, 0, added), Some(true));
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn filler_and_space_below_the_last_line_are_not_targets(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_lines_empty_gutter");
+    let checkout = sandbox.repository("repo", &[(FILE, "one\n")]);
+    sandbox.write(&checkout, FILE, "one\ntwo\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    wait_rows(&mut view);
+    let row = row_of(&mut view, 1, "two");
+    let left = gutter(&mut view, 0, row);
+    let right = gutter(&mut view, 1, row);
+    let below = Point { x: right.x, y: right.y + gpui::px(24.0) };
+    for at in [left, below] {
+        click(&mut view, at, Modifiers::none());
+        assert_eq!(count(&mut view), 0);
+        assert!(diff(&mut view).read_with(&view.cx, |diff, _| diff.hovered_line().is_none()));
+    }
+    click(&mut view, right, Modifiers::none());
+    assert_eq!(count(&mut view), 1);
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -198,6 +272,8 @@ fn the_bar_counts_the_picked_lines_and_stage_stages_them(cx: &mut TestAppContext
     let at = gutter(&mut view, 1, row);
     click(&mut view, at, Modifiers::none());
     assert!(view.bounds("lines:apply").is_some(), "the bar shows");
+    let at = gutter(&mut view, 0, row);
+    click(&mut view, at, Modifiers::none());
     let tree = A11yTree::of(&mut view.cx);
     tree.expect(Role::Group, "Selected lines");
     tree.expect(Role::Label, "2 lines selected");
@@ -228,27 +304,31 @@ fn space_picks_arrows_move_escape_clears_and_enter_stages(cx: &mut TestAppContex
     let (_sandbox, checkout, base, mut view) = open(cx, "view_lines_keys");
     view.press("f6");
     let diff = diff(&mut view);
-    // Space picks the first changed row in view and puts the keyboard's line there.
+    // Space starts in the first gutter. Left and Right move the ring without changing the picks.
     view.press("space");
     let first = row_of(&mut view, 1, "line three");
-    assert_eq!(diff.read_with(&view.cx, |diff, _| diff.line_cursor()), Some(first));
-    assert_eq!(count(&mut view), 2);
-    // Down goes to the next changed row (the next hunk), Space picks it too.
-    view.press("down");
+    let cursor = |view: &ViewHarness| diff.read_with(&view.cx, |diff, _| diff.line_cursor());
+    assert_eq!(cursor(&view), Some((0, first)));
+    assert_eq!(count(&mut view), 1);
+    view.press("right");
+    assert_eq!(cursor(&view), Some((1, first)));
+    assert_eq!(announcement(&mut view), "Added line 3, not selected.");
+    view.press("space down");
     let second = row_of(&mut view, 1, "line fifty");
-    assert_eq!(diff.read_with(&view.cx, |diff, _| diff.line_cursor()), Some(second));
+    assert_eq!(cursor(&view), Some((1, second)));
     view.press("space");
-    assert_eq!(count(&mut view), 4);
-    view.press("up space");
-    assert_eq!(count(&mut view), 2, "Space on a picked row unpicks it");
+    assert_eq!(count(&mut view), 3);
+    view.press("up left space");
+    assert_eq!(cursor(&view), Some((0, first)));
+    assert_eq!(count(&mut view), 2, "Space on a picked line unpicks only it");
     // Esc clears the lines and the keyboard's line.
     view.press("escape");
     assert_eq!(count(&mut view), 0);
     assert_eq!(diff.read_with(&view.cx, |diff, _| diff.line_cursor()), None);
-    // Enter stages what is picked.
+    // Enter stages just the removed line.
     view.press("space enter");
     wait_written(&mut view);
-    assert_eq!(index(&checkout), base.replace("line 3\n", "line three\n"));
+    assert_eq!(index(&checkout), base.replace("line 3\n", ""));
 }
 
 #[sgd_selfcheck_macros::view_test]
@@ -326,6 +406,27 @@ fn picked_lines_of_a_staged_file_are_unstaged(cx: &mut TestAppContext) {
     view.click("lines:apply");
     wait_written(&mut view);
     let expected = base.replace("line 3\n", "line three\n").replace("line 50\n", "line fifty\n");
+    assert_eq!(index(&checkout), expected);
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn unstaging_a_removal_in_stacked_keeps_the_addition(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_lines_unstage_before");
+    let (checkout, base) = fixture(&sandbox);
+    common::run(&checkout, &["add", FILE]);
+    let mut view = ViewHarness::open(cx, &checkout);
+    view.click("staged:0");
+    wait_rows(&mut view);
+    view.click("layout:stacked");
+    view.settle();
+    let row = row_of(&mut view, 0, "line 3");
+    let at = gutter(&mut view, 0, row);
+    click(&mut view, at, Modifiers::none());
+    assert_eq!(count(&mut view), 1);
+    view.click("lines:apply");
+    wait_written(&mut view);
+    let expected =
+        base.replace("line 3\n", "line 3\nline three\n").replace("line 50\n", "line fifty\nline fifty-one\n");
     assert_eq!(index(&checkout), expected);
 }
 

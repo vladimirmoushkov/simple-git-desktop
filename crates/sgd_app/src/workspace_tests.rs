@@ -399,6 +399,7 @@ fn without_git_the_welcome_view_says_git_is_required_and_check_again_finds_one_i
     view.settle();
     let tree = A11yTree::of(&mut view.cx);
     tree.expect(gpui::Role::Heading, "Git is required");
+    assert!(view.bounds("welcome:no-git").is_some());
     tree.expect(gpui::Role::Button, "Get Git…");
     tree.expect(gpui::Role::Button, "Check again");
     let notice = view.shell.read_with(&view.cx, |shell, _| shell.git_missing_notice());

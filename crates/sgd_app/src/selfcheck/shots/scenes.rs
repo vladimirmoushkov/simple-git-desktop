@@ -11,11 +11,24 @@ pub enum FixtureKind {
     Changes,
     Stash,
     Submodule,
+    Sync,
+    Orchard,
 }
 
 pub fn make_fixture(kind: FixtureKind) -> Fixture {
     match kind {
         FixtureKind::Changes => fixture::changes("shots-changes", false, false),
+        FixtureKind::Orchard => fixture::orchard(),
+        FixtureKind::Sync => {
+            let fixture = fixture::changes("shots-sync", false, false);
+            let dir = &fixture.checkout;
+            // A local tracking ref gives this fixture a real upstream, one commit behind.
+            use crate::views::test_support::common::run;
+            run(dir, &["remote", "add", "origin", "."]);
+            run(dir, &["update-ref", "refs/remotes/origin/main", "HEAD^"]);
+            run(dir, &["branch", "--set-upstream-to=origin/main", "main"]);
+            fixture
+        }
         FixtureKind::Stash => fixture::changes("shots-stash", true, false),
         FixtureKind::Submodule => fixture::changes("shots-submodules", false, true),
     }
@@ -36,6 +49,11 @@ pub enum Step {
     Keys(&'static str),
     /// Clicks the middle of a bounds probe (`kit::probe`): "unstaged:0", "commit:0".
     Click(&'static str),
+    /// Inject an empty discovery service when opening this window.
+    NoGit,
+    Hover(&'static str),
+    /// A named control must actually be on screen before the shot counts.
+    Expect(&'static str),
     Wait(u64),
     /// Writes `<area>-<scene>-<theme>-<size>[-<name>].png`.
     Shot(&'static str),
@@ -62,6 +80,14 @@ fn command(name: &'static str, id: &'static str) -> Scene {
     scene(name, vec![Step::Command(id), Step::Wait(300), Step::Shot("")])
 }
 
+fn sync_menu() -> Scene {
+    Scene {
+        name: "sync-menu",
+        fixture: Some(FixtureKind::Sync),
+        steps: vec![Step::Click("sync:menu-button"), Step::Expect("menu:sync.fetch"), Step::Shot("")],
+    }
+}
+
 /// The area's name as the files carry it.
 pub fn area_name(area: &str) -> &'static str {
     super::SHOT_AREAS.iter().copied().find(|known| *known == area).unwrap_or("shell")
@@ -77,6 +103,12 @@ pub fn of_area(area: &str) -> Vec<Scene> {
             scene("history", vec![Step::Tab(Tab::History), Step::Shot("")]),
             scene("history-selected", vec![Step::Tab(Tab::History), Step::Click("commit:0"), Step::Shot("")]),
             Scene { name: "welcome", fixture: None, steps: vec![Step::Shot("")] },
+            Scene {
+                name: "no-git",
+                fixture: None,
+                steps: vec![Step::NoGit, Step::Expect("welcome:no-git"), Step::Shot("")],
+            },
+            scene("folder-hover", vec![Step::Hover("status:folder"), Step::Shot("")]),
             scene("focus-next-pane", vec![Step::Keys("f6"), Step::Shot("")]),
             scene("busy", vec![Step::Status("busy"), Step::Shot("")]),
             scene("error", vec![Step::Status("error"), Step::Shot("")]),
@@ -88,7 +120,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 command("repositories", repo::SHOW_REPOSITORIES),
                 command("worktrees", repo::SHOW_WORKTREES),
                 command("branches", repo::SHOW_BRANCHES),
-                command("sync-menu", repo::SHOW_SYNC_MENU),
+                sync_menu(),
             ];
             for name in [
                 "clone",
@@ -111,6 +143,23 @@ pub fn of_area(area: &str) -> Vec<Scene> {
         "changes" => {
             let mut scenes: Vec<Scene> =
                 ["confirm", "confirm-destructive", "message", "error"].into_iter().map(dialog).collect();
+            scenes.push(Scene {
+                name: "orchard",
+                fixture: Some(FixtureKind::Orchard),
+                steps: vec![
+                    Step::Click("layout:split"),
+                    Step::Click("unstaged:0"),
+                    Step::Message("Adjust watering time for dry soil"),
+                    Step::Keys("f6 space right space"),
+                    Step::Expect("lines:apply"),
+                    Step::Status("notice"),
+                    Step::Shot(""),
+                ],
+            });
+            scenes.push(scene(
+                "section-menu",
+                vec![Step::Click("more:unstaged"), Step::Expect("menu:changes.selectAll"), Step::Shot("")],
+            ));
             scenes.push(scene("commit-editor", vec![Step::Sample("commit-editor"), Step::Shot("")]));
             scenes.push(scene(
                 "line-selection",
@@ -182,10 +231,29 @@ pub fn of_area(area: &str) -> Vec<Scene> {
         ],
         // C#: `SubmoduleShots`: the Changes view of a checkout with a submodule.
         "submodules" => {
-            vec![Scene { name: "changes", fixture: Some(FixtureKind::Submodule), steps: vec![Step::Shot("")] }]
+            vec![
+                Scene { name: "changes", fixture: Some(FixtureKind::Submodule), steps: vec![Step::Shot("")] },
+                Scene {
+                    name: "add",
+                    fixture: Some(FixtureKind::Submodule),
+                    steps: vec![Step::Command(sgd_workspace::commands::submodule_commands::ADD), Step::Shot("")],
+                },
+            ]
         }
         // C#: `SyncShots`: the sync menu and its card.
-        "sync" => vec![command("sync-menu", repo::SHOW_SYNC_MENU)],
+        "sync" => vec![
+            sync_menu(),
+            Scene {
+                name: "chevron",
+                fixture: Some(FixtureKind::Sync),
+                steps: vec![Step::Hover("sync:menu-button"), Step::Wait(1000), Step::Shot("tooltip")],
+            },
+            Scene {
+                name: "commits",
+                fixture: Some(FixtureKind::Sync),
+                steps: vec![Step::Hover("sync:primary"), Step::Wait(1000), Step::Shot("card")],
+            },
+        ],
         // C#: `SpeedUpShots`: the status row's notices.
         "speedup" => vec![
             scene("notice-two", vec![Step::Status("notice-two"), Step::Shot("")]),

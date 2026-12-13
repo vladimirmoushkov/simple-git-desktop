@@ -506,7 +506,8 @@ fn a_long_path_trims_while_the_counts_and_the_tag_keep_8_px_from_the_layout_segm
     assert!(view.wait_until(|workspace, cx| workspace.commit_file_paths(cx).len() == 1));
     view.settle();
 
-    for width in [1270., 1040.] {
+    for (width, scale) in [(1270., 1.), (1040., 1.), (1040., 1.5), (1040., 2.)] {
+        view.cx.simulate_scale_factor_change(scale);
         view.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(608.)));
         view.settle();
         let additions = view.bounds("header:additions").expect("the counts are drawn");
@@ -517,6 +518,12 @@ fn a_long_path_trims_while_the_counts_and_the_tag_keep_8_px_from_the_layout_segm
         assert!(tag.right().as_f32() + 8. <= segments.origin.x.as_f32() - 2. + 0.5, "{width}: {tag:?} {segments:?}");
         assert!(additions.right() <= tag.origin.x, "{width}: {additions:?} {tag:?}");
         assert!(name.size.width.as_f32() >= 40., "{width}: {name:?}");
+        let find = view.bounds("toolbar:find").unwrap();
+        let more = view.bounds("toolbar:more").unwrap();
+        assert!(find.right() <= more.left() && more.right() <= gpui::px(width), "{scale}x: {find:?} {more:?}");
+        let tree = A11yTree::of(&mut view.cx);
+        tree.expect(Role::Button, "Find in comparison");
+        tree.expect(Role::Group, "Comparison");
     }
     // At the minimum window the name is trimmed (with an ellipsis, as C#) and the counts and tag are whole.
     let tree = A11yTree::of(&mut view.cx);

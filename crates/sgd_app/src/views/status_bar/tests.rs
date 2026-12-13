@@ -36,6 +36,9 @@ fn the_row_shows_the_checkout_path_with_the_folder_and_terminal_buttons_at_the_s
     assert!(folder.right() <= terminal.left());
     assert!(terminal.right() <= gpui::px(382.), "the terminal button is inside the sidebar column: {terminal:?}");
     assert!(terminal.right() > gpui::px(360.));
+    view.cx.simulate_mouse_move(folder.center(), None, gpui::Modifiers::none());
+    view.draw();
+    assert_eq!(view.bounds("status:folder"), Some(folder));
     // 24 px under the title.
     assert_eq!(folder.size.height, gpui::px(20.));
     assert!(path.top() >= gpui::px(44.) && path.bottom() <= gpui::px(68.));

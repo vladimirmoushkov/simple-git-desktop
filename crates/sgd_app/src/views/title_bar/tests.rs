@@ -750,6 +750,12 @@ fn the_chevron_segment_opens_the_menu_and_a_chosen_item_runs_its_command(cx: &mu
     let mut view = header.open(cx, &header.main);
     view.click("sync:menu-button");
     assert!(menu_open(&mut view));
+    view.draw();
+    assert!(view.bounds("menu:sync.fetch").is_some(), "Fetch is actually painted");
+    let chevron = tree(&mut view);
+    let options = chevron.expect(gpui::Role::Button, "Sync options");
+    assert_eq!(options.description.as_deref(), Some("Fetch, pull, push or rewrite the remote branch"));
+    assert_eq!(options.expanded, Some(true));
     // Fetch (the first item) runs and the menu closes.
     let menu = title_bar(&mut view).read_with(&view.cx, |title_bar, _| title_bar.sync_menu.clone());
     view.cx.update(|window, cx| menu.update(cx, |menu, cx| menu.choose(ids::FETCH, window, cx)));
@@ -979,21 +985,26 @@ fn a_diverged_branch_shows_both_sections_and_the_card_stays_inside_the_minimum_w
 fn on_a_small_working_area_the_sync_button_settings_and_window_controls_stay_inside(cx: &mut TestAppContext) {
     let header = Header::new("small_screen");
     let mut view = header.open(cx, &header.main);
-    view.cx.simulate_resize(size(px(960.), px(520.)));
-    view.settle();
-    let window = window_bounds(&mut view);
-    let mut probes = vec!["sync:primary", "sync:menu-button", "settings", "chip:worktree"];
-    if super::chrome::Chrome::current().shows_caption_buttons() {
-        probes.extend(["caption:minimize", "caption:close"]);
+    for scale in [1., 1.5, 2.] {
+        view.cx.simulate_scale_factor_change(scale);
+        view.cx.simulate_resize(size(px(960.), px(520.)));
+        view.settle();
+        let window = window_bounds(&mut view);
+        let mut probes = vec!["sync:primary", "sync:menu-button", "settings", "chip:worktree"];
+        if super::chrome::Chrome::current().shows_caption_buttons() {
+            probes.extend(["caption:minimize", "caption:close"]);
+        }
+        for probe in probes {
+            let bounds = view.bounds(probe).unwrap_or_else(|| panic!("{probe} is not drawn"));
+            assert!(inside(window, bounds), "{probe} {bounds:?} is inside the 960 px window");
+        }
+        // The chips narrowed and left the drag region its 32 px.
+        let branch = view.bounds("chip:branch").unwrap();
+        let group = view.bounds("sync:group").unwrap();
+        assert!(branch.right() + px(32.) <= group.left() + px(0.5));
+        let tree = tree(&mut view);
+        tree.expect(gpui::Role::Button, "Sync options");
     }
-    for probe in probes {
-        let bounds = view.bounds(probe).unwrap_or_else(|| panic!("{probe} is not drawn"));
-        assert!(inside(window, bounds), "{probe} {bounds:?} is inside the 960 px window");
-    }
-    // The chips narrowed and left the drag region its 32 px.
-    let branch = view.bounds("chip:branch").unwrap();
-    let group = view.bounds("sync:group").unwrap();
-    assert!(branch.right() + px(32.) <= group.left() + px(0.5));
 }
 
 #[sgd_selfcheck_macros::view_test]

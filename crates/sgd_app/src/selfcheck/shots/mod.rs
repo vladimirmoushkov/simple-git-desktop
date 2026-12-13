@@ -183,6 +183,7 @@ async fn render(
     cx: &mut AsyncApp,
 ) -> Result<Vec<PathBuf>> {
     let checkout = checkout.map(Path::to_path_buf);
+    let no_git = matches!(scene.steps.first(), Some(Step::NoGit));
     let dark = theme == "dark";
     cx.update(|cx| cx.set_global(if dark { Palette::dark() } else { Palette::light() }));
     let mut settings = SettingsStore::new(SettingsLocation::resolve());
@@ -201,7 +202,11 @@ async fn render(
     };
     let handle: WindowHandle<Workspace> = cx
         .open_window(options, move |window, cx| {
-            let shell = crate::app::build_shell(settings, None, cx);
+            let discovery = no_git.then(|| {
+                std::sync::Arc::new(crate::views::test_support::SwitchableGit::default())
+                    as std::sync::Arc<dyn sgd_workspace::platform::GitDiscovery>
+            });
+            let shell = crate::app::build_shell_with_discovery(settings, None, discovery, cx);
             cx.new(|cx| Workspace::new(shell, checkout, window, cx))
         })
         .await?;
@@ -306,7 +311,13 @@ async fn run_steps(
                     in_window(handle, cx, |window, cx| window.dispatch_keystroke(keystroke, cx))?;
                 }
             }
-            Step::Click(probe) => click(handle, probe, cx).await?,
+            Step::Click(probe) | Step::Hover(probe) | Step::Expect(probe) => {
+                let position = probe_center(handle, probe, cx).await?;
+                if !matches!(step, Step::Expect(_)) {
+                    pointer(handle, position, matches!(step, Step::Click(_)), cx)?;
+                }
+            }
+            Step::NoGit => {}
             Step::Wait(milliseconds) => sleep(cx, *milliseconds).await,
             Step::Shot(shot) => {
                 settle(handle, cx).await?;
@@ -331,9 +342,11 @@ fn in_window<R>(
     cx.update_window(handle.into(), |_, window, cx| f(window, cx))
 }
 
-/// Moves the pointer to the middle of the probe and clicks, as the view tests do (the move first: GPUI's click handlers
-/// fire for the hovered element).
-async fn click(handle: WindowHandle<Workspace>, probe: &str, cx: &mut AsyncApp) -> Result<()> {
+async fn probe_center(
+    handle: WindowHandle<Workspace>,
+    probe: &str,
+    cx: &mut AsyncApp,
+) -> Result<gpui::Point<gpui::Pixels>> {
     // A window that is never shown draws only when asked: draw until the probe has its place.
     let deadline = Instant::now() + Duration::from_secs(10);
     let position = loop {
@@ -349,6 +362,16 @@ async fn click(handle: WindowHandle<Workspace>, probe: &str, cx: &mut AsyncApp) 
         }
         sleep(cx, 50).await;
     };
+    Ok(position)
+}
+
+// Send events only to this hidden window. GPUI requires a move before a click.
+fn pointer(
+    handle: WindowHandle<Workspace>,
+    position: gpui::Point<gpui::Pixels>,
+    click: bool,
+    cx: &mut AsyncApp,
+) -> Result<()> {
     let events = [
         MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::none() }.to_platform_input(),
         MouseDownEvent {
@@ -362,7 +385,7 @@ async fn click(handle: WindowHandle<Workspace>, probe: &str, cx: &mut AsyncApp) 
         MouseUpEvent { button: MouseButton::Left, position, modifiers: Modifiers::none(), click_count: 1 }
             .to_platform_input(),
     ];
-    for event in events {
+    for event in events.into_iter().take(if click { 3 } else { 1 }) {
         in_window(handle, cx, move |window, cx| {
             let event: PlatformInput = event;
             window.dispatch_event(event, cx);

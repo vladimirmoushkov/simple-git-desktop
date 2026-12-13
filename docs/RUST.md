@@ -46,6 +46,9 @@ them); the C# app stays at 0.34.3 and gets no further release.
   `&dyn Fn(Progress)`. Errors are `anyhow::Result` with `GitError` (message, exit code) as the source, matching the
   C# error text. `impl Git` is split across modules by topic (`stash.rs`, `cherry_pick.rs`, ...); shared model types
   go in `model.rs`.
+- Line staging (`sgd_core/src/line_staging.rs`) writes the index only with `git apply --cached`. For an untracked
+  file, first check its exact path with `git ls-files --others --exclude-standard -z`, then cut a creation patch
+  from `git diff --no-index` against `/dev/null`. Rolling back an intent-to-add could remove another client's staged file.
 - `sgd_workspace`: C# view models become GPUI entities (`Entity<T>`, `cx.notify()`, `EventEmitter`). C#
   `Task.Run` becomes `cx.background_spawn`; "the latest request wins" is a stored `Task<()>` that is replaced
   (dropping cancels) plus a generation number; a result is applied in `this.update(cx, ...)` right after

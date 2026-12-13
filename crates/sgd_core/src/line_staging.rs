@@ -18,8 +18,8 @@
 //!   lines are added after it would make an impossible file, so it is replaced by itself with a newline (as removed
 //!   and added again);
 //! - mode changes are left out: the index keeps its mode, as `git add -p` does when its mode question is answered no;
-//! - an untracked file is first marked with `git add --intent-to-add` and its patch read from the index, exactly as
-//!   `git add -N` followed by `git add -p`; when the write fails the mark is taken back;
+//! - an untracked file must still be untracked and unignored. Its patch comes from `git diff --no-index` against
+//!   /dev/null. Only the final creation patch touches the index, so a failed pick cannot unstage a terminal's work;
 //! - a new file stays a creation (its preimage is empty either way) unless unstaging only some of its lines, which
 //!   edits the staged file; a deleted file stays a deletion when all of it is staged, or when unstaging (the index has
 //!   no such file, so the picked lines recreate it); otherwise the patch edits the file in place. A staged rename is
@@ -272,11 +272,14 @@ fn shown_text(body: &[u8]) -> String {
     out
 }
 
+fn changed(name: &str) -> anyhow::Error {
+    git_error(format!("{name} changed since it was shown. Select the lines again."), -1)
+}
+
 /// The patch cut down to the picked lines (see the module's description), or None when no picked line is a change
 /// of `patch`. `reverse`: unstaging (the patch is applied with `--reverse`). Errors when a picked line is not in the
 /// patch or shows another text: the file changed since the comparison was read.
 fn cut(patch: &FilePatch<'_>, pick: &LinePick, reverse: bool, name: &str) -> Result<Option<Vec<u8>>> {
-    let changed = || git_error(format!("{name} changed since it was shown. Select the lines again."), -1);
     let mut removed: HashMap<u32, &str> = HashMap::with_capacity(pick.removed.len());
     for line in &pick.removed {
         removed.insert(line.number, &line.text);
@@ -294,12 +297,12 @@ fn cut(patch: &FilePatch<'_>, pick: &LinePick, reverse: bool, name: &str) -> Res
         };
         match expected {
             Some(text) if *text == shown_text(line.body) => found += 1,
-            Some(_) => return Err(changed()),
+            Some(_) => return Err(changed(name)),
             None => all = false,
         }
     }
     if found != pick.len() {
-        return Err(changed());
+        return Err(changed(name));
     }
     if found == 0 {
         return Ok(None);
@@ -497,58 +500,51 @@ impl Git {
             return Err(git_error("Select the lines to stage first.", -1));
         }
         let worktree = require_worktree(location)?;
-        let name = file_name(&request.path).to_string();
+        let name = file_name(&request.path);
         self.in_write_lock(location, &Cancel::new(), None, || {
             if let Some(reason) = self.line_staging_blocker_in(&worktree, &request.path)? {
                 return Err(git_error(reason, -1));
             }
             let untracked = request.kind == DiffKind::Untracked;
-            let path = request.path.clone();
+            let options = RunOptions { literal_paths: true, ..Default::default() };
             if untracked {
-                self.run_mutation(&worktree, &strings(&["add", "--intent-to-add", "--", &path]), true, None)?;
+                // A terminal can change the index despite our in-process lock. Require the exact file, since a
+                // directory that took its place would match its children too. Never add and roll back an intent.
+                let args = strings(&["ls-files", "--others", "--exclude-standard", "-z", "--", &request.path]);
+                let files = self.run_with(&worktree, &args, &options)?;
+                files.ensure_success(&[])?;
+                if files.output.strip_suffix('\0') != Some(request.path.as_str()) {
+                    return Err(changed(name));
+                }
             }
-            let applied = (|| {
-                // The patch as the comparison reads it, without its display options (context, whitespace).
-                let read = DiffRequest {
-                    kind: if untracked { DiffKind::Worktree } else { request.kind },
-                    full_context: false,
-                    ignore_whitespace: false,
-                    ..request.clone()
-                };
-                let args = crate::patch_arguments(&read)?;
-                let options = RunOptions { literal_paths: true, ..Default::default() };
-                let (exit_code, output, error) = self.process().run_bytes(&worktree, &args, &options)?;
-                if exit_code != 0 {
-                    let message = String::from_utf8_lossy(&error).trim().to_string();
-                    return Err(git_error(message, exit_code));
-                }
-                let patch = parse(&output)?;
-                if patch.binary {
-                    return Err(git_error(format!("{name} is a binary file: it is staged whole."), -1));
-                }
-                if patch.submodule {
-                    return Err(git_error(format!("{name} is a submodule: it is staged whole."), -1));
-                }
-                if patch.symlink {
-                    return Err(git_error(format!("{name} is a symbolic link: it is staged whole."), -1));
-                }
-                let Some(cut) = cut(&patch, pick, reverse, &name)? else {
-                    return Err(git_error(format!("{name} changed since it was shown. Select the lines again."), -1));
-                };
-                let mut args = strings(&["apply", "--cached", "--whitespace=nowarn"]);
-                if reverse {
-                    args.push("--reverse".into());
-                }
-                args.push("-".into());
-                let options = RunOptions { input: Some(cut), ..Default::default() };
-                self.run_write(&worktree, &args, &options)?.ensure_success(&[])
-            })();
-            if applied.is_err() && untracked {
-                // Back to untracked, as before (the intent-to-add entry is the only thing the write added).
-                let undo = strings(&["rm", "--cached", "--force", "--quiet", "--", &path]);
-                let _ = self.run_mutation(&worktree, &undo, true, None);
+            // Read the same patch as the comparison without its display options. A no-index diff exits 1 for
+            // differences. Its creation patch lets Git reject an entry staged even after the check above.
+            let read = DiffRequest { full_context: false, ignore_whitespace: false, ..request.clone() };
+            let args = crate::patch_arguments(&read)?;
+            let (exit_code, output, error) = self.process().run_bytes(&worktree, &args, &options)?;
+            let no_index_difference = untracked && exit_code == 1 && !output.is_empty();
+            if exit_code != 0 && !no_index_difference {
+                let message = String::from_utf8_lossy(&error).trim().to_string();
+                return Err(git_error(message, exit_code));
             }
-            applied
+            let patch = parse(&output)?;
+            if patch.binary {
+                return Err(git_error(format!("{name} is a binary file: it is staged whole."), -1));
+            }
+            if patch.submodule {
+                return Err(git_error(format!("{name} is a submodule: it is staged whole."), -1));
+            }
+            if patch.symlink {
+                return Err(git_error(format!("{name} is a symbolic link: it is staged whole."), -1));
+            }
+            let cut = cut(&patch, pick, reverse, name)?.ok_or_else(|| changed(name))?;
+            let mut args = strings(&["apply", "--cached", "--whitespace=nowarn"]);
+            if reverse {
+                args.push("--reverse".into());
+            }
+            args.push("-".into());
+            let options = RunOptions { input: Some(cut), ..Default::default() };
+            self.run_write(&worktree, &args, &options)?.ensure_success(&[])
         })
     }
 }

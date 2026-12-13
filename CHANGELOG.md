@@ -21,6 +21,10 @@ screens, settings file and packages, starting faster and using about half the me
 - **Settings' About group shows the legal notices**: the copyright, that the program is free software under the GPL version 3 or later without a warranty, and that the license and the notices of the included software are in the installation's `licenses` folder and on the project page.
 - **Every package carries the license texts**: `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.md` and the licenses of the Inter and JetBrains Mono fonts (the Inter license text was missing), and in the Rust edition the generated list of every crate with its license (`THIRD-PARTY-LICENSES.txt`).
 
+### Fixed
+
+- **Line staging preserves changes staged elsewhere.** If another Git client stages a new file while its comparison is open, trying to stage lines from that comparison leaves the staged version intact.
+
 ## 0.34.3 — 2026-12-09
 
 The app icon in the window, and the checkout's folder and terminal next to the repository.

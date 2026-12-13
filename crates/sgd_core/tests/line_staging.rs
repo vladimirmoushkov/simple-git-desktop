@@ -351,6 +351,21 @@ fn a_new_crlf_file_is_normalized_as_git_add_would_with_autocrlf() {
 }
 
 #[test]
+fn an_untracked_pick_respects_the_files_line_ending_attributes() {
+    let sandbox = Sandbox::new("lines_attributes");
+    let dir = sandbox.init("repo");
+    sandbox.write(&dir, ".gitattributes", "*.txt text eol=lf\n");
+    let file = sandbox.write_bytes(&dir, "n.txt", b"x\r\ny\r\n");
+    let git = common::git();
+    let location = location(&git, &dir);
+    let request = request(&dir, "n.txt", None, DiffKind::Untracked);
+    let picked = pick(&git, &location, &request, &[('+', "y")]);
+    git.apply_lines(&location, &request, &picked).unwrap();
+    assert_eq!(run_bytes(&dir, None, &["show", ":n.txt"]).1, b"y\n");
+    assert_eq!(std::fs::read(file).unwrap(), b"x\r\ny\r\n");
+}
+
+#[test]
 fn a_failed_write_leaves_a_new_file_untracked() {
     let sandbox = Sandbox::new("lines_untracked_undo");
     let dir = sandbox.init("repo");
@@ -364,6 +379,74 @@ fn a_failed_write_leaves_a_new_file_untracked() {
     let error = git.apply_lines(&location, &request, &wrong).unwrap_err().to_string();
     assert!(error.contains("changed since it was shown"), "{error}");
     assert_eq!(run(&dir, &["status", "--porcelain"]), "?? n.txt\n");
+}
+
+#[test]
+fn stale_untracked_pick_preserves_the_version_staged_elsewhere() {
+    let sandbox = Sandbox::new("lines_stale_staged");
+    let dir = sandbox.init("repo");
+    let file = sandbox.write(&dir, "n.txt", "x\ny\n");
+    let git = common::git();
+    let location = location(&git, &dir);
+    let request = request(&dir, "n.txt", None, DiffKind::Untracked);
+    let picked = pick(&git, &location, &request, &[('+', "y")]);
+
+    // The terminal stages its own version. The next edit leaves that version only in the index.
+    sandbox.write(&dir, "n.txt", "staged only\n");
+    run(&dir, &["add", "n.txt"]);
+    sandbox.write(&dir, "n.txt", "edited\n");
+    let before = run(&dir, &["ls-files", "--stage"]);
+    let error = git.apply_lines(&location, &request, &picked).unwrap_err().to_string();
+    assert_eq!(run(&dir, &["ls-files", "--stage"]), before, "the terminal's staged version must survive");
+    assert_eq!(std::fs::read(file).unwrap(), b"edited\n");
+    assert!(error.contains("changed since it was shown"), "{error}");
+}
+
+#[test]
+fn stale_untracked_pick_refuses_a_directory_an_ignored_file_or_an_intent_to_add() {
+    let sandbox = Sandbox::new("lines_stale_untracked");
+    let git = common::git();
+    for case in ["directory", "ignored", "intent"] {
+        let dir = sandbox.init(case);
+        let file = sandbox.write(&dir, "n.txt", "x\ny\n");
+        let location = location(&git, &dir);
+        let request = request(&dir, "n.txt", None, DiffKind::Untracked);
+        let picked = pick(&git, &location, &request, &[('+', "y")]);
+        let current = match case {
+            "directory" => {
+                std::fs::remove_file(file).unwrap();
+                sandbox.write(&dir, "n.txt/child", "x\ny\n")
+            }
+            "ignored" => {
+                sandbox.write(&dir, ".gitignore", "n.txt\n");
+                file
+            }
+            _ => {
+                run(&dir, &["add", "--intent-to-add", "n.txt"]);
+                file
+            }
+        };
+        let before = run(&dir, &["status", "--porcelain", "--untracked-files=all"]);
+        let result = git.apply_lines(&location, &request, &picked);
+        assert_eq!(run(&dir, &["status", "--porcelain", "--untracked-files=all"]), before, "{case}");
+        assert_eq!(std::fs::read(current).unwrap(), b"x\ny\n", "{case}");
+        assert!(result.is_err(), "{case}");
+    }
+}
+
+#[test]
+fn an_untracked_pick_treats_the_name_as_a_literal_path() {
+    let sandbox = Sandbox::new("lines_literal");
+    let dir = sandbox.init("repo");
+    sandbox.write(&dir, "a[b] c.txt", "x\ny\n");
+    sandbox.write(&dir, "ab c.txt", "other\n");
+    let git = common::git();
+    let location = location(&git, &dir);
+    let request = request(&dir, "a[b] c.txt", None, DiffKind::Untracked);
+    let picked = pick(&git, &location, &request, &[('+', "y")]);
+    git.apply_lines(&location, &request, &picked).unwrap();
+    assert_eq!(run(&dir, &["ls-files", "-z"]), "a[b] c.txt\0");
+    assert_eq!(run(&dir, &["show", ":a[b] c.txt"]), "y\n");
 }
 
 #[test]

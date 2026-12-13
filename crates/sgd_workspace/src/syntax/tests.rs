@@ -405,7 +405,8 @@ fn tabs_and_long_lines_are_handled() {
 /// that have no query: Kotlin, HCL, Verilog, Crystal, Common Lisp, Nim, Julia, Svelte and others).
 #[test]
 fn the_other_languages_colour_their_samples() {
-    let samples: &[(&str, &str, &[(&str, Class)])] = &[
+    type Sample<'a> = (&'a str, &'a str, &'a [(&'a str, Class)]);
+    let samples: &[Sample<'_>] = &[
         (
             "a.sql",
             "SELECT a, 1 FROM t WHERE b = 'x'; -- c",

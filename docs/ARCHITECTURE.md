@@ -48,6 +48,11 @@ The cost is memory: 276 MB working set once usable against R32's 126 MB, and up 
 
 ## Rules the code follows
 
+The .NET design below records the 0.34.3 implementation. The [Rust edition](RUST.md) implements these rules in
+`sgd_core`, `sgd_model`, `sgd_workspace` and `sgd_app`. Git remains the only index writer. On a cancelled
+submodule add, cleanup may remove a previously absent directory only if an atomic empty-directory removal succeeds.
+A cancelled clone cleans only its private transfer directory. Neither operation empties a user-selected folder.
+
 - **Nothing blocks the UI thread.** Git, disk, diffing and tokenizing run on worker threads. Results come back through one dispatcher interface.
 - **The latest request wins.** Each view owns a generation counter and a cancellation source. A result is applied only if its generation is still current, so switching views, files or repositories never shows a stale result.
 - **Immutable results are cached and bounded.** Commit comparisons are keyed by object IDs and options. History pages are keyed by the tip commit. Both live in LRU caches with entry and byte limits.

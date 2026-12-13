@@ -14,8 +14,7 @@ everyone porting the rest. AGENTS.md still applies in full, in particular "Keep 
   own `target\`. Several agents build at once: run `pwsh -NoProfile -File tools/gpui/wait-memory.ps1` before every
   cargo command, use `CARGO_BUILD_JOBS=3` and one cargo command at a time.
 - `main` stays the C# release line until the Rust app reaches parity; then the C# projects are removed.
-- Nothing is pushed. The licence is GPL-3.0-or-later (Zed's crates are GPL); it is in place on `gpui/main`
-  (37be653) and reaches `main` with this work.
+- The Rust edition is licensed under GPL-3.0-or-later. Release candidates are tagged on the verified integration commit.
 
 ## Crates
 
@@ -227,9 +226,8 @@ command's tooltip (its description and gesture, or why it is disabled) and runs 
 `CommandRegistry::execute`, which checks `can_execute` again. `command::command(id, cx)` returns a `CommandView` (label,
 description, tooltip, gesture, enabled, visible) for controls that draw a state from it, such as the pager's muted
 chevrons; `command::execute(id, window, cx)` runs one from a mouse-down or a key handler. The registry is the window's
-global (`dialogs::DialogCommands`). When the accessibility layer lands, it sets the accessible name (label), help text
-(description) and accelerator key (gesture) in `bind_command`, so every bound control gets them. Hard-coded tooltips on
-command buttons are a bug.
+global (`dialogs::DialogCommands`). Attach the command's accessible name, description and accelerator with
+`.a11y(command.a11y())`. Keep tooltips in the command registry.
 
 ### Staged status in the gutter
 
@@ -237,6 +235,17 @@ The Staged comparison marks its changed source rows directly. Only a file presen
 second patch. `LineStaging` reads that index patch on a worker and maps its added line numbers to the old line
 numbers in the working comparison. A new document retires the old task. The result is a bitset indexed by source
 row, separate from the picks for the next operation. The drawing code and the visible AccessKit nodes share it.
+
+### Large comparisons
+
+A document indexes collapsed bands and long Unicode lines during its background build. A checkpoint every 256
+characters lets selection and drawing map columns to UTF-8 byte offsets independently of wide glyph widths. The
+document cache accounts for this storage. Line writes snapshot source IDs, selection words or a hunk range.
+The operation tracker runs text collection and Git on the worker. Measure lookup costs with
+`cargo run --profile dev-opt -p sgd_workspace --example diff_timing`.
+Perl, SCSS, Less, Fish, Vim, CSV and LaTeX use small lexical highlighters, with the same source and line limits
+as the parser path. Complex language constructs may be approximate.
+
 ### Comparison search
 
 The comparison creates its Find field only when opened. The worker in `sgd_workspace::comparison::find` searches
@@ -291,7 +300,8 @@ holds while it runs. `pressing_every_registered_gesture_once_does_not_panic` gua
   registry's `access_text`) register their key while they render; the window clears the list each frame and
   `Workspace::on_key_down` asks `AccessKeys::activate` first (inside the open dialog, or the window). The letter is
   underlined while Alt is held, the help text ends "(Alt+A)" (UI Automation has no accelerator key here). Windows and
-  Linux only. Field labels (`Label.field` targets) are not ported (`docs/RUST-GAPS.md`). Underscores in text that
+  Linux only. Use `controls::target_label` for field labels with a focus target. It registers only enabled
+  controls and focuses them through the same keyboard ring as buttons. Underscores in text that
   comes from the user must go through `Button::new`, which never parses.
   **Menus and flyout footers:** a `CommandMenu` item takes the registry's `access_text` for its command ("_Fetch"): the
   letter is drawn underlined while the menu is open, the help text ends "(Alt+F)" and typing the letter (no modifier)
@@ -366,7 +376,9 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   (`shots/fixture.rs`, the port of `New-ChangesFixture.ps1` with stash and submodule variants), runs its steps and writes
   `<dir>/<area>-<scene>-<light|dark>-<w>x<h>[-<shot>].png` at 1270 × 810 and 1040 × 608. They are at the machine's display
   scale (the C# renders at 1.0, 1.5 and 2.0), and a Linux window cannot be read back at this GPUI pin (exit 2).
-  A new scene is a few `Step`s; add a new sample dialog to `dialogs::samples`.
+  The missing-Git scene injects an empty discovery provider. Sync uses a local tracking ref and verifies that a
+  menu item is painted. Tests also simulate 100%, 150% and 200% display scales in GPUI's test window.
+  A new scene is a few `Step`s. Add a new sample dialog to `dialogs::samples`.
 - **Left to the bench or to other tools:** timing budgets (dialog within 150 ms of its command, with `SlowGit`) need a
   real window and clock, so the bench's scenarios keep them; the view tests check that a dialog is in the window in the
   update that opens it (`dialogs::host`). Anything that needs real input (a drag, the screen reader's tree) stays with

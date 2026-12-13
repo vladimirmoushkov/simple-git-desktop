@@ -72,6 +72,14 @@ To uninstall, move the app to the Trash.
 ## Linux
 
 The Rust build targets x86-64 Linux with glibc 2.36 or newer, Vulkan and either X11 or Wayland.
+
+The top bar doubles as the window title bar when the desktop allows the app to draw its own controls.
+Drag the title or status row to move the window. Double-click a free part of either row to maximize or restore.
+If your desktop requires its own title bar, the app hides its duplicate window controls.
+
+When both displays are available, the app prefers X11. To use native Wayland for one launch, run
+`SIMPLE_GIT_DESKTOP_WAYLAND=1 simple-git-desktop`. To request the window manager's frame instead,
+run `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1 simple-git-desktop`. The desktop decides which frame it grants.
 Native packages install dependencies through your package manager. The portable archive includes a list of the required libraries.
 
 Use the filename exactly as downloaded. RC1+BUILD001 uses `1.0.0.rc.1.build.1` in the DEB and RPM filenames,

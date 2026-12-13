@@ -2,18 +2,17 @@
 //! the start-up read begins before GPUI, the settings load on the main thread meanwhile, and the window hosts the
 //! shell (`sgd_workspace::shell::ShellViewModel`).
 //!
-//! Environment: `SGD_THEME=light|dark` (default: the system appearance), `SGD_WINDOW=<w>x<h>` (default 1270x810).
+//! Environment: `SGD_THEME=light|dark` overrides the saved theme, `SGD_WINDOW=<w>x<h>` (default 1270x810).
 //! The renders of dialogs and states are `--shots` (`selfcheck::shots`), not environment variables.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, WindowAppearance, WindowBounds, WindowOptions,
-    font, px, size,
+    App, AppContext as _, Bounds, Font, Pixels, QuitMode, TaskExt as _, WindowBounds, WindowOptions, font, px, size,
 };
 use gpui_platform::application;
-use sgd_workspace::platform::{OsInfo, PackagedApp, ToolDiscovery};
+use sgd_workspace::platform::{OsInfo, PackagedApp, ThemeChanged, ThemeService, ToolDiscovery};
 use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
 use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
 use sgd_workspace::workflow::StartupRead;
@@ -52,15 +51,65 @@ impl ThemeSettingsProvider for AppFonts {
 
 const MIN_SIZE: (f32, f32) = (1040., 608.);
 
-fn palette_for(cx: &App) -> Palette {
-    match std::env::var("SGD_THEME").ok().as_deref() {
-        Some("dark") => Palette::dark(),
-        Some("light") => Palette::light(),
-        _ => match cx.window_appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Palette::dark(),
-            _ => Palette::light(),
-        },
+/// The display server the app starts in, on Linux.
+///
+/// Prefer X11 when both displays are set, matching the previous desktop edition. Native Wayland
+/// remains available with SIMPLE_GIT_DESKTOP_WAYLAND=1, or automatically in a Wayland-only session.
+#[cfg(target_os = "linux")]
+fn graphical_environment() -> gpui::WindowingRequest {
+    gpui::WindowingRequest::Windowed(preferred_environment(
+        std::env::var("SIMPLE_GIT_DESKTOP_WAYLAND").is_ok_and(|value| value == "1"),
+        &gpui::GraphicalEnvironment::detect(),
+    ))
+}
+
+/// The environment [`preferred_environment`] decides on; split out so the choice is testable.
+///
+/// The names it drops become `None`, so the request never carries an empty display name (which
+/// the platform would read as "no display server" anyway, but only by luck).
+#[cfg(target_os = "linux")]
+fn preferred_environment(wayland_override: bool, detected: &gpui::GraphicalEnvironment) -> gpui::GraphicalEnvironment {
+    let is_set = |value: &Option<std::ffi::OsString>| value.as_ref().is_some_and(|display| !display.is_empty());
+    let has_wayland = is_set(&detected.wayland_display);
+    let has_x11 = is_set(&detected.x11_display);
+    // Wayland when the override asks for it and it exists, or when X11 does not; X11 otherwise.
+    let want_wayland = has_wayland && (wayland_override || !has_x11);
+    let want_x11 = has_x11 && !want_wayland;
+    gpui::GraphicalEnvironment {
+        wayland_display: want_wayland.then(|| detected.wayland_display.clone()).flatten(),
+        x11_display: want_x11.then(|| detected.x11_display.clone()).flatten(),
+        ..detected.clone()
     }
+}
+
+fn theme_override() -> Option<bool> {
+    match std::env::var("SGD_THEME").ok().as_deref() {
+        Some("dark") => Some(true),
+        Some("light") => Some(false),
+        _ => None,
+    }
+}
+
+fn palette(dark: bool) -> Palette {
+    if dark { Palette::dark() } else { Palette::light() }
+}
+
+/// Initialize before the first frame and follow the saved choice, live previews and cancellations.
+/// A preference change can leave the effective colors unchanged, e.g. System to Light on a light OS.
+fn follow_theme(theme: &gpui::Entity<ThemeService>, forced_dark: Option<bool>, cx: &mut App) {
+    if let Some(dark) = forced_dark {
+        cx.set_global(palette(dark));
+        return;
+    }
+    cx.set_global(palette(theme.read(cx).is_dark()));
+    cx.subscribe(theme, |theme, _: &ThemeChanged, cx| {
+        let dark = theme.read(cx).is_dark();
+        if dark != Palette::get(cx).is_dark {
+            cx.set_global(palette(dark));
+            cx.refresh_windows();
+        }
+    })
+    .detach();
 }
 
 fn window_size() -> (f32, f32) {
@@ -103,7 +152,8 @@ pub fn init_globals(cx: &mut App) {
         Box::new(AppFonts { ui: font(assets::UI_FONT), buffer: font(assets::MONO_FONT) }),
         cx,
     );
-    cx.set_global(palette_for(cx));
+    let dark = theme_override().unwrap_or_else(|| crate::platform::theme_service::is_dark(cx.window_appearance()));
+    cx.set_global(palette(dark));
     crate::text_input::bind_keys(cx);
     crate::views::title_bar::selector::bind_keys(cx);
     crate::workspace::bind_keys(cx);
@@ -117,7 +167,7 @@ pub fn build_shell(
     settings: SettingsStore,
     startup: Option<Arc<StartupRead>>,
     cx: &mut App,
-) -> gpui::Entity<ShellViewModel> {
+) -> (gpui::Entity<ShellViewModel>, gpui::Entity<ThemeService>) {
     build_shell_with_discovery(settings, startup, None, cx)
 }
 
@@ -127,10 +177,11 @@ pub(crate) fn build_shell_with_discovery(
     startup: Option<Arc<StartupRead>>,
     discovery: Option<Arc<dyn sgd_workspace::platform::GitDiscovery>>,
     cx: &mut App,
-) -> gpui::Entity<ShellViewModel> {
+) -> (gpui::Entity<ShellViewModel>, gpui::Entity<ThemeService>) {
     let services = create_platform_services(settings.current().theme, discovery, cx);
+    let theme = services.theme.clone();
     cx.set_global(DialogPlatform { files: services.files.clone() });
-    cx.new(|cx| {
+    let shell = cx.new(|cx| {
         let mut shell = ShellViewModel::new(
             ShellOptions {
                 discovery: services.git.clone(),
@@ -157,7 +208,8 @@ pub(crate) fn build_shell_with_discovery(
             shell.use_startup_read(startup, cx);
         }
         shell
-    })
+    });
+    (shell, theme)
 }
 
 pub fn run() {
@@ -176,7 +228,10 @@ pub fn run() {
     settings.load();
     // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
     // `ShutdownMode.OnLastWindowClose` did not).
-    application().with_assets(Assets).with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
+    let app = application();
+    #[cfg(target_os = "linux")]
+    let app = app.with_windowing(graphical_environment());
+    app.with_assets(Assets).with_quit_mode(QuitMode::LastWindowClosed).run(move |cx: &mut App| {
         crate::bench::init(cx);
         crate::platform::app_menu::install(cx);
         init_globals(cx);
@@ -187,24 +242,20 @@ pub fn run() {
         let chrome = crate::views::title_bar::chrome::Chrome::current();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(chrome.titlebar_options()),
-            window_decorations: chrome.decorations(),
             window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
             // Linux: the Wayland application ID and the X11 window class, which the desktop entry's `StartupWMClass`
             // names so the launcher groups the window under the app's icon (the entry is `simple-git-desktop.desktop`).
             app_id: Some("simple-git-desktop".into()),
-            ..Default::default()
+            ..chrome.options()
         };
         cx.open_window(options, move |window, cx| {
-            window
-                .observe_window_appearance(|window, cx| {
-                    cx.set_global(palette_for(cx));
-                    window.refresh();
-                })
-                .detach();
             // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
             // system's Git discovery), then the shell with the watcher and the Git discovery they carry.
-            let shell = build_shell(settings, startup, cx);
+            let (shell, theme) = build_shell(settings, startup, cx);
+            // The OS appearance feeds the theme service (which the settings' choice may override), and the palette
+            // follows the service: a change redraws every window.
+            crate::platform::theme_service::follow_os_appearance(&theme, window, cx).detach();
+            follow_theme(&theme, theme_override(), cx);
             // The update check is the app's only network access besides Git: only this start hands it the HTTP
             // client (never the bench, the tests or the renders).
             if !sgd_trace::enabled()
@@ -250,4 +301,95 @@ fn log_events(workspace: &gpui::Entity<Workspace>, path: std::path::PathBuf, cx:
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::{Palette, ThemeService, follow_theme};
+    use gpui::{AppContext as _, TestAppContext};
+    use sgd_workspace::platform::ThemePreference;
+
+    #[gpui::test]
+    fn the_palette_applies_a_saved_theme_and_tracks_preview_cancel_and_os_changes(cx: &mut TestAppContext) {
+        let theme = cx.new(|_| ThemeService::new(ThemePreference::Dark, false));
+        cx.update(|cx| follow_theme(&theme, None, cx));
+        assert!(cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::System, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::Dark, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::System, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+
+        theme.update(cx, |theme, cx| theme.set_os_is_dark(true, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| Palette::get(cx).is_dark));
+    }
+
+    #[gpui::test]
+    fn a_forced_palette_stays_in_effect_during_preference_changes(cx: &mut TestAppContext) {
+        let theme = cx.new(|_| ThemeService::new(ThemePreference::Dark, false));
+        cx.update(|cx| follow_theme(&theme, Some(false), cx));
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::Light, cx));
+        theme.update(cx, |theme, cx| theme.set_preference(ThemePreference::Dark, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| Palette::get(cx).is_dark));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::preferred_environment;
+
+    fn env(wayland: Option<&str>, x11: Option<&str>) -> gpui::GraphicalEnvironment {
+        gpui::GraphicalEnvironment {
+            wayland_display: wayland.map(std::ffi::OsString::from),
+            x11_display: x11.map(std::ffi::OsString::from),
+            ..Default::default()
+        }
+    }
+
+    fn named(environment: &gpui::GraphicalEnvironment) -> (&str, &str) {
+        (
+            environment.wayland_display.as_deref().and_then(|d| d.to_str()).unwrap_or("-"),
+            environment.x11_display.as_deref().and_then(|d| d.to_str()).unwrap_or("-"),
+        )
+    }
+
+    #[test]
+    fn x11_wins_when_both_exist() {
+        let chosen = preferred_environment(false, &env(Some("wayland-0"), Some(":0")));
+        assert_eq!(named(&chosen), ("-", ":0"));
+    }
+
+    #[test]
+    fn wayland_when_no_x11() {
+        let chosen = preferred_environment(false, &env(Some("wayland-0"), None));
+        assert_eq!(named(&chosen), ("wayland-0", "-"));
+    }
+
+    #[test]
+    fn override_forces_wayland_when_it_exists() {
+        let chosen = preferred_environment(true, &env(Some("wayland-0"), Some(":0")));
+        assert_eq!(named(&chosen), ("wayland-0", "-"));
+    }
+
+    #[test]
+    fn override_without_wayland_stays_on_x11() {
+        let chosen = preferred_environment(true, &env(None, Some(":0")));
+        assert_eq!(named(&chosen), ("-", ":0"));
+    }
+
+    #[test]
+    fn empty_display_names_count_as_absent() {
+        let chosen = preferred_environment(false, &env(Some(""), Some("")));
+        assert_eq!(named(&chosen), ("-", "-"));
+    }
 }

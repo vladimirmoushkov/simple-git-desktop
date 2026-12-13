@@ -41,7 +41,7 @@ use crate::views::sidebar::SidebarTabs;
 use crate::views::splitter::{self, SidebarLayout, SidebarWidth, Splitter, SplitterDrag, WidthChanged};
 use crate::views::status_bar::StatusBar;
 use crate::views::submodules::detail::SubmoduleDetailView;
-use crate::views::title_bar::TitleBar;
+use crate::views::title_bar::{TitleBar, chrome::Chrome};
 use crate::views::welcome::WelcomeView;
 use crate::views::{SelectionShown, area};
 
@@ -186,6 +186,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // On Linux the compositor can change the frame even when the OS color scheme stays the same.
+        #[cfg(target_os = "linux")]
+        window.observe_window_appearance(|window, _| window.refresh()).detach();
         let (controller, title, status, commands) = {
             let shell = shell.read(cx);
             (shell.workspace().clone(), shell.title().clone(), shell.status().clone(), shell.commands().clone())
@@ -899,7 +902,13 @@ impl Workspace {
 
     /// The body under the chrome: the sidebar (tab strip over the shown tab), the seam with its splitter, the comparison
     /// column; or the welcome view over all of it while nothing is open.
-    fn render_body(&self, tab: Tab, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_body(
+        &self,
+        tab: Tab,
+        palette: &Palette,
+        radius: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         if self.shell.read(cx).show_welcome(cx) {
             return div().flex_1().min_h(px(0.)).w_full().child(self.welcome.clone()).into_any_element();
         }
@@ -945,6 +954,8 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
+                    // Its background reaches the window's bottom-left corner, which the root rounds.
+                    .rounded_bl(radius)
                     .bg(palette.panel_bg)
                     .child(SidebarTabs { current: tab, changes_count, focus: self.tabs_focus.clone() })
                     .child(shown),
@@ -957,6 +968,8 @@ impl Workspace {
                     .flex_1()
                     .min_w(px(0.))
                     .h_full()
+                    // Its background reaches the window's bottom-right corner, which the root rounds.
+                    .rounded_br(radius)
                     .bg(palette.surface_bg)
                     .children(pane.map(|pane| div().size_full().child(pane))),
             )
@@ -981,6 +994,9 @@ impl Render for Workspace {
         UiBounds::of(cx).begin_frame(&[self.status_bar.entity_id(), shown_tab]);
         self.collect_milestones(cx);
         let palette = *Palette::get(cx);
+        let chrome = Chrome::current();
+        let radius = chrome.corner_radius(window);
+        let drag = self.title_bar.read(cx).drag.clone();
         div()
             .id("workspace")
             .key_context("SgWorkspace")
@@ -1014,6 +1030,9 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
+            // The window's own rounded corners on Linux, over the transparent window the app opens with, where a
+            // compositor would otherwise draw a frame — and its title bar.
+            .rounded(radius)
             .bg(palette.panel_bg)
             .text_color(palette.text)
             .font_family(crate::assets::UI_FONT)
@@ -1027,6 +1046,15 @@ impl Render for Workspace {
                     .h(px(68.))
                     .flex()
                     .flex_col()
+                    // The band covers the root's own rounded background at the top, so it rounds with it.
+                    .rounded_t(radius)
+                    // Both rows share a gesture, even if the pointer moves outside them. Occluding
+                    // controls keep their clicks. The selector chips forward their own presses.
+                    .when(chrome.moves_by_hand(), |band| {
+                        band.child(drag.watch()).on_mouse_down(gpui::MouseButton::Left, move |event, window, _| {
+                            drag.pressed(chrome, event, window);
+                        })
+                    })
                     .bg(palette.chrome_bg)
                     .text_color(palette.chrome_text)
                     .child(div().flex_none().w_full().track_focus(&self.title_scope).child(self.title_bar.clone()))
@@ -1035,12 +1063,12 @@ impl Render for Workspace {
             // Level 2: a stopped cherry-pick's band across the window.
             .child(div().flex_none().w_full().child(self.cherry_pick_banner.clone()))
             // Level 3: sidebar, seam, comparison.
-            .child(self.render_body(tab, &palette, cx))
+            .child(self.render_body(tab, &palette, radius, cx))
             .children(crate::views::title_bar::app_icon(&palette, cx))
-            .children(crate::views::title_bar::chrome::resize_edges(
-                crate::views::title_bar::chrome::Chrome::current(),
-                window,
-            ))
+            .children(crate::views::title_bar::chrome::resize_edges(chrome, window))
+            .when(radius > px(0.), |d| {
+                d.child(div().absolute().inset_0().rounded(radius).border_1().border_color(palette.chrome_line))
+            })
             .child(self.dialog_host.clone())
             .child(self.frame_marker(cx))
     }

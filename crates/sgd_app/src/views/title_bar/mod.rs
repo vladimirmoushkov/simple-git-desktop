@@ -141,6 +141,8 @@ pub struct TitleBar {
     chip_focus: [FocusHandle; 3],
     settings_focus: FocusHandle,
     settings_hovered: bool,
+    /// Shared by the two rows and the selectors that cover part of the title row.
+    pub(crate) drag: chrome::TitleDrag,
     primary_focus: FocusHandle,
     menu_focus: FocusHandle,
     /// The widths of the three chips as the last render laid them out (the flyouts are as wide as their chip).
@@ -235,6 +237,7 @@ impl TitleBar {
             ],
             settings_focus: cx.focus_handle().tab_stop(true),
             settings_hovered: false,
+            drag: Default::default(),
             primary_focus,
             menu_focus: cx.focus_handle().tab_stop(true),
             chip_widths: [303., 240., 300.],
@@ -411,7 +414,7 @@ impl TitleBar {
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let chrome = self.chrome;
+        let chrome = self.chrome.configured(window.window_decorations());
         let has_session = self.controller.read(cx).has_session();
         let viewport: f32 = window.viewport_size().width.into();
 
@@ -429,7 +432,15 @@ impl Render for TitleBar {
             )
         };
         let sync = (has_session && sync_state.is_visible()).then(|| sync_layout(sync_state, window));
-        let caption_width = if chrome.shows_caption_buttons() { 3. * 46. } else { 0. };
+        let captions_visible = chrome.shows_caption_buttons();
+        let controls = window.window_controls();
+        let minimize_visible = !chrome.moves_by_hand() || (controls.minimize && window.is_minimizable());
+        let maximize_visible = !chrome.moves_by_hand() || (controls.maximize && window.is_resizable());
+        let caption_width = if captions_visible {
+            (1 + usize::from(minimize_visible) + usize::from(maximize_visible)) as f32 * 46.
+        } else {
+            0.
+        };
         let sync_total = sync.as_ref().map_or(0., |sync| sync.width + 6.);
         let sidebar_width: f32 = crate::views::splitter::sidebar_width(cx).into();
         self.sidebar_width = sidebar_width;
@@ -575,7 +586,7 @@ impl Render for TitleBar {
             .child(probe("settings"))
             .child(gear);
 
-        let captions = chrome.shows_caption_buttons().then(|| {
+        let captions = captions_visible.then(|| {
             let by_hand = chrome.moves_by_hand();
             let title_vm = self.title.clone();
             let maximized = window.is_maximized();
@@ -595,24 +606,28 @@ impl Render for TitleBar {
                 .flex_row()
                 .h_full()
                 .flex_none()
-                .child(caption_button(
-                    "minimize",
-                    "Minimize",
-                    ic::CAPTION_MIN,
-                    WindowControlArea::Min,
-                    false,
-                    &palette,
-                    minimize,
-                ))
-                .child(caption_button(
-                    "maximize",
-                    if maximized { "Restore" } else { "Maximize" },
-                    if maximized { ic::CAPTION_RESTORE } else { ic::CAPTION_MAX },
-                    WindowControlArea::Max,
-                    false,
-                    &palette,
-                    maximize,
-                ))
+                .when(minimize_visible, |d| {
+                    d.child(caption_button(
+                        "minimize",
+                        "Minimize",
+                        ic::CAPTION_MIN,
+                        WindowControlArea::Min,
+                        false,
+                        &palette,
+                        minimize,
+                    ))
+                })
+                .when(maximize_visible, |d| {
+                    d.child(caption_button(
+                        "maximize",
+                        if maximized { "Restore" } else { "Maximize" },
+                        if maximized { ic::CAPTION_RESTORE } else { ic::CAPTION_MAX },
+                        WindowControlArea::Max,
+                        false,
+                        &palette,
+                        maximize,
+                    ))
+                })
                 .child(caption_button(
                     "close",
                     "Close",
@@ -627,12 +642,6 @@ impl Render for TitleBar {
         div()
             .id("title")
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, _| {
-                    this.chrome.press_title(event.click_count, window)
-                }),
-            )
             .flex_none()
             .w_full()
             .h(px(44.))

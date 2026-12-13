@@ -192,13 +192,11 @@ async fn render(
     let bounds = Bounds { origin: point(px(0.), px(0.)), size: size(px(width), px(height)) };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(chrome.titlebar_options()),
-        window_decorations: chrome.decorations(),
         window_min_size: Some(size(px(1040.), px(608.))),
         // Never shown, never focused: the render reads the window back from the GPU.
         show: false,
         focus: false,
-        ..Default::default()
+        ..chrome.options()
     };
     let handle: WindowHandle<Workspace> = cx
         .open_window(options, move |window, cx| {
@@ -206,7 +204,7 @@ async fn render(
                 std::sync::Arc::new(crate::views::test_support::SwitchableGit::default())
                     as std::sync::Arc<dyn sgd_workspace::platform::GitDiscovery>
             });
-            let shell = crate::app::build_shell_with_discovery(settings, None, discovery, cx);
+            let (shell, _theme) = crate::app::build_shell_with_discovery(settings, None, discovery, cx);
             cx.new(|cx| Workspace::new(shell, checkout, window, cx))
         })
         .await?;

@@ -248,6 +248,7 @@ impl RenderOnce for ChromeButton {
         let mut button = div()
             .id(self.id)
             .group("status-button")
+            .occlude()
             .key_context("SgButton")
             .a11y(self.a11y)
             .relative()

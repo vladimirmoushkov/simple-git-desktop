@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.0.0-rc.1.build.2 — 2026-12-14
+
+**RC1+BUILD002** includes [PR #3](https://github.com/vladimirmoushkov/simple-git-desktop/pull/3) and follow-up fixes.
+
+### Fixed
+
+- Linux uses the top bar as the title bar where supported. The app follows the frame the desktop actually provides, so you get one set of window controls.
+- Linux and macOS let you move the window from the title or status row. Dragging a selector leaves it closed. Clicking a selector still opens it. On macOS, native traffic lights and the system double-click preference stay in effect.
+- Settings now applies Light, Dark and System on startup and during live preview. Cancelling restores the previous appearance.
+
+### Changed
+
+- Floating Linux windows have rounded corners and a thin border. Tiled and maximized windows fit their edges.
+- Linux prefers X11 when both displays are available. `SIMPLE_GIT_DESKTOP_WAYLAND=1` requests native Wayland. `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1` requests the desktop's own frame.
+
 ## 1.0.0-rc.1.build.1 — 2026-12-13
 
 **RC1+BUILD001** includes [PR #2](https://github.com/vladimirmoushkov/simple-git-desktop/pull/2) and follow-up review fixes.

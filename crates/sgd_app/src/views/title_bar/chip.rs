@@ -50,7 +50,14 @@ impl TitleBar {
             .a11y(A11y::button(name).help(text.clone()).expanded(open).disabled(!enabled))
             .track_focus(&focus)
             .occlude()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Keep clicks on the selector, but allow a real drag to start from it.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.drag.pressed(this.chrome, event, window);
+                    cx.stop_propagation();
+                }),
+            )
             .relative()
             .flex()
             .flex_row()
@@ -92,7 +99,11 @@ impl TitleBar {
             )
             .when(!open, |d| d.tooltip(tip(tooltip)))
             .when(enabled, |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| this.toggle_flyout(kind, window, cx)))
+                d.on_click(cx.listener(move |this, click, window, cx| {
+                    if !this.drag.consumes(click) {
+                        this.toggle_flyout(kind, window, cx);
+                    }
+                }))
             });
         let view = self.flyout.as_ref().filter(|f| f.kind == kind).map(|f| f.view.any_view());
         div()

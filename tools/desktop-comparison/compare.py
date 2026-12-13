@@ -353,6 +353,9 @@ names = [
 
 def github(tier, label):
     with Host("gh", tier, label) as h:
+        # Electron advertises the target before it swaps out its initial blank document.
+        # Subscribe in the app document. The timer still starts before process creation.
+        wait_value(h, "!!document.querySelector('#desktop-app-container')", 30)
         h.results["meta"] = arm(h, "startup", initial=True)
         started = finish(h, "startup")
         if started["already"]:

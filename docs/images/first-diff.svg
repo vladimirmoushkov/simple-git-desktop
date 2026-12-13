@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="263" viewBox="0 0 920 263" role="img" aria-labelledby="title description">
+  <title id="title">Time from launch to the first diff</title>
+  <desc id="description">Median of twelve Windows runs on a 20,000-commit repository. Simple Git Desktop RC1 took 150.1 ms, version 0.34.3 took 651.7 ms and GitHub Desktop 3.7.1 took 1,539.3 ms.</desc>
+  <defs>
+    <linearGradient id="navy" x2="1" y2="1">
+      <stop stop-color="#21314B"/>
+      <stop offset="1" stop-color="#111C2E"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#A8C6F1" opacity=".14"/>
+    </pattern>
+  </defs>
+  <rect x="1" y="1" width="918" height="261" rx="18" fill="url(#navy)" stroke="#425776"/>
+  <rect x="2" y="2" width="916" height="259" rx="17" fill="url(#grid)"/>
+  <g font-family="Segoe UI, Arial, sans-serif" fill="#F3F4FA">
+    <text x="34" y="43" font-size="23" font-weight="600">Launch to first diff</text>
+    <text x="886" y="42" font-size="16" fill="#D3E5FF" text-anchor="end">20,000 commits  ·  12 Windows runs  ·  median</text>
+    <g stroke="#425776" stroke-width="1">
+      <path d="M270 65V217 M430 65V217 M590 65V217 M750 65V217" stroke-dasharray="3 5"/>
+    </g>
+    <g font-size="18" font-weight="600">
+      <text x="34" y="98">Simple Git Desktop RC1</text>
+      <text x="34" y="150">Simple Git Desktop 0.34.3</text>
+      <text x="34" y="202">GitHub Desktop 3.7.1</text>
+    </g>
+    <g>
+      <rect x="270" y="79" width="48.0432" height="24" rx="6" fill="#ECA5A1"/>
+      <rect x="270" y="131" width="208.5376" height="24" rx="6" fill="#A8C6F1"/>
+      <rect x="270" y="183" width="492.56" height="24" rx="6" fill="#8A9DBA"/>
+    </g>
+    <g font-family="Consolas, monospace" text-anchor="end" font-size="19" font-weight="600">
+      <text x="886" y="98" fill="#FFBDB7">150.1 ms</text>
+      <text x="886" y="150">651.7 ms</text>
+      <text x="886" y="202">1,539.3 ms</text>
+    </g>
+    <g font-size="15" text-anchor="middle" fill="#C5D8F4">
+      <text x="270" y="240">0</text><text x="430" y="240">500 ms</text>
+      <text x="590" y="240">1,000 ms</text><text x="750" y="240">1,500 ms</text>
+    </g>
+  </g>
+</svg>

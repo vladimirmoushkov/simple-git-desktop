@@ -1,91 +1,109 @@
 <p align="center">
-  <img src="docs/images/icon.png" width="88" height="88" alt="">
+  <img src="docs/images/icon.png" width="82" height="82" alt="">
 </p>
 
 <h1 align="center">Simple Git Desktop</h1>
 
-<p align="center">
-  A native Git client for working on several branches at once.<br>
-  Windows x64 · macOS on Apple silicon · Linux x64
-</p>
+<p align="center"><strong>Simple. Slick. Fast.</strong><br>
+Windows x64 · macOS on Apple silicon · Linux x64</p>
 
 <p align="center">
-  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1"><b>Download 1.0 RC1</b></a> ·
-  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest">Latest stable</a> ·
-  <a href="docs/INSTALL.md">Install guide</a> ·
-  <a href="#how-it-compares-with-github-desktop">Compare</a> ·
+  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.1"><b>Download RC1+BUILD001</b></a> ·
   <a href="#performance">Performance</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="#features">Features</a> ·
+  <a href="#how-to-install">Install</a> ·
+  <a href="#how-to-contribute">Contribute</a>
 </p>
 
-**Simple Git Desktop** puts your worktrees, staged changes and commit history in one window.
-Pick a **repository → worktree → branch**, review the diff and click a line number to stage just that change.
-The commit button tells you exactly which branch will receive it.
+## What is it?
+
+Simple Git Desktop is a **native Git client that puts actions next to the work they affect**.
+Click a changed line number to stage it. Click it in **Staged** to unstage it.
+The commit button names the branch that will receive your changes.
+The sync button offers **Fetch**, **Pull**, **Push** or **Publish**, depending on the state of that branch.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-dark.png">
-  <img src="docs/images/changes-light.png" alt="The Orchard repository in split view. A check mark on line 5 shows a staged change. Both sides of the edit on line 6 are selected for staging.">
+  <img src="docs/images/changes-light.png" alt="The Orchard checkout with line 5 already staged, both sides of line 6 selected and a Commit to feature/irrigation button.">
 </picture>
 
-## Why use it?
+In this example, the ✓ on line 5 means it’s already staged. The two boxes on line 6 select the old
+and new values. Press **Stage** to include that edit and leave the rest of the file alone.
 
-- **Change tasks without packing up your work.** Keep a feature open in one folder, fix a bug in another and review a third branch. A [Git worktree](https://git-scm.com/docs/git-worktree) gives each checkout its own files and staging area.
-- **Split a mixed edit into clean commits.** Stage the fix and leave the refactor for later. In the example above, a plain ✓ marks what is already staged. The square boxes select the next two lines. You can stage the removal and addition separately.
-- **Find the code you need.** Search both sides of a comparison, jump between changes and copy a path relative to the repository root. Read code in unified, split or stacked views.
-- **Stay responsive in large repositories.** Version 1.0 uses Rust and GPUI, draws visible diff rows and keeps Git operations off the UI thread. It works with your installed Git and carries over your repositories, identities, settings and drafts from 0.34.3.
+## Why I built it
 
-## How it compares with GitHub Desktop
+I wanted a faster take on GitHub Desktop. I liked having my changes, the diff and the commit
+button in one window. I wanted to keep that simplicity and move quickly through a dozen files,
+even in a repository with a million commits.
 
-Both apps support [worktrees](https://docs.github.com/en/desktop/making-changes-in-a-branch/managing-worktrees-in-github-desktop)
-and [partial commits](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop).
-The difference is easiest to see when you switch between a terminal and a graphical client.
+I also kept going back to the terminal for small but important details. When I backport a fix to a
+release branch, I use **`git cherry-pick -x`** so I can trace the fix back to the original commit.
+Simple Git Desktop does that by default. You can see the command before you run it and turn off
+the reference for an individual cherry-pick.
 
-| Workflow | Simple Git Desktop 1.0 RC1 | GitHub Desktop |
-| --- | --- | --- |
-| Prepare a commit | Click a line number to update Git’s index immediately. Check the same change with `git diff --cached`. | Choose the lines to include in a commit in Changes. |
-| Review a diff | Unified, split or stacked, with staged lines marked in the gutter. | [Unified or split](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop#choosing-how-to-display-diffs), with included lines highlighted. |
-| Work across branches | Move and lock worktrees, inspect stashes and cherry-pick from another branch. | Create, switch, rename and delete worktrees. [Preview and create GitHub pull requests](https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/creating-an-issue-or-pull-request-from-github-desktop). |
-| Official desktop packages | Windows, macOS and Linux | [Windows and macOS](https://docs.github.com/en/desktop/overview/supported-operating-systems-for-github-desktop) |
+![A fix on main is cherry-picked onto release/1.4. The new commit has a different ID but its message records the original ID.](docs/images/cherry-pick.svg)
 
 ## Performance
 
-On a Windows runner with **20,000 commits**, Simple Git Desktop 1.0 RC1 showed the first diff in
-**150 ms**. The same task took **652 ms** in 0.34.3 and **1,539 ms** in GitHub Desktop 3.7.1.
+**150 ms to the first diff. 14 ms to open another changed file. 54 MiB of private memory.**
+Those are medians for the original 1.0 RC1 on Windows. The same tasks in GitHub Desktop 3.7.1
+measured 1,539 ms, 147 ms and 383 MiB.
+
+![Launch to first diff on a 20,000-commit repository. RC1 took 150.1 ms, 0.34.3 took 651.7 ms and GitHub Desktop took 1,539.3 ms.](docs/images/first-diff.svg)
+
+**How we measured.** We ran the released Windows apps on generated repositories. Each repository
+had its own Windows VM. All three apps used the same checkout on that VM for 12 rounds, rotating
+which went first. We discarded a warm-up round and started a fresh process for every measured run.
+
+The launch timer starts before the process opens and stops at the first diff rows. For file selection,
+we timed the same 11 files per round. Simple Git Desktop reports when it presents a frame. For GitHub
+Desktop, a local observer estimates that point from the rendered rows and the next animation frame.
+We summed private memory across each app’s processes about half a second after the first diff.
 
 | Median on Windows | 1.0 RC1 | 0.34.3 | GitHub Desktop 3.7.1 |
 | --- | ---: | ---: | ---: |
 | Launch to first diff, 20,000 commits | **150.1 ms** | 651.7 ms | 1,539.3 ms |
-| Open History to the first commit | **14.7 ms** | 41.4 ms | 57.2 ms |
-| Select a changed file to its first diff rows | **14.0 ms** | 43.4 ms | 146.7 ms |
+| Open History and see the first commit | **14.7 ms** | 41.4 ms | 57.2 ms |
+| Select a file and see its first diff rows | **14.0 ms** | 43.4 ms | 146.7 ms |
 | Launch to first diff, 1 million commits | **293.2 ms** | 680.4 ms | 2,363.4 ms |
 | Open a 30,000-line rewrite | **114.5 ms** | 155.7 ms | 601.1 ms |
 | Refresh an unchanged checkout | **33.6 ms** | 35.3 ms | — |
 | Private memory, 20,000 commits | **53.7 MiB** | 134.1 MiB | 382.9 MiB |
 | Private memory, 1 million commits | **67.8 MiB** | 164.9 MiB | 382.2 MiB |
 
-Each fixture ran on its own Windows VM. All clients used the same checkout on that VM for 12 rounds
-in rotating order. Simple Git Desktop reports presented frames. For GitHub Desktop we estimated the
-first visible frame from its rendered rows. Private memory includes all app processes about half a second
-after the first diff. These are measurements of the tested versions and hardware.
+The launch tests open a small README edit. The 30,000-line rewrite is a separate History action.
+The dash marks an F5 refresh for which we had no equivalent GitHub Desktop measurement.
 
-Refresh was 5% quicker than 0.34.3 in this run, short of the 25% target. The dash marks the lack of a
-comparable F5 measurement. In a [second run on different hardware](docs/perf/GPUI.md#six-series-release-comparison),
-RC1 still started faster but took longer than 0.34.3 to refresh and open the large rewrite.
+**Where results varied.** RC1 refreshed 5% faster than 0.34.3 in this run, below our 25% goal.
+On [another machine](docs/perf/GPUI.md#six-series-release-comparison), RC1 still started faster but
+took longer than 0.34.3 to refresh and open the large rewrite. The table covers the original RC1,
+before BUILD001.
 
-These measurements cover the original RC1. [Full results and method](docs/perf/GPUI.md) ·
-[Individual samples](docs/perf/desktop-rc1.csv) · [Benchmark run](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49129710140)
+[Full results and method](docs/perf/GPUI.md) · [840 measurements](docs/perf/desktop-rc1.csv) ·
+[Benchmark run](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49129710140) ·
+[Reproduce the comparison](tools/desktop-comparison/README.md)
 
-### How it stays responsive
+<details>
+<summary><strong>How the app stays responsive</strong></summary>
 
-- The diff draws visible rows and shapes long lines in chunks. Jumping across a long Unicode line uses a character index. Selecting lines and staging a hunk leave Git writes and patch preparation on a worker.
-- History and comparisons reuse bounded caches. Changing the selected file retires previous reads. Syntax highlighting can refine the visible code after it appears.
-- Returning to an unchanged checkout can skip Git processes. F5 requests a fresh read. Submodule details load separately so the main list can appear first.
-- **Speed up Git** enables Git's file monitor where supported and its untracked-file cache. The setting is local to the repository and affects other Git clients too. You can undo it or change it in [Repository settings](docs/INSTALL.md#faster-on-large-repositories).
+- Rust and GPUI draw only visible diff rows. Long lines use a character index and render in chunks.
+- Workers read Git data, prepare patches and apply changes. Selecting another file retires previous reads.
+- History and comparisons reuse bounded caches. Syntax colors can appear after the first lines are visible.
+- Returning to an unchanged checkout can skip Git processes. F5 asks for a fresh read. Submodule details load separately.
+- **Speed up Git** enables Git's file monitor where supported and its untracked-file cache. You can reverse it in [Repository settings](docs/INSTALL.md#faster-on-large-repositories). Other Git clients see the same repository settings.
 
-## Work on several branches
+</details>
+
+## Features
+
+### Work on several branches at once
+
+Pick a **repository → worktree → branch** in the title bar. Keep an unfinished feature in one folder,
+fix a bug in another and review a third branch. Each [worktree](https://git-scm.com/docs/git-worktree)
+has its own files and staging area.
 
 **Repositories.** Open an existing repository or linked worktree, clone a remote, or initialize a folder. Give a
-repository a short alias and set its default commit identity and remotes. Choose an editor in Settings. Removing it from the list leaves
+repository a short alias and set its default commit identity and remotes. Choose an editor in Settings. Removing a repository from the list leaves
 the files on disk. The folder and terminal buttons open the current checkout.
 
 **Worktrees.** Create a checkout for a new or existing branch. Move it, lock it against pruning, unlock it, or remove
@@ -104,7 +122,7 @@ to carry them over or use **Stash and switch**. Stashes are shared across worktr
 current branch, inspect their files and diffs, then apply, apply and delete, or delete a stash. Include untracked
 files when needed.
 
-## Review and commit
+### Review and commit
 
 | What you want to do | How |
 | --- | --- |
@@ -119,13 +137,13 @@ If a line has changed since you viewed it, refresh and select it again. Turn off
 stage by line. Binary files, symlinks, conflicts, filtered files such as Git LFS objects, and submodule pointers use
 whole-file actions. Git writes the index, preserving the file's line endings and encoding.
 
-### Read the diff
+### Read and search a diff
 
 Choose **Unified**, **Split** or **Stacked**. Both panes scroll together vertically and horizontally. Word highlights
 show edits within a line. The overview ruler and previous/next buttons help you move across a large file. Show the
 whole file, ignore whitespace, inspect renames, file modes and missing final newlines, or export the patch.
 
-The magnifier searches displayed text literally and ignores case. Shared context counts once. **Show the whole file**
+**Find in comparison** searches both sides. Use the magnifier or Ctrl+F with the diff focused. Search is literal and ignores case. Shared context counts once. **Show the whole file**
 includes collapsed lines in the search. A plus after the count means Find has reached 20,000 matches. Narrow the
 query to see the rest. Drag to copy code, double-click a line, or use **Select all** on the side you want.
 
@@ -133,7 +151,7 @@ Syntax colors cover about 100 languages and common filenames, including Dockerfi
 Scala, Haskell, Elixir, Zig, Nix, HCL, Git ignore files, attributes and rebase instructions. Perl, SCSS, Less,
 Fish, Vim, CSV and LaTeX use lightweight lexical highlighting.
 
-## History, conflicts and submodules
+### History, conflicts and submodules
 
 **History** marks unpushed commits. Search by ID or message, filter changed files, compare a merge with any parent,
 copy the commit ID or message, or show the commit in a terminal. Select consecutive commits to squash them when
@@ -153,7 +171,7 @@ recorded and checked-out versions. Initialize one or all, update to the recorded
 stage the new pointer, sync a URL, add or remove a submodule. Open a submodule as a repository and use **Back** to
 return to its parent.
 
-## Sync and accounts
+### Sync and accounts
 
 The primary button offers the next action, including Fetch, Pull, Push or Publish. Hover to see incoming and
 outgoing commits with authors, IDs and ages. Pull fast-forwards. Diverged branches need a merge or rebase.
@@ -174,7 +192,14 @@ Choose Git defaults, Git Credential Manager, an OpenSSH key or agent, or Plink w
 The GitHub accounts dialog manages accounts through Git Credential Manager. Git's helpers handle credentials.
 Commit identities are configured separately. [Authentication design](docs/AUTH-DESIGN.md)
 
-## Keyboard shortcuts
+### Appearance and shortcuts
+
+Choose light, dark or system colors. The Settings gear and dropdown arrows respond to clicks with
+short transitions and respect reduced motion. The app has no telemetry. You can turn off the daily
+update check in Settings. Microsoft handles updates for the Store edition. [Privacy](docs/PRIVACY.md)
+
+<details>
+<summary><strong>Keyboard shortcuts</strong></summary>
 
 Use ⌘ in place of Ctrl on macOS. Alt access keys are available on Windows and Linux.
 
@@ -196,33 +221,67 @@ Use ⌘ in place of Ctrl on macOS. Alt access keys are available on Windows and 
 | Fetch, pull or push | Ctrl+Shift+F, Ctrl+Shift+L, Ctrl+Shift+P |
 | Settings | Ctrl+, |
 
-## Download and verify
+</details>
 
-**[1.0 RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)** is a pre-release.
-Install [Git 2.36 or later](https://git-scm.com/downloads) first. The [latest stable release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest)
-and the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R) remain available separately.
+<details>
+<summary><strong>How the workflow compares with GitHub Desktop</strong></summary>
+
+Both apps support [worktrees](https://docs.github.com/en/desktop/making-changes-in-a-branch/managing-worktrees-in-github-desktop)
+and [partial commits](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop).
+The difference is easiest to see when you switch between a terminal and a graphical client.
+
+| Workflow | Simple Git Desktop 1.0 RC1 | GitHub Desktop |
+| --- | --- | --- |
+| Prepare a commit | Click a line number to update Git’s index immediately. Check the same change with `git diff --cached`. | Choose the lines to include in a commit in Changes. |
+| Review a diff | Unified, split or stacked, with staged lines marked in the gutter. | [Unified or split](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop#choosing-how-to-display-diffs), with included lines highlighted. |
+| Work across branches | Move and lock worktrees, inspect stashes and cherry-pick from another branch. | Create, switch, rename and delete worktrees. [Preview and create GitHub pull requests](https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/creating-an-issue-or-pull-request-from-github-desktop). |
+| Official desktop packages | Windows, macOS and Linux | [Windows and macOS](https://docs.github.com/en/desktop/overview/supported-operating-systems-for-github-desktop) |
+
+</details>
+
+## How to install
+
+**RC1+BUILD001** checks the selected stash before deleting it, warns when Git cannot count
+detached submodule commits and reports incomplete reads. [See all fixes](CHANGELOG.md).
+
+1. Install [Git 2.36 or later](https://git-scm.com/downloads). The Rust packages include the app and require no .NET runtime.
+2. Choose a package below for **[1.0 RC1+BUILD001](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.1)**. Prefer a stable release? Get [0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest) or the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R).
+3. [Verify the checksum](docs/INSTALL.md#verify-a-download), close the old app and install or extract the package. Settings, repositories, identities and drafts carry over from 0.34.3.
 
 | Platform | Installer | Portable |
 | --- | --- | --- |
-| Windows 10 or 11, x64 | Per-user MSI | ZIP |
-| macOS 14 or newer, Apple silicon | DMG | ZIP |
-| Debian 12 or Ubuntu 24.04, x64 | DEB | tar.gz |
-| Fedora, x64 | RPM | tar.gz |
-| Arch Linux, x64 | pkg.tar.zst | tar.gz |
+| Windows 10 or 11, x64 | [Per-user MSI](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-win-x64.msi) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-win-x64.zip) |
+| macOS 14 or newer, Apple silicon | [DMG](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-osx-arm64.dmg) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-osx-arm64.zip) |
+| Debian 12+ or Ubuntu 24.04+, x64 | [DEB](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/simple-git-desktop_1.0.0.rc.1.build.1_amd64.deb) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-linux-x64.tar.gz) |
+| Fedora, x64 | [RPM](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/simple-git-desktop-1.0.0.rc.1.build.1-1.x86_64.rpm) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-linux-x64.tar.gz) |
+| Arch Linux, x64 | [pkg.tar.zst](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/simple-git-desktop-1.0.0rc.1.build.1-1-x86_64.pkg.tar.zst) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SimpleGitDesktop-1.0.0-rc.1.build.1-linux-x64.tar.gz) |
 
-Verify the downloaded file against **SHA256SUMS**. The GitHub builds lack trusted publisher signatures.
-Windows SmartScreen or macOS Gatekeeper may prompt on first use. See the [installation and verification guide](docs/INSTALL.md).
-Store users get updates from Microsoft. Other editions can check GitHub for updates once a day. You can turn
-that off in Settings. The app has no telemetry. [Privacy](docs/PRIVACY.md)
+These pre-release downloads lack trusted publisher signatures. See the [installation guide](docs/INSTALL.md)
+for Windows SmartScreen and macOS Gatekeeper instructions. [SHA256SUMS](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.1/SHA256SUMS) ·
+[What changed in BUILD001](CHANGELOG.md) · [Original RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
 
-Choose the system, light or dark theme. The Settings gear and dropdown arrows animate without moving their click targets. Reduced motion skips the transitions. **Settings → About → Copy diagnostics** collects version and platform
-information for a [bug report](https://github.com/vladimirmoushkov/simple-git-desktop/issues).
-Review the [known gaps](docs/RUST-GAPS.md) and [physical desktop checklist](docs/RUST-REAL-MACHINES.md) for RC1.
+**On first launch**, choose **Add existing** for a checkout on disk, **Clone** for a remote repository
+or **Initialize** for a new project.
 
-## Build and test
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/welcome-dark.png">
+    <img src="docs/images/welcome-light.png" width="640" alt="First launch with Add existing, Clone and Initialize actions.">
+  </picture>
+</p>
 
-Use the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml), the native build tools for your
-platform, and Git. The default branch contains the Rust edition. For the release snapshot, check out `v1.0.0-rc.1`.
+## How to contribute
+
+- **Report a bug.** [Open an issue](https://github.com/vladimirmoushkov/simple-git-desktop/issues/new/choose) with your OS, package, steps and expected result. **Settings → About → Copy diagnostics** collects version information. Remove private details before posting. For security reports, follow [SECURITY.md](SECURITY.md).
+- **Test a desktop.** The [Mac and Linux checklist](docs/RUST-REAL-MACHINES.md) covers window controls, display scaling and accessibility on physical machines. Check the [known gaps](docs/RUST-GAPS.md) first.
+- **Send a fix.** Branch from `main`, keep the pull request focused and include a regression test. For a UI change, show light and dark renders. For a performance change, include the fixture, sample count, median and p95.
+
+![Branch from main, make a change, run the tests and open a pull request for review.](docs/images/contribute.svg)
+
+### Build and test
+
+Use the [pinned Rust toolchain](rust-toolchain.toml), Git and the [native build prerequisites](docs/RUST.md#commands).
+The default branch contains the Rust edition. The release tag is `v1.0.0-rc.1.build.1`.
 
 ```sh
 git clone https://github.com/vladimirmoushkov/simple-git-desktop.git
@@ -232,11 +291,10 @@ cargo test --locked --workspace --no-fail-fast --profile dev-opt
 cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area all
 ```
 
-The packaged executable also accepts `--version` and `--selfcheck --area all`. The latter runs against
-temporary repositories. [Rust architecture and testing](docs/RUST.md) · [Design](docs/DESIGN.md) ·
-[Packaging](docs/PACKAGING.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Contributing guide](CONTRIBUTING.md) · [Rust architecture and testing](docs/RUST.md) ·
+[Design](docs/DESIGN.md) · [Packaging](docs/PACKAGING.md)
 
-## License
+### License
 
 Simple Git Desktop 1.0 is licensed under the [GNU General Public License, version 3 or later](LICENSE).
 The [C# branch](https://github.com/vladimirmoushkov/simple-git-desktop/tree/c_sharp/main) preserves 0.34.3 and the earlier Apache 2.0 releases. See the [third-party notices](THIRD-PARTY-NOTICES.md).

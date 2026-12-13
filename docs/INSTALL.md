@@ -1,6 +1,6 @@
 # Install Simple Git Desktop
 
-Choose the [1.0 RC1 pre-release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
+Choose the [1.0 RC1+BUILD001 pre-release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.1)
 or the [latest stable release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest).
 Install Git 2.36 or later. The Rust edition runs without a .NET runtime and uses the same settings as 0.34.3.
 [Verify the download](#verify-a-download) before running an installer. The Microsoft Store updates its own edition separately.
@@ -24,7 +24,10 @@ The MSI is unsigned. Verify the checksum and source first. If you trust this dow
 [SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app)
 shows a warning, the available steps are **More info → Run anyway**. Managed devices may block the installation.
 
-A newer installer upgrades the installed version in place. To uninstall, use **Settings › Apps › Installed apps › Simple Git Desktop › Uninstall**. Your settings are kept.
+Close the app before upgrading. The MSI replaces the existing installation. Windows lists both RC1
+and RC1+BUILD001 as `1.0.0`. Use `SimpleGitDesktop.exe --version` to check for `1.0.0-rc.1.build.1`.
+
+To uninstall, use **Settings › Apps › Installed apps › Simple Git Desktop › Uninstall**. Your settings are kept.
 
 For scripted installs:
 
@@ -71,8 +74,8 @@ To uninstall, move the app to the Trash.
 The Rust build targets x86-64 Linux with glibc 2.36 or newer, Vulkan and either X11 or Wayland.
 Native packages install dependencies through your package manager. The portable archive includes a list of the required libraries.
 
-Use the filename exactly as downloaded. RC1 uses `1.0.0.rc.1` in the DEB and RPM filenames,
-`1.0.0rc.1` in the Arch filename and `1.0.0-rc.1` in the portable archive.
+Use the filename exactly as downloaded. RC1+BUILD001 uses `1.0.0.rc.1.build.1` in the DEB and RPM filenames,
+`1.0.0rc.1.build.1` in the Arch filename and `1.0.0-rc.1.build.1` in the portable archive.
 
 | Distribution | Install | Uninstall |
 | --- | --- | --- |

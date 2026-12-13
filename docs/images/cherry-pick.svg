@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="240" viewBox="0 0 920 240" role="img" aria-labelledby="title description">
+  <title id="title">Cherry-pick with a record of the source</title>
+  <desc id="description">The fix on main is applied to release/1.4 as a new commit. The new message records the source commit ID.</desc>
+  <defs>
+    <linearGradient id="navy" x2="1" y2="1">
+      <stop stop-color="#21314B"/>
+      <stop offset="1" stop-color="#111C2E"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#A8C6F1" opacity=".14"/>
+    </pattern>
+    <g id="point"><circle r="8" fill="#19273F" stroke="#A8C6F1" stroke-width="4"/></g>
+    <g id="picked"><circle r="14" fill="#ECA5A1" opacity=".16"/><circle r="8" fill="#19273F" stroke="#ECA5A1" stroke-width="4"/></g>
+  </defs>
+  <rect x="1" y="1" width="918" height="238" rx="18" fill="url(#navy)" stroke="#425776"/>
+  <rect x="2" y="2" width="916" height="236" rx="17" fill="url(#grid)"/>
+  <g font-family="Segoe UI, Arial, sans-serif" fill="#F3F4FA">
+    <g font-family="Consolas, monospace" font-size="18">
+      <text x="34" y="70" fill="#D3E5FF">main</text>
+      <text x="34" y="176" fill="#D3E5FF">release/1.4</text>
+    </g>
+    <g stroke="#A8C6F1" fill="none" stroke-width="4" stroke-linecap="round">
+      <path d="M183 64H475 M183 170H475"/>
+      <path d="M286 64 C340 64 342 170 412 170" stroke="#ECA5A1" stroke-dasharray="6 8"/>
+      <path d="m391 160 12 10-13 8" stroke="#ECA5A1" stroke-width="3"/>
+    </g>
+    <use href="#point" x="195" y="64"/><use href="#picked" x="286" y="64"/>
+    <use href="#point" x="380" y="64"/><use href="#point" x="464" y="64"/>
+    <use href="#point" x="195" y="170"/><use href="#point" x="293" y="170"/>
+    <use href="#picked" x="421" y="170"/>
+    <text x="286" y="37" fill="#FFBDB7" text-anchor="middle" font-family="Consolas, monospace" font-size="17">a1b2c3d4</text>
+    <text x="421" y="206" fill="#FFBDB7" text-anchor="middle" font-family="Consolas, monospace" font-size="17">e5f6a7b8</text>
+    <path d="M505 32V208" stroke="#455A76"/>
+    <text x="537" y="68" font-size="22" font-weight="600">Keep the origin of the fix</text>
+    <text x="537" y="104" fill="#FFBDB7" font-size="18" font-family="Consolas, monospace">git cherry-pick -x a1b2c3d4</text>
+    <text x="537" y="151" font-size="18" fill="#D3E5FF">The new commit has its own ID.</text>
+    <text x="537" y="179" font-size="18" fill="#D3E5FF">Its message points back to the original.</text>
+  </g>
+</svg>

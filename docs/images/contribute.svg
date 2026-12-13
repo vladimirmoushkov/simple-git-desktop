@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="188" viewBox="0 0 920 188" role="img" aria-labelledby="title description">
+  <title id="title">From a small change to main</title>
+  <desc id="description">Create a branch from main, change one thing, test it and open a pull request. Review brings it back to main.</desc>
+  <defs>
+    <linearGradient id="navy" x2="1" y2="1">
+      <stop stop-color="#21314B"/>
+      <stop offset="1" stop-color="#111C2E"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#A8C6F1" opacity=".14"/>
+    </pattern>
+    <g id="point"><circle r="8" fill="#19273F" stroke="#A8C6F1" stroke-width="4"/></g>
+    <g id="picked"><circle r="14" fill="#ECA5A1" opacity=".16"/><circle r="8" fill="#19273F" stroke="#ECA5A1" stroke-width="4"/></g>
+  </defs>
+  <rect x="1" y="1" width="918" height="186" rx="18" fill="url(#navy)" stroke="#425776"/>
+  <rect x="2" y="2" width="916" height="184" rx="17" fill="url(#grid)"/>
+  <g font-family="Segoe UI, Arial, sans-serif" fill="#F3F4FA">
+    <path d="M50 68H870" fill="none" stroke="#A8C6F1" stroke-width="4" stroke-linecap="round"/>
+    <path d="M125 68C166 68 170 125 213 125H678C729 125 730 68 778 68" stroke="#ECA5A1" stroke-width="4" fill="none"/>
+    <use href="#point" x="125" y="68"/><use href="#point" x="779" y="68"/>
+    <use href="#picked" x="257" y="125"/><use href="#picked" x="444" y="125"/><use href="#picked" x="645" y="125"/>
+    <g font-size="18" font-weight="600" text-anchor="middle">
+      <text x="125" y="39">Branch from main</text>
+      <text x="257" y="164" fill="#FFBDB7">Make a change</text>
+      <text x="444" y="164" fill="#FFBDB7">Run the tests</text>
+      <text x="645" y="164" fill="#FFBDB7">Open a pull request</text>
+      <text x="779" y="39">Review and merge</text>
+    </g>
+    <path d="m861 59 10 9-10 9" stroke="#A8C6F1" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

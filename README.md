@@ -13,47 +13,63 @@
   <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1"><b>Download 1.0 RC1</b></a> ·
   <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest">Latest stable</a> ·
   <a href="docs/INSTALL.md">Install guide</a> ·
+  <a href="#how-it-compares-with-github-desktop">Compare</a> ·
   <a href="#performance">Performance</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Keep a feature open in one folder, fix a bug in another, and review a third branch without disturbing either checkout.
-The title bar puts **Repository → Worktree → Branch** above the files and commit history for the selected checkout.
-
-## What changes in 1.0
-
-- **Stage one line with one click.** Click a changed line number to stage it. Click its number in Staged to unstage it. Each side of a replacement works independently.
-- **See what will go into the commit.** A plain ✓ beside a number marks an already staged line. Square checkboxes let you collect lines for your next action. A partially staged file can appear in both lists.
-- **Find text across a diff.** Search both sides, jump between matches, copy selected code or copy the path from the repository root.
-- **Start faster and use less memory.** Rust and GPUI replace the .NET desktop application. The app draws the visible part of a diff and reads Git data in the background. [See the measurements](#performance).
-- **Keep your setup.** The app reads your 0.34.3 settings, repositories, identities and drafts. It uses your installed Git. You need no additional runtime to run the packaged app.
+**Simple Git Desktop** puts your worktrees, staged changes and commit history in one window.
+Pick a **repository → worktree → branch**, review the diff and click a line number to stage just that change.
+The commit button tells you exactly which branch will receive it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-dark.png">
-  <img src="docs/images/changes-light.png" alt="The Changes view with staged and unstaged files, a side-by-side comparison and the branch named on the Commit button.">
+  <img src="docs/images/changes-light.png" alt="The Orchard repository in split view. A check mark on line 5 shows a staged change. Both sides of the edit on line 6 are selected for staging.">
 </picture>
+
+## Why use it?
+
+- **Change tasks without packing up your work.** Keep a feature open in one folder, fix a bug in another and review a third branch. A [Git worktree](https://git-scm.com/docs/git-worktree) gives each checkout its own files and staging area.
+- **Split a mixed edit into clean commits.** Stage the fix and leave the refactor for later. In the example above, a plain ✓ marks what is already staged. The square boxes select the next two lines. You can stage the removal and addition separately.
+- **Find the code you need.** Search both sides of a comparison, jump between changes and copy a path relative to the repository root. Read code in unified, split or stacked views.
+- **Stay responsive in large repositories.** Version 1.0 uses Rust and GPUI, draws visible diff rows and keeps Git operations off the UI thread. It works with your installed Git and carries over your repositories, identities, settings and drafts from 0.34.3.
+
+## How it compares with GitHub Desktop
+
+Both apps support [worktrees](https://docs.github.com/en/desktop/making-changes-in-a-branch/managing-worktrees-in-github-desktop)
+and [partial commits](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop).
+The difference is easiest to see when you switch between a terminal and a graphical client.
+
+| Workflow | Simple Git Desktop 1.0 RC1 | GitHub Desktop |
+| --- | --- | --- |
+| Prepare a commit | Click a line number to update Git’s index immediately. Check the same change with `git diff --cached`. | Choose the lines to include in a commit in Changes. |
+| Review a diff | Unified, split or stacked, with staged lines marked in the gutter. | [Unified or split](https://docs.github.com/en/desktop/making-changes-in-a-branch/committing-and-reviewing-changes-to-your-project-in-github-desktop#choosing-how-to-display-diffs), with included lines highlighted. |
+| Work across branches | Move and lock worktrees, inspect stashes and cherry-pick from another branch. | Create, switch, rename and delete worktrees. [Preview and create GitHub pull requests](https://docs.github.com/en/desktop/working-with-your-remote-repository-on-github-or-github-enterprise/creating-an-issue-or-pull-request-from-github-desktop). |
+| Official desktop packages | Windows, macOS and Linux | [Windows and macOS](https://docs.github.com/en/desktop/overview/supported-operating-systems-for-github-desktop) |
 
 ## Performance
 
-During the RC1 review, moving patch preparation off the UI thread cut the median time to dispatch a
-4,096-line hunk from **198.5 µs to 59 µs**. Writing and refreshing it still took about a quarter of a second.
-The [performance report](docs/perf/GPUI.md) covers the Git test, long Unicode lines and how to reproduce the measurements.
+### RC1 and the previous stable release
 
-The first Windows measurements compared a **Rust prototype** with the packaged 0.34.3 release on the same PC.
-The table shows medians from 20 interleaved rounds per build on generated repositories. The machine was
-under load. The installed RC1 comparison is pending.
+On one Windows PC, the installed RC1 opened the first diff in **164.5 ms** on a repository with
+20,000 commits and **451 ms** on one with a million. Here are the median times and private memory
+for RC1 and 0.34.3. Lower is better.
 
-| Action | 0.34.3 | Rust prototype |
-| --- | ---: | ---: |
-| Window ready to use | 1,493 ms | 429 ms |
-| First diff after launch | 1,490 ms | 447 ms |
-| First History row | 61.6 ms | 15.0 ms |
-| First response after selecting a changed file | 53.6 ms | 18.8 ms |
-| Refresh an unchanged checkout | 104 ms | 76 ms |
-| Private memory when the window is ready | 173.0 MB | 90.7 MB |
+| Action | 0.34.3 | 1.0 RC1 | Change |
+| --- | ---: | ---: | ---: |
+| Window ready, medium | 755.4 ms | 155.6 ms | -79.4% |
+| First diff, medium | 736.6 ms | 164.5 ms | -77.7% |
+| Window ready, one million commits | 919.8 ms | 355 ms | -61.4% |
+| First diff, one million commits | 1,025 ms | 451 ms | -56.0% |
+| First History row, medium | 31.2 ms | 13 ms | -58.3% |
+| Open a changed file | 62.8 ms | 21 ms | -66.6% |
+| First History row after switching files | 40.7 ms | 33.7 ms | -17.2% |
+| Private memory when ready, medium | 203.6 MiB | 104.2 MiB | -48.8% |
 
-Startup and memory use the medium cold-launch fixture. File selection and refresh include repeated actions within
-each round. [Benchmark method and fixtures](tools/README.md) · [Rust implementation notes](docs/RUST.md)
+The runner recorded background load in all 136 launches. Each startup and History series used 10 or 20 pairs.
+File selection used 18 pairs of 11 actions each. History after switching files missed our 25% reduction target.
+Refresh and the large rewrite await a rerun because the display went to sleep.
+See the [full benchmark report](docs/perf/GPUI.md) for all timings, memory, missed targets and reproduction steps.
 
 ### How it stays responsive
 
@@ -202,10 +218,10 @@ Review the [known gaps](docs/RUST-GAPS.md) and [physical desktop checklist](docs
 ## Build and test
 
 Use the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml), the native build tools for your
-platform, and Git. The release branch is `gpui/main`. For the release snapshot, check out `v1.0.0-rc.1`.
+platform, and Git. The default branch contains the Rust edition. For the release snapshot, check out `v1.0.0-rc.1`.
 
 ```sh
-git clone --branch gpui/main https://github.com/vladimirmoushkov/simple-git-desktop.git
+git clone https://github.com/vladimirmoushkov/simple-git-desktop.git
 cd simple-git-desktop
 cargo build --locked --profile dev-opt -p sgd_app
 cargo test --locked --workspace --no-fail-fast --profile dev-opt
@@ -219,6 +235,6 @@ temporary repositories. [Rust architecture and testing](docs/RUST.md) · [Design
 ## License
 
 Simple Git Desktop 1.0 is licensed under the [GNU General Public License, version 3 or later](LICENSE).
-Versions through 0.34.3 were released under Apache 2.0. See the [third-party notices](THIRD-PARTY-NOTICES.md).
+The [C# branch](https://github.com/vladimirmoushkov/simple-git-desktop/tree/c_sharp/main) preserves 0.34.3 and the earlier Apache 2.0 releases. See the [third-party notices](THIRD-PARTY-NOTICES.md).
 
 Simple Git Desktop is an independent project with no affiliation to GitHub.

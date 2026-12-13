@@ -193,13 +193,7 @@ impl Git {
                 // With conflicts Git does not restore the index ("Index was not unstashed").
                 return Ok(StashApplyResult { index_restored: !staged, conflicts, dropped: false });
             }
-            let mut dropped = false;
-            if drop && self.stash_at(&directory, stash.index)?.as_deref() == Some(stash.id.as_str()) {
-                let before = self.stash_id_list(&directory)?;
-                self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])?;
-                self.verify_dropped(&directory, stash, &before)?;
-                dropped = true;
-            }
+            let dropped = drop && self.drop_if_current(&directory, stash)?;
             Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped })
         })
     }
@@ -209,11 +203,24 @@ impl Git {
         ensure_object_id(&stash.id)?;
         self.in_write_lock(location, cancel, None, || {
             let directory = require_worktree(location)?;
-            self.verify_stash(&directory, stash)?;
-            let before = self.stash_id_list(&directory)?;
-            self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])?;
-            self.verify_dropped(&directory, stash, &before)
+            if !self.drop_if_current(&directory, stash)? {
+                return Err(git_error(STASH_LIST_CHANGED, 1));
+            }
+            Ok(())
         })
+    }
+
+    /// Check the exact snapshot used for verification. A separate earlier lookup can already be stale.
+    fn drop_if_current(&self, directory: &Path, stash: &StashEntry) -> Result<bool> {
+        let Some(expected) = remaining_stashes(self.stash_id_list(directory)?, stash.index, &stash.id) else {
+            return Ok(false);
+        };
+        self.run_plain_mutation(directory, &["stash", "drop", "--quiet", &stash.name()])?;
+        // Git addresses a drop by position. Another process can still change the list during this command.
+        if self.stash_id_list(directory)? != expected {
+            anyhow::bail!("The stash list changed during deletion. Check the remaining entries before continuing.");
+        }
+        Ok(true)
     }
 
     /// The commit ids of the stash list, newest first (`git stash list --format=%H`).
@@ -221,23 +228,6 @@ impl Git {
         let list = self.run(directory, &["stash", "list", "--format=%H"])?;
         list.ensure_success(&[])?;
         Ok(lines(&list.output).into_iter().map(str::to_string).collect())
-    }
-
-    /// After `git stash drop stash@{n}` the list must be exactly the one read before the drop, without that entry.
-    /// The check and the drop are two Git processes, and a terminal or another tool that stashed or dropped meanwhile
-    /// shifts the list, so the drop can name a different stash; this says so instead of reporting success. The
-    /// dropped commit stays in the reflog either way.
-    fn verify_dropped(&self, directory: &Path, stash: &StashEntry, before: &[String]) -> Result<()> {
-        let after = self.stash_id_list(directory)?;
-        let expected: Vec<String> =
-            before.iter().enumerate().filter(|(index, _)| *index != stash.index).map(|(_, id)| id.clone()).collect();
-        if after != expected {
-            anyhow::bail!(
-                "The stash list changed while the stash was dropped, so the entry dropped was not the checked one. \
-                 It is recoverable from Git's reflog (`git fsck --unreachable` finds the commit)."
-            );
-        }
-        Ok(())
     }
 
     /// The files of `stash`: its tracked changes (`stash^1` to `stash`, with renames) followed by its untracked files
@@ -404,9 +394,25 @@ pub(crate) fn parse_stash_list(output: &str) -> Vec<StashEntry> {
     stashes
 }
 
+fn remaining_stashes(mut ids: Vec<String>, index: usize, selected: &str) -> Option<Vec<String>> {
+    if !ids.get(index)?.eq_ignore_ascii_case(selected) {
+        return None;
+    }
+    ids.remove(index);
+    Some(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_snapshot_before_drop_must_still_contain_the_selected_commit_at_that_position() {
+        let ids = vec![String::from("new"), String::from("selected"), String::from("old")];
+        assert_eq!(remaining_stashes(ids.clone(), 0, "selected"), None);
+        assert_eq!(remaining_stashes(ids.clone(), 3, "selected"), None);
+        assert_eq!(remaining_stashes(ids, 1, "selected").unwrap(), ["new", "old"]);
+    }
 
     #[test]
     fn stash_subjects_are_split() {

@@ -1041,6 +1041,9 @@ impl Render for Workspace {
                 crate::views::title_bar::chrome::Chrome::current(),
                 window,
             ))
+            // The window's own edge: with no system frame drawing one, the accent line is what tells the desktop
+            // where the window ends. It carries no listeners, so clicks pass through it.
+            .child(div().absolute().inset_0().border_2().border_color(palette.chrome_accent))
             .child(self.dialog_host.clone())
             .child(self.frame_marker(cx))
     }

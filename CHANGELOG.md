@@ -8,7 +8,8 @@
 
 ### Changed
 
-- Linux windows use the app's own title row, caption buttons and resize edges by default instead of a window manager frame: a framed window showed a second title bar over the app's row. The title row drags the window and double-clicking it maximizes or restores. `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1` asks for the system frame back.
+- Linux windows use the app's own title row, caption buttons and resize edges by default instead of a window manager frame: a framed window showed a second title bar over the app's row. The title row and the status row below it drag the window — over the chips too — and double-clicking either maximizes or restores; a click that never moves still opens what is under the pointer. `SIMPLE_GIT_DESKTOP_LINUX_SYSTEM_FRAME=1` asks for the system frame back.
+- The window draws a two-pixel accent border of its own: with no system frame, the line tells the desktop where the window ends.
 - Linux starts in X11 when both display servers exist; native Wayland remains the default when no X11 display exists, and `SIMPLE_GIT_DESKTOP_WAYLAND=1` forces it.
 
 ## 1.0.0-rc.1.build.1 — 2026-12-13

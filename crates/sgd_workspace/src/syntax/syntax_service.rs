@@ -1,10 +1,9 @@
 //! Port of `Syntax/SyntaxService.cs` (and the token half of `ComparisonWorkflow.LoadSyntaxContext`).
 //!
-//! Syntax colouring of the diff's rows. The C# app tokenizes with TextMate grammars; here tree-sitter parses the full
-//! text of each side once and the syntax tree is walked once. A node is coloured by its kind (comment, string, number,
-//! type, keyword …) rather than by a per-language highlight query, so the same rules serve every grammar. Plain `.txt`
-//! and unknown extensions get no colouring. The plain text is shown first; the colours arrive from a background task,
-//! one `Tokens` per document indexed by source row. Token kinds live here; their colours stay with the views.
+//! The C# app uses TextMate. Here tree-sitter queries or node kinds supply the colours for each
+//! side, with lexical rules where a grammar is unavailable. Unknown extensions get no colouring.
+//! Plain text appears first, then a background task provides one `Tokens` per document indexed
+//! by source row. Token kinds live here, and the views choose their colours.
 
 use std::sync::Arc;
 
@@ -56,7 +55,7 @@ impl Tokens {
 
 pub type SharedTokens = Arc<Tokens>;
 
-/// Whether a path has a grammar (so the pane can skip reading the sides for plain text).
+/// Whether a path has syntax colours (so the pane can skip reading the sides for plain text).
 pub fn supports(path: &str) -> bool {
     language_for(path).is_some()
 }
@@ -279,7 +278,10 @@ fn colour_side(text: &str, lang: Lang) -> Option<SideColours> {
     }
     let mut paint = vec![0u8; text.len()];
     if lang.grammar().is_none() {
-        paint_lines(text, lang, &mut paint);
+        match lang {
+            Lang::Gitignore | Lang::Gitattributes | Lang::GitRebase => paint_git_lines(text, lang, &mut paint),
+            _ => super::lexical::paint(text, lang, &mut paint),
+        }
         return Some(SideColours::from_paint(text, &paint));
     }
     let mut parser = Parser::new();
@@ -307,9 +309,9 @@ fn words(line: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     })
 }
 
-/// The languages without a grammar, coloured a line at a time: ignore files (comments and `!`), attribute files
+/// Git files, coloured a line at a time: ignore files (comments and `!`), attribute files
 /// (comments, attribute names and values) and the rebase todo list (command, then the commit).
-fn paint_lines(text: &str, lang: Lang, paint: &mut [u8]) {
+fn paint_git_lines(text: &str, lang: Lang, paint: &mut [u8]) {
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let start = offset;

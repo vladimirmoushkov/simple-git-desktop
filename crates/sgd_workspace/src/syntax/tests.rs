@@ -545,3 +545,171 @@ fn thinly_coloured_languages_still_parse() {
         assert!(colour_text_for_tests(path, source).is_some(), "{path}");
     }
 }
+
+#[test]
+fn lexical_extensions_and_names_are_recognized() {
+    for name in [
+        "lib/Example.pm",
+        "script.PL",
+        "a.scss",
+        "a.less",
+        "config.fish",
+        "init.vim",
+        ".vimrc",
+        r"config\_vimrc",
+        ".gvimrc",
+        "data.CSV",
+        "paper.tex",
+        "paper.latex",
+        "class.cls",
+        "format.sty",
+    ] {
+        assert!(super::supports(name), "{name}");
+    }
+    for name in ["notes.txt", "a.tex.bak", "source.csv.gz", "vimrc.bak", "a.fishy"] {
+        assert!(!super::supports(name), "{name}");
+    }
+}
+
+#[test]
+fn lexical_stylesheets_keep_quotes_comments_and_colour_values_distinct() {
+    expect(
+        "site.scss",
+        "$brand: #fc3;\n/* $not-a-variable\n 123 */ @include badge($brand);\n.card { width: 1.5rem; } // note",
+        &[
+            ("$brand", Type),
+            ("#fc3", Number),
+            ("/* $not-a-variable", Comment),
+            (" 123 */", Comment),
+            ("@include", Keyword),
+            ("badge", Function),
+            ("card", Type),
+            ("width", Type),
+            ("1.5", Number),
+            ("// note", Comment),
+        ],
+    );
+    expect(
+        "site.less",
+        "@gap: 8px; .card { content: \"/* @gap */\"; margin: @gap; }",
+        &[("@gap", Type), ("8", Number), ("\"/* @gap */\"", Str), ("margin", Type)],
+    );
+    expect_not("a.scss", "a { src: url(https://example.com/a); }", "//example.com/a); }", Comment);
+    expect_not("a.less", "// @gap: 42px", "42", Number);
+}
+
+#[test]
+fn lexical_scripts_observe_quoting_and_language_specific_comments() {
+    expect(
+        "a.pl",
+        "use strict;\nsub count { my $n = 42; print \"# $n\"; } # note\n",
+        &[
+            ("use", Keyword),
+            ("sub", Keyword),
+            ("count", Function),
+            ("my", Keyword),
+            ("$n", Type),
+            ("42", Number),
+            ("\"# $n\"", Str),
+            ("# note", Comment),
+        ],
+    );
+    expect(
+        "a.fish",
+        "function greet\n  set title 'if # then'\n  echo $title # end\nend",
+        &[
+            ("function", Keyword),
+            ("greet", Function),
+            ("set", Keyword),
+            ("'if # then'", Str),
+            ("echo", Function),
+            ("$title", Type),
+            ("# end", Comment),
+            ("end", Keyword),
+        ],
+    );
+    expect(
+        ".vimrc",
+        "\" comment\nlet g:title = \"A \\\"quote\\\"\" \" trailing\nset tabstop=4\n",
+        &[
+            ("\" comment", Comment),
+            ("let", Keyword),
+            ("\"A \\\"quote\\\"\"", Str),
+            ("\" trailing", Comment),
+            ("set", Keyword),
+            ("4", Number),
+        ],
+    );
+    expect_not("a.pl", "my $msg = 'sub return'; # sub", "sub", Keyword);
+    expect_not("a.fish", "echo word#value", "#value", Comment);
+    expect_not("a.vim", "\" let x = 12", "let", Keyword);
+}
+
+#[test]
+fn lexical_csv_keeps_embedded_commas_doubled_quotes_and_multiline_fields() {
+    let source = "name,value\r\n\"дъб,\"\"green\"\"\",-3.5e2\r\n\"new\n42\",\"007\"\n";
+    expect(
+        "a.csv",
+        source,
+        &[
+            ("name", Str),
+            ("\"дъб,\"\"green\"\"\"", Str),
+            ("-3.5e2", Number),
+            ("\"new", Str),
+            ("42\"", Str),
+            ("\"007\"", Str),
+        ],
+    );
+    expect_not("a.csv", source, "42", Number);
+    expect_not("a.csv", "#123,45", "#123,45", Comment);
+}
+
+#[test]
+fn lexical_latex_handles_commands_escapes_and_verbatim_text() {
+    expect(
+        "document.tex",
+        r"\section{Résumé} 50\% \verb|% literal| % \ignored",
+        &[(r"\section", Keyword), (r"\%", Str), ("|% literal|", Str), (r"% \ignored", Comment)],
+    );
+    expect_not("a.tex", r"\% still text", "% still text", Comment);
+}
+
+#[test]
+fn lexical_rules_keep_utf8_byte_offsets_and_existing_size_limits() {
+    use sgd_core::{PatchLine, PatchLineKind};
+    let text = "🍎\tmy $fruit = 'ябълка'; # red";
+    let doc = sgd_model::Document::build(
+        &[
+            PatchLine { text: "@@ -0,0 +1 @@".into(), kind: PatchLineKind::Hunk, old_line: None, new_line: None },
+            PatchLine { text: format!("+{text}"), kind: PatchLineKind::Added, old_line: None, new_line: Some(1) },
+        ],
+        sgd_model::MAX_SOURCE_ROWS,
+    );
+    let tokens = super::colour(&doc, "a.pl", None, None, Some(text)).unwrap();
+    let shown = doc.row(0);
+    let spans: Vec<_> = tokens
+        .spans(0)
+        .iter()
+        .map(|s| (&shown.text()[s.start as usize..(s.start + s.len) as usize], s.class))
+        .collect();
+    assert_eq!(spans, [("my", Keyword), ("$fruit", Type), ("'ябълка'", Str), ("# red", Comment)]);
+    let source = format!("set count 1\n# {}\necho 2", "x".repeat(8000));
+    let found = colour_text_for_tests("a.fish", &source).unwrap();
+    assert!(!found.iter().any(|(_, class)| *class == Comment));
+    assert!(found.iter().any(|(token, class)| token == "2" && *class == Number));
+    assert!(colour_text_for_tests("a.csv", &"\n".repeat(200_000)).is_none());
+}
+
+#[test]
+fn lexical_truncated_and_multiline_tokens_do_not_split_unicode_characters() {
+    expect("file.scss", ".cell { margin: -1.5rem; } /* ä", &[("-1.5", Number), ("/* ä", Comment)]);
+    expect("notes.tex", "\\verb🍁%🍁 % note", &[("🍁%🍁", Str), ("% note", Comment)]);
+    expect("data.csv", "\u{feff}\"🍎,a\",3", &[("\"🍎,a\"", Str), ("3", Number)]);
+    expect("a.vim", "echo 'it''s \" text'", &[("'it''s \" text'", Str)]);
+    expect("a.fish", "echo 'line one\n# two' # three", &[("# two'", Str), ("# three", Comment)]);
+    for path in ["a.pl", "a.fish", ".vimrc", "a.scss", "a.less", "a.tex", "a.csv"] {
+        for incomplete in ["", "'", "\"", "\\", "🍎", "'\\🍎", "\\verb*", "/*", "@", ".", "3e+", "$", "\\%"] {
+            let _ = tokens(path, incomplete);
+        }
+    }
+}

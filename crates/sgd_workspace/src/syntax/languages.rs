@@ -3,7 +3,7 @@
 //! `Path.GetExtension`), plus file names (`Dockerfile`, `Makefile`, `CMakeLists.txt`, `.bashrc` ...) that the C#
 //! lookup misses and the grammars the C# app has no TextMate grammar for.
 //!
-//! One row per language in `languages!`. A language without a query is coloured by the kind rules of
+//! One row per language in `languages!`. A grammar without a query is coloured by the kind rules of
 //! `syntax_service.rs`. Where two languages list the same extension or name, the first row wins.
 
 use std::collections::HashMap;
@@ -22,54 +22,44 @@ fn parts(queries: &[&str]) -> Option<String> {
 }
 
 macro_rules! languages {
+    (@grammar) => { None };
+    (@grammar $language:expr) => { Some($language.into()) };
+    (@query) => { None };
+    (@query $query:expr) => { $query };
     ($($variant:ident => {
-        language: $language:expr,
-        query: $query:expr,
+        $(language: $language:expr, query: $query:expr,)?
         extensions: [$($extension:literal),* $(,)?],
         names: [$($name:literal),* $(,)?] $(,)?
     }),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) enum Lang {
-            /// Lines coloured without a grammar (`.gitignore` and the like).
-            Gitignore,
-            Gitattributes,
-            GitRebase,
             $($variant),*
         }
 
         impl Lang {
-            pub(super) const ALL: &'static [Lang] = &[Lang::Gitignore, Lang::Gitattributes, Lang::GitRebase, $(Lang::$variant),*];
+            pub(super) const ALL: &'static [Lang] = &[$(Lang::$variant),*];
 
-            /// The tree-sitter language (None: the language is coloured line by line without a grammar).
+            /// Entries without a grammar use lexical rules.
             pub(super) fn grammar(self) -> Option<Language> {
                 match self {
-                    Lang::Gitignore | Lang::Gitattributes | Lang::GitRebase => None,
-                    $(Lang::$variant => Some($language.into())),*
+                    $(Lang::$variant => languages!(@grammar $($language)?)),*
                 }
             }
 
-            /// The highlight query's text (None: the kind rules colour this language).
             pub(super) fn query_source(self) -> Option<String> {
                 match self {
-                    Lang::Gitignore | Lang::Gitattributes | Lang::GitRebase => None,
-                    $(Lang::$variant => $query),*
+                    $(Lang::$variant => languages!(@query $($query)?)),*
                 }
             }
 
             fn extensions(self) -> &'static [&'static str] {
                 match self {
-                    Lang::Gitignore => &["gitignore", "dockerignore", "npmignore", "gitkeep"],
-                    Lang::Gitattributes => &["gitattributes"],
-                    Lang::GitRebase => &[],
                     $(Lang::$variant => &[$($extension),*]),*
                 }
             }
 
             fn file_names(self) -> &'static [&'static str] {
                 match self {
-                    Lang::Gitignore => &[".gitignore", ".dockerignore", ".npmignore", ".ignore", ".prettierignore", ".eslintignore", ".gitignore_global", ".hgignore"],
-                    Lang::Gitattributes => &[".gitattributes"],
-                    Lang::GitRebase => &["git-rebase-todo"],
                     $(Lang::$variant => &[$($name),*]),*
                 }
             }
@@ -78,6 +68,26 @@ macro_rules! languages {
 }
 
 languages! {
+    Gitignore => {
+        extensions: ["gitignore", "dockerignore", "npmignore", "gitkeep"],
+        names: [
+            ".gitignore", ".dockerignore", ".npmignore", ".ignore", ".prettierignore",
+            ".eslintignore", ".gitignore_global", ".hgignore",
+        ],
+    },
+    Gitattributes => { extensions: ["gitattributes"], names: [".gitattributes"] },
+    GitRebase => { extensions: [], names: ["git-rebase-todo"] },
+    // The grammars for these languages are incompatible with our tree-sitter pin or lack scanners.
+    Perl => { extensions: ["pl", "pm", "plx", "psgi", "t"], names: ["makefile.pl", "cpanfile"] },
+    Scss => { extensions: ["scss"], names: [] },
+    Less => { extensions: ["less"], names: [] },
+    Fish => { extensions: ["fish"], names: [] },
+    Vim => {
+        extensions: ["vim", "vimrc", "gvimrc"],
+        names: [".vimrc", "_vimrc", "vimrc", ".gvimrc", "_gvimrc", "gvimrc", ".exrc"],
+    },
+    Csv => { extensions: ["csv"], names: [] },
+    Latex => { extensions: ["tex", "latex", "ltx", "sty", "cls"], names: [] },
     CSharp => {
         language: tree_sitter_c_sharp::LANGUAGE,
         query: parts(&[tree_sitter_c_sharp::HIGHLIGHTS_QUERY, include_str!("queries/csharp.scm")]),

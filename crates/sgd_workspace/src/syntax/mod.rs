@@ -3,6 +3,7 @@
 
 mod highlight;
 mod languages;
+mod lexical;
 mod syntax_service;
 #[cfg(test)]
 mod tests;

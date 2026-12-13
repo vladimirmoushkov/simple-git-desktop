@@ -1,13 +1,98 @@
 # Windows performance of Simple Git Desktop 1.0 RC1
 
+The [homepage](../../README.md#performance) uses the **hosted comparison**. Each row compares
+released applications on the same VM. A [second test on a local PC](#local-comparison)
+compares the installed RC1 with the previous stable release under heavier background load.
+
+## Hosted comparison
+
+[Windows run, 13 December 2026](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49129710140)
+· [Individual samples](desktop-rc1.csv) · [Driver and instructions](../../tools/desktop-comparison/README.md)
+
+The clients were [1.0 RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1),
+[0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v0.34.3)
+and [GitHub Desktop 3.7.1](https://github.com/desktop/desktop/releases/tag/release-3.7.1).
+The workflow verified each Windows x64 download against its SHA-256 digest before extraction.
+The Simple Git Desktop builds ran from their portable ZIPs. GitHub Desktop ran from its full release package.
+
+### Medians and tail latency
+
+Each cell gives **median / p95** in milliseconds, except memory in MiB. Lower is better.
+Sample counts are per application. The last column counts rounds in which RC1 took less time or
+used less memory than 0.34.3 and GitHub Desktop, respectively. All comparisons have twelve rounds.
+
+| Fixture | Measurement | Samples | RC1 | 0.34.3 | GitHub Desktop | RC1 wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 20,000 commits | Launch to first diff | 12 | 150.1 / 161.3 | 651.7 / 682.8 | 1,539.3 / 1,564.1 | 12 / 12 |
+| 20,000 commits | First History row | 12 | 14.7 / 20.1 | 41.4 / 49.6 | 57.2 / 60.8 | 12 / 12 |
+| 20,000 commits | Private memory | 12 | 53.7 / 54.6 | 134.1 / 135.2 | 382.9 / 386.4 | 12 / 12 |
+| Changed files | Launch to first diff | 12 | 215.6 / 285.3 | 660.1 / 793.9 | 1,624.3 / 1,916.7 | 12 / 12 |
+| Changed files | Select file | 132 | 14.0 / 38.8 | 43.4 / 57.9 | 146.7 / 167.7 | 12 / 12 |
+| Changed files | Private memory | 12 | 52.6 / 53.3 | 116.9 / 117.9 | 403.0 / 405.0 | 12 / 12 |
+| 1 million commits | Launch to first diff | 12 | 293.2 / 368.0 | 680.4 / 767.3 | 2,363.4 / 2,552.9 | 12 / 12 |
+| 1 million commits | First History row | 12 | 17.4 / 24.1 | 41.3 / 51.0 | 56.8 / 94.0 | 12 / 12 |
+| 1 million commits | First rows of rewrite | 12 | 114.5 / 138.0 | 155.7 / 184.3 | 601.1 / 704.6 | 12 / 12 |
+| 1 million commits | Private memory | 12 | 67.8 / 68.8 | 164.9 / 166.7 | 382.2 / 388.9 | 12 / 12 |
+| Refresh | Refresh complete | 60 | 33.6 / 47.7 | 35.3 / 43.1 | — | 8 / — |
+
+The largest delay in opening the first diff came on the million-commit repository. Launching RC1
+there took 293.2 ms to show the README edit. Opening the separate rewrite once History was open
+took 114.5 ms. Those are different actions.
+
+**Refresh missed the target.** The median fell from 35.3 ms to 33.6 ms, a 5% improvement. RC1 was
+quicker in eight of twelve rounds, below the target of 25% less time and at least nine wins.
+Its p95 was higher. We did not time a GitHub Desktop equivalent of F5. The other reported key
+timings met both criteria against 0.34.3. See the local comparison for memory at usable and end.
+
+### How to interpret the numbers
+
+- Each fixture ran on its own four-logical-processor Windows Server 2025 virtual machine. The medium
+  and changed-file jobs used AMD EPYC 9V74 processors. The large job used an AMD EPYC 9V45.
+  The runner had Git 2.56.1.windows.2. GitHub Desktop used its bundled Git.
+- For each fixture the driver discarded one warm-up per application and measured twelve rounds.
+  The three apps rotated through every order twice. The separate two-app refresh test alternated
+  which one ran first. All 132 measured processes or process groups completed normally.
+- All applications ran in split view on private desktops at each app's initial window size, with
+  generated repositories, signed-out profiles and warm filesystem caches. No actual user repositories,
+  credentials, remote fetches or service response times enter the measurements.
+- The timer starts before launching each process. GitHub Desktop reopens the fixture saved in its
+  test profile. The Simple Git Desktop clients receive the fixture path on launch. Both launch tests
+  on the scale fixtures show a small README edit. The changed-file test selects the same eleven
+  tracked files in each round. The rewrite selects the same History commit in all three clients.
+- Simple Git Desktop's own events mark the frame containing the first diff rows or first commit.
+  GitHub Desktop's observer watches the rendered document for new content and records a task
+  queued from the next animation frame. A mouse press starts the interaction timer. The observer
+  attached before the initial rows appeared in every measured trial. No large-file prompt intervened.
+  The observer and its local connection add overhead. These signals estimate first visible content,
+  with no direct measurement of physical display latency or time to finish every background task.
+- Memory is private committed memory for the app, sampled 500–552 ms after initial rows. It includes
+  four GitHub Desktop processes and one process for each Simple Git Desktop build. It excludes Git
+  child processes. This sample differs from the local test's usable and end measurements.
+- Median and nearest-rank p95 use all samples. For twelve samples p95 equals the maximum.
+  The driver took eleven file selections and five refreshes per round. Each repeated action
+  contributes to the table. Wins compare the per-round medians. Percentages use unrounded values.
+
+### Reproduce the hosted comparison
+
+Run [Desktop benchmarks](https://github.com/vladimirmoushkov/simple-git-desktop/actions/workflows/desktop-bench.yml)
+with the default **all** input. The [measured revision](https://github.com/vladimirmoushkov/simple-git-desktop/tree/73b46f40e52290b15805b4ff6656f8bea55173e5/tools/desktop-comparison)
+contains the package hashes, private-desktop launcher and measurement code. The workflow retains
+the timing artifacts for 14 days. The [CSV](desktop-rc1.csv) preserves the measurements, launch
+order, background CPU estimates and intermediate GitHub Desktop timestamps.
+
+## Local comparison
+
 The comparison uses the [0.34.3 ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v0.34.3)
 and the installed [1.0 RC1 MSI](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
 on one Windows PC. On 2026-12-13, 68 pairs of fresh processes ran on the generated repositories below.
 These are measurements under background load. Results will vary with the hardware and checkout.
 
-The display went to sleep during file selection. The median idle frame interval jumped from about 31 ms to 257 ms. We retained the first 18 complete file-selection pairs and excluded pairs 19–20, the refresh series and the interrupted large-diff series. This is a partial result. The launch tests on the large fixture show a small README edit. The 30,000-line rewrite is a separate task.
+The display went to sleep during file selection. The median idle frame interval jumped from about
+31 ms to 257 ms. We retained the first 18 complete file-selection pairs and excluded pairs 19–20,
+the refresh series and the interrupted large-diff series. The hosted comparison above covers the
+rewrite and refresh separately. The two tables use different machines and sample sizes.
 
-## Results at a glance
+### Local results at a glance
 
 | Test | Passed | Missed | Criterion |
 | --- | ---: | ---: | --- |
@@ -17,11 +102,11 @@ The display went to sleep during file selection. The median idle frame interval 
 
 **Key timings outside the target**
 
-- Select files, changes, `history.enter.first` went from 40.7 to 33.7 ms (0.828×, faster in 10/18 paired rounds).
+- After switching files, `history.enter.first` went from 40.7 to 33.7 ms (0.828×, faster in 10/18 paired rounds).
 
 In the file-selection scenario, launch was unusually slow in one RC1 run. Process creation alone took 5,530.8 ms and the window became usable at 5,715.6 ms. That run remains in the sample. With 18 pairs the p95 is the slowest launch.
 
-## Method and load
+### Local method and load
 
 - Windows x64 build 26300, 12th Gen Intel(R) Core(TM) i7-12700, 20 logical processors, 127.7 GB RAM, git version 2.46.2.windows.1. The runner used .NET 10.0.15.
 - The medium fixture has 20,000 commits and 5,000 tracked paths. The large fixture has a million commits and 100,000 paths, including a 30,000-line rewrite. The changes fixture has 500 commits and about 3,000 files with staged, unstaged and untracked changes.
@@ -37,7 +122,7 @@ In the file-selection scenario, launch was unusually slow in one RC1 run. Proces
 | History, medium | 20 | 20 | 20 | 42.7% | 48.6% |
 | Select files, changes | 18 | 18 | 18 | 57.2% | 59.1% |
 
-## Private memory
+### Local private memory
 
 Median process private memory in MiB when the window is usable and at the end of the scenario.
 
@@ -52,12 +137,12 @@ Median process private memory in MiB when the window is usable and at the end of
 | Select files, changes | usable | 198.4 | 105 | 0.529× | Pass |
 | Select files, changes | end | 250.6 | 101.9 | 0.407× | Pass |
 
-## Timings
+### Local timings
 
 All durations are in milliseconds. Bold names use the key timing criterion. Sample counts and p95
 are given for 0.34.3 and RC1, in that order. Wins count paired rounds, including rows with repeated actions.
 
-### Cold launch, medium
+#### Cold launch, medium
 
 | Milestone | Samples | 0.34.3 | RC1 | Ratio | Wins | p95 | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -67,7 +152,7 @@ are given for 0.34.3 and RC1, in that order. Wins count paired rounds, including
 | **`startup.usable`** | 20 / 20 | 755.4 | 155.6 | 0.206× | 20/20 | 855.1 / 183 | Pass |
 | `startup.window` | 20 / 20 | 689.8 | 141.1 | 0.205× | 20/20 | 796 / 154.6 | Pass |
 
-### Cold launch, large
+#### Cold launch, large
 
 | Milestone | Samples | 0.34.3 | RC1 | Ratio | Wins | p95 | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -77,7 +162,7 @@ are given for 0.34.3 and RC1, in that order. Wins count paired rounds, including
 | **`startup.usable`** | 10 / 10 | 919.8 | 355 | 0.386× | 10/10 | 1,375.4 / 390 | Pass |
 | `startup.window` | 10 / 10 | 881.2 | 172.1 | 0.195× | 10/10 | 1,343.1 / 197.1 | Pass |
 
-### History, medium
+#### History, medium
 
 | Milestone | Samples | 0.34.3 | RC1 | Ratio | Wins | p95 | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -98,7 +183,7 @@ are given for 0.34.3 and RC1, in that order. Wins count paired rounds, including
 | **`startup.usable`** | 20 / 20 | 717.1 | 158.4 | 0.221× | 20/20 | 884.9 / 250.2 | Pass |
 | `startup.window` | 20 / 20 | 660.2 | 139 | 0.211× | 20/20 | 803.5 / 231.8 | Pass |
 
-### Select files, changes
+#### Select files, changes
 
 | Milestone | Samples | 0.34.3 | RC1 | Ratio | Wins | p95 | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -117,7 +202,7 @@ are given for 0.34.3 and RC1, in that order. Wins count paired rounds, including
 | **`startup.usable`** | 18 / 18 | 917.4 | 165.3 | 0.180× | 17/18 | 1,180.8 / 5,715.6 | Pass |
 | `startup.window` | 18 / 18 | 791.1 | 145.2 | 0.184× | 17/18 | 1,000.7 / 5,698.8 | Pass |
 
-## Reproduce the comparison
+## Reproduce the local comparison
 
 Use a Windows machine with its display on. Close unrelated builds and other benchmarks. Start with fresh
 output and fixture directories. The two targets are the extracted 0.34.3 ZIP and the installed RC1 MSI.

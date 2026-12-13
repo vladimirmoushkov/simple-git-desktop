@@ -1,0 +1,841 @@
+fixture,round,launch_order,application,event,sample,value,unit,background_cpu_percent,app_processes,memory_delay_ms,gh_rows_ms,gh_frame_callback_ms
+medium,1,1,Simple Git Desktop 0.34.3,startup,1,652.96,ms,4.2,1,,,
+medium,1,1,Simple Git Desktop 0.34.3,history,1,44.16,ms,4.2,1,,,
+medium,1,1,Simple Git Desktop 0.34.3,memory,1,134.0,MiB,4.2,1,500.4,,
+medium,1,2,Simple Git Desktop 1.0 RC1,startup,1,148.89,ms,3.4,1,,,
+medium,1,2,Simple Git Desktop 1.0 RC1,history,1,15.69,ms,3.4,1,,,
+medium,1,2,Simple Git Desktop 1.0 RC1,memory,1,54.1,MiB,3.4,1,500.3,,
+medium,1,3,GitHub Desktop 3.7.1,startup,1,1528.9,ms,5.8,4,,1526.4,1527.4
+medium,1,3,GitHub Desktop 3.7.1,history,1,55.6,ms,5.8,4,,48.0,53.2
+medium,1,3,GitHub Desktop 3.7.1,memory,1,383.0,MiB,5.8,4,503.7,,
+medium,2,1,Simple Git Desktop 1.0 RC1,startup,1,150.39,ms,4.6,1,,,
+medium,2,1,Simple Git Desktop 1.0 RC1,history,1,14.88,ms,4.6,1,,,
+medium,2,1,Simple Git Desktop 1.0 RC1,memory,1,54.3,MiB,4.6,1,500.5,,
+medium,2,2,GitHub Desktop 3.7.1,startup,1,1533.2,ms,4.8,4,,1530.5,1531.6
+medium,2,2,GitHub Desktop 3.7.1,history,1,55.9,ms,4.8,4,,48.6,54.1
+medium,2,2,GitHub Desktop 3.7.1,memory,1,377.0,MiB,4.8,4,503.0,,
+medium,2,3,Simple Git Desktop 0.34.3,startup,1,657.16,ms,4.4,1,,,
+medium,2,3,Simple Git Desktop 0.34.3,history,1,42.93,ms,4.4,1,,,
+medium,2,3,Simple Git Desktop 0.34.3,memory,1,133.4,MiB,4.4,1,500.4,,
+medium,3,1,GitHub Desktop 3.7.1,startup,1,1540.5,ms,5.7,4,,1537.9,1538.9
+medium,3,1,GitHub Desktop 3.7.1,history,1,59.7,ms,5.7,4,,50.4,56.8
+medium,3,1,GitHub Desktop 3.7.1,memory,1,384.3,MiB,5.7,4,503.6,,
+medium,3,2,Simple Git Desktop 0.34.3,startup,1,682.77,ms,3.6,1,,,
+medium,3,2,Simple Git Desktop 0.34.3,history,1,41.42,ms,3.6,1,,,
+medium,3,2,Simple Git Desktop 0.34.3,memory,1,134.2,MiB,3.6,1,500.4,,
+medium,3,3,Simple Git Desktop 1.0 RC1,startup,1,151.14,ms,3.5,1,,,
+medium,3,3,Simple Git Desktop 1.0 RC1,history,1,20.05,ms,3.5,1,,,
+medium,3,3,Simple Git Desktop 1.0 RC1,memory,1,53.3,MiB,3.5,1,500.8,,
+medium,4,1,GitHub Desktop 3.7.1,startup,1,1541,ms,5.5,4,,1538,1539.2
+medium,4,1,GitHub Desktop 3.7.1,history,1,57.6,ms,5.5,4,,49.0,54.7
+medium,4,1,GitHub Desktop 3.7.1,memory,1,380.9,MiB,5.5,4,505.4,,
+medium,4,2,Simple Git Desktop 1.0 RC1,startup,1,155.29,ms,5.6,1,,,
+medium,4,2,Simple Git Desktop 1.0 RC1,history,1,11.33,ms,5.6,1,,,
+medium,4,2,Simple Git Desktop 1.0 RC1,memory,1,51.5,MiB,5.6,1,500.7,,
+medium,4,3,Simple Git Desktop 0.34.3,startup,1,642.17,ms,4.2,1,,,
+medium,4,3,Simple Git Desktop 0.34.3,history,1,32.96,ms,4.2,1,,,
+medium,4,3,Simple Git Desktop 0.34.3,memory,1,134.3,MiB,4.2,1,500.4,,
+medium,5,1,Simple Git Desktop 0.34.3,startup,1,659.35,ms,3.4,1,,,
+medium,5,1,Simple Git Desktop 0.34.3,history,1,41.36,ms,3.4,1,,,
+medium,5,1,Simple Git Desktop 0.34.3,memory,1,133.4,MiB,3.4,1,500.7,,
+medium,5,2,GitHub Desktop 3.7.1,startup,1,1563.6,ms,5.5,4,,1561.1,1562.1
+medium,5,2,GitHub Desktop 3.7.1,history,1,60.8,ms,5.5,4,,52.4,58.1
+medium,5,2,GitHub Desktop 3.7.1,memory,1,379.4,MiB,5.5,4,502.9,,
+medium,5,3,Simple Git Desktop 1.0 RC1,startup,1,149.33,ms,4.6,1,,,
+medium,5,3,Simple Git Desktop 1.0 RC1,history,1,14.96,ms,4.6,1,,,
+medium,5,3,Simple Git Desktop 1.0 RC1,memory,1,54.1,MiB,4.6,1,500.9,,
+medium,6,1,Simple Git Desktop 1.0 RC1,startup,1,161.28,ms,4.5,1,,,
+medium,6,1,Simple Git Desktop 1.0 RC1,history,1,15.18,ms,4.5,1,,,
+medium,6,1,Simple Git Desktop 1.0 RC1,memory,1,53.3,MiB,4.5,1,500.4,,
+medium,6,2,Simple Git Desktop 0.34.3,startup,1,656.65,ms,4.7,1,,,
+medium,6,2,Simple Git Desktop 0.34.3,history,1,49.62,ms,4.7,1,,,
+medium,6,2,Simple Git Desktop 0.34.3,memory,1,135.2,MiB,4.7,1,500.5,,
+medium,6,3,GitHub Desktop 3.7.1,startup,1,1538,ms,6.4,4,,1535.1,1536.3
+medium,6,3,GitHub Desktop 3.7.1,history,1,56.8,ms,6.4,4,,48.6,54.3
+medium,6,3,GitHub Desktop 3.7.1,memory,1,386.4,MiB,6.4,4,503.8,,
+medium,7,1,Simple Git Desktop 0.34.3,startup,1,650.4,ms,4.5,1,,,
+medium,7,1,Simple Git Desktop 0.34.3,history,1,32.92,ms,4.5,1,,,
+medium,7,1,Simple Git Desktop 0.34.3,memory,1,133.8,MiB,4.5,1,500.7,,
+medium,7,2,Simple Git Desktop 1.0 RC1,startup,1,145.79,ms,4.5,1,,,
+medium,7,2,Simple Git Desktop 1.0 RC1,history,1,12.7,ms,4.5,1,,,
+medium,7,2,Simple Git Desktop 1.0 RC1,memory,1,52.5,MiB,4.5,1,500.6,,
+medium,7,3,GitHub Desktop 3.7.1,startup,1,1564.1,ms,6.2,4,,1559.7,1560.8
+medium,7,3,GitHub Desktop 3.7.1,history,1,56.2,ms,6.2,4,,48.0,53.5
+medium,7,3,GitHub Desktop 3.7.1,memory,1,384.9,MiB,6.2,4,503.7,,
+medium,8,1,Simple Git Desktop 1.0 RC1,startup,1,150.14,ms,5.7,1,,,
+medium,8,1,Simple Git Desktop 1.0 RC1,history,1,15.13,ms,5.7,1,,,
+medium,8,1,Simple Git Desktop 1.0 RC1,memory,1,54.3,MiB,5.7,1,501.0,,
+medium,8,2,GitHub Desktop 3.7.1,startup,1,1524.6,ms,5.2,4,,1522.2,1523
+medium,8,2,GitHub Desktop 3.7.1,history,1,55.6,ms,5.2,4,,48.3,53.8
+medium,8,2,GitHub Desktop 3.7.1,memory,1,382.3,MiB,5.2,4,504.2,,
+medium,8,3,Simple Git Desktop 0.34.3,startup,1,644.02,ms,4.4,1,,,
+medium,8,3,Simple Git Desktop 0.34.3,history,1,33.01,ms,4.4,1,,,
+medium,8,3,Simple Git Desktop 0.34.3,memory,1,134.8,MiB,4.4,1,500.6,,
+medium,9,1,GitHub Desktop 3.7.1,startup,1,1535,ms,5.1,4,,1533.1,1533.9
+medium,9,1,GitHub Desktop 3.7.1,history,1,59.9,ms,5.1,4,,51.8,57.4
+medium,9,1,GitHub Desktop 3.7.1,memory,1,385.9,MiB,5.1,4,503.1,,
+medium,9,2,Simple Git Desktop 0.34.3,startup,1,616.88,ms,3.6,1,,,
+medium,9,2,Simple Git Desktop 0.34.3,history,1,44.59,ms,3.6,1,,,
+medium,9,2,Simple Git Desktop 0.34.3,memory,1,134.8,MiB,3.6,1,500.4,,
+medium,9,3,Simple Git Desktop 1.0 RC1,startup,1,148.73,ms,3.8,1,,,
+medium,9,3,Simple Git Desktop 1.0 RC1,history,1,12.16,ms,3.8,1,,,
+medium,9,3,Simple Git Desktop 1.0 RC1,memory,1,51.7,MiB,3.8,1,500.2,,
+medium,10,1,GitHub Desktop 3.7.1,startup,1,1520,ms,5.9,4,,1517.4,1518.4
+medium,10,1,GitHub Desktop 3.7.1,history,1,58.3,ms,5.9,4,,51.2,56.5
+medium,10,1,GitHub Desktop 3.7.1,memory,1,382.8,MiB,5.9,4,502.9,,
+medium,10,2,Simple Git Desktop 1.0 RC1,startup,1,155.08,ms,4.3,1,,,
+medium,10,2,Simple Git Desktop 1.0 RC1,history,1,11.48,ms,4.3,1,,,
+medium,10,2,Simple Git Desktop 1.0 RC1,memory,1,54.6,MiB,4.3,1,500.6,,
+medium,10,3,Simple Git Desktop 0.34.3,startup,1,650.08,ms,3.3,1,,,
+medium,10,3,Simple Git Desktop 0.34.3,history,1,40.9,ms,3.3,1,,,
+medium,10,3,Simple Git Desktop 0.34.3,memory,1,133.7,MiB,3.3,1,500.5,,
+medium,11,1,Simple Git Desktop 0.34.3,startup,1,629.74,ms,3.1,1,,,
+medium,11,1,Simple Git Desktop 0.34.3,history,1,41.0,ms,3.1,1,,,
+medium,11,1,Simple Git Desktop 0.34.3,memory,1,133.6,MiB,3.1,1,500.7,,
+medium,11,2,GitHub Desktop 3.7.1,startup,1,1550.3,ms,6.4,4,,1548.4,1549.2
+medium,11,2,GitHub Desktop 3.7.1,history,1,57.8,ms,6.4,4,,49.7,55.1
+medium,11,2,GitHub Desktop 3.7.1,memory,1,381.0,MiB,6.4,4,504.2,,
+medium,11,3,Simple Git Desktop 1.0 RC1,startup,1,148.65,ms,6.3,1,,,
+medium,11,3,Simple Git Desktop 1.0 RC1,history,1,14.46,ms,6.3,1,,,
+medium,11,3,Simple Git Desktop 1.0 RC1,memory,1,53.1,MiB,6.3,1,500.6,,
+medium,12,1,Simple Git Desktop 1.0 RC1,startup,1,150.13,ms,3.2,1,,,
+medium,12,1,Simple Git Desktop 1.0 RC1,history,1,12.26,ms,3.2,1,,,
+medium,12,1,Simple Git Desktop 1.0 RC1,memory,1,54.6,MiB,3.2,1,500.4,,
+medium,12,2,Simple Git Desktop 0.34.3,startup,1,662.84,ms,4.6,1,,,
+medium,12,2,Simple Git Desktop 0.34.3,history,1,48.24,ms,4.6,1,,,
+medium,12,2,Simple Git Desktop 0.34.3,memory,1,134.1,MiB,4.6,1,500.6,,
+medium,12,3,GitHub Desktop 3.7.1,startup,1,1544.7,ms,5.2,4,,1541.4,1542.2
+medium,12,3,GitHub Desktop 3.7.1,history,1,55.3,ms,5.2,4,,47.1,52.7
+medium,12,3,GitHub Desktop 3.7.1,memory,1,385.9,MiB,5.2,4,503.9,,
+refresh,1,1,Simple Git Desktop 0.34.3,refresh,1,36.93,ms,2.5,1,,,
+refresh,1,1,Simple Git Desktop 0.34.3,refresh,2,39.22,ms,2.5,1,,,
+refresh,1,1,Simple Git Desktop 0.34.3,refresh,3,32.92,ms,2.5,1,,,
+refresh,1,1,Simple Git Desktop 0.34.3,refresh,4,30.81,ms,2.5,1,,,
+refresh,1,1,Simple Git Desktop 0.34.3,refresh,5,31.95,ms,2.5,1,,,
+refresh,1,2,Simple Git Desktop 1.0 RC1,refresh,1,49.13,ms,25.1,1,,,
+refresh,1,2,Simple Git Desktop 1.0 RC1,refresh,2,52.97,ms,25.1,1,,,
+refresh,1,2,Simple Git Desktop 1.0 RC1,refresh,3,50.01,ms,25.1,1,,,
+refresh,1,2,Simple Git Desktop 1.0 RC1,refresh,4,39.46,ms,25.1,1,,,
+refresh,1,2,Simple Git Desktop 1.0 RC1,refresh,5,32.4,ms,25.1,1,,,
+refresh,2,1,Simple Git Desktop 1.0 RC1,refresh,1,37.81,ms,10.1,1,,,
+refresh,2,1,Simple Git Desktop 1.0 RC1,refresh,2,33.28,ms,10.1,1,,,
+refresh,2,1,Simple Git Desktop 1.0 RC1,refresh,3,29.25,ms,10.1,1,,,
+refresh,2,1,Simple Git Desktop 1.0 RC1,refresh,4,28.91,ms,10.1,1,,,
+refresh,2,1,Simple Git Desktop 1.0 RC1,refresh,5,28.61,ms,10.1,1,,,
+refresh,2,2,Simple Git Desktop 0.34.3,refresh,1,56.52,ms,20.4,1,,,
+refresh,2,2,Simple Git Desktop 0.34.3,refresh,2,47.34,ms,20.4,1,,,
+refresh,2,2,Simple Git Desktop 0.34.3,refresh,3,47.15,ms,20.4,1,,,
+refresh,2,2,Simple Git Desktop 0.34.3,refresh,4,33.14,ms,20.4,1,,,
+refresh,2,2,Simple Git Desktop 0.34.3,refresh,5,33.63,ms,20.4,1,,,
+refresh,3,1,Simple Git Desktop 0.34.3,refresh,1,37.07,ms,8.2,1,,,
+refresh,3,1,Simple Git Desktop 0.34.3,refresh,2,37.85,ms,8.2,1,,,
+refresh,3,1,Simple Git Desktop 0.34.3,refresh,3,33.99,ms,8.2,1,,,
+refresh,3,1,Simple Git Desktop 0.34.3,refresh,4,31.94,ms,8.2,1,,,
+refresh,3,1,Simple Git Desktop 0.34.3,refresh,5,43.11,ms,8.2,1,,,
+refresh,3,2,Simple Git Desktop 1.0 RC1,refresh,1,33.19,ms,3.8,1,,,
+refresh,3,2,Simple Git Desktop 1.0 RC1,refresh,2,33.75,ms,3.8,1,,,
+refresh,3,2,Simple Git Desktop 1.0 RC1,refresh,3,31.73,ms,3.8,1,,,
+refresh,3,2,Simple Git Desktop 1.0 RC1,refresh,4,31.88,ms,3.8,1,,,
+refresh,3,2,Simple Git Desktop 1.0 RC1,refresh,5,33.43,ms,3.8,1,,,
+refresh,4,1,Simple Git Desktop 1.0 RC1,refresh,1,33.97,ms,4.4,1,,,
+refresh,4,1,Simple Git Desktop 1.0 RC1,refresh,2,33.84,ms,4.4,1,,,
+refresh,4,1,Simple Git Desktop 1.0 RC1,refresh,3,33.06,ms,4.4,1,,,
+refresh,4,1,Simple Git Desktop 1.0 RC1,refresh,4,32.64,ms,4.4,1,,,
+refresh,4,1,Simple Git Desktop 1.0 RC1,refresh,5,32.28,ms,4.4,1,,,
+refresh,4,2,Simple Git Desktop 0.34.3,refresh,1,39.26,ms,2.4,1,,,
+refresh,4,2,Simple Git Desktop 0.34.3,refresh,2,38.67,ms,2.4,1,,,
+refresh,4,2,Simple Git Desktop 0.34.3,refresh,3,31.58,ms,2.4,1,,,
+refresh,4,2,Simple Git Desktop 0.34.3,refresh,4,31.04,ms,2.4,1,,,
+refresh,4,2,Simple Git Desktop 0.34.3,refresh,5,32.65,ms,2.4,1,,,
+refresh,5,1,Simple Git Desktop 0.34.3,refresh,1,37.67,ms,3.2,1,,,
+refresh,5,1,Simple Git Desktop 0.34.3,refresh,2,38.32,ms,3.2,1,,,
+refresh,5,1,Simple Git Desktop 0.34.3,refresh,3,32.82,ms,3.2,1,,,
+refresh,5,1,Simple Git Desktop 0.34.3,refresh,4,34.93,ms,3.2,1,,,
+refresh,5,1,Simple Git Desktop 0.34.3,refresh,5,32.84,ms,3.2,1,,,
+refresh,5,2,Simple Git Desktop 1.0 RC1,refresh,1,32.38,ms,4.4,1,,,
+refresh,5,2,Simple Git Desktop 1.0 RC1,refresh,2,34.13,ms,4.4,1,,,
+refresh,5,2,Simple Git Desktop 1.0 RC1,refresh,3,35.29,ms,4.4,1,,,
+refresh,5,2,Simple Git Desktop 1.0 RC1,refresh,4,38.57,ms,4.4,1,,,
+refresh,5,2,Simple Git Desktop 1.0 RC1,refresh,5,33.8,ms,4.4,1,,,
+refresh,6,1,Simple Git Desktop 1.0 RC1,refresh,1,33.85,ms,3.8,1,,,
+refresh,6,1,Simple Git Desktop 1.0 RC1,refresh,2,32.84,ms,3.8,1,,,
+refresh,6,1,Simple Git Desktop 1.0 RC1,refresh,3,34.07,ms,3.8,1,,,
+refresh,6,1,Simple Git Desktop 1.0 RC1,refresh,4,32.43,ms,3.8,1,,,
+refresh,6,1,Simple Git Desktop 1.0 RC1,refresh,5,32.8,ms,3.8,1,,,
+refresh,6,2,Simple Git Desktop 0.34.3,refresh,1,39.9,ms,4.0,1,,,
+refresh,6,2,Simple Git Desktop 0.34.3,refresh,2,42.62,ms,4.0,1,,,
+refresh,6,2,Simple Git Desktop 0.34.3,refresh,3,34.26,ms,4.0,1,,,
+refresh,6,2,Simple Git Desktop 0.34.3,refresh,4,33.68,ms,4.0,1,,,
+refresh,6,2,Simple Git Desktop 0.34.3,refresh,5,33.07,ms,4.0,1,,,
+refresh,7,1,Simple Git Desktop 0.34.3,refresh,1,39.24,ms,2.9,1,,,
+refresh,7,1,Simple Git Desktop 0.34.3,refresh,2,41.59,ms,2.9,1,,,
+refresh,7,1,Simple Git Desktop 0.34.3,refresh,3,34.81,ms,2.9,1,,,
+refresh,7,1,Simple Git Desktop 0.34.3,refresh,4,31.9,ms,2.9,1,,,
+refresh,7,1,Simple Git Desktop 0.34.3,refresh,5,31.72,ms,2.9,1,,,
+refresh,7,2,Simple Git Desktop 1.0 RC1,refresh,1,47.63,ms,3.2,1,,,
+refresh,7,2,Simple Git Desktop 1.0 RC1,refresh,2,35.07,ms,3.2,1,,,
+refresh,7,2,Simple Git Desktop 1.0 RC1,refresh,3,47.4,ms,3.2,1,,,
+refresh,7,2,Simple Git Desktop 1.0 RC1,refresh,4,47.61,ms,3.2,1,,,
+refresh,7,2,Simple Git Desktop 1.0 RC1,refresh,5,31.88,ms,3.2,1,,,
+refresh,8,1,Simple Git Desktop 1.0 RC1,refresh,1,34.55,ms,3.9,1,,,
+refresh,8,1,Simple Git Desktop 1.0 RC1,refresh,2,33.22,ms,3.9,1,,,
+refresh,8,1,Simple Git Desktop 1.0 RC1,refresh,3,33.99,ms,3.9,1,,,
+refresh,8,1,Simple Git Desktop 1.0 RC1,refresh,4,33.4,ms,3.9,1,,,
+refresh,8,1,Simple Git Desktop 1.0 RC1,refresh,5,32.57,ms,3.9,1,,,
+refresh,8,2,Simple Git Desktop 0.34.3,refresh,1,37.29,ms,2.7,1,,,
+refresh,8,2,Simple Git Desktop 0.34.3,refresh,2,38.62,ms,2.7,1,,,
+refresh,8,2,Simple Git Desktop 0.34.3,refresh,3,34.06,ms,2.7,1,,,
+refresh,8,2,Simple Git Desktop 0.34.3,refresh,4,33.11,ms,2.7,1,,,
+refresh,8,2,Simple Git Desktop 0.34.3,refresh,5,33.01,ms,2.7,1,,,
+refresh,9,1,Simple Git Desktop 0.34.3,refresh,1,36.59,ms,3.1,1,,,
+refresh,9,1,Simple Git Desktop 0.34.3,refresh,2,38.32,ms,3.1,1,,,
+refresh,9,1,Simple Git Desktop 0.34.3,refresh,3,33.11,ms,3.1,1,,,
+refresh,9,1,Simple Git Desktop 0.34.3,refresh,4,32.84,ms,3.1,1,,,
+refresh,9,1,Simple Git Desktop 0.34.3,refresh,5,32.36,ms,3.1,1,,,
+refresh,9,2,Simple Git Desktop 1.0 RC1,refresh,1,35.27,ms,3.8,1,,,
+refresh,9,2,Simple Git Desktop 1.0 RC1,refresh,2,34.06,ms,3.8,1,,,
+refresh,9,2,Simple Git Desktop 1.0 RC1,refresh,3,33.39,ms,3.8,1,,,
+refresh,9,2,Simple Git Desktop 1.0 RC1,refresh,4,32.92,ms,3.8,1,,,
+refresh,9,2,Simple Git Desktop 1.0 RC1,refresh,5,35.23,ms,3.8,1,,,
+refresh,10,1,Simple Git Desktop 1.0 RC1,refresh,1,32.46,ms,3.6,1,,,
+refresh,10,1,Simple Git Desktop 1.0 RC1,refresh,2,32.6,ms,3.6,1,,,
+refresh,10,1,Simple Git Desktop 1.0 RC1,refresh,3,32.34,ms,3.6,1,,,
+refresh,10,1,Simple Git Desktop 1.0 RC1,refresh,4,32.12,ms,3.6,1,,,
+refresh,10,1,Simple Git Desktop 1.0 RC1,refresh,5,34.88,ms,3.6,1,,,
+refresh,10,2,Simple Git Desktop 0.34.3,refresh,1,35.74,ms,3.0,1,,,
+refresh,10,2,Simple Git Desktop 0.34.3,refresh,2,37.43,ms,3.0,1,,,
+refresh,10,2,Simple Git Desktop 0.34.3,refresh,3,31.44,ms,3.0,1,,,
+refresh,10,2,Simple Git Desktop 0.34.3,refresh,4,32.25,ms,3.0,1,,,
+refresh,10,2,Simple Git Desktop 0.34.3,refresh,5,40.62,ms,3.0,1,,,
+refresh,11,1,Simple Git Desktop 0.34.3,refresh,1,36.36,ms,3.0,1,,,
+refresh,11,1,Simple Git Desktop 0.34.3,refresh,2,37.61,ms,3.0,1,,,
+refresh,11,1,Simple Git Desktop 0.34.3,refresh,3,31.75,ms,3.0,1,,,
+refresh,11,1,Simple Git Desktop 0.34.3,refresh,4,42.18,ms,3.0,1,,,
+refresh,11,1,Simple Git Desktop 0.34.3,refresh,5,32.31,ms,3.0,1,,,
+refresh,11,2,Simple Git Desktop 1.0 RC1,refresh,1,47.65,ms,4.1,1,,,
+refresh,11,2,Simple Git Desktop 1.0 RC1,refresh,2,32.37,ms,4.1,1,,,
+refresh,11,2,Simple Git Desktop 1.0 RC1,refresh,3,31.75,ms,4.1,1,,,
+refresh,11,2,Simple Git Desktop 1.0 RC1,refresh,4,32.64,ms,4.1,1,,,
+refresh,11,2,Simple Git Desktop 1.0 RC1,refresh,5,33.76,ms,4.1,1,,,
+refresh,12,1,Simple Git Desktop 1.0 RC1,refresh,1,34.81,ms,4.2,1,,,
+refresh,12,1,Simple Git Desktop 1.0 RC1,refresh,2,33.72,ms,4.2,1,,,
+refresh,12,1,Simple Git Desktop 1.0 RC1,refresh,3,32.08,ms,4.2,1,,,
+refresh,12,1,Simple Git Desktop 1.0 RC1,refresh,4,33.94,ms,4.2,1,,,
+refresh,12,1,Simple Git Desktop 1.0 RC1,refresh,5,34.15,ms,4.2,1,,,
+refresh,12,2,Simple Git Desktop 0.34.3,refresh,1,36.78,ms,2.5,1,,,
+refresh,12,2,Simple Git Desktop 0.34.3,refresh,2,38.11,ms,2.5,1,,,
+refresh,12,2,Simple Git Desktop 0.34.3,refresh,3,38.44,ms,2.5,1,,,
+refresh,12,2,Simple Git Desktop 0.34.3,refresh,4,31.66,ms,2.5,1,,,
+refresh,12,2,Simple Git Desktop 0.34.3,refresh,5,35.79,ms,2.5,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,startup,1,664.98,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,1,55.53,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,2,39.44,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,3,49.97,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,4,54.13,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,5,52.06,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,6,49.15,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,7,50.04,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,8,42.3,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,9,36.44,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,10,40.77,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,change,11,21.45,ms,2.7,1,,,
+changes,1,1,Simple Git Desktop 0.34.3,memory,1,116.6,MiB,2.7,1,500.6,,
+changes,1,2,Simple Git Desktop 1.0 RC1,startup,1,212.14,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,1,12.24,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,2,12.13,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,3,12.25,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,4,13.63,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,5,37.57,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,6,13.49,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,7,13.14,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,8,13.86,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,9,21.12,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,10,16.17,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,change,11,10.02,ms,3.6,1,,,
+changes,1,2,Simple Git Desktop 1.0 RC1,memory,1,52.9,MiB,3.6,1,500.7,,
+changes,1,3,GitHub Desktop 3.7.1,startup,1,1617.8,ms,3.6,4,,1611.2,1612.4
+changes,1,3,GitHub Desktop 3.7.1,change,1,155.6,ms,3.6,4,,151.5,153.5
+changes,1,3,GitHub Desktop 3.7.1,change,2,150.9,ms,3.6,4,,146.8,148.7
+changes,1,3,GitHub Desktop 3.7.1,change,3,134.3,ms,3.6,4,,130.4,132.1
+changes,1,3,GitHub Desktop 3.7.1,change,4,137.0,ms,3.6,4,,132.5,134.3
+changes,1,3,GitHub Desktop 3.7.1,change,5,134.5,ms,3.6,4,,131.1,132.5
+changes,1,3,GitHub Desktop 3.7.1,change,6,151.1,ms,3.6,4,,147.7,149.2
+changes,1,3,GitHub Desktop 3.7.1,change,7,127.0,ms,3.6,4,,123.8,125.1
+changes,1,3,GitHub Desktop 3.7.1,change,8,144.6,ms,3.6,4,,139.0,140.9
+changes,1,3,GitHub Desktop 3.7.1,change,9,155.5,ms,3.6,4,,151.4,153.0
+changes,1,3,GitHub Desktop 3.7.1,change,10,155.2,ms,3.6,4,,151.1,152.7
+changes,1,3,GitHub Desktop 3.7.1,change,11,128.5,ms,3.6,4,,124.5,126.1
+changes,1,3,GitHub Desktop 3.7.1,memory,1,404.1,MiB,3.6,4,504.4,,
+changes,2,1,Simple Git Desktop 1.0 RC1,startup,1,204.97,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,1,14.7,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,2,11.79,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,3,18.45,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,4,13.76,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,5,39.47,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,6,13.14,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,7,12.96,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,8,14.35,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,9,21.61,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,10,15.66,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,change,11,9.76,ms,3.5,1,,,
+changes,2,1,Simple Git Desktop 1.0 RC1,memory,1,53.3,MiB,3.5,1,500.5,,
+changes,2,2,GitHub Desktop 3.7.1,startup,1,1630.3,ms,3.6,4,,1625.7,1626.9
+changes,2,2,GitHub Desktop 3.7.1,change,1,149.8,ms,3.6,4,,145.3,147.2
+changes,2,2,GitHub Desktop 3.7.1,change,2,137.7,ms,3.6,4,,134.6,135.9
+changes,2,2,GitHub Desktop 3.7.1,change,3,132.4,ms,3.6,4,,128.8,130.3
+changes,2,2,GitHub Desktop 3.7.1,change,4,143.6,ms,3.6,4,,139.2,141.0
+changes,2,2,GitHub Desktop 3.7.1,change,5,132.9,ms,3.6,4,,129.6,131
+changes,2,2,GitHub Desktop 3.7.1,change,6,129.5,ms,3.6,4,,126.2,127.6
+changes,2,2,GitHub Desktop 3.7.1,change,7,126.1,ms,3.6,4,,122.8,124.1
+changes,2,2,GitHub Desktop 3.7.1,change,8,136.8,ms,3.6,4,,131.1,132.9
+changes,2,2,GitHub Desktop 3.7.1,change,9,144.4,ms,3.6,4,,140.3,141.9
+changes,2,2,GitHub Desktop 3.7.1,change,10,141.5,ms,3.6,4,,137.4,139.2
+changes,2,2,GitHub Desktop 3.7.1,change,11,129.7,ms,3.6,4,,125.6,127.2
+changes,2,2,GitHub Desktop 3.7.1,memory,1,402.5,MiB,3.6,4,504.7,,
+changes,2,3,Simple Git Desktop 0.34.3,startup,1,658.0,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,1,49.78,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,2,41.26,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,3,37.66,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,4,41.59,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,5,64.15,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,6,39.37,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,7,38.37,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,8,47.88,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,9,38.05,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,10,50.12,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,change,11,26.17,ms,2.8,1,,,
+changes,2,3,Simple Git Desktop 0.34.3,memory,1,117.1,MiB,2.8,1,500.3,,
+changes,3,1,GitHub Desktop 3.7.1,startup,1,1618.8,ms,3.7,4,,1614.1,1615.3
+changes,3,1,GitHub Desktop 3.7.1,change,1,148.8,ms,3.7,4,,144.7,146.2
+changes,3,1,GitHub Desktop 3.7.1,change,2,147,ms,3.7,4,,143.9,145.3
+changes,3,1,GitHub Desktop 3.7.1,change,3,126.6,ms,3.7,4,,123.2,124.5
+changes,3,1,GitHub Desktop 3.7.1,change,4,150.5,ms,3.7,4,,145.9,147.9
+changes,3,1,GitHub Desktop 3.7.1,change,5,135.6,ms,3.7,4,,132.3,133.6
+changes,3,1,GitHub Desktop 3.7.1,change,6,129.7,ms,3.7,4,,126.3,127.7
+changes,3,1,GitHub Desktop 3.7.1,change,7,138.7,ms,3.7,4,,135.5,136.8
+changes,3,1,GitHub Desktop 3.7.1,change,8,149.9,ms,3.7,4,,145.2,147.1
+changes,3,1,GitHub Desktop 3.7.1,change,9,147.0,ms,3.7,4,,142.6,144.2
+changes,3,1,GitHub Desktop 3.7.1,change,10,142.7,ms,3.7,4,,138.7,140.4
+changes,3,1,GitHub Desktop 3.7.1,change,11,139.0,ms,3.7,4,,135.1,136.7
+changes,3,1,GitHub Desktop 3.7.1,memory,1,396.3,MiB,3.7,4,504.5,,
+changes,3,2,Simple Git Desktop 0.34.3,startup,1,659.52,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,1,57.01,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,2,41.81,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,3,47.47,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,4,49.44,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,5,52.37,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,6,49.52,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,7,39.43,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,8,38.1,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,9,39.96,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,10,36.31,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,change,11,25.36,ms,3.6,1,,,
+changes,3,2,Simple Git Desktop 0.34.3,memory,1,117.5,MiB,3.6,1,500.4,,
+changes,3,3,Simple Git Desktop 1.0 RC1,startup,1,207.5,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,1,12.46,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,2,12.32,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,3,11.89,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,4,20.64,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,5,38.63,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,6,12.58,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,7,12.95,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,8,14.27,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,9,25.67,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,10,18.27,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,change,11,9.92,ms,3.9,1,,,
+changes,3,3,Simple Git Desktop 1.0 RC1,memory,1,52.6,MiB,3.9,1,500.7,,
+changes,4,1,GitHub Desktop 3.7.1,startup,1,1675.1,ms,4.4,4,,1667.9,1669.3
+changes,4,1,GitHub Desktop 3.7.1,change,1,145.9,ms,4.4,4,,141.9,143.4
+changes,4,1,GitHub Desktop 3.7.1,change,2,147.2,ms,4.4,4,,143.9,145.4
+changes,4,1,GitHub Desktop 3.7.1,change,3,143.6,ms,4.4,4,,140,141.4
+changes,4,1,GitHub Desktop 3.7.1,change,4,160.8,ms,4.4,4,,156.2,158.1
+changes,4,1,GitHub Desktop 3.7.1,change,5,146.4,ms,4.4,4,,143.1,144.4
+changes,4,1,GitHub Desktop 3.7.1,change,6,150.8,ms,4.4,4,,147.4,148.7
+changes,4,1,GitHub Desktop 3.7.1,change,7,132.3,ms,4.4,4,,128.8,130.3
+changes,4,1,GitHub Desktop 3.7.1,change,8,155.8,ms,4.4,4,,151.0,152.9
+changes,4,1,GitHub Desktop 3.7.1,change,9,155.9,ms,4.4,4,,151.7,153.4
+changes,4,1,GitHub Desktop 3.7.1,change,10,163.5,ms,4.4,4,,159.0,160.9
+changes,4,1,GitHub Desktop 3.7.1,change,11,141.9,ms,4.4,4,,137.3,139.1
+changes,4,1,GitHub Desktop 3.7.1,memory,1,394.7,MiB,4.4,4,504.4,,
+changes,4,2,Simple Git Desktop 1.0 RC1,startup,1,220.54,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,1,12.23,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,2,12.68,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,3,11.82,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,4,13.91,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,5,38.06,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,6,14.78,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,7,14.78,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,8,15.95,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,9,23.22,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,10,16.32,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,change,11,10.67,ms,3.3,1,,,
+changes,4,2,Simple Git Desktop 1.0 RC1,memory,1,51.7,MiB,3.3,1,500.4,,
+changes,4,3,Simple Git Desktop 0.34.3,startup,1,654.28,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,1,44.32,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,2,39.71,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,3,41.11,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,4,37.97,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,5,63.14,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,6,49.55,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,7,50.22,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,8,39.63,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,9,50.59,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,10,37.05,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,change,11,21.51,ms,2.7,1,,,
+changes,4,3,Simple Git Desktop 0.34.3,memory,1,117.9,MiB,2.7,1,500.6,,
+changes,5,1,Simple Git Desktop 0.34.3,startup,1,656.66,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,1,49.61,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,2,49.31,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,3,37.37,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,4,40.05,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,5,52.42,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,6,51.2,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,7,49.84,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,8,50.19,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,9,36.15,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,10,42.51,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,change,11,20.38,ms,2.9,1,,,
+changes,5,1,Simple Git Desktop 0.34.3,memory,1,116.2,MiB,2.9,1,500.6,,
+changes,5,2,GitHub Desktop 3.7.1,startup,1,1612.5,ms,3.9,4,,1608,1609.2
+changes,5,2,GitHub Desktop 3.7.1,change,1,153.4,ms,3.9,4,,149.7,151.2
+changes,5,2,GitHub Desktop 3.7.1,change,2,126.5,ms,3.9,4,,123.4,124.8
+changes,5,2,GitHub Desktop 3.7.1,change,3,129.4,ms,3.9,4,,126.0,127.4
+changes,5,2,GitHub Desktop 3.7.1,change,4,151.8,ms,3.9,4,,146.2,148.6
+changes,5,2,GitHub Desktop 3.7.1,change,5,135.4,ms,3.9,4,,132.0,133.4
+changes,5,2,GitHub Desktop 3.7.1,change,6,138.4,ms,3.9,4,,135,136.4
+changes,5,2,GitHub Desktop 3.7.1,change,7,152.0,ms,3.9,4,,148.7,150.0
+changes,5,2,GitHub Desktop 3.7.1,change,8,144.4,ms,3.9,4,,139.7,141.5
+changes,5,2,GitHub Desktop 3.7.1,change,9,154.2,ms,3.9,4,,150.1,151.7
+changes,5,2,GitHub Desktop 3.7.1,change,10,157.5,ms,3.9,4,,153.3,155.1
+changes,5,2,GitHub Desktop 3.7.1,change,11,134.9,ms,3.9,4,,130.7,132.5
+changes,5,2,GitHub Desktop 3.7.1,memory,1,400.8,MiB,3.9,4,503.4,,
+changes,5,3,Simple Git Desktop 1.0 RC1,startup,1,222.25,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,1,12.59,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,2,12.52,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,3,11.66,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,4,13.83,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,5,40.12,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,6,15.48,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,7,39.35,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,8,15.34,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,9,28.67,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,10,18.67,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,change,11,11.38,ms,13.2,1,,,
+changes,5,3,Simple Git Desktop 1.0 RC1,memory,1,52.6,MiB,13.2,1,500.3,,
+changes,6,1,Simple Git Desktop 1.0 RC1,startup,1,208.4,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,1,12.41,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,2,12.66,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,3,12.24,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,4,14.04,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,5,40.25,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,6,13.03,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,7,12.93,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,8,14.28,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,9,21.24,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,10,18.53,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,change,11,10.81,ms,3.5,1,,,
+changes,6,1,Simple Git Desktop 1.0 RC1,memory,1,52.6,MiB,3.5,1,500.6,,
+changes,6,2,Simple Git Desktop 0.34.3,startup,1,667.55,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,1,56.92,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,2,47.56,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,3,50.59,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,4,38.25,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,5,68.46,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,6,49.83,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,7,35.67,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,8,50.06,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,9,56.12,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,10,49.87,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,change,11,21.73,ms,2.7,1,,,
+changes,6,2,Simple Git Desktop 0.34.3,memory,1,116.1,MiB,2.7,1,500.7,,
+changes,6,3,GitHub Desktop 3.7.1,startup,1,1600.3,ms,3.9,4,,1595.7,1596.9
+changes,6,3,GitHub Desktop 3.7.1,change,1,146.7,ms,3.9,4,,142.8,144.4
+changes,6,3,GitHub Desktop 3.7.1,change,2,132.8,ms,3.9,4,,129.5,131.0
+changes,6,3,GitHub Desktop 3.7.1,change,3,132.7,ms,3.9,4,,129.3,130.7
+changes,6,3,GitHub Desktop 3.7.1,change,4,146.1,ms,3.9,4,,141.6,143.4
+changes,6,3,GitHub Desktop 3.7.1,change,5,135.8,ms,3.9,4,,132.4,133.9
+changes,6,3,GitHub Desktop 3.7.1,change,6,150.0,ms,3.9,4,,146.7,148.1
+changes,6,3,GitHub Desktop 3.7.1,change,7,127.5,ms,3.9,4,,124.4,125.6
+changes,6,3,GitHub Desktop 3.7.1,change,8,136.1,ms,3.9,4,,131.7,133.5
+changes,6,3,GitHub Desktop 3.7.1,change,9,142.3,ms,3.9,4,,138.2,139.7
+changes,6,3,GitHub Desktop 3.7.1,change,10,161.1,ms,3.9,4,,157.0,158.8
+changes,6,3,GitHub Desktop 3.7.1,change,11,128.8,ms,3.9,4,,124.8,126.4
+changes,6,3,GitHub Desktop 3.7.1,memory,1,404.5,MiB,3.9,4,503.3,,
+changes,7,1,Simple Git Desktop 0.34.3,startup,1,660.63,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,1,57.85,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,2,34.37,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,3,37.96,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,4,50.05,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,5,56.23,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,6,49.14,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,7,47.8,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,8,40.48,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,9,50.12,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,10,38.52,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,change,11,22.47,ms,2.5,1,,,
+changes,7,1,Simple Git Desktop 0.34.3,memory,1,117.2,MiB,2.5,1,500.6,,
+changes,7,2,Simple Git Desktop 1.0 RC1,startup,1,204.15,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,1,12.39,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,2,12.02,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,3,12.22,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,4,13.41,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,5,38.05,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,6,13.74,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,7,13.83,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,8,13.86,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,9,22.74,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,10,17.56,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,change,11,9.77,ms,9.9,1,,,
+changes,7,2,Simple Git Desktop 1.0 RC1,memory,1,53.1,MiB,9.9,1,500.6,,
+changes,7,3,GitHub Desktop 3.7.1,startup,1,1671.1,ms,14.2,4,,1663.5,1665
+changes,7,3,GitHub Desktop 3.7.1,change,1,159.7,ms,14.2,4,,155.3,157.0
+changes,7,3,GitHub Desktop 3.7.1,change,2,146.3,ms,14.2,4,,142.6,144.4
+changes,7,3,GitHub Desktop 3.7.1,change,3,145.0,ms,14.2,4,,141.6,142.9
+changes,7,3,GitHub Desktop 3.7.1,change,4,176.4,ms,14.2,4,,170.1,172.5
+changes,7,3,GitHub Desktop 3.7.1,change,5,162.4,ms,14.2,4,,157.7,159.5
+changes,7,3,GitHub Desktop 3.7.1,change,6,187.0,ms,14.2,4,,182.3,184.4
+changes,7,3,GitHub Desktop 3.7.1,change,7,129.0,ms,14.2,4,,125.7,127.0
+changes,7,3,GitHub Desktop 3.7.1,change,8,155.6,ms,14.2,4,,150.9,152.8
+changes,7,3,GitHub Desktop 3.7.1,change,9,153.9,ms,14.2,4,,149.6,151.5
+changes,7,3,GitHub Desktop 3.7.1,change,10,146.6,ms,14.2,4,,142.6,144.2
+changes,7,3,GitHub Desktop 3.7.1,change,11,148.3,ms,14.2,4,,144.1,145.9
+changes,7,3,GitHub Desktop 3.7.1,memory,1,402.4,MiB,14.2,4,504.3,,
+changes,8,1,Simple Git Desktop 1.0 RC1,startup,1,225.79,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,1,12.47,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,2,11.92,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,3,11.81,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,4,13.3,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,5,38.82,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,6,12.42,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,7,13.69,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,8,18.19,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,9,21.28,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,10,15.67,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,change,11,10.19,ms,4.4,1,,,
+changes,8,1,Simple Git Desktop 1.0 RC1,memory,1,52.2,MiB,4.4,1,500.5,,
+changes,8,2,GitHub Desktop 3.7.1,startup,1,1605.4,ms,3.6,4,,1599.7,1600.9
+changes,8,2,GitHub Desktop 3.7.1,change,1,151.8,ms,3.6,4,,147.9,149.6
+changes,8,2,GitHub Desktop 3.7.1,change,2,136.0,ms,3.6,4,,133.0,134.3
+changes,8,2,GitHub Desktop 3.7.1,change,3,130.0,ms,3.6,4,,126.5,128.0
+changes,8,2,GitHub Desktop 3.7.1,change,4,148.8,ms,3.6,4,,144.5,146.2
+changes,8,2,GitHub Desktop 3.7.1,change,5,134.4,ms,3.6,4,,131.0,132.3
+changes,8,2,GitHub Desktop 3.7.1,change,6,151.5,ms,3.6,4,,148.3,149.7
+changes,8,2,GitHub Desktop 3.7.1,change,7,128.6,ms,3.6,4,,125.4,126.7
+changes,8,2,GitHub Desktop 3.7.1,change,8,160.6,ms,3.6,4,,156.0,158.1
+changes,8,2,GitHub Desktop 3.7.1,change,9,132.1,ms,3.6,4,,128.2,129.6
+changes,8,2,GitHub Desktop 3.7.1,change,10,142.2,ms,3.6,4,,138.1,139.9
+changes,8,2,GitHub Desktop 3.7.1,change,11,147.0,ms,3.6,4,,142.9,144.6
+changes,8,2,GitHub Desktop 3.7.1,memory,1,405.0,MiB,3.6,4,505.1,,
+changes,8,3,Simple Git Desktop 0.34.3,startup,1,667.2,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,1,49.07,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,2,23.67,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,3,34.48,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,4,37.74,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,5,51.15,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,6,49.59,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,7,34.1,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,8,50.39,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,9,37.92,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,10,45.87,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,change,11,34.36,ms,2.6,1,,,
+changes,8,3,Simple Git Desktop 0.34.3,memory,1,116.6,MiB,2.6,1,500.6,,
+changes,9,1,GitHub Desktop 3.7.1,startup,1,1624.2,ms,3.7,4,,1617.4,1618.8
+changes,9,1,GitHub Desktop 3.7.1,change,1,157.3,ms,3.7,4,,153.6,155.5
+changes,9,1,GitHub Desktop 3.7.1,change,2,138.4,ms,3.7,4,,135.4,136.6
+changes,9,1,GitHub Desktop 3.7.1,change,3,126.9,ms,3.7,4,,123.4,124.8
+changes,9,1,GitHub Desktop 3.7.1,change,4,146.7,ms,3.7,4,,142.1,143.9
+changes,9,1,GitHub Desktop 3.7.1,change,5,134.1,ms,3.7,4,,130.6,132.0
+changes,9,1,GitHub Desktop 3.7.1,change,6,128.4,ms,3.7,4,,124.9,126.3
+changes,9,1,GitHub Desktop 3.7.1,change,7,140.6,ms,3.7,4,,137.4,138.7
+changes,9,1,GitHub Desktop 3.7.1,change,8,130.5,ms,3.7,4,,126.0,127.8
+changes,9,1,GitHub Desktop 3.7.1,change,9,157.5,ms,3.7,4,,153.5,155.0
+changes,9,1,GitHub Desktop 3.7.1,change,10,145.0,ms,3.7,4,,141.0,142.7
+changes,9,1,GitHub Desktop 3.7.1,change,11,145.0,ms,3.7,4,,141.0,142.6
+changes,9,1,GitHub Desktop 3.7.1,memory,1,403.4,MiB,3.7,4,504.3,,
+changes,9,2,Simple Git Desktop 0.34.3,startup,1,669.98,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,1,49.22,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,2,37.67,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,3,38.5,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,4,36.16,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,5,52.45,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,6,38.32,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,7,50.32,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,8,49.99,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,9,51.11,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,10,40.23,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,change,11,25.87,ms,2.7,1,,,
+changes,9,2,Simple Git Desktop 0.34.3,memory,1,115.2,MiB,2.7,1,500.5,,
+changes,9,3,Simple Git Desktop 1.0 RC1,startup,1,223.17,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,1,37.36,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,2,11.74,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,3,11.86,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,4,13.73,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,5,41.43,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,6,23.31,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,7,13.11,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,8,14.02,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,9,26.6,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,10,16.9,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,change,11,9.74,ms,2.7,1,,,
+changes,9,3,Simple Git Desktop 1.0 RC1,memory,1,53.2,MiB,2.7,1,500.4,,
+changes,10,1,GitHub Desktop 3.7.1,startup,1,1624.4,ms,3.5,4,,1619.7,1620.9
+changes,10,1,GitHub Desktop 3.7.1,change,1,149.6,ms,3.5,4,,145.4,147.0
+changes,10,1,GitHub Desktop 3.7.1,change,2,129.3,ms,3.5,4,,126.1,127.5
+changes,10,1,GitHub Desktop 3.7.1,change,3,142.5,ms,3.5,4,,139,140.4
+changes,10,1,GitHub Desktop 3.7.1,change,4,159.6,ms,3.5,4,,154.9,157.1
+changes,10,1,GitHub Desktop 3.7.1,change,5,136.2,ms,3.5,4,,132.8,134.2
+changes,10,1,GitHub Desktop 3.7.1,change,6,149.8,ms,3.5,4,,146.2,147.7
+changes,10,1,GitHub Desktop 3.7.1,change,7,140.6,ms,3.5,4,,137.2,138.6
+changes,10,1,GitHub Desktop 3.7.1,change,8,161.3,ms,3.5,4,,156.6,158.5
+changes,10,1,GitHub Desktop 3.7.1,change,9,138.9,ms,3.5,4,,134.3,136.0
+changes,10,1,GitHub Desktop 3.7.1,change,10,132.9,ms,3.5,4,,128.8,130.4
+changes,10,1,GitHub Desktop 3.7.1,change,11,137.1,ms,3.5,4,,132.8,134.5
+changes,10,1,GitHub Desktop 3.7.1,memory,1,405.0,MiB,3.5,4,504.4,,
+changes,10,2,Simple Git Desktop 1.0 RC1,startup,1,219.03,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,1,12.17,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,2,11.83,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,3,12.4,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,4,14.03,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,5,38.52,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,6,13.59,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,7,18.76,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,8,14.4,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,9,21.14,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,10,15.85,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,change,11,10.11,ms,2.9,1,,,
+changes,10,2,Simple Git Desktop 1.0 RC1,memory,1,52.7,MiB,2.9,1,500.4,,
+changes,10,3,Simple Git Desktop 0.34.3,startup,1,652.28,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,1,41.09,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,2,49.58,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,3,49.36,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,4,41.56,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,5,58.79,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,6,49.83,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,7,37.59,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,8,35.21,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,9,24.3,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,10,34.38,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,change,11,20.16,ms,3.6,1,,,
+changes,10,3,Simple Git Desktop 0.34.3,memory,1,117.8,MiB,3.6,1,500.4,,
+changes,11,1,Simple Git Desktop 0.34.3,startup,1,650.64,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,1,44.65,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,2,25.48,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,3,41.5,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,4,50.3,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,5,64.01,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,6,37.81,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,7,41.7,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,8,38.13,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,9,41.33,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,10,51.16,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,change,11,21.33,ms,4.4,1,,,
+changes,11,1,Simple Git Desktop 0.34.3,memory,1,117.4,MiB,4.4,1,500.3,,
+changes,11,2,GitHub Desktop 3.7.1,startup,1,1649.9,ms,17.1,4,,1642.5,1643.8
+changes,11,2,GitHub Desktop 3.7.1,change,1,167.7,ms,17.1,4,,163.5,165.5
+changes,11,2,GitHub Desktop 3.7.1,change,2,161.6,ms,17.1,4,,157.2,159.2
+changes,11,2,GitHub Desktop 3.7.1,change,3,162.9,ms,17.1,4,,157.3,159.8
+changes,11,2,GitHub Desktop 3.7.1,change,4,158.7,ms,17.1,4,,154.2,156.3
+changes,11,2,GitHub Desktop 3.7.1,change,5,164.4,ms,17.1,4,,161.0,162.4
+changes,11,2,GitHub Desktop 3.7.1,change,6,157.5,ms,17.1,4,,153.3,155.3
+changes,11,2,GitHub Desktop 3.7.1,change,7,154.6,ms,17.1,4,,150.0,151.8
+changes,11,2,GitHub Desktop 3.7.1,change,8,167.1,ms,17.1,4,,161.6,163.4
+changes,11,2,GitHub Desktop 3.7.1,change,9,171.1,ms,17.1,4,,166.0,167.6
+changes,11,2,GitHub Desktop 3.7.1,change,10,149.7,ms,17.1,4,,144.8,146.9
+changes,11,2,GitHub Desktop 3.7.1,change,11,163.8,ms,17.1,4,,158.7,161.3
+changes,11,2,GitHub Desktop 3.7.1,memory,1,404.0,MiB,17.1,4,505.2,,
+changes,11,3,Simple Git Desktop 1.0 RC1,startup,1,285.29,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,1,16.86,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,2,23.16,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,3,15.88,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,4,17.97,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,5,44.49,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,6,15.06,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,7,26.64,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,8,15.6,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,9,34.95,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,10,19.66,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,change,11,11.49,ms,29.1,1,,,
+changes,11,3,Simple Git Desktop 1.0 RC1,memory,1,51.2,MiB,29.1,1,500.6,,
+changes,12,1,Simple Git Desktop 1.0 RC1,startup,1,207.42,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,1,12.04,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,2,12.11,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,3,11.94,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,4,14.27,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,5,37.98,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,6,12.93,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,7,13.42,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,8,19.51,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,9,22.1,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,10,24.51,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,change,11,14.43,ms,22.0,1,,,
+changes,12,1,Simple Git Desktop 1.0 RC1,memory,1,51.5,MiB,22.0,1,500.5,,
+changes,12,2,Simple Git Desktop 0.34.3,startup,1,793.91,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,1,50.3,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,2,49.98,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,3,50.02,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,4,41.87,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,5,70.38,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,6,48.71,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,7,38.36,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,8,49.2,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,9,50.47,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,10,50.86,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,change,11,23.34,ms,38.3,1,,,
+changes,12,2,Simple Git Desktop 0.34.3,memory,1,115.0,MiB,38.3,1,500.6,,
+changes,12,3,GitHub Desktop 3.7.1,startup,1,1916.7,ms,35.7,4,,1911.3,1912.7
+changes,12,3,GitHub Desktop 3.7.1,change,1,199.8,ms,35.7,4,,194.1,196.6
+changes,12,3,GitHub Desktop 3.7.1,change,2,197.2,ms,35.7,4,,191.9,194.2
+changes,12,3,GitHub Desktop 3.7.1,change,3,167.5,ms,35.7,4,,163.3,165.4
+changes,12,3,GitHub Desktop 3.7.1,change,4,151.1,ms,35.7,4,,146.4,148.1
+changes,12,3,GitHub Desktop 3.7.1,change,5,171.6,ms,35.7,4,,168.2,169.6
+changes,12,3,GitHub Desktop 3.7.1,change,6,149.1,ms,35.7,4,,145.1,147.1
+changes,12,3,GitHub Desktop 3.7.1,change,7,156.9,ms,35.7,4,,152.9,155.0
+changes,12,3,GitHub Desktop 3.7.1,change,8,159.3,ms,35.7,4,,154.7,156.7
+changes,12,3,GitHub Desktop 3.7.1,change,9,156.3,ms,35.7,4,,151.9,153.5
+changes,12,3,GitHub Desktop 3.7.1,change,10,157.7,ms,35.7,4,,153.3,155.4
+changes,12,3,GitHub Desktop 3.7.1,change,11,147.9,ms,35.7,4,,143.6,145.3
+changes,12,3,GitHub Desktop 3.7.1,memory,1,401.1,MiB,35.7,4,552.0,,
+large,1,1,Simple Git Desktop 0.34.3,startup,1,754.28,ms,2.9,1,,,
+large,1,1,Simple Git Desktop 0.34.3,history,1,34.63,ms,2.9,1,,,
+large,1,1,Simple Git Desktop 0.34.3,rewrite,1,165.73,ms,2.9,1,,,
+large,1,1,Simple Git Desktop 0.34.3,memory,1,166.7,MiB,2.9,1,501.1,,
+large,1,2,Simple Git Desktop 1.0 RC1,startup,1,286.02,ms,5.9,1,,,
+large,1,2,Simple Git Desktop 1.0 RC1,history,1,12.34,ms,5.9,1,,,
+large,1,2,Simple Git Desktop 1.0 RC1,rewrite,1,116.17,ms,5.9,1,,,
+large,1,2,Simple Git Desktop 1.0 RC1,memory,1,67.1,MiB,5.9,1,500.3,,
+large,1,3,GitHub Desktop 3.7.1,startup,1,2552.9,ms,6.6,4,,2545.9,2550
+large,1,3,GitHub Desktop 3.7.1,history,1,62.6,ms,6.6,4,,53.9,59.7
+large,1,3,GitHub Desktop 3.7.1,rewrite,1,605.7,ms,6.6,4,,601.9,603.7
+large,1,3,GitHub Desktop 3.7.1,memory,1,386.4,MiB,6.6,4,502.7,,
+large,2,1,Simple Git Desktop 1.0 RC1,startup,1,304.36,ms,7.0,1,,,
+large,2,1,Simple Git Desktop 1.0 RC1,history,1,24.14,ms,7.0,1,,,
+large,2,1,Simple Git Desktop 1.0 RC1,rewrite,1,112.65,ms,7.0,1,,,
+large,2,1,Simple Git Desktop 1.0 RC1,memory,1,67.3,MiB,7.0,1,500.8,,
+large,2,2,GitHub Desktop 3.7.1,startup,1,2462.6,ms,6.1,4,,2458.7,2459.8
+large,2,2,GitHub Desktop 3.7.1,history,1,56.6,ms,6.1,4,,49.3,54.7
+large,2,2,GitHub Desktop 3.7.1,rewrite,1,665.1,ms,6.1,4,,661.3,663.2
+large,2,2,GitHub Desktop 3.7.1,memory,1,384.1,MiB,6.1,4,503.0,,
+large,2,3,Simple Git Desktop 0.34.3,startup,1,706.17,ms,3.0,1,,,
+large,2,3,Simple Git Desktop 0.34.3,history,1,33.56,ms,3.0,1,,,
+large,2,3,Simple Git Desktop 0.34.3,rewrite,1,135.75,ms,3.0,1,,,
+large,2,3,Simple Git Desktop 0.34.3,memory,1,164.9,MiB,3.0,1,500.7,,
+large,3,1,GitHub Desktop 3.7.1,startup,1,2266.6,ms,7.0,4,,2261.9,2263
+large,3,1,GitHub Desktop 3.7.1,history,1,53.0,ms,7.0,4,,46.1,51.2
+large,3,1,GitHub Desktop 3.7.1,rewrite,1,595.6,ms,7.0,4,,592.2,593.8
+large,3,1,GitHub Desktop 3.7.1,memory,1,379.0,MiB,7.0,4,503.7,,
+large,3,2,Simple Git Desktop 0.34.3,startup,1,665.83,ms,12.3,1,,,
+large,3,2,Simple Git Desktop 0.34.3,history,1,33.57,ms,12.3,1,,,
+large,3,2,Simple Git Desktop 0.34.3,rewrite,1,174.66,ms,12.3,1,,,
+large,3,2,Simple Git Desktop 0.34.3,memory,1,165.8,MiB,12.3,1,500.4,,
+large,3,3,Simple Git Desktop 1.0 RC1,startup,1,288.92,ms,7.9,1,,,
+large,3,3,Simple Git Desktop 1.0 RC1,history,1,19.2,ms,7.9,1,,,
+large,3,3,Simple Git Desktop 1.0 RC1,rewrite,1,124.8,ms,7.9,1,,,
+large,3,3,Simple Git Desktop 1.0 RC1,memory,1,66.7,MiB,7.9,1,500.5,,
+large,4,1,GitHub Desktop 3.7.1,startup,1,2414.7,ms,5.9,4,,2407.5,2411.6
+large,4,1,GitHub Desktop 3.7.1,history,1,56.2,ms,5.9,4,,48.9,54.2
+large,4,1,GitHub Desktop 3.7.1,rewrite,1,601.7,ms,5.9,4,,597.1,599.6
+large,4,1,GitHub Desktop 3.7.1,memory,1,378.9,MiB,5.9,4,503.3,,
+large,4,2,Simple Git Desktop 1.0 RC1,startup,1,276.02,ms,5.3,1,,,
+large,4,2,Simple Git Desktop 1.0 RC1,history,1,13.25,ms,5.3,1,,,
+large,4,2,Simple Git Desktop 1.0 RC1,rewrite,1,111.16,ms,5.3,1,,,
+large,4,2,Simple Git Desktop 1.0 RC1,memory,1,66.4,MiB,5.3,1,500.6,,
+large,4,3,Simple Git Desktop 0.34.3,startup,1,657.63,ms,2.6,1,,,
+large,4,3,Simple Git Desktop 0.34.3,history,1,33.77,ms,2.6,1,,,
+large,4,3,Simple Git Desktop 0.34.3,rewrite,1,175.24,ms,2.6,1,,,
+large,4,3,Simple Git Desktop 0.34.3,memory,1,164.2,MiB,2.6,1,500.8,,
+large,5,1,Simple Git Desktop 0.34.3,startup,1,667.75,ms,2.5,1,,,
+large,5,1,Simple Git Desktop 0.34.3,history,1,49.72,ms,2.5,1,,,
+large,5,1,Simple Git Desktop 0.34.3,rewrite,1,144.04,ms,2.5,1,,,
+large,5,1,Simple Git Desktop 0.34.3,memory,1,165.4,MiB,2.5,1,500.8,,
+large,5,2,GitHub Desktop 3.7.1,startup,1,2334.8,ms,5.5,4,,2330.7,2331.7
+large,5,2,GitHub Desktop 3.7.1,history,1,57.2,ms,5.5,4,,49.8,55.1
+large,5,2,GitHub Desktop 3.7.1,rewrite,1,600.5,ms,5.5,4,,596.8,598.6
+large,5,2,GitHub Desktop 3.7.1,memory,1,382.6,MiB,5.5,4,503.7,,
+large,5,3,Simple Git Desktop 1.0 RC1,startup,1,275.5,ms,11.6,1,,,
+large,5,3,Simple Git Desktop 1.0 RC1,history,1,18.12,ms,11.6,1,,,
+large,5,3,Simple Git Desktop 1.0 RC1,rewrite,1,119.61,ms,11.6,1,,,
+large,5,3,Simple Git Desktop 1.0 RC1,memory,1,68.8,MiB,11.6,1,500.5,,
+large,6,1,Simple Git Desktop 1.0 RC1,startup,1,368.03,ms,28.8,1,,,
+large,6,1,Simple Git Desktop 1.0 RC1,history,1,20.58,ms,28.8,1,,,
+large,6,1,Simple Git Desktop 1.0 RC1,rewrite,1,129.23,ms,28.8,1,,,
+large,6,1,Simple Git Desktop 1.0 RC1,memory,1,68.3,MiB,28.8,1,501.1,,
+large,6,2,Simple Git Desktop 0.34.3,startup,1,740.16,ms,28.1,1,,,
+large,6,2,Simple Git Desktop 0.34.3,history,1,42.78,ms,28.1,1,,,
+large,6,2,Simple Git Desktop 0.34.3,rewrite,1,184.27,ms,28.1,1,,,
+large,6,2,Simple Git Desktop 0.34.3,memory,1,164.4,MiB,28.1,1,500.5,,
+large,6,3,GitHub Desktop 3.7.1,startup,1,2392,ms,30.0,4,,2389.8,2390.7
+large,6,3,GitHub Desktop 3.7.1,history,1,56.2,ms,30.0,4,,49.5,54.5
+large,6,3,GitHub Desktop 3.7.1,rewrite,1,651.4,ms,30.0,4,,647.5,649.2
+large,6,3,GitHub Desktop 3.7.1,memory,1,386.0,MiB,30.0,4,503.7,,
+large,7,1,Simple Git Desktop 0.34.3,startup,1,767.33,ms,19.6,1,,,
+large,7,1,Simple Git Desktop 0.34.3,history,1,49.42,ms,19.6,1,,,
+large,7,1,Simple Git Desktop 0.34.3,rewrite,1,174.95,ms,19.6,1,,,
+large,7,1,Simple Git Desktop 0.34.3,memory,1,164.2,MiB,19.6,1,500.3,,
+large,7,2,Simple Git Desktop 1.0 RC1,startup,1,331.66,ms,5.5,1,,,
+large,7,2,Simple Git Desktop 1.0 RC1,history,1,20.05,ms,5.5,1,,,
+large,7,2,Simple Git Desktop 1.0 RC1,rewrite,1,110.95,ms,5.5,1,,,
+large,7,2,Simple Git Desktop 1.0 RC1,memory,1,67.6,MiB,5.5,1,500.5,,
+large,7,3,GitHub Desktop 3.7.1,startup,1,2128.5,ms,6.7,4,,2125.7,2126.5
+large,7,3,GitHub Desktop 3.7.1,history,1,53.7,ms,6.7,4,,46.1,51.8
+large,7,3,GitHub Desktop 3.7.1,rewrite,1,578.9,ms,6.7,4,,575.4,577.1
+large,7,3,GitHub Desktop 3.7.1,memory,1,379.3,MiB,6.7,4,503.7,,
+large,8,1,Simple Git Desktop 1.0 RC1,startup,1,296.79,ms,5.0,1,,,
+large,8,1,Simple Git Desktop 1.0 RC1,history,1,13.1,ms,5.0,1,,,
+large,8,1,Simple Git Desktop 1.0 RC1,rewrite,1,110.51,ms,5.0,1,,,
+large,8,1,Simple Git Desktop 1.0 RC1,memory,1,67.9,MiB,5.0,1,500.4,,
+large,8,2,GitHub Desktop 3.7.1,startup,1,2324.3,ms,6.0,4,,2322.1,2323.1
+large,8,2,GitHub Desktop 3.7.1,history,1,94.0,ms,6.0,4,,88.5,91.9
+large,8,2,GitHub Desktop 3.7.1,rewrite,1,704.6,ms,6.0,4,,700.5,702.7
+large,8,2,GitHub Desktop 3.7.1,memory,1,380.2,MiB,6.0,4,503.5,,
+large,8,3,Simple Git Desktop 0.34.3,startup,1,688.47,ms,2.6,1,,,
+large,8,3,Simple Git Desktop 0.34.3,history,1,39.9,ms,2.6,1,,,
+large,8,3,Simple Git Desktop 0.34.3,rewrite,1,159.87,ms,2.6,1,,,
+large,8,3,Simple Git Desktop 0.34.3,memory,1,165.4,MiB,2.6,1,500.5,,
+large,9,1,GitHub Desktop 3.7.1,startup,1,2421.1,ms,6.0,4,,2416.8,2417.8
+large,9,1,GitHub Desktop 3.7.1,history,1,56.9,ms,6.0,4,,49.3,55.1
+large,9,1,GitHub Desktop 3.7.1,rewrite,1,586.9,ms,6.0,4,,583.5,585.1
+large,9,1,GitHub Desktop 3.7.1,memory,1,379.7,MiB,6.0,4,503.4,,
+large,9,2,Simple Git Desktop 0.34.3,startup,1,672.26,ms,3.2,1,,,
+large,9,2,Simple Git Desktop 0.34.3,history,1,49.41,ms,3.2,1,,,
+large,9,2,Simple Git Desktop 0.34.3,rewrite,1,151.62,ms,3.2,1,,,
+large,9,2,Simple Git Desktop 0.34.3,memory,1,164.8,MiB,3.2,1,500.7,,
+large,9,3,Simple Git Desktop 1.0 RC1,startup,1,293.58,ms,3.9,1,,,
+large,9,3,Simple Git Desktop 1.0 RC1,history,1,16.69,ms,3.9,1,,,
+large,9,3,Simple Git Desktop 1.0 RC1,rewrite,1,113.18,ms,3.9,1,,,
+large,9,3,Simple Git Desktop 1.0 RC1,memory,1,68.5,MiB,3.9,1,500.4,,
+large,10,1,GitHub Desktop 3.7.1,startup,1,2214,ms,5.9,4,,2211.9,2212.8
+large,10,1,GitHub Desktop 3.7.1,history,1,57.4,ms,5.9,4,,48.9,55.4
+large,10,1,GitHub Desktop 3.7.1,rewrite,1,560.4,ms,5.9,4,,556.5,558.5
+large,10,1,GitHub Desktop 3.7.1,memory,1,381.7,MiB,5.9,4,502.7,,
+large,10,2,Simple Git Desktop 1.0 RC1,startup,1,267.08,ms,5.1,1,,,
+large,10,2,Simple Git Desktop 1.0 RC1,history,1,12.5,ms,5.1,1,,,
+large,10,2,Simple Git Desktop 1.0 RC1,rewrite,1,110.58,ms,5.1,1,,,
+large,10,2,Simple Git Desktop 1.0 RC1,memory,1,68.6,MiB,5.1,1,500.3,,
+large,10,3,Simple Git Desktop 0.34.3,startup,1,667.44,ms,2.6,1,,,
+large,10,3,Simple Git Desktop 0.34.3,history,1,33.42,ms,2.6,1,,,
+large,10,3,Simple Git Desktop 0.34.3,rewrite,1,144.15,ms,2.6,1,,,
+large,10,3,Simple Git Desktop 0.34.3,memory,1,165.3,MiB,2.6,1,500.5,,
+large,11,1,Simple Git Desktop 0.34.3,startup,1,636.82,ms,2.6,1,,,
+large,11,1,Simple Git Desktop 0.34.3,history,1,47.7,ms,2.6,1,,,
+large,11,1,Simple Git Desktop 0.34.3,rewrite,1,144.8,ms,2.6,1,,,
+large,11,1,Simple Git Desktop 0.34.3,memory,1,163.9,MiB,2.6,1,500.8,,
+large,11,2,GitHub Desktop 3.7.1,startup,1,2290.9,ms,6.4,4,,2287.1,2288.2
+large,11,2,GitHub Desktop 3.7.1,history,1,56.7,ms,6.4,4,,52.2,55.0
+large,11,2,GitHub Desktop 3.7.1,rewrite,1,598.8,ms,6.4,4,,595.1,597.0
+large,11,2,GitHub Desktop 3.7.1,memory,1,386.8,MiB,6.4,4,502.4,,
+large,11,3,Simple Git Desktop 1.0 RC1,startup,1,298.62,ms,7.3,1,,,
+large,11,3,Simple Git Desktop 1.0 RC1,history,1,18.59,ms,7.3,1,,,
+large,11,3,Simple Git Desktop 1.0 RC1,rewrite,1,138.04,ms,7.3,1,,,
+large,11,3,Simple Git Desktop 1.0 RC1,memory,1,68.1,MiB,7.3,1,500.5,,
+large,12,1,Simple Git Desktop 1.0 RC1,startup,1,292.77,ms,6.0,1,,,
+large,12,1,Simple Git Desktop 1.0 RC1,history,1,13.51,ms,6.0,1,,,
+large,12,1,Simple Git Desktop 1.0 RC1,rewrite,1,115.86,ms,6.0,1,,,
+large,12,1,Simple Git Desktop 1.0 RC1,memory,1,67.7,MiB,6.0,1,500.5,,
+large,12,2,Simple Git Desktop 0.34.3,startup,1,718.61,ms,6.8,1,,,
+large,12,2,Simple Git Desktop 0.34.3,history,1,51.02,ms,6.8,1,,,
+large,12,2,Simple Git Desktop 0.34.3,rewrite,1,148.47,ms,6.8,1,,,
+large,12,2,Simple Git Desktop 0.34.3,memory,1,164.8,MiB,6.8,1,500.6,,
+large,12,3,GitHub Desktop 3.7.1,startup,1,2500,ms,6.5,4,,2494.5,2495.9
+large,12,3,GitHub Desktop 3.7.1,history,1,59.1,ms,6.5,4,,51.3,56.7
+large,12,3,GitHub Desktop 3.7.1,rewrite,1,608.6,ms,6.5,4,,604.7,606.6
+large,12,3,GitHub Desktop 3.7.1,memory,1,388.9,MiB,6.5,4,503.1,,

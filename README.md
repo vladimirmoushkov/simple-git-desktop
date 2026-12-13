@@ -49,27 +49,28 @@ The difference is easiest to see when you switch between a terminal and a graphi
 
 ## Performance
 
-### RC1 and the previous stable release
+On a Windows runner with **20,000 commits**, Simple Git Desktop 1.0 RC1 showed the first diff in
+**150 ms**. The same task took **652 ms** in 0.34.3 and **1,539 ms** in GitHub Desktop 3.7.1.
 
-On one Windows PC, the installed RC1 opened the first diff in **164.5 ms** on a repository with
-20,000 commits and **451 ms** on one with a million. Here are the median times and private memory
-for RC1 and 0.34.3. Lower is better.
-
-| Action | 0.34.3 | 1.0 RC1 | Change |
+| Median on Windows | 1.0 RC1 | 0.34.3 | GitHub Desktop 3.7.1 |
 | --- | ---: | ---: | ---: |
-| Window ready, medium | 755.4 ms | 155.6 ms | -79.4% |
-| First diff, medium | 736.6 ms | 164.5 ms | -77.7% |
-| Window ready, one million commits | 919.8 ms | 355 ms | -61.4% |
-| First diff, one million commits | 1,025 ms | 451 ms | -56.0% |
-| First History row, medium | 31.2 ms | 13 ms | -58.3% |
-| Open a changed file | 62.8 ms | 21 ms | -66.6% |
-| First History row after switching files | 40.7 ms | 33.7 ms | -17.2% |
-| Private memory when ready, medium | 203.6 MiB | 104.2 MiB | -48.8% |
+| Launch to first diff, 20,000 commits | **150.1 ms** | 651.7 ms | 1,539.3 ms |
+| Open History to the first commit | **14.7 ms** | 41.4 ms | 57.2 ms |
+| Select a changed file to its first diff rows | **14.0 ms** | 43.4 ms | 146.7 ms |
+| Launch to first diff, 1 million commits | **293.2 ms** | 680.4 ms | 2,363.4 ms |
+| Open a 30,000-line rewrite | **114.5 ms** | 155.7 ms | 601.1 ms |
+| Refresh an unchanged checkout | **33.6 ms** | 35.3 ms | — |
+| Private memory, 20,000 commits | **53.7 MiB** | 134.1 MiB | 382.9 MiB |
+| Private memory, 1 million commits | **67.8 MiB** | 164.9 MiB | 382.2 MiB |
 
-The runner recorded background load in all 136 launches. Each startup and History series used 10 or 20 pairs.
-File selection used 18 pairs of 11 actions each. History after switching files missed our 25% reduction target.
-Refresh and the large rewrite await a rerun because the display went to sleep.
-See the [full benchmark report](docs/perf/GPUI.md) for all timings, memory, missed targets and reproduction steps.
+Each fixture ran on its own Windows VM. All clients used the same checkout on that VM for 12 rounds
+in rotating order. Simple Git Desktop reports presented frames. For GitHub Desktop we estimated the
+first visible frame from its rendered rows. Private memory includes all app processes about half a second
+after the first diff. These are measurements of the tested versions and hardware.
+
+Refresh was 5% quicker than 0.34.3, short of the 25% target. The dash means we had no equivalent F5
+measurement for GitHub Desktop. [Full results and method](docs/perf/GPUI.md) ·
+[Individual samples](docs/perf/desktop-rc1.csv) · [Benchmark run](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49129710140)
 
 ### How it stays responsive
 

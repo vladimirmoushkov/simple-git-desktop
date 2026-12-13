@@ -162,6 +162,9 @@ mod tests {
             ("0.35.0-beta", "0.35.0-alpha"),
             ("0.35.0-rc.1", "0.35.0-1"),
             ("0.35.0-beta.1.1", "0.35.0-beta.1"),
+            ("1.0.0-rc.1.build.1", "1.0.0-rc.1"),
+            ("1.0.0-rc.1.build.10", "1.0.0-rc.1.build.2"),
+            ("1.0.0-rc.2", "1.0.0-rc.1.build.10"),
         ] {
             let (high, low) = (version(newer), version(older));
             assert!(high > low, "{newer} > {older}");

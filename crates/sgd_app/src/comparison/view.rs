@@ -43,6 +43,8 @@ const LINE_HEIGHT: f32 = 20.0;
 const MARKER_WIDTH: f32 = 16.0;
 const CODE_PADDING: f32 = 8.0;
 const VBAR_WIDTH: f32 = 12.0;
+/// Reserved even before hover, so showing the button never shifts text or covers it.
+const HUNK_LANE: f32 = 24.0;
 const HBAR_HEIGHT: f32 = 10.0;
 const RULER_WIDTH: f32 = 4.0;
 const RULER_OPACITY: f32 = 0.5;
@@ -64,8 +66,8 @@ pub enum DiffEvent {
     ViewportChanged,
 }
 
-/// What the pane runs for a right-click: the window position and whether text is selected.
-pub type ContextMenuHandler = Box<dyn Fn(Point<Pixels>, bool, &mut Window, &mut App)>;
+/// What the pane runs for a right-click: the window position, the side clicked and whether text is selected.
+pub type ContextMenuHandler = Box<dyn Fn(Point<Pixels>, Option<usize>, bool, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -521,10 +523,14 @@ impl DiffView {
         }
     }
 
-    /// Selects every line of the pane that has the selection (or the first pane).
-    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+    /// The pointer menu acts on the side it opened on, even without a prior left-click. Keyboard
+    /// selection keeps the current side (or the first pane) as in C#.
+    pub fn select_all(&mut self, side: Option<usize>, cx: &mut Context<Self>) {
         let Some(doc) = self.doc.clone() else { return };
-        let pane = self.selection.map_or(0, |selection| selection.pane);
+        let pane = match self.layout {
+            Layout::Unified => 0,
+            _ => side.or_else(|| self.selection.map(|s| s.pane)).unwrap_or(0),
+        };
         let rows = doc.pane_rows(self.layout, pane);
         let Some(&last) = rows.last() else { return };
         self.selection = Some(Selection {
@@ -605,10 +611,15 @@ impl DiffView {
         doc.max_columns as f32 * self.cw + 2.0 * CODE_PADDING
     }
 
+    fn panes_width(&self, width: f32) -> f32 {
+        let lane = if self.staging_on() { HUNK_LANE } else { 0.0 };
+        (width - VBAR_WIDTH - lane).max(0.0)
+    }
+
     fn needs_hbar(&self, width: f32) -> bool {
         let Some(doc) = &self.doc else { return false };
-        let pane_w =
-            if self.layout == Layout::Split { ((width - VBAR_WIDTH) / 2.0).floor() } else { width - VBAR_WIDTH };
+        let width = self.panes_width(width);
+        let pane_w = if self.layout == Layout::Split { (width / 2.0).floor() } else { width };
         self.extent_width(doc) > pane_w - self.gutter_width(doc) - CODE_PADDING
     }
 
@@ -616,7 +627,7 @@ impl DiffView {
     fn content(&self) -> (f32, f32) {
         let (w, h) = self.size;
         let hbar = if self.needs_hbar(w) { HBAR_HEIGHT } else { 0.0 };
-        ((w - VBAR_WIDTH).max(0.0), (h - hbar).max(0.0))
+        (self.panes_width(w), (h - hbar).max(0.0))
     }
 
     fn pane_height(&self, content_h: f32) -> f32 {
@@ -644,7 +655,7 @@ impl DiffView {
             return None;
         }
         let hbar = if self.needs_hbar(width) { HBAR_HEIGHT } else { 0.0 };
-        Some(((width - VBAR_WIDTH).max(0.0), (height - hbar).max(0.0)))
+        Some((self.panes_width(width), (height - hbar).max(0.0)))
     }
 
     fn code_viewport_width(&self) -> f32 {
@@ -768,7 +779,7 @@ impl DiffView {
             if key == "c" {
                 self.copy_selection(cx);
             } else {
-                self.select_all(cx);
+                self.select_all(None, cx);
             }
             cx.stop_propagation();
             return;
@@ -998,8 +1009,10 @@ impl DiffView {
         if !self.staging_on() {
             return;
         }
-        let inside = x >= 0.0 && y >= 0.0 && x < self.content().0 && y < self.content().1;
-        let row = inside.then(|| self.row_at(x, y)).flatten().map(|(_, row)| row);
+        let (width, height) = self.content();
+        let inside = x >= 0.0 && y >= 0.0 && x < width + HUNK_LANE && y < height;
+        // Continue tracking the hunk through the gap between the last code column and the action.
+        let row = inside.then(|| self.row_at(x.min(width - 1.0), y)).flatten().map(|(_, row)| row);
         let line = if inside { self.gutter_row(x, y) } else { None };
         if row == self.hover_row && line == self.hover_line {
             return;
@@ -1020,7 +1033,7 @@ impl DiffView {
         }
     }
 
-    /// The "Stage hunk" button over the top right of the hunk under the pointer (or the keyboard's line), kept in view
+    /// The "Stage hunk" button beside the hunk under the pointer (or the keyboard's line), kept in view
     /// while the hunk is.
     fn hunk_action(&self, window: &Window, cx: &App) -> Option<gpui::AnyElement> {
         if !self.staging_on() {
@@ -1037,10 +1050,11 @@ impl DiffView {
         let rows = lines.hunk_rows(self.layout, hunk)?;
         let top = rows.start as f32 * LINE_HEIGHT - self.offset_y;
         let bottom = rows.end as f32 * LINE_HEIGHT - self.offset_y;
-        let y = top.max(0.0).min(bottom - LINE_HEIGHT);
-        if y + LINE_HEIGHT <= 0.0 || y >= self.pane_height(self.content().1) {
+        let height = self.pane_height(self.content().1);
+        if bottom <= 0.0 || top >= height || height < LINE_HEIGHT {
             return None;
         }
+        let y = top.clamp(0.0, height - LINE_HEIGHT);
         let (id, icon) = match self.marks.action {
             Some(LineAction::Unstage) => (changes_commands::UNSTAGE_HUNK, ic::MINUS),
             _ => (changes_commands::STAGE_HUNK, ic::PLUS),
@@ -1056,23 +1070,21 @@ impl DiffView {
                 .a11y(spec)
                 .occlude()
                 .absolute()
-                .top(px(y + 1.0))
-                .right(px(VBAR_WIDTH + 6.0))
-                .h(px(LINE_HEIGHT - 2.0))
-                .px(px(8.0))
+                .top(px(y))
+                .right(px(VBAR_WIDTH + (HUNK_LANE - LINE_HEIGHT) / 2.0))
+                .size(px(LINE_HEIGHT))
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .justify_center()
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(palette.popup_line)
                 .bg(palette.raised_bg)
-                .text_size(px(11.5))
-                .text_color(if view.enabled { palette.text } else { palette.text_disabled })
                 .when(view.enabled, |d| d.cursor_pointer().hover(|s| s.bg(palette.row_hover)))
                 .child(crate::kit::icon(icon, 12.0, if view.enabled { palette.accent } else { palette.text_disabled }))
-                .child(view.label.clone())
-                .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
+                .child(
+                    canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
+                )
                 .child(crate::kit::probe("diff:hunk-action"))
                 .bind_command(id, cx)
                 .into_any_element(),
@@ -1093,7 +1105,7 @@ impl DiffView {
 
     fn horizontal_track(&self) -> PaneRect {
         let (w, h) = self.size;
-        PaneRect { x: 0.0, y: h - HBAR_HEIGHT, w: w - VBAR_WIDTH, h: HBAR_HEIGHT }
+        PaneRect { x: 0.0, y: h - HBAR_HEIGHT, w: self.panes_width(w), h: HBAR_HEIGHT }
     }
 
     fn vertical_thumb(&self, track: &PaneRect) -> (f32, f32) {
@@ -1190,15 +1202,18 @@ impl DiffView {
     /// A right-click: focus, and the pane opens its menu.
     fn right_click(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        // The menu's Stage hunk acts on the hunk under the pointer.
-        if let Some(bounds) = self.window_bounds
-            && let Some((_, row)) =
-                self.row_at(f32::from(position.x - bounds.origin.x), f32::from(position.y - bounds.origin.y))
-        {
+        // A right-click keeps the selection for Copy. Select all and Stage hunk use the point
+        // where this menu opened, even if the pointer then moves across the split.
+        let hit = self.window_bounds.and_then(|bounds| {
+            let local = position - bounds.origin;
+            self.hit_text(f32::from(local.x), f32::from(local.y))
+        });
+        if let Some((_, row, _)) = hit {
             self.point_at(row, cx);
         }
         if let Some(handler) = &self.on_context_menu {
-            handler(position, self.has_selection(), window, cx);
+            window.prevent_default();
+            handler(position, hit.map(|(pane, _, _)| pane), self.has_selection(), window, cx);
         }
     }
 
@@ -1374,6 +1389,10 @@ impl DiffView {
         let rel =
             |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(origin.x + px(x), origin.y + px(y)), size(px(w), px(h)));
 
+        if self.staging_on() {
+            let (w, h) = self.content();
+            window.paint_quad(fill(rel(w, 0.0, HUNK_LANE, h), palette.diff_gutter_bg));
+        }
         for (index, pane) in panes.iter().enumerate() {
             let mask = ContentMask { bounds: rel(pane.x, pane.y, pane.w, pane.h) };
             let rows = doc.pane_rows(self.layout, index);
@@ -2005,7 +2024,10 @@ impl DiffView {
         window.on_mouse_event({
             let view = view.clone();
             move |event: &ScrollEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble || !bounds.contains(&event.position) || crate::dialogs::modal_open(cx)
+                if phase != DispatchPhase::Bubble
+                    || !bounds.contains(&event.position)
+                    || crate::dialogs::modal_open(cx)
+                    || crate::kit::popup_open(cx)
                 {
                     return;
                 }
@@ -2019,6 +2041,7 @@ impl DiffView {
                     || !matches!(event.button, MouseButton::Left | MouseButton::Right)
                     || !bounds.contains(&event.position)
                     || crate::dialogs::modal_open(cx)
+                    || crate::kit::popup_open(cx)
                     || hunk_button.get().is_some_and(|button| button.contains(&event.position))
                 {
                     return;
@@ -2042,7 +2065,9 @@ impl DiffView {
         window.on_mouse_event({
             let view = view.clone();
             move |event: &MouseMoveEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble {
+                // These listeners run on the window even over an occluding menu. Do not retarget
+                // Stage hunk while the pointer travels from the invocation point to the command.
+                if phase != DispatchPhase::Bubble || crate::dialogs::modal_open(cx) || crate::kit::popup_open(cx) {
                     return;
                 }
                 let local = event.position - bounds.origin;
@@ -2088,6 +2113,13 @@ impl DiffView {
         point(bounds.origin.x + px(rect.x + 6.0), bounds.origin.y + px(y))
     }
 
+    /// The right edge of the last pane and the left edge of the scrollbar, in window coordinates.
+    pub(super) fn code_and_scrollbar_edges(&self) -> (Pixels, Pixels) {
+        let x = self.window_bounds.unwrap().origin.x;
+        let pane = *self.pane_rects().last().unwrap();
+        (x + px(pane.x + pane.w), x + px(self.vertical_track().x))
+    }
+
     /// The row Space picks.
     pub(super) fn line_cursor(&self) -> Option<usize> {
         self.line_cursor
@@ -2119,7 +2151,27 @@ impl Render for DiffView {
         if hunk_action.is_none() {
             self.hunk_button.set(None);
         }
-        // What a screen reader hears when lines are picked (the drawn diff itself is not in the tree).
+        // Expose the range without building a copy of the selected text on every frame. Row
+        // positions include folded context and alignment fillers, so these are display rows.
+        let mut comparison = A11y::group("Comparison").help(if self.staging_on() {
+            "Select text to copy. Space selects changed lines, Enter applies them and Escape clears the selection."
+        } else {
+            "Select text to copy."
+        });
+        if let Some(selected) = self.selection.filter(|s| !s.is_empty()).map(Selection::normalized) {
+            let side = match (self.layout, selected.pane) {
+                (Layout::Unified, _) => "Unified",
+                (_, 0) => "Before",
+                _ => "After",
+            };
+            comparison = comparison.value(format!(
+                "{side}, selected from row {} column {} to row {} column {}",
+                selected.anchor_row + 1,
+                selected.anchor_col + 1,
+                selected.caret_row + 1,
+                selected.caret_col + 1
+            ));
+        }
         let status = self.staging_on().then(|| {
             div()
                 .id("diff-lines-status")
@@ -2129,6 +2181,7 @@ impl Render for DiffView {
         });
         div()
             .id("diff")
+            .a11y(comparison)
             .relative()
             .size_full()
             .key_context("DiffView")

@@ -29,6 +29,7 @@ pub(super) fn entries(composer: &Entity<ComposerViewModel>, cx: &App) -> Vec<Men
                 id: format!("identity-{index}").into(),
                 label: option.label.into(),
                 detail: option.detail.filter(|detail| !detail.is_empty()).map(Into::into),
+                gesture: None,
                 tooltip: Default::default(),
                 enabled: true,
                 checked: Some(option.is_checked),

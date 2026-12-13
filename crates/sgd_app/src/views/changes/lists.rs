@@ -316,6 +316,7 @@ impl ChangesTab {
                 id: view.id,
                 label: view.label,
                 detail: None,
+                gesture: None,
                 tooltip: view.description,
                 enabled,
                 checked: None,

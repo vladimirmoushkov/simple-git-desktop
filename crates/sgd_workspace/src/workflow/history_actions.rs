@@ -135,12 +135,13 @@ const SELECTION_COMMANDS: [&str; 9] = [
     ids::CLEAR_SEARCH,
 ];
 
-const FILE_COMMANDS: [&str; 6] = [
+const FILE_COMMANDS: [&str; 7] = [
     ids::REVEAL_FILE,
     ids::OPEN_FILE_EXTERNALLY,
     ids::OPEN_IN_EDITOR,
     ids::OPEN_TERMINAL_HERE,
     ids::COPY_PATH,
+    ids::COPY_RELATIVE_PATH,
     ids::EXPORT_PATCH,
 ];
 
@@ -978,6 +979,25 @@ impl HistoryActions {
                 let workspace = workspace.read(cx);
                 workspace.has_session() && workspace.active_comparison(cx).read(cx).request().is_some()
             };
+            // The request carries Git's spelling, including forward slashes and the new name
+            // of a rename. No path on disk is needed for a deleted file or a historical revision.
+            let can_copy = has_request.clone();
+            let copy = actions.clone();
+            handlers.push((
+                ids::COPY_RELATIVE_PATH,
+                CommandHandler::new(move |_, cx| {
+                    copy.update(cx, |actions, cx| {
+                        if let Some(request) = actions.active_request(cx)
+                            && actions.set_clipboard(&request.path, "Copy relative path", cx)
+                        {
+                            actions.show_notice(format!("Copied {}", request.path), cx);
+                        }
+                    })
+                    .ok();
+                })
+                .when(can_copy)
+                .disabled_reason(|_| Some("Select a file".into())),
+            ));
             handlers.push((
                 ids::EXPORT_PATCH,
                 run_task(&actions, Self::export_patch)

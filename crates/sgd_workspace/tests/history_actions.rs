@@ -587,6 +587,9 @@ fn the_file_commands_follow_the_visible_comparison(cx: &mut TestAppContext) {
     }
 
     let file = repo.join("src").join("a.txt");
+    assert!(execute(&h, cx, history_commands::COPY_RELATIVE_PATH));
+    assert_eq!(fakes.clipboard.texts.borrow().last().map(String::as_str), Some("src/a.txt"));
+    assert_eq!(h.notice(cx).as_deref(), Some("Copied src/a.txt"));
     assert!(execute(&h, cx, history_commands::COPY_PATH));
     let copied = fakes.clipboard.texts.borrow().last().cloned().unwrap();
     assert!(normalized(&copied).ends_with("/src/a.txt"), "{copied}");

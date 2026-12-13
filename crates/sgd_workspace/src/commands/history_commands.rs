@@ -23,6 +23,7 @@ pub const OPEN_FILE_EXTERNALLY: &str = "comparison.openExternally";
 pub const OPEN_IN_EDITOR: &str = "comparison.openInEditor";
 pub const OPEN_TERMINAL_HERE: &str = "comparison.openTerminalHere";
 pub const COPY_PATH: &str = "comparison.copyPath";
+pub const COPY_RELATIVE_PATH: &str = "comparison.copyRelativePath";
 pub const EXPORT_PATCH: &str = "comparison.exportPatch";
 
 /// The commit list's context menu (access keys are unique within it).
@@ -134,6 +135,12 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
     )?;
     registry.register(
         CommandSpec::new(COPY_PATH, "Copy path").description("Copy the file path").icon("IconCopy").flags(needs),
+    )?;
+    registry.register(
+        CommandSpec::new(COPY_RELATIVE_PATH, "Copy relative path")
+            .description("Copy the file path from the repository root")
+            .icon("IconCopy")
+            .flags(needs),
     )?;
     registry.register(
         CommandSpec::new(EXPORT_PATCH, "Export patch…")

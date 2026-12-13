@@ -68,8 +68,11 @@ in rotating order. Simple Git Desktop reports presented frames. For GitHub Deskt
 first visible frame from its rendered rows. Private memory includes all app processes about half a second
 after the first diff. These are measurements of the tested versions and hardware.
 
-Refresh was 5% quicker than 0.34.3, short of the 25% target. The dash means we had no equivalent F5
-measurement for GitHub Desktop. [Full results and method](docs/perf/GPUI.md) ·
+Refresh was 5% quicker than 0.34.3 in this run, short of the 25% target. The dash marks the lack of a
+comparable F5 measurement. In a [second run on different hardware](docs/perf/GPUI.md#six-series-release-comparison),
+RC1 still started faster but took longer than 0.34.3 to refresh and open the large rewrite.
+
+These measurements cover the original RC1. [Full results and method](docs/perf/GPUI.md) ·
 [Individual samples](docs/perf/desktop-rc1.csv) · [Benchmark run](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49129710140)
 
 ### How it stays responsive

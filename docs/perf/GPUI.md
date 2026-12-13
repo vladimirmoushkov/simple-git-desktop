@@ -1,8 +1,8 @@
 # Windows performance of Simple Git Desktop 1.0 RC1
 
 The [homepage](../../README.md#performance) uses the **hosted comparison**. Each row compares
-released applications on the same VM. A [second test on a local PC](#local-comparison)
-compares the installed RC1 with the previous stable release under heavier background load.
+released applications on the same VM. A [six-series check](#six-series-release-comparison) repeats the comparison between RC1 and 0.34.3 on one VM.
+The [local PC test](#local-comparison) covers the installed app under heavier background load.
 
 ## Hosted comparison
 
@@ -79,6 +79,60 @@ with the default **all** input. The [measured revision](https://github.com/vladi
 contains the package hashes, private-desktop launcher and measurement code. The workflow retains
 the timing artifacts for 14 days. The [CSV](desktop-rc1.csv) preserves the measurements, launch
 order, background CPU estimates and intermediate GitHub Desktop timestamps.
+
+## Six-series release comparison
+
+A [separate Windows run](https://github.com/vladimirmoushkov/simple-git-desktop/actions/runs/49138774987)
+compared the same RC1 and 0.34.3 binaries on one Windows Server 2025 VM with four logical processors
+(Intel Xeon Platinum 8573C), 16 GB of RAM and Git 2.56.1.windows.2. The executable hashes match the local
+builds listed below. All 100 pairs completed. Every RC1 run recorded an idle frame interval median
+between 15.78 and 31.54 ms. Run [Desktop benchmarks](https://github.com/vladimirmoushkov/simple-git-desktop/actions/workflows/desktop-bench.yml)
+with **release** to repeat the six scenarios in order. The [driver](../../tools/desktop-comparison/release.py)
+uses one warm-up pair per series and alternates launch order. This run measures the original RC1,
+before the first maintenance build.
+
+**The results varied by machine.** Launch and private memory improved in both hosted tests.
+On this VM RC1 took longer to refresh and show the large rewrite than 0.34.3. The 5,000-file
+commit also took longer to open. Keep these observations separate from the three-client table above.
+The app versions stayed fixed, but the runner hardware, load and run order differed.
+
+The local criteria below apply here too. RC1 passed 15 of 18 key timings, all 12 memory comparisons
+and 55 of 57 other timings. The table shows all key timings and every other miss. Times are medians
+in milliseconds. Wins count paired rounds with a lower median for RC1.
+
+| Series | Event | 0.34.3 | RC1 | Wins | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| Medium launch | `startup.firstDiff` | 730.1 | 173.95 | 20/20 | Pass |
+| Medium launch | `startup.usable` | 735.6 | 160.5 | 20/20 | Pass |
+| Large launch | `startup.firstDiff` | 837.75 | 376.35 | 10/10 | Pass |
+| Large launch | `startup.usable` | 791.7 | 281.25 | 10/10 | Pass |
+| History | `history.enter.first` | 48.2 | 17.9 | 18/20 | Pass |
+| History | `startup.firstDiff` | 714.5 | 169.9 | 20/20 | Pass |
+| History | `startup.usable` | 722.25 | 158.55 | 20/20 | Pass |
+| File selection | `changes.selectFile.first` | 41.25 | 16.8 | 20/20 | Pass |
+| File selection | `history.enter.first` | 35.35 | 31.55 | 9/20 | **Miss** |
+| File selection | `startup.firstDiff` | 739.95 | 245.85 | 20/20 | Pass |
+| File selection | `startup.usable` | 746.5 | 131.55 | 20/20 | Pass |
+| Refresh | `refresh.done` | 41.8 | 47.8 | 0/20 | **Miss** |
+| Refresh | `startup.firstDiff` | 725.85 | 171.4 | 20/20 | Pass |
+| Refresh | `startup.usable` | 731.35 | 159.6 | 20/20 | Pass |
+| Large diff | `history.enter.first` | 50.55 | 18.65 | 10/10 | Pass |
+| Large diff | `largeDiff.select.first` | 145.45 | 185.1 | 1/10 | **Miss** |
+| Large diff | `startup.firstDiff` | 850.95 | 378.15 | 10/10 | Pass |
+| Large diff | `startup.usable` | 804.05 | 282.9 | 10/10 | Pass |
+| Large diff | `wideCommit.select.done` | 395.65 | 454.95 | 1/10 | **Miss** |
+| Large diff | `wideCommit.select.first` | 395.65 | 454.95 | 1/10 | **Miss** |
+
+Median private memory in MiB at usable and end, followed by median background CPU use during each build's runs.
+
+| Series | 0.34.3 usable / end | RC1 usable / end | CPU, 0.34.3 / RC1 |
+| --- | ---: | ---: | ---: |
+| Medium launch | 119.9 / 145.8 | 51 / 50.3 | 5.1% / 5.7% |
+| Large launch | 124 / 181.5 | 57 / 64.6 | 3.6% / 5.5% |
+| History | 120.4 / 160.7 | 51.2 / 52.7 | 3.8% / 4.8% |
+| File selection | 110.9 / 192.4 | 47.8 / 51.1 | 3.3% / 4.3% |
+| Refresh | 121.7 / 155.4 | 51.2 / 48.2 | 3.0% / 4.3% |
+| Large diff | 124.5 / 319.7 | 57.8 / 131 | 3.2% / 6.5% |
 
 ## Local comparison
 

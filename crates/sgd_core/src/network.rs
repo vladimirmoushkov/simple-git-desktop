@@ -232,6 +232,7 @@ impl Git {
                 progress,
                 Some(cancel),
                 authentication,
+                &[],
             )
         })
     }
@@ -250,9 +251,16 @@ impl Git {
     ) -> Result<()> {
         let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         match flavour {
-            Flavour::Tracked(progress) => {
-                self.run_tracked_command(location, directory, &args, operation, progress, Some(cancel), authentication)
-            }
+            Flavour::Tracked(progress) => self.run_tracked_command(
+                location,
+                directory,
+                &args,
+                operation,
+                progress,
+                Some(cancel),
+                authentication,
+                &[],
+            ),
             Flavour::Plain => self.run_mutation_with(
                 directory,
                 &args,
@@ -368,6 +376,7 @@ impl Git {
                     progress,
                     None,
                     authentication,
+                    &[],
                 )?;
             }
             Ok(location)

@@ -28,6 +28,13 @@ worktree workflow and settings file as 0.34.3.
 
 ### Fixed
 
+- **A commit or squash takes the chosen identity through the environment**, not through `git -c user.name=…`: a name that contains a newline can no longer turn the rest of the lines into Git configuration of that command.
+- **A Git read that fails halfway reports the failure** instead of showing the part that arrived as the whole answer.
+- **A submodule checkout Git cannot count no longer reads as "no commits would be lost"**: the detail and the move dialogs say the count is unknown and still ask first.
+- **Dropping a stash checks the entry that was dropped**: a stash list changed by another tool in between is reported instead of silently dropping a different stash.
+- **Branch names are checked before they reach option position** (`switch --create`, `worktree add -b`, `submodule add -b`); a conflict side is only taken inside the checkout; a cherry-pick whose commit list cannot be read says so in the log.
+- **An unknown `--option` on the command line is a usage error** instead of opening the app on a path nobody meant.
+
 - Cancelling a submodule add preserves files created during the transfer and identifies paths to inspect before retrying.
 - The Add submodule dialog shows the URL, folder and branch fields. Field access keys focus their controls on Windows and Linux. About actions scroll into view and the GitHub accounts dialog shows its empty message only once.
 - Selection menu actions have icons. Status icons follow their button's hover state. Moving to a menu item no longer changes the hunk or clears the text to copy.

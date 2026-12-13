@@ -195,7 +195,9 @@ impl Git {
             }
             let mut dropped = false;
             if drop && self.stash_at(&directory, stash.index)?.as_deref() == Some(stash.id.as_str()) {
+                let before = self.stash_id_list(&directory)?;
                 self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])?;
+                self.verify_dropped(&directory, stash, &before)?;
                 dropped = true;
             }
             Ok(StashApplyResult { index_restored: index_restored || !staged, conflicts: Vec::new(), dropped })
@@ -208,8 +210,34 @@ impl Git {
         self.in_write_lock(location, cancel, None, || {
             let directory = require_worktree(location)?;
             self.verify_stash(&directory, stash)?;
-            self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])
+            let before = self.stash_id_list(&directory)?;
+            self.run_plain_mutation(&directory, &["stash", "drop", "--quiet", &stash.name()])?;
+            self.verify_dropped(&directory, stash, &before)
         })
+    }
+
+    /// The commit ids of the stash list, newest first (`git stash list --format=%H`).
+    fn stash_id_list(&self, directory: &Path) -> Result<Vec<String>> {
+        let list = self.run(directory, &["stash", "list", "--format=%H"])?;
+        list.ensure_success(&[])?;
+        Ok(lines(&list.output).into_iter().map(str::to_string).collect())
+    }
+
+    /// After `git stash drop stash@{n}` the list must be exactly the one read before the drop, without that entry.
+    /// The check and the drop are two Git processes, and a terminal or another tool that stashed or dropped meanwhile
+    /// shifts the list, so the drop can name a different stash; this says so instead of reporting success. The
+    /// dropped commit stays in the reflog either way.
+    fn verify_dropped(&self, directory: &Path, stash: &StashEntry, before: &[String]) -> Result<()> {
+        let after = self.stash_id_list(directory)?;
+        let expected: Vec<String> =
+            before.iter().enumerate().filter(|(index, _)| *index != stash.index).map(|(_, id)| id.clone()).collect();
+        if after != expected {
+            anyhow::bail!(
+                "The stash list changed while the stash was dropped, so the entry dropped was not the checked one. \
+                 It is recoverable from Git's reflog (`git fsck --unreachable` finds the commit)."
+            );
+        }
+        Ok(())
     }
 
     /// The files of `stash`: its tracked changes (`stash^1` to `stash`, with renames) followed by its untracked files

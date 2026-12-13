@@ -8,7 +8,7 @@ use crate::cancel::{Cancel, invalid_argument, is_cancelled};
 use crate::model::RepositoryLocation;
 use crate::process::{full_path, git_error};
 use crate::progress::{Progress, TrackedOperation};
-use crate::repository::require_worktree;
+use crate::repository::{ensure_branch_name, require_worktree};
 use crate::submodules::submodule_path;
 use anyhow::Result;
 use std::fs;
@@ -107,6 +107,8 @@ impl Git {
             let destinations = [folder.as_path(), modules.as_path()].map(|path| (path, missing(path)));
             let mut args = strings(&["submodule", "add", "--progress"]);
             if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
+                // The name sits before the `--`, where Git parses options.
+                ensure_branch_name(branch)?;
                 args.extend(strings(&["-b", branch]));
             }
             args.extend(strings(&["--", url, &relative]));
@@ -155,7 +157,7 @@ impl Git {
         progress: Option<&dyn Fn(Progress)>,
         cancel: &Cancel,
     ) -> Result<()> {
-        self.run_tracked_command(location, directory, args, TrackedOperation::Fetch, progress, Some(cancel), None)
+        self.run_tracked_command(location, directory, args, TrackedOperation::Fetch, progress, Some(cancel), None, &[])
     }
 }
 

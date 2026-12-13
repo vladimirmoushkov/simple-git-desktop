@@ -350,13 +350,16 @@ fn unreferenced_commits_are_counted_only_for_a_detached_checkout() {
         |git: &Git| git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "libs/web").unwrap();
     let detached = find(&git);
     assert_eq!(detached.branch, None);
-    assert_eq!(git.count_unreferenced_commits(&detached, &cancel).unwrap(), 1);
+    assert_eq!(git.count_unreferenced_commits(&detached, &cancel).unwrap(), Some(1));
+    // A checkout Git cannot count answers unknown, not zero.
+    run(&web, &["checkout", "--quiet", "--orphan", "empty"]);
+    assert_eq!(git.count_unreferenced_commits(&detached, &cancel).unwrap(), None);
     run(&web, &["switch", "--quiet", "-c", "keep"]);
     let on_branch = find(&git);
-    assert_eq!(git.count_unreferenced_commits(&on_branch, &cancel).unwrap(), 0);
+    assert_eq!(git.count_unreferenced_commits(&on_branch, &cancel).unwrap(), Some(0));
     // An uninitialized submodule has nothing to count.
     let lint = git.list_submodules(&location).unwrap().into_iter().find(|entry| entry.path == "tools/lint").unwrap();
-    assert_eq!(git.count_unreferenced_commits(&lint, &cancel).unwrap(), 0);
+    assert_eq!(git.count_unreferenced_commits(&lint, &cancel).unwrap(), Some(0));
 }
 
 #[test]

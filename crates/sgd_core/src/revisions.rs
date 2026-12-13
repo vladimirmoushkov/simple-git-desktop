@@ -264,13 +264,18 @@ impl Git {
 
             let sign = self.run(&directory, &["config", "--type=bool", "--get", "commit.gpgsign"])?;
             sign.ensure_success(&[1])?;
-            let author: Vec<String> = match identity.filter(|i| i.is_complete()) {
-                Some(identity) => vec![
-                    "-c".into(),
-                    format!("user.name={}", identity.name),
-                    "-c".into(),
-                    format!("user.email={}", identity.email),
-                ],
+            // The identity goes through the environment, not `git -c user.name=…`: a `-c` value keeps every line
+            // after a newline as a new configuration entry (see `commit` in `repository.rs`).
+            let author_environment: Vec<(String, String)> = match identity.filter(|i| i.is_complete()) {
+                Some(identity) => [
+                    ("GIT_AUTHOR_NAME", identity.name.as_str()),
+                    ("GIT_AUTHOR_EMAIL", identity.email.as_str()),
+                    ("GIT_COMMITTER_NAME", identity.name.as_str()),
+                    ("GIT_COMMITTER_EMAIL", identity.email.as_str()),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
                 None => vec![],
             };
             let signed = sign.output.trim() == "true";
@@ -280,8 +285,7 @@ impl Git {
                 parent.as_deref(),
                 message,
                 signed,
-                &author,
-                &[],
+                &author_environment,
             )?;
             for commit in replay.iter().rev() {
                 created = self.write_tree_commit(
@@ -290,7 +294,6 @@ impl Git {
                     Some(&created),
                     &commit.message,
                     signed,
-                    &[],
                     &commit.identity,
                 )?;
             }
@@ -362,11 +365,9 @@ impl Git {
         parent: Option<&str>,
         message: &str,
         signed: bool,
-        author: &[String],
         environment: &[(String, String)],
     ) -> Result<String> {
-        let mut args: Vec<String> = author.to_vec();
-        args.extend(["commit-tree".to_string(), tree.to_string()]);
+        let mut args: Vec<String> = ["commit-tree".to_string(), tree.to_string()].into();
         if let Some(parent) = parent {
             args.extend(["-p".to_string(), parent.to_string()]);
         }
@@ -403,7 +404,7 @@ impl Git {
                 args.push("--progress".into());
             }
             args.extend(strings(&["--ff", "--no-edit", "--", &format!("refs/heads/{source}")]));
-            self.run_local_write(location, &directory, &args, progress)
+            self.run_local_write(location, &directory, &args, progress, &[])
         })
     }
 

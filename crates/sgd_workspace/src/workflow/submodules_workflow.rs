@@ -392,7 +392,7 @@ pub struct SubmodulesWorkflow {
     unstaged: FileList,
     commits: LruCache<Key, Arc<SubmoduleCommits>>,
     distances: LruCache<Key, Option<(usize, usize)>>,
-    unreferenced: LruCache<(String, String), usize>,
+    unreferenced: LruCache<(String, String), Option<usize>>,
     counting: HashSet<Key>,
     distance_queue: VecDeque<Distance>,
     distance_running: usize,
@@ -417,7 +417,9 @@ pub struct SubmodulesWorkflow {
     detail_visible: bool,
     target: Option<SubmoduleEntry>,
     target_commits: Option<Arc<SubmoduleCommits>>,
-    target_unreferenced: Option<usize>,
+    /// The commits on no branch the target's checkout would leave behind: the outer `None` is "not read for this
+    /// target", the inner one "Git could not count them".
+    target_unreferenced: Option<Option<usize>>,
     detail: SubmoduleDetail,
     detail_key: Option<Key>,
     distance_reads: usize,
@@ -586,7 +588,7 @@ impl SubmodulesWorkflow {
     }
 
     /// The detached checkout's commits on no branch, when the detail read them (the checkout guard).
-    pub fn target_unreferenced(&self) -> Option<usize> {
+    pub fn target_unreferenced(&self) -> Option<Option<usize>> {
         self.target_unreferenced
     }
 
@@ -1141,7 +1143,7 @@ impl SubmodulesWorkflow {
                         &cancel,
                     )?),
                 };
-                let loose = if unreferenced { git.count_unreferenced_commits(&entry, &cancel)? } else { 0 };
+                let loose = if unreferenced { git.count_unreferenced_commits(&entry, &cancel)? } else { Some(0) };
                 anyhow::Ok((commits, loose))
             }
         });
@@ -1303,13 +1305,19 @@ impl SubmodulesWorkflow {
             + commits.behind.saturating_sub(commits.behind_commits.len());
         self.detail.more_text = if more > 0 { format!("and {} more", group(more)) } else { String::new() };
         let mut warnings = Vec::with_capacity(2);
-        if let Some(lost) = self.target_unreferenced.filter(|lost| *lost > 0) {
-            warnings.push(format!(
+        match self.target_unreferenced {
+            Some(Some(lost)) if lost > 0 => warnings.push(format!(
                 "{} checked out in {name} {} on no branch: checking out the recorded commit leaves {} behind.",
                 self::commits(lost),
                 if lost == 1 { "is" } else { "are" },
                 if lost == 1 { "it" } else { "them" }
-            ));
+            )),
+            // An unreadable count must not read as "none would be lost".
+            Some(None) => warnings.push(format!(
+                "Git could not count the commits checked out in {name} that are on no branch: moving away from them \
+                 may leave some behind. Git's reflog keeps them for a while."
+            )),
+            _ => {}
         }
         if !same && commits.to_on_remote == Some(false) && commits.ahead > 0 {
             warnings.push(format!(

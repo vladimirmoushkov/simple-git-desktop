@@ -76,6 +76,9 @@ pub fn parse(arguments: &[std::ffi::OsString]) -> Action {
             Ok(headless) => Action::Headless(headless),
             Err(message) => Action::Usage(message),
         },
+        // A `--`-style argument that names no mode is a typo, not a checkout: launching the app on it would open
+        // nothing and hide the mistake. A single dash can still be a folder name.
+        Some(other) if other.starts_with("--") => Action::Usage(format!("Unknown option \"{other}\".")),
         _ => Action::Run,
     }
 }
@@ -209,6 +212,14 @@ mod tests {
         // The default area is the shell, as in the C# app.
         let Action::Headless(plain) = parse(&args(&["--selfcheck"])) else { panic!() };
         assert_eq!(plain.area, "shell");
+    }
+
+    #[test]
+    fn an_unknown_option_is_a_usage_error_and_not_a_checkout_to_open() {
+        let Action::Usage(message) = parse(&args(&["--bogus"])) else { panic!("--bogus is no checkout") };
+        assert!(message.contains("--bogus"), "{message}");
+        // A path that merely looks like an option still opens; a folder may start with a dash.
+        assert!(matches!(parse(&args(&["-weird/path"])), Action::Run));
     }
 
     #[test]

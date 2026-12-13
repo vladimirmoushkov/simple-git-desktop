@@ -201,10 +201,6 @@ impl HeaderActions {
             };
             let (git, operations, settings, hooks, clock) = prepared?;
             let Some(git) = git.await else { return Err(anyhow!(GIT_NOT_FOUND)) };
-            let existed_before = {
-                let destination = destination.clone();
-                cx.background_spawn(async move { destination.is_dir() }).await
-            };
             let name = destination.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let text = format!("Cloning {name}…");
             let started = operations.update(cx, |tracker, cx| {
@@ -321,9 +317,7 @@ impl HeaderActions {
                     Ok(true)
                 }
                 Err(error) if sgd_core::is_cancelled(&error) && started.is_cancelled() => {
-                    started.report(Some("Removing the partly cloned folder…"), None);
-                    let removed = destination.clone();
-                    cx.background_spawn(async move { remove_partial_clone(&removed, existed_before) }).await;
+                    // Core owns the private transfer folder. The chosen destination may hold another client's files.
                     operations.update(cx, |tracker, cx| tracker.cancelled(id, cx));
                     dialog
                         .update(cx, |dialog, cx| {
@@ -423,53 +417,4 @@ impl HeaderActions {
 fn text_of(path: &Path) -> String {
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     format!("Cloning {name}")
-}
-
-/// After a cancelled clone: removes what Git wrote. A folder that did not exist before is deleted; a folder that
-/// existed (it was empty, the dialog checks) is emptied. Retries briefly while killed processes release files.
-pub fn remove_partial_clone(destination: &Path, existed_before: bool) {
-    for attempt in 0..10u64 {
-        match try_remove(destination, existed_before) {
-            Ok(()) => return,
-            Err(_) => std::thread::sleep(Duration::from_millis(100 * (attempt + 1))),
-        }
-    }
-}
-
-fn try_remove(destination: &Path, existed_before: bool) -> std::io::Result<()> {
-    if !destination.is_dir() {
-        return Ok(());
-    }
-    clear_read_only(destination)?;
-    if existed_before {
-        for entry in std::fs::read_dir(destination)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                std::fs::remove_dir_all(&path)?;
-            } else {
-                std::fs::remove_file(&path)?;
-            }
-        }
-        Ok(())
-    } else {
-        std::fs::remove_dir_all(destination)
-    }
-}
-
-fn clear_read_only(directory: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            clear_read_only(&path)?;
-        } else {
-            let mut permissions = entry.metadata()?.permissions();
-            if permissions.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                std::fs::set_permissions(&path, permissions)?;
-            }
-        }
-    }
-    Ok(())
 }

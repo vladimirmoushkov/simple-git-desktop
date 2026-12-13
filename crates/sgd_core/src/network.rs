@@ -15,6 +15,7 @@ use crate::progress::{Progress, TrackedOperation};
 use crate::repository::require_worktree;
 use crate::transport::{AuthenticationProfiles, GitAuthentication, Url, authentication_for};
 use anyhow::Result;
+use std::fs;
 use std::path::Path;
 
 /// Plain or with progress: the two C# overload families share their steps.
@@ -276,7 +277,8 @@ impl Git {
         self.open(&path)
     }
 
-    /// Clone with progress. Cancellable throughout: the new directory is removed.
+    /// Clone with progress. Unlike the C# clone, cancellation can clean up only a private transfer directory.
+    /// Once the repository moves into place, its first checkout runs to completion like any other local write.
     pub fn clone_repository_with_progress(
         &self,
         remote: &str,
@@ -286,15 +288,27 @@ impl Git {
         authentication: Option<&GitAuthentication>,
     ) -> Result<RepositoryLocation> {
         let (path, parent) = self.check_clone(remote, directory, authentication)?;
-        let existed = path.is_dir();
-        let created = !existed || std::fs::read_dir(&path).map(|mut entries| entries.next().is_none()).unwrap_or(false);
+        cancel.check()?;
+        let existed = path.try_exists()?;
+        if existed {
+            check_empty_destination(&path, None)?;
+        }
+        // Keep the transfer on the destination's filesystem, including for a mounted empty folder. Reserve the
+        // directory exclusively before starting Git. The command still runs in the parent for relative remotes.
+        let root = if existed { &path } else { &parent };
+        let stage = root.join(format!(".sgd-{}", crate::revisions::unique_name()));
+        fs::create_dir(&stage)
+            .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
         let outcome = (|| -> Result<()> {
             let environment = match authentication {
                 Some(profile) => profile.command_environment()?.unwrap_or_default(),
                 None => Vec::new(),
             };
+            // A cancelled local clone may need to clear read-only flags. Keep the source's objects independent.
             let args: Vec<String> =
-                ["clone", "--progress", "--", remote, &path.to_string_lossy()].map(String::from).into();
+                ["clone", "--progress", "--no-checkout", "--no-hardlinks", "--", remote, &stage.to_string_lossy()]
+                    .map(String::from)
+                    .into();
             let args = match authentication {
                 Some(profile) => profile.command_arguments(&args),
                 None => args,
@@ -308,18 +322,59 @@ impl Git {
                 true,
                 &environment,
             )?;
-            match result {
-                None => Err(anyhow::Error::new(Cancelled)),
-                Some(result) => result.ensure_success(&[]),
+            result.ok_or(Cancelled)?.ensure_success(&[])?;
+            cancel.check()?;
+            if let Some(report) = progress {
+                report(Progress::phase(Progress::FINISHING, false));
             }
+            if existed {
+                check_empty_destination(&path, Some(&stage))?;
+            } else {
+                // A concurrent creator owns the destination, even if it is still empty.
+                fs::create_dir(&path).map_err(|error| {
+                    git_error(format!("Could not create the destination {}. {error}", path.display()), -1)
+                })?;
+            }
+            fs::rename(stage.join(".git"), path.join(".git")).map_err(|error| {
+                git_error(format!("Could not move the cloned repository into {}. {error}", path.display()), -1)
+            })?;
+            Ok(())
         })();
-        if let Err(error) = outcome {
-            if created && crate::cancel::is_cancelled(&error) {
-                remove_clone(&path, existed);
-            }
-            return Err(error);
+        if outcome.is_err() && stage.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
+            remove_clone(&stage.join(".git"));
         }
-        self.open(&path)
+        if let Err(error) = fs::remove_dir(&stage)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            let reason = outcome.as_ref().err().map_or_else(
+                || format!("The repository is in {} but checkout has not started.", path.display()),
+                |error| error.to_string(),
+            );
+            return Err(git_error(format!("{reason} Could not remove {}. {error}", stage.display()), -1));
+        }
+        outcome?;
+
+        // Checkout in the real destination so that filters and hooks see the final path. Git refuses colliding
+        // untracked files even when ignored. An unborn HEAD has no tree to check out.
+        let checkout = (|| -> Result<RepositoryLocation> {
+            let location = self.open(&path)?;
+            if self.resolve_tip(&location)?.is_some() {
+                let args = ["checkout", "--progress", "--no-overwrite-ignore", "HEAD", "--"].map(String::from);
+                self.run_tracked_command(
+                    &location,
+                    &path,
+                    &args,
+                    TrackedOperation::Local,
+                    progress,
+                    None,
+                    authentication,
+                )?;
+            }
+            Ok(location)
+        })();
+        checkout.map_err(|error| {
+            git_error(format!("The repository was cloned to {} but checkout failed.\n\n{error}", path.display()), -1)
+        })
     }
 
     /// The checks both clones make before they start: the address, the parent folder and the profile. Returns the
@@ -456,34 +511,26 @@ fn is_host_name(name: &str) -> bool {
     })
 }
 
-/// Removes what a cancelled clone left (C#: `RemoveClone`): the new directory, or only what is in a folder that
-/// existed before.
-pub(crate) fn remove_clone(path: &Path, existed: bool) {
+fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        if Some(entry?.path().as_path()) != stage {
+            return Err(git_error("The destination is no longer empty. Choose an empty folder.", -1));
+        }
+    }
+    Ok(())
+}
+
+/// Retry while a cancelled process releases its files. Never empty the clone dialog's destination.
+pub(crate) fn remove_clone(path: &Path) {
     for _ in 0..10 {
-        if !path.exists() {
+        if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             return;
         }
         clear_read_only(path);
-        let removed = if existed {
-            std::fs::read_dir(path).and_then(|entries| {
-                for entry in entries.flatten() {
-                    let target = entry.path();
-                    if entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) {
-                        std::fs::remove_dir_all(&target)?;
-                    } else {
-                        std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir_all(&target))?;
-                    }
-                }
-                Ok(())
-            })
-        } else {
-            std::fs::remove_dir_all(path)
-        };
-        match removed {
-            Ok(()) if existed => return,
-            Ok(()) => {}
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+        if fs::remove_dir_all(path).is_ok() {
+            return;
         }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 

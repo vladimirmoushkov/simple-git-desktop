@@ -114,10 +114,10 @@ impl Git {
             match self.run_tracked(checkout, &worktree, &args, progress, cancel) {
                 Err(error) if is_cancelled(&error) => {
                     if !modules_existed {
-                        remove_clone(&modules, false);
+                        remove_clone(&modules);
                     }
                     if !folder_existed {
-                        remove_clone(&folder, false);
+                        remove_clone(&folder);
                     }
                     Err(error)
                 }

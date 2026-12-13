@@ -920,6 +920,37 @@ fn clone_runs_in_the_dialog_opens_the_clone_and_a_cancelled_clone_leaves_nothing
 }
 
 #[gpui::test]
+fn cancelling_a_clone_preserves_a_destination_created_after_dialog_validation(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("clone_preserves_destination");
+    let destination = sandbox.path(&["copy"]);
+    let header = Header::new(cx);
+    assert!(header.execute(cx, ids::CLONE));
+    let dialog = header.dialog::<CloneDialog>(cx);
+    let (url, folder) = dialog.read_with(cx, |d, _| (d.url, d.destination));
+    header.set_text(cx, &dialog, url, SLEEPING_TRANSPORT);
+    header.set_text(cx, &dialog, folder, &text_of(&destination));
+    // The operation starts after the dialog checked the path. Another client creates it before Git runs.
+    let _cancel = cx.update(|cx| {
+        let destination = destination.clone();
+        cx.subscribe(&header.operations, move |tracker, _: &sgd_workspace::operations::OperationEvent, cx| {
+            if let Some(op) = tracker.read(cx).current()
+                && op.text().starts_with("Cloning")
+                && !op.cancel_token().is_cancelled()
+            {
+                std::fs::create_dir(&destination).unwrap();
+                std::fs::write(destination.join("keep.txt"), b"mine\n").unwrap();
+                op.cancel_token().cancel();
+            }
+        })
+    });
+    let any = header.current_dialog(cx).unwrap();
+    cx.update(|cx| any.accept(cx));
+    header.settle(cx);
+    assert_eq!(header.notice(cx).as_deref(), Some("Cancelled"));
+    assert_eq!(std::fs::read(destination.join("keep.txt")).unwrap(), b"mine\n");
+}
+
+#[gpui::test]
 fn initialize_creates_a_repository_or_opens_an_existing_one(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("init");
     let folder = sandbox.path(&["fresh"]);

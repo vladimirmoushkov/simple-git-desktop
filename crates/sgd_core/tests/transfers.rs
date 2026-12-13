@@ -385,6 +385,89 @@ fn cancelling_a_clone_removes_the_new_directory() {
 }
 
 #[test]
+fn cancelling_a_clone_preserves_files_added_during_the_transfer() {
+    let sandbox = Sandbox::new("clone_preserves_files");
+    let target = sandbox.path(&["existing"]);
+    std::fs::create_dir(&target).unwrap();
+    let git = Git::with_environment(common::git_executable(), [("GIT_ALLOW_PROTOCOL".into(), "ext".into())]);
+    let cancel = Cancel::new();
+    // The local transport signals that Git has started the transfer and waits for Cancel. No timing race.
+    let remote = "ext::sh -c echo% clone-ready% >&2;% sleep% 60";
+    let sink = |report: Progress| {
+        if report.detail.as_deref() == Some("clone-ready") {
+            sandbox.write(&target, "notes/draft.txt", "keep this\n");
+            cancel.cancel();
+        }
+    };
+    let error = git.clone_repository_with_progress(remote, &target, Some(&sink), &cancel, None).unwrap_err();
+    assert!(is_cancelled(&error), "{error:?}");
+    assert_eq!(std::fs::read(target.join("notes/draft.txt")).unwrap(), b"keep this\n");
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1, "only the notes remain");
+    assert_eq!(std::fs::read_dir(&sandbox.root).unwrap().count(), 1, "no partial clone beside the destination");
+}
+
+#[test]
+fn a_clone_into_an_empty_folder_checks_out_the_original_branch() {
+    let sandbox = Sandbox::new("clone_existing");
+    let remote = sandbox.init("remote");
+    sandbox.write(&remote, "src/main.txt", "original\n");
+    sandbox.commit(&remote, "initial");
+    common::run(&remote, &["branch", "-m", "orchard"]);
+    let target = sandbox.path(&["existing"]);
+    std::fs::create_dir(&target).unwrap();
+    let git = common::git();
+    let cancel = Cancel::new();
+    let sink = |report: Progress| {
+        if !report.can_cancel {
+            cancel.cancel();
+        }
+    };
+    let clone =
+        git.clone_repository_with_progress(remote.to_str().unwrap(), &target, Some(&sink), &cancel, None).unwrap();
+    assert!(cancel.is_cancelled(), "the final checkout must report that it runs to completion");
+    assert_eq!(clone, git.open(&target).unwrap());
+    assert_eq!(common::run(&target, &["symbolic-ref", "HEAD"]), "refs/heads/orchard\n");
+    assert_eq!(common::run(&target, &["rev-parse", "--abbrev-ref", "@{upstream}"]), "origin/orchard\n");
+    assert_eq!(common::run(&target, &["status", "--porcelain"]), "");
+    assert_eq!(std::fs::read_to_string(target.join("src/main.txt")).unwrap().trim_end(), "original");
+    assert_eq!(std::fs::read_dir(&sandbox.root).unwrap().count(), 2);
+}
+
+#[test]
+fn a_clone_with_an_unborn_head_opens_without_a_checkout() {
+    let sandbox = Sandbox::new("clone_unborn");
+    let remote = sandbox.init("remote");
+    let target = sandbox.path(&["copy"]);
+    let git = common::git();
+    let clone =
+        git.clone_repository_with_progress(remote.to_str().unwrap(), &target, None, &Cancel::new(), None).unwrap();
+    assert_eq!(clone, git.open(&target).unwrap());
+    assert_eq!(git.resolve_tip(&clone).unwrap(), None);
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+}
+
+#[test]
+fn a_clone_refuses_a_destination_that_filled_during_transfer() {
+    let sandbox = Sandbox::new("clone_conflict");
+    let remote = sandbox.init("remote");
+    sandbox.write(&remote, "file.txt", "from origin\n");
+    sandbox.commit(&remote, "initial");
+    let target = sandbox.path(&["existing"]);
+    std::fs::create_dir(&target).unwrap();
+    let git = common::git();
+    let sink = |report: Progress| {
+        if !report.can_cancel {
+            sandbox.write(&target, "file.txt", "from another process\n");
+        }
+    };
+    let result =
+        git.clone_repository_with_progress(remote.to_str().unwrap(), &target, Some(&sink), &Cancel::new(), None);
+    assert!(result.unwrap_err().to_string().contains("no longer empty"));
+    assert_eq!(std::fs::read(target.join("file.txt")).unwrap(), b"from another process\n");
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+}
+
+#[test]
 fn a_clone_with_a_cancelled_token_does_not_start_git() {
     let sandbox = Sandbox::new("a_clone_with_a_cancelled_token_does_not_start_git");
     let remote = sandbox.init("remote");

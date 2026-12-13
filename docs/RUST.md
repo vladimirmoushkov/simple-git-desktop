@@ -58,6 +58,10 @@ them); the C# app stays at 0.34.3 and gets no further release.
   through the operation tracker and re-check `same_checkout` / `can_still_write` after a dialog; dialogs open in the
   same frame (load behind them); commands carry a label, tooltip and gesture; OS code sits behind traits; the update
   check is the only network access and never runs in tests or in the Store edition.
+- Clone with progress transfers into a private folder with `git clone --no-checkout --no-hardlinks`. Core can clean
+  up that transfer without changing a local source's object permissions. The dialog never empties the destination.
+  At Finishing, Core rechecks the destination, moves only `.git` and runs `git checkout --no-overwrite-ignore HEAD --`
+  there if HEAD names a commit. Cancel ends with the transfer. A checkout failure leaves the repository in place.
 - Settings use the same JSON file and folder as the C# app (`SimpleGitDesktop`, `SIMPLE_GIT_DESKTOP_SETTINGS_PATH`),
   so users keep their settings.
 - Views take every colour from `sgd_app::palette::Palette` (`Palette::get(cx)`), never a literal. `palette.rs` is

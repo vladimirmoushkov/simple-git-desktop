@@ -453,6 +453,42 @@ fn sync_copies_the_url_from_gitmodules() {
 }
 
 #[test]
+fn cancelling_a_submodule_add_preserves_new_files_in_both_destinations() {
+    let sandbox = Sandbox::new("cancel_add_files");
+    let sup = sandbox.init("super");
+    sandbox.commit(&sup, "Start");
+    let git = Git::with_environment(common::git_executable(), [("GIT_ALLOW_PROTOCOL".into(), "ext".into())]);
+    let location = open(&git, &sup);
+    let cancel = Cancel::new();
+    let folder = sup.join("libs/web");
+    let modules = location.git_directory.join("modules/libs/web");
+    let index = run(&sup, &["ls-files", "--stage"]);
+
+    // The local transport announces itself only after Git has started the clone. Another writer
+    // creates both files during the transfer, after the app checked the paths. No timing race.
+    let remote = "ext::sh -c echo% submodule-ready% >&2;% sleep% 60";
+    let progress = |report: sgd_core::Progress| {
+        if report.detail.as_deref() == Some("submodule-ready") {
+            sandbox.write(&folder, "notes/draft.txt", "unfinished work\n");
+            sandbox.write(&modules, "notes/review.txt", "keep this too\n");
+            cancel.cancel();
+        }
+    };
+    let error = git.add_submodule(&location, remote, "libs/web", None, Some(&progress), &cancel).unwrap_err();
+
+    assert!(cancel.is_cancelled(), "{error:?}");
+    assert_eq!(std::fs::read(folder.join("notes/draft.txt")).unwrap(), b"unfinished work\n");
+    assert_eq!(std::fs::read(modules.join("notes/review.txt")).unwrap(), b"keep this too\n");
+    assert_eq!(run(&sup, &["ls-files", "--stage"]), index);
+    assert!(!sup.join(".gitmodules").exists());
+    let details = &error.downcast_ref::<sgd_core::GitError>().unwrap().message;
+    assert!(details.contains("before retrying"), "{details}");
+    for expected in [folder, modules] {
+        assert!(details.lines().skip(2).any(|line| same_path(Path::new(line), &expected)), "{details}");
+    }
+}
+
+#[test]
 fn add_and_remove_leave_what_git_leaves() {
     let sandbox = Sandbox::new("add_and_remove_leave_what_git_leaves");
     let (sup, _) = superproject(&sandbox);

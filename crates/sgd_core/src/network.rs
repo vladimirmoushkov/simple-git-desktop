@@ -521,7 +521,7 @@ fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
 }
 
 /// Retry while a cancelled process releases its files. Never empty the clone dialog's destination.
-pub(crate) fn remove_clone(path: &Path) {
+fn remove_clone(path: &Path) {
     for _ in 0..10 {
         if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             return;

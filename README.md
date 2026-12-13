@@ -35,9 +35,13 @@ The title bar puts **Repository → Worktree → Branch** above the files and co
 
 ## Performance
 
+During the RC1 review, moving patch preparation off the UI thread cut the median time to dispatch a
+4,096-line hunk from **198.5 µs to 59 µs**. Writing and refreshing it still took about a quarter of a second.
+The [performance report](docs/perf/GPUI.md) covers the Git test, long Unicode lines and how to reproduce the measurements.
+
 The first Windows measurements compared a **Rust prototype** with the packaged 0.34.3 release on the same PC.
 The table shows medians from 20 interleaved rounds per build on generated repositories. The machine was
-under load, so these numbers describe that prototype run only.
+under load. The installed RC1 comparison is pending.
 
 | Action | 0.34.3 | Rust prototype |
 | --- | ---: | ---: |

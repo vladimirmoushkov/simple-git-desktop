@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The title row moves the window on Linux, under the system frame as well as with client decorations: dragging it, and double-clicking it to maximize, works as it does on Windows, where that row is the drag region.
+
 ## 1.0.0-rc.1.build.1 — 2026-12-13
 
 **RC1+BUILD001** includes [PR #2](https://github.com/vladimirmoushkov/simple-git-desktop/pull/2) and follow-up review fixes.

@@ -6,8 +6,9 @@
 //!   traffic lights take its corner), no custom buttons. The title drags the window by hand (`start_window_move`) and
 //!   a double click zooms. Unverified (no Mac at hand), as in the C# app.
 //! - **Linux**: the system frame, unless `SIMPLE_GIT_DESKTOP_LINUX_CSD=1` asks for client decorations: then custom
-//!   buttons, a manual move drag, double-click maximize and resize edges. Unverified across window managers, as in
-//!   the C# app.
+//!   buttons and resize edges on top of the move and maximize handling both frames get. The title row moves the
+//!   window by hand under either frame, as it is the drag region on Windows. Unverified across window managers, as
+//!   in the C# app.
 //!
 //! Not ported: `X11Frame.cs` (it reads `_NET_FRAME_EXTENTS` through Xlib to fit a window to the screen before Avalonia
 //! knows its frame; GPUI sizes the window from the work area it is given, and the frame is the compositor's).
@@ -73,9 +74,11 @@ impl Chrome {
         if self.kind == ChromeKind::NativeLeft { TRAFFIC_LIGHT_INSET } else { ICON_INSET }
     }
 
-    /// The window's own move and maximize handling is ours (not the system's hit-testing, as on Windows).
+    /// The window's own move and maximize handling is ours everywhere but Windows, where the system hit-tests the
+    /// caption. On Linux the title row is the drag region under the system frame too, as the row is on Windows: the
+    /// frame's title bar is outside the client area, so nothing there would move the window from the row.
     pub fn moves_by_hand(self) -> bool {
-        !cfg!(target_os = "windows") && self.kind != ChromeKind::SystemFrame
+        !cfg!(target_os = "windows")
     }
 
     /// What the window is opened with (`WindowOptions::titlebar`).
@@ -194,9 +197,12 @@ mod tests {
         assert_eq!(system.kind, ChromeKind::SystemFrame);
         assert!(!system.shows_caption_buttons() && system.shows_app_icon());
         assert!(!system.titlebar_options().appears_transparent);
+        // The row is the drag region under the system frame too, as on Windows.
+        assert!(system.moves_by_hand());
         let client = Chrome::for_os(OsFamily::Linux, true);
         assert_eq!(client.kind, ChromeKind::CustomRight);
         assert!(client.shows_caption_buttons());
         assert!(client.titlebar_options().appears_transparent);
+        assert!(client.moves_by_hand());
     }
 }

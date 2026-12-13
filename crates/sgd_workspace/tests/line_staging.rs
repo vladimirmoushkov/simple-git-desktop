@@ -87,6 +87,27 @@ fn index_text(directory: &Path, path: &str) -> String {
 }
 
 #[gpui::test]
+fn a_partially_staged_line_is_matched_by_index_position_even_after_another_edit(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("staged_again");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", "one\nTWO\nthree\nfour\nfive\n");
+    run(&repo, &["add", "--", "f.txt"]);
+    sandbox.write(&repo, "f.txt", "one\nnewer\nthree\nfour\nfive\n");
+    let app = Harness::open(cx, &repo);
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    let lines = lines(&app, cx);
+    assert!(pump(cx, |cx| lines.read_with(cx, |lines, _| !lines.reading_staged_lines())));
+    let marked = lines.read_with(cx, |lines, _| lines.staged_lines().clone());
+    for layout in [Layout::Split, Layout::Stacked, Layout::Unified] {
+        let after = usize::from(layout != Layout::Unified);
+        let id = |pane, text| doc.pane_rows(layout, pane)[row_with(&doc, layout, pane, text)];
+        assert!(marked.contains(id(0, "TWO"), true));
+        assert!(!marked.contains(id(after, "newer"), true));
+        assert!(!marked.contains(id(0, "one"), false));
+    }
+}
+
+#[gpui::test]
 fn picked_lines_are_staged_through_the_tracker_and_the_file_stays_selected(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("lines_stage");
     let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);

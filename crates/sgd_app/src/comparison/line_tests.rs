@@ -550,6 +550,35 @@ fn unstaging_a_removal_in_stacked_keeps_the_addition(cx: &mut TestAppContext) {
 }
 
 #[sgd_selfcheck_macros::view_test]
+fn staged_ticks_are_visible_in_both_lists_and_independent_of_pending_picks(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("view_staged_ticks");
+    let checkout = sandbox.repository("orchard", &[(FILE, "first\nold\nlast\n")]);
+    sandbox.write(&checkout, FILE, "first\nstaged\nlast\n");
+    common::run(&checkout, &["add", "--", FILE]);
+    sandbox.write(&checkout, FILE, "first\nstaged\nchanged\n");
+    let mut view = ViewHarness::open(cx, &checkout);
+    wait_rows(&mut view);
+    let lines = lines(&mut view);
+    view.advance(std::time::Duration::from_millis(150));
+    assert!(view.wait_until(|_, cx| !lines.read(cx).reading_staged_lines()));
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "Staged line 2");
+    assert!(tree.find(Role::Label, "Staged line 3").is_none());
+    view.click("staged:0");
+    wait_rows(&mut view);
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "Staged removal, line 2");
+    tree.expect(Role::Label, "Staged addition, line 2");
+    let row = row_of(&mut view, 1, "staged");
+    let check = gutter(&mut view, 1, row);
+    click(&mut view, check, Modifiers::none());
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Label, "Staged addition, line 2");
+    assert_eq!(tree.expect(Role::CheckBox, "Added line 2").toggled.as_deref(), Some("True"));
+    assert_eq!(index(&checkout), "first\nstaged\nlast\n");
+}
+
+#[sgd_selfcheck_macros::view_test]
 fn with_whitespace_ignored_the_gutter_picks_nothing_and_the_menu_says_why(cx: &mut TestAppContext) {
     let (_sandbox, _checkout, _base, mut view) = open(cx, "view_lines_whitespace");
     view.click("toolbar:whitespace");

@@ -42,10 +42,33 @@ pub enum LineStagingEvent {
     Blocked(String),
 }
 
+/// Staged status belongs to the index. It is separate from the user's pending line picks.
+/// In a partial comparison, the old side and shared context refer to the index.
+#[derive(Clone, Default)]
+pub enum StagedLines {
+    #[default]
+    None,
+    Index,
+    Partial(Arc<[u64]>),
+}
+
+impl StagedLines {
+    pub fn contains(&self, id: u32, changed: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::Index => changed,
+            Self::Partial(words) => bit(words, id),
+        }
+    }
+}
+
 pub struct LineStaging {
     workspace: Entity<WorkspaceController>,
     comparison: Entity<ComparisonWorkflow>,
     shown: Option<ComparisonDocument>,
+    staged: StagedLines,
+    staged_task: Option<Task<()>>,
+    staged_generation: u64,
     action: Result<LineAction, String>,
     /// One bit per source row of the shown document (empty until a line is picked).
     picked: Vec<u64>,
@@ -86,6 +109,9 @@ impl LineStaging {
             workspace,
             comparison,
             shown: None,
+            staged: StagedLines::None,
+            staged_task: None,
+            staged_generation: 0,
             action: Err(String::new()),
             picked: Vec::new(),
             count: 0,
@@ -395,6 +421,81 @@ impl LineStaging {
         }));
     }
 
+    pub fn staged_lines(&self) -> &StagedLines {
+        &self.staged
+    }
+
+    pub fn reading_staged_lines(&self) -> bool {
+        self.staged_task.is_some()
+    }
+
+    fn update_staged_lines(&mut self, cx: &mut Context<Self>) {
+        self.staged_task = None;
+        self.staged_generation += 1;
+        self.staged = StagedLines::None;
+        let Some(shown) = self.shown.as_ref().filter(|s| s.has_rows()) else { return };
+        if shown.request.kind == DiffKind::Index {
+            self.staged = StagedLines::Index;
+            return;
+        }
+        if shown.request.kind != DiffKind::Worktree {
+            return;
+        }
+        // Only a file present in both lists needs another patch. Don't scan the entire file list.
+        let workspace = self.workspace.read(cx);
+        let Some(session) = workspace.session() else { return };
+        let Some(file) = workspace.changes().read(cx).selected() else { return };
+        if file.path != shown.request.path || !file.change.as_ref().is_some_and(|c| c.is_staged()) {
+            return;
+        }
+        let (git, checkout) = (session.git.clone(), session.location.clone());
+        let shown = shown.clone();
+        let generation = self.staged_generation;
+        self.staged = StagedLines::Partial(Arc::default());
+        self.staged_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            let marks = cx
+                .background_spawn(async move {
+                    use crate::comparison::ComparisonService;
+                    let mut request = shown.request;
+                    request.kind = DiffKind::Index;
+                    request.full_context = false;
+                    request.ignore_whitespace = false;
+                    let stamp = ComparisonService::read_stamp(&checkout, &request, None);
+                    let patch = git.patch(&checkout, &request).ok()?;
+                    if stamp != ComparisonService::read_stamp(&checkout, &request, None) {
+                        return None;
+                    }
+                    // A staged addition has a NEW index line number. The same line has an OLD
+                    // number in index -> worktree, even when the working file changed it again.
+                    let added: HashSet<_> = patch
+                        .iter()
+                        .filter(|line| line.kind == sgd_core::PatchLineKind::Added)
+                        .filter_map(|line| line.new_line)
+                        .collect();
+                    let doc = &shown.document;
+                    let mut words = vec![0; doc.source_count().div_ceil(64)];
+                    for id in 0..doc.source_count() as u32 {
+                        if added.contains(&doc.row(id).old_line()) {
+                            set_bit(&mut words, id, true);
+                        }
+                    }
+                    Some(Arc::<[u64]>::from(words))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if generation == this.staged_generation {
+                    this.staged_task = None;
+                    if let Some(words) = marks {
+                        this.staged = StagedLines::Partial(words);
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// The comparison shows another document: a re-read of the same file keeps the lines that are still there.
     fn sync(&mut self, same_file: bool, cx: &mut Context<Self>) {
         let shown = self.comparison.read(cx).document().cloned();
@@ -440,6 +541,7 @@ impl LineStaging {
                 self.picked.clear();
             }
         }
+        self.update_staged_lines(cx);
         if old_count > 0 && self.count == 0 {
             self.announcement = "No lines selected".into();
         }

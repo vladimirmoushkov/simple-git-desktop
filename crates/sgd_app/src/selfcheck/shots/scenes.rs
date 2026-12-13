@@ -132,6 +132,7 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                     Step::Shot("stacked"),
                 ],
             ));
+            scenes.push(scene("partial", vec![Step::Click("unstaged:1"), Step::Shot("staged-context")]));
             scenes.push(scene("file-actions", vec![Step::Click("toolbar:more"), Step::Shot("")]));
             scenes
         }

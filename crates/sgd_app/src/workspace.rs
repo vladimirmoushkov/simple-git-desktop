@@ -1054,7 +1054,7 @@ impl Render for Workspace {
             // listeners, so clicks pass through it.
             .when(cfg!(target_os = "linux"), |d| {
                 d.child(
-                    div().absolute().inset_0().rounded(px(WINDOW_RADIUS)).border_1().border_color(palette.chrome_muted),
+                    div().absolute().inset_0().rounded(px(WINDOW_RADIUS)).border_1().border_color(palette.chrome_line),
                 )
             })
             .child(self.dialog_host.clone())

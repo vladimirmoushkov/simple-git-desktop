@@ -98,6 +98,22 @@ fn palette_for(cx: &App) -> Palette {
     }
 }
 
+/// The palette of the theme in effect: the `SGD_THEME` override, or the service's — the settings' choice, or the OS
+/// appearance while the choice is `System`.
+fn palette_from(dark: bool) -> Palette {
+    match std::env::var("SGD_THEME").ok().as_deref() {
+        Some("dark") => Palette::dark(),
+        Some("light") => Palette::light(),
+        _ => {
+            if dark {
+                Palette::dark()
+            } else {
+                Palette::light()
+            }
+        }
+    }
+}
+
 fn window_size() -> (f32, f32) {
     std::env::var("SGD_WINDOW")
         .ok()
@@ -152,7 +168,7 @@ pub fn build_shell(
     settings: SettingsStore,
     startup: Option<Arc<StartupRead>>,
     cx: &mut App,
-) -> gpui::Entity<ShellViewModel> {
+) -> (gpui::Entity<ShellViewModel>, gpui::Entity<sgd_workspace::platform::ThemeService>) {
     build_shell_with_discovery(settings, startup, None, cx)
 }
 
@@ -162,10 +178,11 @@ pub(crate) fn build_shell_with_discovery(
     startup: Option<Arc<StartupRead>>,
     discovery: Option<Arc<dyn sgd_workspace::platform::GitDiscovery>>,
     cx: &mut App,
-) -> gpui::Entity<ShellViewModel> {
+) -> (gpui::Entity<ShellViewModel>, gpui::Entity<sgd_workspace::platform::ThemeService>) {
     let services = create_platform_services(settings.current().theme, discovery, cx);
+    let theme = services.theme.clone();
     cx.set_global(DialogPlatform { files: services.files.clone() });
-    cx.new(|cx| {
+    let shell = cx.new(|cx| {
         let mut shell = ShellViewModel::new(
             ShellOptions {
                 discovery: services.git.clone(),
@@ -192,7 +209,8 @@ pub(crate) fn build_shell_with_discovery(
             shell.use_startup_read(startup, cx);
         }
         shell
-    })
+    });
+    (shell, theme)
 }
 
 pub fn run() {
@@ -241,15 +259,18 @@ pub fn run() {
             options.window_background = gpui::WindowBackgroundAppearance::Transparent;
         }
         cx.open_window(options, move |window, cx| {
-            window
-                .observe_window_appearance(|window, cx| {
-                    cx.set_global(palette_for(cx));
-                    window.refresh();
-                })
-                .detach();
             // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
             // system's Git discovery), then the shell with the watcher and the Git discovery they carry.
-            let shell = build_shell(settings, startup, cx);
+            let (shell, theme) = build_shell(settings, startup, cx);
+            // The OS appearance feeds the theme service (which the settings' choice may override), and the palette
+            // follows the service: a change redraws every window.
+            crate::platform::theme_service::follow_os_appearance(&theme, window, cx).detach();
+            cx.set_global(palette_from(theme.read(cx).is_dark()));
+            cx.subscribe(&theme, |theme, _: &sgd_workspace::platform::ThemeChanged, cx| {
+                cx.set_global(palette_from(theme.read(cx).is_dark()));
+                cx.refresh_windows();
+            })
+            .detach();
             // The update check is the app's only network access besides Git: only this start hands it the HTTP
             // client (never the bench, the tests or the renders).
             if !sgd_trace::enabled()

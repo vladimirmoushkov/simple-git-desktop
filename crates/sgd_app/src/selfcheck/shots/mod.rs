@@ -206,7 +206,7 @@ async fn render(
                 std::sync::Arc::new(crate::views::test_support::SwitchableGit::default())
                     as std::sync::Arc<dyn sgd_workspace::platform::GitDiscovery>
             });
-            let shell = crate::app::build_shell_with_discovery(settings, None, discovery, cx);
+            let (shell, _theme) = crate::app::build_shell_with_discovery(settings, None, discovery, cx);
             cx.new(|cx| Workspace::new(shell, checkout, window, cx))
         })
         .await?;

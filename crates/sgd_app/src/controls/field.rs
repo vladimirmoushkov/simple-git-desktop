@@ -12,20 +12,59 @@ use gpui::{
 };
 
 use super::a11y::AccessibleExt as _;
+use super::access_keys::{self, AccessKeys, Marked};
+use super::button::focus_with_ring;
 
 use super::a11y;
 use crate::palette::Palette;
 use crate::text_input::TextInput;
 
-/// The label above a field.
+fn label_style(palette: &Palette) -> Div {
+    div().mb(px(4.)).text_size(px(12.)).font_weight(gpui::FontWeight::MEDIUM).text_color(palette.text_muted)
+}
+
+/// A plain label without a target, for example "Detected on this computer".
 pub fn field_label(text: impl Into<SharedString>, palette: &Palette) -> Div {
     let text: SharedString = text.into();
-    div()
-        .mb(px(4.))
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(palette.text_muted)
-        .child(a11y::text(a11y::text_id("label", &text), text))
+    label_style(palette).child(a11y::text(a11y::text_id("label", &text), text))
+}
+
+/// C# `Label.field` with a Target. The marker belongs to the label. The field keeps its own
+/// plain name and help, and focusing it never activates its action or changes its value.
+pub fn target_label(marked: &str, focus: gpui::FocusHandle, enabled: bool) -> impl IntoElement + use<> {
+    TargetLabel { label: Marked::parse(marked), target: enabled.then_some(focus) }
+}
+
+#[derive(IntoElement)]
+struct TargetLabel {
+    label: Marked,
+    target: Option<gpui::FocusHandle>,
+}
+
+impl gpui::RenderOnce for TargetLabel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { label, target } = self;
+        let mut spec = a11y::A11y::text(label.text.clone());
+        if let Some(handle) = &target
+            && let Some(key) = label.key()
+            && access_keys::enabled_here()
+        {
+            let focus = handle.clone();
+            AccessKeys::register(
+                cx,
+                key,
+                Some(handle),
+                std::rc::Rc::new(move |window, cx| {
+                    focus_with_ring(&focus, window, cx);
+                }),
+            );
+            spec = spec.shortcut(format!("Alt+{key}")).help(format!("(Alt+{key})"));
+        }
+        label_style(Palette::get(cx))
+            .id(a11y::text_id("label", &label.text))
+            .a11y(spec)
+            .child(label.element(target.is_some() && access_keys::shown(window)))
+    }
 }
 
 /// The muted line under a field, or its error in danger red. `indent` starts it under a check box's text.

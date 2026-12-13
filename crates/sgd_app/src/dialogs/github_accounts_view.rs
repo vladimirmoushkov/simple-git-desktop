@@ -7,7 +7,7 @@ use gpui::{
 use sgd_workspace::settings::GitHubAccountsDialog;
 
 use crate::controls::a11y;
-use crate::controls::{Button, ListBox, field_label, status_strip};
+use crate::controls::{Button, ListBox, status_strip, target_label};
 use crate::kit::{ic, icon};
 use crate::palette::Palette;
 
@@ -104,8 +104,11 @@ impl Render for GitHubAccountsView {
                 dialog.update(cx, |dialog, cx| dialog.select_account(account.as_deref(), cx));
             }
         });
-        // The message shows once the manager answered and there is nothing saved.
-        let list = if is_empty { list.empty("No GitHub accounts saved") } else { list };
+        // The C# view repeats the empty-state caption in the live strip. Keep the list caption
+        // and reserve the strip for progress, cancellation, errors and nonzero account counts.
+        const EMPTY: &str = "No GitHub accounts saved";
+        let list = if is_empty { list.empty(EMPTY) } else { list };
+        let status = if is_empty && !status_error && status == EMPTY { String::new() } else { status };
         let (sign_in_dialog, forget_dialog, cancel_dialog) =
             (self.dialog.clone(), self.dialog.clone(), self.dialog.clone());
         let cancel = signing_in.then(|| {
@@ -126,7 +129,7 @@ impl Render for GitHubAccountsView {
                 let path = path.replace(":\\", ":\u{2060}\\");
                 div().text_size(px(11.)).text_color(palette.text_muted).child(a11y::text("manager", path))
             }))
-            .child(div().child(field_label("Saved accounts", &palette)).child(list))
+            .child(div().child(target_label("Sa_ved accounts", self.list.clone(), true)).child(list))
             .child(
                 div()
                     .flex()

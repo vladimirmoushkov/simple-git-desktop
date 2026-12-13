@@ -20,7 +20,7 @@ pub use button::{Button, ButtonKind, icon_button};
 pub use check_box::CheckBox;
 pub use combo_text::{ComboText, ComboTextEvent};
 pub use dropdown::{DropItem, Dropdown, DropdownEvent};
-pub use field::{field_label, hint_line, live_hint_line, scroll_thumb, text_field};
+pub use field::{field_label, hint_line, live_hint_line, scroll_thumb, target_label, text_field};
 pub use list_box::ListBox;
 pub use menu::{CommandMenu, MenuEntry, MenuEvent};
 pub use text_area::{TextArea, TextAreaEvent};

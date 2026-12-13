@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, Global, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Global, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use sgd_workspace::dialogs::form::edit;
 use sgd_workspace::dialogs::{DialogModel, FieldId, FieldKind, FormModel, PathPickMode};
@@ -24,7 +24,7 @@ use sgd_workspace::platform::FilePicker;
 
 use crate::controls::a11y;
 use crate::controls::{
-    CheckBox, DropItem, Dropdown, DropdownEvent, TextArea, TextAreaEvent, field_label, hint_line, icon_button,
+    CheckBox, DropItem, Dropdown, DropdownEvent, TextArea, TextAreaEvent, hint_line, icon_button, target_label,
     text_field,
 };
 use crate::kit::ic;
@@ -281,14 +281,24 @@ impl<D: FormModel> Render for FormView<D> {
             let Some(widget) = self.widgets.get(&row.id) else { continue };
             let id = row.id;
             let hint = row.hint.clone().filter(|hint| !hint.is_empty());
+            let label = |focus| {
+                // Form fields carry plain labels for validation and file pickers. Use the same
+                // letters as Repository settings, and the initial of each other form caption.
+                let caption = match row.label.as_ref() {
+                    "Repository URL" => "Repository _URL".to_string(),
+                    "Authentication" => "Au_thentication".to_string(),
+                    text => format!("_{}", text.replace('_', "__")),
+                };
+                target_label(&caption, focus, row.enabled)
+            };
             let element: AnyElement = match widget {
                 Widget::Text { input, mono } => div()
-                    .child(field_label(row.label.clone(), &palette))
+                    .child(label(input.read(cx).focus_handle(cx)))
                     .child(text_field(input, *mono, window, cx))
                     .children(hint.map(|hint| hint_line(hint, row.has_error, false, &palette)))
                     .into_any_element(),
                 Widget::Area(area) => div()
-                    .child(field_label(row.label.clone(), &palette))
+                    .child(label(area.read(cx).focus_handle(cx)))
                     .child(area.clone())
                     .children(hint.map(|hint| hint_line(hint, row.has_error, false, &palette)))
                     .into_any_element(),
@@ -297,7 +307,7 @@ impl<D: FormModel> Render for FormView<D> {
                     let enabled = row.enabled;
                     let view = cx.entity().downgrade();
                     div()
-                        .child(field_label(row.label.clone(), &palette))
+                        .child(label(input.read(cx).focus_handle(cx)))
                         .child(
                             div()
                                 .flex()
@@ -323,7 +333,7 @@ impl<D: FormModel> Render for FormView<D> {
                         .into_any_element()
                 }
                 Widget::Choice(dropdown) => div()
-                    .child(field_label(row.label.clone(), &palette))
+                    .child(label(dropdown.read(cx).focus_handle(cx)))
                     .child(dropdown.clone())
                     .children(hint.map(|hint| hint_line(hint, row.has_error, false, &palette)))
                     .into_any_element(),

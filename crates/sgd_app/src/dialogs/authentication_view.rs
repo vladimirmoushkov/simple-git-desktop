@@ -13,7 +13,7 @@ use sgd_workspace::settings::{AuthenticationFields, AuthenticationFieldsChanged}
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::{
-    DropItem, Dropdown, DropdownEvent, detection_panel, field_label, hint_line, icon_button, text_field,
+    DropItem, Dropdown, DropdownEvent, detection_panel, hint_line, icon_button, target_label, text_field,
 };
 use crate::kit::ic;
 use crate::palette::Palette;
@@ -126,7 +126,7 @@ impl Render for AuthenticationView {
                         cx: &gpui::App| {
             let view = view.clone();
             div()
-                .child(field_label(label, &palette))
+                .child(target_label(&format!("_{label}"), input.read(cx).focus_handle(cx), enabled))
                 .child(
                     div()
                         .flex()
@@ -157,12 +157,12 @@ impl Render for AuthenticationView {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().child(field_label("Authentication", &palette)).child(self.mode.clone()).child(hint_line(
-                description,
-                false,
-                false,
-                &palette,
-            )))
+            .child(
+                div()
+                    .child(target_label("Au_thentication", self.mode.read(cx).focus_handle(cx), enabled))
+                    .child(self.mode.clone())
+                    .child(hint_line(description, false, false, &palette)),
+            )
             .children(show_client.then(|| {
                 path_row(
                     client_label,

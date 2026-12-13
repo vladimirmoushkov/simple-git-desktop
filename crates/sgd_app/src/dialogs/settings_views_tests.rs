@@ -259,3 +259,130 @@ fn the_identities_list_announces_the_selected_profile_with_its_place(cx: &mut Te
     assert_eq!(focused.name(), "Person 1, person1@example.com");
     assert_eq!(focused.position, Some(1));
 }
+
+#[sgd_selfcheck_macros::view_test]
+fn field_access_keys_focus_the_labelled_control_in_the_open_dialog(cx: &mut TestAppContext) {
+    use crate::controls::a11y::testing::A11yTree;
+    use crate::views::test_support::ViewHarness;
+    use gpui::Role;
+
+    let mut view = ViewHarness::open_welcome(cx, Arc::new(NoGit));
+    assert!(view.command(settings_commands::OPEN_SETTINGS));
+    view.settle();
+    let tree = A11yTree::of(&mut view.cx);
+    let editor = tree.expect(Role::Label, "Editor");
+    if cfg!(target_os = "macos") {
+        assert_eq!(editor.shortcut, None);
+        return;
+    }
+    assert_eq!(editor.shortcut.as_deref(), Some("Alt+E"));
+    for (key, name) in [
+        ("alt-e", "Editor"),
+        ("alt-i", "Default commit identity"),
+        ("alt-h", "System theme"),
+        ("alt-g", "Git executable"),
+    ] {
+        view.press(key);
+        let tree = A11yTree::of(&mut view.cx);
+        assert_eq!(tree.focused().map(|n| n.name()), Some(name), "{key} in {}", tree.outline());
+    }
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn add_submodule_shows_its_fields_and_labels_focus_them(cx: &mut TestAppContext) {
+    use crate::controls::a11y::testing::A11yTree;
+    use crate::views::test_support::ViewHarness;
+    use gpui::Role;
+    use sgd_workspace::workflow::AddSubmoduleDialog;
+
+    let mut view = ViewHarness::open_welcome(cx, Arc::new(NoGit));
+    let service = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
+    let dialog = view.cx.new(|_| AddSubmoduleDialog::new("orchard", "orchard", Default::default()));
+    view.cx.update(|_, cx| {
+        service.update(cx, |service, cx| service.show(dialog.clone(), cx));
+    });
+    view.draw();
+    let tree = A11yTree::of(&mut view.cx);
+    tree.expect(Role::Dialog, "Add submodule");
+    for name in ["Repository URL", "Folder", "Branch"] {
+        tree.expect(Role::TextInput, name);
+    }
+    assert_eq!(tree.focused().map(|n| n.name()), Some("Repository URL"));
+    view.cx.simulate_input("https://example.com/team/fruit.git");
+    if !cfg!(target_os = "macos") {
+        view.press("alt-f");
+        let tree = A11yTree::of(&mut view.cx);
+        assert_eq!(tree.focused().map(|n| n.name()), Some("Folder"));
+        view.press("alt-b");
+        view.cx.simulate_input("feature/tree");
+        assert_eq!(dialog.read_with(&view.cx, |d, _| d.branch_text()), "feature/tree");
+    }
+    assert_eq!(dialog.read_with(&view.cx, |d, _| d.relative_path().unwrap()), "fruit");
+    view.press("escape");
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn an_empty_github_accounts_dialog_says_so_once(cx: &mut TestAppContext) {
+    use crate::controls::a11y::testing::A11yTree;
+    use sgd_core::Cancel;
+    use sgd_workspace::settings::GitHubAccounts;
+
+    struct Empty;
+    impl GitHubAccounts for Empty {
+        fn version(&self, _: &Cancel) -> anyhow::Result<String> {
+            Ok("test".into())
+        }
+        fn list(&self, _: &Cancel) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn sign_in(&self, _: &Cancel) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn forget(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
+    let f = fixture(cx, 0);
+    let feature = f.shell.read_with(f.cx, |shell, _| shell.settings_feature().unwrap().clone());
+    f.cx.update(|_, cx| drop(feature.show_github_accounts(Some(Arc::new(Empty)), cx)));
+    f.cx.run_until_parked();
+    let tree = A11yTree::of(f.cx);
+    assert_eq!(tree.nodes().iter().filter(|n| n.name() == "No GitHub accounts saved").count(), 1, "{}", tree.outline());
+}
+
+#[sgd_selfcheck_macros::view_test]
+fn minimum_window_keeps_about_actions_reachable_and_reports_copying(cx: &mut TestAppContext) {
+    use crate::controls::a11y::testing::A11yTree;
+    use gpui::{Role, px, size};
+
+    let mut f = fixture(cx, 0);
+    f.cx.simulate_resize(size(px(1040.), px(608.)));
+    assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
+    f.cx.run_until_parked();
+    let dialog = current::<SettingsDialog>(&mut f).unwrap();
+    // Tab through the controls above About, then activate the command in the test window.
+    for _ in 0..9 {
+        f.cx.simulate_keystrokes("tab");
+    }
+    f.cx.run_until_parked();
+    let tree = A11yTree::of(f.cx);
+    assert_eq!(tree.focused().map(|n| n.name()), Some("Copy diagnostics"), "{}", tree.outline());
+    f.cx.simulate_keystrokes("space");
+    f.cx.run_until_parked();
+    let tree = A11yTree::of(f.cx);
+    tree.expect(Role::Label, SettingsDialog::DIAGNOSTICS_COPIED_TEXT);
+    f.cx.simulate_keystrokes("tab space");
+    f.cx.run_until_parked();
+    assert!(dialog.read_with(f.cx, |dialog, _| dialog.check_for_updates()));
+    f.cx.update(|_, cx| {
+        let bounds = crate::kit::UiBounds::of(cx);
+        let copy = bounds.get("settings:copy-diagnostics").expect("Copy diagnostics is visible");
+        let updates = bounds.get("settings:updates").expect("Check for updates is visible");
+        assert!(copy.size.height >= px(26.) && updates.size.height >= px(24.));
+        assert!(copy.bottom() < updates.top());
+    });
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(is_closed(&mut f, &dialog));
+}

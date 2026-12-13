@@ -52,6 +52,7 @@ pub enum Step {
     /// Inject an empty discovery service when opening this window.
     NoGit,
     Hover(&'static str),
+    Press(&'static str),
     /// A named control must actually be on screen before the shot counts.
     Expect(&'static str),
     Wait(u64),
@@ -126,7 +127,12 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 command("worktrees", repo::SHOW_WORKTREES),
                 command("branches", repo::SHOW_BRANCHES),
                 sync_menu(),
+                scene("settings-hover", vec![Step::Hover("settings"), Step::Shot("")]),
+                scene("settings-press", vec![Step::Press("settings"), Step::Shot("")]),
             ];
+            if crate::views::title_bar::chrome::Chrome::current().shows_app_icon() {
+                scenes.push(scene("icon-press", vec![Step::Press("app-icon"), Step::Shot("")]));
+            }
             for name in [
                 "clone",
                 "new-worktree",

@@ -63,7 +63,7 @@ use self::selector::SelectorPanel;
 use self::sync_button::sync_layout;
 use crate::controls::a11y::{A11y, AccessibleExt as _};
 use crate::controls::{CommandMenu, MenuEntry, MenuEvent};
-use crate::kit::{ic, icon_button, probe};
+use crate::kit::{ic, probe};
 use crate::palette::Palette;
 use crate::views::command::{self, BindCommand as _};
 use crate::views::probe::UiBounds;
@@ -140,6 +140,7 @@ pub struct TitleBar {
     focus_handed_back: Option<Instant>,
     chip_focus: [FocusHandle; 3],
     settings_focus: FocusHandle,
+    settings_hovered: bool,
     primary_focus: FocusHandle,
     menu_focus: FocusHandle,
     /// The widths of the three chips as the last render laid them out (the flyouts are as wide as their chip).
@@ -233,6 +234,7 @@ impl TitleBar {
                 cx.focus_handle().tab_stop(true),
             ],
             settings_focus: cx.focus_handle().tab_stop(true),
+            settings_hovered: false,
             primary_focus,
             menu_focus: cx.focus_handle().tab_stop(true),
             chip_widths: [303., 240., 300.],
@@ -509,23 +511,59 @@ impl Render for TitleBar {
         if let Some(gesture) = settings.gesture.clone() {
             settings_a11y = settings_a11y.shortcut(gesture);
         }
-        let settings_button = icon_button(
-            "settings",
-            ic::SETTINGS,
-            16.,
-            30.,
-            palette.chrome_muted,
-            palette.chrome_hover,
-            palette.chrome_text,
-            6.,
-        )
-        .a11y(settings_a11y)
-        .track_focus(&self.settings_focus)
-        .occlude()
-        .relative()
-        .mr(px(4.))
-        .bind_command(settings_commands::OPEN_SETTINGS, cx)
-        .child(probe("settings"));
+        // The hit area never moves. Only the glyph turns, so an edge click cannot
+        // fall through to a title-bar drag while the pointer is over the gear.
+        let gear = gpui::svg().path(ic::SETTINGS).size(px(18.)).flex_none();
+        let gear = if settings.enabled && self.settings_hovered && !cx.reduce_motion() {
+            use gpui::AnimationExt as _;
+            gear.with_animation("settings-turn", gpui::Animation::new(Duration::from_millis(130)), |svg, t| {
+                let eased = 1. - (1. - t).powi(3);
+                svg.with_transformation(gpui::Transformation::rotate(gpui::percentage(eased / 12.)))
+            })
+            .into_any_element()
+        } else {
+            gear.into_any_element()
+        };
+        let focused = self.settings_focus.is_focused(window) && window.last_input_was_keyboard();
+        let settings_button = div()
+            .id("settings")
+            .a11y(settings_a11y)
+            .key_context("SgButton")
+            .track_focus(&self.settings_focus)
+            .occlude()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(30.))
+            .mr(px(4.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if focused { palette.chrome_accent } else { gpui::transparent_black() })
+            .text_color(if settings.enabled { palette.chrome_muted } else { palette.chrome_line })
+            .when(settings.enabled, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(palette.chrome_hover)
+                            .text_color(palette.chrome_text)
+                            .when(!focused, |s| s.border_color(palette.selector_line))
+                    })
+                    .active(move |s| s.bg(palette.selector_open).text_color(palette.chrome_text))
+                    .on_hover(cx.listener(|this, hover: &bool, _, cx| {
+                        if this.settings_hovered != *hover {
+                            this.settings_hovered = *hover;
+                            cx.notify();
+                        }
+                    }))
+                    .on_action(|_: &crate::controls::button::Press, window, cx| {
+                        command::execute(settings_commands::OPEN_SETTINGS, window, cx);
+                    })
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .bind_command(settings_commands::OPEN_SETTINGS, cx)
+            .child(probe("settings"))
+            .child(gear);
 
         let captions = chrome.shows_caption_buttons().then(|| {
             let by_hand = chrome.moves_by_hand();

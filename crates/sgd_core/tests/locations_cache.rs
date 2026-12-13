@@ -13,14 +13,16 @@ use std::sync::mpsc;
 
 #[test]
 fn the_settings_variable_moves_the_cache_next_to_the_settings_file() {
-    let settings = std::env::temp_dir().join("simplegit-isolated").join("settings.json");
+    // The fallback path reads HOME on Unix. Wait for the shared test home before the first read.
+    let sandbox = Sandbox::new("settings_cache_path");
+    let settings = sandbox.path(&["settings", "settings.json"]);
     let standard = cache_path(&|_| None);
 
     assert_eq!(SETTINGS_PATH_VARIABLE, "SIMPLE_GIT_DESKTOP_SETTINGS_PATH");
     let named = settings.to_string_lossy().into_owned();
     assert_eq!(
         cache_path(&|name| (name == SETTINGS_PATH_VARIABLE).then(|| named.clone())),
-        std::env::temp_dir().join("simplegit-isolated").join(CACHE_FILE_NAME)
+        sandbox.path(&["settings", CACHE_FILE_NAME])
     );
     assert!(standard.ends_with(PathBuf::from("SimpleGitDesktop").join(CACHE_FILE_NAME)));
     // As for the settings themselves, a relative or blank path is ignored.

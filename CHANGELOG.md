@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.0.0-rc.1.build.4 — 2026-12-14
+
+### Fixed
+
+- On Windows, drag the checkout path or empty space on either row of the dark header to move the window. Double-click to maximize or restore. Buttons and selectors keep their normal clicks.
+
 ## 1.0.0-rc.1.build.3 — 2026-12-14
 
 ### Fixed

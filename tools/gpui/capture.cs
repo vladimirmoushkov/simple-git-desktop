@@ -11,6 +11,7 @@
 // caption min|max|restore|close|system-close. Example (no captures):
 //   --steps "caption min; caption restore; caption max; caption restore; caption close"
 // Close must be last. Use "caption system-close" separately to exercise the system menu's Close command.
+// "header; caption close" checks both title rows on Welcome. Use a fresh profile with the default sidebar width.
 // "reuse <fixture directory>; caption close" races two bare starts, tests a repeat launch, then two
 // spellings of the same checkout. Use a disposable Git fixture and an isolated settings and Git environment.
 // Exit code 0 = all steps succeeded, including a natural exit with code 0 for a close step.
@@ -42,12 +43,13 @@ for (var i = 0; i < args.Length; i++)
 if (!File.Exists(exe)) { Console.Error.WriteLine($"no such program: {exe}"); return 2; }
 var commands = steps.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 var reuse = commands.Any(s => s == "reuse" || s.StartsWith("reuse ", StringComparison.Ordinal));
-var verifyNative = reuse || commands.Any(s => s.StartsWith("caption ", StringComparison.Ordinal));
-if (reuse &&
+var header = commands.Contains("header");
+var verifyNative = reuse || header || commands.Any(s => s.StartsWith("caption ", StringComparison.Ordinal));
+if ((reuse || header) &&
     (args2.Count != 0 || !Path.IsPathFullyQualified(env.GetValueOrDefault("SIMPLE_GIT_DESKTOP_SETTINGS_PATH", "")) ||
      !Path.IsPathFullyQualified(env.GetValueOrDefault("GIT_CONFIG_GLOBAL", "")) || env.GetValueOrDefault("GIT_CONFIG_NOSYSTEM") != "1"))
 {
-    Console.Error.WriteLine("reuse needs a bare launch, absolute settings and Git config paths, and GIT_CONFIG_NOSYSTEM=1");
+    Console.Error.WriteLine("reuse and header need a bare launch, absolute settings and Git config paths, and GIT_CONFIG_NOSYSTEM=1");
     return 2;
 }
 
@@ -208,6 +210,9 @@ try
         switch (verb)
         {
             case "wait": Thread.Sleep(int.Parse(rest)); break;
+            case "header":
+                if (!Header(hwnd, pi)) failures++;
+                break;
             case "reuse":
                 if (Reuse(rest) is { } reuseError) { Console.Error.WriteLine($"FAIL  reuse: {reuseError}"); return 1; }
                 Console.WriteLine("PASS  reuse: default and explicit checkout stayed separate");
@@ -294,14 +299,86 @@ return failures == 0 ? 0 : 1;
 
 static nint P(int x, int y) => (nint)((y << 16) | (x & 0xFFFF));
 
+static bool Owns(nint hwnd, N.PROCESS_INFORMATION pi) =>
+    N.WaitForSingleObject(pi.hProcess, 0) == 258 /* WAIT_TIMEOUT */
+    && N.GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == pi.dwProcessId;
+
+// Probe the two rows in logical pixels. A negative x is relative to the right edge (Settings).
+// Move first: GPUI's Windows hit test reads the hovered area from the preceding frame.
+static bool Header(nint hwnd, N.PROCESS_INFORMATION pi)
+{
+    const int Client = 1, Title = 2; // HTCLIENT, HTCAPTION
+    const uint MouseMove = 0x0200, HitTest = 0x0084, NcDoubleClick = 0x00A3, NcUp = 0x00A2;
+    bool Probe(string name, int x, int y, int expected, out nint screen)
+    {
+        screen = 0;
+        // GPUI discards moves to the same point after placement changes.
+        if (!Owns(hwnd, pi) || !N.PostMessageW(hwnd, MouseMove, 0, P(150, 100))) return false;
+        Thread.Sleep(65);
+        var timer = Stopwatch.StartNew();
+        nint hit = 0;
+        do
+        {
+            if (!Owns(hwnd, pi) || !N.GetClientRect(hwnd, out var rect) || N.IsIconic(hwnd)) return false;
+            var dpi = N.GetDpiForWindow(hwnd);
+            if (dpi == 0) return false;
+            var cx = (int)Math.Round(x * dpi / 96.0) + (x < 0 ? rect.Right : 0);
+            var cy = (int)Math.Round(y * dpi / 96.0);
+            var point = new N.POINT { X = cx, Y = cy };
+            if (!N.ClientToScreen(hwnd, ref point) || !N.PostMessageW(hwnd, MouseMove, 0, P(cx, cy))) return false;
+            screen = P(point.X, point.Y);
+            Thread.Sleep(65);
+            if (Owns(hwnd, pi) && N.SendMessageTimeoutW(hwnd, HitTest, 0, screen, 2, 500, out hit) != 0 && hit == expected)
+            {
+                Console.WriteLine($"PASS  header {name} ({cx},{cy}) DPI {dpi}: hit {hit}");
+                return true;
+            }
+        } while (timer.ElapsedMilliseconds < 2500);
+        Console.Error.WriteLine($"FAIL  header {name} ({x},{y}) DIP: WM_NCHITTEST returned {hit}, expected {expected}");
+        return false;
+    }
+
+    bool Toggle(string name, int y, bool maximize)
+    {
+        // Never synthesize a title double-click when Windows would have sent a client click.
+        if (!Probe(name, 520, y, Title, out var point)) return false;
+        if (!Owns(hwnd, pi) || N.IsZoomed(hwnd) == maximize ||
+            !N.PostMessageW(hwnd, NcDoubleClick, Title, point) || !N.PostMessageW(hwnd, NcUp, Title, point) ||
+            !SpinWait.SpinUntil(() => Owns(hwnd, pi) && N.IsZoomed(hwnd) == maximize, 10000))
+        {
+            Console.Error.WriteLine($"FAIL  header double-click: expected maximized={maximize}");
+            return false;
+        }
+        Console.WriteLine($"PASS  {name} double-click: maximized={maximize}");
+        return true;
+    }
+
+    // Alternate client and drag targets so a stale hover cannot satisfy consecutive probes.
+    bool ok = Probe("repository", 190, 22, Client, out _);
+    if (!Toggle("title", 22, true) || !Toggle("title", 22, false)) return false;
+    ok &= Probe("Settings", -157, 22, Client, out _);
+    ok &= Probe("status top", 520, 46, Title, out _);
+    ok &= Probe("folder", 340, 54, Client, out _);
+    ok &= Probe("status text", 120, 55, Title, out _);
+    ok &= Probe("terminal", 364, 54, Client, out _);
+    ok &= Probe("status bottom", 520, 66, Title, out _);
+    ok &= Probe("app icon", 36, 44, Client, out _);
+    ok &= Probe("below Close", -23, 55, Title, out _);
+    ok &= Probe("below header", 520, 69, Client, out _);
+    if (!Toggle("status middle", 56, true)) return false;
+    ok &= Probe("folder", 340, 54, Client, out _);
+    if (!Toggle("status middle", 56, false)) return false;
+    ok &= Probe("terminal", 364, 54, Client, out _);
+    return Probe("restored status", 520, 56, Title, out _) && ok;
+}
+
 // GPUI stores the hovered hitbox in the last rendered frame. Give it a chance to draw after the
 // pointer moves, then require the native hit test to find the requested button before pressing it.
 static string? Caption(nint hwnd, N.PROCESS_INFORMATION pi, string action)
 {
     const uint MouseMove = 0x0200, HitTest = 0x0084, NcDown = 0x00A1, NcUp = 0x00A2, SysCommand = 0x0112;
     const int HtMin = 8, HtMax = 9, HtClose = 20, ScRestore = 0xF120, ScClose = 0xF060;
-    bool OwnWindow() => N.WaitForSingleObject(pi.hProcess, 0) == 258 /* WAIT_TIMEOUT */
-        && N.GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == pi.dwProcessId;
+    bool OwnWindow() => Owns(hwnd, pi);
     bool Post(uint message, nint w, nint l) => OwnWindow() && N.PostMessageW(hwnd, message, w, l);
     if (!OwnWindow()) return "the launched window is gone";
     var minimized = N.IsIconic(hwnd);

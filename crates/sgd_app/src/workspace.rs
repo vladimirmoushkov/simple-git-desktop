@@ -1048,8 +1048,11 @@ impl Render for Workspace {
                     .flex_col()
                     // The band covers the root's own rounded background at the top, so it rounds with it.
                     .rounded_t(radius)
-                    // Both rows share a gesture, even if the pointer moves outside them. Occluding
-                    // controls keep their clicks. The selector chips forward their own presses.
+                    // Windows hit-tests the entire band on each frame. Keep the region outside the
+                    // cached status view, whose native hit areas GPUI would lose on reuse. Controls
+                    // occlude the band, leaving the path and both rows' free space draggable.
+                    .when(!chrome.moves_by_hand(), |band| band.window_control_area(gpui::WindowControlArea::Drag))
+                    // Linux and macOS track motion across both rows, including selector drags.
                     .when(chrome.moves_by_hand(), |band| {
                         band.child(drag.watch()).on_mouse_down(gpui::MouseButton::Left, move |event, window, _| {
                             drag.pressed(chrome, event, window);

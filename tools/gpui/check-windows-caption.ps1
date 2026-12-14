@@ -22,7 +22,7 @@ dotnet build (Join-Path $PSScriptRoot 'capture.cs') -c Release --artifacts-path 
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $helper = Join-Path $build 'bin/release/capture.exe'
 foreach ($steps in @(
-    "wait 1200; reuse $fixture; caption min; caption restore; caption max; caption restore; caption close"
+    "wait 1200; header; reuse $fixture; caption min; caption restore; caption max; caption restore; caption close"
     'wait 1200; caption system-close'
 )) {
     & $helper --exe $binary --cwd $work.FullName --steps $steps

@@ -5,12 +5,12 @@
 //! An entity: it owns the open flyout (a `SelectorPanel` over one of the title bar's selector view models) and the
 //! sync menu, and reads the shell's `TitleBarViewModel` (the chips' texts, the selectors, the sync button's state and
 //! its commits card) and `WorkspaceController`. It is embedded uncached (`.child(entity)`): GPUI does not replay a
-//! cached view's window control areas (`window_control_area`: the drag region and the caption buttons), so a cached
-//! title bar would stop moving and maximizing the window after its first reuse.
+//! cached view's window control areas, so the caption buttons need a fresh hitbox each frame. The workspace
+//! registers the native drag region on the uncached band around both the title and status rows.
 //!
 //! | C# | Rust |
 //! | --- | --- |
-//! | `TitleBar.axaml` (layout, drag region) | `mod.rs`, `layout.rs` (the widths) |
+//! | `TitleBar.axaml` (layout, drag region) | `mod.rs`, `layout.rs` (widths), `workspace.rs` (drag region) |
 //! | `Button.chip` (repository, worktree, branch) | `chip.rs` |
 //! | `Controls/SelectorPanel.axaml`, `SelectorFlyout` | `selector.rs` |
 //! | the sync split button | `sync_button.rs` |
@@ -641,7 +641,6 @@ impl Render for TitleBar {
 
         div()
             .id("title")
-            .window_control_area(WindowControlArea::Drag)
             .flex_none()
             .w_full()
             .h(px(44.))

@@ -70,6 +70,13 @@ position() { xwininfo -id "$window" | awk '/Absolute upper-left/ {print $NF}' | 
 maximized() { xprop -id "$window" _NET_WM_STATE | grep -q MAXIMIZED_HORZ; }
 restored() { ! maximized; }
 wait_for find_app
+# A duplicate launch must return to the same window and exit before any new UI starts.
+original=$window
+SIMPLE_GIT_DESKTOP_SETTINGS_PATH="$work/welcome.json" timeout 20 "$app"
+find_app
+[[ $window == "$original" ]]
+kill -0 "$app_pid"
+echo "Duplicate launch kept the original window"
 xdotool windowactivate --sync "$window"
 sleep 1
 before=$(position)

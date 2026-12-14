@@ -11,7 +11,7 @@
 // caption min|max|restore|close|system-close. Example (no captures):
 //   --steps "caption min; caption restore; caption max; caption restore; caption close"
 // Close must be last. Use "caption system-close" separately to exercise the system menu's Close command.
-// "reuse <fixture directory>; caption close" starts with no --arg. It checks a second bare launch, then two
+// "reuse <fixture directory>; caption close" races two bare starts, tests a repeat launch, then two
 // spellings of the same checkout. Use a disposable Git fixture and an isolated settings and Git environment.
 // Exit code 0 = all steps succeeded, including a natural exit with code 0 for a close step.
 #:property AllowUnsafeBlocks=true
@@ -41,7 +41,9 @@ for (var i = 0; i < args.Length; i++)
 }
 if (!File.Exists(exe)) { Console.Error.WriteLine($"no such program: {exe}"); return 2; }
 var commands = steps.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-if (commands.Any(s => s == "reuse" || s.StartsWith("reuse ", StringComparison.Ordinal)) &&
+var reuse = commands.Any(s => s == "reuse" || s.StartsWith("reuse ", StringComparison.Ordinal));
+var verifyNative = reuse || commands.Any(s => s.StartsWith("caption ", StringComparison.Ordinal));
+if (reuse &&
     (args2.Count != 0 || !Path.IsPathFullyQualified(env.GetValueOrDefault("SIMPLE_GIT_DESKTOP_SETTINGS_PATH", "")) ||
      !Path.IsPathFullyQualified(env.GetValueOrDefault("GIT_CONFIG_GLOBAL", "")) || env.GetValueOrDefault("GIT_CONFIG_NOSYSTEM") != "1"))
 {
@@ -96,6 +98,12 @@ try
             N.GetWindowThreadProcessId(h, out var pid);
             if (pid == process.dwProcessId && N.IsWindowVisible(h) && N.GetWindow(h, 4 /* GW_OWNER */) == 0)
             {
+                // Exclude the transient top-level windows created during graphics startup.
+                if (verifyNative)
+                {
+                    var name = new StringBuilder(128);
+                    if (N.GetClassNameW(h, name, name.Capacity) == 0 || name.ToString() != "Zed::Window") return true;
+                }
                 found = h;
                 return false;
             }
@@ -121,6 +129,27 @@ try
         return 0;
     }
     var pi = Launch(args2);
+    if (reuse)
+    {
+        // Start twice before waiting for a window. Either process may win.
+        var other = Launch([]);
+        var timer = Stopwatch.StartNew();
+        while (N.WaitForSingleObject(pi.hProcess, 0) == 258 && N.WaitForSingleObject(other.hProcess, 20) == 258)
+        {
+            if ((Window(pi) != 0 && Window(other) != 0) || timer.ElapsedMilliseconds > 20000)
+            {
+                Console.Error.WriteLine("FAIL  concurrent launches did not converge on a single window");
+                return 1;
+            }
+        }
+        if (N.WaitForSingleObject(pi.hProcess, 0) == 0) (pi, other) = (other, pi);
+        if (!N.GetExitCodeProcess(other.hProcess, out var code) || code != 0)
+        {
+            Console.Error.WriteLine("FAIL  redundant launch did not exit successfully");
+            return 1;
+        }
+        Console.WriteLine($"PASS  concurrent launch: pid {other.dwProcessId} exited 0, owner {pi.dwProcessId}");
+    }
     var hwnd = WaitWindow(pi);
     if (hwnd == 0) return 1;
 
@@ -130,10 +159,15 @@ try
         var repo = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path, cwd));
         if (!Path.Exists(Path.Combine(repo, ".git"))) return "expected a generated checkout directory";
 
-        // Minimize through the system menu to test activation independently of GPUI's caption buttons.
-        bool Minimize(N.PROCESS_INFORMATION owner, nint handle) =>
-            Window(owner) == handle && !N.IsIconic(handle) && N.PostMessageW(handle, 0x0112, 0xF020 /* SC_MINIMIZE */, 0)
-            && SpinWait.SpinUntil(() => Window(owner) == handle && N.IsIconic(handle), 10000);
+        // Visibility alone does not mean the startup placement is finished. Wait for the app's
+        // actual caption in the rendered frame before testing a minimize/restore cycle.
+        bool Minimize(N.PROCESS_INFORMATION owner, nint handle)
+        {
+            if (Window(owner) != handle || N.IsIconic(handle)) return false;
+            if (Caption(handle, owner, "min") is not { } error) return true;
+            Console.Error.WriteLine($"Minimize failed: {error}");
+            return false;
+        }
 
         string? Duplicate(N.PROCESS_INFORMATION owner, nint handle, string[] arguments)
         {
@@ -291,6 +325,8 @@ static string? Caption(nint hwnd, N.PROCESS_INFORMATION pi, string action)
             _ => (0, 0),
         };
         if (expected == 0) return $"unknown caption action '{action}'";
+        if (!Post(MouseMove, 0, P(150, 100))) return "could not move to the client area";
+        Thread.Sleep(65);
         var timer = Stopwatch.StartNew();
         nint hit = 0, screen = 0;
         while (true)
@@ -629,6 +665,7 @@ static class N
     [DllImport("user32.dll")] public static extern bool CloseDesktop(nint d);
     [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(nint d, EnumProc p, nint l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint h, out int pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(nint h, StringBuilder name, int capacity);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(nint h);
     [DllImport("user32.dll")] public static extern nint GetWindow(nint h, uint cmd);
     [DllImport("user32.dll")] public static extern bool PostMessageW(nint h, uint m, nint w, nint l);

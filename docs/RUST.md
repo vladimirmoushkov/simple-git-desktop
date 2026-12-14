@@ -414,7 +414,21 @@ A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one
 --locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
 a dependency change commits the lock file with it.
 
+### Repeated launches
+
+`sgd_app/src/platform/instance` claims a window key before starting Git or loading settings. The key
+uses the settings file and an optional normalized checkout directory. The default window has no
+directory in its key. Command-line information modes, renders, self-checks and benchmark runs bypass it.
+Windows uses a session-local mutex and a window property. Unix uses an owner-only local datagram
+socket. The activation message contains no path. Linux scopes the key to the graphical session.
+If the platform cannot register the window, the app logs the error and still opens.
+
 ### Native window checks
+
+Run `pwsh -NoProfile -File tools/gpui/check-windows-caption.ps1` after a Windows dev-opt build.
+The helper uses a private desktop and disposable settings. It starts two processes at once, checks that
+a repeat restores the exact minimized window, and checks that a directory launch owns a separate window.
+It checks native minimize, maximize, restore, X and system Close. Only a natural exit counts as a pass.
 
 The Rust workflow runs `tools/gpui/check-titlebar.sh` on hosted Mac and Linux machines. The cold-launch
 trace records the window and content heights, the repository selector's left edge and the controls that

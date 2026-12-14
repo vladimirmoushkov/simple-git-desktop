@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 1.0.0-rc.1.build.3 — 2026-12-14
+
+### Fixed
+
+- On Windows, Close, Minimize, Maximize and Restore now respond to clicks on the title bar. Closing still waits for a Git write that must finish.
+
+### Changed
+
+- Launching Simple Git Desktop again brings the default window forward. Give it a checkout path to open a separate window for that folder. Repeat the path to return to the same window. Different linked worktrees can stay open side by side.
+
 ## 1.0.0-rc.1.build.2 — 2026-12-14
 
 **RC1+BUILD002** includes [PR #3](https://github.com/vladimirmoushkov/simple-git-desktop/pull/3) and follow-up fixes.

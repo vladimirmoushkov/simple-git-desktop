@@ -48,8 +48,13 @@ pub(super) fn caption_button(
         .group("caption-button")
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .active(move |s| s.bg(pressed).text_color(hover_fg))
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .when_some(action, |d, action| d.cursor_pointer().on_click(move |_, window, cx| action(window, cx)))
+        // Windows records a native caption press only if GPUI lets it propagate. Only Linux
+        // supplies a local action, where the press must stay out of the parent drag region.
+        .when_some(action, |d, action| {
+            d.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .cursor_pointer()
+                .on_click(move |_, window, cx| action(window, cx))
+        })
         .child(probe(format!("caption:{id}")))
         .child(
             crate::kit::icon(path, 10., palette.chrome_text)

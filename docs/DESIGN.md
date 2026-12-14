@@ -77,6 +77,15 @@ The headers count exactly what the button counts. The commits are read when the 
 - Linux asks for client decorations. Only draw caption buttons if the desktop grants that frame, and omit minimize or maximize when the compositor does not support them. The compositor can change its answer after the window opens. A floating client frame has 12 px corners and a one-pixel border. Tiled, maximized, fullscreen and system-framed windows have square client corners. Tiled edges do not resize.
 - On Linux and macOS, drag from the title row, a selector or the status row. A move of more than 4 logical pixels on either axis starts the drag, even if the pointer has already left the row. A click with a smaller movement still opens a selector. A completed drag never opens it. Sync, Settings, status actions, the app icon and caption controls keep their normal clicks.
 
+On Windows, let both the press and release of a caption button reach native hit testing. The app
+handles these clicks itself only on Linux client frames. Close still passes through the write guard.
+On Windows the system Close command and the X follow the same guard.
+
+A normal launch activates the default window for that settings profile. A directory argument opens a
+window keyed by the resolved checkout directory. Repeating that path activates the same window,
+including when minimized. Linked worktrees keep independent windows. The launch identity stays
+fixed while the user changes the selected branch or repository within a window.
+
 Settings has a fixed 30 px square target with an 8 px corner radius, a keyboard focus outline and a distinct
 pressed background. Hover turns only the gear, over 130 ms. Opening a selector or Sync options turns its chevron
 over 110 ms. Reduced motion keeps the final direction without a transition. The menu and its hit targets are

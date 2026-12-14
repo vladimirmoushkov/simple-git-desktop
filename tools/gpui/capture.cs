@@ -7,8 +7,13 @@
 // Coordinates are window client pixels (the PNG's pixels). Steps: wait <ms>, shot <png>, click <x> <y>,
 // rclick <x> <y>, drag <x1> <y1> <x2> <y2>, move <x> <y>, key <name> (F5, Enter, Escape, Down, Up, Tab, Home, End, PageDown, PageUp, Space,
 // A-Z, 0-9, comma, period, backspace, delete; ctrl+/shift+/alt+ prefixes), type <text>, wheel <x> <y> <notches>,
-// uia <txt> (the window's UI Automation tree as a screen reader on the same desktop reads it: see Uia below).
-// Exit code 0 = all shots and dumps written.
+// uia <txt> (the window's UI Automation tree as a screen reader on the same desktop reads it: see Uia below),
+// caption min|max|restore|close|system-close. Example (no captures):
+//   --steps "caption min; caption restore; caption max; caption restore; caption close"
+// Close must be last. Use "caption system-close" separately to exercise the system menu's Close command.
+// "reuse <fixture directory>; caption close" races two bare starts, tests a repeat launch, then two
+// spellings of the same checkout. Use a disposable Git fixture and an isolated settings and Git environment.
+// Exit code 0 = all steps succeeded, including a natural exit with code 0 for a close step.
 #:property AllowUnsafeBlocks=true
 using System.ComponentModel;
 using System.Diagnostics;
@@ -35,6 +40,16 @@ for (var i = 0; i < args.Length; i++)
     }
 }
 if (!File.Exists(exe)) { Console.Error.WriteLine($"no such program: {exe}"); return 2; }
+var commands = steps.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+var reuse = commands.Any(s => s == "reuse" || s.StartsWith("reuse ", StringComparison.Ordinal));
+var verifyNative = reuse || commands.Any(s => s.StartsWith("caption ", StringComparison.Ordinal));
+if (reuse &&
+    (args2.Count != 0 || !Path.IsPathFullyQualified(env.GetValueOrDefault("SIMPLE_GIT_DESKTOP_SETTINGS_PATH", "")) ||
+     !Path.IsPathFullyQualified(env.GetValueOrDefault("GIT_CONFIG_GLOBAL", "")) || env.GetValueOrDefault("GIT_CONFIG_NOSYSTEM") != "1"))
+{
+    Console.Error.WriteLine("reuse needs a bare launch, absolute settings and Git config paths, and GIT_CONFIG_NOSYSTEM=1");
+    return 2;
+}
 
 var desktopName = $"sgd-capture-{Environment.ProcessId}-{Environment.TickCount64}";
 var desktop = N.CreateDesktopW(desktopName, 0, 0, 0, 0x01FF | 0x000F0000, 0);
@@ -43,51 +58,178 @@ var job = N.CreateJobObjectW(0, null);
 var limits = new N.JOBOBJECT_EXTENDED_LIMIT_INFORMATION { Basic = { LimitFlags = 0x2000 } };
 N.SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<N.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>());
 var failures = 0;
+var children = new List<nint>();
+nint deskPtr = 0, envPtr = 0;
 try
 {
-    var cmd = new StringBuilder(Quote(exe));
-    foreach (var a in args2) cmd.Append(' ').Append(Quote(a));
     var block = new StringBuilder();
     foreach (var (k, v) in env.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)) block.Append(k).Append('=').Append(v).Append('\0');
     block.Append('\0');
-    var deskPtr = Marshal.StringToHGlobalUni(@"WinSta0\" + desktopName);
-    var envPtr = Marshal.StringToHGlobalUni(block.ToString());
-    var si = new N.STARTUPINFOW { cb = Marshal.SizeOf<N.STARTUPINFOW>(), lpDesktop = deskPtr };
-    if (!N.CreateProcessW(exe, cmd, 0, 0, false, 0x4 | 0x400, envPtr, cwd, ref si, out var pi))
-        throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess");
-    N.AssignProcessToJobObject(job, pi.hProcess);
-    N.ResumeThread(pi.hThread);
-    var started = Stopwatch.StartNew();
-    Console.WriteLine($"started pid {pi.dwProcessId} on desktop {desktopName}");
-
-    nint Window()
+    deskPtr = Marshal.StringToHGlobalUni(@"WinSta0\" + desktopName);
+    envPtr = Marshal.StringToHGlobalUni(block.ToString());
+    N.PROCESS_INFORMATION Launch(IEnumerable<string> arguments)
     {
+        var cmd = new StringBuilder(Quote(exe));
+        foreach (var a in arguments) cmd.Append(' ').Append(Quote(a));
+        var si = new N.STARTUPINFOW { cb = Marshal.SizeOf<N.STARTUPINFOW>(), lpDesktop = deskPtr };
+        if (!N.CreateProcessW(exe, cmd, 0, 0, false, 0x4 | 0x400, envPtr, cwd, ref si, out var child))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess");
+        children.Add(child.hProcess);
+        try
+        {
+            if (!N.AssignProcessToJobObject(job, child.hProcess) || N.ResumeThread(child.hThread) == uint.MaxValue)
+            {
+                var error = Marshal.GetLastWin32Error();
+                N.TerminateProcess(child.hProcess, 1); // Only this still-suspended child, even if assignment failed.
+                throw new Win32Exception(error, "starting child in the private job");
+            }
+        }
+        finally { N.CloseHandle(child.hThread); }
+        Console.WriteLine($"started pid {child.dwProcessId} on desktop {desktopName}");
+        return child;
+    }
+
+    nint Window(N.PROCESS_INFORMATION process)
+    {
+        if (N.WaitForSingleObject(process.hProcess, 0) != 258 /* WAIT_TIMEOUT */) return 0;
         nint found = 0;
         N.EnumDesktopWindows(desktop, (h, _) =>
         {
             N.GetWindowThreadProcessId(h, out var pid);
-            if (pid == pi.dwProcessId && N.IsWindowVisible(h) && N.GetWindow(h, 4 /* GW_OWNER */) == 0) { found = h; return false; }
+            if (pid == process.dwProcessId && N.IsWindowVisible(h) && N.GetWindow(h, 4 /* GW_OWNER */) == 0)
+            {
+                // Exclude the transient top-level windows created during graphics startup.
+                if (verifyNative)
+                {
+                    var name = new StringBuilder(128);
+                    if (N.GetClassNameW(h, name, name.Capacity) == 0 || name.ToString() != "Zed::Window") return true;
+                }
+                found = h;
+                return false;
+            }
             return true;
         }, 0);
         return found;
     }
 
-    nint hwnd = 0;
-    while (started.ElapsedMilliseconds < 20000 && (hwnd = Window()) == 0)
+    nint WaitWindow(N.PROCESS_INFORMATION process)
     {
-        if (N.WaitForSingleObject(pi.hProcess, 0) == 0) { Console.Error.WriteLine("the program exited before showing a window"); return 1; }
-        Thread.Sleep(20);
+        var started = Stopwatch.StartNew();
+        while (started.ElapsedMilliseconds < 20000)
+        {
+            var handle = Window(process);
+            if (handle != 0)
+            {
+                Console.WriteLine($"window after {started.ElapsedMilliseconds} ms");
+                return handle;
+            }
+            if (N.WaitForSingleObject(process.hProcess, 20) != 258) break;
+        }
+        Console.Error.WriteLine($"expected a visible window for pid {process.dwProcessId} within 20 s");
+        return 0;
     }
-    if (hwnd == 0) { Console.Error.WriteLine("no window after 20 s"); return 1; }
-    Console.WriteLine($"window after {started.ElapsedMilliseconds} ms");
-
-    foreach (var raw in steps.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+    var pi = Launch(args2);
+    if (reuse)
     {
+        // Start twice before waiting for a window. Either process may win.
+        var other = Launch([]);
+        var timer = Stopwatch.StartNew();
+        while (N.WaitForSingleObject(pi.hProcess, 0) == 258 && N.WaitForSingleObject(other.hProcess, 20) == 258)
+        {
+            if ((Window(pi) != 0 && Window(other) != 0) || timer.ElapsedMilliseconds > 20000)
+            {
+                Console.Error.WriteLine("FAIL  concurrent launches did not converge on a single window");
+                return 1;
+            }
+        }
+        if (N.WaitForSingleObject(pi.hProcess, 0) == 0) (pi, other) = (other, pi);
+        if (!N.GetExitCodeProcess(other.hProcess, out var code) || code != 0)
+        {
+            Console.Error.WriteLine("FAIL  redundant launch did not exit successfully");
+            return 1;
+        }
+        Console.WriteLine($"PASS  concurrent launch: pid {other.dwProcessId} exited 0, owner {pi.dwProcessId}");
+    }
+    var hwnd = WaitWindow(pi);
+    if (hwnd == 0) return 1;
+
+    string? Reuse(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "missing fixture directory";
+        var repo = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path, cwd));
+        if (!Path.Exists(Path.Combine(repo, ".git"))) return "expected a generated checkout directory";
+
+        // Visibility alone does not mean the startup placement is finished. Wait for the app's
+        // actual caption in the rendered frame before testing a minimize/restore cycle.
+        bool Minimize(N.PROCESS_INFORMATION owner, nint handle)
+        {
+            if (Window(owner) != handle || N.IsIconic(handle)) return false;
+            if (Caption(handle, owner, "min") is not { } error) return true;
+            Console.Error.WriteLine($"Minimize failed: {error}");
+            return false;
+        }
+
+        string? Duplicate(N.PROCESS_INFORMATION owner, nint handle, string[] arguments)
+        {
+            if (!Minimize(owner, handle)) return $"could not minimize pid {owner.dwProcessId}";
+            var duplicate = Launch(arguments);
+            var wait = Stopwatch.StartNew();
+            while (N.WaitForSingleObject(duplicate.hProcess, 30) == 258)
+            {
+                if (Window(duplicate) != 0) return $"duplicate pid {duplicate.dwProcessId} opened another window";
+                if (wait.ElapsedMilliseconds >= 15000) return $"duplicate pid {duplicate.dwProcessId} did not exit";
+            }
+            if (!N.GetExitCodeProcess(duplicate.hProcess, out var code) || code != 0)
+                return $"duplicate pid {duplicate.dwProcessId} did not exit successfully";
+            if (!SpinWait.SpinUntil(() => Window(owner) == handle && !N.IsIconic(handle), 10000))
+                return $"second launch did not restore the original window of pid {owner.dwProcessId}";
+            Console.WriteLine($"PASS  reuse: pid {duplicate.dwProcessId} exited 0 and restored pid {owner.dwProcessId}");
+            return null;
+        }
+
+        if (Duplicate(pi, hwnd, []) is { } bareError) return bareError;
+        if (!Minimize(pi, hwnd)) return "could not minimize the default window again";
+        var checkout = Launch([repo]);
+        var other = WaitWindow(checkout);
+        if (other == 0 || other == hwnd || N.IsIconic(other)) return "expected a separate checkout window";
+        if (Window(pi) != hwnd || !N.IsIconic(hwnd)) return "checkout launch disturbed the default window";
+        if (Duplicate(checkout, other, [Path.Join(repo, ".")]) is { } repoError) return repoError;
+        if (Window(pi) != hwnd || !N.IsIconic(hwnd)) return "duplicate checkout disturbed the default window";
+        if (Caption(other, checkout, "system-close") is { } closeError) return closeError;
+        if (Window(pi) != hwnd) return "default window disappeared when the checkout closed";
+        return N.IsIconic(hwnd) ? Caption(hwnd, pi, "restore") : null;
+    }
+
+    for (var index = 0; index < commands.Length; index++)
+    {
+        var raw = commands[index];
         var parts = raw.Split(' ', 2); var verb = parts[0]; var rest = parts.Length > 1 ? parts[1] : "";
         int[] Ints() => rest.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
         switch (verb)
         {
             case "wait": Thread.Sleep(int.Parse(rest)); break;
+            case "reuse":
+                if (Reuse(rest) is { } reuseError) { Console.Error.WriteLine($"FAIL  reuse: {reuseError}"); return 1; }
+                Console.WriteLine("PASS  reuse: default and explicit checkout stayed separate");
+                break;
+            case "caption":
+                {
+                    var action = rest.Trim().ToLowerInvariant();
+                    var closing = action is "close" or "system-close";
+                    if (closing && index + 1 != commands.Length)
+                    {
+                        Console.Error.WriteLine("a close step must be last");
+                        return 2;
+                    }
+                    if (Caption(hwnd, pi, action) is { } captionError)
+                    {
+                        Console.Error.WriteLine($"FAIL  {raw}: {captionError}");
+                        return 1;
+                    }
+                    Console.WriteLine($"PASS  {raw}" + (closing ? ": process exited with code 0" : ""));
+                    if (closing) return failures == 0 ? 0 : 1;
+                    break;
+                }
             case "move": { var p = Ints(); N.PostMessageW(hwnd, 0x0200, 0, P(p[0], p[1])); break; }
             case "click":
             case "rclick":
@@ -140,7 +282,10 @@ try
 }
 finally
 {
+    Marshal.FreeHGlobal(deskPtr);
+    Marshal.FreeHGlobal(envPtr);
     N.TerminateJobObject(job, 1);
+    foreach (var process in children) N.CloseHandle(process);
     Thread.Sleep(200);
     N.CloseHandle(job);
     N.CloseDesktop(desktop);
@@ -148,6 +293,87 @@ finally
 return failures == 0 ? 0 : 1;
 
 static nint P(int x, int y) => (nint)((y << 16) | (x & 0xFFFF));
+
+// GPUI stores the hovered hitbox in the last rendered frame. Give it a chance to draw after the
+// pointer moves, then require the native hit test to find the requested button before pressing it.
+static string? Caption(nint hwnd, N.PROCESS_INFORMATION pi, string action)
+{
+    const uint MouseMove = 0x0200, HitTest = 0x0084, NcDown = 0x00A1, NcUp = 0x00A2, SysCommand = 0x0112;
+    const int HtMin = 8, HtMax = 9, HtClose = 20, ScRestore = 0xF120, ScClose = 0xF060;
+    bool OwnWindow() => N.WaitForSingleObject(pi.hProcess, 0) == 258 /* WAIT_TIMEOUT */
+        && N.GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == pi.dwProcessId;
+    bool Post(uint message, nint w, nint l) => OwnWindow() && N.PostMessageW(hwnd, message, w, l);
+    if (!OwnWindow()) return "the launched window is gone";
+    var minimized = N.IsIconic(hwnd);
+    if (action == "system-close" || (action == "restore" && minimized))
+    {
+        // A minimized window has no visible client caption to click.
+        if (!Post(SysCommand, action == "restore" ? ScRestore : ScClose, 0))
+            return "could not post the system command";
+    }
+    else
+    {
+        if (minimized) return "restore the minimized window first";
+        if (action == "max" && N.IsZoomed(hwnd)) return "already maximized";
+        if (action == "restore" && !N.IsZoomed(hwnd)) return "already restored";
+        // Each button is 46 by 44 logical pixels, counted from the right edge of the client area.
+        var (expected, offset) = action switch
+        {
+            "close" => (HtClose, 23),
+            "max" or "restore" => (HtMax, 69),
+            "min" => (HtMin, 115),
+            _ => (0, 0),
+        };
+        if (expected == 0) return $"unknown caption action '{action}'";
+        if (!Post(MouseMove, 0, P(150, 100))) return "could not move to the client area";
+        Thread.Sleep(65);
+        var timer = Stopwatch.StartNew();
+        nint hit = 0, screen = 0;
+        while (true)
+        {
+            if (!OwnWindow() || !N.GetClientRect(hwnd, out var rect)) return "no client area";
+            var dpi = N.GetDpiForWindow(hwnd);
+            if (dpi == 0) return "could not determine the window DPI";
+            var x = rect.Right - (int)Math.Round(offset * dpi / 96.0);
+            var y = (int)Math.Round(22 * dpi / 96.0);
+            var point = new N.POINT { X = x, Y = y };
+            if (!N.ClientToScreen(hwnd, ref point) || !Post(MouseMove, 0, P(x, y))) return "could not hover";
+            screen = P(point.X, point.Y);
+            Thread.Sleep(50);
+            if (OwnWindow() && N.SendMessageTimeoutW(hwnd, HitTest, 0, screen, 2 /* SMTO_ABORTIFHUNG */, 500, out hit) != 0
+                && hit == expected)
+            {
+                Console.WriteLine($"caption {action}: hit {hit} at ({x}, {y}), DPI {dpi}");
+                break;
+            }
+            if (timer.ElapsedMilliseconds >= 10000) return $"WM_NCHITTEST returned {hit}, expected {expected}";
+        }
+        if (!Post(NcDown, hit, screen) || !Post(NcUp, hit, screen)) return "could not post the non-client click";
+    }
+
+    if (action is "close" or "system-close")
+    {
+        // Wait before the job is terminated in finally. A disappeared HWND or cleanup of a hung
+        // child must never count as a successful Close.
+        if (N.WaitForSingleObject(pi.hProcess, 15000) != 0) return "the process did not exit within 15 s";
+        if (!N.GetExitCodeProcess(pi.hProcess, out var code)) return "could not read the process exit code";
+        return code == 0 ? null : $"the process exited with code {code}";
+    }
+    var wait = Stopwatch.StartNew();
+    while (wait.ElapsedMilliseconds < 10000 && OwnWindow())
+    {
+        var reached = action switch
+        {
+            "min" => N.IsIconic(hwnd),
+            "max" => !N.IsIconic(hwnd) && N.IsZoomed(hwnd),
+            // Restoring from the taskbar returns to the previous state, which may have been maximized.
+            _ => !N.IsIconic(hwnd) && (minimized || !N.IsZoomed(hwnd)),
+        };
+        if (reached) return null;
+        Thread.Sleep(30);
+    }
+    return "window did not reach the requested state within 10 s";
+}
 
 static void Key(nint hwnd, string spec)
 {
@@ -439,9 +665,14 @@ static class N
     [DllImport("user32.dll")] public static extern bool CloseDesktop(nint d);
     [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(nint d, EnumProc p, nint l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint h, out int pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(nint h, StringBuilder name, int capacity);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(nint h);
     [DllImport("user32.dll")] public static extern nint GetWindow(nint h, uint cmd);
     [DllImport("user32.dll")] public static extern bool PostMessageW(nint h, uint m, nint w, nint l);
+    [DllImport("user32.dll")] public static extern nint SendMessageTimeoutW(nint h, uint m, nint w, nint l, uint flags, uint ms, out nint result);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(nint hwnd);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(nint h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool GetClientRect(nint h, out RECT r);
     [DllImport("user32.dll")] public static extern nint GetDC(nint h);
@@ -457,10 +688,12 @@ static class N
     public static extern bool CreateProcessW(string app, StringBuilder cmd, nint pa, nint ta, bool inherit, uint flags, nint env, string cwd, ref STARTUPINFOW si, out PROCESS_INFORMATION pi);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern nint CreateJobObjectW(nint a, string? n);
     [DllImport("kernel32.dll")] public static extern bool SetInformationJobObject(nint j, int c, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION i, int l);
-    [DllImport("kernel32.dll")] public static extern bool AssignProcessToJobObject(nint j, nint p);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AssignProcessToJobObject(nint j, nint p);
+    [DllImport("kernel32.dll")] public static extern bool TerminateProcess(nint process, uint code);
     [DllImport("kernel32.dll")] public static extern bool TerminateJobObject(nint j, uint c);
-    [DllImport("kernel32.dll")] public static extern uint ResumeThread(nint t);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern uint ResumeThread(nint t);
     [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(nint h, uint ms);
+    [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(nint process, out uint exitCode);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(nint h);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SetThreadDesktop(nint d);
     [DllImport("ole32.dll")] public static extern int CoInitializeEx(nint r, uint c);

@@ -374,7 +374,7 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   (`shots/fixture.rs`, the port of `New-ChangesFixture.ps1` with stash and submodule variants), runs its steps and writes
   `<dir>/<area>-<scene>-<light|dark>-<w>x<h>[-<shot>].png` at 1270 × 810 and 1040 × 608. They are at the machine's display
   scale (the C# renders at 1.0, 1.5 and 2.0), and a Linux window cannot be read back at this GPUI pin (exit 2).
-  The missing-Git scene injects an empty discovery provider. Sync uses a local tracking ref and verifies that a
+  The Welcome and Settings scenes use the built-in engine (`Git::native`); scenes with a fixture checkout render over a test-tooling command Git. Sync uses a local tracking ref and verifies that a
   menu item is painted. Tests also simulate 100%, 150% and 200% display scales in GPUI's test window.
   A new scene is a few `Step`s. Add a new sample dialog to `dialogs::samples`.
 - **Left to the bench or to other tools:** timing budgets (dialog within 150 ms of its command, with `SlowGit`) need a

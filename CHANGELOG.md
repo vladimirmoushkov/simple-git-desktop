@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- The app reads repositories with its own built-in Git engine. It no longer looks for a Git installation: the Settings "Git executable" field, the "Git is required" panel on the Welcome view, Get Git and Check again are gone, and Settings shows the engine instead. A Git path saved by an earlier version is kept in the settings file and not used.
+- What the built-in engine cannot do yet fails with a message that names the operation and the reason, for example "status isn't supported by the built-in Git engine yet (…)". It is never shown as a clean checkout.
+- A commit's context menu has "Copy commit details" in place of "Show commit in terminal".
+- Copy diagnostics names the Git engine instead of the Git version and path.
+
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 
 ### Fixed

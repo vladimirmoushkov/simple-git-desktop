@@ -459,7 +459,7 @@ Not ported:
 
 | C# test | Rust test |
 | --- | --- |
-| `No_git_marks_the_workspace_and_another_look_finds_a_git_installed_meanwhile` | `sgd_workspace/tests/git_missing.rs::no_git_marks_the_workspace_and_another_look_finds_a_git_installed_meanwhile` |
+| `No_git_marks_the_workspace_and_another_look_finds_a_git_installed_meanwhile` | none: the app has no Git program to find. Replaced by `sgd_workspace/tests/git_missing.rs` (checkouts open with `Git::native`; unsupported reads say so; no attempt outside the allow-list) |
 | `The_messages_name_the_git_to_install_and_where_to_get_it` | `sgd_workspace/src/platform/git_requirement.rs::the_requirement_names_git_per_os` |
 
 ## GitOperationProgressTests (Workspace tests, `GitOperationProgressTests.cs`)

@@ -236,7 +236,7 @@ impl TestHost {
 
     /// Runs the `git` command line in `directory` with the private configuration `open_checkout` wrote.
     pub fn git_cli(&self, directory: &Path, arguments: &[&str]) -> String {
-        let executable = Git::find().expect("Git").executable.as_ref().clone();
+        let executable = Git::find().expect("Git").executable().expect("a command Git").to_path_buf();
         let output = Command::new(executable)
             .args(arguments)
             .current_dir(directory)
@@ -264,7 +264,7 @@ impl TestHost {
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
             ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
         ];
-        let executable = found.executable.as_ref().clone();
+        let executable = found.executable().expect("a command Git").to_path_buf();
         let directory = self.root.join(name);
         std::fs::create_dir_all(&directory).ok()?;
         let mut init = Command::new(&executable);

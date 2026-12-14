@@ -90,7 +90,7 @@ impl Git {
         }
         let text = String::from_utf8(std::fs::read(&log).ok()?).ok()?;
         let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
-        let lease = self.native().open(self, location.command_directory(), location)?;
+        let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();
         let mut output = String::new();
         for line in entries.iter().rev() {

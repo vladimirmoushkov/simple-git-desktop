@@ -66,7 +66,7 @@ fn environment() -> &'static Environment {
         }
         let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
             Some(chosen) => PathBuf::from(chosen),
-            None => Git::find().expect("Git is required for these tests.").executable.as_ref().clone(),
+            None => Git::find().expect("Git is required for these tests.").executable().expect("a command Git").to_path_buf(),
         };
         Environment { root, git }
     })

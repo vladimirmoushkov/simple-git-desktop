@@ -71,7 +71,11 @@ fn main() -> anyhow::Result<()> {
     }
     let started = Instant::now();
     let git = Git::find()?;
-    eprintln!("# find: {:.1} ms ({})", ms(started), git.executable.display());
+    eprintln!(
+        "# find: {:.1} ms ({})",
+        ms(started),
+        git.executable().map(|p| p.display().to_string()).unwrap_or_default()
+    );
     let other = if route == ReadRoute::Helper { ReadRoute::Auto } else { route };
     git.set_read_options(ReadOptions {
         status: other,

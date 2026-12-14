@@ -32,6 +32,102 @@ pub(crate) fn git_error(message: impl Into<String>, exit_code: i32) -> anyhow::E
     anyhow::Error::new(GitError { message: message.into(), exit_code })
 }
 
+/// A read or write the built-in Git engine cannot do yet. It is the error of every operation that would need a Git
+/// program when none is used (`Git::native`), and of an in-process read that declines in that mode: the app shows it
+/// as it shows any error, never as "Git was not found" and never as an answer (a clean checkout) that was not read.
+/// [`unsupported`] finds it in an `anyhow::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsupported {
+    /// What was asked, in words a person reads ("status", "history", "fetch").
+    pub operation: String,
+    /// What is missing, or why the in-process read declined ("the index has more than 12000 entries").
+    pub requirement: String,
+}
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} isn't supported by the built-in Git engine yet ({}).", self.operation, self.requirement)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
+/// The `Unsupported` inside `error`, if that is what it is (and not a Git error, a cancellation or an I/O error).
+pub fn unsupported(error: &anyhow::Error) -> Option<&Unsupported> {
+    error.chain().find_map(|cause| cause.downcast_ref::<Unsupported>())
+}
+
+pub(crate) fn unsupported_error(operation: impl Into<String>, requirement: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Unsupported { operation: operation.into(), requirement: requirement.into() })
+}
+
+/// Why an in-process read declined (the reason `Unsupported` carries in native mode; the command route ignores it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Decline(String);
+
+impl Decline {
+    pub(crate) fn new(reason: impl Into<String>) -> Self {
+        Decline(reason.into())
+    }
+
+    pub(crate) fn reason(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Decline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// `None` and `Err` become a [`Decline`] with a reason.
+pub(crate) trait OrDecline<T> {
+    fn or_decline(self, reason: &str) -> Result<T, Decline>;
+}
+
+impl<T> OrDecline<T> for Option<T> {
+    fn or_decline(self, reason: &str) -> Result<T, Decline> {
+        self.ok_or_else(|| Decline::new(reason))
+    }
+}
+
+impl<T, E> OrDecline<T> for Result<T, E> {
+    fn or_decline(self, reason: &str) -> Result<T, Decline> {
+        self.map_err(|_| Decline::new(reason))
+    }
+}
+
+/// How many attempts to run a Git program the native instances remember each (the process-wide count is exact).
+const ATTEMPT_LIST_LIMIT: usize = 64;
+
+/// Every attempt to start a Git program by an instance without one (`Git::native`), across the process.
+static CLI_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn cli_attempts_total() -> usize {
+    CLI_ATTEMPTS.load(Ordering::Relaxed)
+}
+
+/// The operation a Git command line asks for: its first word after `-c key=value` pairs and flags, and for
+/// `diff-tree --stdin` (the History helper) both.
+pub(crate) fn operation_name(args: &[String]) -> String {
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "-c" || args[index] == "-C" {
+            index += 2;
+        } else if args[index].starts_with('-') {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(operation) = args.get(index) else { return args.join(" ") };
+    if operation == "diff-tree" && args.iter().any(|a| a == "--stdin") {
+        return "diff-tree --stdin".to_string();
+    }
+    operation.clone()
+}
+
 /// C#: `GitResult`.
 #[derive(Debug)]
 pub struct GitResult {
@@ -167,11 +263,15 @@ pub(crate) struct LocalClient {
 
 #[derive(Debug)]
 pub(crate) struct GitProcess {
-    pub executable: PathBuf,
+    /// The Git program, or None for the built-in engine: then nothing is ever started (`start` records the attempt and
+    /// returns `Unsupported`, before any file is looked at).
+    executable: Option<PathBuf>,
     /// Variables every command of this instance gets (C#: the `environment` constructor parameter).
     environment: Vec<(String, String)>,
     local: OnceLock<Option<LocalClient>>,
     started: AtomicUsize,
+    /// The commands a native instance was asked to run (bounded; the total is `CLI_ATTEMPTS`).
+    attempts: Mutex<Vec<String>>,
 }
 
 const MINGW_DIRECTORIES: [&str; 4] = ["ucrt64", "mingw64", "clangarm64", "mingw32"];
@@ -182,12 +282,37 @@ const PIPE_WAIT: Duration = Duration::from_secs(30);
 
 impl GitProcess {
     pub fn new(executable: PathBuf, environment: Vec<(String, String)>) -> Self {
-        GitProcess { executable, environment, local: OnceLock::new(), started: AtomicUsize::new(0) }
+        GitProcess::build(Some(executable), environment)
     }
 
-    /// C#: `FindLocalReadClient`.
+    /// The built-in engine's process runner: it starts nothing.
+    pub fn native(environment: Vec<(String, String)>) -> Self {
+        GitProcess::build(None, environment)
+    }
+
+    fn build(executable: Option<PathBuf>, environment: Vec<(String, String)>) -> Self {
+        GitProcess {
+            executable,
+            environment,
+            local: OnceLock::new(),
+            started: AtomicUsize::new(0),
+            attempts: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn executable(&self) -> Option<&Path> {
+        self.executable.as_deref()
+    }
+
+    /// The commands this native instance was asked to run, oldest first (at most 64).
+    pub fn attempts(&self) -> Vec<String> {
+        self.attempts.lock().unwrap().clone()
+    }
+
+    /// C#: `FindLocalReadClient`. None without a Git program, and without touching the file system.
     pub fn local_client(&self) -> Option<&LocalClient> {
-        self.local.get_or_init(|| find_local_client(&self.executable)).as_ref()
+        let executable = self.executable.as_ref()?;
+        self.local.get_or_init(|| find_local_client(executable)).as_ref()
     }
 
     /// The variables every command of this instance gets.
@@ -557,11 +682,27 @@ impl GitProcess {
 
     /// C#: `Start`.
     fn start(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<std::process::Child> {
+        // The one place every Git program of this library starts (run, stream, tracked runs, helpers): without a Git
+        // program it records the attempt and refuses, before anything on disk is looked at.
+        let Some(executable) = &self.executable else {
+            let operation = operation_name(args);
+            CLI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut attempts = self.attempts.lock().unwrap();
+                if attempts.len() < ATTEMPT_LIST_LIMIT {
+                    attempts.push(operation.clone());
+                }
+            }
+            return Err(unsupported_error(
+                operation,
+                "it needs a Git program, which the built-in Git engine does not run",
+            ));
+        };
         // Local commands (reads and writes, including hooks) start the real binary with the wrapper's environment
         // (Git for Windows' cmd\git.exe only prepares it), saving one process each. Network operations, credential
         // helpers and the version check keep the selected executable.
         let local = if uses_local_client(args, options.interactive) { self.local_client() } else { None };
-        let mut command = Command::new(local.map(|l| &l.executable).unwrap_or(&self.executable));
+        let mut command = Command::new(local.map(|l| &l.executable).unwrap_or(executable));
         command.current_dir(directory);
         command
             .stdin(if options.helper || options.input.is_some() { Stdio::piped() } else { Stdio::null() })

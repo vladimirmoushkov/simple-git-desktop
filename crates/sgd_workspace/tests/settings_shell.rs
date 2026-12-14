@@ -773,7 +773,7 @@ fn choosing_another_git_reopens_the_open_checkout_with_it(cx: &mut TestAppContex
     let chosen = git_executable().display().to_string();
     cx.update(|cx| rig.feature.host().use_git(Some(chosen.clone()), cx));
     assert!(pump(cx, |cx| rig.controller.read_with(cx, |c, _| c.generation() > generation && !c.is_opening())));
-    let used = rig.controller.read_with(cx, |c, _| c.session().unwrap().git.executable.display().to_string());
+    let used = rig.controller.read_with(cx, |c, _| c.session().unwrap().git.executable().expect("a command Git").display().to_string());
     assert_eq!(used, chosen);
     assert_eq!(rig.feature.host().saved_git.current().as_deref(), Some(chosen.as_str()));
 }

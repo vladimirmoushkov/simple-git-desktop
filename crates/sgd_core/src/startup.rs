@@ -52,17 +52,9 @@ pub fn start_read(path: PathBuf) -> StartupRead {
 }
 
 fn read(path: PathBuf) -> Result<StartupResult> {
-    let t = Instant::now();
-    let git = Git::find()?;
-    let find_ms = ms(t);
-    // The version (one process) is needed by the first in-process History read. It runs beside open and status and
-    // is not waited for: a History read that comes first waits for the same process, never starts a second one.
-    {
-        let git = git.clone();
-        std::thread::spawn(move || {
-            let _ = git.version();
-        });
-    }
+    // The built-in engine: nothing is looked for and no version is read (`find_ms` stays in the trace as 0).
+    let git = Git::native(Vec::new());
+    let find_ms = 0.0;
     let t = Instant::now();
     let location = git.open(&path)?;
     let open_ms = ms(t);

@@ -13,6 +13,7 @@ mod branch_details;
 mod cancel;
 mod cherry_pick;
 mod comparison;
+mod config_context;
 mod conflicts;
 mod credentials;
 mod helper;
@@ -26,6 +27,7 @@ pub mod locations;
 mod model;
 mod mutation;
 mod native;
+mod native_open;
 mod native_patch;
 mod network;
 pub mod operations;
@@ -55,6 +57,8 @@ mod unpushed;
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
+mod native_mode_tests;
+#[cfg(test)]
 mod route_selector_tests;
 /// Lets the unit tests share the integration tests' harness, which names this crate `sgd_core`.
 #[cfg(test)]
@@ -63,13 +67,13 @@ extern crate self as sgd_core;
 pub use branch_details::{BranchDetails, BranchTracking};
 pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
+pub(crate) use comparison::patch_arguments;
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
-pub use process::{GitError, GitResult, RunOptions, observer};
-pub use reads::status_arguments;
-pub(crate) use comparison::patch_arguments;
+pub use process::{GitError, GitResult, RunOptions, Unsupported, observer, unsupported};
 pub use progress::Progress;
+pub use reads::status_arguments;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
 pub use settings::looks_like_commit_id;
 pub use speed_up::{FILE_MONITOR_MINIMUM_VERSION, PathTest, SPEED_UP_WRITE, SpeedUpPlatform, parse_git_build};
@@ -86,10 +90,19 @@ use process::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// A located Git executable. C#: `GitRepository.FindGit()` + the `GitRepository` instance.
+/// What reads repositories in this app, for Settings and the diagnostics: "built-in (libgit2 1.9.7)".
+pub fn engine_description() -> String {
+    let (major, minor, revision) = git2::Version::get().libgit2_version();
+    format!("built-in (libgit2 {major}.{minor}.{revision})")
+}
+
+/// The Git of the app. In the app it is the built-in engine (`Git::native`: libgit2 and our own code, no Git program
+/// is looked for, located or started; what it cannot do yet is `Unsupported`). A command Git (`Git::find`,
+/// `with_executable`, `with_environment`) runs a Git program as the C# app did; the tests that compare against Git
+/// and the fixtures use it, and so do the reads that have not been ported yet in the lanes that own them.
+/// C#: `GitRepository.FindGit()` + the `GitRepository` instance.
 #[derive(Debug, Clone)]
 pub struct Git {
-    pub executable: Arc<PathBuf>,
     inner: Arc<Inner>,
 }
 
@@ -104,6 +117,8 @@ struct Inner {
     /// Write locks and the caches of the write side (`state.rs`).
     state: state::State,
     locations: OnceLock<locations::GitLocationResolver>,
+    /// Where the built-in engine reads configuration (native mode only; see `config_context`).
+    config: OnceLock<config_context::ConfigContext>,
 }
 
 /// "git version 2.46.2.windows.1" gives (2, 46, 2).
@@ -145,9 +160,18 @@ impl Git {
     /// command line does: a variable that changes what Git reads (`GIT_CONFIG_GLOBAL`, `HOME`, ...) is looked up here
     /// first, and the routes that cannot follow it are left to Git.
     pub fn with_environment(executable: PathBuf, variables: impl IntoIterator<Item = (String, String)>) -> Git {
-        let process = GitProcess::new(executable.clone(), variables.into_iter().collect());
+        Git::build(GitProcess::new(executable, variables.into_iter().collect()))
+    }
+
+    /// The built-in Git engine: no Git program is looked for or started, ever. `variables` are the instance's own
+    /// environment (`HOME`, `GIT_CONFIG_GLOBAL`, ... as `with_environment` takes them; the process's follow). A read
+    /// the engine cannot do yet fails with `Unsupported` and is recorded (`cli_attempts`).
+    pub fn native(variables: impl IntoIterator<Item = (String, String)>) -> Git {
+        Git::build(GitProcess::native(variables.into_iter().collect()))
+    }
+
+    fn build(process: GitProcess) -> Git {
         Git {
-            executable: Arc::new(executable),
             inner: Arc::new(Inner {
                 process,
                 options: RwLock::new(ReadOptions::default()),
@@ -157,8 +181,31 @@ impl Git {
                 routes_used: Default::default(),
                 state: Default::default(),
                 locations: OnceLock::new(),
+                config: OnceLock::new(),
             }),
         }
+    }
+
+    /// True for the built-in engine (`Git::native`).
+    pub fn is_native(&self) -> bool {
+        self.inner.process.executable().is_none()
+    }
+
+    /// The Git program of a command Git; None for the built-in engine.
+    pub fn executable(&self) -> Option<&Path> {
+        self.inner.process.executable()
+    }
+
+    /// The commands a built-in engine instance was asked to run (and could not), oldest first, at most 64: each the
+    /// operation name (`status`, `diff-tree --stdin`). Always empty for a command Git.
+    pub fn cli_attempts(&self) -> Vec<String> {
+        self.inner.process.attempts()
+    }
+
+    /// How many times any built-in engine instance of this process was asked to run a Git program. The app's tests
+    /// assert it stays 0.
+    pub fn cli_attempts_total() -> usize {
+        process::cli_attempts_total()
     }
 
     /// Forces a route per read (the defaults are the C# app's measured choices).
@@ -173,6 +220,11 @@ impl Git {
     /// The version of this Git (one `git --version` process, cached). The in-process History read needs it to
     /// format `%aI` like Git does.
     pub fn version(&self) -> Option<GitVersion> {
+        if self.is_native() {
+            // There is no Git program to ask. The reads that need the version (History's `%aI`) decline, and a decline
+            // is `Unsupported`.
+            return None;
+        }
         *self.inner.version.get_or_init(|| {
             let result = self.inner.process.run(&std::env::temp_dir(), &["version"], &RunOptions::default()).ok()?;
             parse_version(result.output.trim())
@@ -197,6 +249,9 @@ impl Git {
     /// commit file list does not wait for a process start (C#: `WarmUpAsync`). Blocking: call it on a background
     /// thread after opening. Optional, and safe to call repeatedly; a failure to start is not an error.
     pub fn warm_up(&self, location: &RepositoryLocation) {
+        if self.is_native() {
+            return; // The helper is a Git process; there is none to warm.
+        }
         let _ = self.inner.helpers.try_use(self, location, |_| Ok(()));
     }
 
@@ -225,7 +280,7 @@ impl Git {
 
     /// libgit2 handles this instance opened (tests; C#: `NativeHandlesOpened`).
     pub fn native_handles_opened(&self) -> usize {
-        self.native().opened.load(std::sync::atomic::Ordering::Relaxed)
+        self.engine().opened.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Git processes this instance started (tests; C#: `ProcessesStarted`).
@@ -249,9 +304,14 @@ impl Git {
     pub fn locations(&self) -> &locations::GitLocationResolver {
         self.inner.locations.get_or_init(|| {
             let environment = self.inner.process.environment().to_vec();
-            let process = GitProcess::new(self.executable.as_ref().clone(), environment.clone());
+            let Some(executable) = self.inner.process.executable().map(Path::to_path_buf) else {
+                // The built-in engine: the answer comes from the configuration context, with no process and no
+                // cache file.
+                return locations::GitLocationResolver::fixed(self.config_context().locations());
+            };
+            let process = GitProcess::new(executable.clone(), environment.clone());
             locations::GitLocationResolver::new(
-                self.executable.as_ref().clone(),
+                executable,
                 environment.into_iter().collect(),
                 move |directory, args| {
                     let result = process.run(directory, args, &RunOptions::default()).ok()?;
@@ -259,6 +319,11 @@ impl Git {
                 },
             )
         })
+    }
+
+    /// Where the built-in engine reads configuration (the instance's variables first, then the process's).
+    pub(crate) fn config_context(&self) -> &config_context::ConfigContext {
+        self.inner.config.get_or_init(|| config_context::ConfigContext::from_variables(&|key| self.variable(key)))
     }
 
     pub(crate) fn run(&self, directory: &Path, args: &[&str]) -> Result<GitResult> {
@@ -284,13 +349,7 @@ impl Git {
         self.inner.process.local_client().map(|c| c.executable.clone())
     }
 
-    pub(crate) fn native(&self) -> &native::Native {
+    pub(crate) fn engine(&self) -> &native::Native {
         &self.inner.native
     }
-
-
-
-
-
 }
-

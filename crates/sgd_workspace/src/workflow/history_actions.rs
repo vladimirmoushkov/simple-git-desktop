@@ -387,7 +387,7 @@ impl HistoryActions {
         let Some(session) = self.workspace.read(cx).session().cloned() else { return };
         let Some(item) = self.history.read(cx).selected_commits().first().cloned() else { return };
         let Some(shell) = self.shared.platform.borrow().shell.clone() else { return };
-        let (directory, git) = (session.checkout_path(), session.git.executable.display().to_string());
+        let (directory, git) = (session.checkout_path(), session.git.executable().map(|path| path.display().to_string()).unwrap_or_default());
         let arguments: Vec<String> =
             ["--no-pager", "show", "--no-ext-diff", "--stat", "--format=fuller", &item.commit.id, "--"]
                 .map(String::from)

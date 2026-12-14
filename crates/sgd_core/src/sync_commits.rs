@@ -50,7 +50,7 @@ impl Git {
 
     /// C#: `TryReadSyncTips`. None where libgit2 cannot answer (the caller asks Git).
     fn try_read_sync_tips(&self, location: &RepositoryLocation) -> Option<GitSyncTips> {
-        let lease = self.native().open(self, location.command_directory(), location)?;
+        let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();
         let head = match repo.head() {
             Ok(head) => head,

@@ -251,7 +251,7 @@ impl SettingsFeature {
         let git = host.git(cx);
         let git_path = session
             .as_ref()
-            .map(|session| session.git.executable.to_string_lossy().into_owned())
+            .and_then(|session| session.git.executable().map(|path| path.to_string_lossy().into_owned()))
             .or_else(|| host.git_path(cx));
         let chosen = host.settings.read(cx).current().git_path.as_deref().is_some_and(|path| !path.trim().is_empty());
         let (theme, is_dark) = {
@@ -270,7 +270,7 @@ impl SettingsFeature {
             let mut git_path = git_path;
             let mut git_version = None;
             if let Some(found) = git.await {
-                git_path.get_or_insert_with(|| found.executable.to_string_lossy().into_owned());
+                git_path.get_or_insert_with(|| found.executable().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default());
                 let job = cx.background_spawn(async move { found.read_version().ok() });
                 git_version = limited(cx, job).await.flatten();
             }

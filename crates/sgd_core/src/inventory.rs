@@ -71,7 +71,7 @@ impl Git {
         self.standard_attribute_files()?;
         // Opened on the common directory: a handle on a linked worktree lacks the repository configuration.
         let common = RepositoryLocation { git_directory: location.common_directory.clone(), ..location.clone() };
-        let lease = self.native().open(self, &location.common_directory, &common)?;
+        let lease = self.engine().open(self, &location.common_directory, &common)?;
         let repo = lease.repository();
         let config = repo.config().ok()?;
         if !same_path(repo.path(), &location.common_directory)

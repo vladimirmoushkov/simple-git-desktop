@@ -133,7 +133,7 @@ async fn a_changed_git_path_is_handed_to_the_shell(cx: &mut TestAppContext) {
     let host = TestHost::new(cx);
     no_tools(&host);
     let Ok(git) = sgd_core::Git::find() else { return };
-    let executable = git.executable.to_string_lossy().into_owned();
+    let executable = git.executable().expect("a command Git").to_string_lossy().into_owned();
     let (dialog, shown) = open_settings(&host, cx);
     cx.run_until_parked();
     dialog.update(cx, |dialog, cx| dialog.set_git_path(&executable, cx));

@@ -107,7 +107,7 @@ pub struct CoreGitDiscovery;
 
 impl GitDiscovery for CoreGitDiscovery {
     fn find_git(&self) -> Option<String> {
-        sgd_core::Git::find().ok().map(|git| git.executable.display().to_string())
+        sgd_core::Git::find().ok().map(|git| git.executable().map(|path| path.display().to_string()).unwrap_or_default())
     }
 
     fn candidates(&self) -> Vec<String> {

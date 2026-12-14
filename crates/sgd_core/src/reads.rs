@@ -39,6 +39,11 @@ impl Git {
     /// The checkout's own folder with a `.git` directory is answered in-process (no `rev-parse` process), under the
     /// same conditions as the C# `TryReopenWorkspace`; anything else asks Git.
     pub fn open(&self, path: &Path) -> Result<RepositoryLocation> {
+        if self.is_native() {
+            let location = crate::native_open::open(self, path)?;
+            self.used("open", true);
+            return Ok(location);
+        }
         if self.read_options().status != ReadRoute::Command
             && let Some(location) = native::try_open(self, path)
         {
@@ -83,13 +88,24 @@ impl Git {
     /// C#: `ReadWorkspaceStatusAsync` (porcelain v2 with branch headers; the libgit2 route when the index has at
     /// most 12,000 entries, with RouteSelector's rules). `Change` order is Git's.
     pub fn status(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        if self.is_native() {
+            return self.status_native(location);
+        }
         let started = std::time::Instant::now();
         let options = self.read_options();
         let key = location.git_directory.to_string_lossy().to_string();
         let native_allowed = location.worktree_path.is_some() && self.use_native_status(location, options);
         if native_allowed {
-            let status = native::try_read_status(self, location);
-            self.native().routes.record(
+            let status = match native::read_status(self, location) {
+                Ok(status) => Some(status),
+                Err(decline) => {
+                    if std::env::var_os("SGD_CORE_TRACE").is_some() {
+                        eprintln!("  [status] the in-process read declined: {decline}");
+                    }
+                    None
+                }
+            };
+            self.engine().routes.record(
                 &key,
                 true,
                 if status.is_some() { started.elapsed().as_secs_f64() * 1000.0 } else { f64::INFINITY },
@@ -103,9 +119,47 @@ impl Git {
         let status = self.status_command(location)?;
         self.used("status", false);
         if location.worktree_path.is_some() {
-            self.native().routes.record(&key, false, started.elapsed().as_secs_f64() * 1000.0);
+            self.engine().routes.record(&key, false, started.elapsed().as_secs_f64() * 1000.0);
         }
         Ok(status)
+    }
+
+    /// The status of the built-in engine: in-process, or `Unsupported` with the reason it declined. There is no
+    /// command route to fall back to, and no answer is guessed.
+    fn status_native(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        let options = self.read_options();
+        if options.status == ReadRoute::Command {
+            return Err(unsupported_error(
+                "status",
+                "the read was forced onto the command route, which needs a Git program",
+            ));
+        }
+        let Some(worktree) = &location.worktree_path else {
+            // A bare repository has no working folder: its status is the tip.
+            let head = self.resolve_tip(location)?;
+            self.used("status", true);
+            return Ok(RepositoryStatus { head, ..Default::default() });
+        };
+        let _ = worktree;
+        if let Some((_, count)) = native::read_index_header(&location.git_directory.join("index"))
+            && options.status == ReadRoute::Auto
+            && count > options.native_status_entry_limit
+        {
+            return Err(unsupported_error(
+                "status",
+                format!(
+                    "the index has {count} entries, more than the {} the built-in status reads",
+                    options.native_status_entry_limit
+                ),
+            ));
+        }
+        match native::read_status(self, location) {
+            Ok(status) => {
+                self.used("status", true);
+                Ok(status)
+            }
+            Err(decline) => Err(unsupported_error("status", decline.reason().to_string())),
+        }
     }
 
     /// C#: `UseNativeStatus`.
@@ -116,7 +170,7 @@ impl Git {
             ReadRoute::Auto | ReadRoute::Helper => {
                 native::read_index_header(&location.git_directory.join("index"))
                     .is_some_and(|(_, count)| count <= options.native_status_entry_limit)
-                    && self.native().routes.prefer_native(&location.git_directory.to_string_lossy())
+                    && self.engine().routes.prefer_native(&location.git_directory.to_string_lossy())
             }
         }
     }
@@ -149,9 +203,32 @@ impl Git {
 
     /// C#: `ResolveTipAsync`.
     pub fn resolve_tip(&self, location: &RepositoryLocation) -> Result<Option<String>> {
+        if self.is_native() {
+            return self.resolve_tip_native(location);
+        }
         let result = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
         result.ensure_success(&[1])?;
         Ok(if result.exit_code == 0 { Some(result.output.trim().to_string()) } else { None })
+    }
+
+    /// HEAD's commit read in-process: None for an unborn branch.
+    fn resolve_tip_native(&self, location: &RepositoryLocation) -> Result<Option<String>> {
+        let directory = native::object_directory(location);
+        let lease = self
+            .engine()
+            .open(self, &directory, location)
+            .ok_or_else(|| unsupported_error("resolve HEAD", "the repository cannot be opened in-process"))?;
+        let repository = lease.repository();
+        match repository.head() {
+            Ok(head) => match head.peel_to_commit() {
+                Ok(commit) => Ok(Some(commit.id().to_string())),
+                Err(error) => {
+                    Err(unsupported_error("resolve HEAD", format!("HEAD is not a commit ({})", error.message())))
+                }
+            },
+            Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(None),
+            Err(error) => Err(unsupported_error("resolve HEAD", format!("HEAD cannot be read ({})", error.message()))),
+        }
     }
 
     /// Worktrees for the worktree selector. C#: `ListWorktreesAsync` (`worktree list --porcelain`).
@@ -174,6 +251,10 @@ impl Git {
     /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity). None when
     /// neither is set. C#: `ReadConfiguredAuthorAsync`.
     pub fn identity(&self, location: &RepositoryLocation) -> Result<Option<Identity>> {
+        if self.is_native() {
+            let identity = self.configured_author(Some(location))?.identity;
+            return Ok(if identity.name.is_empty() && identity.email.is_empty() { None } else { Some(identity) });
+        }
         let result = self.run(
             location.command_directory(),
             &["config", "--includes", "--null", "--show-scope", "--get-regexp", "^user\\.(name|email)$"],

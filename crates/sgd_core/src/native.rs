@@ -707,13 +707,9 @@ fn linear_distance(repo: &Repository, from: Oid, to: Oid) -> Option<u32> {
     None
 }
 
-/// The workspace status read in-process, or None where Git could answer differently (C#: `TryReadWorkspaceStatus`).
-pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Option<RepositoryStatus> {
-    read_status(git, location).ok()
-}
-
-/// `try_read_status` with the reason when it declines: the command route ignores it, the built-in engine (which has
-/// no command route) reports it as `Unsupported`.
+/// The workspace status read in-process (C#: `TryReadWorkspaceStatus`), or the reason it declines where Git could
+/// answer differently: the command route ignores the reason, the built-in engine (which has no command route)
+/// reports it as `Unsupported`.
 pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
     let system_files = git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;

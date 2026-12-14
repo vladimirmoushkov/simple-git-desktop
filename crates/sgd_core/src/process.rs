@@ -686,6 +686,9 @@ impl GitProcess {
         // program it records the attempt and refuses, before anything on disk is looked at.
         let Some(executable) = &self.executable else {
             let operation = operation_name(args);
+            if std::env::var_os("SGD_CORE_TRACE").is_some() {
+                eprintln!("  [refused] {operation}: {args:?}");
+            }
             CLI_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             {
                 let mut attempts = self.attempts.lock().unwrap();

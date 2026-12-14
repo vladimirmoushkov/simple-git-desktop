@@ -1,0 +1,200 @@
+//! The comparison reads of `Git`: the patch of one file, its export and the text of a side for syntax colouring.
+//! Split out of `lib.rs` without a change of behaviour.
+
+use crate::cancel::Cancel;
+use crate::model::*;
+use crate::parse::*;
+use crate::process::*;
+use crate::{Git, native, native_patch, source_text};
+use anyhow::Result;
+use std::path::Path;
+
+impl Git {
+    /// The patch for one file, complete (no line limit). C#: `ReadPreviewDiffLinesAsync(location, request,
+    /// PatchReadOptions.Complete)`: a small text file's working or commit patch is made in-process when every guard
+    /// holds (`native_patch`), byte-identical to Git's output; otherwise `git diff`.
+    pub fn patch(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
+        let mut preview = None;
+        if self.read_options().patch != native::ReadRoute::Command
+            && request.old_path.is_none()
+            && !request.full_context
+            && !request.ignore_whitespace
+            && location.worktree_path.as_ref() == Some(&request.directory)
+        {
+            preview = match request.kind {
+                DiffKind::Worktree => native_patch::try_small_working_patch(self, location, request),
+                DiffKind::Commit if request.commit.as_ref().is_some_and(|c| c.len() == 40) => {
+                    native_patch::try_small_commit_patch(self, location, request)
+                }
+                _ => None,
+            };
+        }
+        self.used("patch", preview.is_some());
+        if let Some(text) = preview {
+            return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
+        }
+        let args = patch_arguments(request)?;
+        let options = RunOptions { literal_paths: true, ..Default::default() };
+        let result = self.run_with(&request.directory, &args, &options)?;
+        result.ensure_success(if request.kind == DiffKind::Untracked { &[1] } else { &[] })?;
+        // PatchReadOptions.Complete: lines up to 1 MiB of characters, carriage returns kept.
+        Ok(parse_patch(&split_patch_lines(&result.output, 1024 * 1024)))
+    }
+
+    /// Writes the full patch of `request` (Git's own output, no limits) to `destination` while Git runs. Untracked
+    /// files compare with `/dev/null`, where Git's exit code 1 means "different". Cancelling stops Git. C#:
+    /// `ExportDiffAsync`.
+    pub fn export_diff(
+        &self,
+        request: &DiffRequest,
+        destination: &mut dyn std::io::Write,
+        cancel: Option<&Cancel>,
+    ) -> Result<()> {
+        let args = patch_arguments(request)?;
+        self.process().copy_output(&request.directory, &args, destination, request.kind == DiffKind::Untracked, cancel)
+    }
+    /// Full text of one side for syntax colouring (None when binary or over the limits). C#: `ReadDiffSideAsync`.
+    pub fn side_text(
+        &self,
+        location: &RepositoryLocation,
+        request: &DiffRequest,
+        new_side: bool,
+    ) -> Result<Option<String>> {
+        const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
+        let old = !new_side;
+        let path =
+            if old { request.old_path.clone().unwrap_or_else(|| request.path.clone()) } else { request.path.clone() };
+        if !old && matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict) {
+            let file = full_path(request.directory.join(&path));
+            let directory = full_path(&request.directory);
+            if !file.starts_with(&directory) || file == directory {
+                return Ok(None);
+            }
+            return Ok(read_working_file(&file, SYNTAX_SOURCE_LIMIT));
+        }
+        let revision: Option<&str> = match request.kind {
+            DiffKind::Untracked => None,
+            DiffKind::Worktree => Some(""),
+            DiffKind::Index => Some(if old { "HEAD" } else { "" }),
+            DiffKind::Conflict => Some("HEAD"),
+            DiffKind::Commit => {
+                if old {
+                    request.parent.as_deref()
+                } else {
+                    request.commit.as_deref()
+                }
+            }
+        };
+        let Some(revision) = revision else { return Ok(None) };
+        if self.read_options().patch != native::ReadRoute::Command
+            && let Some(text) = native_patch::try_blob_side(self, location, request, revision, &path)
+        {
+            return Ok(text);
+        }
+        let spec = format!("{revision}:{path}");
+        let size = self.run(&request.directory, &["cat-file", "-s", &spec])?;
+        let Ok(bytes) = size.output.trim().parse::<u64>() else { return Ok(None) };
+        if size.exit_code != 0 || bytes > SYNTAX_SOURCE_LIMIT {
+            return Ok(None);
+        }
+        let (exit_code, body, _) = self.inner.process.run_bytes(
+            &request.directory,
+            &["cat-file".to_string(), "blob".to_string(), spec],
+            &RunOptions { output_limit: Some(SYNTAX_SOURCE_LIMIT as usize + 1), ..Default::default() },
+        )?;
+        Ok(if exit_code == 0 { source_text::syntax_source(&body) } else { None })
+    }
+}
+
+/// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, decoded like a `StreamReader` (byte order
+/// marks honoured, see `source_text`), no NUL.
+fn read_working_file(path: &Path, limit: u64) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    source_text::syntax_source(&bytes)
+}
+
+/// C#: `PatchArguments`.
+pub(crate) fn patch_arguments(request: &DiffRequest) -> Result<Vec<String>> {
+    let mut flags: Vec<String> = [
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--diff-algorithm=myers",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+        "--submodule=short",
+        "-M",
+        "-l500",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    flags.push(if request.full_context { "--unified=1000000".into() } else { "--unified=3".into() });
+    if request.ignore_whitespace {
+        flags.push("--ignore-all-space".into());
+    }
+    let paths: Vec<String> = match &request.old_path {
+        Some(old) if *old != request.path => vec![old.clone(), request.path.clone()],
+        _ => vec![request.path.clone()],
+    };
+    let mut args: Vec<String> = Vec::new();
+    match request.kind {
+        DiffKind::Untracked => {
+            args.extend(["diff".to_string(), "--no-index".to_string()]);
+            args.extend(flags);
+            args.extend(["--".to_string(), "/dev/null".to_string(), request.path.clone()]);
+        }
+        DiffKind::Commit => {
+            let commit = request.commit.as_deref().unwrap_or("");
+            ensure_object_id(commit)?;
+            match &request.parent {
+                None => {
+                    args.extend(["diff-tree", "--root", "--no-commit-id", "-r", "-p"].map(String::from));
+                    args.extend(flags);
+                    args.push(commit.to_string());
+                }
+                Some(parent) => {
+                    ensure_object_id(parent)?;
+                    args.push("diff".into());
+                    args.extend(flags);
+                    args.push(parent.clone());
+                    args.push(commit.to_string());
+                }
+            }
+            args.push("--".into());
+            args.extend(paths);
+        }
+        DiffKind::Index => {
+            args.extend(["diff".to_string(), "--cached".to_string()]);
+            args.extend(flags);
+            args.push("--".into());
+            args.extend(paths);
+        }
+        DiffKind::Conflict => {
+            // Unmerged: plain "git diff" prints a combined diff; against HEAD the conflict markers are added lines.
+            args.push("diff".into());
+            args.extend(flags);
+            args.push("HEAD".into());
+            args.push("--".into());
+            args.extend(paths);
+        }
+        DiffKind::Worktree => {
+            args.push("diff".into());
+            args.extend(flags);
+            args.push("--".into());
+            args.extend(paths);
+        }
+    }
+    Ok(args)
+}

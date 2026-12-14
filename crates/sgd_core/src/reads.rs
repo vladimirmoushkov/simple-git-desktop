@@ -1,0 +1,195 @@
+//! The checkout and repository reads of `Git`: open, status, tip, worktrees, branches and the configured identity.
+//! Split out of `lib.rs` without a change of behaviour; the C# files are named on each method.
+
+use crate::Git;
+use crate::model::*;
+use crate::native::{self, ReadOptions, ReadRoute};
+use crate::parse::*;
+use crate::process::*;
+use anyhow::Result;
+use std::path::Path;
+
+/// The arguments of the checkout status, in one place: `status_command` reads with them, and the speed-up's warm-up
+/// runs exactly the same command so the untracked cache it stores is the one these reads use. C#: `StatusArguments`.
+///
+/// `--ignore-submodules=dirty`: a submodule whose recorded commit moved is still a change, but Git does not run a
+/// status inside each submodule (seconds per large submodule); `has_changes_inside` reads that afterwards.
+/// `status.showUntrackedFiles=all` (for this command only): Git uses the untracked cache for `--untracked-files=all`
+/// only when the configured mode is "all" too (dir.c, validate_untracked_cache). It is not set on the recursive read:
+/// Git passes `-c` options on to the status it runs inside each submodule.
+pub fn status_arguments(submodule_content: bool) -> &'static [&'static str] {
+    if submodule_content {
+        &["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
+    } else {
+        &[
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=dirty",
+            "-z",
+        ]
+    }
+}
+
+impl Git {
+    /// C#: `GitRepository.OpenAsync` (rev-parse) gives the checkout's location.
+    /// The checkout's own folder with a `.git` directory is answered in-process (no `rev-parse` process), under the
+    /// same conditions as the C# `TryReopenWorkspace`; anything else asks Git.
+    pub fn open(&self, path: &Path) -> Result<RepositoryLocation> {
+        if self.read_options().status != ReadRoute::Command
+            && let Some(location) = native::try_open(self, path)
+        {
+            self.used("open", true);
+            return Ok(location);
+        }
+        self.used("open", false);
+        let path = full_path(path);
+        let info = self.run(
+            &path,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "--is-bare-repository",
+                "--is-inside-work-tree",
+                "--show-toplevel",
+            ],
+        )?;
+        let values = lines(&info.output);
+        if info.exit_code == 128 && values.len() == 4 && values[2] == "true" && values[3] == "false" {
+            return Ok(RepositoryLocation {
+                common_directory: path_of(values[0]),
+                git_directory: path_of(values[1]),
+                worktree_path: None,
+                is_bare: true,
+            });
+        }
+        info.ensure_success(&[])?;
+        if values.len() == 5 && values[2] == "false" && values[3] == "true" {
+            return Ok(RepositoryLocation {
+                common_directory: path_of(values[0]),
+                git_directory: path_of(values[1]),
+                worktree_path: Some(path_of(values[4])),
+                is_bare: false,
+            });
+        }
+        Err(git_error("Open a checkout directory or a bare repository.", -1))
+    }
+
+    /// C#: `ReadWorkspaceStatusAsync` (porcelain v2 with branch headers; the libgit2 route when the index has at
+    /// most 12,000 entries, with RouteSelector's rules). `Change` order is Git's.
+    pub fn status(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        let started = std::time::Instant::now();
+        let options = self.read_options();
+        let key = location.git_directory.to_string_lossy().to_string();
+        let native_allowed = location.worktree_path.is_some() && self.use_native_status(location, options);
+        if native_allowed {
+            let status = native::try_read_status(self, location);
+            self.native().routes.record(
+                &key,
+                true,
+                if status.is_some() { started.elapsed().as_secs_f64() * 1000.0 } else { f64::INFINITY },
+            );
+            if let Some(status) = status {
+                self.used("status", true);
+                return Ok(status);
+            }
+        }
+        let started = std::time::Instant::now();
+        let status = self.status_command(location)?;
+        self.used("status", false);
+        if location.worktree_path.is_some() {
+            self.native().routes.record(&key, false, started.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(status)
+    }
+
+    /// C#: `UseNativeStatus`.
+    fn use_native_status(&self, location: &RepositoryLocation, options: ReadOptions) -> bool {
+        match options.status {
+            ReadRoute::Native => true,
+            ReadRoute::Command => false,
+            ReadRoute::Auto | ReadRoute::Helper => {
+                native::read_index_header(&location.git_directory.join("index"))
+                    .is_some_and(|(_, count)| count <= options.native_status_entry_limit)
+                    && self.native().routes.prefer_native(&location.git_directory.to_string_lossy())
+            }
+        }
+    }
+
+    /// The workspace status on the command route: `git status` without the submodules' content
+    /// (`RepositoryStatus::submodule_content` false) unless a configuration sets a submodule ignore rule, where Git's
+    /// own answer is read in full (see `can_leave_submodule_content`). C#: the command route of
+    /// `ReadWorkspaceStatusAsync`.
+    pub fn status_command(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        self.read_status_command(location, !self.can_leave_submodule_content(location))
+    }
+
+    /// `git status` as Git reports it, looking inside every submodule (`RepositoryStatus::submodule_content` true).
+    /// C#: `GetStatusAsync(repository, token)`.
+    pub fn status_recursive(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        self.read_status_command(location, true)
+    }
+
+    /// C#: `GetStatusAsync(repository, submoduleContent, token)`.
+    fn read_status_command(&self, location: &RepositoryLocation, submodule_content: bool) -> Result<RepositoryStatus> {
+        let Some(worktree) = &location.worktree_path else {
+            let tip = self.resolve_tip(location)?;
+            return Ok(RepositoryStatus { head: tip, ..Default::default() });
+        };
+        let result = self.run(worktree, status_arguments(submodule_content))?;
+        result.ensure_success(&[])?;
+        let status = parse_status(&result.output, operation(&location.git_directory))?;
+        Ok(RepositoryStatus { submodule_content, ..status })
+    }
+
+    /// C#: `ResolveTipAsync`.
+    pub fn resolve_tip(&self, location: &RepositoryLocation) -> Result<Option<String>> {
+        let result = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+        result.ensure_success(&[1])?;
+        Ok(if result.exit_code == 0 { Some(result.output.trim().to_string()) } else { None })
+    }
+
+    /// Worktrees for the worktree selector. C#: `ListWorktreesAsync` (`worktree list --porcelain`).
+    pub fn worktrees(&self, location: &RepositoryLocation) -> Result<Vec<Worktree>> {
+        let result = self.run(location.command_directory(), &["worktree", "list", "--porcelain", "-z"])?;
+        result.ensure_success(&[])?;
+        Ok(parse_worktrees(&result.output))
+    }
+
+    /// Local branches for the branch selector, with the worktree that has each checked out.
+    /// C#: `ListBranchesAsync` / `BranchReference`.
+    pub fn branches(&self, location: &RepositoryLocation) -> Result<Vec<BranchReference>> {
+        let result = self.run(
+            location.command_directory(),
+            &["for-each-ref", "--sort=refname", "--format=%(refname)%00%(worktreepath)", "refs/heads/"],
+        )?;
+        result.ensure_success(&[])?;
+        Ok(parse_branches(&result.output))
+    }
+    /// `user.name` / `user.email` as Git resolves them for this checkout (the composer's identity). None when
+    /// neither is set. C#: `ReadConfiguredAuthorAsync`.
+    pub fn identity(&self, location: &RepositoryLocation) -> Result<Option<Identity>> {
+        let result = self.run(
+            location.command_directory(),
+            &["config", "--includes", "--null", "--show-scope", "--get-regexp", "^user\\.(name|email)$"],
+        )?;
+        result.ensure_success(&[1])?;
+        let (mut name, mut email) = (String::new(), String::new());
+        let fields: Vec<&str> = result.output.split('\0').collect();
+        let mut index = 0;
+        while index + 1 < fields.len() && !fields[index].is_empty() {
+            match fields[index + 1].split_once('\n') {
+                Some(("user.name", value)) => name = value.to_string(),
+                Some(("user.email", value)) => email = value.to_string(),
+                _ => {}
+            }
+            index += 2;
+        }
+        Ok(if name.is_empty() && email.is_empty() { None } else { Some(Identity { name, email }) })
+    }
+}

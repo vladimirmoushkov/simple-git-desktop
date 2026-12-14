@@ -7,8 +7,11 @@
 // Coordinates are window client pixels (the PNG's pixels). Steps: wait <ms>, shot <png>, click <x> <y>,
 // rclick <x> <y>, drag <x1> <y1> <x2> <y2>, move <x> <y>, key <name> (F5, Enter, Escape, Down, Up, Tab, Home, End, PageDown, PageUp, Space,
 // A-Z, 0-9, comma, period, backspace, delete; ctrl+/shift+/alt+ prefixes), type <text>, wheel <x> <y> <notches>,
-// uia <txt> (the window's UI Automation tree as a screen reader on the same desktop reads it: see Uia below).
-// Exit code 0 = all shots and dumps written.
+// uia <txt> (the window's UI Automation tree as a screen reader on the same desktop reads it: see Uia below),
+// caption min|max|restore|close|system-close. Example (no captures):
+//   --steps "caption min; caption restore; caption max; caption restore; caption close"
+// Close must be last. Use "caption system-close" separately to exercise the system menu's Close command.
+// Exit code 0 = all steps succeeded, including a natural exit with code 0 for a close step.
 #:property AllowUnsafeBlocks=true
 using System.ComponentModel;
 using System.Diagnostics;
@@ -81,13 +84,33 @@ try
     if (hwnd == 0) { Console.Error.WriteLine("no window after 20 s"); return 1; }
     Console.WriteLine($"window after {started.ElapsedMilliseconds} ms");
 
-    foreach (var raw in steps.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+    var commands = steps.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    for (var index = 0; index < commands.Length; index++)
     {
+        var raw = commands[index];
         var parts = raw.Split(' ', 2); var verb = parts[0]; var rest = parts.Length > 1 ? parts[1] : "";
         int[] Ints() => rest.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
         switch (verb)
         {
             case "wait": Thread.Sleep(int.Parse(rest)); break;
+            case "caption":
+                {
+                    var action = rest.Trim().ToLowerInvariant();
+                    var closing = action is "close" or "system-close";
+                    if (closing && index + 1 != commands.Length)
+                    {
+                        Console.Error.WriteLine("a close step must be last");
+                        return 2;
+                    }
+                    if (Caption(hwnd, pi, action) is { } captionError)
+                    {
+                        Console.Error.WriteLine($"FAIL  {raw}: {captionError}");
+                        return 1;
+                    }
+                    Console.WriteLine($"PASS  {raw}" + (closing ? ": process exited with code 0" : ""));
+                    if (closing) return failures == 0 ? 0 : 1;
+                    break;
+                }
             case "move": { var p = Ints(); N.PostMessageW(hwnd, 0x0200, 0, P(p[0], p[1])); break; }
             case "click":
             case "rclick":
@@ -148,6 +171,85 @@ finally
 return failures == 0 ? 0 : 1;
 
 static nint P(int x, int y) => (nint)((y << 16) | (x & 0xFFFF));
+
+// GPUI stores the hovered hitbox in the last rendered frame. Give it a chance to draw after the
+// pointer moves, then require the native hit test to find the requested button before pressing it.
+static string? Caption(nint hwnd, N.PROCESS_INFORMATION pi, string action)
+{
+    const uint MouseMove = 0x0200, HitTest = 0x0084, NcDown = 0x00A1, NcUp = 0x00A2, SysCommand = 0x0112;
+    const int HtMin = 8, HtMax = 9, HtClose = 20, ScRestore = 0xF120, ScClose = 0xF060;
+    bool OwnWindow() => N.WaitForSingleObject(pi.hProcess, 0) == 258 /* WAIT_TIMEOUT */
+        && N.GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid == pi.dwProcessId;
+    bool Post(uint message, nint w, nint l) => OwnWindow() && N.PostMessageW(hwnd, message, w, l);
+    if (!OwnWindow()) return "the launched window is gone";
+    var minimized = N.IsIconic(hwnd);
+    if (action == "system-close" || (action == "restore" && minimized))
+    {
+        // A minimized window has no visible client caption to click.
+        if (!Post(SysCommand, action == "restore" ? ScRestore : ScClose, 0))
+            return "could not post the system command";
+    }
+    else
+    {
+        if (minimized) return "restore the minimized window first";
+        if (action == "max" && N.IsZoomed(hwnd)) return "already maximized";
+        if (action == "restore" && !N.IsZoomed(hwnd)) return "already restored";
+        // Each button is 46 by 44 logical pixels, counted from the right edge of the client area.
+        var (expected, offset) = action switch
+        {
+            "close" => (HtClose, 23),
+            "max" or "restore" => (HtMax, 69),
+            "min" => (HtMin, 115),
+            _ => (0, 0),
+        };
+        if (expected == 0) return $"unknown caption action '{action}'";
+        var timer = Stopwatch.StartNew();
+        nint hit = 0, screen = 0;
+        while (true)
+        {
+            if (!OwnWindow() || !N.GetClientRect(hwnd, out var rect)) return "no client area";
+            var dpi = N.GetDpiForWindow(hwnd);
+            if (dpi == 0) return "could not determine the window DPI";
+            var x = rect.Right - (int)Math.Round(offset * dpi / 96.0);
+            var y = (int)Math.Round(22 * dpi / 96.0);
+            var point = new N.POINT { X = x, Y = y };
+            if (!N.ClientToScreen(hwnd, ref point) || !Post(MouseMove, 0, P(x, y))) return "could not hover";
+            screen = P(point.X, point.Y);
+            Thread.Sleep(50);
+            if (OwnWindow() && N.SendMessageTimeoutW(hwnd, HitTest, 0, screen, 2 /* SMTO_ABORTIFHUNG */, 500, out hit) != 0
+                && hit == expected)
+            {
+                Console.WriteLine($"caption {action}: hit {hit} at ({x}, {y}), DPI {dpi}");
+                break;
+            }
+            if (timer.ElapsedMilliseconds >= 10000) return $"WM_NCHITTEST returned {hit}, expected {expected}";
+        }
+        if (!Post(NcDown, hit, screen) || !Post(NcUp, hit, screen)) return "could not post the non-client click";
+    }
+
+    if (action is "close" or "system-close")
+    {
+        // Wait before the job is terminated in finally. A disappeared HWND or cleanup of a hung
+        // child must never count as a successful Close.
+        if (N.WaitForSingleObject(pi.hProcess, 15000) != 0) return "the process did not exit within 15 s";
+        if (!N.GetExitCodeProcess(pi.hProcess, out var code)) return "could not read the process exit code";
+        return code == 0 ? null : $"the process exited with code {code}";
+    }
+    var wait = Stopwatch.StartNew();
+    while (wait.ElapsedMilliseconds < 10000 && OwnWindow())
+    {
+        var reached = action switch
+        {
+            "min" => N.IsIconic(hwnd),
+            "max" => !N.IsIconic(hwnd) && N.IsZoomed(hwnd),
+            // Restoring from the taskbar returns to the previous state, which may have been maximized.
+            _ => !N.IsIconic(hwnd) && (minimized || !N.IsZoomed(hwnd)),
+        };
+        if (reached) return null;
+        Thread.Sleep(30);
+    }
+    return "window did not reach the requested state within 10 s";
+}
 
 static void Key(nint hwnd, string spec)
 {
@@ -442,6 +544,10 @@ static class N
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(nint h);
     [DllImport("user32.dll")] public static extern nint GetWindow(nint h, uint cmd);
     [DllImport("user32.dll")] public static extern bool PostMessageW(nint h, uint m, nint w, nint l);
+    [DllImport("user32.dll")] public static extern nint SendMessageTimeoutW(nint h, uint m, nint w, nint l, uint flags, uint ms, out nint result);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(nint hwnd);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(nint h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool GetClientRect(nint h, out RECT r);
     [DllImport("user32.dll")] public static extern nint GetDC(nint h);
@@ -461,6 +567,7 @@ static class N
     [DllImport("kernel32.dll")] public static extern bool TerminateJobObject(nint j, uint c);
     [DllImport("kernel32.dll")] public static extern uint ResumeThread(nint t);
     [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(nint h, uint ms);
+    [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(nint process, out uint exitCode);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(nint h);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SetThreadDesktop(nint d);
     [DllImport("ole32.dll")] public static extern int CoInitializeEx(nint r, uint c);

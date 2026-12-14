@@ -1183,3 +1183,32 @@ fn window_moves_start_on_the_two_rows_and_chips_but_never_on_actions(cx: &mut Te
     assert!(title.read_with(&view.cx, |title, _| title.flyout.is_some()));
     assert!(!pending(&view));
 }
+
+/// Windows records the native button only when GPUI propagates the press. The release must
+/// reach Windows too, so minimize, maximize/restore and close can each complete exactly once.
+#[cfg(windows)]
+#[sgd_selfcheck_macros::view_test]
+fn windows_caption_buttons_pass_both_halves_of_the_click_to_windows(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    let header = Header::new("caption_hit");
+    let mut view = header.open(cx, &header.main);
+    for id in ["caption:close", "caption:minimize", "caption:maximize"] {
+        let position = view.bounds(id).expect("caption button").center();
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::none();
+        view.cx.simulate_mouse_move(position, None, modifiers);
+        let press = PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        let release = PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 });
+        for event in [press, release] {
+            let passed = view.cx.update(|window, cx| window.dispatch_event(event, cx).propagate);
+            assert!(passed, "{id} swallowed a native Windows click");
+        }
+    }
+}

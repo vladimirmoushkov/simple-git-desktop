@@ -52,6 +52,65 @@ pub(crate) fn header(path: &str, kind: Kind, old_abbreviation: &str, new_abbrevi
     text
 }
 
+/// What follows the extended header lines of a file pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // not yet used outside `native_patch`
+pub(crate) enum Body {
+    /// `--- a/..` and `+++ b/..` lines; the hunks follow (added by `rebuild`).
+    Hunks,
+    /// `Binary files a/.. and b/.. differ`.
+    Binary,
+    /// Nothing: an empty file added or deleted, or a mode-only change.
+    Nothing,
+}
+
+/// The extended header of one file pair with any regular-file or symbolic-link modes (diff.c `fill_metainfo`,
+/// `builtin_diff`): `new file mode` / `deleted file mode` / `old mode` + `new mode`, an `index` line when the objects
+/// differ (with the mode only when it did not change), then the file lines. `old_mode` or `new_mode` None: that side
+/// does not exist. The abbreviations are those of `abbreviate` (the absent side's is the zero id's).
+#[allow(dead_code)] // not yet constructed outside `native_patch`
+pub(crate) struct PairHeader<'a> {
+    pub path: &'a str,
+    pub old_mode: Option<u32>,
+    pub new_mode: Option<u32>,
+    pub old_abbreviation: &'a str,
+    pub new_abbreviation: &'a str,
+    pub same_object: bool,
+    pub body: Body,
+}
+
+#[allow(dead_code)] // not yet called: used by the native patch inputs in `native_patch`
+pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
+    let path = pair.path;
+    let tab = if path.contains(' ') { "\t" } else { "" };
+    let mut text = format!("diff --git a/{path} b/{path}\n");
+    match (pair.old_mode, pair.new_mode) {
+        (None, Some(mode)) => text.push_str(&format!("new file mode {mode:06o}\n")),
+        (Some(mode), None) => text.push_str(&format!("deleted file mode {mode:06o}\n")),
+        (Some(old), Some(new)) if old != new => text.push_str(&format!("old mode {old:06o}\nnew mode {new:06o}\n")),
+        _ => {}
+    }
+    if !pair.same_object {
+        let mode = match (pair.old_mode, pair.new_mode) {
+            (Some(old), Some(new)) if old == new => format!(" {old:06o}"),
+            _ => String::new(),
+        };
+        text.push_str(&format!("index {}..{}{mode}\n", pair.old_abbreviation, pair.new_abbreviation));
+    }
+    let from = if pair.old_mode.is_some() { format!("a/{path}") } else { "/dev/null".to_string() };
+    let to = if pair.new_mode.is_some() { format!("b/{path}") } else { "/dev/null".to_string() };
+    match pair.body {
+        Body::Hunks => {
+            let from_tab = if pair.old_mode.is_some() { tab } else { "" };
+            let to_tab = if pair.new_mode.is_some() { tab } else { "" };
+            text.push_str(&format!("--- {from}{from_tab}\n+++ {to}{to_tab}\n"));
+        }
+        Body::Binary => text.push_str(&format!("Binary files {from} and {to} differ\n")),
+        Body::Nothing => {}
+    }
+    text
+}
+
 struct Hunk<'a> {
     range: &'a str,
     old_start: i64,

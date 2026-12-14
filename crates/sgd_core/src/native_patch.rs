@@ -5,6 +5,7 @@
 
 use crate::Git;
 use crate::index::IndexFile;
+use crate::index::index_stamp;
 use crate::model::*;
 use crate::native::*;
 use crate::patchformat as format;
@@ -314,6 +315,297 @@ pub(crate) fn try_small_commit_patch(
     let old_content = old.map(|(_, content)| content).unwrap_or_default();
     format::rebuild(content.as_str()?, &format::header(&request.path, kind, &old_name, &new_name), &old_content)
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Staged and untracked comparisons (no-Git migration, spec section 6 steps 2-4). Not wired into `Git::patch`: lane B
+// proves them against `git diff` first (`native_patch_parity_tests.rs`). Every guard that fails answers None, and a
+// text the guards cannot vouch for is never returned (an empty answer would be a wrong diff, not "not handled").
+
+/// Git's own test (xdiff-interface.c `buffer_is_binary`): a NUL byte in the first 8000 bytes.
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn git_treats_as_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
+}
+
+/// The Git mode of a side that the header printing below reproduces (regular file, executable file, symbolic link).
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn mode_bits(mode: FileMode) -> Option<u32> {
+    match mode {
+        FileMode::Blob => Some(0o100644),
+        FileMode::BlobExecutable => Some(0o100755),
+        FileMode::Link => Some(0o120000),
+        _ => None,
+    }
+}
+
+/// `request.path` joined to the checkout must come back as the same relative path (no `..`, no alias).
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn request_file(request: &DiffRequest) -> Option<PathBuf> {
+    let directory = full_path(&request.directory);
+    let path = full_path(directory.join(&request.path));
+    let relative = path.strip_prefix(&directory).ok()?.to_string_lossy().replace('\\', "/");
+    (relative == request.path).then_some(path)
+}
+
+/// True when the index holds a conflict (a stage above 0) for `path`.
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn has_unmerged_entry(index: &IndexFile, path: &str) -> bool {
+    let start = index.entries.partition_point(|entry| entry.path.as_bytes() < path.as_bytes());
+    index.entries[start..].iter().take_while(|entry| entry.path == path).any(|entry| entry.stage != 0)
+}
+
+/// The options of `diff_options`, plus the request's display options (`--unified=1000000`, `--ignore-all-space`).
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn request_diff_options(request: &DiffRequest, config: &git2::Config) -> DiffOptions {
+    let mut options = diff_options(&request.path, config);
+    if request.full_context {
+        options.context_lines(1_000_000);
+    }
+    if request.ignore_whitespace {
+        options.ignore_whitespace(true);
+    }
+    options
+}
+
+/// The abbreviations of the two objects of a pair (the absent side's is the zero id's, as in `try_small_commit_patch`).
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn pair_abbreviations(
+    location: &RepositoryLocation,
+    abbreviation: &(usize, std::sync::Arc<Vec<PathBuf>>),
+    old: Option<Oid>,
+    new: Option<Oid>,
+) -> Option<(String, String)> {
+    let zeros = "0".repeat(40);
+    let name = |id: Option<Oid>| {
+        let id = id.map(|id| id.to_string()).unwrap_or_else(|| zeros.clone());
+        format::abbreviate(&location.common_directory, &abbreviation.1, &id, abbreviation.0)
+    };
+    Some((name(old)?, name(new)?))
+}
+
+/// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
+/// or binary by Git's test, or too odd to vouch for (None).
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn classify_sides(old: &[u8], new: &[u8], limit: u64) -> Option<bool> {
+    if old.len() as u64 > limit || new.len() as u64 > limit {
+        return None;
+    }
+    if git_treats_as_binary(old) || git_treats_as_binary(new) {
+        return Some(true);
+    }
+    for side in [old, new] {
+        if !side.is_empty() && !is_plain_text(side, limit) {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+/// The engine of this process (one place for the accessor that lane A renames).
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+fn engine(git: &Git) -> &Native {
+    git.native()
+}
+
+/// `git diff --cached -- <path>`: the HEAD tree (an empty tree when HEAD is unborn) against the index, for one file,
+/// in-process through `diff_tree_to_index`. Added, deleted and modified regular files, executable files and mode-only
+/// changes, symbolic links, binary files, empty files, `full_context` and `ignore_whitespace`.
+/// None for: a rename pair (`old_path`), a type change, a submodule, a conflict, an intent-to-add entry, a path Git
+/// quotes, a file over the byte limit, a configuration or attribute the in-process diff does not reproduce, a split
+/// or sparse index.
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+pub(crate) fn try_staged_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
+    if request.kind != DiffKind::Index || request.old_path.as_ref().is_some_and(|old| *old != request.path) {
+        return None;
+    }
+    let worktree = location.worktree_path.as_ref()?;
+    if full_path(&request.directory) != full_path(worktree) {
+        return None;
+    }
+    let system_files = git.standard_attribute_files()?;
+    let limit = git.read_options().native_patch_byte_limit;
+    let file = request_file(request)?;
+    let index_path = location.git_directory.join("index");
+    let index_before = index_stamp(&index_path);
+    let index = engine(git).indexes.read(&index_path)?;
+    if index.has_extension("link") || index.has_extension("sdir") || has_unmerged_entry(&index, &request.path) {
+        return None;
+    }
+    if index.find(&request.path).is_some_and(|entry| entry.intent_to_add) {
+        return None;
+    }
+    let lease = engine(git).open(git, worktree, location)?;
+    let repo = lease.repository();
+    let config = repo.config().ok()?;
+    if !repo.workdir().is_some_and(|w| same_path(w, worktree))
+        || !same_path(repo.path(), &location.git_directory)
+        || !diff_config_is_plain(&config)
+        || format::needs_quoting(&request.path)
+    {
+        return None;
+    }
+    let abbreviation = engine(git).abbreviations.cached(&location.common_directory)?;
+    if !has_simple_attributes(&index, repo, location, &file, &system_files) {
+        return None;
+    }
+    let head = match repo.head() {
+        Ok(head) => Some(head.peel_to_commit().ok()?.tree().ok()?),
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(_) => return None,
+    };
+    let mut current = repo.index().ok()?;
+    current.read(true).ok()?;
+    let mut options = request_diff_options(request, &config);
+    let diff = repo.diff_tree_to_index(head.as_ref(), Some(&current), Some(&mut options)).ok()?;
+    if diff.deltas().len() != 1 {
+        return None;
+    }
+    let delta = diff.get_delta(0)?;
+    let (old_mode, new_mode) = match delta.status() {
+        Delta::Added => (None, mode_bits(delta.new_file().mode())),
+        Delta::Deleted => (mode_bits(delta.old_file().mode()), None),
+        Delta::Modified => (mode_bits(delta.old_file().mode()), mode_bits(delta.new_file().mode())),
+        _ => return None,
+    };
+    // A link and a file are different kinds (Git prints a deletion and an addition): not this function's case.
+    if let (Some(old), Some(new)) = (old_mode, new_mode)
+        && (old == 0o120000) != (new == 0o120000)
+    {
+        return None;
+    }
+    let (old_id, new_id) = (old_mode.map(|_| delta.old_file().id()), new_mode.map(|_| delta.new_file().id()));
+    if old_mode.is_none() && new_mode.is_none() || [old_id, new_id].iter().flatten().any(|id| id.is_zero()) {
+        return None;
+    }
+    let read = |id: Option<Oid>| -> Option<Vec<u8>> {
+        match id {
+            None => Some(Vec::new()),
+            Some(id) => {
+                let blob = repo.find_blob(id).ok()?;
+                (blob.size() as u64 <= limit).then(|| blob.content().to_vec())
+            }
+        }
+    };
+    let (old_bytes, new_bytes) = (read(old_id)?, read(new_id)?);
+    let binary = classify_sides(&old_bytes, &new_bytes, limit)?;
+    let same_object = old_id.is_some() && old_id == new_id;
+    let (old_name, new_name) = pair_abbreviations(location, &abbreviation, old_id, new_id)?;
+    let both_empty = old_bytes.is_empty() && new_bytes.is_empty();
+    let pair = |body| format::PairHeader {
+        path: &request.path,
+        old_mode,
+        new_mode,
+        old_abbreviation: &old_name,
+        new_abbreviation: &new_name,
+        same_object,
+        body,
+    };
+    let text = if same_object || both_empty {
+        format::pair_header(&pair(format::Body::Nothing))
+    } else if binary {
+        format::pair_header(&pair(format::Body::Binary))
+    } else {
+        let mut patch = git2::Patch::from_diff(&diff, 0).ok()??;
+        // Different objects without a hunk can only be a whitespace-only change under `ignore_whitespace`. Git prints
+        // nothing for it (or a header with its mode lines, depending on the mode): not reproduced, so ask Git.
+        if patch.num_hunks() == 0 {
+            return None;
+        }
+        let content = patch.to_buf().ok()?;
+        format::rebuild(content.as_str()?, &format::pair_header(&pair(format::Body::Hunks)), &old_bytes)?
+    };
+    if index_stamp(&index_path) != index_before {
+        return None;
+    }
+    Some(text)
+}
+
+/// `git diff --no-index -- /dev/null <path>`: a file that is in neither the index nor the repository's history, as a
+/// new file, in-process (`Patch::from_buffers` with an absent old side). Regular files only (no links), plain text,
+/// an empty file or binary by Git's test; None for a file over the byte limit, a quoted path, a tracked path, or a
+/// configuration or attribute the in-process diff does not reproduce. The mode is Git's `canon_mode` of the file
+/// (executable where the file system has the bit; Windows files are 100644).
+#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
+pub(crate) fn try_untracked_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
+    if request.kind != DiffKind::Untracked || request.old_path.as_ref().is_some_and(|old| *old != request.path) {
+        return None;
+    }
+    let worktree = location.worktree_path.as_ref()?;
+    if full_path(&request.directory) != full_path(worktree) {
+        return None;
+    }
+    let system_files = git.standard_attribute_files()?;
+    let limit = git.read_options().native_patch_byte_limit;
+    let (file, length, write_time) = working_file(request, limit)?;
+    let index_path = location.git_directory.join("index");
+    // A repository that never staged anything has no index file: that is an empty index, not an unknown one.
+    let index = match std::fs::metadata(&index_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::sync::Arc::new(IndexFile { version: 2, entries: Vec::new(), extensions: Vec::new() })
+        }
+        _ => engine(git).indexes.read(&index_path)?,
+    };
+    if index.has_extension("link")
+        || index.has_extension("sdir")
+        || index.find(&request.path).is_some()
+        || has_unmerged_entry(&index, &request.path)
+    {
+        return None;
+    }
+    let lease = engine(git).open(git, worktree, location)?;
+    let repo = lease.repository();
+    let config = repo.config().ok()?;
+    if !repo.workdir().is_some_and(|w| same_path(w, worktree))
+        || !same_path(repo.path(), &location.git_directory)
+        || !diff_config_is_plain(&config)
+        || format::needs_quoting(&request.path)
+    {
+        return None;
+    }
+    let abbreviation = engine(git).abbreviations.cached(&location.common_directory)?;
+    if !has_simple_attributes(&index, repo, location, &file, &system_files) {
+        return None;
+    }
+    let bytes = std::fs::read(&file).ok()?;
+    let metadata = std::fs::metadata(&file).ok()?;
+    if bytes.len() as u64 != length || metadata.len() != length || metadata.modified().ok()? != write_time {
+        return None;
+    }
+    let binary = classify_sides(&[], &bytes, limit)?;
+    #[cfg(not(windows))]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 }
+    };
+    #[cfg(windows)]
+    let mode = 0o100644;
+    let id = Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()?;
+    let (old_name, new_name) = pair_abbreviations(location, &abbreviation, None, Some(id))?;
+    let pair = |body| format::PairHeader {
+        path: &request.path,
+        old_mode: None,
+        new_mode: Some(mode),
+        old_abbreviation: &old_name,
+        new_abbreviation: &new_name,
+        same_object: false,
+        body,
+    };
+    if bytes.is_empty() {
+        return Some(format::pair_header(&pair(format::Body::Nothing)));
+    }
+    if binary {
+        return Some(format::pair_header(&pair(format::Body::Binary)));
+    }
+    let mut options = diff_options(&request.path, &config);
+    let mut patch =
+        git2::Patch::from_buffers(&[], None, &bytes, Some(Path::new(&request.path)), Some(&mut options)).ok()?;
+    let content = patch.to_buf().ok()?;
+    format::rebuild(content.as_str()?, &format::pair_header(&pair(format::Body::Hunks)), &[])
+}
+
+#[cfg(test)]
+#[path = "native_patch_parity_tests.rs"]
+mod parity_tests;
 
 /// The text of a blob side, in-process (C#: the cat-file helper's `ReadBlobAsync`). Outer None: ask Git; Some(None): the
 /// side has no text (missing, binary or over the limit). `revision` is "" for the index, else "HEAD" or a commit ID.

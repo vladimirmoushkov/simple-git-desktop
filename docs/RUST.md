@@ -428,7 +428,9 @@ If the platform cannot register the window, the app logs the error and still ope
 Run `pwsh -NoProfile -File tools/gpui/check-windows-caption.ps1` after a Windows dev-opt build.
 The helper uses a private desktop and disposable settings. It starts two processes at once, checks that
 a repeat restores the exact minimized window, and checks that a directory launch owns a separate window.
-It checks native minimize, maximize, restore, X and system Close. Only a natural exit counts as a pass.
+It checks the Windows hit-test result on the title row, the status row, the checkout path, the controls
+and the area below the header. It double-clicks each row to maximize and restore, then checks native
+minimize, maximize, restore, X and system Close. Only a natural exit counts as a pass.
 
 The Rust workflow runs `tools/gpui/check-titlebar.sh` on hosted Mac and Linux machines. The cold-launch
 trace records the window and content heights, the repository selector's left edge and the controls that

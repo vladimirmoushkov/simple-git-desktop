@@ -221,10 +221,25 @@ pub fn run() {
         log::set_max_level(log::LevelFilter::Debug);
     }
     let repository = std::env::args_os().nth(1).map(PathBuf::from);
+    let location = SettingsLocation::resolve();
+    // Headless commands never enter this function. Bench runs need an independent process
+    // and isolated profile for every sample.
+    let instance = if sgd_trace::enabled() {
+        None
+    } else {
+        match crate::platform::instance::Instance::acquire(&location.file, repository.as_deref()) {
+            Ok(Some(owner)) => Some(owner),
+            Ok(None) => return,
+            Err(error) => {
+                log::warn!("Could not register this launch for window reuse: {error}");
+                None
+            }
+        }
+    };
     // The first status read starts before GPUI and the window (C#: `StartupRead`).
     let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path)));
     // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
-    let mut settings = SettingsStore::new(SettingsLocation::resolve());
+    let mut settings = SettingsStore::new(location);
     settings.load();
     // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
     // `ShutdownMode.OnLastWindowClose` did not).
@@ -251,6 +266,9 @@ pub fn run() {
         cx.open_window(options, move |window, cx| {
             // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
             // system's Git discovery), then the shell with the watcher and the Git discovery they carry.
+            if let Some(owner) = instance {
+                owner.attach(window, cx);
+            }
             let (shell, theme) = build_shell(settings, startup, cx);
             // The OS appearance feeds the theme service (which the settings' choice may override), and the palette
             // follows the service: a change redraws every window.

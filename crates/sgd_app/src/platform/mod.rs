@@ -22,6 +22,7 @@ pub mod clipboard;
 pub mod file_picker;
 pub mod file_watcher;
 pub mod http_fetcher;
+pub(crate) mod instance;
 mod notify_watcher;
 pub mod platform_services_factory;
 pub mod shell;

@@ -1,23 +1,19 @@
 //! A local wakeup contains no repository data. The socket name identifies the window.
 //! Lock the private directory only while claiming or removing a name, including crash recovery.
 
-use std::cell::RefCell;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
-use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
 
-use futures::{StreamExt as _, channel::mpsc};
+use async_io::Async;
 
 pub(super) struct Instance {
     path: PathBuf,
     socket_id: (u64, u64),
-    activations: RefCell<Option<mpsc::Receiver<()>>>,
-    stop: Option<UnixStream>,
-    worker: Option<JoinHandle<()>>,
+    socket: Arc<Async<UnixDatagram>>,
 }
 
 impl Instance {
@@ -32,8 +28,7 @@ impl Instance {
 
     fn acquire_in(root: &Path, key: u64) -> io::Result<Option<Self>> {
         // With a 70-byte root, even a ten-digit uid fits macOS's 104-byte sun_path including NUL.
-        // SAFETY: geteuid takes no arguments and returns a 32-bit uid on Linux and macOS.
-        let uid = unsafe { geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         let dir = root.join(format!("sgd-{uid}"));
         match DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
@@ -72,44 +67,37 @@ impl Instance {
             Err(error) => return Err(error),
         };
 
-        // Bind before the window opens. Keep one wakeup pending even when the owner is still starting.
-        let start = || -> io::Result<Self> {
-            let info = fs::symlink_metadata(&path)?;
-            socket.set_nonblocking(true)?;
-            let (stop, closed) = UnixStream::pair()?;
-            let (sender, activations) = mpsc::channel(0);
-            let worker = thread::Builder::new().name("window-activation".into()).spawn(move || {
-                if let Err(error) = listen(socket, closed, sender) {
-                    log::warn!("Failed to receive window activations: {error}");
-                }
-            })?;
-            Ok(Self {
-                path: path.clone(),
-                socket_id: (info.dev(), info.ino()),
-                activations: RefCell::new(Some(activations)),
-                stop: Some(stop),
-                worker: Some(worker),
-            })
-        };
-        match start() {
-            Ok(instance) => Ok(Some(instance)),
-            Err(error) => {
-                let _ = fs::remove_file(path);
-                Err(error)
-            }
-        }
+        // The socket queues launches until the first window attaches. Use the async reactor
+        // already used by GPUI instead of creating a polling thread per checkout.
+        let info = fs::symlink_metadata(&path)?;
+        let socket = Async::new(socket).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
+        Ok(Some(Self { path, socket_id: (info.dev(), info.ino()), socket: Arc::new(socket) }))
     }
 
-    pub(super) fn attach(&self, window: &mut gpui::Window, cx: &mut gpui::App) {
-        let Some(mut activations) = self.activations.borrow_mut().take() else { return };
+    pub(super) fn attach(&mut self, window: &mut gpui::Window, cx: &mut gpui::App) {
+        let socket = self.socket.clone();
         window
             .spawn(cx, async move |cx| {
-                while activations.next().await.is_some() {
-                    let activated = cx.update(|window, cx| {
-                        cx.activate(true);
-                        window.activate_window();
-                    });
-                    if activated.is_err() {
+                let mut bytes = [0; 2];
+                loop {
+                    match socket.recv(&mut bytes).await {
+                        Ok(1) if bytes[0] == 1 => {}
+                        Ok(_) => continue,
+                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            log::warn!("Failed to receive window activations: {error}");
+                            break;
+                        }
+                    }
+                    if cx
+                        .update(|window, cx| {
+                            cx.activate(true);
+                            window.activate_window();
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -130,87 +118,24 @@ impl Drop for Instance {
         {
             let _ = fs::remove_file(&self.path);
         }
-        drop(self.stop.take());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-#[cfg(target_os = "linux")]
-type FdCount = std::ffi::c_ulong;
-#[cfg(not(target_os = "linux"))]
-type FdCount = std::ffi::c_uint;
-
-unsafe extern "C" {
-    fn geteuid() -> u32;
-    fn poll(fds: *mut PollFd, count: FdCount, timeout: i32) -> i32;
-}
-
-/// Sleep in the kernel until a launch arrives or the private shutdown stream closes. The latter also
-/// works when the socket has been unlinked or its receive queue is full.
-fn listen(socket: UnixDatagram, closed: UnixStream, mut activations: mpsc::Sender<()>) -> io::Result<()> {
-    const POLLIN: i16 = 1;
-    let mut fds = [
-        PollFd { fd: socket.as_raw_fd(), events: POLLIN, revents: 0 },
-        PollFd { fd: closed.as_raw_fd(), events: POLLIN, revents: 0 },
-    ];
-    loop {
-        // SAFETY: both descriptors stay alive and the two writable pollfd records match the platform ABI.
-        if unsafe { poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if fds[1].revents != 0 {
-            return Ok(());
-        }
-        if fds[0].revents & POLLIN == 0 {
-            return Err(io::Error::other("Window activation socket closed"));
-        }
-        let mut bytes = [0; 2];
-        match socket.recv(&mut bytes) {
-            Ok(1) if bytes[0] == 1 => {
-                // Capacity is one sender slot. Multiple launches can share the same activation.
-                let _ = activations.try_send(());
-            }
-            Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => continue,
-            Err(error) => return Err(error),
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
-    use std::time::{Duration, Instant};
+    use std::sync::Barrier;
+    use std::thread;
 
     fn owner(root: &Path, key: u64) -> Instance {
         Instance::acquire_in(root, key).unwrap().expect("expected ownership")
     }
 
     fn expect_activation(owner: &Instance) {
-        let until = Instant::now() + Duration::from_secs(10);
-        let mut activations = owner.activations.borrow_mut();
-        let receiver = activations.as_mut().unwrap();
-        loop {
-            match receiver.try_recv() {
-                Ok(()) => return,
-                Err(mpsc::TryRecvError::Empty) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
-                Err(error) => panic!("missing activation: {error:?}"),
-            }
-        }
+        // Delivery to the bound datagram socket is synchronous. A missing message returns WouldBlock.
+        let mut bytes = [0; 2];
+        assert_eq!(owner.socket.get_ref().recv(&mut bytes).unwrap(), 1);
+        assert_eq!(bytes[0], 1);
     }
 
     #[test]
@@ -220,7 +145,7 @@ mod tests {
         let second = owner(root.path(), 43);
         assert!(Instance::acquire_in(root.path(), 42).unwrap().is_none());
         expect_activation(&first);
-        assert!(matches!(second.activations.borrow_mut().as_mut().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(second.socket.get_ref().recv(&mut [0; 2]).unwrap_err().kind(), ErrorKind::WouldBlock);
         let path = first.path.clone();
         drop(first);
         assert!(!path.exists());

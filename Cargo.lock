@@ -5395,9 +5395,10 @@ dependencies = [
 
 [[package]]
 name = "sgd_app"
-version = "1.0.0-rc.1.build.2"
+version = "1.0.0-rc.1.build.3"
 dependencies = [
  "anyhow",
+ "async-io",
  "chrono",
  "embed-resource",
  "futures",
@@ -5410,6 +5411,7 @@ dependencies = [
  "menu",
  "notify",
  "raw-window-handle",
+ "rustix",
  "rustls",
  "serde_json",
  "sgd_core",
@@ -5423,11 +5425,12 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "sgd_core"
-version = "1.0.0-rc.1.build.2"
+version = "1.0.0-rc.1.build.3"
 dependencies = [
  "anyhow",
  "git2",
@@ -5437,7 +5440,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_model"
-version = "1.0.0-rc.1.build.2"
+version = "1.0.0-rc.1.build.3"
 dependencies = [
  "anyhow",
  "sgd_core",
@@ -5445,7 +5448,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_selfcheck_macros"
-version = "1.0.0-rc.1.build.2"
+version = "1.0.0-rc.1.build.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5454,7 +5457,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_trace"
-version = "1.0.0-rc.1.build.2"
+version = "1.0.0-rc.1.build.3"
 dependencies = [
  "anyhow",
  "gpui",
@@ -5463,7 +5466,7 @@ dependencies = [
 
 [[package]]
 name = "sgd_workspace"
-version = "1.0.0-rc.1.build.2"
+version = "1.0.0-rc.1.build.3"
 dependencies = [
  "anyhow",
  "chrono",

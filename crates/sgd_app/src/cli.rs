@@ -61,6 +61,7 @@ fn help_text() -> String {
          Opens the checkout at PATH (a linked worktree too).\n\
          --selfcheck runs the area's checks on the real window without showing it (exit code 0: all passed);\n\
          --shots renders the area's states to PNG files.\n\
+         Launch again to return to the default window. A checkout path gets its own window.\n\
          SIMPLE_GIT_DESKTOP_SETTINGS_PATH names another settings file.\n\
          https://github.com/vladimirmoushkov/simple-git-desktop",
         version_text()

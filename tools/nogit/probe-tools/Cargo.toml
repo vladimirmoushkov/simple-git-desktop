@@ -1,0 +1,29 @@
+# Control programs for the no-Git process gate (tools/nogit/README.md). A workspace of its own, no dependencies: the
+# root Cargo.toml and Cargo.lock are not involved. Build with tools/nogit/build-probe-tools.ps1.
+[workspace]
+
+[package]
+name = "sgd-nogit-probe-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+# Explicit paths: the repository's .gitignore ignores every folder named "bin", so there is no src/bin.
+[[bin]]
+name = "git"
+path = "src/tripwire.rs"
+
+[[bin]]
+name = "spawn-chain"
+path = "src/spawn_chain.rs"
+
+[[bin]]
+name = "noop"
+path = "src/noop.rs"
+
+# The same profile name as the main workspace, so the build-slot rules (--profile dev-opt --locked) apply unchanged.
+[profile.dev-opt]
+inherits = "release"
+opt-level = 1
+debug = false

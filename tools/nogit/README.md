@@ -1,0 +1,147 @@
+# tools/nogit: the no-Git process gate
+
+Proof tooling for the no-Git migration of the Rust edition (spec `planning/git-cli-independence.md`, section 4 step 4).
+It answers one question about a build of the app: **does the process tree ever create a Git process (or look for
+one that matters), when a checkout is opened?** It never runs Git itself, except `new-fixture.ps1`, which uses
+real Git as the oracle to prepare fixtures before a measured run.
+
+| File | What it is |
+| --- | --- |
+| `run-gate.ps1` | The gate. One command, prints `PASS` or `FAIL` with counts, keeps logs. Windows. |
+| `run-controls.ps1` | The positive, grandchild, failed-launch and negative controls, and the table of what each detector sees. Windows. |
+| `new-fixture.ps1` | Prepares disposable fixture repositories (`marker`, `plain`, `linked`, `unborn`) with a marker file. |
+| `build-probe-tools.ps1` | Builds the control programs in `probe-tools/` (its own Cargo workspace, no dependencies). |
+| `probe-tools/` | `git.exe` (the tripwire), `spawn-chain.exe` (starts `cmd.exe`/git/failing launches), `noop.exe`. |
+| `lib/JobGate.cs`, `lib/Gate.ps1` | The Job-object launcher (C#, compiled by `Add-Type`) and the helper functions. |
+| `linux/gate-linux.sh` | The Linux side: `strace -f -e trace=execve,execveat`, which also sees failed launches. |
+
+## Run it (Windows)
+
+```powershell
+# 1. Build the control programs once (through the build slot on the maintainer's machine).
+pwsh -NoProfile -File tools/nogit/build-probe-tools.ps1 -OutDir C:\x\probe-tools -SlotScript <cargo-slot.ps1>
+# 2. Prepare a fixture (real Git, private configuration; the marker file goes BESIDE the checkout).
+pwsh -NoProfile -File tools/nogit/new-fixture.ps1 -Kind marker -Out C:\x\fixtures\marker
+# 3. The gate.
+pwsh -NoProfile -File tools/nogit/run-gate.ps1 -App C:\x\simple-git-desktop.exe -Fixture C:\x\fixtures\marker -Scenario startup -ProbeTools C:\x\probe-tools
+# 4. The controls (the baseline binary is the positive control; it launches Git at start-up).
+pwsh -NoProfile -File tools/nogit/run-controls.ps1 -App C:\x\baseline\simple-git-desktop.exe -Fixture C:\x\fixtures\plain -ProbeTools C:\x\probe-tools
+```
+
+Scenarios: `startup` (the cold-launch trace scenario), `refresh`, `history`, `select-file` (longer trace scenarios: they run
+the cold launch first and then keep the app up, so idle work has time to run), `selfcheck:<area>` (the headless
+`--selfcheck --area <area>` of the executable), `version`. `settings` prints `NOT RUN` and exits 2: the Rust bench driver has
+no Settings scenario (`crates/sgd_app/src/bench.rs` ports cold-launch, history, select-file, refresh and large-diff). Use
+`selfcheck:settings` once the candidate has a Git-free fixture harness.
+
+Exit code: 0 for PASS, 1 for FAIL, 2 for "not run". Logs: `C:\dev\simple-git-desktop\artifacts\nogit\proof\gate\<stamp>-<scenario>\<lane>\`
+(`job-events.json`, `tripwire.log`, `trace.jsonl`, `stdout.txt`, `stderr.txt`) plus `gate.txt` and `gate.json`.
+
+## What a run does
+
+Each run has two lanes and both must pass.
+
+* **absent** (Git absent): `PATH` without any folder that holds `git.exe`, `git.cmd` or `git.bat`, and, where a Git
+  exists there, `ProgramFiles`, `ProgramW6432`, `ProgramFiles(x86)`, `LOCALAPPDATA` and `USERPROFILE` pointed at an empty
+  folder, so that the baseline's own search list (`process::existing_executables`) finds nothing either. In this lane a Git
+  launch fails (no process is created); see "What the detectors see".
+* **tripwire** (Git present): a fake Git for Windows under the run folder (`fakegit\cmd\git.exe`, `git.cmd`,
+  `mingw64\bin\git.exe`, `etc\gitconfig`) is prepended to the `PATH` of the launched program. The tripwire logs the
+  command line, parent PID and time to `tripwire.log` and exits 1.
+
+The program runs inside a Job object with an I/O completion port. `JOB_OBJECT_MSG_NEW_PROCESS` and `EXIT_PROCESS`
+messages are read on a thread; for every new process the gate reads the image path and the command line
+(`NtQueryInformationProcess`) and the parent PID. A process whose image cannot be read is recorded by PID and **fails**
+the lane (it might have been Git). The job's own accounting (`TotalProcesses`) is compared with the number of messages; a
+mismatch fails the run, so a process cannot be missed silently. The launch is `CreateProcessW` with
+`CREATE_SUSPENDED`, assigned to the job before it runs, so not even the first instruction escapes. The app runs on a private
+desktop (`CreateDesktop`), so nothing is shown and nothing is captured. `SIMPLE_GIT_DESKTOP_BENCH_TRACE` is set, which
+also turns window reuse off (`crates/sgd_app/src/app.rs`: a traced launch never hands its arguments to a running copy
+of the app; the gate never starts a second copy that could do that, and it checks the trace for the `window` event).
+
+A lane FAILS when: a process whose image or command line is Git was created; the tripwire logged a line; a child's
+image is unreadable; any other child exists (list the images you accept with `-AllowChild`); the job's two counters
+disagree; the app timed out, exited non-zero or its trace has no window/usable/end event; or the marker check fails.
+
+Isolation: settings go to a private `settings.json` (`SIMPLE_GIT_DESKTOP_SETTINGS_PATH`, absolute, update check off);
+`HOME` and `GIT_CONFIG_GLOBAL` point at private empty files; every `GIT_*`, `GCM_*`, `SIMPLE_GIT_DESKTOP_*` and `SGD_*`
+variable of the caller is removed first. `PATH` and the other overrides apply to the launched program only. The gate never
+changes the machine's PATH, registry or Git installation.
+
+### The marker (system configuration use)
+
+libgit2's Windows start-up code (`sysdir.c`, `git_win32__find_system_dirs`) looks for `git.exe`/`git.cmd` on `PATH`,
+trims `\cmd` or `\bin`, reads the `Git_is1` `InstallLocation` registry keys, and so adds `<root>\etc` as the system
+configuration folder. That is a file and registry probe, not a launch, and neither the Job object nor the tripwire can see it
+(no ETW without administrator rights). What can be proven is whether the result is **used**: `etc\gitconfig` of the fake
+Git sets `core.excludesFile` to a list that hides `sgd-marker.tmp`, and the `marker` fixture is a clean commit plus exactly
+that one untracked file. The checkout is therefore **dirty** unless the system configuration is applied, and **clean** if
+it is. The trace's `note` "checkout has no changes" means "a system configuration was applied": the gate fails that run.
+`run-controls.ps1` (control A4) proves the detector itself: the baseline, with real Git, is handed the same fake file as
+`GIT_CONFIG_SYSTEM`, applies it, and the trace reports a clean checkout.
+(An earlier design used a CRLF file and `core.autocrlf`; it cannot work, because Git decides "modified" from the file
+size recorded in the index before it converts line endings.)
+In the `absent` lane the fake layout does not exist. The machine's real Git for Windows is reachable through the registry
+key, which cannot be removed for a launched process, and its own system configuration (usually without `core.excludesFile`)
+is not distinguishable by this marker: the absent lane proves "no launch", the tripwire lane proves "system configuration
+not used".
+
+**Deviation recorded on purpose:** the gate leaves `GIT_CONFIG_NOSYSTEM` unset for the launched app (AGENTS.md says to set
+it for runs). Setting it would hide exactly what the marker checks. libgit2 ignores that variable anyway; Git (the oracle
+that prepares the fixture) always runs with it set.
+
+## What the detectors see
+
+| Case | Job object (completion port) | Tripwire log | Program / app |
+| --- | --- | --- | --- |
+| A launch that succeeds | the new process: image, command line, parent | one line (Git-present lane) | its own result |
+| A launch through a grandchild (hook, wrapper, `cmd.exe /c git`) | the whole chain, with parent PIDs | one line with the intermediate parent PID | its own result |
+| A launch that FAILS (no `git` found, spawn error) | **nothing**: no process was created | **nothing** | only the program's own report or trace |
+| No launch | nothing | nothing | normal |
+
+The job object is honest about one blind spot: **a launch that never happened leaves no process, so it cannot be seen.**
+What catches such an attempt: the **tripwire log of the Git-present run** (the same call reaches the tripwire there), the
+**in-app attempt counter** of lane A's candidate (not in the baseline), and on Linux `strace` itself (it logs a failed `execve`).
+File and registry lookups (a search of `PATH` folders for `git.exe`, the Git for Windows registry key) are not launches
+and cannot be seen by this gate at all. They are covered by a source-level test (no production call of `Git::find`
+or `existing_executables`) and by the in-app counter. The gate's verdict is therefore "no Git launched", not "Git was never looked for".
+
+`run-controls.ps1` runs the controls and prints the table. Its last result is kept in the lane's report
+(`artifacts/nogit/proof/report-wave1.md`).
+
+## Limits
+
+* Idle work that starts late (the 1.5 s helper warm-up, the 2 s tool discovery) may be only partly covered by `startup`,
+  which ends shortly after the first diff. `refresh`, `history` and `select-file` keep the app up longer. Choose the
+  scenario that covers what changed.
+* No Settings scenario exists in the driver (see above).
+* Hooks, filters and signing programs launched by Git itself are grandchildren of a Git process; once no Git process exists
+  they cannot occur. The gate cannot tell whether a native write ignored a hook it should have run: the write lanes need parity tests.
+* The child list includes `conhost.exe` for console programs. The controls pass `-AllowChild conhost.exe`; the app has no
+  console.
+* `explorer.exe`, a terminal or an editor started by a menu command would show as other children: the scenarios do not
+  trigger them.
+
+## Linux and macOS (CI side, not wired into workflows yet)
+
+**Linux:** `tools/nogit/linux/gate-linux.sh --app <exe> --fixture <dir> --scenario startup` runs the app under
+`strace -f -e trace=execve,execveat` (a failed `execve` is logged with its error, so a launch that failed is caught too),
+in a `real` lane and a `tripwire` lane (a shell script `git` first on `PATH`), prints `PASS`/`FAIL` and keeps the logs. A GitHub runner has
+`strace` (`apt-get install strace` if not); inside a container it needs `--cap-add=SYS_PTRACE`. The app needs a display
+or a software renderer: `--wrapper "xvfb-run -a"` and `SIMPLE_GIT_DESKTOP_RENDER=software`. `--controls` runs the shell
+controls without an application. Linux has no libgit2 probe for Git, so there is no marker check. The script was only
+checked against synthetic `strace` logs on the machine that wrote it (no Linux there); the lead should run `--controls` on a runner first.
+
+**macOS:** a GitHub macOS runner has no `strace`, `dtruss` needs SIP off, and `eslogger exec` needs root plus Full Disk
+Access that a hosted runner does not grant by default (unverified). What is possible without those:
+
+1. The **tripwire**: a `git` shell script first on `PATH`, logging command line and parent PID, in a private folder. It
+   catches every launch that resolves `git` through `PATH` (Git run from `/usr/bin/git`, the Xcode shim, comes first
+   in the baseline's own search list, so the `tripwire` PATH alone does not catch an absolute-path launch). Add a second check:
+   `sudo fs_usage -w -f exec` for the duration of the run (works as root on the hosted runner; output parsed for `git`),
+   which also sees failed `exec` calls; treat its availability as something to prove on the real runner.
+2. The in-app attempt counter of lane A's candidate (a counter that every call into the process-launch layer increments).
+3. `/usr/bin/git` on macOS is the Xcode command-line-tools shim; do not rely on hiding it.
+
+The gate script for macOS should be added by lane D in wave 4, with the workflow, once `fs_usage` and `eslogger` have been
+tried on the real runner.

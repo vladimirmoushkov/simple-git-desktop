@@ -8,7 +8,7 @@
 Windows x64 · macOS on Apple silicon · Linux x64</p>
 
 <p align="center">
-  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.2"><b>Download RC1+BUILD002</b></a> ·
+  <a href="https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.3"><b>Download RC1+BUILD003</b></a> ·
   <a href="#performance">Performance</a> ·
   <a href="#features">Features</a> ·
   <a href="#how-to-install">Install</a> ·
@@ -101,6 +101,11 @@ before the maintenance builds.
 Pick a **repository → worktree → branch** in the title bar. Keep an unfinished feature in one folder,
 fix a bug in another and review a third branch. Each [worktree](https://git-scm.com/docs/git-worktree)
 has its own files and staging area.
+
+**One default window, one per checkout.** Launch normally to return to the default window.
+Pass a checkout folder to open it separately. Launch the same path again to bring that window
+forward. Linked worktrees have different paths, so you can keep both open. Switching branches or
+repositories inside a window leaves its launch identity unchanged.
 
 **Repositories.** Open an existing repository or linked worktree, clone a remote, or initialize a folder. Give a
 repository a short alias and set its default commit identity and remotes. Choose an editor in Settings. Removing a repository from the list leaves
@@ -246,25 +251,24 @@ The difference is easiest to see when you switch between a terminal and a graphi
 
 ## How to install
 
-**RC1+BUILD002** lets you drag from the top bar on Linux and macOS. Linux uses one set of window
-controls, and the Mac keeps its native traffic lights. Light, Dark and System now follow your saved
-preference. [See all fixes](CHANGELOG.md).
+**RC1+BUILD003** fixes the Windows title-bar buttons. If you’re upgrading from BUILD002 and the
+X doesn’t respond, press **Alt+F4** to close each old window before installing. [See all fixes](CHANGELOG.md).
 
 1. Install [Git 2.36 or later](https://git-scm.com/downloads). The Rust packages include the app and require no .NET runtime.
-2. Choose a package below for **[1.0 RC1+BUILD002](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.2)**. Prefer a stable release? Get [0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest) or the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R).
+2. Choose a package below for **[1.0 RC1+BUILD003](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.3)**. Prefer a stable release? Get [0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest) or the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R).
 3. [Verify the checksum](docs/INSTALL.md#verify-a-download), close the old app and install or extract the package. Settings, repositories, identities and drafts carry over from 0.34.3.
 
 | Platform | Installer | Portable |
 | --- | --- | --- |
-| Windows 10 or 11, x64 | [Per-user MSI](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-win-x64.msi) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-win-x64.zip) |
-| macOS 14 or newer, Apple silicon | [DMG](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-osx-arm64.dmg) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-osx-arm64.zip) |
-| Debian 12+ or Ubuntu 24.04+, x64 | [DEB](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/simple-git-desktop_1.0.0.rc.1.build.2_amd64.deb) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-linux-x64.tar.gz) |
-| Fedora, x64 | [RPM](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/simple-git-desktop-1.0.0.rc.1.build.2-1.x86_64.rpm) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-linux-x64.tar.gz) |
-| Arch Linux, x64 | [pkg.tar.zst](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/simple-git-desktop-1.0.0rc.1.build.2-1-x86_64.pkg.tar.zst) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SimpleGitDesktop-1.0.0-rc.1.build.2-linux-x64.tar.gz) |
+| Windows 10 or 11, x64 | [Per-user MSI](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SimpleGitDesktop-1.0.0-rc.1.build.3-win-x64.msi) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SimpleGitDesktop-1.0.0-rc.1.build.3-win-x64.zip) |
+| macOS 14 or newer, Apple silicon | [DMG](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SimpleGitDesktop-1.0.0-rc.1.build.3-osx-arm64.dmg) | [ZIP](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SimpleGitDesktop-1.0.0-rc.1.build.3-osx-arm64.zip) |
+| Debian 12+ or Ubuntu 24.04+, x64 | [DEB](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/simple-git-desktop_1.0.0.rc.1.build.3_amd64.deb) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SimpleGitDesktop-1.0.0-rc.1.build.3-linux-x64.tar.gz) |
+| Fedora, x64 | [RPM](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/simple-git-desktop-1.0.0.rc.1.build.3-1.x86_64.rpm) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SimpleGitDesktop-1.0.0-rc.1.build.3-linux-x64.tar.gz) |
+| Arch Linux, x64 | [pkg.tar.zst](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/simple-git-desktop-1.0.0rc.1.build.3-1-x86_64.pkg.tar.zst) | [tar.gz](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SimpleGitDesktop-1.0.0-rc.1.build.3-linux-x64.tar.gz) |
 
 These pre-release downloads lack trusted publisher signatures. See the [installation guide](docs/INSTALL.md)
-for Windows SmartScreen and macOS Gatekeeper instructions. [SHA256SUMS](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.2/SHA256SUMS) ·
-[What changed in BUILD002](CHANGELOG.md) · [Original RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
+for Windows SmartScreen and macOS Gatekeeper instructions. [SHA256SUMS](https://github.com/vladimirmoushkov/simple-git-desktop/releases/download/v1.0.0-rc.1.build.3/SHA256SUMS) ·
+[What changed in BUILD003](CHANGELOG.md) · [Original RC1](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1)
 
 **On first launch**, choose **Add existing** for a checkout on disk, **Clone** for a remote repository
 or **Initialize** for a new project.
@@ -287,7 +291,7 @@ or **Initialize** for a new project.
 ### Build and test
 
 Use the [pinned Rust toolchain](rust-toolchain.toml), Git and the [native build prerequisites](docs/RUST.md#commands).
-The default branch contains the Rust edition. The release tag is `v1.0.0-rc.1.build.2`.
+The default branch contains the Rust edition. The release tag is `v1.0.0-rc.1.build.3`.
 
 ```sh
 git clone https://github.com/vladimirmoushkov/simple-git-desktop.git

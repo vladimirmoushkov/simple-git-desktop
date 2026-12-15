@@ -47,6 +47,8 @@ overrides:
       - libxcb1
       - libx11-xcb1
       - libwayland-client0
+      # libgit2's HTTPS and SSH (libssh2) use the distribution's OpenSSL 3. Debian 12 and Ubuntu 22.04 or later have it.
+      - "libssl3 (>= 3.0.0)"
       # The interface is drawn with wgpu: Vulkan, or OpenGL ES where there is no Vulkan driver.
       - libvulkan1
     recommends:
@@ -68,6 +70,8 @@ overrides:
       - "libxcb.so.1()(64bit)"
       - "libX11-xcb.so.1()(64bit)"
       - "libwayland-client.so.0()(64bit)"
+      - "libssl.so.3()(64bit)"
+      - "libcrypto.so.3()(64bit)"
       - "libvulkan.so.1()(64bit)"
       # Owns the hicolor icon directories the icons go into (Fedora guideline); versioned because openSUSE treats it
       # as a branding package (rpmlint: branding-requires-unversioned).
@@ -93,6 +97,7 @@ overrides:
       - libxkbcommon-x11
       - libxcb
       - wayland
+      - "openssl>=3"
       - vulkan-icd-loader
       # Owns the hicolor icon directories (namcap).
       - hicolor-icon-theme

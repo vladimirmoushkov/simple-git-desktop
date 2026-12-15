@@ -1,4 +1,4 @@
-//! A one-shot gate, the Rust form of the `Task settingsLoaded` that `SavedGitDiscovery` waits on.
+//! A one-shot gate (the Rust form of a `Task settingsLoaded`).
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};

@@ -42,18 +42,24 @@ impl Simulation {
         ]
     }
 
-    /// The route the app takes for `authentication`. A route with its own environment (Pageant outside Windows, which
-    /// Core refuses) inherits everything else from the app's process; here the test's isolated environment stands in
-    /// for that inheritance, under the route's own variables.
+    /// The route the app takes for `authentication`. A mode Core refuses (Pageant outside Windows) used to get a Git
+    /// with its own environment; the built-in engine has no Git program to give one to, so the app's route is now
+    /// `Unsupported` there. The simulation keeps its own command Git for that case (test tooling), with the test's
+    /// isolated environment standing in for the inherited one, under the route's own variables.
     fn route(&self, session: &Git, git: &Path, authentication: Option<&GitAuthentication>) -> TransportRoute {
-        let git_path = git.to_string_lossy().into_owned();
-        let route = TransportRoute::for_session(session, Some(&git_path), authentication, self.os).unwrap();
-        if !route.uses_own_environment {
-            return route;
+        match TransportRoute::for_session(session, authentication, self.os) {
+            Ok(route) => route,
+            Err(error) => {
+                assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+                let mut environment: HashMap<String, String> = self.isolated_environment().into_iter().collect();
+                environment.extend(AuthenticationRules::setup(authentication, self.os).unwrap().environment);
+                TransportRoute {
+                    git: Git::with_environment(git.to_path_buf(), environment),
+                    authentication: None,
+                    uses_own_environment: true,
+                }
+            }
         }
-        let mut environment: HashMap<String, String> = self.isolated_environment().into_iter().collect();
-        environment.extend(AuthenticationRules::setup(authentication, self.os).unwrap().environment);
-        TransportRoute { git: Git::with_environment(git.to_path_buf(), environment), ..route }
     }
 
     /// A script under `bin`, a batch file on Windows.

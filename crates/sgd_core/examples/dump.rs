@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
     if command_is(&args, "startup") {
         // start_read: find + open + status (and the Git version) on one thread; the time until it is taken.
         let started = Instant::now();
-        let read = start_read(PathBuf::from(&args[0]));
+        let read = start_read(PathBuf::from(&args[0]), Git::native(Vec::new()));
         eprintln!("# start_read returned after {:.2} ms", ms(started));
         let result = read.wait().expect("not taken yet")?;
         eprintln!(
@@ -71,7 +71,11 @@ fn main() -> anyhow::Result<()> {
     }
     let started = Instant::now();
     let git = Git::find()?;
-    eprintln!("# find: {:.1} ms ({})", ms(started), git.executable.display());
+    eprintln!(
+        "# find: {:.1} ms ({})",
+        ms(started),
+        git.executable().map(|p| p.display().to_string()).unwrap_or_default()
+    );
     let other = if route == ReadRoute::Helper { ReadRoute::Auto } else { route };
     git.set_read_options(ReadOptions {
         status: other,

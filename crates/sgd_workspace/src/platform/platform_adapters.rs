@@ -1,5 +1,5 @@
 //! Port of the adapter contracts of `Platform/PlatformAdapters.cs`. The small
-//! types the foundation needed (`OsFamily`, `OsInfo`, `ThemePreference`, `GitDiscovery`) stay in `platform/mod.rs`;
+//! types the foundation needed (`OsFamily`, `OsInfo`, `ThemePreference`) stay in `platform/mod.rs`;
 //! the theme service is in `theme_service.rs`.
 //!
 //! Implementations live in `sgd_app::platform`, one small adapter per concern. Nothing in this crate knows which OS
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use gpui::{App, Entity, Task};
 
-use super::{EditorLauncher, FileWatcher, GitDiscovery, ThemeService};
+use super::{EditorLauncher, FileWatcher, ThemeService};
 
 /// Environment for credential helpers and SSH agents (`SSH_AUTH_SOCK`, GCM, askpass) passed to Git.
 /// C#: `ICredentialEnvironment`.
@@ -182,7 +182,6 @@ pub trait FilePicker {
 /// desktop app's own start hands one to `UpdateCheck::enable`, so tests that build services never reach the network.
 #[derive(Clone)]
 pub struct PlatformServices {
-    pub git: Arc<dyn GitDiscovery>,
     pub shell: Arc<dyn ShellLauncher>,
     /// C# reaches the editor launcher by `Shell is IEditorLauncher`; Rust has no such cast, so it is a field.
     pub editor: Arc<dyn EditorLauncher>,

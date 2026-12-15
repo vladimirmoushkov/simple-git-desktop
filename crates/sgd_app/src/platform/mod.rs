@@ -4,7 +4,7 @@
 //! | C# | Rust |
 //! | --- | --- |
 //! | `Shell/ProcessLauncher.cs`, `TerminalCommand.cs`, `PlannedShellLauncher.cs`, `ShellLauncher.cs` | `shell/` |
-//! | `SystemGitDiscovery.cs` | `system_git_discovery.rs` |
+//! | `SystemGitDiscovery.cs` | none: the app has its own Git engine and looks for no Git program |
 //! | `HttpFetcher.cs` | `http_fetcher.rs` |
 //! | `ThemeService.cs` | `theme_service.rs` (the logic is `sgd_workspace::platform::ThemeService`) |
 //! | `AvaloniaClipboardService.cs`, `AvaloniaFilePicker.cs` | `clipboard.rs`, `file_picker.rs` |
@@ -26,7 +26,6 @@ pub(crate) mod instance;
 mod notify_watcher;
 pub mod platform_services_factory;
 pub mod shell;
-pub mod system_git_discovery;
 pub mod theme_service;
 
 pub use clipboard::GpuiClipboard;
@@ -35,4 +34,3 @@ pub use file_watcher::PlatformFileWatcher;
 pub use http_fetcher::UreqFetcher;
 pub use platform_services_factory::create as create_platform_services;
 pub use shell::PlannedShellLauncher;
-pub use system_git_discovery::SystemGitDiscovery;

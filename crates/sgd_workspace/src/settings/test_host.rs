@@ -13,15 +13,15 @@ use gpui::{App, AppContext as _, Entity, Task, TestAppContext};
 use sgd_core::{Git, RepositoryLocation};
 
 use super::settings_host::{OpenCheckout, SettingsHost, SettingsShell};
-use super::{AppSettings, ReleaseVersion, SavedGitDiscovery, SettingsLocation, SettingsStore, UpdateCheck};
+use super::{AppSettings, ReleaseVersion, SettingsLocation, SettingsStore, UpdateCheck};
 use crate::dialogs::{Completion, DialogService};
 use crate::operations::OperationTracker;
 use crate::platform::fake_probe::FakeProbe;
 use crate::platform::{
-    ClipboardService, EditorLauncher, FileFilter, FilePicker, GitDiscovery, OsInfo, PlatformServices, ShellLaunchError,
+    ClipboardService, EditorLauncher, FileFilter, FilePicker, OsInfo, PlatformServices, ShellLaunchError,
     ShellLauncher, ThemePreference, ThemeService, ToolDiscovery,
 };
-use crate::threading::{ManualClock, Signal};
+use crate::threading::ManualClock;
 
 /// Records what it was asked to open.
 #[derive(Default)]
@@ -61,17 +61,6 @@ impl ShellLauncher for RecordingLauncher {
 impl EditorLauncher for RecordingLauncher {
     fn open_in_editor(&self, editor_path: Option<&str>, file: &str) -> Result<(), ShellLaunchError> {
         self.record(format!("editor {} {file}", editor_path.unwrap_or("(default)")))
-    }
-}
-
-struct NoGit;
-
-impl GitDiscovery for NoGit {
-    fn find_git(&self) -> Option<String> {
-        None
-    }
-    fn candidates(&self) -> Vec<String> {
-        Vec::new()
     }
 }
 
@@ -124,7 +113,6 @@ impl FilePicker for FakePicker {
 #[derive(Default)]
 pub(super) struct FakeShell {
     pub checkout: RefCell<Option<OpenCheckout>>,
-    pub used_git: RefCell<Vec<Option<String>>>,
     pub saved_repositories: RefCell<Vec<String>>,
     pub speed_ups: RefCell<Vec<(bool, String)>>,
 }
@@ -132,10 +120,6 @@ pub(super) struct FakeShell {
 impl SettingsShell for FakeShell {
     fn session(&self, _cx: &App) -> Option<OpenCheckout> {
         self.checkout.borrow().clone()
-    }
-
-    fn use_git(&self, path: Option<String>, _cx: &mut App) {
-        self.used_git.borrow_mut().push(path);
     }
 
     fn repository_saved(&self, common_directory: &str, _cx: &mut App) {
@@ -188,7 +172,6 @@ impl TestHost {
         let dialogs = cx.new(|_| DialogService::new());
         let picker = Rc::new(FakePicker::default());
         let platform = PlatformServices {
-            git: Arc::new(NoGit),
             shell: launcher.clone(),
             editor: launcher.clone(),
             clipboard: Rc::new(NoClipboard),
@@ -197,7 +180,6 @@ impl TestHost {
             watcher: None,
         };
         let discovery = Arc::new(ToolDiscovery::new(Arc::new(FakeProbe::new(OsInfo::current()))));
-        let saved_git = Arc::new(SavedGitDiscovery::new(Arc::new(NoGit), || None, Arc::new(Signal::completed())));
         let shell = Rc::new(FakeShell::default());
         let host = cx.update(|cx| {
             SettingsHost::new(
@@ -208,7 +190,7 @@ impl TestHost {
                 platform,
                 discovery,
                 clock.clone(),
-                saved_git,
+                Git::native(Vec::new()),
                 shell.clone(),
                 cx,
             )
@@ -236,7 +218,7 @@ impl TestHost {
 
     /// Runs the `git` command line in `directory` with the private configuration `open_checkout` wrote.
     pub fn git_cli(&self, directory: &Path, arguments: &[&str]) -> String {
-        let executable = Git::find().expect("Git").executable.as_ref().clone();
+        let executable = Git::find().expect("Git").executable().expect("a command Git").to_path_buf();
         let output = Command::new(executable)
             .args(arguments)
             .current_dir(directory)
@@ -264,7 +246,7 @@ impl TestHost {
             ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
             ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
         ];
-        let executable = found.executable.as_ref().clone();
+        let executable = found.executable().expect("a command Git").to_path_buf();
         let directory = self.root.join(name);
         std::fs::create_dir_all(&directory).ok()?;
         let mut init = Command::new(&executable);

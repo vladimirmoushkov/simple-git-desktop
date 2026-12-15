@@ -162,29 +162,31 @@ pub fn init_globals(cx: &mut App) {
 }
 
 /// C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the system's Git
-/// discovery), then the shell with the watcher and the Git discovery they carry.
+/// discovery), then the shell with the watcher and the built-in Git engine.
 pub fn build_shell(
     settings: SettingsStore,
     startup: Option<Arc<StartupRead>>,
+    git: sgd_core::Git,
     cx: &mut App,
 ) -> (gpui::Entity<ShellViewModel>, gpui::Entity<ThemeService>) {
-    build_shell_with_discovery(settings, startup, None, cx)
+    build_shell_with_git(settings, startup, git, cx)
 }
 
-/// The missing-Git shot supplies the same discovery stub as the headless welcome tests.
-pub(crate) fn build_shell_with_discovery(
+/// The shell over `git`: the app's own (`Git::native`), or, for the renders of scenes that need a command Git for their
+/// fixtures, a test-tooling one.
+pub(crate) fn build_shell_with_git(
     settings: SettingsStore,
     startup: Option<Arc<StartupRead>>,
-    discovery: Option<Arc<dyn sgd_workspace::platform::GitDiscovery>>,
+    git: sgd_core::Git,
     cx: &mut App,
 ) -> (gpui::Entity<ShellViewModel>, gpui::Entity<ThemeService>) {
-    let services = create_platform_services(settings.current().theme, discovery, cx);
+    let services = create_platform_services(settings.current().theme, cx);
     let theme = services.theme.clone();
     cx.set_global(DialogPlatform { files: services.files.clone() });
     let shell = cx.new(|cx| {
         let mut shell = ShellViewModel::new(
             ShellOptions {
-                discovery: services.git.clone(),
+                git,
                 watcher: services.watcher.clone(),
                 settings,
                 comparisons: None,
@@ -237,7 +239,9 @@ pub fn run() {
         }
     };
     // The first status read starts before GPUI and the window (C#: `StartupRead`).
-    let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path)));
+    // One built-in engine for the whole app: the startup read, the controller and the session share it.
+    let git = sgd_core::Git::native(Vec::new());
+    let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path, git.clone())));
     // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
     let mut settings = SettingsStore::new(location);
     settings.load();
@@ -265,11 +269,11 @@ pub fn run() {
         };
         cx.open_window(options, move |window, cx| {
             // C#: `App.OnFrameworkInitializationCompleted`. The adapters for this OS (the saved theme choice, the
-            // system's Git discovery), then the shell with the watcher and the Git discovery they carry.
+            // built-in Git engine), then the shell with the watcher it carries.
             if let Some(owner) = instance {
                 owner.attach(window, cx);
             }
-            let (shell, theme) = build_shell(settings, startup, cx);
+            let (shell, theme) = build_shell(settings, startup, git, cx);
             // The OS appearance feeds the theme service (which the settings' choice may override), and the palette
             // follows the service: a change redraws every window.
             crate::platform::theme_service::follow_os_appearance(&theme, window, cx).detach();

@@ -16,7 +16,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{App, AppContext as _, Context, EventEmitter, Task};
+use gpui::{AppContext as _, Context, EventEmitter, Task};
 use sgd_core::Cancel;
 
 use super::remote_authentication::{AuthenticationMode, AuthenticationRules, RemoteUrls};
@@ -25,9 +25,6 @@ use crate::platform::{
     AgentStatus, FileFilter, FilePicker, KnownFolder, OsFamily, OsPaths, SshClientKind, SystemProbe, ToolDiscovery,
 };
 
-/// Reads the Git executable in use (a closure over the host).
-pub type GitPathFn = Rc<dyn Fn(&App) -> Option<String>>;
-
 /// Raised when the mode or a path changes (the host re-validates). C#: `Changed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthenticationFieldsChanged;
@@ -35,7 +32,6 @@ pub struct AuthenticationFieldsChanged;
 /// C#: `AuthenticationFieldsViewModel`.
 pub struct AuthenticationFields {
     discovery: Arc<ToolDiscovery>,
-    git_path: GitPathFn,
     files: Option<Rc<dyn FilePicker>>,
     modes: Vec<AuthenticationMode>,
     mode: AuthenticationMode,
@@ -59,11 +55,10 @@ pub struct AuthenticationFields {
 impl EventEmitter<AuthenticationFieldsChanged> for AuthenticationFields {}
 
 impl AuthenticationFields {
-    pub fn new(discovery: Arc<ToolDiscovery>, git_path: GitPathFn, files: Option<Rc<dyn FilePicker>>) -> Self {
+    pub fn new(discovery: Arc<ToolDiscovery>, files: Option<Rc<dyn FilePicker>>) -> Self {
         let modes = AuthenticationMode::for_os(discovery.probe().os());
         Self {
             discovery,
-            git_path,
             files,
             modes,
             mode: AuthenticationMode::GIT_DEFAULTS,
@@ -357,7 +352,6 @@ impl AuthenticationFields {
         self.detection_generation += 1;
         let generation = self.detection_generation;
         let kind = self.mode.kind;
-        let git_path = (self.git_path)(cx);
         if kind == GitAuthenticationKind::GitDefaults {
             self.detection_text = None;
             self.is_detecting = false;
@@ -367,7 +361,7 @@ impl AuthenticationFields {
         }
         self.is_detecting = true;
         let discovery = self.discovery.clone();
-        let job = cx.background_spawn(async move { detect_for(&discovery, kind, git_path.as_deref()) });
+        let job = cx.background_spawn(async move { detect_for(&discovery, kind) });
         self.detection_task = cx.spawn(async move |this, cx| {
             let (client, status) = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -420,27 +414,23 @@ impl AuthenticationFields {
 }
 
 /// The client found for the mode and what the OS says about its agent or manager. Blocking file checks.
-fn detect_for(
-    discovery: &ToolDiscovery,
-    kind: GitAuthenticationKind,
-    git_path: Option<&str>,
-) -> (Option<String>, AgentStatus) {
+fn detect_for(discovery: &ToolDiscovery, kind: GitAuthenticationKind) -> (Option<String>, AgentStatus) {
     let mut client: Option<String> = None;
     let mut status = match kind {
         GitAuthenticationKind::HttpsGcm => {
-            let manager = discovery.credential_manager(git_path);
+            let manager = discovery.credential_manager();
             AgentStatus { available: manager.available(), description: manager.description }
         }
         GitAuthenticationKind::Pageant => {
-            client = discovery.ssh_clients(SshClientKind::Plink, git_path).into_iter().next();
+            client = discovery.ssh_clients(SshClientKind::Plink).into_iter().next();
             discovery.pageant()
         }
         GitAuthenticationKind::OpenSshAgent => {
-            client = discovery.ssh_clients(SshClientKind::OpenSsh, git_path).into_iter().next();
+            client = discovery.ssh_clients(SshClientKind::OpenSsh).into_iter().next();
             discovery.open_ssh_agent()
         }
         _ => {
-            client = discovery.ssh_clients(SshClientKind::OpenSsh, git_path).into_iter().next();
+            client = discovery.ssh_clients(SshClientKind::OpenSsh).into_iter().next();
             AgentStatus {
                 available: true,
                 description: if client.is_none() { "No OpenSSH client was found.".into() } else { String::new() },

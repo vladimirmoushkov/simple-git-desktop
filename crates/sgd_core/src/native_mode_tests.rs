@@ -1,0 +1,163 @@
+//! The built-in engine (`Git::native`) starts nothing: every way to run a Git program records the attempt and fails
+//! with `Unsupported`, and the other questions a command Git answers with a process are answered without one.
+
+use super::*;
+
+fn folder() -> PathBuf {
+    std::env::temp_dir()
+}
+
+#[test]
+fn a_native_git_has_no_program_and_says_so() {
+    let git = Git::native(Vec::new());
+    assert!(git.is_native());
+    assert!(git.executable().is_none());
+    assert!(git.cli_attempts().is_empty());
+}
+
+#[test]
+fn every_way_to_run_git_is_refused_and_recorded() {
+    let git = Git::native(Vec::new());
+    let before = Git::cli_attempts_total();
+    let args = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+
+    let run = git.run(&folder(), &["status", "--porcelain"]).unwrap_err();
+    let owned = git
+        .run_with(&folder(), &args(&["-c", "core.quotepath=false", "log", "-n", "1"]), &RunOptions::default())
+        .unwrap_err();
+    let helper = git.inner.process.start_helper(&folder(), &args(&["diff-tree", "--stdin"])).unwrap_err();
+    let stream = git
+        .inner
+        .process
+        .run_owned(&folder(), &args(&["fetch", "origin"]), &RunOptions { interactive: true, ..Default::default() })
+        .unwrap_err();
+
+    for (error, operation) in [(&run, "status"), (&owned, "log"), (&helper, "diff-tree --stdin"), (&stream, "fetch")] {
+        let found = unsupported(error).unwrap_or_else(|| panic!("{error:#} is not Unsupported"));
+        assert_eq!(found.operation, operation);
+        assert!(
+            error.to_string().starts_with(&format!("{operation} isn't supported by the built-in Git engine yet ("))
+        );
+    }
+    assert_eq!(git.cli_attempts(), ["status", "log", "diff-tree --stdin", "fetch"]);
+    assert!(Git::cli_attempts_total() >= before + 4);
+}
+
+#[test]
+fn the_attempt_list_is_bounded_but_the_count_is_not() {
+    let git = Git::native(Vec::new());
+    for _ in 0..100 {
+        let _ = git.run(&folder(), &["status"]);
+    }
+    assert_eq!(git.cli_attempts().len(), 64);
+}
+
+#[test]
+fn locations_version_and_warm_up_start_nothing() {
+    let git = Git::native(Vec::new());
+    let location = RepositoryLocation {
+        common_directory: folder().join("simplegit-none").join(".git"),
+        git_directory: folder().join("simplegit-none").join(".git"),
+        worktree_path: Some(folder().join("simplegit-none")),
+        is_bare: false,
+    };
+    assert!(git.version().is_none());
+    git.warm_up(&location);
+    let locations = git.locations().current().expect("the built-in engine knows its locations at once");
+    assert!(locations.git_version.is_none());
+    assert!(git.locations().confirmed().is_some());
+    assert!(git.local_client_path().is_none());
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
+}
+
+#[test]
+fn unsupported_is_not_a_git_error_a_cancellation_or_an_io_error() {
+    let unsupported_error = unsupported_error("fetch", "it needs a Git program");
+    assert!(unsupported(&unsupported_error).is_some());
+    // Found through added context as well.
+    let wrapped = unsupported_error.context("while fetching");
+    assert_eq!(unsupported(&wrapped).unwrap().requirement, "it needs a Git program");
+    assert_eq!(
+        wrapped.chain().last().unwrap().to_string(),
+        "fetch isn't supported by the built-in Git engine yet (it needs a Git program)."
+    );
+
+    assert!(unsupported(&git_error("fatal: not a git repository", 128)).is_none());
+    assert!(unsupported(&anyhow::anyhow!("a plain error")).is_none());
+    assert!(unsupported(&anyhow::Error::new(std::io::Error::other("disk"))).is_none());
+    assert!(unsupported(&anyhow::Error::new(cancel::Cancelled)).is_none());
+}
+
+#[test]
+fn busy_is_its_own_error_never_unsupported() {
+    let error = busy_error("status", "the index changed while it was read");
+    assert!(unsupported(&error).is_none());
+    assert!(!is_cancelled(&error));
+    let found = busy(&error).expect("busy");
+    assert_eq!(found.operation, "status");
+    let text = found.to_string();
+    assert!(text.contains("Try again") && !text.contains("isn't supported"), "{text}");
+    assert!(busy(&unsupported_error("status", "x")).is_none());
+    assert!(busy(&git_error("fatal", 128)).is_none());
+}
+
+#[test]
+fn a_transient_decline_is_retried_then_returned_and_others_are_not() {
+    use crate::process::Decline;
+    let pause = std::time::Duration::from_millis(1);
+    // Two races, then a read: three calls, the answer.
+    let mut calls = 0;
+    let result = crate::reads::read_with_retries(
+        || {
+            calls += 1;
+            if calls < 3 { Err(Decline::transient("changed")) } else { Ok(calls) }
+        },
+        pause,
+    );
+    assert_eq!(result.unwrap(), 3);
+    // Always racing: the first call and three retries, then the transient decline.
+    let mut calls = 0;
+    let result: Result<(), Decline> = crate::reads::read_with_retries(
+        || {
+            calls += 1;
+            Err(Decline::transient("changed"))
+        },
+        pause,
+    );
+    assert_eq!(calls, 4);
+    assert!(result.unwrap_err().is_transient());
+    // A decline that is not a race is returned at once.
+    let mut calls = 0;
+    let result: Result<(), Decline> = crate::reads::read_with_retries(
+        || {
+            calls += 1;
+            Err(Decline::new("a merge is in progress"))
+        },
+        pause,
+    );
+    assert_eq!(calls, 1);
+    assert!(!result.unwrap_err().is_transient());
+}
+
+#[test]
+fn the_ownership_message_names_the_top_folder_and_is_no_command() {
+    let top = folder().join(format!("simplegit-owner-{}", std::process::id()));
+    let deep = top.join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(top.join(".git")).unwrap();
+    let found = crate::native_open::top_level_of(&deep, &[]);
+    assert!(crate::native::same_path(&found, &top), "{found:?}");
+    // A ceiling folder stops the search before it.
+    let above = crate::native_open::top_level_of(&deep, &[top.as_path()]);
+    assert!(crate::native::same_path(&above, &deep), "{above:?}");
+    let text = crate::native_open::ownership_message(&found);
+    assert!(text.contains(&top.display().to_string()), "{text}");
+    assert!(!text.contains("git config") && !text.contains("call:") && !text.contains("--global"), "{text}");
+    assert!(!text.contains("fatal"), "{text}");
+    let _ = std::fs::remove_dir_all(&top);
+}
+
+#[test]
+fn the_engine_is_described_for_settings_and_diagnostics() {
+    assert!(engine_description().starts_with("built-in (libgit2 1."), "{}", engine_description());
+}

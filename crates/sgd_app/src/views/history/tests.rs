@@ -203,7 +203,7 @@ fn the_context_menu_counts_the_selection_and_leaves_out_what_does_not_apply(cx: 
     assert_eq!(selected_subjects(&mut view), ["Tidy the logging"]);
     assert_eq!(
         menu_labels(&mut view),
-        ["Copy commit ID", "Copy commit message", "Show commit in terminal", "Undo commit…"],
+        ["Copy commit ID", "Copy commit message", "Copy commit details", "Undo commit…"],
         "no cherry-pick on this branch's own history, no squash for one commit"
     );
     view.press("escape");
@@ -413,7 +413,7 @@ fn the_menu_highlights_its_first_item_and_keys_move_and_choose(cx: &mut TestAppC
     view.press("end");
     assert_eq!(highlighted(&mut view), "Undo commit…", "the tip can be undone");
     view.press("up");
-    assert_eq!(highlighted(&mut view), "Show commit in terminal");
+    assert_eq!(highlighted(&mut view), "Copy commit details");
     view.press("home");
     assert_eq!(highlighted(&mut view), "Copy commit ID");
     // A click outside closes it without choosing; focus returns, so the list keys work again.
@@ -422,7 +422,7 @@ fn the_menu_highlights_its_first_item_and_keys_move_and_choose(cx: &mut TestAppC
     // A disabled item is skipped by the keys: on a row that is not the tip, Undo is disabled.
     right_click(&mut view, "commit:2");
     view.press("end");
-    assert_eq!(highlighted(&mut view), "Show commit in terminal");
+    assert_eq!(highlighted(&mut view), "Copy commit details");
     view.press("escape");
     assert!(menu_labels(&mut view).is_empty());
 }

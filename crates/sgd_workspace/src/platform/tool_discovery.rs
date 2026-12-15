@@ -1,9 +1,8 @@
 //! Port of `Platform/ToolDiscovery.cs`.
 //!
-//! Finds Git, editors, SSH clients, Git Credential Manager and SSH agents per OS through a `SystemProbe`. Only fixed,
-//! known locations and PATH are checked; nothing is started (macOS's `/usr/bin/git` is offered only when the
-//! developer tools behind it exist, so discovery never triggers the command-line tools install prompt). Blocking file
-//! checks: call off the UI thread.
+//! Finds editors, SSH clients, Git Credential Manager and SSH agents per OS through a `SystemProbe`. Only fixed,
+//! known locations and PATH are checked; nothing is started. Git itself is never looked for: the app uses its
+//! built-in Git engine, and no tool is derived from a Git installation. Blocking file checks: call off the UI thread.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,10 +16,9 @@ pub struct DetectedTool {
     pub path: String,
 }
 
-/// What the Settings dialog offers: the Git installations and editors found on this machine. C#: `ToolCatalog`.
+/// What the Settings dialog offers: the editors found on this machine. C#: `ToolCatalog`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ToolCatalog {
-    pub git: Vec<String>,
     pub editors: Vec<DetectedTool>,
 }
 
@@ -125,105 +123,7 @@ impl ToolDiscovery {
     }
 
     pub fn discover(&self) -> ToolCatalog {
-        ToolCatalog { git: self.git_candidates(), editors: self.editors() }
-    }
-
-    // ------------------------------------------------------------------ Git
-
-    /// Existing Git executables, most likely first, without duplicates.
-    pub fn git_candidates(&self) -> Vec<String> {
-        self.existing(self.git_locations())
-    }
-
-    fn git_locations(&self) -> Vec<String> {
-        let probe = &*self.probe;
-        let mut locations = Vec::new();
-        match self.os() {
-            OsFamily::Windows => {
-                for directory in OsPaths::path_directories(probe) {
-                    locations.push(self.join(&[&directory, "git.exe"]));
-                }
-                for root in [probe.folder(KnownFolder::ProgramFiles), probe.folder(KnownFolder::ProgramFilesX86)] {
-                    if !root.is_empty() {
-                        locations.push(self.join(&[&root, "Git", "cmd", "git.exe"]));
-                    }
-                }
-                let local = probe.folder(KnownFolder::LocalAppData);
-                if !local.is_empty() {
-                    locations.push(self.join(&[&local, "Programs", "Git", "cmd", "git.exe"]));
-                }
-                let home = probe.folder(KnownFolder::Home);
-                if !home.is_empty() {
-                    locations.push(self.join(&[&home, "scoop", "apps", "git", "current", "cmd", "git.exe"]));
-                }
-            }
-            OsFamily::MacOs => {
-                // /usr/bin/git is a shim that opens the "install command line developer tools" prompt when they are
-                // missing; it counts only when the tools behind it exist.
-                let developer_tools = self.mac_developer_git();
-                for directory in OsPaths::path_directories(probe) {
-                    if directory == "/usr/bin" && developer_tools.is_none() {
-                        continue;
-                    }
-                    locations.push(self.join(&[&directory, "git"]));
-                }
-                locations.push("/opt/homebrew/bin/git".into());
-                locations.push("/usr/local/bin/git".into());
-                if let Some(tools) = developer_tools {
-                    locations.push("/usr/bin/git".into());
-                    locations.push(tools);
-                }
-            }
-            OsFamily::Linux => {
-                for directory in OsPaths::path_directories(probe) {
-                    locations.push(self.join(&[&directory, "git"]));
-                }
-                for fixed in [
-                    "/usr/bin/git",
-                    "/usr/local/bin/git",
-                    "/bin/git",
-                    "/home/linuxbrew/.linuxbrew/bin/git",
-                    "/snap/bin/git",
-                ] {
-                    locations.push(fixed.into());
-                }
-            }
-        }
-        locations
-    }
-
-    /// The Git of the Xcode command-line tools or of Xcode itself, when installed (macOS).
-    pub fn mac_developer_git(&self) -> Option<String> {
-        ["/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git"]
-            .into_iter()
-            .find(|path| self.probe.file_exists(path))
-            .map(str::to_string)
-    }
-
-    /// The Git for Windows installation folder for `…\Git\cmd\git.exe`, `…\Git\bin\git.exe` or
-    /// `…\Git\mingw64\bin\git.exe`; `None` when the path is not inside one.
-    pub fn git_for_windows_root(&self, git_path: Option<&str>) -> Option<String> {
-        let os = self.os();
-        let git_path = git_path?;
-        if os != OsFamily::Windows || git_path.trim().is_empty() || !OsPaths::is_absolute(os, Some(git_path)) {
-            return None;
-        }
-        let mut directory = OsPaths::parent(os, git_path);
-        let mut depth = 0;
-        while let Some(current) = directory {
-            if depth >= 3 {
-                break;
-            }
-            if self.probe.file_exists(&self.join(&[&current, "git-bash.exe"]))
-                || self.probe.file_exists(&self.join(&[&current, "usr", "bin", "ssh.exe"]))
-                    && self.probe.directory_exists(&self.join(&[&current, "cmd"]))
-            {
-                return Some(current);
-            }
-            directory = OsPaths::parent(os, &current);
-            depth += 1;
-        }
-        None
+        ToolCatalog { editors: self.editors() }
     }
 
     // ------------------------------------------------------------------ editors
@@ -333,14 +233,13 @@ impl ToolDiscovery {
 
     /// SSH clients for an authentication mode, preferred first (inconsistency 18 fixed: no made-up fallback folder).
     ///
-    /// - Windows OpenSSH: `System32\OpenSSH\ssh.exe` (it talks to the Windows agent service), then the
-    ///   `usr\bin\ssh.exe` bundled with the selected Git for Windows (only when `git_path` is inside a Git for Windows
-    ///   installation), then PATH.
+    /// - Windows OpenSSH: `System32\OpenSSH\ssh.exe` (it talks to the Windows agent service), then PATH. The copy
+    ///   bundled with Git for Windows is not looked for: nothing is derived from a Git installation.
     /// - Windows Plink: PuTTY-CAC, then PuTTY, under Program Files and Program Files (x86), then PATH.
     /// - macOS: `/usr/bin/ssh`, Homebrew, then PATH. Linux: `/usr/bin/ssh`, `/usr/local/bin/ssh`, then PATH.
     ///
     /// Plink is Windows-only: elsewhere the list is empty.
-    pub fn ssh_clients(&self, kind: SshClientKind, git_path: Option<&str>) -> Vec<String> {
+    pub fn ssh_clients(&self, kind: SshClientKind) -> Vec<String> {
         let os = self.os();
         let probe = &*self.probe;
         let on_path = |file: &str| -> Vec<String> {
@@ -365,9 +264,6 @@ impl ToolDiscovery {
                 if !system.is_empty() {
                     found.push(self.join(&[&system, "OpenSSH", "ssh.exe"]));
                 }
-                if let Some(root) = self.git_for_windows_root(git_path) {
-                    found.push(self.join(&[&root, "usr", "bin", "ssh.exe"]));
-                }
                 found.into_iter().chain(on_path("ssh.exe")).collect()
             }
             (OsFamily::MacOs, SshClientKind::OpenSsh) => {
@@ -387,19 +283,17 @@ impl ToolDiscovery {
 
     // ------------------------------------------------------------------ Git Credential Manager
 
-    /// Git Credential Manager: on Windows the copy bundled with Git for Windows (`mingw64\bin`, or
-    /// `mingw64\libexec\git-core` in older releases) or a standalone install; on macOS the installer's
+    /// Git Credential Manager as a standalone install (never the copy bundled with a Git for Windows installation,
+    /// which would derive a tool from Git); on macOS the installer's
     /// `/usr/local/share/gcm-core` or Homebrew; on Linux PATH, `/usr/local/bin` or the .NET tool.
-    pub fn credential_manager(&self, git_path: Option<&str>) -> CredentialManagerStatus {
-        let found = self.existing(self.credential_manager_locations(git_path)).into_iter().next();
+    pub fn credential_manager(&self) -> CredentialManagerStatus {
+        let found = self.existing(self.credential_manager_locations()).into_iter().next();
         if let Some(path) = found {
             let description = format!("Git Credential Manager · {path}");
             return CredentialManagerStatus { path: Some(path), description };
         }
         let description = match self.os() {
-            OsFamily::Windows => {
-                "Git Credential Manager was not found. It is included with Git for Windows; reinstall Git with it selected."
-            }
+            OsFamily::Windows => "Git Credential Manager was not found. Install it from its GitHub releases.",
             OsFamily::MacOs => {
                 "Git Credential Manager was not found. Install it with \"brew install --cask git-credential-manager\"."
             }
@@ -410,17 +304,11 @@ impl ToolDiscovery {
         CredentialManagerStatus { path: None, description: description.to_string() }
     }
 
-    fn credential_manager_locations(&self, git_path: Option<&str>) -> Vec<String> {
+    fn credential_manager_locations(&self) -> Vec<String> {
         let probe = &*self.probe;
         let mut locations = Vec::new();
         match self.os() {
             OsFamily::Windows => {
-                if let Some(root) = self.git_for_windows_root(git_path) {
-                    for mingw in ["mingw64", "clangarm64", "ucrt64", "mingw32"] {
-                        locations.push(self.join(&[&root, mingw, "bin", "git-credential-manager.exe"]));
-                        locations.push(self.join(&[&root, mingw, "libexec", "git-core", "git-credential-manager.exe"]));
-                    }
-                }
                 for programs in [probe.folder(KnownFolder::ProgramFilesX86), probe.folder(KnownFolder::ProgramFiles)] {
                     if !programs.is_empty() {
                         locations.push(self.join(&[&programs, "Git Credential Manager", "git-credential-manager.exe"]));
@@ -554,118 +442,6 @@ mod tests {
         editors.iter().map(|editor| editor.name.as_str()).collect()
     }
 
-    // ------------------------------------------------------------------ Git
-
-    // C#: Windows_git_comes_from_path_then_git_for_windows_locations
-    #[test]
-    fn windows_git_comes_from_path_then_git_for_windows_locations() {
-        let probe = FakeProbe::new(OsFamily::Windows)
-            .with_files([
-                r"C:\Program Files\Git\cmd\git.exe",
-                r"C:\Users\alex\AppData\Local\Programs\Git\cmd\git.exe",
-                r"D:\tools\git.exe",
-                r"C:\Users\alex\scoop\apps\git\current\cmd\git.exe",
-            ])
-            .with_env("PATH", r"D:\tools;relative\bin;C:\Program Files\Git\cmd");
-        assert_eq!(
-            discovery(probe).git_candidates(),
-            [
-                r"D:\tools\git.exe",
-                r"C:\Program Files\Git\cmd\git.exe",
-                r"C:\Users\alex\AppData\Local\Programs\Git\cmd\git.exe",
-                r"C:\Users\alex\scoop\apps\git\current\cmd\git.exe",
-            ]
-        );
-    }
-
-    // C#: Mac_skips_the_usr_bin_shim_without_developer_tools_and_prefers_homebrew
-    #[test]
-    fn mac_skips_the_usr_bin_shim_without_developer_tools_and_prefers_homebrew() {
-        // Without the command-line tools, /usr/bin/git would open the install prompt: it is never offered.
-        let bare = FakeProbe::new(OsFamily::MacOs)
-            .with_files(["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"])
-            .with_env("PATH", "/usr/bin:/bin:/usr/sbin");
-        assert_eq!(discovery(bare).git_candidates(), ["/opt/homebrew/bin/git", "/usr/local/bin/git"]);
-
-        let tools = FakeProbe::new(OsFamily::MacOs)
-            .with_files(["/usr/bin/git", "/Library/Developer/CommandLineTools/usr/bin/git"])
-            .with_env("PATH", "/usr/bin:/bin");
-        assert_eq!(
-            discovery(tools).git_candidates(),
-            ["/usr/bin/git", "/Library/Developer/CommandLineTools/usr/bin/git"]
-        );
-
-        let xcode = FakeProbe::new(OsFamily::MacOs)
-            .with_files(["/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git"]);
-        assert_eq!(discovery(xcode).git_candidates()[0], "/usr/bin/git");
-    }
-
-    // C#: A_git_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found
-    #[test]
-    fn a_git_reached_through_a_linked_folder_is_listed_once_under_the_first_path_found() {
-        // Merged /usr (Ubuntu 24.04): /bin is a link to /usr/bin, so /bin/git and /usr/bin/git are one file (QA Linux D8).
-        let probe = FakeProbe::new(OsFamily::Linux)
-            .with_files(["/usr/bin/git", "/bin/git"])
-            .with_env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .with_link("/bin", "/usr/bin");
-        assert_eq!(discovery(probe.clone()).git_candidates(), ["/usr/bin/git"]);
-        let reversed = probe.with_env("PATH", "/bin:/usr/bin");
-        assert_eq!(discovery(reversed).git_candidates(), ["/bin/git"]);
-    }
-
-    // C#: The_real_path_resolves_a_linked_folder (this machine's probe; skipped without the symbolic-link privilege).
-    #[test]
-    fn the_real_path_resolves_a_linked_folder() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("usr").join("bin");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("git"), "").unwrap();
-        let link = root.path().join("bin");
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(std::path::Path::new("usr").join("bin"), &link).is_ok();
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(&target, &link).is_ok();
-        if !linked {
-            return; // Windows without the symbolic-link privilege: covered by the simulated probe above.
-        }
-        let probe = MachineProbe;
-        let through_link = probe.real_path(&link.join("git").to_string_lossy());
-        let direct = probe.real_path(&target.join("git").to_string_lossy());
-        assert_eq!(through_link, direct);
-        assert!(probe.file_exists(&direct));
-    }
-
-    // C#: Linux_git_comes_from_path_then_distribution_paths
-    #[test]
-    fn linux_git_comes_from_path_then_distribution_paths() {
-        let probe = FakeProbe::new(OsFamily::Linux)
-            .with_files(["/usr/bin/git", "/home/linuxbrew/.linuxbrew/bin/git", "/opt/git/bin/git"])
-            .with_env("PATH", "/opt/git/bin:/usr/bin");
-        assert_eq!(
-            discovery(probe).git_candidates(),
-            ["/opt/git/bin/git", "/usr/bin/git", "/home/linuxbrew/.linuxbrew/bin/git"]
-        );
-        assert!(discovery(FakeProbe::new(OsFamily::Linux)).git_candidates().is_empty());
-    }
-
-    // C#: Git_for_windows_root_is_found_from_cmd_bin_or_mingw
-    #[test]
-    fn git_for_windows_root_is_found_from_cmd_bin_or_mingw() {
-        let probe = FakeProbe::new(OsFamily::Windows)
-            .with_files([r"C:\Program Files\Git\git-bash.exe", r"C:\Program Files\Git\cmd\git.exe"]);
-        let discovery = discovery(probe);
-        assert_eq!(
-            discovery.git_for_windows_root(Some(r"C:\Program Files\Git\cmd\git.exe")).as_deref(),
-            Some(r"C:\Program Files\Git")
-        );
-        assert_eq!(
-            discovery.git_for_windows_root(Some(r"C:\Program Files\Git\mingw64\bin\git.exe")).as_deref(),
-            Some(r"C:\Program Files\Git")
-        );
-        assert_eq!(discovery.git_for_windows_root(Some(r"D:\tools\git.exe")), None);
-        assert_eq!(discovery.git_for_windows_root(None), None);
-    }
-
     // ------------------------------------------------------------------ editors
 
     // C#: Windows_editors_include_path_user_installs_program_files_and_rider
@@ -703,32 +479,22 @@ mod tests {
 
     // ------------------------------------------------------------------ SSH clients (inconsistency 18)
 
-    // C#: Windows_openssh_prefers_system32_then_the_selected_git_bundle_then_path
+    // Windows OpenSSH: System32 first, then PATH. The copy bundled with Git for Windows is never derived.
     #[test]
-    fn windows_openssh_prefers_system32_then_the_selected_git_bundle_then_path() {
+    fn windows_openssh_prefers_system32_then_path_and_never_derives_a_git_bundle() {
         let probe = FakeProbe::new(OsFamily::Windows)
             .with_files([
                 r"C:\Windows\System32\OpenSSH\ssh.exe",
                 r"C:\Program Files\Git\git-bash.exe",
                 r"C:\Program Files\Git\usr\bin\ssh.exe",
+                r"C:\Program Files\usr\bin\ssh.exe",
                 r"D:\bin\ssh.exe",
             ])
             .with_env("PATH", r"D:\bin");
         assert_eq!(
-            discovery(probe).ssh_clients(SshClientKind::OpenSsh, Some(r"C:\Program Files\Git\cmd\git.exe")),
-            [r"C:\Windows\System32\OpenSSH\ssh.exe", r"C:\Program Files\Git\usr\bin\ssh.exe", r"D:\bin\ssh.exe"]
+            discovery(probe).ssh_clients(SshClientKind::OpenSsh),
+            [r"C:\Windows\System32\OpenSSH\ssh.exe", r"D:\bin\ssh.exe"]
         );
-    }
-
-    // C#: Windows_openssh_without_a_git_path_never_guesses_program_files_usr_bin
-    #[test]
-    fn windows_openssh_without_a_git_path_never_guesses_program_files_usr_bin() {
-        // R32 fell back to "%ProgramFiles%\usr\bin\ssh.exe" when no Git path was known.
-        let probe = FakeProbe::new(OsFamily::Windows)
-            .with_files([r"C:\Program Files\usr\bin\ssh.exe", r"C:\Program Files\Git\usr\bin\ssh.exe"]);
-        let discovery = discovery(probe);
-        assert!(discovery.ssh_clients(SshClientKind::OpenSsh, None).is_empty());
-        assert!(discovery.ssh_clients(SshClientKind::OpenSsh, Some(r"D:\portable\git.exe")).is_empty());
     }
 
     // C#: Plink_prefers_putty_cac_and_is_windows_only
@@ -742,25 +508,22 @@ mod tests {
             ])
             .with_env("PATH", r"D:\bin");
         assert_eq!(
-            discovery(probe).ssh_clients(SshClientKind::Plink, None),
+            discovery(probe).ssh_clients(SshClientKind::Plink),
             [r"C:\Program Files (x86)\PuTTY-CAC\plink.exe", r"C:\Program Files\PuTTY\plink.exe", r"D:\bin\plink.exe"]
         );
         let linux = discovery(FakeProbe::new(OsFamily::Linux).with_files(["/usr/bin/plink"]));
-        assert!(linux.ssh_clients(SshClientKind::Plink, None).is_empty());
+        assert!(linux.ssh_clients(SshClientKind::Plink).is_empty());
     }
 
     // C#: Unix_openssh_clients
     #[test]
     fn unix_openssh_clients() {
         let mac = FakeProbe::new(OsFamily::MacOs).with_files(["/usr/bin/ssh", "/opt/homebrew/bin/ssh"]);
-        assert_eq!(discovery(mac).ssh_clients(SshClientKind::OpenSsh, None), ["/usr/bin/ssh", "/opt/homebrew/bin/ssh"]);
+        assert_eq!(discovery(mac).ssh_clients(SshClientKind::OpenSsh), ["/usr/bin/ssh", "/opt/homebrew/bin/ssh"]);
         let linux = FakeProbe::new(OsFamily::Linux)
             .with_files(["/usr/local/bin/ssh", "/opt/ssh/bin/ssh"])
             .with_env("PATH", "/opt/ssh/bin");
-        assert_eq!(
-            discovery(linux).ssh_clients(SshClientKind::OpenSsh, None),
-            ["/usr/local/bin/ssh", "/opt/ssh/bin/ssh"]
-        );
+        assert_eq!(discovery(linux).ssh_clients(SshClientKind::OpenSsh), ["/usr/local/bin/ssh", "/opt/ssh/bin/ssh"]);
     }
 
     // ------------------------------------------------------------------ GCM and agents
@@ -768,29 +531,31 @@ mod tests {
     // C#: Credential_manager_is_detected_per_os_and_reported_when_missing
     #[test]
     fn credential_manager_is_detected_per_os_and_reported_when_missing() {
-        let windows = FakeProbe::new(OsFamily::Windows).with_files([
+        // The copy inside a Git for Windows installation is not derived from Git: only a standalone install counts.
+        let bundled = FakeProbe::new(OsFamily::Windows).with_files([
             r"C:\Program Files\Git\git-bash.exe",
             r"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe",
         ]);
-        let found = discovery(windows).credential_manager(Some(r"C:\Program Files\Git\cmd\git.exe"));
+        assert!(!discovery(bundled).credential_manager().available());
+        let standalone = FakeProbe::new(OsFamily::Windows)
+            .with_files([r"C:\Program Files\Git Credential Manager\git-credential-manager.exe"]);
+        let found = discovery(standalone).credential_manager();
         assert!(found.available());
-        assert_eq!(found.path.as_deref(), Some(r"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe"));
-        let missing = discovery(FakeProbe::new(OsFamily::Windows)).credential_manager(None);
+        assert_eq!(found.path.as_deref(), Some(r"C:\Program Files\Git Credential Manager\git-credential-manager.exe"));
+        let missing = discovery(FakeProbe::new(OsFamily::Windows)).credential_manager();
         assert!(!missing.available());
-        assert!(missing.description.contains("included with Git for Windows"));
+        assert!(missing.description.contains("was not found"));
 
         let mac = FakeProbe::new(OsFamily::MacOs).with_files(["/usr/local/share/gcm-core/git-credential-manager"]);
         assert_eq!(
-            discovery(mac).credential_manager(None).path.as_deref(),
+            discovery(mac).credential_manager().path.as_deref(),
             Some("/usr/local/share/gcm-core/git-credential-manager")
         );
-        assert!(
-            discovery(FakeProbe::new(OsFamily::MacOs)).credential_manager(None).description.contains("brew install")
-        );
+        assert!(discovery(FakeProbe::new(OsFamily::MacOs)).credential_manager().description.contains("brew install"));
 
         let linux = FakeProbe::new(OsFamily::Linux).with_files(["/home/alex/.dotnet/tools/git-credential-manager"]);
         assert_eq!(
-            discovery(linux).credential_manager(None).path.as_deref(),
+            discovery(linux).credential_manager().path.as_deref(),
             Some("/home/alex/.dotnet/tools/git-credential-manager")
         );
     }

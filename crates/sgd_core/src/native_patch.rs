@@ -141,7 +141,7 @@ pub(crate) fn try_small_working_patch(
     let index_path = location.git_directory.join("index");
     let index_write = std::fs::metadata(&index_path).ok()?.modified().ok()?;
 
-    let lease = git.native().open(git, worktree, location)?;
+    let lease = git.engine().open(git, worktree, location)?;
     let repo = lease.repository();
     let config = repo.config().ok()?;
     if !repo.workdir().is_some_and(|w| same_path(w, worktree))
@@ -151,7 +151,7 @@ pub(crate) fn try_small_working_patch(
     {
         return None;
     }
-    let abbreviation = git.native().abbreviations.cached(&location.common_directory)?;
+    let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -164,7 +164,7 @@ pub(crate) fn try_small_working_patch(
     }
 
     // The parsed index is current (checked by size and write time); a reused handle's Index object may not be.
-    let index = git.native().indexes.read(&index_path)?;
+    let index = git.engine().indexes.read(&index_path)?;
     if index.has_extension("link") || index.has_extension("sdir") {
         return None;
     }
@@ -256,9 +256,9 @@ pub(crate) fn try_small_commit_patch(
     let system_files = git.standard_attribute_files()?;
     let limit = git.read_options().native_patch_byte_limit;
     let index_path = location.git_directory.join("index");
-    let index = git.native().indexes.read(&index_path)?;
+    let index = git.engine().indexes.read(&index_path)?;
 
-    let lease = git.native().open(git, &object_directory(location), location)?;
+    let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
     let config = repo.config().ok()?;
     if !can_read_commit_objects(repo, location)
@@ -267,7 +267,7 @@ pub(crate) fn try_small_commit_patch(
     {
         return None;
     }
-    let abbreviation = git.native().abbreviations.cached(&location.common_directory)?;
+    let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
     let after_commit = repo.find_commit(Oid::from_str(commit_id).ok()?).ok()?;
     let after = after_commit.tree().ok()?;
     let before = match request.parent.as_deref() {
@@ -329,13 +329,13 @@ pub(crate) fn try_blob_side(
         return None;
     }
     git.standard_attribute_files()?;
-    let lease = git.native().open(git, &object_directory(location), location)?;
+    let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
     if !can_read_commit_objects(repo, location) {
         return None;
     }
     let oid = if revision.is_empty() {
-        let index = git.native().indexes.read(&location.git_directory.join("index"))?;
+        let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
         if index.has_extension("link") || index.has_extension("sdir") {
             return None;
         }

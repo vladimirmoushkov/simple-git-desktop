@@ -12,7 +12,6 @@
 //! `configured_identity` takes no token).
 
 use std::cell::RefCell;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,10 +21,7 @@ use futures::future::{LocalBoxFuture, Shared};
 use gpui::{App, AppContext as _, Entity, EventEmitter};
 use sgd_core::{Cancel, Git, GitSpeedUpState, RepositoryLocation};
 
-use super::authentication_fields::GitPathFn;
-use super::{
-    AuthenticationFields, GitIdentity, SavedGitDiscovery, SettingsStore, UpdateCheck, remote_authentication::*,
-};
+use super::{AuthenticationFields, GitIdentity, SettingsStore, UpdateCheck, remote_authentication::*};
 use crate::dialogs::DialogService;
 use crate::operations::OperationTracker;
 use crate::platform::{OsFamily, PlatformServices, ToolCatalog, ToolDiscovery};
@@ -34,8 +30,8 @@ use crate::threading::Clock;
 /// A read several parties wait for (C#: a `Task` field awaited twice).
 pub type SharedFuture<T> = Shared<LocalBoxFuture<'static, T>>;
 
-/// A read cached for the Git path it was made for.
-type CachedRead<T> = Rc<RefCell<Option<(Option<String>, SharedFuture<T>)>>>;
+/// A read cached once per host.
+type CachedRead<T> = Rc<RefCell<Option<SharedFuture<T>>>>;
 
 /// Makes a shared future of a ready value.
 pub fn ready_shared<T: Clone + 'static>(value: T) -> SharedFuture<T> {
@@ -56,10 +52,6 @@ pub struct OpenCheckout {
 pub trait SettingsShell {
     /// The open checkout, if any (C#: `Workspace.Session`).
     fn session(&self, cx: &App) -> Option<OpenCheckout>;
-
-    /// Settings changed the Git executable: reopen the checkout with it (C#: `UseGit`; the host's `SavedGitDiscovery`
-    /// is told by the caller of this, as in `SettingsFeature.UseGit`).
-    fn use_git(&self, path: Option<String>, cx: &mut App);
 
     /// A repository's settings were saved: re-read its remotes and refresh the open checkout if it is that
     /// repository and idle (C#: `RepositorySaved`).
@@ -105,12 +97,12 @@ pub struct SettingsHost {
     pub platform: PlatformServices,
     pub discovery: Arc<ToolDiscovery>,
     pub clock: Arc<dyn Clock>,
-    pub saved_git: Arc<SavedGitDiscovery>,
+    /// The built-in Git engine, for settings work when no checkout is open.
+    engine: Git,
     pub shell: Rc<dyn SettingsShell>,
     pub speed_up_read: Arc<dyn SpeedUpRead>,
     pub diagnostics: Entity<DiagnosticsSignal>,
     tools: Rc<RefCell<Option<SharedFuture<ToolCatalog>>>>,
-    git_instance: CachedRead<Option<Git>>,
     global_identity: CachedRead<Option<GitIdentity>>,
 }
 
@@ -127,7 +119,7 @@ impl SettingsHost {
         platform: PlatformServices,
         discovery: Arc<ToolDiscovery>,
         clock: Arc<dyn Clock>,
-        saved_git: Arc<SavedGitDiscovery>,
+        engine: Git,
         shell: Rc<dyn SettingsShell>,
         cx: &mut App,
     ) -> Self {
@@ -139,12 +131,11 @@ impl SettingsHost {
             platform,
             discovery,
             clock,
-            saved_git,
+            engine,
             shell,
             speed_up_read: Arc::new(CoreSpeedUpRead),
             diagnostics: cx.new(|_| DiagnosticsSignal),
             tools: Rc::new(RefCell::new(None)),
-            git_instance: Rc::new(RefCell::new(None)),
             global_identity: Rc::new(RefCell::new(None)),
         }
     }
@@ -153,15 +144,8 @@ impl SettingsHost {
         self.discovery.probe().os()
     }
 
-    /// The Git executable in use (saved in Settings, else discovered); `None` until discovery ran or when none
-    /// exists. C#: `GitPath`.
-    pub fn git_path(&self, cx: &App) -> Option<String> {
-        self.saved_git
-            .current()
-            .or_else(|| self.settings.read(cx).current().git_path.clone().filter(|path| !path.trim().is_empty()))
-    }
-
-    /// Installed Git and editors, discovered once per session on a worker. C#: `Tools`.
+    /// Installed editors, discovered once per session on a worker. C#: `Tools`. (Git is not discovered: the app has its
+    /// own engine.)
     pub fn tools(&self, cx: &mut App) -> SharedFuture<ToolCatalog> {
         if let Some(tools) = &*self.tools.borrow() {
             return tools.clone();
@@ -187,41 +171,18 @@ impl SettingsHost {
         drop(self.tools(cx));
     }
 
-    /// A Git instance for settings work (remote reads, GCM): the open checkout's, or one for `git_path`.
-    /// C#: `GitAsync`.
-    pub fn git(&self, cx: &mut App) -> SharedFuture<Option<Git>> {
-        if let Some(session) = self.shell.session(cx) {
-            return ready_shared(Some(session.git));
-        }
-        let path = self.git_path(cx);
-        if let Some((cached, git)) = &*self.git_instance.borrow()
-            && *cached == path
-        {
-            return git.clone();
-        }
-        let saved = self.saved_git.clone();
-        let wanted = path.clone();
-        let created = cx
-            .background_spawn(async move {
-                use crate::platform::GitDiscovery as _;
-                let found = wanted.or_else(|| saved.find_git());
-                found
-                    .filter(|executable| Path::new(executable).is_file())
-                    .map(|executable| Git::with_executable(executable.into()))
-            })
-            .boxed_local()
-            .shared();
-        *self.git_instance.borrow_mut() = Some((path, created.clone()));
-        created
+    /// The Git for settings work (remote reads, accounts): the open checkout's, else the app's engine. C#: `GitAsync`.
+    pub fn git(&self, cx: &App) -> SharedFuture<Option<Git>> {
+        ready_shared(Some(match self.shell.session(cx) {
+            Some(session) => session.git,
+            None => self.engine.clone(),
+        }))
     }
 
     /// The global Git identity (3 s limit; `None` when unset or unreadable), read once per Git. C#:
     /// `GlobalIdentityAsync`.
     pub fn global_identity(&self, cx: &mut App) -> SharedFuture<Option<GitIdentity>> {
-        let path = self.git_path(cx);
-        if let Some((cached, read)) = &*self.global_identity.borrow()
-            && *cached == path
-        {
+        if let Some(read) = &*self.global_identity.borrow() {
             return read.clone();
         }
         let git = self.git(cx);
@@ -239,33 +200,16 @@ impl SettingsHost {
             })
             .boxed_local()
             .shared();
-        *self.global_identity.borrow_mut() = Some((path, read.clone()));
+        *self.global_identity.borrow_mut() = Some(read.clone());
         read
-    }
-
-    /// The Git the host made for itself (no checkout open) stops its helpers; the next `git` makes another. Call
-    /// when Settings changed the Git executable (C#: `UseGit` resets both caches) and on exit.
-    pub fn forget_git(&self) {
-        *self.git_instance.borrow_mut() = None;
-        *self.global_identity.borrow_mut() = None;
     }
 
     /// New authentication fields bound to this machine's discovery and the Git in use. C#:
     /// `CreateAuthenticationFields`.
     pub fn create_authentication_fields(&self, cx: &mut App) -> Entity<AuthenticationFields> {
-        let host = self.clone();
-        let git_path: GitPathFn = Rc::new(move |cx| host.git_path(cx));
         let discovery = self.discovery.clone();
         let files = self.platform.files.clone();
-        cx.new(|_| AuthenticationFields::new(discovery, git_path, Some(files)))
-    }
-
-    /// Settings changed the Git executable: this host's caches for the old Git are dropped, the saved discovery
-    /// follows and the shell reopens the checkout. C#: `SettingsFeature.UseGit`.
-    pub fn use_git(&self, path: Option<String>, cx: &mut App) {
-        self.saved_git.use_git(path.clone());
-        self.forget_git();
-        self.shell.use_git(path, cx);
+        cx.new(|_| AuthenticationFields::new(discovery, Some(files)))
     }
 
     /// Raises `DiagnosticsCopied`: Copy diagnostics put its text on the clipboard.
@@ -278,8 +222,8 @@ impl SettingsHost {
         &self,
         git: &Git,
         authentication: Option<&super::GitAuthentication>,
-        cx: &App,
+        _cx: &App,
     ) -> anyhow::Result<TransportRoute> {
-        TransportRoute::for_session(git, self.git_path(cx).as_deref(), authentication, self.os())
+        TransportRoute::for_session(git, authentication, self.os())
     }
 }

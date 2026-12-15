@@ -191,6 +191,25 @@ impl GitLocationResolver {
         }
     }
 
+    /// A resolver whose answer is known and final: no process, no cache file, no background thread (the built-in
+    /// engine's, from its configuration context).
+    pub(crate) fn fixed(locations: GitLocations) -> GitLocationResolver {
+        GitLocationResolver {
+            shared: Arc::new(Shared {
+                executable: PathBuf::new(),
+                environment: HashMap::new(),
+                run_git: Box::new(|_, _| None),
+                state: Mutex::new(State {
+                    locations: Some(locations),
+                    confirmation_started: true,
+                    confirmed: true,
+                    finished: true,
+                }),
+                done: Condvar::new(),
+            }),
+        }
+    }
+
     /// The locations if known now; otherwise None and a background resolution is started.
     pub fn current(&self) -> Option<GitLocations> {
         let mut state = self.shared.state.lock().unwrap();

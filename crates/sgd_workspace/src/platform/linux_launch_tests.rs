@@ -169,9 +169,9 @@ fn launchers_run_xdg_open_dbus_and_terminals_from_path() {
     assert!(log[5].ends_with(&format!("|{file}")), "{}", log[5]);
 }
 
-// C#: Discovery_finds_fake_git_ssh_and_gcm_on_path
+// C#: Discovery_finds_fake_git_ssh_and_gcm_on_path (Git itself is no longer looked for)
 #[test]
-fn discovery_finds_fake_git_ssh_and_gcm_on_path() {
+fn discovery_finds_fake_ssh_and_gcm_on_path() {
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -181,8 +181,7 @@ fn discovery_finds_fake_git_ssh_and_gcm_on_path() {
     test.fake("git-credential-manager", 0);
     let discovery = ToolDiscovery::new(test.probe.clone());
     let bin = |name: &str| test.bin.join(name).to_string_lossy().into_owned();
-    assert_eq!(discovery.git_candidates()[0], bin("git"));
-    assert!(discovery.ssh_clients(SshClientKind::OpenSsh, None).contains(&bin("ssh")));
-    assert!(discovery.ssh_clients(SshClientKind::Plink, None).is_empty());
-    assert_eq!(discovery.credential_manager(None).path, Some(bin("git-credential-manager")));
+    assert!(discovery.ssh_clients(SshClientKind::OpenSsh).contains(&bin("ssh")));
+    assert!(discovery.ssh_clients(SshClientKind::Plink).is_empty());
+    assert_eq!(discovery.credential_manager().path, Some(bin("git-credential-manager")));
 }

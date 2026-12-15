@@ -21,7 +21,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use sgd_core::Git;
 use sgd_workspace::dialogs::{AnyDialog, DialogModel, DialogService};
 use sgd_workspace::operations::OperationTracker;
-use sgd_workspace::platform::{FileWatcher, GitDiscovery, OsInfo};
+use sgd_workspace::platform::{FileWatcher, OsInfo};
 use sgd_workspace::settings::{AppSettings, SettingsLocation, SettingsStore};
 use sgd_workspace::shell::{ComposerViewModel, ShellOptions, ShellViewModel};
 use sgd_workspace::workflow::{
@@ -66,7 +66,11 @@ fn environment() -> &'static Environment {
         }
         let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
             Some(chosen) => PathBuf::from(chosen),
-            None => Git::find().expect("Git is required for these tests.").executable.as_ref().clone(),
+            None => Git::find()
+                .expect("Git is required for these tests.")
+                .executable()
+                .expect("a command Git")
+                .to_path_buf(),
         };
         Environment { root, git }
     })
@@ -118,19 +122,6 @@ pub fn git() -> Git {
     // once on every system (C#: `ConfirmLocationsAsync`).
     git.locations().confirmed();
     git
-}
-
-/// The app's Git discovery, pointed at the test's Git (C#: `ChangesHarness.Discovery`, `FixedGitDiscovery`).
-pub struct TestDiscovery;
-
-impl GitDiscovery for TestDiscovery {
-    fn find_git(&self) -> Option<String> {
-        Some(git_executable().display().to_string())
-    }
-
-    fn candidates(&self) -> Vec<String> {
-        vec![git_executable().display().to_string()]
-    }
 }
 
 /// A temporary folder for one test, deleted when dropped (C#: `TestGit.NewRoot`, `HistorySandbox`). Commits get
@@ -393,13 +384,36 @@ impl Harness {
         settings_folder: Rc<Sandbox>,
         configure: impl FnOnce(&mut AppSettings),
     ) -> Harness {
+        let harness = Self::start(cx, git(), Some(checkout), watcher, settings_folder, configure);
+        let opened = pump(cx, |cx| {
+            harness.controller.read_with(cx, |c, _| !c.is_opening())
+                || harness.operations.read_with(cx, |o, _| o.has_error())
+        });
+        assert!(opened, "the checkout did not open");
+        let error =
+            harness.operations.read_with(cx, |o, _| o.error().map(|e| format!("{}: {:?}", e.summary, e.details)));
+        assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "the checkout did not open: {error:?}");
+        harness.when_idle(cx);
+        harness
+    }
+
+    /// The shell over `git`, started on `checkout` (none: the Welcome view), without waiting for or asserting anything:
+    /// for the tests that look at a checkout that does not open.
+    pub fn start(
+        cx: &mut TestAppContext,
+        git: Git,
+        checkout: Option<&Path>,
+        watcher: Option<Arc<dyn FileWatcher>>,
+        settings_folder: Rc<Sandbox>,
+        configure: impl FnOnce(&mut AppSettings),
+    ) -> Harness {
         let mut settings = SettingsStore::new(SettingsLocation::new(settings_folder.path(&["settings.json"])));
         settings.load();
         settings.update(configure);
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {
-                    discovery: Arc::new(TestDiscovery),
+                    git,
                     watcher,
                     settings,
                     comparisons: None,
@@ -409,7 +423,7 @@ impl Harness {
                 cx,
             )
         });
-        shell.update(cx, |shell, cx| shell.start(Some(checkout), cx));
+        shell.update(cx, |shell, cx| shell.start(checkout, cx));
         let (controller, operations) =
             shell.read_with(cx, |shell, _| (shell.workspace().clone(), shell.operations().clone()));
         let (changes, history, stashes) = controller.read_with(cx, |controller, _| {
@@ -424,7 +438,7 @@ impl Harness {
                 shell.settings().clone(),
             )
         });
-        let harness = Harness {
+        Harness {
             shell,
             controller,
             changes,
@@ -437,17 +451,7 @@ impl Harness {
             dialogs,
             settings,
             settings_folder,
-        };
-        let opened = pump(cx, |cx| {
-            harness.controller.read_with(cx, |c, _| !c.is_opening())
-                || harness.operations.read_with(cx, |o, _| o.has_error())
-        });
-        assert!(opened, "the checkout did not open");
-        let error =
-            harness.operations.read_with(cx, |o, _| o.error().map(|e| format!("{}: {:?}", e.summary, e.details)));
-        assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "the checkout did not open: {error:?}");
-        harness.when_idle(cx);
-        harness
+        }
     }
 
     /// No operation runs and the reads started after it have settled (C#: `WhenIdleAsync`).

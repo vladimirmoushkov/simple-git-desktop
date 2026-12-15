@@ -7,7 +7,7 @@ use super::{CommandFlags, CommandRegistry, CommandSpec};
 pub const COPY_COMMIT_ID: &str = "history.copyCommitId";
 pub const COPY_SHOWN_COMMIT_ID: &str = "history.copyShownCommitId";
 pub const COPY_COMMIT_MESSAGE: &str = "history.copyCommitMessage";
-pub const SHOW_IN_TERMINAL: &str = "history.showInTerminal";
+pub const COPY_COMMIT_DETAILS: &str = "history.copyCommitDetails";
 pub const NEWER_COMMITS: &str = "history.newer";
 pub const OLDER_COMMITS: &str = "history.older";
 pub const SEARCH: &str = "history.search";
@@ -55,11 +55,11 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .access_scope(MENU_SCOPE),
     )?;
     registry.register(
-        CommandSpec::new(SHOW_IN_TERMINAL, "Show commit in terminal")
-            .description("Run git show for this commit in a terminal")
-            .icon("IconTerminal")
+        CommandSpec::new(COPY_COMMIT_DETAILS, "Copy commit details")
+            .description("Copy the ID, author, date and subject of this commit")
+            .icon("IconCopy")
             .flags(needs)
-            .access_key('r')
+            .access_key('t')
             .access_scope(MENU_SCOPE),
     )?;
     registry.register(

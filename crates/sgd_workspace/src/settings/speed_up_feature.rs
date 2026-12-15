@@ -19,7 +19,6 @@ use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task};
 use sgd_core::{Cancel, Git, GitSpeedUpResult, RepositoryLocation};
 
 use super::{PathKeys, RecentRepository, SettingsStore};
-use crate::header::GIT_NOT_FOUND;
 use crate::operations::{NoticeAction, OperationError, OperationId, OperationOptions, OperationTracker};
 use crate::platform::OsFamily;
 use crate::workflow::{WorkspaceController, WorkspaceSession};
@@ -113,7 +112,9 @@ impl SpeedUpFeature {
     /// answer is yes and offers Undo; otherwise (Clone) the user ticked the checkbox. A bare repository has no
     /// working files and is left alone.
     pub fn after_added(&mut self, session: &WorkspaceSession, silent: bool, cx: &mut Context<Self>) -> Task<bool> {
-        if session.location.is_bare || silent && !self.default_choice(cx) {
+        // The built-in engine cannot turn Git's speed-ups on (a Git program does): nothing is tried, so an add never
+        // fails for it.
+        if session.git.is_native() || session.location.is_bare || silent && !self.default_choice(cx) {
             return Task::ready(false);
         }
         self.turn_on(session.git.clone(), session.location.clone(), session.repository_name.clone(), silent, cx)
@@ -250,10 +251,15 @@ impl SpeedUpFeature {
 
     // ------------------------------------------------------------------ the repositories already in the list
 
-    /// The first start of this version: when the list (as loaded) has repositories whose folders exist, asks once in
+    /// The first start of this version, with a command Git only (never under the built-in engine): when the list (as loaded) has repositories whose folders exist, asks once in
     /// the status row, after the startup open, "Speed up Git for N repositories in your list?" with Speed up and Not
     /// now. It never asks again, whatever the answer; an empty list is never asked about.
     pub fn offer_once(&mut self, listed: Vec<RecentRepository>, cx: &mut Context<Self>) {
+        // Speed up Git turns on Git's own file monitor and cache, which the built-in engine cannot do: the offer could
+        // only fail, so it is not made and the one-time flag stays unused for the day a Git program is used again.
+        if self.workspace.read(cx).git().is_native() {
+            return;
+        }
         if self.settings.read(cx).current().speed_up_git_offered {
             return;
         }
@@ -313,14 +319,9 @@ impl SpeedUpFeature {
         });
         let Ok(handle) = started else { return };
         let id = handle.id();
-        let shared = self.workspace.update(cx, |workspace, cx| workspace.git(cx));
+        let shared = self.workspace.read(cx).git();
         let (workspace, operations, calls) = (self.workspace.clone(), self.operations.clone(), self.git.clone());
         cx.spawn(async move |_, cx| {
-            let Some(shared) = shared.await else {
-                operations
-                    .update(cx, |tracker, cx| tracker.fail(id, OperationError::from_text(GIT_NOT_FOUND, None), cx));
-                return;
-            };
             let (mut done, mut missing, mut bare) = (0usize, 0usize, 0usize);
             let mut failures: Vec<(String, String)> = Vec::new();
             for (index, entry) in entries.iter().enumerate() {

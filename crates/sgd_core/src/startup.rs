@@ -35,15 +35,16 @@ pub struct StartupRead {
     pub started: Instant,
 }
 
-/// Starts `find` + `open` + `status` for `path` on a new thread and returns at once.
-pub fn start_read(path: PathBuf) -> StartupRead {
+/// Starts `open` + `status` for `path` on a new thread and returns at once. `git` is the app's own instance: the read
+/// and the session that adopts it share one engine, so its caches and its refused-command record are not split.
+pub fn start_read(path: PathBuf, git: Git) -> StartupRead {
     let slot: Arc<Slot> = Arc::new((Mutex::new(State::Running), Condvar::new()));
     let started = Instant::now();
     let worker = slot.clone();
     std::thread::Builder::new()
         .name("sgd-startup-read".into())
         .spawn(move || {
-            let result = read(path);
+            let result = read(path, git);
             *worker.0.lock().unwrap() = State::Ready(Box::new(result));
             worker.1.notify_all();
         })
@@ -51,18 +52,9 @@ pub fn start_read(path: PathBuf) -> StartupRead {
     StartupRead { slot, started }
 }
 
-fn read(path: PathBuf) -> Result<StartupResult> {
-    let t = Instant::now();
-    let git = Git::find()?;
-    let find_ms = ms(t);
-    // The version (one process) is needed by the first in-process History read. It runs beside open and status and
-    // is not waited for: a History read that comes first waits for the same process, never starts a second one.
-    {
-        let git = git.clone();
-        std::thread::spawn(move || {
-            let _ = git.version();
-        });
-    }
+fn read(path: PathBuf, git: Git) -> Result<StartupResult> {
+    // The built-in engine: nothing is looked for and no version is read (`find_ms` stays in the trace as 0).
+    let find_ms = 0.0;
     let t = Instant::now();
     let location = git.open(&path)?;
     let open_ms = ms(t);

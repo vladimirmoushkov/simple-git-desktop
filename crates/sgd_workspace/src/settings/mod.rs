@@ -22,7 +22,6 @@ mod remote_authentication;
 #[cfg(test)]
 mod remote_dialog_tests;
 mod repository_settings_dialog;
-mod saved_git_discovery;
 mod settings_dialog;
 #[cfg(test)]
 mod settings_dialog_tests;
@@ -48,7 +47,6 @@ pub use commit_identities::{
 pub use json::Json;
 pub use path_keys::PathKeys;
 pub use release_version::ReleaseVersion;
-pub use saved_git_discovery::SavedGitDiscovery;
 pub use settings_location::{SettingsLocation, SettingsProblem};
 pub use settings_store::{SettingsChanged, SettingsStore};
 pub use update_check::{AvailableUpdate, ReleaseInfo, UpdateCheck, UpdateCheckOutcome, UpdateChecked};

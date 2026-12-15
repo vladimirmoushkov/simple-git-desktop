@@ -281,7 +281,6 @@ impl TransportRoute {
     /// C#: `For`. Blocking only in `GitAuthentication::to_core`'s checks (none): cheap.
     pub fn for_session(
         session: &Git,
-        git_path: Option<&str>,
         authentication: Option<&GitAuthentication>,
         os: OsFamily,
     ) -> anyhow::Result<TransportRoute> {
@@ -290,12 +289,12 @@ impl TransportRoute {
             let core = authentication.map(GitAuthentication::to_core).transpose()?;
             return Ok(TransportRoute { git: session.clone(), authentication: core, uses_own_environment: false });
         }
-        let Some(git_path) = git_path.filter(|path| !path.trim().is_empty()) else {
-            anyhow::bail!("Choose Git in Settings.");
-        };
-        let setup = AuthenticationRules::setup(authentication, os)?;
-        let git = Git::with_environment(git_path.into(), setup.environment);
-        Ok(TransportRoute { git, authentication: None, uses_own_environment: true })
+        // A mode Core does not handle itself needs another program's environment around a Git program: the built-in
+        // engine has no such program, so the route is not available (yet).
+        Err(anyhow::Error::new(sgd_core::Unsupported {
+            operation: "Remote commands with this authentication mode".into(),
+            requirement: "the mode needs a Git program, and the built-in Git engine does not run one".into(),
+        }))
     }
 }
 

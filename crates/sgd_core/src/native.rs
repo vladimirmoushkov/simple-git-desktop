@@ -6,7 +6,7 @@
 use crate::Git;
 use crate::model::*;
 use crate::parse::operation;
-use crate::process::full_path;
+use crate::process::{Decline, OrDecline, full_path};
 use git2::{Delta, Oid, Repository, StatusOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -201,6 +201,28 @@ impl Git {
     /// locations are known, libgit2 reads the same configuration files, and no environment variable changes what Git
     /// reads. None means "use Git's command line" (C#: `GitProcess.StandardAttributeFiles`).
     pub(crate) fn standard_attribute_files(&self) -> Option<Vec<PathBuf>> {
+        if self.is_native() {
+            return self.native_attribute_files().ok();
+        }
+        self.command_attribute_files().ok()
+    }
+
+    /// `standard_attribute_files` with the reason when it declines (what `Unsupported` carries in native mode).
+    pub(crate) fn standard_attribute_files_reason(&self) -> Result<Vec<PathBuf>, Decline> {
+        if self.is_native() {
+            return self.native_attribute_files();
+        }
+        self.command_attribute_files()
+    }
+
+    /// The built-in engine's: its configuration context names the files, or the variable that blocks the read.
+    fn native_attribute_files(&self) -> Result<Vec<PathBuf>, Decline> {
+        let context = self.config_context();
+        context.activate()?;
+        Ok(context.attribute_files().to_vec())
+    }
+
+    fn command_attribute_files(&self) -> Result<Vec<PathBuf>, Decline> {
         const CHANGING: [&str; 13] = [
             "GIT_CONFIG",
             "GIT_CONFIG_GLOBAL",
@@ -218,33 +240,37 @@ impl Git {
         ];
         // C#: `Variable`: this instance's environment first, then the process's.
         let variable = |key: &str| self.variable(key).filter(|v| !v.is_empty());
-        if CHANGING.iter().any(|key| variable(key).is_some()) {
-            return None;
+        if let Some(key) = CHANGING.iter().find(|key| variable(key).is_some()) {
+            return Err(Decline::new(format!("{key} is set, and Git and libgit2 may not read it alike")));
         }
         if let Some(count) = variable("GIT_CONFIG_COUNT").and_then(|c| c.parse::<i32>().ok()) {
             if !(0..=64).contains(&count) {
-                return None;
+                return Err(Decline::new("GIT_CONFIG_COUNT is out of range"));
             }
             for index in 0..count {
-                let key = variable(&format!("GIT_CONFIG_KEY_{index}"))?.to_ascii_lowercase();
+                let key = variable(&format!("GIT_CONFIG_KEY_{index}"))
+                    .or_decline("GIT_CONFIG_COUNT is set without all of its keys")?
+                    .to_ascii_lowercase();
                 let allowed = matches!(key.as_str(), "core.fsmonitor" | "core.hookspath" | "core.untrackedcache")
                     || ["protocol.", "maintenance.", "gc.", "credential."].iter().any(|prefix| key.starts_with(prefix));
                 if !allowed {
-                    return None;
+                    return Err(Decline::new(format!("GIT_CONFIG_COUNT sets {key}")));
                 }
             }
         }
         if let Some(program_data) = env("ProgramData")
             && Path::new(&program_data).join("Git").join("config").exists()
         {
-            return None; // Read by one implementation and not necessarily the other.
+            return Err(Decline::new("a system configuration file in the program-data folder exists"));
         }
         // Known from `git var -l` (or its cache file, or Git for Windows' layout) on every system; until then the
         // command line answers (C#: `_locations.Current`).
-        let locations = self.locations().current()?;
-        let system = locations.attributes_system.clone()?;
+        let locations =
+            self.locations().current().or_decline("where this Git reads its configuration is not known yet")?;
+        let system =
+            locations.attributes_system.clone().or_decline("this Git's system attributes file is not known")?;
         if !align_search_paths(&locations) {
-            return None;
+            return Err(Decline::new("this Git's configuration folders differ from what libgit2 searches"));
         }
         let mut files = vec![system];
         files.extend(locations.attributes_global.clone());
@@ -254,7 +280,7 @@ impl Git {
         {
             files.push(full_path(mingw.join("etc").join("gitattributes")));
         }
-        Some(files)
+        Ok(files)
     }
 
     /// The configuration files every repository's handle and helper depend on (C#: `SharedConfigFiles`).
@@ -274,7 +300,6 @@ impl Git {
 /// the system file is named `gitconfig` and the global files are exactly `<home>/.gitconfig` and
 /// `<xdg>/git/config`. A second Git that needs other folders is refused: the first one stays.
 fn align_search_paths(locations: &crate::locations::GitLocations) -> bool {
-    static ALIGNED: Mutex<Option<(PathBuf, PathBuf, PathBuf)>> = Mutex::new(None);
     let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
     let Some(system) = locations.config_system.as_deref().filter(|path| name(path).as_deref() == Some("gitconfig"))
     else {
@@ -290,23 +315,16 @@ fn align_search_paths(locations: &crate::locations::GitLocations) -> bool {
         return false;
     }
     let (Some(system), Some(home), Some(xdg)) = (system.parent(), home.parent(), xdg.parent()) else { return false };
-    let wanted = (system.to_path_buf(), home.to_path_buf(), xdg.to_path_buf());
-    let mut aligned = ALIGNED.lock().unwrap();
-    if let Some(current) = aligned.as_ref() {
-        return *current == wanted;
-    }
-    // SAFETY: libgit2's search paths are process-wide; this runs under the lock, once, before the first handle is
-    // opened with them.
-    let set = unsafe {
-        use git2::{ConfigLevel, opts::set_search_path};
-        set_search_path(ConfigLevel::System, &wanted.0).is_ok()
-            && set_search_path(ConfigLevel::Global, &wanted.1).is_ok()
-            && set_search_path(ConfigLevel::XDG, &wanted.2).is_ok()
-    };
-    if set {
-        *aligned = Some(wanted);
-    }
-    set
+    crate::config_context::set_search_paths(
+        crate::config_context::SearchPaths {
+            system: Some(system.to_path_buf()),
+            global: Some(home.to_path_buf()),
+            xdg: Some(xdg.to_path_buf()),
+            programdata: None,
+        },
+        crate::config_context::Owner::Command,
+    )
+    .is_ok()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -508,6 +526,18 @@ pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
     config.get_entry(key).is_ok()
 }
 
+/// Why a configuration cannot be trusted: libgit2 1.9.7 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
+/// `onbranch:` only. A `hasconfig:` include is silently not followed, where Git follows it, so a value it brings (a work
+/// e-mail address, a filter) would silently differ. Any scope counts: the scan reads the merged configuration.
+pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
+    let mut entries = config.entries(Some("^includeif\\.hasconfig:")).ok()?;
+    entries.next().is_some().then(|| {
+        Decline::new(
+            "a configuration file has includeIf \"hasconfig:\", which the built-in Git engine does not follow yet",
+        )
+    })
+}
+
 fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
     config.get_bool(key).ok()
 }
@@ -692,67 +722,120 @@ fn linear_distance(repo: &Repository, from: Oid, to: Oid) -> Option<u32> {
     None
 }
 
-/// The workspace status read in-process, or None where Git could answer differently (C#: `TryReadWorkspaceStatus`).
-pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Option<RepositoryStatus> {
-    let system_files = git.standard_attribute_files()?;
+/// The workspace status read in-process (C#: `TryReadWorkspaceStatus`), or the reason it declines where Git could
+/// answer differently: the command route ignores the reason, the built-in engine (which has no command route)
+/// reports it as `Unsupported`.
+pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
+    let system_files = git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
     if operation(git_directory).is_some() {
-        return None;
+        return Err(Decline::new("a merge, rebase, cherry-pick, revert or bisect is in progress"));
     }
-    let directory = location.worktree_path.as_ref()?;
+    let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
     let index_path = git_directory.join("index");
-    let stamp = index_stamp(&index_path)?;
+    let unborn_ok = git.is_native();
+    // An unborn branch has no index until the first `git add`: that is an empty one.
+    let index_missing = unborn_ok && !index_path.exists();
+    let stamp =
+        if index_missing { None } else { Some(index_stamp(&index_path).or_decline("the index cannot be read")?) };
     let lock = PathBuf::from(format!("{}.lock", index_path.display()));
-    if lock.exists() {
-        return None;
+    // Git's own status reads the index whatever holds `index.lock` (it takes the lock only to refresh the file, and
+    // goes on without it), so the built-in engine reads on too: a lock another program holds, or one a crashed program
+    // left, must not keep a checkout from opening. The command route keeps its answer from Git.
+    if !git.is_native() && lock.exists() {
+        return Err(Decline::transient("the index is locked by another Git command"));
     }
-    let index = git.native().indexes.read(&index_path)?;
-    if index.version != 2
-        || index.has_extension("link")
-        || index.has_extension("sdir")
-        || index_stamp(&index_path)? != stamp
-    {
-        return None;
-    }
-    let lease = git.native().open(git, directory, location)?;
+    let index = if index_missing {
+        None
+    } else {
+        let index = git.engine().indexes.read(&index_path).or_decline("the index cannot be read")?;
+        if index.version != 2 {
+            return Err(Decline::new(format!("the index is version {}, which is not read yet", index.version)));
+        }
+        if index.has_extension("link") || index.has_extension("sdir") {
+            return Err(Decline::new("the index is a split or sparse index"));
+        }
+        if Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp {
+            return Err(Decline::transient("the index changed while it was read"));
+        }
+        Some(index)
+    };
+    let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
     let repo = lease.repository();
     if repo.is_bare()
         || repo.is_shallow()
         || repo.workdir().is_none_or(|w| !same_path(w, directory))
         || !same_path(repo.path(), git_directory)
     {
-        return None;
+        return Err(Decline::new("the repository is bare, shallow or opened somewhere else than it was found"));
     }
-    let config = repo.config().ok()?;
-    if !supports_workspace_status(&config) || !supports_workspace_attributes(repo, location, &index, &system_files) {
-        return None;
+    let config = repo.config().or_decline("the configuration cannot be read")?;
+    if let Some(decline) = unreadable_include(&config) {
+        return Err(decline);
     }
-    // HEAD must exist (an unborn branch is Git's), and a detached HEAD has no branch.
-    let head = repo.head().ok()?;
-    let tip = head.peel_to_commit().ok()?.id();
-    let detached = repo.head_detached().ok()?;
-    let branch = if detached { None } else { head.shorthand().map(str::to_string) };
+    if !supports_workspace_status(&config) {
+        return Err(Decline::new(
+            "a setting changes what Git's status shows (such as core.fsmonitor or an ignore rule)",
+        ));
+    }
+    match &index {
+        Some(index) => {
+            if !supports_workspace_attributes(repo, location, index, &system_files) {
+                return Err(Decline::new("an attribute or filter changes how Git compares files"));
+            }
+        }
+        None => {
+            if !repo.is_empty().unwrap_or(false) {
+                return Err(Decline::new("the repository has commits but no index"));
+            }
+        }
+    }
+    // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
+    let (tip, branch, head_name) = match repo.head() {
+        Ok(head) => {
+            let tip = head.peel_to_commit().or_decline("HEAD does not point to a commit")?.id();
+            let detached = repo.head_detached().or_decline("HEAD cannot be read")?;
+            let branch = if detached { None } else { head.shorthand().map(str::to_string) };
+            (Some(tip), branch, head.name().map(str::to_string))
+        }
+        Err(error) if unborn_ok && error.code() == git2::ErrorCode::UnbornBranch => {
+            let reference = repo.find_reference("HEAD").or_decline("HEAD cannot be read")?;
+            let target = reference.symbolic_target().or_decline("HEAD cannot be read")?.to_string();
+            let branch = target.strip_prefix("refs/heads/").map(str::to_string);
+            (None, branch, Some(target))
+        }
+        Err(_) => return Err(Decline::new("HEAD does not point to a commit (an unborn branch)")),
+    };
     let mut upstream_name = None;
     let (mut ahead, mut behind) = (0u32, 0u32);
-    if let Some(branch_name) = &branch {
-        let local = git2::Branch::wrap(repo.find_reference(head.name()?).ok()?);
+    if let (Some(branch_name), Some(tip)) = (&branch, tip) {
+        let head_name = head_name.as_deref().or_decline("HEAD cannot be read")?;
+        let local = git2::Branch::wrap(repo.find_reference(head_name).or_decline("HEAD cannot be read")?);
         match local.upstream() {
             Ok(tracked) => {
-                let upstream_tip = tracked.get().peel_to_commit().ok()?.id();
-                upstream_name = Some(tracked.name().ok()??.to_string());
+                let upstream_tip =
+                    tracked.get().peel_to_commit().or_decline("the upstream branch does not point to a commit")?.id();
+                upstream_name = Some(
+                    tracked.name().ok().flatten().or_decline("the upstream branch name cannot be read")?.to_string(),
+                );
                 if let Some(distance) = linear_distance(repo, tip, upstream_tip) {
                     ahead = distance;
                 } else {
-                    let distance = linear_distance(repo, upstream_tip, tip)?;
+                    let distance = linear_distance(repo, upstream_tip, tip)
+                        .or_decline("the branch and its upstream have diverged or are far apart")?;
                     behind = distance;
                 }
             }
             Err(_) => {
                 if config_has(&config, &format!("branch.{branch_name}.merge")) {
-                    return None;
+                    return Err(Decline::new("the branch names an upstream that is not there"));
                 }
             }
         }
+    } else if let Some(branch_name) = &branch
+        && config_has(&config, &format!("branch.{branch_name}.merge"))
+    {
+        return Err(Decline::new("the unborn branch names an upstream"));
     }
     let mut options = StatusOptions::new();
     options
@@ -761,21 +844,27 @@ pub(crate) fn try_read_status(git: &Git, location: &RepositoryLocation) -> Optio
         .include_ignored(false)
         .renames_head_to_index(true)
         .renames_index_to_workdir(false);
-    let statuses = repo.statuses(Some(&mut options)).ok()?;
+    let statuses = repo.statuses(Some(&mut options)).or_decline("libgit2 could not read the status")?;
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     for entry in statuses.iter() {
-        changes.push(workspace_change(entry.path()?, entry.status())?);
+        let path = entry.path().or_decline("a path is not valid text")?;
+        changes.push(workspace_change(path, entry.status()).or_decline(
+            "a change is a kind the built-in status does not describe yet (conflict, type change, folder, submodule)",
+        )?);
     }
     // Report Git's rename pairing when both sides of a staged move may be present.
     if changes.iter().any(|c| c.index_code == 'A') && changes.iter().any(|c| c.index_code == 'D') {
-        return None;
+        return Err(Decline::new("added and deleted files together could be a rename, which Git pairs itself"));
     }
-    if index_stamp(&index_path)? != stamp || lock.exists() || operation(git_directory).is_some() {
-        return None;
+    if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
+        || (!git.is_native() && lock.exists())
+        || operation(git_directory).is_some()
+    {
+        return Err(Decline::transient("the checkout changed while it was read"));
     }
     changes.sort_by(|a, b| a.is_untracked.cmp(&b.is_untracked).then_with(|| a.path.as_bytes().cmp(b.path.as_bytes())));
-    Some(RepositoryStatus {
-        head: Some(tip.to_string()),
+    Ok(RepositoryStatus {
+        head: tip.map(|tip| tip.to_string()),
         branch,
         upstream: upstream_name,
         ahead,
@@ -864,10 +953,27 @@ pub(crate) fn can_read_commit_objects(repo: &Repository, location: &RepositoryLo
         && repo.references_glob("refs/replace/*").map(|mut r| r.next().is_none()).unwrap_or(false)
 }
 
+/// How `%aI` prints UTC for this Git: `Some(true)` is `Z` (Git 2.46 and later), `Some(false)` is `+00:00` (before
+/// 2.44), None is Git 2.44-2.45, where it differs by case (the caller asks Git). The built-in engine has no Git to
+/// ask: its dates are the 2.46 format by contract (`Z`), and it never reads a version.
+fn date_zulu(git: &Git) -> Option<Option<bool>> {
+    if git.is_native() {
+        return Some(Some(true));
+    }
+    let version = git.version()?;
+    Some(if version >= (2, 46, 0) {
+        Some(true)
+    } else if version < (2, 44, 0) {
+        Some(false)
+    } else {
+        None
+    })
+}
+
 /// The first parent of `commit` (outer None: unknown, the caller asks Git; inner None: a root commit).
 pub(crate) fn first_parent(git: &Git, location: &RepositoryLocation, commit: &str) -> Option<Option<String>> {
     git.standard_attribute_files()?;
-    let lease = git.native().open(git, &object_directory(location), location)?;
+    let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
     if !can_read_commit_objects(repo, location) {
         return None;
@@ -880,7 +986,7 @@ pub(crate) fn first_parent(git: &Git, location: &RepositoryLocation, commit: &st
 pub(crate) fn porcelain_diff_matches_plumbing(git: &Git, location: &RepositoryLocation) -> bool {
     (|| -> Option<bool> {
         git.standard_attribute_files()?;
-        let lease = git.native().open(git, &object_directory(location), location)?;
+        let lease = git.engine().open(git, &object_directory(location), location)?;
         let config = lease.repository().config().ok()?;
         if ["diff.relative", "diff.orderfile", "diff.ignoresubmodules", "diff.external"]
             .iter()
@@ -970,18 +1076,11 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
     let t0 = Instant::now();
     let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
     git.standard_attribute_files()?;
-    let version = git.version()?;
-    let zulu = if version >= (2, 46, 0) {
-        Some(true)
-    } else if version < (2, 44, 0) {
-        Some(false)
-    } else {
-        None
-    };
+    let zulu = date_zulu(git)?;
     if trace {
         eprintln!("  [history] guards {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
-    let lease = git.native().open(git, &object_directory(location), location)?;
+    let lease = git.engine().open(git, &object_directory(location), location)?;
     if trace {
         eprintln!("  [history] open {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -1039,15 +1138,8 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
 /// nothing matches (Git then searches the messages).
 pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, search: &str) -> Option<Commit> {
     git.standard_attribute_files()?;
-    let version = git.version()?;
-    let zulu = if version >= (2, 46, 0) {
-        Some(true)
-    } else if version < (2, 44, 0) {
-        Some(false)
-    } else {
-        None
-    };
-    let lease = git.native().open(git, &object_directory(location), location)?;
+    let zulu = date_zulu(git)?;
+    let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
     if !can_read_commit_objects(repo, location) || repo.config().ok()?.get_bool("log.showSignature").unwrap_or(false) {
         return None;
@@ -1076,7 +1168,7 @@ pub(crate) fn try_list_commit_files(
     parent: Option<&str>,
 ) -> Option<Vec<CommitFile>> {
     git.standard_attribute_files()?;
-    let lease = git.native().open(git, &object_directory(location), location)?;
+    let lease = git.engine().open(git, &object_directory(location), location)?;
     let repo = lease.repository();
     let config = repo.config().ok()?;
     if !can_read_commit_objects(repo, location)
@@ -1130,7 +1222,7 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
     {
         return None;
     }
-    git.native().opened.fetch_add(1, Ordering::Relaxed);
+    git.engine().opened.fetch_add(1, Ordering::Relaxed);
     let repo = Repository::open(&directory).ok()?;
     if repo.is_bare()
         || repo.workdir().is_none_or(|w| !same_path(w, &directory))

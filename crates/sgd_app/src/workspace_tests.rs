@@ -9,16 +9,15 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, point, px};
-use sgd_workspace::commands::{repository_commands, settings_commands, workspace_commands};
+use sgd_workspace::commands::{repository_commands, settings_commands};
 use sgd_workspace::header::NewBranchDialog;
 use sgd_workspace::operations::OperationOptions;
 
 use crate::controls::a11y::testing::A11yTree;
-use crate::views::test_support::{Sandbox, SwitchableGit, ViewHarness, common, primary};
+use crate::views::test_support::{Sandbox, ViewHarness, primary};
 use crate::workspace::{FocusPlace, Tab};
 
 fn open(cx: &mut TestAppContext, name: &str) -> (Sandbox, ViewHarness) {
@@ -338,7 +337,7 @@ fn the_splitter_takes_the_arrow_keys_is_named_and_keeps_its_width_in_the_setting
 
 #[sgd_selfcheck_macros::view_test]
 fn with_nothing_open_the_welcome_view_replaces_the_sidebar_and_focus_starts_on_add_existing(cx: &mut TestAppContext) {
-    let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
+    let mut view = ViewHarness::open_welcome(cx);
     assert!(view.read(|workspace, cx| workspace.shell().read(cx).show_welcome(cx)));
     assert!(view.bounds("tab:changes").is_none(), "no sidebar behind it");
     let tree = A11yTree::of(&mut view.cx);
@@ -371,7 +370,7 @@ fn with_nothing_open_the_welcome_view_replaces_the_sidebar_and_focus_starts_on_a
 
 #[sgd_selfcheck_macros::view_test]
 fn f6_and_tab_stay_on_the_welcome_views_actions(cx: &mut TestAppContext) {
-    let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
+    let mut view = ViewHarness::open_welcome(cx);
     // C#: with nothing open the panes are the title and the welcome view; focus starts on the welcome view's action.
     assert!(focus_in(&mut view, FocusPlace::Welcome), "start-up focus is on the welcome view's first action");
     view.press("f6");
@@ -387,45 +386,20 @@ fn f6_and_tab_stay_on_the_welcome_views_actions(cx: &mut TestAppContext) {
 }
 
 #[sgd_selfcheck_macros::view_test]
-fn without_git_the_welcome_view_says_git_is_required_and_check_again_finds_one_installed_meanwhile(
-    cx: &mut TestAppContext,
-) {
-    let git = Arc::new(SwitchableGit::default());
-    let mut view = ViewHarness::open_welcome(cx, git.clone());
-    assert!(
-        view.wait_until(|workspace, cx| workspace.shell().read(cx).workspace().read(cx).git_missing()),
-        "the missing Git is noticed"
-    );
+fn the_welcome_view_never_mentions_git_being_required_and_runs_no_git_program(cx: &mut TestAppContext) {
+    // The app's own Git engine needs no installed Git, so the welcome view has no "Git is required" panel and no
+    // Get Git / Check again buttons, and nothing tried to start a Git program to draw it.
+    let mut view = ViewHarness::open_welcome(cx);
     view.settle();
     let tree = A11yTree::of(&mut view.cx);
-    tree.expect(gpui::Role::Heading, "Git is required");
-    assert!(view.bounds("welcome:no-git").is_some());
-    tree.expect(gpui::Role::Button, "Get Git…");
-    tree.expect(gpui::Role::Button, "Check again");
-    let notice = view.shell.read_with(&view.cx, |shell, _| shell.git_missing_notice());
-    assert!(tree.outline().contains(&notice), "{}", tree.outline());
-    // Get Git… and Check again are the shell's commands (Get Git opens the git-scm.com page, see sgd_workspace).
-    let commands = view.shell.read_with(&view.cx, |shell, _| shell.commands().clone());
-    let get_git = commands
-        .read_with(&view.cx, |registry, _| registry.command(workspace_commands::GET_GIT).description().to_string());
-    assert!(get_git.contains("git-scm.com"));
-
-    git.set(Some(common::git_executable().display().to_string()));
-    view.draw();
-    let drawn = view.probes("");
-    assert!(
-        drawn.iter().any(|id| id == "welcome:check-git"),
-        "drawn probes: {drawn:?}\n{}",
-        A11yTree::of(&mut view.cx).outline()
-    );
-    view.click("welcome:check-git");
-    assert!(
-        view.wait_until(|workspace, cx| !workspace.shell().read(cx).workspace().read(cx).git_missing()),
-        "Check again finds the Git installed meanwhile"
-    );
-    view.settle();
-    let tree = A11yTree::of(&mut view.cx);
-    assert!(tree.find(gpui::Role::Heading, "Git is required").is_none(), "and the notice goes");
+    assert!(tree.find(gpui::Role::Heading, "Git is required").is_none(), "{}", tree.outline());
+    assert!(tree.find(gpui::Role::Button, "Get Git…").is_none());
+    assert!(tree.find(gpui::Role::Button, "Check again").is_none());
+    assert!(view.bounds("welcome:no-git").is_none());
+    tree.expect(gpui::Role::Button, "Add existing…");
+    tree.expect(gpui::Role::Button, "Clone…");
+    tree.expect(gpui::Role::Button, "Initialize…");
+    assert_eq!(sgd_core::Git::cli_attempts_total(), 0, "a Git program was started");
 }
 
 // ------------------------------------------------------------------------------------------------ access keys
@@ -433,7 +407,7 @@ fn without_git_the_welcome_view_says_git_is_required_and_check_again_finds_one_i
 #[cfg(not(target_os = "macos"))]
 #[sgd_selfcheck_macros::view_test]
 fn alt_and_a_letter_press_the_welcome_views_buttons_and_the_help_text_names_the_key(cx: &mut TestAppContext) {
-    let mut view = ViewHarness::open_welcome(cx, Arc::new(common::TestDiscovery));
+    let mut view = ViewHarness::open_welcome(cx);
     // The name is the plain text; the key is in the help text, where C# set the accelerator key.
     let tree = A11yTree::of(&mut view.cx);
     let add = tree.expect(gpui::Role::Button, "Add existing…");

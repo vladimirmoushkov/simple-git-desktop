@@ -10,25 +10,23 @@
 //!   `cx.notify()`; `Refreshed` says whether the status differs, and `RefreshStarted` and `ViewChanged` exist for the
 //!   window's timing milestones (the bench).
 //! - The controller hands each workflow the session (`set_session`) instead of the workflows reading their owner.
-//! - Git discovery is a shared once-cell: `prepare` starts it on a worker, the open's worker waits for it. The start-up
-//!   read's Git client is adopted, as in C#.
+//! - There is no Git discovery: the controller holds one `Git` (the built-in engine in the app, `Git::native`; a test
+//!   passes the Git it drives) and nothing looks for, chooses or warms a Git executable. The start-up read's client is
+//!   adopted, as in C#.
 //! - Submodules: the controller owns `SubmoduleScan` (`submodules()`) and `SubmodulesWorkflow` (`submodule_list()`) as
 //!   entities and wires them as C# does: each open and refresh lists the submodules on the worker (files only), hands
 //!   them to the list, merges the scan's answers into the Changes lists and starts the scan; a submodule's session
 //!   names its superproject. `SubmodulesWorkflow` never reads another entity, so the controller pushes the view and
 //!   the stash pane's state to it (`view_changed`) and handles its `OpenListRequested` and `Closed` events (C#: the
 //!   list called `_owner` directly).
-//! - Not ported yet (seams): `UseGit`'s retired
-//!   instances (the old Git is dropped), reopening a remembered workspace (`ReopenWorkspaceAsync`), the
+//! - Not ported yet (seams): reopening a remembered workspace (`ReopenWorkspaceAsync`), the
 //!   Changes comparison's prefetch, the alias follow-up on a settings change, and the stash stamp in the refresh
 //!   baseline (Core has no `ReadStashStamp` yet; a stash made elsewhere shows at the next F5 or watched change).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::Arc;
 
-use anyhow::anyhow;
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use sgd_core::{
     Git, RepositoryLocation, RepositoryStamp, RepositoryStatus, SubmoduleCheckout, SubmoduleEntry, SuperprojectLink,
@@ -41,7 +39,7 @@ use super::{
 };
 use crate::comparison::ComparisonService;
 use crate::operations::{OperationEvent, OperationHandle, OperationOptions, OperationTracker};
-use crate::platform::{FileWatcher, GitDiscovery};
+use crate::platform::FileWatcher;
 use crate::settings::{PathKeys, RecentRepository, SettingsStore};
 use crate::threading::{Clock, unless_cancelled};
 
@@ -180,8 +178,6 @@ impl Baseline {
     }
 }
 
-type GitSlot = Arc<OnceLock<Option<Git>>>;
-
 /// What an open's worker hands the UI thread.
 struct OpenRead {
     session: WorkspaceSession,
@@ -195,7 +191,8 @@ struct OpenRead {
 
 /// C#: `WorkspaceController`.
 pub struct WorkspaceController {
-    discovery: Arc<dyn GitDiscovery>,
+    /// The Git every read and write of this workspace goes through.
+    git: Git,
     /// Times the app's waits (the sign-in hint of a transfer). C#: `Time`.
     clock: Arc<dyn Clock>,
     operations: Entity<OperationTracker>,
@@ -207,12 +204,10 @@ pub struct WorkspaceController {
     submodule_scan: Entity<SubmoduleScan>,
     submodule_list: Entity<SubmodulesWorkflow>,
     watch: Arc<CheckoutWatch>,
-    git: Option<GitSlot>,
     startup: Option<Arc<StartupRead>>,
     session: Option<Rc<WorkspaceSession>>,
     view: WorkspaceView,
     is_opening: bool,
-    git_missing: bool,
     generation: u64,
     opening: Option<OperationHandle>,
     open_ticket: u64,
@@ -222,8 +217,6 @@ pub struct WorkspaceController {
     refresh_operation: Option<OperationHandle>,
     check_ticket: u64,
     check_task: Option<Task<()>>,
-    warm_up_task: Option<Task<()>>,
-    discovery_task: Option<Task<()>>,
     baseline: Option<Baseline>,
     refreshes_skipped: u32,
     _subscriptions: Vec<gpui::Subscription>,
@@ -231,12 +224,9 @@ pub struct WorkspaceController {
 
 impl EventEmitter<WorkspaceEvent> for WorkspaceController {}
 
-/// C#: `WarmUp`'s delay.
-pub const WARM_UP_DELAY: Duration = Duration::from_millis(1500);
-
 impl WorkspaceController {
     pub fn new(
-        discovery: Arc<dyn GitDiscovery>,
+        git: Git,
         operations: Entity<OperationTracker>,
         settings: Entity<SettingsStore>,
         comparisons: Option<Arc<ComparisonService>>,
@@ -317,7 +307,7 @@ impl WorkspaceController {
             }),
         ];
         WorkspaceController {
-            discovery,
+            git,
             clock,
             operations,
             settings,
@@ -328,12 +318,10 @@ impl WorkspaceController {
             submodule_scan,
             submodule_list,
             watch,
-            git: None,
             startup: None,
             session: None,
             view: WorkspaceView::Changes,
             is_opening: false,
-            git_missing: false,
             generation: 0,
             opening: None,
             open_ticket: 0,
@@ -343,8 +331,6 @@ impl WorkspaceController {
             refresh_operation: None,
             check_ticket: 0,
             check_task: None,
-            warm_up_task: None,
-            discovery_task: None,
             baseline: None,
             refreshes_skipped: 0,
             _subscriptions: subscriptions,
@@ -424,11 +410,6 @@ impl WorkspaceController {
         self.is_opening
     }
 
-    /// Discovery found no Git (the Welcome view says so and where to get it).
-    pub fn git_missing(&self) -> bool {
-        self.git_missing
-    }
-
     /// Changes on every open and refresh; part of the selectors' repository stamp.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -436,77 +417,7 @@ impl WorkspaceController {
 
     /// The first open adopts `startup` (started from `main`) when it opens the same checkout. Call before `prepare`.
     pub fn use_startup_read(&mut self, startup: Arc<StartupRead>) {
-        if self.git.is_none() {
-            self.startup = Some(startup);
-        }
-    }
-
-    /// Starts Git discovery early so it overlaps window creation. When the last discovery found no Git, it looks again,
-    /// so a Git installed while the app runs is found by the next action without a restart.
-    pub fn prepare(&mut self, cx: &mut Context<Self>) {
-        if self.git.as_ref().is_some_and(|slot| matches!(slot.get(), Some(None))) {
-            self.git = None;
-            self.startup = None;
-        }
-        if self.git.is_some() {
-            return;
-        }
-        let slot: GitSlot = Arc::default();
-        self.git = Some(slot.clone());
-        if self.startup.is_some() {
-            // The start-up read runs discovery: its Git client becomes this workspace's (see `open`).
-            return;
-        }
-        let discovery = self.discovery.clone();
-        let found = cx.background_spawn({
-            let slot = slot.clone();
-            async move { slot.get_or_init(|| discover(discovery.as_ref())).is_none() }
-        });
-        self.discovery_task = Some(cx.spawn(async move |this, cx| {
-            let missing = found.await;
-            this.update(cx, |this, cx| {
-                if this.git.as_ref().is_some_and(|current| Arc::ptr_eq(current, &slot)) && this.git_missing != missing {
-                    this.git_missing = missing;
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
-    }
-
-    /// Settings chose another Git executable (`None`: back to discovery): later reads use it, and the open checkout is
-    /// reopened with it (R32 recreated its Git instance on Save). C#: `UseGit`. The previous instance is dropped, not
-    /// retired: Core's helpers stop with the last clone of it.
-    pub fn use_git(&mut self, path: Option<String>, cx: &mut Context<Self>) {
-        let slot: GitSlot = Arc::default();
-        self.git = Some(slot.clone());
-        self.startup = None;
-        let discovery = self.discovery.clone();
-        let found = cx.background_spawn({
-            let slot = slot.clone();
-            async move {
-                slot.get_or_init(|| match path {
-                    Some(path) => Some(Git::with_executable(PathBuf::from(path))),
-                    None => discover(discovery.as_ref()),
-                })
-                .is_none()
-            }
-        });
-        self.discovery_task = Some(cx.spawn(async move |this, cx| {
-            let missing = found.await;
-            this.update(cx, |this, cx| {
-                if this.git.as_ref().is_some_and(|current| Arc::ptr_eq(current, &slot)) && this.git_missing != missing {
-                    this.git_missing = missing;
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
-        if let Some(session) = self.session.clone()
-            && !self.is_opening
-        {
-            self.open(Path::new(&session.checkout_path()), cx);
-        }
+        self.startup = Some(startup);
     }
 
     /// The clock of the app's waits (tests pass a manual one). C#: `Time`.
@@ -514,18 +425,13 @@ impl WorkspaceController {
         &self.clock
     }
 
-    /// C#: `GetGitAsync`. The Git client for actions that run without an open checkout (Initialize, Clone); discovery
-    /// runs on a worker and is shared with `open`. `None`: Git was not found.
-    pub fn git(&mut self, cx: &mut Context<Self>) -> Task<Option<Git>> {
-        self.prepare(cx);
-        let slot = self.git.clone().unwrap_or_default();
-        let discovery = self.discovery.clone();
-        cx.background_spawn(async move { slot.get_or_init(|| discover(discovery.as_ref())).clone() })
+    /// The Git client for actions that run without an open checkout (Initialize, Clone). C#: `GetGitAsync`.
+    pub fn git(&self) -> Git {
+        self.git.clone()
     }
 
     /// Opens a checkout (latest request wins). Cancel in the status row stops it.
     pub fn open(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.prepare(cx);
         self.open_ticket += 1;
         let ticket = self.open_ticket;
         self.cancel_refresh(cx);
@@ -540,8 +446,7 @@ impl WorkspaceController {
         if self.session.is_none() {
             self.changes.update(cx, |changes, cx| changes.show_opening_state(cx));
         }
-        let slot = self.git.clone().unwrap_or_default();
-        let discovery = self.discovery.clone();
+        let own = self.git.clone();
         let startup = self.startup.clone();
         let watch = self.watch.clone();
         let recent: Vec<RecentRepository> = self.settings.read(cx).current().recent.clone();
@@ -552,14 +457,10 @@ impl WorkspaceController {
                 // The first open reuses the read `main` started for the same checkout (StartupRead).
                 Some(early) => {
                     let early = early?;
-                    let _ = slot.set(Some(early.git.clone()));
                     (early.git, early.location, early.status)
                 }
                 None => {
-                    let git = slot
-                        .get_or_init(|| discover(discovery.as_ref()))
-                        .clone()
-                        .ok_or_else(|| anyhow!("Git was not found. Install Git 2.36 or later."))?;
+                    let git = own;
                     let location = git.open(&full)?;
                     // The watcher starts while the status is read.
                     watch.watch(&location);
@@ -636,10 +537,6 @@ impl WorkspaceController {
 
     fn open_failed(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
         self.set_opening(false, cx);
-        if self.git.as_ref().is_some_and(|slot| matches!(slot.get(), Some(None))) && !self.git_missing {
-            self.git_missing = true;
-            cx.notify();
-        }
         if let Some(operation) = self.opening.take() {
             self.operations.update(cx, |tracker, cx| tracker.fail_with(operation.id(), error, cx));
         }
@@ -653,9 +550,6 @@ impl WorkspaceController {
         let OpenRead { session, mut unstaged, mut staged, entries, scan, remember } = read;
         let session = Rc::new(session);
         self.generation += 1;
-        if self.git_missing {
-            self.git_missing = false;
-        }
         let previous = self.session.replace(session.clone());
         self.release(previous.as_deref(), Some(&session), cx);
         self.set_opening(false, cx);
@@ -696,7 +590,6 @@ impl WorkspaceController {
                 }
             });
         }
-        self.warm_up(&session, cx);
         // After the lists: the stash row is not on the path to the first usable frame.
         self.stashes.update(cx, |stashes, cx| stashes.read(session.clone(), cx));
     }
@@ -991,16 +884,6 @@ impl WorkspaceController {
         }
     }
 
-    /// After a checkout opens: at idle, Core starts the History helpers (`Git::warm_up`) so the first History
-    /// selection is cheap. Optional and idempotent; a newer open drops it.
-    fn warm_up(&mut self, session: &WorkspaceSession, cx: &mut Context<Self>) {
-        let (git, location) = (session.git.clone(), session.location.clone());
-        self.warm_up_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(WARM_UP_DELAY).await;
-            cx.background_spawn(async move { git.warm_up(&location) }).await;
-        }));
-    }
-
     /// The UI left `previous`: when `next` is another repository (or nothing), Core stops that repository's helpers
     /// and closes its handles; another worktree of the same repository keeps them. Off the UI thread.
     fn release(
@@ -1053,9 +936,4 @@ impl WorkspaceSession {
     fn clone_parts(&self) -> (Git, RepositoryLocation) {
         (self.git.clone(), self.location.clone())
     }
-}
-
-/// Finds Git with the platform's discovery (C#: `new GitRepository(path)` from `IGitDiscovery.FindGit`).
-fn discover(discovery: &dyn GitDiscovery) -> Option<Git> {
-    discovery.find_git().map(|path| Git::with_executable(PathBuf::from(path)))
 }

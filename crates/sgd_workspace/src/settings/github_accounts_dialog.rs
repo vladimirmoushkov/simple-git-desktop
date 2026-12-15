@@ -243,20 +243,17 @@ impl GitHubAccountsDialog {
         let host = self.host.clone();
         let backend = self.backend.clone();
         self.run(cx, async move |this, cx, lifetime| {
-            let (discovery, git_path) = this.read_with(cx, |dialog, cx| {
-                (dialog.host.discovery.clone(), dialog.host.git_path(cx))
-            })?;
+            let discovery = this.read_with(cx, |dialog, _| dialog.host.discovery.clone())?;
             let manager = cx
                 .background_executor()
-                .spawn(async move { discovery.credential_manager(git_path.as_deref()) })
+                .spawn(async move { discovery.credential_manager() })
                 .await;
             let git: Arc<dyn GitHubAccounts> = match backend {
                 Some(backend) => backend,
                 None => {
-                    let found = cx.update(|cx| host.git(cx)).await;
-                    match found {
+                    match cx.update(|cx| host.git(cx)).await {
                         Some(git) => Arc::new(GitCredentialManagerAccounts(git)),
-                        None => anyhow::bail!("Choose Git in Settings."),
+                        None => anyhow::bail!("The Git engine is not available."),
                     }
                 }
             };

@@ -362,7 +362,7 @@ mod choice {
     impl Rig {
         fn new(probe: FakeProbe) -> Self {
             let discovery = Arc::new(ToolDiscovery::new(Arc::new(probe)));
-            let mut choice = SettingsAuthenticationChoice::new(discovery, None);
+            let mut choice = SettingsAuthenticationChoice::new(discovery);
             let mut form = Form::new();
             let ids: Vec<FieldId> = choice.fields().into_iter().map(|field| form.add(field)).collect();
             choice.attach(ids.clone());

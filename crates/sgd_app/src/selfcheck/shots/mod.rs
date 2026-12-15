@@ -183,7 +183,6 @@ async fn render(
     cx: &mut AsyncApp,
 ) -> Result<Vec<PathBuf>> {
     let checkout = checkout.map(Path::to_path_buf);
-    let no_git = matches!(scene.steps.first(), Some(Step::NoGit));
     let dark = theme == "dark";
     cx.update(|cx| cx.set_global(if dark { Palette::dark() } else { Palette::light() }));
     let mut settings = SettingsStore::new(SettingsLocation::resolve());
@@ -200,11 +199,14 @@ async fn render(
     };
     let handle: WindowHandle<Workspace> = cx
         .open_window(options, move |window, cx| {
-            let discovery = no_git.then(|| {
-                std::sync::Arc::new(crate::views::test_support::SwitchableGit::default())
-                    as std::sync::Arc<dyn sgd_workspace::platform::GitDiscovery>
-            });
-            let (shell, _theme) = crate::app::build_shell_with_discovery(settings, None, discovery, cx);
+            // A scene with a fixture checkout renders over the test tooling's command Git (the fixtures' other lanes
+            // are not native yet); the scenes without one (Welcome, Settings) use the app's own built-in engine.
+            let git = if checkout.is_some() {
+                sgd_core::Git::find().unwrap_or_else(|_| sgd_core::Git::native(Vec::new()))
+            } else {
+                sgd_core::Git::native(Vec::new())
+            };
+            let (shell, _theme) = crate::app::build_shell_with_git(settings, None, git, cx);
             cx.new(|cx| Workspace::new(shell, checkout, window, cx))
         })
         .await?;
@@ -337,7 +339,6 @@ async fn run_steps(
                     }
                 }
             }
-            Step::NoGit => {}
             Step::Wait(milliseconds) => sleep(cx, *milliseconds).await,
             Step::Shot(shot) => {
                 settle(handle, cx).await?;

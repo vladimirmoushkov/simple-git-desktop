@@ -36,9 +36,8 @@ pub struct DiagnosticsFacts {
     pub runtime: String,
     pub process_architecture: String,
     pub os_architecture: String,
-    pub git_version: Option<String>,
-    pub git_path: Option<String>,
-    pub git_chosen_in_settings: bool,
+    /// The Git engine: "Built-in (libgit2 1.9.7)". No Git program is involved, so there is no path or version of one.
+    pub git_engine: String,
     pub ui_scale: f64,
     pub theme: ThemePreference,
     pub is_dark: bool,
@@ -78,17 +77,7 @@ impl DiagnosticsReport {
             format!("{} (OS {})", facts.process_architecture, facts.os_architecture)
         };
         line(&mut text, "Architecture", Some(&architecture), 0);
-        let git = facts.git_version.as_deref().or(if facts.git_path.is_none() { Some("not found") } else { None });
-        line(&mut text, "Git", git, 0);
-        if let Some(git_path) = &facts.git_path {
-            let how = if facts.git_chosen_in_settings { "chosen in Settings" } else { "found automatically" };
-            line(
-                &mut text,
-                "Git path",
-                Some(&format!("{} ({how})", Self::hide_personal(git_path, home, user_name))),
-                0,
-            );
-        }
+        line(&mut text, "Git engine", Some(&facts.git_engine), 0);
         line(&mut text, "UI scale", Some(&format!("{} %", (facts.ui_scale * 100.0).round_ties_even() as i64)), 0);
         let chosen = match facts.theme {
             ThemePreference::Light => "Light chosen",

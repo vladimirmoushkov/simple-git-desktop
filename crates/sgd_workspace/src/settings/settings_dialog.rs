@@ -1,20 +1,21 @@
-//! Port of `Settings/SettingsDialog.cs`: Settings (PARITY §10): Git executable, editor, default commit identity,
+//! Port of `Settings/SettingsDialog.cs`: Settings (PARITY §10): the Git engine (built in, read-only), editor, default commit identity,
 //! theme, and "Edit identities…". It opens at once with the saved values; tool discovery and the Git identity read
 //! fill in from the background (inconsistency 26). The theme applies live and is reverted on Cancel. Identity edits
 //! made through "Edit identities…" are kept with this dialog and written only by its Save (inconsistency 15). Save
-//! validates both paths and runs `git --version` (8 s), then stores, switches Git if it changed, and shows
-//! "Settings saved". The About group names the version and edition, holds "Check for updates" (saved by Save; absent
+//! validates the editor path, then stores and shows "Settings saved". The About group names the version and edition, holds "Check for updates" (saved by Save; absent
 //! in the Microsoft Store edition) and Copy diagnostics, which copies at once and says so under the button.
 //!
-//! Deviations: the `git --version` check stops *waiting* after 8 s (Core's `validate_executable` takes no token, so
-//! a hung program is left to finish on its worker); `edit_identities` takes the dialog's entity (it shows the
+//! Deviations: there is no Git executable to choose: the app uses its built-in Git engine and never looks for a Git
+//! program, so the old "Git executable" field, its candidates, hint, browse button and `git --version` check are gone.
+//! A `GitPath` saved by an earlier version is still read and written back unchanged, and nothing uses it.
+//! `edit_identities` takes the dialog's entity (it shows the
 //! identities dialog over this one). The "Copy diagnostics" button belongs to the shell's command; this dialog only
 //! shows its status line (`DiagnosticsCopied`).
 
 use std::path::Path;
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
-use sgd_core::{Cancel, Git, GitError};
+use sgd_core::Cancel;
 
 use super::settings_host::DiagnosticsCopied;
 use super::{
@@ -55,21 +56,16 @@ pub struct SettingsDialog {
     state: DialogState,
     host: SettingsHost,
     original_theme: ThemePreference,
-    saved_git: Option<String>,
     initial_default: Option<GitIdentity>,
     identity_edits: Option<IdentityEditor>,
     git_global: Option<GitIdentity>,
-    git_path: String,
     editor_path: String,
     theme: ThemePreference,
     default_identity: IdentityChoice,
     identity_choices: Vec<IdentityChoice>,
-    git_candidates: Vec<String>,
     editor_candidates: Vec<String>,
     is_discovering: bool,
-    git_hint: Option<String>,
     editor_hint: Option<String>,
-    git_error: Option<String>,
     editor_error: Option<String>,
     accepted: bool,
     check_for_updates: bool,
@@ -110,11 +106,9 @@ impl SettingsDialog {
         let mut dialog = Self {
             state,
             original_theme: host.platform.theme.read(cx).preference(),
-            saved_git: settings.git_path.clone(),
             initial_default: CommitIdentities::default_identity(&settings),
             identity_edits: None,
             git_global: None,
-            git_path: settings.git_path.clone().unwrap_or_default(),
             editor_path: settings.editor_path.clone().unwrap_or_default(),
             theme: settings.theme,
             default_identity: IdentityChoice::new(
@@ -123,12 +117,9 @@ impl SettingsDialog {
                 None,
             ),
             identity_choices: Vec::new(),
-            git_candidates: Vec::new(),
             editor_candidates: Vec::new(),
             is_discovering: true,
-            git_hint: Some("Looking for Git installations…".into()),
             editor_hint: Some("Looking for editors…".into()),
-            git_error: None,
             editor_error: None,
             accepted: false,
             check_for_updates: settings.check_for_updates,
@@ -148,10 +139,6 @@ impl SettingsDialog {
 
     // ------------------------------------------------------------------ what the view shows
 
-    pub fn git_candidates(&self) -> &[String] {
-        &self.git_candidates
-    }
-
     pub fn editor_candidates(&self) -> &[String] {
         &self.editor_candidates
     }
@@ -163,21 +150,6 @@ impl SettingsDialog {
     /// Discovery or the Git identity read is still running (the lists may grow).
     pub fn is_discovering(&self) -> bool {
         self.is_discovering
-    }
-
-    /// Empty means automatic (the first Git found).
-    pub fn git_path(&self) -> &str {
-        &self.git_path
-    }
-
-    pub fn set_git_path(&mut self, path: &str, cx: &mut Context<Self>) {
-        let path = path.trim();
-        if self.git_path != path {
-            self.git_path = path.to_string();
-            self.git_error = None;
-            self.state.error = None;
-            cx.notify();
-        }
     }
 
     /// Empty means the OS default editor.
@@ -196,28 +168,25 @@ impl SettingsDialog {
         }
     }
 
-    pub fn git_hint(&self) -> Option<&str> {
-        self.git_hint.as_deref()
-    }
-
     pub fn editor_hint(&self) -> Option<&str> {
         self.editor_hint.as_deref()
-    }
-
-    pub fn git_error(&self) -> Option<&str> {
-        self.git_error.as_deref()
     }
 
     pub fn editor_error(&self) -> Option<&str> {
         self.editor_error.as_deref()
     }
 
-    pub fn git_placeholder(&self) -> &'static str {
-        if self.host.os() == OsFamily::Windows {
-            "Automatic (git.exe from Git for Windows or PATH)"
-        } else {
-            "Automatic (git on PATH)"
-        }
+    /// The Git engine row: the app reads and writes repositories itself; no Git program is looked for or run.
+    pub fn git_engine_text(&self) -> String {
+        // "built-in (libgit2 1.9.7)" in the diagnostics line; a row's value starts with a capital.
+        let text = sgd_core::engine_description();
+        let mut letters = text.chars();
+        letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or(text)
+    }
+
+    /// The line under the Git engine row.
+    pub fn git_engine_hint(&self) -> &'static str {
+        "Simple Git Desktop reads repositories itself. It does not need a Git installation."
     }
 
     pub fn editor_placeholder(&self) -> &'static str {
@@ -319,27 +288,6 @@ impl SettingsDialog {
 
     // ------------------------------------------------------------------ actions
 
-    pub fn browse_git(&mut self, cx: &mut Context<Self>) {
-        let os = self.host.os();
-        let filters = if os == OsFamily::Windows {
-            vec![FileFilter::new("Git (git.exe)", &["git.exe", "*.exe"])]
-        } else {
-            Vec::new()
-        };
-        let start = if self.git_path.is_empty() { None } else { OsPaths::parent(os, &self.git_path) };
-        let pick = self.host.platform.files.pick_file("Choose the Git executable", start.as_deref(), &filters, cx);
-        self.browse = cx.spawn(async move |this, cx| {
-            if let Ok(Some(picked)) = pick.await {
-                let _ = this.update(cx, |dialog, cx| {
-                    if !dialog.git_candidates.contains(&picked) {
-                        dialog.git_candidates.push(picked.clone());
-                    }
-                    dialog.set_git_path(&picked, cx);
-                });
-            }
-        });
-    }
-
     pub fn browse_editor(&mut self, cx: &mut Context<Self>) {
         let os = self.host.os();
         let filters =
@@ -408,14 +356,6 @@ impl SettingsDialog {
                     if dialog.state.is_closed() {
                         return false;
                     }
-                    for path in &catalog.git {
-                        if !dialog.git_candidates.contains(path) {
-                            dialog.git_candidates.push(path.clone());
-                        }
-                    }
-                    if !dialog.git_path.is_empty() && !dialog.git_candidates.contains(&dialog.git_path) {
-                        dialog.git_candidates.push(dialog.git_path.clone());
-                    }
                     for editor in &catalog.editors {
                         if !dialog.editor_candidates.contains(&editor.path) {
                             dialog.editor_candidates.push(editor.path.clone());
@@ -424,11 +364,6 @@ impl SettingsDialog {
                     if !dialog.editor_path.is_empty() && !dialog.editor_candidates.contains(&dialog.editor_path) {
                         dialog.editor_candidates.push(dialog.editor_path.clone());
                     }
-                    dialog.git_hint = Some(match catalog.git.len() {
-                        0 => "No Git installation was found. Install Git or choose its executable.".to_string(),
-                        1 => format!("Found {}.", catalog.git[0]),
-                        count => format!("{count} Git installations found. Empty uses {}.", catalog.git[0]),
-                    });
                     dialog.update_editor_hint();
                     cx.notify();
                     true
@@ -558,70 +493,33 @@ impl DialogModel for SettingsDialog {
     }
 
     fn can_accept(&self, _cx: &App) -> bool {
-        !self.state.is_busy() && self.git_error.is_none() && self.editor_error.is_none()
+        !self.state.is_busy() && self.editor_error.is_none()
     }
 
     fn on_accepting(&mut self, cancel: &Cancel, cx: &mut Context<Self>) -> Accepting {
-        let git = self.git_path.clone();
         let editor = self.editor_path.clone();
         let os = self.host.os();
-        self.state.set_busy_text(Some("Checking the executables…".into()));
-        let (git_check, editor_check) = (git.clone(), editor.clone());
-        let problems = cx.background_spawn(async move {
-            (
-                if git_check.is_empty() { None } else { executable_problem(&git_check, os, "Git") },
-                if editor_check.is_empty() { None } else { executable_problem(&editor_check, os, "editor") },
-            )
+        self.state.set_busy_text(Some("Checking the editor…".into()));
+        let editor_check = editor.clone();
+        let problem = cx.background_spawn(async move {
+            if editor_check.is_empty() { None } else { executable_problem(&editor_check, os, "editor") }
         });
         let cancel = cancel.clone();
         Accepting::Wait(cx.spawn(async move |this, cx| {
-            let (git_problem, editor_problem) = problems.await;
-            let failed = git_problem.is_some() || editor_problem.is_some();
+            let editor_problem = problem.await;
+            let failed = editor_problem.is_some();
             this.update(cx, |dialog, cx| {
-                dialog.git_error = git_problem;
                 dialog.editor_error = editor_problem;
                 if failed {
-                    dialog.state.error = Some("Choose existing Git and editor executables.".into());
+                    dialog.state.error = Some("Choose an existing editor executable.".into());
                 }
                 cx.notify();
             })?;
             if failed {
                 return Ok(false);
             }
-            if !git.is_empty() {
-                this.update(cx, |dialog, _| dialog.state.set_busy_text(Some("Checking Git…".into())))?;
-                let executable = git.clone();
-                let check = cx
-                    .background_executor()
-                    .spawn(async move { Git::with_executable(executable.into()).validate_executable() });
-                let limit = cx.background_executor().timer(std::time::Duration::from_secs(8));
-                match futures::future::select(check, limit).await {
-                    futures::future::Either::Left((Ok(()), _)) => {}
-                    futures::future::Either::Left((Err(error), _)) => match error.downcast_ref::<GitError>() {
-                        Some(error) => {
-                            let message = error.message.clone();
-                            this.update(cx, |dialog, cx| {
-                                dialog.git_error = Some(message);
-                                cx.notify();
-                            })?;
-                            return Ok(false);
-                        }
-                        None => return Err(error),
-                    },
-                    futures::future::Either::Right(_) => {
-                        if !cancel.is_cancelled() {
-                            this.update(cx, |dialog, cx| {
-                                dialog.git_error =
-                                    Some("The selected executable did not respond to git --version.".into());
-                                cx.notify();
-                            })?;
-                        }
-                        return Ok(false);
-                    }
-                }
-            }
             cancel.check()?;
-            this.update(cx, |dialog, cx| dialog.save(&git, &editor, cx))?;
+            this.update(cx, |dialog, cx| dialog.save(&editor, cx))?;
             Ok(true)
         }))
     }
@@ -637,18 +535,18 @@ impl DialogModel for SettingsDialog {
 }
 
 impl SettingsDialog {
-    /// Stores the settings, switches Git if it changed and says so. C#: the second half of `OnAcceptingAsync`.
-    fn save(&mut self, git: &str, editor: &str, cx: &mut Context<Self>) {
+    /// Stores the settings and says so. C#: the second half of `OnAcceptingAsync`. The saved `GitPath` of an earlier
+    /// version is left as it was.
+    fn save(&mut self, editor: &str, cx: &mut Context<Self>) {
         let identity = self.default_identity.identity().cloned();
         let edits = self.identity_edits.clone();
         let theme = self.theme;
         let check_for_updates = self.check_for_updates;
         let offered = self.host.updates.read(cx).is_offered();
         let initial = self.initial_default.clone();
-        let (git_text, editor_text) = (git.to_string(), editor.to_string());
+        let editor_text = editor.to_string();
         self.host.settings.update(cx, |store, cx| {
             store.update_in(cx, |settings| {
-                settings.git_path = if git_text.is_empty() { None } else { Some(git_text.clone()) };
                 settings.editor_path = if editor_text.is_empty() { None } else { Some(editor_text.clone()) };
                 settings.theme = theme;
                 if offered {
@@ -668,9 +566,6 @@ impl SettingsDialog {
             })
         });
         self.accepted = true;
-        if git != self.saved_git.as_deref().unwrap_or("") {
-            self.host.use_git(if git.is_empty() { None } else { Some(git.to_string()) }, cx);
-        }
         self.host
             .operations
             .update(cx, |operations, cx| operations.show_notice(Some("Settings saved".into()), Vec::new(), cx));

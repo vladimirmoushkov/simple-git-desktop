@@ -490,7 +490,13 @@ impl RepositorySettingsDialog {
             },
             |dialog, error, _| {
                 dialog.speed_up_problem = Some(
-                    if error.downcast_ref::<GitError>().is_some() || error.downcast_ref::<std::io::Error>().is_some() {
+                    // The built-in engine's reason ("Speed up Git isn't supported by the built-in Git engine yet
+                    // (...)") is shown as it is: it is the answer, not a failure to read.
+                    if let Some(unsupported) = sgd_core::unsupported(&error) {
+                        unsupported.to_string()
+                    } else if error.downcast_ref::<GitError>().is_some()
+                        || error.downcast_ref::<std::io::Error>().is_some()
+                    {
                         OperationError::headline(&error.to_string())
                     } else {
                         "Git speed-ups could not be read.".to_string()

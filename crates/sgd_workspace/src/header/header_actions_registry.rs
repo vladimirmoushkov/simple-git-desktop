@@ -21,9 +21,6 @@ use crate::settings::{
     GitAuthentication, PathKeys, RecentRepository, RemoteAuthenticationStore, RepositoryPreferences,
 };
 
-/// "Git was not found" (C#: `GitRequirement.NotFound`).
-pub const GIT_NOT_FOUND: &str = "Git was not found. Install Git 2.36 or later.";
-
 impl HeaderActions {
     /// "Add existing…": a folder picker starting in the open checkout (R32 "Open"). It has no confirmation step, so a
     /// repository new to the list gets Git's speed-ups silently (when the remembered answer is yes), with Undo in the
@@ -68,18 +65,22 @@ impl HeaderActions {
                 this.update(cx, |this, cx| this.open_after_add(&path_text, None, SpeedUpAfterOpen::Silent, cx)).ok();
                 return;
             }
-            let Ok(git) = this.update(cx, |this, cx| this.workspace.update(cx, |workspace, cx| workspace.git(cx)))
-            else {
+            let Ok(git) = this.update(cx, |this, cx| this.workspace.read(cx).git()) else {
                 return;
             };
-            let git = git.await;
             this.update(cx, |this, cx| {
-                let Some(git) = git else {
+                // The built-in engine cannot create a repository yet: say so before anything changes on disk, and
+                // without an attempt to run a Git program.
+                if git.is_native() {
+                    let pending = anyhow::Error::new(sgd_core::Unsupported {
+                        operation: "Initialize".into(),
+                        requirement: "creating a repository has not been ported to the built-in Git engine".into(),
+                    });
                     this.operations.update(cx, |tracker, cx| {
-                        tracker.report_error(OperationError::from_text(GIT_NOT_FOUND, None), cx)
+                        tracker.report_error(OperationError::from_error(&pending, Some("Initialize")), cx)
                     });
                     return;
-                };
+                }
                 if this.is_writing(cx) {
                     this.show_notice(BLOCKED_BY_WRITE, cx);
                     return;
@@ -193,14 +194,13 @@ impl HeaderActions {
                 if actions.is_writing(cx) {
                     return Err(anyhow!(BLOCKED_BY_WRITE));
                 }
-                let git = actions.workspace.update(cx, |workspace, cx| workspace.git(cx));
+                let git = actions.workspace.read(cx).git();
                 let clock = actions.clock(cx);
                 Ok((git, actions.operations.clone(), actions.settings.clone(), actions.hooks.clone(), clock))
             }) else {
                 return Ok(false);
             };
             let (git, operations, settings, hooks, clock) = prepared?;
-            let Some(git) = git.await else { return Err(anyhow!(GIT_NOT_FOUND)) };
             let name = destination.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let text = format!("Cloning {name}…");
             let started = operations.update(cx, |tracker, cx| {

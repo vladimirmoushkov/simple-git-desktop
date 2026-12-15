@@ -55,6 +55,10 @@ impl Git {
             return Ok(parse_stash_list(&native));
         }
         self.used("stash", false);
+        self.no_command_route("the stash list", || {
+            "the repository uses a feature the built-in reads do not follow yet (the reftable format, replaced or grafted commits, a shallow clone or an unusual reflog)"
+                .to_string()
+        })?;
         let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;
         result.ensure_success(&[])?;
         Ok(parse_stash_list(&result.output))
@@ -90,7 +94,7 @@ impl Git {
         }
         let text = String::from_utf8(std::fs::read(&log).ok()?).ok()?;
         let entries: Vec<&str> = text.split('\n').filter(|line| !line.is_empty()).collect();
-        let lease = self.native().open(self, location.command_directory(), location)?;
+        let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();
         let mut output = String::new();
         for line in entries.iter().rev() {

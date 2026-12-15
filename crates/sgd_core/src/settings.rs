@@ -6,7 +6,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
-use crate::process::git_error;
+use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use std::path::PathBuf;
 
@@ -72,6 +72,9 @@ impl Git {
 
     /// C#: `ReadConfiguredAuthorAsync`.
     fn read_configured_author(&self, location: Option<&RepositoryLocation>) -> Result<ConfiguredAuthor> {
+        if self.is_native() {
+            return self.read_configured_author_native(location);
+        }
         let mut args = vec!["config"];
         if location.is_none() {
             args.push("--global");
@@ -100,6 +103,62 @@ impl Git {
             index += 2;
         }
         Ok(ConfiguredAuthor { identity: Identity { name, email }, email_scope, name_scope })
+    }
+
+    /// `user.name` and `user.email` as libgit2 reads the configuration files Git reads (`config_context`): the
+    /// highest scope wins, and within one file the last entry, as `git config --get-regexp` lists them. Without a
+    /// location only the global files count (`git config --global`).
+    fn read_configured_author_native(&self, location: Option<&RepositoryLocation>) -> Result<ConfiguredAuthor> {
+        use git2::ConfigLevel;
+        let context = self.config_context();
+        context.activate().map_err(|reason| unsupported_error("read the author", reason.reason().to_string()))?;
+        let config = match location {
+            Some(location) => {
+                // A fresh handle, never a pooled one: `includeIf "onbranch:"` and `"gitdir:"` are decided when a handle
+                // loads its configuration, and the pool's stamp does not follow HEAD.
+                git2::Repository::open(location.command_directory()).and_then(|repository| repository.config())
+            }
+            None => git2::Config::open_default(),
+        }
+        .map_err(|error| {
+            unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))
+        })?;
+        if let Some(decline) = crate::native::unreadable_include(&config) {
+            return Err(unsupported_error("read the author", decline.reason().to_string()));
+        }
+        let mut found: [Option<(i32, String, &'static str)>; 2] = [None, None];
+        let mut entries = config.entries(Some("^user\\.(name|email)$")).map_err(|error| {
+            unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))
+        })?;
+        while let Some(entry) = entries.next() {
+            let Ok(entry) = entry else { continue };
+            let (Some(name), Some(value)) = (entry.name(), entry.value()) else { continue };
+            let level = entry.level();
+            if location.is_none() && !matches!(level, ConfigLevel::Global | ConfigLevel::XDG) {
+                continue;
+            }
+            let (rank, scope) = match level {
+                ConfigLevel::ProgramData | ConfigLevel::System => (1, "system"),
+                ConfigLevel::XDG => (2, "global"),
+                ConfigLevel::Global => (3, "global"),
+                ConfigLevel::Local => (4, "local"),
+                ConfigLevel::Worktree => (5, "worktree"),
+                _ => (6, "command"),
+            };
+            let slot = if name.eq_ignore_ascii_case("user.name") { 0 } else { 1 };
+            if found[slot].as_ref().is_none_or(|(best, _, _)| rank >= *best) {
+                found[slot] = Some((rank, value.to_string(), scope));
+            }
+        }
+        let [name, email] = found;
+        Ok(ConfiguredAuthor {
+            identity: Identity {
+                name: name.as_ref().map(|(_, value, _)| value.clone()).unwrap_or_default(),
+                email: email.as_ref().map(|(_, value, _)| value.clone()).unwrap_or_default(),
+            },
+            email_scope: email.map(|(_, _, scope)| scope.to_string()),
+            name_scope: name.map(|(_, _, scope)| scope.to_string()),
+        })
     }
 
     /// A remote's URL (without credentials) and the account an HTTP(S) URL names. C#: `GetRemoteAsync`.

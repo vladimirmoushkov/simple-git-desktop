@@ -39,11 +39,10 @@ use crate::dialogs::DialogService;
 use crate::header::{HeaderActions, HeaderHooks};
 use crate::operations::{OperationError, OperationTracker};
 use crate::platform::{
-    FilePicker, FileWatcher, GitDiscovery, GitRequirement, OsFamily, PlatformServices, ShellLaunchError, ShellLauncher,
-    ToolDiscovery,
+    FilePicker, FileWatcher, OsFamily, PlatformServices, ShellLaunchError, ShellLauncher, ToolDiscovery,
 };
-use crate::settings::{ReleaseVersion, SavedGitDiscovery, SettingsFeature, SettingsParts, SettingsStore, UpdateCheck};
-use crate::threading::{Clock, Signal};
+use crate::settings::{ReleaseVersion, SettingsFeature, SettingsParts, SettingsStore, UpdateCheck};
+use crate::threading::Clock;
 use crate::workflow::{
     ChangesActions, ChangesWorkflow, CherryPickActions, CherryPickBanner, CherryPickEvent, HistoryActions,
     HistoryPlatform, HistoryWorkflow, StartupRead, StashActions, SubmoduleActions, WorkspaceController, WorkspaceView,
@@ -57,7 +56,8 @@ type LaunchWork = Box<dyn FnOnce(&dyn ShellLauncher) -> Result<(), ShellLaunchEr
 
 /// What the shell is built from (C#: the constructor's arguments and `PlatformServices`).
 pub struct ShellOptions {
-    pub discovery: Arc<dyn GitDiscovery>,
+    /// The Git of the workspace: the built-in engine (`Git::native`) in the app. Nothing looks for an executable.
+    pub git: sgd_core::Git,
     pub watcher: Option<Arc<dyn FileWatcher>>,
     /// The loaded settings (C#: `SettingsStore` plus `settingsLoaded`, loaded on a thread of its own; here the store is
     /// not `Send`, so `main` loads it on the main thread while the start-up read runs).
@@ -94,7 +94,6 @@ pub struct ShellViewModel {
     changes_actions: Entity<ChangesActions>,
     stash_actions: Entity<StashActions>,
     submodule_actions: Entity<SubmoduleActions>,
-    saved_git: Arc<SavedGitDiscovery>,
     updates: Option<Entity<UpdateCheck>>,
     settings_feature: Option<Rc<SettingsFeature>>,
     cherry_pick: Entity<CherryPickBanner>,
@@ -108,23 +107,17 @@ pub struct ShellViewModel {
 
 impl ShellViewModel {
     pub fn new(options: ShellOptions, cx: &mut Context<Self>) -> Self {
-        let ShellOptions { discovery, watcher, settings, comparisons, os, clock } = options;
+        let ShellOptions { git, watcher, settings, comparisons, os, clock } = options;
         let operations = cx.new(OperationTracker::new);
         let commands = cx.new(|_| {
             let mut registry = CommandRegistry::new(os);
             commands::register_all(&mut registry).expect("the shell's command registrations are valid");
             registry
         });
-        // The Git the app uses: the one saved in Settings when it still exists, else the platform's discovery.
-        let saved_git = {
-            let saved = settings.current().git_path.clone();
-            Arc::new(SavedGitDiscovery::new(discovery, move || saved.clone(), Arc::new(Signal::completed())))
-        };
-        let discovery: Arc<dyn GitDiscovery> = saved_git.clone();
         let settings = cx.new(|_| settings);
         let workspace = {
             let (operations, settings) = (operations.clone(), settings.clone());
-            cx.new(|cx| WorkspaceController::new(discovery, operations, settings, comparisons, watcher, clock, cx))
+            cx.new(|cx| WorkspaceController::new(git, operations, settings, comparisons, watcher, clock, cx))
         };
         let dialogs = cx.new(|_| DialogService::new());
         let title = {
@@ -216,7 +209,6 @@ impl ShellViewModel {
             changes_actions,
             stash_actions,
             submodule_actions,
-            saved_git,
             updates: None,
             settings_feature: None,
             cherry_pick,
@@ -294,11 +286,6 @@ impl ShellViewModel {
         self.updates.as_ref()
     }
 
-    /// The Git the app uses (what the workspace discovers with).
-    pub fn saved_git(&self) -> &Arc<SavedGitDiscovery> {
-        &self.saved_git
-    }
-
     /// Creates the update check and the settings feature, registers the settings commands and attaches the header's
     /// actions with the feature as their hooks. Call once, before `start`. C#: the constructor's
     /// `new UpdateCheck(...)`, `new SettingsFeature(...)` and `Title.AttachActions(Dialogs, Platform, SettingsFeature)`.
@@ -325,11 +312,11 @@ impl ShellViewModel {
                 workspace: self.workspace.clone(),
                 title: self.title.downgrade(),
                 commands: self.commands.clone(),
+                git: self.workspace.read(cx).git(),
                 updates: updates.clone(),
                 platform,
                 discovery,
                 clock,
-                saved_git: self.saved_git.clone(),
             },
             cx,
         );
@@ -349,11 +336,6 @@ impl ShellViewModel {
 
     pub fn status(&self) -> &Entity<StatusViewModel> {
         &self.status
-    }
-
-    /// The Welcome view's text when no Git was found (C#: `GitMissingNotice`).
-    pub fn git_missing_notice(&self) -> String {
-        GitRequirement::notice(self.os)
     }
 
     pub fn changes(&self, cx: &gpui::App) -> Entity<ChangesWorkflow> {
@@ -403,10 +385,7 @@ impl ShellViewModel {
 
     /// The first open adopts the read `main` started (C#: `WorkspaceController.UseStartupRead` before `Prepare`).
     pub fn use_startup_read(&mut self, startup: Arc<StartupRead>, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |workspace, cx| {
-            workspace.use_startup_read(startup);
-            workspace.prepare(cx);
-        });
+        self.workspace.update(cx, |workspace, _| workspace.use_startup_read(startup));
     }
 
     /// Opens `path`, or shows the welcome state (C#: `Start`; the recent-checkout fallback is a seam).
@@ -415,8 +394,6 @@ impl ShellViewModel {
         let listed = self.settings.read(cx).current().recent.clone();
         if let Some(path) = path {
             self.workspace.update(cx, |workspace, cx| workspace.open(path, cx));
-        } else {
-            self.workspace.update(cx, |workspace, cx| workspace.prepare(cx));
         }
         self.starting = false;
         cx.notify();
@@ -505,15 +482,6 @@ impl ShellViewModel {
             ));
         }
         {
-            let run = workspace.clone();
-            handlers.push((
-                workspace_commands::CHECK_GIT,
-                CommandHandler::new(move |_, cx| {
-                    run.update(cx, |workspace, cx| workspace.prepare(cx)).ok();
-                }),
-            ));
-        }
-        {
             let (run, when) = (operations.clone(), operations.clone());
             handlers.push((
                 workspace_commands::CANCEL_OPERATION,
@@ -554,12 +522,12 @@ impl ShellViewModel {
     }
 
     /// The handlers that need the platform's launcher (C#: `AttachHandlers`' `Platform.Shell` ones): the project's page
-    /// (the app icon), the Git download page (the Welcome view's Get Git…), the checkout's folder and a terminal in it
+    /// (the app icon), the checkout's folder and a terminal in it
     /// (the status row), and the error's details dialog. A launch that fails is shown in the status row under the
     /// command's label.
     fn attach_platform_commands(&self, launcher: Arc<dyn ShellLauncher>, cx: &mut Context<Self>) {
-        let (workspace, operations, dialogs, os) =
-            (self.workspace.downgrade(), self.operations.downgrade(), self.dialogs.downgrade(), self.os);
+        let (workspace, operations, dialogs) =
+            (self.workspace.downgrade(), self.operations.downgrade(), self.dialogs.downgrade());
         let launch = {
             let operations = operations.clone();
             move |label: &'static str, launcher: Arc<dyn ShellLauncher>, work: LaunchWork, cx: &mut gpui::App| {
@@ -575,16 +543,6 @@ impl ShellViewModel {
             }
         };
         let mut handlers: Vec<(&str, CommandHandler)> = Vec::new();
-        {
-            let (launcher, launch) = (launcher.clone(), launch.clone());
-            handlers.push((
-                workspace_commands::GET_GIT,
-                CommandHandler::new(move |_, cx| {
-                    let page = GitRequirement::download_page(os);
-                    launch("Get Git…", launcher.clone(), Box::new(move |shell| shell.open_uri(page)), cx);
-                }),
-            ));
-        }
         {
             let (launcher, launch) = (launcher.clone(), launch.clone());
             handlers.push((

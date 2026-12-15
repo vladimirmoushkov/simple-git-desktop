@@ -58,7 +58,6 @@ impl AuthenticationFormField {
 pub struct SettingsAuthenticationChoice {
     modes: Vec<AuthenticationMode>,
     discovery: Arc<ToolDiscovery>,
-    git_path: Option<String>,
     mode: Option<FieldId>,
     client: Option<FieldId>,
     key: Option<FieldId>,
@@ -67,10 +66,9 @@ pub struct SettingsAuthenticationChoice {
 }
 
 impl SettingsAuthenticationChoice {
-    /// `git_path` is the Git executable in use (it can lead to its own OpenSSH client).
-    pub fn new(discovery: Arc<ToolDiscovery>, git_path: Option<String>) -> Self {
+    pub fn new(discovery: Arc<ToolDiscovery>) -> Self {
         let modes = AuthenticationMode::for_os(discovery.probe().os());
-        Self { modes, discovery, git_path, mode: None, client: None, key: None, found_client: Arc::default() }
+        Self { modes, discovery, mode: None, client: None, key: None, found_client: Arc::default() }
     }
 
     fn key_of(mode: &AuthenticationMode) -> String {
@@ -182,7 +180,7 @@ impl AuthenticationChoice for SettingsAuthenticationChoice {
 
     fn check(&self, url: &str, form: &Form) -> Box<dyn FnOnce() -> Option<String> + Send> {
         let value = self.typed(form);
-        let (discovery, git_path, found) = (self.discovery.clone(), self.git_path.clone(), self.found_client.clone());
+        let (discovery, found) = (self.discovery.clone(), self.found_client.clone());
         let url = url.trim().to_string();
         Box::new(move || {
             let mut value = value;
@@ -194,7 +192,7 @@ impl AuthenticationChoice for SettingsAuthenticationChoice {
                 } else {
                     SshClientKind::OpenSsh
                 };
-                if let Some(client) = discovery.ssh_clients(kind, git_path.as_deref()).into_iter().next() {
+                if let Some(client) = discovery.ssh_clients(kind).into_iter().next() {
                     typed.client_path = Some(client.clone());
                     *found.lock().expect("the found client is not poisoned") = Some(client);
                 }

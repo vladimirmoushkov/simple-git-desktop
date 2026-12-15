@@ -50,7 +50,6 @@ pub enum Step {
     /// Clicks the middle of a bounds probe (`kit::probe`): "unstaged:0", "commit:0".
     Click(&'static str),
     /// Inject an empty discovery service when opening this window.
-    NoGit,
     Hover(&'static str),
     Press(&'static str),
     /// A named control must actually be on screen before the shot counts.
@@ -109,11 +108,6 @@ pub fn of_area(area: &str) -> Vec<Scene> {
             scene("history", vec![Step::Tab(Tab::History), Step::Shot("")]),
             scene("history-selected", vec![Step::Tab(Tab::History), Step::Click("commit:0"), Step::Shot("")]),
             Scene { name: "welcome", fixture: None, steps: vec![Step::Shot("")] },
-            Scene {
-                name: "no-git",
-                fixture: None,
-                steps: vec![Step::NoGit, Step::Expect("welcome:no-git"), Step::Shot("")],
-            },
             scene("folder-hover", vec![Step::Hover("status:folder"), Step::Shot("")]),
             scene("focus-next-pane", vec![Step::Keys("f6"), Step::Shot("")]),
             scene("busy", vec![Step::Status("busy"), Step::Shot("")]),

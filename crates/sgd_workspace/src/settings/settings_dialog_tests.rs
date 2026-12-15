@@ -48,7 +48,7 @@ pub(super) fn no_tools(host: &TestHost) {
 
 #[gpui::test]
 async fn settings_opens_at_once_while_discovery_is_still_running(cx: &mut TestAppContext) {
-    let host = TestHost::with(|settings| settings.git_path = Some(r"C:\Git\cmd\git.exe".into()), false, cx);
+    let host = TestHost::with(|settings| settings.editor_path = Some(r"C:\Code\Code.exe".into()), false, cx);
     let (send, receive) = futures::channel::oneshot::channel::<ToolCatalog>();
     host.host.set_tools(async move { receive.await.unwrap_or_default() }.boxed_local().shared());
 
@@ -57,20 +57,17 @@ async fn settings_opens_at_once_while_discovery_is_still_running(cx: &mut TestAp
     assert!(current_is::<SettingsDialog>(&host, cx).is_some());
     dialog.read_with(cx, |dialog, _| {
         assert!(dialog.is_discovering());
-        assert_eq!(dialog.git_path(), r"C:\Git\cmd\git.exe"); // saved values are there at once
-        assert_eq!(dialog.git_hint(), Some("Looking for Git installations…"));
+        assert_eq!(dialog.editor_path(), r"C:\Code\Code.exe"); // saved values are there at once
+        assert_eq!(dialog.editor_hint(), Some("Looking for editors…"));
+        assert!(dialog.git_engine_text().starts_with("Built-in")); // the Git engine row needs no discovery
     });
 
     send.send(ToolCatalog {
-        git: vec![r"C:\Program Files\Git\cmd\git.exe".into(), r"D:\git\git.exe".into()],
         editors: vec![DetectedTool { name: "Visual Studio Code".into(), path: r"C:\Code\Code.exe".into() }],
     })
     .unwrap();
     cx.run_until_parked();
     dialog.read_with(cx, |dialog, _| {
-        assert_eq!(dialog.git_candidates().len(), 3);
-        assert!(dialog.git_candidates().iter().any(|path| path == r"C:\Git\cmd\git.exe")); // the saved path stays selectable
-        assert!(dialog.git_hint().unwrap().starts_with("2 Git installations found"));
         assert_eq!(dialog.editor_candidates(), [r"C:\Code\Code.exe"]);
     });
     cx.update(|cx| dialog.cancel(cx));
@@ -124,23 +121,20 @@ async fn save_stores_theme_editor_and_default_identity(cx: &mut TestAppContext) 
     assert_eq!(stored.editor_path.as_deref(), Some(editor.as_str()));
     assert_eq!(CommitIdentities::default_identity(&stored), Some(home()));
     assert_eq!(host.notice(cx).as_deref(), Some("Settings saved"));
-    assert!(host.shell.used_git.borrow().is_empty()); // the Git path did not change
 }
 
 #[gpui::test]
-async fn a_changed_git_path_is_handed_to_the_shell(cx: &mut TestAppContext) {
-    // Not in the C# tests (they could not tell): `UseGit` is called exactly when the path changed.
-    let host = TestHost::new(cx);
+async fn a_git_path_saved_by_an_earlier_version_is_kept_as_it_was_and_used_for_nothing(cx: &mut TestAppContext) {
+    // Settings no longer has a Git executable: an old `GitPath` stays in the file, unchanged, and nothing reads it.
+    let host = TestHost::with(|settings| settings.git_path = Some(r"C:\Old\Git\cmd\git.exe".into()), false, cx);
     no_tools(&host);
-    let Ok(git) = sgd_core::Git::find() else { return };
-    let executable = git.executable.to_string_lossy().into_owned();
     let (dialog, shown) = open_settings(&host, cx);
     cx.run_until_parked();
-    dialog.update(cx, |dialog, cx| dialog.set_git_path(&executable, cx));
+    dialog.update(cx, |dialog, cx| dialog.set_theme(ThemePreference::Dark, cx));
     cx.update(|cx| dialog.accept(cx));
     assert!(shown.await);
-    assert_eq!(*host.shell.used_git.borrow(), [Some(executable.clone())]);
-    assert_eq!(host.current_settings(cx).git_path.as_deref(), Some(executable.as_str()));
+    assert_eq!(host.current_settings(cx).git_path.as_deref(), Some(r"C:\Old\Git\cmd\git.exe"));
+    assert_eq!(sgd_core::Git::cli_attempts_total(), 0);
 }
 
 #[gpui::test]
@@ -148,24 +142,16 @@ async fn missing_executables_are_rejected_with_r32_message(cx: &mut TestAppConte
     let host = TestHost::new(cx);
     no_tools(&host);
     let (dialog, shown) = open_settings(&host, cx);
-    let missing = host.root.join("missing").join("git.exe").to_string_lossy().into_owned();
-    dialog.update(cx, |dialog, cx| {
-        dialog.set_git_path(&missing, cx);
-        dialog.set_editor_path("relative.exe", cx);
-    });
+    dialog.update(cx, |dialog, cx| dialog.set_editor_path("relative.exe", cx));
     cx.update(|cx| dialog.accept(cx));
     cx.run_until_parked();
     assert!(!is_closed(&dialog, cx));
-    assert_eq!(error_of(&dialog, cx).as_deref(), Some("Choose existing Git and editor executables."));
+    assert_eq!(error_of(&dialog, cx).as_deref(), Some("Choose an existing editor executable."));
     dialog.read_with(cx, |dialog, _| {
-        assert!(dialog.git_error().unwrap().ends_with("does not exist."));
         assert!(dialog.editor_error().unwrap().starts_with("Enter the full path"));
     });
     assert!(!cx.update(|cx| dialog.read(cx).can_accept(cx)));
-    dialog.update(cx, |dialog, cx| {
-        dialog.set_editor_path("", cx);
-        dialog.set_git_path("", cx);
-    });
+    dialog.update(cx, |dialog, cx| dialog.set_editor_path("", cx));
     assert!(cx.update(|cx| dialog.read(cx).can_accept(cx)));
     cx.update(|cx| dialog.cancel(cx));
     assert!(!shown.await);

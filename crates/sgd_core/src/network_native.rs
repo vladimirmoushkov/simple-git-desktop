@@ -64,6 +64,10 @@ fn replace_prefix(config: &Config, url: &str, suffix: &str) -> Option<String> {
     let mut entries = config.entries(Some(&format!(r"url\..*\.{suffix}"))).ok()?;
     let mut best: Option<(usize, String)> = None;
     while let Some(Ok(entry)) = entries.next() {
+        // a setting without a value has none to compare (and `value()` panics for it)
+        if !entry.has_value() {
+            continue;
+        }
         let (Ok(name), Ok(value)) = (entry.name(), entry.value()) else { continue };
         if value.is_empty()
             || !url.starts_with(value)
@@ -88,7 +92,9 @@ fn config_values(config: &Config, key: &str) -> Vec<String> {
     let mut found = Vec::new();
     if let Ok(mut entries) = config.multivar(key, None) {
         while let Some(Ok(entry)) = entries.next() {
-            if let Ok(value) = entry.value() {
+            if entry.has_value()
+                && let Ok(value) = entry.value()
+            {
                 found.push(value.to_string());
             }
         }
@@ -151,6 +157,7 @@ impl<'a> Engine<'a> {
             .config()
             .and_then(|mut config| config.snapshot())
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        crate::network_policy::check_values_present(&config)?;
         Ok(Engine { git, repo, config, cancel, progress })
     }
 

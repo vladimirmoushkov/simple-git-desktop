@@ -63,6 +63,62 @@ pub(crate) fn http_values(config: &Config, url: &str, key: &str) -> Vec<String> 
     values
 }
 
+/// Whether `name` (lower case, as libgit2 reports it) is a setting the engine reads as text: Git refuses such a setting
+/// without a value (`missing value for '<name>'`), and so does the engine. The boolean ones (`prune`, `sslVerify`, ...)
+/// mean "true" without a value and are not listed.
+fn needs_a_value(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or("");
+    if let Some(rest) = name.strip_prefix("remote.") {
+        return rest.contains('.') && matches!(last, "url" | "pushurl" | "fetch" | "push" | "tagopt" | "proxy");
+    }
+    if let Some(rest) = name.strip_prefix("url.") {
+        return rest.contains('.') && matches!(last, "insteadof" | "pushinsteadof");
+    }
+    if let Some(rest) = name.strip_prefix("branch.") {
+        return rest.contains('.') && matches!(last, "remote" | "merge");
+    }
+    false
+}
+
+/// `http.proxy` (or `http.<url>.proxy`) without a value, for an http(s) address: Git stops with `missing value`; it does
+/// not read the setting for any other kind of address.
+fn check_http_proxy_present(config: &Config) -> Result<()> {
+    let Ok(mut entries) = config.entries(Some("^http\\.")) else { return Ok(()) };
+    while let Some(Ok(entry)) = entries.next() {
+        let Ok(name) = entry.name() else { continue };
+        if !entry.has_value() && name.to_ascii_lowercase().ends_with(".proxy") {
+            return Err(refused(
+                name.to_string(),
+                format!(
+                    "fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses, naming the setting, a text setting of the repository's configuration that has no value. libgit2 reads some
+/// of them without looking (and the engine would otherwise act on half a configuration).
+pub(crate) fn check_values_present(config: &Config) -> Result<()> {
+    let Ok(mut entries) = config.entries(None) else { return Ok(()) };
+    while let Some(Ok(entry)) = entries.next() {
+        if entry.has_value() {
+            continue;
+        }
+        let Ok(name) = entry.name() else { continue };
+        if needs_a_value(&name.to_ascii_lowercase()) {
+            return Err(refused(
+                name.to_string(),
+                format!(
+                    "fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn env_set(git: &Git, name: &str) -> bool {
     git.variable(name).is_some_and(|value| !value.is_empty())
 }
@@ -102,6 +158,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
     }
     let mut settings = RemoteSettings::default();
     if is_http(url) {
+        check_http_proxy_present(config)?;
         if http_values(config, url, "sslVerify").last().is_some_and(|value| is_false(value)) {
             return Err(refused(
                 "http.sslVerify",

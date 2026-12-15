@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in three files
-(`sysdir.c`, `transports/winhttp.c`, `util/net.c`; the list below says which change does what). It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in five files
+(`sysdir.c`, `transports/winhttp.c`, `util/net.c`, `config.c`, `config_file.c`; the list below says which change does what). It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
 9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
 is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
@@ -532,6 +532,45 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/* Remove the service suffix if it was given to us */
+```
+
+### 3. config.c and config_file.c (a setting without a value)
+
+A setting that has no value (`rebase` alone on a line of `[branch "x"]`) reads as NULL, and libgit2 matched a regular
+expression against it or compiled it: an access violation that ends the process. `multivar_iter_next` (the iterator behind
+`git_config_get_multivar_foreach`) and `write_on_variable` (`git_config_set_multivar` and `_delete_multivar`, which libgit2
+itself calls when it writes a remote's refspec) now match an empty string. (`diff.<driver>.funcname` and `xfuncname` without
+a value were checked and do not crash: `diff_driver_add_patterns` ends its loop on NULL, so diff_driver.c is unchanged.)
+
+```diff
+--- a/libgit2/src/libgit2/config.c
++++ b/libgit2/src/libgit2/config.c
+@@ -1107,7 +1107,9 @@
+ 		if (!iter->have_regex)
+ 			return 0;
+ 
+-		if (git_regexp_match(&iter->regex, (*entry)->entry.value) == 0)
++		/* Simple Git Desktop: a setting without a value (`rebase` alone on a line) is NULL; the regular expression is
++		 * matched against an empty string instead of crashing. */
++		if (git_regexp_match(&iter->regex, (*entry)->entry.value ? (*entry)->entry.value : "") == 0)
+ 			return 0;
+ 	}
+ 
+```
+
+```diff
+--- a/libgit2/src/libgit2/config_file.c
++++ b/libgit2/src/libgit2/config_file.c
+@@ -1066,7 +1066,8 @@
+ 
+ 	/* If we have a regex to match the value, see if it matches */
+ 	if (has_matched && write_data->preg != NULL)
+-		has_matched = (git_regexp_match(write_data->preg, var_value) == 0);
++		/* Simple Git Desktop: a setting without a value has none (NULL); match an empty string, do not crash. */
++		has_matched = (git_regexp_match(write_data->preg, var_value ? var_value : "") == 0);
+ 
+ 	/* If this isn't the name/value we're looking for, simply dump the
+ 	 * existing data back out and continue on.
 ```
 
 ## Licence

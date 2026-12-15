@@ -441,3 +441,25 @@ fn a_held_index_lock_does_not_stop_the_read() {
     assert_eq!(status.changes.len(), 1);
     assert!(path.join(".git").join("index.lock").exists(), "the read leaves the lock alone");
 }
+
+#[test]
+fn renames_that_could_pair_either_way_are_declined_and_unique_ones_match_git() {
+    let sandbox = Sandbox::new("w2_rename_ties");
+    // Two deleted files with the same content and one added file with it: Git picks by name, libgit2 may not.
+    let path = sandbox.init("tie");
+    sandbox.write(&path, "a.txt", "same content\nsecond line\nthird line\n");
+    sandbox.write(&path, "b.txt", "same content\nsecond line\nthird line\n");
+    sandbox.commit(&path, "two identical files");
+    run(&path, &["rm", "--quiet", "a.txt", "b.txt"]);
+    sandbox.write(&path, "c.txt", "same content\nsecond line\nthird line\n");
+    run(&path, &["add", "c.txt"]);
+    assert_declined(&path, "same content", "a tie");
+    // Distinct contents pair without doubt, whatever the order of the names.
+    let path = sandbox.init("untied");
+    sandbox.write(&path, "a.txt", "alpha alpha alpha\nalpha two\nalpha three\n");
+    sandbox.write(&path, "b.txt", "beta beta beta\nbeta two\nbeta three\n");
+    sandbox.commit(&path, "two files");
+    run(&path, &["mv", "a.txt", "z.txt"]);
+    run(&path, &["mv", "b.txt", "y.txt"]);
+    assert_same(&path, "two renames");
+}

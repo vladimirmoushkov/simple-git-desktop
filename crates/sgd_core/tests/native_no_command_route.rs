@@ -171,12 +171,19 @@ fn an_inventory_the_engine_cannot_read_is_unsupported_with_its_reason() {
     let inventory = f.git.read_inventory(&f.location, None).expect("control");
     assert_eq!(inventory.branches.len(), 1);
     assert!(f.git.cli_attempts().is_empty());
-    // An include in the repository's configuration is left to Git by the in-process read.
+    // An include (and an `includeIf "onbranch:"`) in the repository's configuration is followed.
     std::fs::write(f.path.join(".git").join("extra.cfg"), "[core]\n\tabbrev = 10\n").unwrap();
     run(&f.path, &["config", "include.path", "extra.cfg"]);
+    run(&f.path, &["config", "includeIf.onbranch:main.path", "extra.cfg"]);
     let git = native();
     let location = git.open(&f.path).expect("open");
-    assert_declined(git.read_inventory(&location, None), &git, "an included configuration file");
+    assert_eq!(git.read_inventory(&location, None).expect("with includes").branches.len(), 1);
+    assert!(git.cli_attempts().is_empty());
+    // A `hasconfig:` include is not followed by the library the engine reads with: declined, with its reason.
+    run(&f.path, &["config", "includeIf.hasconfig:remote.*.url:*.example.com/*.path", "extra.cfg"]);
+    let git = native();
+    let location = git.open(&f.path).expect("open");
+    assert_declined(git.read_inventory(&location, None), &git, "a hasconfig include");
 }
 
 #[test]

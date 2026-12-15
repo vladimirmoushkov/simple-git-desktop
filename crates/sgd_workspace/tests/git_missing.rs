@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use gpui::TestAppContext;
 use sgd_core::{Git, ReadOptions, ReadRoute};
+use sgd_workspace::WorkspaceView;
 use sgd_workspace::settings::AppSettings;
 
 use common::{Harness, Sandbox};
@@ -47,14 +48,10 @@ fn error_text(harness: &Harness, cx: &mut TestAppContext) -> Option<String> {
     harness.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)))
 }
 
-/// The reads that are still command-only after wave 1 (the boundary lane's task 3 and the later lanes'): with a
-/// checkout open, these may be refused (`Unsupported`) and recorded; nothing else may be. Never `version`, `var`,
-/// `diff-tree`, `rev-parse` or any discovery. Wave 2 empties this list. What each name is, as seen in the tests:
-/// `for-each-ref` (the branch list and the worktree selector's branches), `worktree` (`worktree list`), `remote` (the
-/// remote names), and `stash`, `branch`, `submodule` (their lists). A read that has an in-process route too (History
-/// pages, a patch, the sync card's commit range, the inventory, the stash list) is `Unsupported` with its reason
-/// and records nothing, so `log` and `diff` are not here (`sgd_core/tests/native_no_command_route.rs`).
-const ALLOWED_REFUSED_AFTER_OPEN: [&str; 6] = ["worktree", "for-each-ref", "stash", "remote", "branch", "submodule"];
+/// What a checkout that is open may have been refused: nothing. Every read the shell makes on open, on idle and on F5
+/// (the status, the branch, worktree and remote lists, the stash list, the submodule reads, History and a commit's
+/// files) is answered by the built-in engine or fails as `Unsupported` with its reason before any attempt.
+const ALLOWED_REFUSED_AFTER_OPEN: [&str; 0] = [];
 
 /// What this instance was refused is a subset of the allow-list.
 fn assert_only_allowed_attempts(git: &Git) {
@@ -132,8 +129,9 @@ fn common_same(left: &Path, right: &Path) -> bool {
 fn what_the_engine_cannot_read_yet_is_an_error_naming_it_never_a_clean_checkout(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("git_missing_unsupported");
     let checkout = sandbox.repository("unsupported", &[("a.txt", "one\n")]);
-    // A staged move: Git pairs the rename itself, and the built-in status declines it.
-    common::run(&checkout, &["mv", "a.txt", "b.txt"]);
+    // A Git LFS attribute: Git runs the clean filter when it compares the file, which the built-in status cannot do.
+    sandbox.write(&checkout, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+    common::run(&checkout, &["add", ".gitattributes"]);
     let (harness, git) = start(cx, Some(&checkout));
     let error = error_text(&harness, cx).expect("an error is shown");
     assert!(error.contains("Simple Git Desktop can't read the status yet: "), "{error}");
@@ -198,4 +196,49 @@ fn a_held_index_lock_does_not_keep_the_checkout_from_opening(cx: &mut TestAppCon
     // The lock goes away and a refresh reads the same.
     std::fs::remove_file(&lock).unwrap();
     assert_only_allowed_attempts(&git);
+}
+
+#[gpui::test]
+fn visiting_changes_history_worktrees_stashes_and_submodules_asks_for_no_git_program(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("git_missing_visit");
+    let library = sandbox.repository("library", &[("lib.txt", "one\n")]);
+    let main = sandbox.repository("main", &[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    common::run(
+        &main,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            library.to_str().unwrap(),
+            "vendor/library",
+        ],
+    );
+    sandbox.commit(&main, "add a submodule");
+    let linked = sandbox.path(&["linked"]);
+    common::run(&main, &["worktree", "add", "--quiet", "-b", "side", linked.to_str().unwrap()]);
+    sandbox.write(&main, "a.txt", "stashed\n");
+    common::run(&main, &["stash", "push", "--quiet"]);
+    // A dirty checkout: a modified file, an untracked file and a change inside the submodule.
+    sandbox.write(&main, "b.txt", "changed\n");
+    sandbox.write(&main, "new.txt", "new\n");
+    sandbox.write(&main.join("vendor").join("library"), "lib.txt", "edited\n");
+
+    let (harness, git) = start(cx, Some(&main));
+    assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "{:?}", error_text(&harness, cx));
+    assert_eq!(error_text(&harness, cx), None);
+    // History, a commit's files, F5 on both views, and the idle shell.
+    harness.enter_history(cx);
+    harness.history.update(cx, |history, cx| {
+        let first = history.commits()[0].clone();
+        history.select_commit(Some(first), cx);
+    });
+    assert!(common::pump(cx, |cx| harness.history.read_with(cx, |h, _| !h.files().is_empty())));
+    harness.refresh_history(cx);
+    harness.controller.update(cx, |controller, cx| controller.set_view(WorkspaceView::Changes, cx));
+    harness.refresh(cx);
+    common::drain(cx, 5000);
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a read asked for a Git program");
+    assert_eq!(error_text(&harness, cx), None);
 }

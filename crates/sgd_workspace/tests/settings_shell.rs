@@ -794,14 +794,11 @@ fn a_git_path_saved_by_an_earlier_version_is_never_run_and_is_written_back_uncha
     // An edit that is saved leaves the old GitPath in the file exactly as it was (it is not dropped).
     assert_eq!(rig.current_settings(cx).git_path.as_deref(), Some(saved.as_str()));
     assert!(!marker.exists(), "the saved Git was started");
-    // With a checkout open, Copy diagnostics reads the inventory (worktrees, remotes, branches: command-only reads that
-    // are refused until wave 2) and nothing else: no version, no discovery, no `rev-parse`.
+    // With a checkout open, Copy diagnostics reads the inventory in-process and asks for nothing: no version, no
+    // discovery, no `rev-parse`, no `worktree`, `remote` or `for-each-ref`.
     let later = git.cli_attempts();
     let added: Vec<&String> = later[attempts_after_open.len()..].iter().collect();
-    assert!(
-        added.iter().all(|name| ["worktree", "remote", "for-each-ref"].contains(&name.as_str())),
-        "Settings and Copy diagnostics asked for {added:?}"
-    );
+    assert!(added.is_empty(), "Settings and Copy diagnostics asked for {added:?}");
 }
 
 // ---------------------------------------------------------------------------------------------- Copy diagnostics

@@ -896,7 +896,9 @@ fn collect_changes(
         Some(tip) => Some(repo.find_commit(tip).and_then(|c| c.tree()).or_decline("HEAD's tree cannot be read")?),
         None => None,
     };
-    let mut renamed_paths = 0usize;
+    // The blobs the staged additions and deletions (and rename ends) carry: equal blobs on two files of one side are
+    // ties Git and libgit2 may break differently.
+    let (mut sources, mut targets): (Vec<Oid>, Vec<Oid>) = (Vec::new(), Vec::new());
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     for entry in statuses.iter() {
         let path = entry.path().or_decline("a path is not valid text")?;
@@ -935,6 +937,17 @@ fn collect_changes(
             continue;
         }
         let head_to_index = entry.head_to_index();
+        if let Some(delta) = &head_to_index {
+            match delta.status() {
+                Delta::Added => targets.push(delta.new_file().id()),
+                Delta::Deleted => sources.push(delta.old_file().id()),
+                Delta::Renamed => {
+                    targets.push(delta.new_file().id());
+                    sources.push(delta.old_file().id());
+                }
+                _ => {}
+            }
+        }
         // A submodule is a gitlink in the index or in HEAD (the deltas' modes are not asked: git2 panics on modes it
         // does not know).
         let gitlink = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000)
@@ -947,7 +960,6 @@ fn collect_changes(
             None => return Err(Decline::new("a change is a kind that is not described yet")),
         };
         if state.contains(git2::Status::INDEX_RENAMED) {
-            renamed_paths += 1;
             // libgit2 names a renamed entry by its old path; Git's record is the new path, then the old one.
             let delta = head_to_index.as_ref().or_decline("a rename has no HEAD-to-index record")?;
             let old = delta.old_file().path().and_then(|old| old.to_str());
@@ -966,7 +978,7 @@ fn collect_changes(
     }
     // Git pairs deleted and added files by similarity in its own way: libgit2's pairs are used when the candidates
     // cannot tie (no two added or two deleted files share content).
-    if renames && ambiguous_renames(&changes, renamed_paths) {
+    if renames && ambiguous_renames(&changes, &sources, &targets) {
         return Err(Decline::new("deleted and added files with the same content could be renamed either way"));
     }
     Ok(changes)
@@ -1009,12 +1021,22 @@ fn rename_setting(config: &git2::Config, key: &str) -> Option<RenameSetting> {
     })
 }
 
-/// Staged added and deleted files whose content is identical on either side: which of them pairs with which is a
-/// tie Git breaks by file name, and libgit2 does not. (Files that are not in a pair are not ties.)
-fn ambiguous_renames(changes: &[Change], _renamed: usize) -> bool {
+/// Whether Git could pair the staged additions and deletions differently from libgit2: two files on one side with the
+/// same content while the other side has that content too (a tie Git breaks by file name, libgit2 by its own order), or
+/// so many candidates that Git's `diff.renameLimit` (1000 by default, 1,000,000 pairs) and libgit2's (200) differ.
+fn ambiguous_renames(changes: &[Change], sources: &[Oid], targets: &[Oid]) -> bool {
+    let mut counts: HashMap<Oid, (usize, usize)> = HashMap::new();
+    for id in targets {
+        counts.entry(*id).or_default().0 += 1;
+    }
+    for id in sources {
+        counts.entry(*id).or_default().1 += 1;
+    }
+    if counts.values().any(|&(added, deleted)| (added >= 2 && deleted >= 1) || (deleted >= 2 && added >= 1)) {
+        return true;
+    }
     let added = changes.iter().filter(|c| !c.is_untracked && matches!(c.index_code, 'A' | 'R')).count();
     let deleted = changes.iter().filter(|c| !c.is_untracked && matches!(c.index_code, 'D' | 'R')).count();
-    // Many candidates: Git's `diff.renameLimit` (1000 pairs by default) turns the inexact search off.
     added > 1 && deleted > 1 && added * deleted > 1000
 }
 

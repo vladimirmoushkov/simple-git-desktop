@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{Sandbox, run};
+use common::{Sandbox, run, run_input};
 use sgd_core::{
     Cancel, DiffKind, DiffRequest, Git, PatchLine, ReadOptions, ReadRoute, RepositoryLocation, unsupported,
 };
@@ -106,7 +106,11 @@ fn changes_comparisons_are_read_without_git() {
         sandbox.write(path, "staged.txt", &text(30).replace("line 3\n", "line three\n"));
         sandbox.write(path, "both.txt", &text(30).replace("line 4\n", "line four\n"));
         run(path, &["add", "staged.txt", "both.txt"]);
-        sandbox.write(path, "both.txt", &text(30).replace("line 4\n", "line four\n").replace("line 25\n", "line 25!\n"));
+        sandbox.write(
+            path,
+            "both.txt",
+            &text(30).replace("line 4\n", "line four\n").replace("line 25\n", "line 25!\n"),
+        );
         sandbox.write(path, "added.txt", "brand new\n");
         run(path, &["add", "added.txt"]);
         run(path, &["rm", "--quiet", "removed.txt"]);
@@ -231,7 +235,8 @@ fn what_is_not_made_is_unsupported_and_never_empty() {
     // Over the export limit: Unsupported, and nothing is written.
     let huge = request(&world, "huge.txt", DiffKind::Worktree);
     let mut written = Vec::new();
-    let error = world.native.export_patch(&world.location, &huge, &mut written, None).expect_err("over the export limit");
+    let error =
+        world.native.export_patch(&world.location, &huge, &mut written, None).expect_err("over the export limit");
     assert!(unsupported(&error).is_some(), "{error:#}");
     assert!(written.is_empty(), "an export that is declined writes nothing");
     assert!(world.native.cli_attempts().is_empty());
@@ -249,7 +254,8 @@ fn an_export_stops_when_cancelled_and_when_the_destination_fails() {
     let cancel = Cancel::new();
     cancel.cancel();
     let mut written = Vec::new();
-    let error = world.native.export_patch(&world.location, &request, &mut written, Some(&cancel)).expect_err("cancelled");
+    let error =
+        world.native.export_patch(&world.location, &request, &mut written, Some(&cancel)).expect_err("cancelled");
     assert!(sgd_core::is_cancelled(&error), "{error:#}");
     assert!(written.is_empty());
     // A destination that fails after some bytes: the error is the destination's.
@@ -272,5 +278,121 @@ fn an_export_stops_when_cancelled_and_when_the_destination_fails() {
         .export_patch(&world.location, &request, &mut Failing(1000), None)
         .expect_err("the destination fails");
     assert!(format!("{error:#}").contains("the disk is full"), "{error:#}");
+    assert!(world.native.cli_attempts().is_empty());
+}
+
+/// Git's automatic abbreviation grows with the object count (2^16 objects -> 9 digits). A staged change, an untracked file
+/// (the zero id's abbreviation) and an unstaged change in such a repository must print the same `index` line as Git.
+#[test]
+fn abbreviations_in_a_large_repository_match_git_for_every_kind() {
+    let world = world("native_large_abbreviation", |sandbox, path| {
+        let mut stream =
+            String::from("commit refs/heads/main\ncommitter T <t@example.invalid> 1600000000 +0000\ndata 4\nmany\n");
+        for index in 0..70_000 {
+            let content = format!("{index}\n");
+            stream.push_str(&format!(
+                "M 100644 inline objects/{}/{index}.txt\ndata {}\n{content}\n",
+                index / 1000,
+                content.len()
+            ));
+        }
+        stream.push('\n');
+        run_input(path, &stream, &["fast-import", "--quiet"]);
+        run(path, &["reset", "--quiet", "--hard", "main"]);
+        sandbox.write(path, "objects/0/5.txt", "five staged\n");
+        run(path, &["add", "objects/0/5.txt"]);
+        sandbox.write(path, "objects/0/6.txt", "six edited\n");
+        sandbox.write(path, "objects/1/7.txt", "seven staged\n");
+        run(path, &["add", "objects/1/7.txt"]);
+        sandbox.write(path, "objects/1/7.txt", "seven staged and edited\n");
+        sandbox.write(path, "fresh.txt", "untracked\n");
+        sandbox.write(path, "added.txt", "added\n");
+        run(path, &["add", "added.txt"]);
+    });
+    let mut widest = 0;
+    for (path, kind) in [
+        ("objects/0/5.txt", DiffKind::Index),
+        ("added.txt", DiffKind::Index),
+        ("objects/0/6.txt", DiffKind::Worktree),
+        ("objects/1/7.txt", DiffKind::Worktree),
+        ("fresh.txt", DiffKind::Untracked),
+    ] {
+        let lines = same(&world, path, &request(&world, path, kind));
+        let index = lines
+            .iter()
+            .find(|line| line.text.starts_with("index "))
+            .unwrap_or_else(|| panic!("{path}: no index line"));
+        let ids = index.text["index ".len()..].split(' ').next().unwrap();
+        let (old, new) = ids.split_once("..").unwrap();
+        assert_eq!(old.len(), new.len(), "{path}: {}", index.text);
+        widest = widest.max(old.len());
+    }
+    assert!(widest >= 9, "the fixture is not large enough to lengthen the abbreviation ({widest})");
+}
+
+/// `core.safecrlf=true` makes Git refuse a conversion that would not round-trip: that stays Git's answer, so the built-in
+/// engine says it cannot read the file yet (with a reason) instead of printing a diff Git would not.
+#[test]
+fn core_safecrlf_is_declined_with_a_reason_when_a_file_would_convert() {
+    let world = world("native_safecrlf", |sandbox, path| {
+        sandbox.write(path, "a.txt", "one\ntwo\n");
+        sandbox.commit(path, "base");
+        run(path, &["config", "core.autocrlf", "true"]);
+        run(path, &["config", "core.safecrlf", "true"]);
+        sandbox.write(path, "a.txt", "one\ntwo\nthree\n");
+    });
+    let request = request(&world, "a.txt", DiffKind::Worktree);
+    let error = world.native.patch(&world.location, &request).expect_err("safecrlf is declined");
+    let found = unsupported(&error).expect("Unsupported with a reason");
+    assert!(
+        found.requirement.to_lowercase().contains("safecrlf") || found.requirement.contains("line end"),
+        "{found:?}"
+    );
+    assert!(world.native.cli_attempts().is_empty());
+}
+
+/// The user's `diff.suppressBlankEmpty=true` is part of an exported patch (the file a user sends on): the built-in
+/// engine writes what Git writes, and the displayed patch does not depend on it.
+#[test]
+fn an_export_keeps_diff_suppress_blank_empty() {
+    let world = world("native_suppress_blank_empty", |sandbox, path| {
+        run(path, &["config", "diff.suppressBlankEmpty", "true"]);
+        let text: String =
+            (1..=12).map(|n| if n % 4 == 0 { "\n".to_string() } else { format!("line {n}\n") }).collect();
+        sandbox.write(path, "m.txt", &text);
+        sandbox.commit(path, "base");
+        sandbox.write(path, "m.txt", &text.replace("line 2\n", "line two\n"));
+    });
+    let request = request(&world, "m.txt", DiffKind::Worktree);
+    let mut exported = Vec::new();
+    world.native.export_patch(&world.location, &request, &mut exported, None).expect("export");
+    let mut by_git = Vec::new();
+    world.command.export_diff(&request, &mut by_git, None).expect("export by git");
+    assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&by_git));
+    assert!(!String::from_utf8_lossy(&exported).contains("\n \n"), "the user's setting is kept in the export");
+    assert!(world.native.cli_attempts().is_empty());
+    // The display never depends on it: the lines equal Git's with the option forced off.
+    let lines = world.native.patch(&world.location, &request);
+    match lines {
+        Ok(lines) => assert_eq!(lines, world.command.patch(&world.location, &request).unwrap()),
+        Err(error) => assert!(unsupported(&error).is_some(), "{error:#}"),
+    }
+}
+
+/// A name Git writes in quotes is declined with a reason, never answered with a header Git would not print (the names
+/// cannot exist on Windows, so the case runs on macOS and Linux).
+#[cfg(not(windows))]
+#[test]
+fn a_name_git_quotes_is_declined_with_a_reason() {
+    let world = world("native_quoted_name", |sandbox, path| {
+        sandbox.write(path, "quote\"d.txt", "one\n");
+        sandbox.commit(path, "base");
+        sandbox.write(path, "quote\"d.txt", "one\ntwo\n");
+    });
+    for kind in [DiffKind::Worktree] {
+        let error = world.native.patch(&world.location, &request(&world, "quote\"d.txt", kind)).expect_err("declined");
+        let found = unsupported(&error).expect("Unsupported");
+        assert!(found.requirement.contains("quotes"), "{found:?}");
+    }
     assert!(world.native.cli_attempts().is_empty());
 }

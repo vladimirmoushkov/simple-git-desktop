@@ -92,12 +92,17 @@ fn keys_of_two_worktrees_of_one_repository_are_separate() {
         let key_first = ComparisonService::create_key(&first_location, &in_first, Some("abc"));
         let key_second = ComparisonService::create_key(&second_location, &in_second, Some("abc"));
         assert_ne!(key_first, key_second, "{kind:?}: the same path in two worktrees is one key");
-        // An edit in the second worktree leaves the first's key alone, and changes the second's.
+    }
+    // An edit in the second worktree (its file and its index) leaves the first's key alone, and changes the second's.
+    for kind in [DiffKind::Worktree, DiffKind::Index, DiffKind::Untracked, DiffKind::Conflict] {
+        let in_first = request(&first.root, "file.txt", kind);
+        let in_second = request(&second.root, "file.txt", kind);
+        let key_first = ComparisonService::create_key(&first_location, &in_first, Some("abc"));
+        let key_second = ComparisonService::create_key(&second_location, &in_second, Some("abc"));
         touch_later(&second.path(&["file.txt"]));
-        std::fs::write(second_location.git_directory.join("index"), "index-v2").unwrap();
+        touch_later(&second_location.git_directory.join("index"));
         assert_eq!(key_first, ComparisonService::create_key(&first_location, &in_first, Some("abc")), "{kind:?}");
         assert_ne!(key_second, ComparisonService::create_key(&second_location, &in_second, Some("abc")), "{kind:?}");
-        std::fs::write(second_location.git_directory.join("index"), "index-v1").unwrap();
     }
 }
 

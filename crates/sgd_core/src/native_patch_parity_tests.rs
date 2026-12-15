@@ -650,12 +650,7 @@ fn existing_unstaged_path() {
     );
     unstaged(&repo, "modified text", &repo.request(DiffKind::Worktree, "m.txt"), Expect::Match);
     unstaged(&repo, "CRLF modified", &repo.request(DiffKind::Worktree, "crlf.txt"), Expect::Match);
-    unstaged(
-        &repo,
-        "deleted in the working tree",
-        &repo.request(DiffKind::Worktree, "gone.txt"),
-        Expect::Match,
-    );
+    unstaged(&repo, "deleted in the working tree", &repo.request(DiffKind::Worktree, "gone.txt"), Expect::Match);
     unstaged(&repo, "binary", &repo.request(DiffKind::Worktree, "bin.dat"), Expect::Match);
     unstaged(&repo, "empty file gets text", &repo.request(DiffKind::Worktree, "empty.txt"), Expect::Match);
     unstaged(&repo, "over the limit", &repo.request(DiffKind::Worktree, "big.txt"), Expect::NotHandled(true));
@@ -867,11 +862,21 @@ fn unstaged_modes_and_links() {
     unstaged(&repo, "mode and content", &repo.request(DiffKind::Worktree, "tool.sh"), Expect::Match);
     repo.config("core.filemode", "false");
     unstaged(&repo, "mode only, core.filemode=false", &repo.request(DiffKind::Worktree, "script.sh"), Expect::Empty);
-    unstaged(&repo, "mode and content, core.filemode=false", &repo.request(DiffKind::Worktree, "tool.sh"), Expect::Match);
+    unstaged(
+        &repo,
+        "mode and content, core.filemode=false",
+        &repo.request(DiffKind::Worktree, "tool.sh"),
+        Expect::Match,
+    );
     // A link where a file was: not made in-process.
     std::fs::remove_file(repo.root.join("plain.txt")).unwrap();
     std::os::unix::fs::symlink("target.txt", repo.root.join("plain.txt")).unwrap();
-    unstaged(&repo, "a link in place of a file", &repo.request(DiffKind::Worktree, "plain.txt"), Expect::NotHandled(true));
+    unstaged(
+        &repo,
+        "a link in place of a file",
+        &repo.request(DiffKind::Worktree, "plain.txt"),
+        Expect::NotHandled(true),
+    );
 }
 
 /// The staged side is made of blobs, already converted by `git add`: the conversion rules do not matter to it.

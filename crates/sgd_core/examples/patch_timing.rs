@@ -35,7 +35,9 @@ fn report(label: &str, mut samples: Vec<f64>) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
-        eprintln!("usage: patch_timing <checkout> <kind> <path> [--samples N] [--commit ID] [--parent ID] [--no-command]");
+        eprintln!(
+            "usage: patch_timing <checkout> <kind> <path> [--samples N] [--commit ID] [--parent ID] [--no-command]"
+        );
         std::process::exit(2);
     }
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();

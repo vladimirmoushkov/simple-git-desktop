@@ -344,8 +344,7 @@ fn render_pair(
     }
     let mut options = request_diff_options(request, &prepared.config);
     let hunk_path = Some(Path::new(path));
-    let mut patch =
-        git2::Patch::from_buffers(old_bytes, hunk_path, new_bytes, hunk_path, Some(&mut options)).ok()?;
+    let mut patch = git2::Patch::from_buffers(old_bytes, hunk_path, new_bytes, hunk_path, Some(&mut options)).ok()?;
     if patch.num_hunks() == 0 {
         // Different objects without a hunk: a change in white space that `ignore_whitespace` skips. Git prints nothing
         // for it when the modes are the same; with a mode change it prints that, which is not reproduced.
@@ -388,7 +387,15 @@ fn render_rename(
     // Empty files and links are only ever renamed by identity, and an empty blob is never paired.
     if score >= similarity::MINIMUM_SCORE && !(old.id == new.id && old.bytes.is_empty()) {
         let percent = similarity::percent(score);
-        return render_pair(location, prepared, request, &request.path, Some((old_path, percent)), Some(old), Some(new));
+        return render_pair(
+            location,
+            prepared,
+            request,
+            &request.path,
+            Some((old_path, percent)),
+            Some(old),
+            Some(new),
+        );
     }
     if old.id == new.id {
         return None;
@@ -481,7 +488,8 @@ fn prepare<'a>(
     }
     // A commit comparison reads objects only: it opens where commit reads do (a linked worktree's handle lacks the
     // repository configuration). The others read the checkout.
-    let lease = git.engine().open(git, &if objects_only { object_directory(location) } else { worktree.clone() }, location)?;
+    let lease =
+        git.engine().open(git, &if objects_only { object_directory(location) } else { worktree.clone() }, location)?;
     let repo = lease.repository();
     let config = repo.config().ok()?;
     let opened_right = if objects_only {
@@ -489,7 +497,8 @@ fn prepare<'a>(
     } else {
         repo.workdir().is_some_and(|w| same_path(w, worktree)) && same_path(repo.path(), &location.git_directory)
     };
-    if !opened_right || plain_config_problem(&config, purpose.export).is_some() || format::needs_quoting(&request.path) {
+    if !opened_right || plain_config_problem(&config, purpose.export).is_some() || format::needs_quoting(&request.path)
+    {
         return None;
     }
     let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
@@ -524,7 +533,10 @@ fn read_working(file: &Path, limit: u64) -> Option<Working> {
     }
     let bytes = read_limited(file, limit)?;
     let after = std::fs::metadata(file).ok()?;
-    if bytes.len() as u64 != metadata.len() || after.len() != metadata.len() || after.modified().ok()? != metadata.modified().ok()? {
+    if bytes.len() as u64 != metadata.len()
+        || after.len() != metadata.len()
+        || after.modified().ok()? != metadata.modified().ok()?
+    {
         return None;
     }
     #[cfg(not(windows))]
@@ -548,10 +560,7 @@ fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool
         }
         return Some(if executable { 0o100755 } else { 0o100644 });
     }
-    Some(match entry_mode {
-        Some(mode @ (0o100644 | 0o100755)) => mode,
-        _ => 0o100644,
-    })
+    Some(entry_mode.filter(|mode| matches!(mode, 0o100644 | 0o100755)).unwrap_or(0o100644))
 }
 
 fn hash_blob(bytes: &[u8]) -> Option<Oid> {
@@ -696,7 +705,12 @@ pub(crate) fn try_staged_patch(
 /// `git diff HEAD -- <path>` of a conflicted file: HEAD against the working file, so the markers show as added lines
 /// (a combined diff would be a different product). The working file is converted as Git converts it, and a file the
 /// user deleted is a deletion.
-pub(crate) fn try_conflict_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Option<String> {
+pub(crate) fn try_conflict_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+) -> Option<String> {
     if request.kind != DiffKind::Conflict || is_rename_pair(request) {
         return None;
     }
@@ -730,7 +744,12 @@ pub(crate) fn try_conflict_patch(git: &Git, location: &RepositoryLocation, reque
 /// file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff does
 /// not reproduce. The mode is Git's `canon_mode` of the file (executable where the file system has the bit; Windows
 /// files are 100644).
-pub(crate) fn try_untracked_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Option<String> {
+pub(crate) fn try_untracked_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+) -> Option<String> {
     // `full_context` changes nothing for an all-added file; `-w` is not reproduced (Git decides what a whitespace-only
     // line is), so that request goes to Git.
     if request.kind != DiffKind::Untracked || request.ignore_whitespace || is_rename_pair(request) {
@@ -816,9 +835,8 @@ pub(crate) fn explain_decline(
     request: &DiffRequest,
     purpose: &Purpose,
 ) -> String {
-    explain(git, location, request, purpose).unwrap_or_else(|| {
-        "the file or a setting changes how Git shows it in a way that is not reproduced".to_string()
-    })
+    explain(git, location, request, purpose)
+        .unwrap_or_else(|| "the file or a setting changes how Git shows it in a way that is not reproduced".to_string())
 }
 
 fn explain(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Option<String> {
@@ -850,7 +868,9 @@ fn explain(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purp
     {
         let lease = git.engine().open(git, worktree, location)?;
         let repo = lease.repository();
-        if let Some(problem) = repo.config().ok().as_ref().and_then(|config| plain_config_problem(config, purpose.export)) {
+        if let Some(problem) =
+            repo.config().ok().as_ref().and_then(|config| plain_config_problem(config, purpose.export))
+        {
             return Some(problem.into());
         }
         if request.kind == DiffKind::Commit {
@@ -869,7 +889,9 @@ fn explain(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purp
             && request.kind != DiffKind::Commit
             && request.kind != DiffKind::Index
         {
-            return Some("the configuration sets core.safecrlf to true, which makes Git refuse some conversions".into());
+            return Some(
+                "the configuration sets core.safecrlf to true, which makes Git refuse some conversions".into(),
+            );
         }
     }
     let file = request_file(request)?;

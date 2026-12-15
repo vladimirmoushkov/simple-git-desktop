@@ -161,7 +161,10 @@ impl ComparisonService {
                         ("kind", Field::Word(timings::kind_name(request.kind))),
                         ("bucket", Field::Word(timings::bucket(document.source_count()))),
                         ("cache", Field::Word("hit")),
-                        ("onset_ms", Field::Number(started.saturating_duration_since(requested).as_secs_f64() * 1000.0)),
+                        (
+                            "onset_ms",
+                            Field::Number(started.saturating_duration_since(requested).as_secs_f64() * 1000.0),
+                        ),
                         ("patch_ms", Field::Number(0.0)),
                         ("document_ms", Field::Number(0.0)),
                         ("children", Field::Count(0)),

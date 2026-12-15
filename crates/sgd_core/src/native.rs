@@ -486,7 +486,7 @@ pub(crate) fn has_simple_attribute_text(text: &str, name: Option<&str>) -> bool 
         if name.is_none() {
             // The status: only an attribute Git applies when it compares a file matters, and libgit2 applies `text`,
             // `eol` and `crlf` itself (a macro may expand to anything, so it is not followed).
-            if pattern.starts_with("[attr]") || fields.any(|value| status_attribute_matters(value)) {
+            if pattern.starts_with("[attr]") || fields.any(status_attribute_matters) {
                 return false;
             }
             continue;
@@ -1008,7 +1008,11 @@ enum RenameSetting {
 
 fn rename_setting(config: &git2::Config, key: &str) -> Option<RenameSetting> {
     let entry = config.get_entry(key).ok()?;
-    let value = entry.value()?.trim().to_ascii_lowercase();
+    // `[status] renames` with no value is a Boolean true (git2 panics when asked for a value that is not there).
+    if !entry.has_value() {
+        return Some(RenameSetting::On);
+    }
+    let value = std::str::from_utf8(entry.value_bytes()).ok()?.trim().to_ascii_lowercase();
     Some(match value.as_str() {
         "copy" | "copies" => RenameSetting::Copies,
         _ => {
@@ -1647,35 +1651,6 @@ pub(crate) fn try_open(git: &Git, path: &Path) -> Option<RepositoryLocation> {
     })
 }
 
-#[cfg(test)]
-mod format_tests {
-    //! `Dates_follow_strict_iso_8601` and `Subjects_follow_format_subject` of `HistoryTests.cs`.
-    use super::{git_subject, iso_date};
-
-    #[test]
-    fn dates_follow_strict_iso_8601() {
-        let moment = 1_600_000_000; // 2020-09-13T12:26:40Z
-        assert_eq!(iso_date(moment, 0, true), "2020-09-13T12:26:40Z");
-        assert_eq!(iso_date(moment, 0, false), "2020-09-13T12:26:40+00:00");
-        // The same wall-clock time at other offsets, as C# builds them: UTC moment minus the offset.
-        assert_eq!(iso_date(moment - 330 * 60, 330, true), "2020-09-13T12:26:40+05:30");
-        assert_eq!(iso_date(moment + 7 * 3600, -420, true), "2020-09-13T12:26:40-07:00");
-    }
-
-    #[test]
-    fn subjects_follow_format_subject() {
-        for (message, subject) in [
-            ("subject", "subject"),
-            ("\n \t\nfirst\nsecond  \n\nbody", "first second"),
-            ("a\r\nb\r\n\r\nc", "a b"),
-            ("  indented\n", "  indented"),
-            ("", ""),
-        ] {
-            assert_eq!(git_subject(message), subject, "{message:?}");
-        }
-    }
-}
-
 /// A commit name (a branch, a tag, `HEAD`, a short ID) resolved as `git rev-parse --verify --quiet <name>^{commit}`:
 /// `Some(Some(id))`, `Some(None)` when it names no commit, None where this read cannot answer (the repository cannot
 /// be opened, or has replaced or grafted commits).
@@ -1762,4 +1737,33 @@ pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize,
         entries.insert(key);
     }
     Ok(entries.len())
+}
+
+#[cfg(test)]
+mod format_tests {
+    //! `Dates_follow_strict_iso_8601` and `Subjects_follow_format_subject` of `HistoryTests.cs`.
+    use super::{git_subject, iso_date};
+
+    #[test]
+    fn dates_follow_strict_iso_8601() {
+        let moment = 1_600_000_000; // 2020-09-13T12:26:40Z
+        assert_eq!(iso_date(moment, 0, true), "2020-09-13T12:26:40Z");
+        assert_eq!(iso_date(moment, 0, false), "2020-09-13T12:26:40+00:00");
+        // The same wall-clock time at other offsets, as C# builds them: UTC moment minus the offset.
+        assert_eq!(iso_date(moment - 330 * 60, 330, true), "2020-09-13T12:26:40+05:30");
+        assert_eq!(iso_date(moment + 7 * 3600, -420, true), "2020-09-13T12:26:40-07:00");
+    }
+
+    #[test]
+    fn subjects_follow_format_subject() {
+        for (message, subject) in [
+            ("subject", "subject"),
+            ("\n \t\nfirst\nsecond  \n\nbody", "first second"),
+            ("a\r\nb\r\n\r\nc", "a b"),
+            ("  indented\n", "  indented"),
+            ("", ""),
+        ] {
+            assert_eq!(git_subject(message), subject, "{message:?}");
+        }
+    }
 }

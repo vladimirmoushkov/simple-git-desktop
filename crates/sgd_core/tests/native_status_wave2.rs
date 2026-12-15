@@ -463,3 +463,18 @@ fn renames_that_could_pair_either_way_are_declined_and_unique_ones_match_git() {
     run(&path, &["mv", "b.txt", "y.txt"]);
     assert_same(&path, "two renames");
 }
+
+#[test]
+fn a_setting_without_a_value_is_a_boolean_true_and_does_not_panic() {
+    // `[status] renames` alone means true; git2's `value()` panics on an entry with no value.
+    for section in ["status", "diff"] {
+        let sandbox = Sandbox::new("w2_valueless");
+        let path = repo(&sandbox, &[("a.txt", TEXT)]);
+        let config = path.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("[{section}]\n\trenames\n"));
+        std::fs::write(&config, text).unwrap();
+        run(&path, &["mv", "a.txt", "b.txt"]);
+        assert_same(&path, &format!("[{section}] renames with no value"));
+    }
+}

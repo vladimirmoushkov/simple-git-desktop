@@ -51,8 +51,11 @@ fn long_history(sandbox: &Sandbox, count: usize) -> PathBuf {
         if let Some(parent) = own_tip.or(other_tip) {
             stream.push_str(&format!("from :{parent}\n"));
         }
-        if !on_side && number % 25 == 24 && side_tip.is_some() {
-            stream.push_str(&format!("merge :{}\n", side_tip.unwrap()));
+        if !on_side
+            && number % 25 == 24
+            && let Some(side) = side_tip
+        {
+            stream.push_str(&format!("merge :{side}\n"));
         }
         stream.push_str(&format!(
             "M 100644 inline f{}.txt\ndata {}\n{number}\n",

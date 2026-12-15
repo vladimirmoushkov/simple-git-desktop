@@ -567,7 +567,9 @@ fn read_gitmodules_natively(file: &Path) -> Option<String> {
         .for_each(|entry| {
             let Some(name) = entry.name() else { return };
             text.push_str(name);
-            if let Some(value) = entry.value() {
+            if entry.has_value()
+                && let Ok(value) = std::str::from_utf8(entry.value_bytes())
+            {
                 text.push('\n');
                 text.push_str(value);
             }

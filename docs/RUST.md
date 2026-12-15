@@ -374,7 +374,7 @@ has). Nothing is ever shown on the desktop. `--selfcheck` prints `Package identi
   (`shots/fixture.rs`, the port of `New-ChangesFixture.ps1` with stash and submodule variants), runs its steps and writes
   `<dir>/<area>-<scene>-<light|dark>-<w>x<h>[-<shot>].png` at 1270 × 810 and 1040 × 608. They are at the machine's display
   scale (the C# renders at 1.0, 1.5 and 2.0), and a Linux window cannot be read back at this GPUI pin (exit 2).
-  The Welcome and Settings scenes use the built-in engine (`Git::native`); scenes with a fixture checkout render over a test-tooling command Git. Sync uses a local tracking ref and verifies that a
+  The Welcome and Settings-without-a-checkout scenes use the built-in engine (`Git::native`); every scene with a fixture checkout, and the shell and settings self-checks that open one, run over a test-tooling command Git (`Git::find`, `shots/mod.rs`), and so does the packaged `--selfcheck`/`--shots`, which still needs a Git installation until T8.2 replaces it. Sync uses a local tracking ref and verifies that a
   menu item is painted. Tests also simulate 100%, 150% and 200% display scales in GPUI's test window.
   A new scene is a few `Step`s. Add a new sample dialog to `dialogs::samples`.
 - **Left to the bench or to other tools:** timing budgets (dialog within 150 ms of its command, with `SlowGit`) need a

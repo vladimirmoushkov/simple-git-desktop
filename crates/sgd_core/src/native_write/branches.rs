@@ -299,7 +299,9 @@ fn branch_entries(config: &git2::Config, name: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     if let Ok(mut entries) = config.entries(None) {
         while let Some(Ok(entry)) = entries.next() {
-            let (Some(key), Some(value)) = (entry.name(), entry.value()) else { continue };
+            // git2 panics on asking for the value of a setting without one (`[branch "x"] rebase`)
+            let bytes = if entry.has_value() { entry.value_bytes() } else { b"" };
+            let (Ok(key), Ok(value)) = (entry.name(), std::str::from_utf8(bytes)) else { continue };
             // the section name is case-sensitive between its dots, the variable is not
             if key.len() > prefix.len() && key.starts_with(&prefix) && !key[prefix.len()..].contains('.') {
                 found.push((key.to_string(), value.to_string()));
@@ -379,10 +381,10 @@ fn repoint_head(
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
         // Git re-points each HEAD with a symbolic-ref update whose old value is unknown: zeros in every worktree's log
-        let old_value = Oid::zero();
+        let old_value = Oid::ZERO_SHA1;
         // The worktree Git runs in also logs the removal of the old name on its HEAD, before the new one.
         if admin.components().eq(repo.path().components()) {
-            let removal = now_line(tip, Oid::zero(), who, message);
+            let removal = now_line(tip, Oid::ZERO_SHA1, who, message);
             let _ = std::io::Write::write_all(&mut file, removal.as_bytes());
         }
         let _ = std::io::Write::write_all(&mut file, now_line(old_value, tip, who, message).as_bytes());
@@ -564,7 +566,7 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
             return Err(error);
         }
     }
-    let zero = Oid::zero();
+    let zero = Oid::ZERO_SHA1;
     let _ = hooks.run(
         "post-checkout",
         &[old_id.unwrap_or(zero).to_string(), target_id.to_string(), "1".into()],

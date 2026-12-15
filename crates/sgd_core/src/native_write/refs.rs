@@ -25,7 +25,7 @@ impl HeadState {
             Err(e) => return Err(super::fatal(&e)),
         };
         match head.symbolic_target() {
-            Some(target) => {
+            Ok(Some(target)) => {
                 let name = target.strip_prefix("refs/heads/").unwrap_or(target).to_string();
                 let id = match repo.refname_to_id(target) {
                     Ok(id) => Some(id),
@@ -34,7 +34,8 @@ impl HeadState {
                 };
                 Ok(HeadState::Branch { name, target: id })
             }
-            None => match head.target() {
+            Err(e) => Err(super::fatal(&e)),
+            Ok(None) => match head.target() {
                 Some(id) => Ok(HeadState::Detached(id)),
                 None => Err(git_error("fatal: HEAD does not name a commit", 128)),
             },

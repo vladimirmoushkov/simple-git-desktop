@@ -235,6 +235,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     validate(name)?;
     let repo = super::open_for_write(git, location, OP)?;
     guards::refuse_state_for_switch(&repo)?;
+    guards::refuse_valueless(&repo.config()?, OP, &["branch.autosetupmerge", "branch.autosetuprebase"])?;
     if exists(&repo, name) {
         return Err(git_error(format!("fatal: a branch named '{name}' already exists"), 128));
     }
@@ -720,6 +721,11 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let repo = super::open_for_write(git, location, OP)?;
     guards::refuse_sparse_checkout(&repo, OP)?;
     guards::refuse_state_for_switch(&repo)?;
+    guards::refuse_valueless(
+        &repo.config()?,
+        OP,
+        &["checkout.guess", "checkout.defaultremote", "branch.autosetuprebase"],
+    )?;
     let target = resolve_target(&repo, name)?;
     let target_id = target.id();
     let head = HeadState::read(&repo)?;

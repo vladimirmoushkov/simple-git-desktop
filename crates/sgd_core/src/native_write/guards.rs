@@ -87,8 +87,36 @@ pub(crate) fn comment_char(config: &Config) -> Option<u8> {
     }
 }
 
+/// A setting that is present without a value (`[core]` then `commentChar` on a line of its own) is a Git error for a
+/// string variable, and libgit2 hands the value over as an empty string or, for its regular-expression calls
+/// (`remove_multivar`, `set_multivar`), dereferences the missing value and crashes the process. The engine never
+/// calls those, and refuses by name when one of the settings it reads is in that state.
+pub fn refuse_valueless(config: &Config, operation: &str, keys: &[&str]) -> Result<()> {
+    let Ok(mut entries) = config.entries(None) else { return Ok(()) };
+    while let Some(Ok(entry)) = entries.next() {
+        if entry.has_value() {
+            continue;
+        }
+        let Ok(name) = entry.name() else { continue };
+        if keys.iter().any(|key| key.eq_ignore_ascii_case(name)) {
+            return Err(unsupported_error(
+                operation.to_string(),
+                format!(
+                    "{name} is set without a value; Git stops for that, and this engine does not guess what was meant"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The settings a commit reads as strings.
+pub const COMMIT_STRING_SETTINGS: [&str; 6] =
+    ["commit.cleanup", "core.commentchar", "core.commentstring", "i18n.commitencoding", "user.name", "user.email"];
+
 pub fn refuse_commit_settings(repo: &Repository, operation: &str) -> Result<()> {
     let config = repo.config()?;
+    refuse_valueless(&config, operation, &COMMIT_STRING_SETTINGS)?;
     match unsupported_commit_setting(&config) {
         Some((_, reason)) => Err(unsupported_error(operation.to_string(), reason)),
         None => Ok(()),

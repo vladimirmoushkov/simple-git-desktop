@@ -16,7 +16,9 @@ Part 1: components that are not crates, and source code
 * Lucide icons (SVG files embedded in the app): ISC; icons, crates/sgd_app/assets/icons.
 * libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the
   libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,
-  under libgit2-sys.
+  under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the
+  published libgit2-sys release with one small change to libgit2 (src/libgit2/sysdir.c: no look-up of a
+  Git installation); the changed source is that folder, and its README has the diff.
 * Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,
   BoringSSL code in ring): covered by the licence files of those crates, in part 3.
 
@@ -245,7 +247,7 @@ kurbo 0.13.1: Apache-2.0 OR MIT  =>  MIT
 lazy_static 1.5.0: MIT OR Apache-2.0  =>  MIT  [Linux, macOS only]
 lebe 0.5.3: BSD-3-Clause
 libc 0.2.186: MIT OR Apache-2.0  =>  MIT
-libgit2-sys 0.18.8+1.9.7: MIT OR Apache-2.0  =>  MIT  (includes libgit2: GPL-2.0 with the linking exception, and the licences of the libraries it bundles)
+libgit2-sys 0.18.8+1.9.7: MIT OR Apache-2.0  =>  MIT  (includes libgit2: GPL-2.0 with the linking exception, and the licences of the libraries it bundles)  [source: third_party/libgit2-sys in the repository: the crates.io release with the changes its README lists]
 libloading 0.8.9: ISC  [Linux only]
 libm 0.2.16: MIT
 libz-sys 1.1.33: MIT OR Apache-2.0  =>  MIT  (includes zlib (Zlib licence))

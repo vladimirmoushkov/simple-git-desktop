@@ -110,7 +110,12 @@ REVIEWED = [
     "The text still ships in the bundle, because it is part of libgit2's licence file.",
     "libgit2 is GPL-2.0 (not 'or later') with a linking exception that allows linking into a program under "
     "other terms; the app (GPL-3.0-or-later) links it, which the exception permits. Changes to libgit2 itself "
-    "would stay GPL-2.0. The app does not change libgit2.",
+    "stay GPL-2.0 with the same exception.",
+    "The app changes libgit2 in one place: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
+    "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
+    "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
+    "Windows' registry key. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
+    "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
     "ring: Apache-2.0 AND ISC; its LICENSE files (ISC, Apache-2.0 from BoringSSL, MIT for fiat) are in the bundle; "
     "ring 0.17.14 carries no OpenSSL-licensed files.",
@@ -312,8 +317,13 @@ def workspace_root_licences(pkg) -> list[Path]:
     return []
 
 
+def is_vendored(pkg) -> bool:
+    """A third-party crate kept in the repository (third_party/), with the changes its README lists."""
+    return pkg.get("source") is None and "third_party" in crate_folder(pkg).parts
+
+
 def is_ours(pkg) -> bool:
-    return pkg.get("source") is None
+    return pkg.get("source") is None and not is_vendored(pkg)
 
 
 def copyright_holder(pkg) -> str:
@@ -369,6 +379,8 @@ def analyse(entries):
 
 def source_label(pkg) -> str:
     src = pkg.get("source") or ""
+    if is_vendored(pkg):
+        return f"third_party/{pkg['name']} in the repository: the crates.io release with the changes its README lists"
     if src.startswith("git+"):
         url, _, rev = src[4:].partition("#")
         return f"{url.split('?')[0]} @ {rev[:10]}"
@@ -524,7 +536,9 @@ def bundle_text(entries) -> str:
         out.append(f"* {title}: {licence}; {why}.")
     out.append("* libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the")
     out.append("  libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,")
-    out.append("  under libgit2-sys.")
+    out.append("  under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the")
+    out.append("  published libgit2-sys release with one small change to libgit2 (src/libgit2/sysdir.c: no look-up of a")
+    out.append("  Git installation); the changed source is that folder, and its README has the diff.")
     out.append("* Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,")
     out.append("  BoringSSL code in ring): covered by the licence files of those crates, in part 3.")
     out.append("")

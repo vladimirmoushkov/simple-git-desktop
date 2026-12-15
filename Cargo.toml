@@ -126,6 +126,9 @@ tempfile = "3"
 git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 
 [patch.crates-io]
+# libgit2-sys 0.18.8+1.9.7 as published, with one change: libgit2 no longer looks for git.exe on PATH or in the registry to guess a
+# system folder (third_party/libgit2-sys/README.md). Cargo applies only the root workspace's patches.
+libgit2-sys = { path = "third_party/libgit2-sys" }
 # Copied from Zed's Cargo.toml at ZED_REV (livekit, libwebrtc, webrtc-sys, notify and crash-context left out: not used here).
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }

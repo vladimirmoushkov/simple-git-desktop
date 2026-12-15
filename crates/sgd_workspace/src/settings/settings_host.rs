@@ -225,14 +225,4 @@ impl SettingsHost {
     pub fn diagnostics_copied(&self, cx: &mut App) {
         self.diagnostics.update(cx, |_, cx| cx.emit(DiagnosticsCopied));
     }
-
-    /// What a caller needs to name the route a remote command takes (C#: `TransportRoute.For(git, GitPath, ...)`).
-    pub fn route(
-        &self,
-        git: &Git,
-        authentication: Option<&super::GitAuthentication>,
-        _cx: &App,
-    ) -> anyhow::Result<TransportRoute> {
-        TransportRoute::for_session(git, authentication, self.os())
-    }
 }

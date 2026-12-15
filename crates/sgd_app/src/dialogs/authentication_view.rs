@@ -1,9 +1,8 @@
-//! The authentication fields of one remote: the mode, the SSH or Plink client, the private key file and what was
-//! detected for the mode. Port of `Views/Dialogs/AuthenticationFieldsView.axaml`. Reusable: Repository settings places it
+//! The authentication fields of one remote: the mode, the private key file and what was found for the mode. Port of `Views/Dialogs/AuthenticationFieldsView.axaml`. Reusable: Repository settings places it
 //! with the entity of its fields. (The clone dialog's authentication fields are ordinary form fields here.)
 //!
-//! Accessibility (C#'s names): a group "Authentication" holding the mode drop-down, the client box (named by the
-//! client's label), "Private key file" and the browse buttons; what was detected is announced (a polite live region).
+//! Accessibility (C#'s names): a group "Authentication" holding the mode drop-down, "Private key file" and its browse
+//! button; what was detected is announced (a polite live region).
 
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
@@ -29,9 +28,7 @@ pub enum AuthenticationViewEvent {
 pub struct AuthenticationView {
     fields: Entity<AuthenticationFields>,
     mode: Entity<Dropdown>,
-    client: Entity<TextInput>,
     key: Entity<TextInput>,
-    browse_client: FocusHandle,
     browse_key: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -41,7 +38,6 @@ impl EventEmitter<AuthenticationViewEvent> for AuthenticationView {}
 impl AuthenticationView {
     pub fn new(fields: Entity<AuthenticationFields>, cx: &mut Context<Self>) -> Self {
         let mode = cx.new(|cx| Dropdown::new("auth-mode", "Authentication", cx));
-        let client = cx.new(|cx| TextInput::new("", cx).tab_stop(true));
         let key = cx.new(|cx| TextInput::new("~/.ssh/id_ed25519", cx).tab_stop(true).label("Private key file"));
         let subscriptions = vec![
             cx.observe(&fields, |_, _, cx| cx.notify()),
@@ -54,14 +50,6 @@ impl AuthenticationView {
                     }
                 });
             }),
-            cx.subscribe(&client, |this, input, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed => {
-                    let text = input.read(cx).text().to_string();
-                    this.fields.update(cx, |fields, cx| fields.set_client_path(text, cx));
-                }
-                TextInputEvent::Confirm => cx.emit(AuthenticationViewEvent::Confirm),
-                TextInputEvent::Cancel => cx.emit(AuthenticationViewEvent::Cancel),
-            }),
             cx.subscribe(&key, |this, input, event: &TextInputEvent, cx| match event {
                 TextInputEvent::Changed => {
                     let text = input.read(cx).text().to_string();
@@ -71,15 +59,7 @@ impl AuthenticationView {
                 TextInputEvent::Cancel => cx.emit(AuthenticationViewEvent::Cancel),
             }),
         ];
-        Self {
-            fields,
-            mode,
-            client,
-            key,
-            browse_client: cx.focus_handle().tab_stop(true),
-            browse_key: cx.focus_handle().tab_stop(true),
-            _subscriptions: subscriptions,
-        }
+        Self { fields, mode, key, browse_key: cx.focus_handle().tab_stop(true), _subscriptions: subscriptions }
     }
 
     /// The mode drop-down: the first thing a keyboard user reaches in these fields.
@@ -95,17 +75,15 @@ impl Render for AuthenticationView {
         let items: Vec<DropItem> = fields.modes().iter().map(|mode| DropItem::new(mode.name, mode.name)).collect();
         let mode_key = SharedString::from(fields.mode().name);
         let enabled = fields.is_enabled();
-        let (client_text, key_text) = (fields.client_path().to_string(), fields.key_path().to_string());
-        let (show_client, show_key) = (fields.show_client(), fields.show_key());
-        let client_label = fields.client_label();
+        let key_text = fields.key_path().to_string();
+        let show_key = fields.show_key();
         let description = fields.mode_description();
-        let (client_error, key_error) = (fields.client_error(), fields.key_error());
+        let key_error = fields.key_error();
         let detection = fields
             .has_detection()
             .then(|| (fields.detection_ok(), fields.detection_text().unwrap_or_default().to_string()));
         self.mode.update(cx, |dropdown, cx| dropdown.sync(&items, Some(&mode_key), enabled, cx));
-        self.client.update(cx, |input, cx| input.set_label(client_label, cx));
-        for (input, text) in [(&self.client, &client_text), (&self.key, &key_text)] {
+        for (input, text) in [(&self.key, &key_text)] {
             input.update(cx, |input, cx| {
                 input.sync_text(text, cx);
                 if input.is_disabled() == enabled {
@@ -163,20 +141,6 @@ impl Render for AuthenticationView {
                     .child(self.mode.clone())
                     .child(hint_line(description, false, false, &palette)),
             )
-            .children(show_client.then(|| {
-                path_row(
-                    client_label,
-                    &self.client,
-                    "browse-client",
-                    "Choose the client program",
-                    &self.browse_client,
-                    client_error,
-                    None,
-                    AuthenticationFields::browse_client,
-                    window,
-                    cx,
-                )
-            }))
             .children(show_key.then(|| {
                 path_row(
                     "Private key file",
@@ -186,7 +150,7 @@ impl Render for AuthenticationView {
                     &self.browse_key,
                     key_error,
                     Some(
-                        "The passphrase stays with OpenSSH: unlock the key in your SSH agent. It is never stored here.",
+                        "You are asked for the passphrase when the key has one. It is kept in memory until the app closes and is never saved.",
                     ),
                     AuthenticationFields::browse_key,
                     window,

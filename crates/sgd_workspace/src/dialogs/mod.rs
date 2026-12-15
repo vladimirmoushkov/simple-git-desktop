@@ -52,6 +52,9 @@ pub struct DialogState {
     pub secondary_text: Option<SharedString>,
     /// The primary action destroys something: it is never the default.
     pub destructive: bool,
+    /// Cancel has the first focus and Enter runs it, without the primary button turning into a danger button (a
+    /// question whose safe answer is No: an unknown SSH server, an untrusted certificate).
+    pub initial_focus_cancel: bool,
     /// Logical pixels.
     pub width: f32,
     /// Shown in the dialog until the next accept.
@@ -80,6 +83,7 @@ impl DialogState {
             cancel_text: Some("Cancel".into()),
             secondary_text: None,
             destructive: false,
+            initial_focus_cancel: false,
             width: 440.0,
             error: None,
             busy: false,
@@ -99,7 +103,11 @@ impl DialogState {
     }
 
     pub fn default_button(&self) -> DialogDefault {
-        if self.destructive && self.cancel_text.is_some() { DialogDefault::Cancel } else { DialogDefault::Primary }
+        if (self.destructive || self.initial_focus_cancel) && self.cancel_text.is_some() {
+            DialogDefault::Cancel
+        } else {
+            DialogDefault::Primary
+        }
     }
 
     pub fn has_subtitle(&self) -> bool {

@@ -364,7 +364,7 @@ impl RepositorySettingsDialog {
         }
         let problem = self.remote_problem(cx)?;
         let fields = self.authentication.read(cx);
-        let hidden = [fields.client_error(), fields.key_error(), self.remote_name_error()];
+        let hidden = [fields.key_error(), self.remote_name_error()];
         if hidden.iter().any(|other| other.as_deref() == Some(problem.as_str())) { None } else { Some(problem) }
     }
 

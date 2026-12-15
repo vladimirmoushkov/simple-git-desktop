@@ -1,0 +1,35 @@
+//! Signing in to remotes: the questions the network engine asks (an unknown SSH server, a passphrase, a user name and
+//! password or token, the Windows account, an untrusted certificate), the dialogs that ask them, and the one flow that
+//! runs every remote operation around them.
+//!
+//! | File | What it is |
+//! | --- | --- |
+//! | `request.rs` | The questions and answers as plain data (`SignInRequest`, `SignInAnswer`). |
+//! | `engine.rs` | `SignInEngine`, the seam to the network engine, and `FakeEngine` for tests and renders. |
+//! | `adapter.rs` | The only file that calls the engine (`CoreEngine`). |
+//! | `dialogs.rs` | The dialogs' models. The views are `sgd_app::dialogs::signin_views`. |
+//! | `flow.rs` | `SignInFlow::run`: the operation, the dialog, the answer, the next attempt. |
+//!
+//! Secrets never leave a `Secret` (`crate::secret`): not in settings, logs, traces, errors, `Debug` output, tooltips or
+//! accessibility text.
+
+pub mod adapter;
+pub mod dialogs;
+pub mod engine;
+pub mod flow;
+pub mod request;
+#[cfg(test)]
+mod tests;
+
+pub use dialogs::{
+    CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog, UnknownHostDialog,
+    WindowsAccountDialog,
+};
+pub use engine::SignInEngine;
+#[cfg(any(test, feature = "test-support"))]
+pub use engine::{Applied, FakeEngine, FakeRequest};
+pub use flow::{CheckoutChanged, MAX_PROMPTS, SignInFlow};
+pub use request::{
+    CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
+    SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
+};

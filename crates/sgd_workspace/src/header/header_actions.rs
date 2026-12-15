@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::anyhow;
-use gpui::{App, AppContext as _, Context, Entity, SharedString, Task, WeakEntity};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task, WeakEntity};
 use sgd_core::{Cancel, Git, Progress, RepositoryLocation};
 
 use super::close_guard::CloseGuard;
@@ -39,11 +39,12 @@ use super::hooks::HeaderHooks;
 use super::repository_registry::WorktreeRules;
 use crate::commands::{CommandHandler, CommandRegistry, repository_commands as ids};
 use crate::dialogs::{DialogModel, DialogService};
-use crate::operations::{GitOperationProgress, OperationHandle, OperationOptions, OperationTracker};
+use crate::operations::{GitOperationProgress, OperationError, OperationHandle, OperationOptions, OperationTracker};
 use crate::platform::{FilePicker, OsFamily};
 use crate::selectors::{BranchItem, RepositoryItem, WorktreeItem};
 use crate::settings::{PathKeys, SettingsStore};
 use crate::shell::{SyncCell, TitleBarViewModel, TitleSelectors};
+use crate::signin::{CheckoutChanged, SignInEngine, SignInFlow, adapter};
 use crate::threading::Clock;
 use crate::workflow::{WorkspaceController, WorkspaceEvent, WorkspaceSession};
 
@@ -112,8 +113,13 @@ pub struct HeaderActions {
     pub(super) os: OsFamily,
     pub(super) close_guard: Entity<CloseGuard>,
     pub(super) pending_open: Option<PendingOpen>,
+    /// The network engine's sign-in side for a `Git` (the built-in engine; tests and renders hand out a fake).
+    pub(super) sign_in_engine: SignInEngines,
     _subscription: gpui::Subscription,
 }
+
+/// Hands out the sign-in side of the engine of a `Git`.
+pub type SignInEngines = Rc<dyn Fn(&Git) -> Arc<dyn SignInEngine>>;
 
 /// The enable rules of the header's commands. It reads the workspace, the operation tracker and the sync state only, so
 /// a command's `when` closure can use it while the registry is leased.
@@ -299,6 +305,7 @@ impl HeaderActions {
             os,
             close_guard,
             pending_open: None,
+            sign_in_engine: Rc::new(adapter::engine_for),
             _subscription: subscription,
         }
     }
@@ -492,6 +499,80 @@ impl HeaderActions {
             return false;
         }
         true
+    }
+
+    /// Replaces the engine the sign-in dialogs answer to (tests and renders use a fake: no network, no store).
+    pub fn set_sign_in_engine(&mut self, engines: SignInEngines) {
+        self.sign_in_engine = engines;
+    }
+
+    /// The sign-in flow of one operation on `git`.
+    pub(super) fn sign_in_flow(&self, git: &Git) -> Rc<SignInFlow> {
+        Rc::new(SignInFlow::new((self.sign_in_engine)(git), self.dialogs.clone(), Some(self.settings.clone()), self.os))
+    }
+
+    /// As `run_write` for an operation that talks to a remote: when the network engine asks a question (an unknown
+    /// SSH server, a passphrase, a sign-in, the Windows account, an untrusted certificate) the matching dialog opens
+    /// over whatever is open, the answer goes to the engine and `attempt` runs again. Cancel in a dialog ends the
+    /// operation as cancelled. After a dialog the same checkout must still be open (nothing else can write: this
+    /// operation holds the write), or the operation stops with `CHECKOUT_CHANGED`. Nothing is retried on its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_write_with_sign_in(
+        &mut self,
+        text: impl Into<SharedString>,
+        notice: Option<String>,
+        options: OperationOptions,
+        git: &Git,
+        attempt: Arc<dyn Fn(OperationHandle) -> anyhow::Result<()> + Send + Sync>,
+        after: Option<AfterWrite>,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let session = self.session(cx);
+        if self.is_writing(cx) {
+            self.show_notice(BLOCKED_BY_WRITE, cx);
+            return Task::ready(false);
+        }
+        let text: SharedString = text.into();
+        let tracker = self.operations.clone();
+        let started = tracker.update(cx, |tracker, cx| {
+            let started = tracker.start(text.clone(), options, cx);
+            if let Err(error) = &started {
+                tracker.report_error(OperationError::from_error(error, Some(&text)), cx);
+            }
+            started
+        });
+        let Ok(handle) = started else { return Task::ready(false) };
+        let (id, cancel) = (handle.id(), handle.cancel().clone());
+        let flow = self.sign_in_flow(git);
+        let notice = notice.map(SharedString::from);
+        cx.spawn(async move |this, cx| {
+            let still_valid = {
+                let (session, this) = (session.clone(), this.clone());
+                move |cx: &mut AsyncApp| match &session {
+                    Some(session) => this.update(cx, |this, cx| this.same_checkout(session, cx)).unwrap_or(false),
+                    None => true,
+                }
+            };
+            let result = flow
+                .run(&cancel, &still_valid, cx, async |cx| {
+                    let (handle, attempt) = (handle.clone(), attempt.clone());
+                    cx.background_executor().spawn(async move { attempt(handle) }).await
+                })
+                .await;
+            let checkout_changed = matches!(&result, Err(error) if error.downcast_ref::<CheckoutChanged>().is_some());
+            let warning = flow.take_warnings().into_iter().next();
+            let succeeded = tracker.update(cx, |tracker, cx| tracker.finish(id, &result, notice, cx));
+            this.update(cx, |this, cx| {
+                this.after_write(session, succeeded, after, cx);
+                if checkout_changed {
+                    this.show_notice(CHECKOUT_CHANGED, cx);
+                } else if let Some(warning) = &warning {
+                    this.show_notice(warning, cx);
+                }
+            })
+            .ok();
+            succeeded
+        })
     }
 
     /// Runs a write through the tracker, then (if the same repository is still open) re-reads the checkout in the

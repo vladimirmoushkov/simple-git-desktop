@@ -52,9 +52,38 @@ impl IdentityChoice {
 }
 
 /// C#: `SettingsDialog`.
+/// What a row of "Sign-in and trust" is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustKind {
+    /// A server approved for signing in with the Windows account.
+    WindowsAccount,
+    /// A server whose certificate the person trusted.
+    Certificate,
+}
+
+/// One server the person approved or trusted, listed in Settings with a way to remove it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustRow {
+    pub kind: TrustKind,
+    pub host: String,
+    pub port: u16,
+    pub title: String,
+    pub detail: String,
+}
+
+impl TrustRow {
+    pub fn remove_tooltip(&self) -> String {
+        match self.kind {
+            TrustKind::WindowsAccount => format!("Stop signing in to {} with the Windows account", self.host),
+            TrustKind::Certificate => format!("Stop trusting the certificate of {}", self.title),
+        }
+    }
+}
+
 pub struct SettingsDialog {
     state: DialogState,
     host: SettingsHost,
+    removed_trust: Vec<(TrustKind, String, u16)>,
     original_theme: ThemePreference,
     initial_default: Option<GitIdentity>,
     identity_edits: Option<IdentityEditor>,
@@ -106,6 +135,7 @@ impl SettingsDialog {
         let mut dialog = Self {
             state,
             original_theme: host.platform.theme.read(cx).preference(),
+            removed_trust: Vec::new(),
             initial_default: CommitIdentities::default_identity(&settings),
             identity_edits: None,
             git_global: None,
@@ -138,6 +168,51 @@ impl SettingsDialog {
     }
 
     // ------------------------------------------------------------------ what the view shows
+
+    /// The servers approved for the Windows account and the certificates trusted, minus what was removed in this
+    /// dialog (the removals are applied when Settings is saved).
+    pub fn trust_rows(&self, cx: &App) -> Vec<TrustRow> {
+        let settings = self.host.settings.read(cx).current();
+        let removed = |kind: TrustKind, host: &str, port: u16| {
+            self.removed_trust.iter().any(|(k, h, p)| *k == kind && h.eq_ignore_ascii_case(host) && *p == port)
+        };
+        let mut rows = Vec::new();
+        for host in &settings.windows_sign_in_hosts {
+            if !removed(TrustKind::WindowsAccount, host, 0) {
+                rows.push(TrustRow {
+                    kind: TrustKind::WindowsAccount,
+                    host: host.clone(),
+                    port: 0,
+                    title: host.clone(),
+                    detail: "Signs in with your Windows account".into(),
+                });
+            }
+        }
+        for server in &settings.trusted_servers {
+            if !removed(TrustKind::Certificate, &server.host, server.port) {
+                let title =
+                    if server.port == 443 { server.host.clone() } else { format!("{}:{}", server.host, server.port) };
+                rows.push(TrustRow {
+                    kind: TrustKind::Certificate,
+                    host: server.host.clone(),
+                    port: server.port,
+                    title,
+                    detail: format!("Trusted certificate {}", server.fingerprint),
+                });
+            }
+        }
+        rows
+    }
+
+    /// Removes the row when Settings is saved (Cancel keeps it).
+    pub fn remove_trust(&mut self, row: &TrustRow, cx: &mut Context<Self>) {
+        self.removed_trust.push((row.kind, row.host.clone(), row.port));
+        cx.notify();
+    }
+
+    pub fn trust_hint(&self) -> &'static str {
+        "Servers you approve for your Windows account, or whose certificate you trust, are listed here. The app asks again after you remove one."
+    }
 
     pub fn editor_candidates(&self) -> &[String] {
         &self.editor_candidates
@@ -545,8 +620,15 @@ impl SettingsDialog {
         let offered = self.host.updates.read(cx).is_offered();
         let initial = self.initial_default.clone();
         let editor_text = editor.to_string();
+        let removed = std::mem::take(&mut self.removed_trust);
         self.host.settings.update(cx, |store, cx| {
             store.update_in(cx, |settings| {
+                for (kind, host, port) in &removed {
+                    match kind {
+                        TrustKind::WindowsAccount => settings.forget_windows_sign_in(host),
+                        TrustKind::Certificate => settings.forget_trusted_server(host, *port),
+                    };
+                }
                 settings.editor_path = if editor_text.is_empty() { None } else { Some(editor_text.clone()) };
                 settings.theme = theme;
                 if offered {

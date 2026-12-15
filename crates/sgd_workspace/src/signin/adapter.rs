@@ -1,0 +1,160 @@
+//! The one file that talks to the network engine for sign-in: it turns the engine's typed errors into
+//! `SignInRequest`s and gives the person's answers back. Everything else in the sign-in flow goes through
+//! `SignInEngine` and knows no engine type, so a change in the engine's API touches this file only.
+
+use sgd_core::{Git, SignInReason};
+
+use super::engine::SignInEngine;
+use super::request::{
+    CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
+    SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
+};
+
+/// The built-in engine of one `Git` (its sign-in state is shared by every clone of that value).
+pub struct CoreEngine {
+    git: Git,
+}
+
+impl CoreEngine {
+    pub fn new(git: Git) -> Self {
+        CoreEngine { git }
+    }
+}
+
+/// A new engine for `git`, as the app hands out to the flow.
+pub fn engine_for(git: &Git) -> std::sync::Arc<dyn SignInEngine> {
+    std::sync::Arc::new(CoreEngine::new(git.clone()))
+}
+
+/// Gives the engine the servers the person approved for the Windows account in an earlier run (call at start).
+pub fn restore_windows_accounts(git: &Git, hosts: &[String]) {
+    git.set_approved_windows_sign_in_hosts(hosts.iter().cloned());
+}
+
+impl SignInEngine for CoreEngine {
+    fn classify(&self, error: &anyhow::Error) -> Option<SignInRequest> {
+        if let Some(need) = sgd_core::needs_sign_in(error) {
+            return Some(match need.reason {
+                SignInReason::WindowsAccountNotApproved => {
+                    SignInRequest::WindowsAccount(WindowsAccountPrompt { host: need.host.clone() })
+                }
+                reason => SignInRequest::Credentials(CredentialsPrompt {
+                    url: need.url.clone(),
+                    host: need.host.clone(),
+                    username: need.username.clone(),
+                    reason: if reason == SignInReason::Rejected {
+                        CredentialsReason::Rejected
+                    } else {
+                        CredentialsReason::NothingStored
+                    },
+                }),
+            });
+        }
+        if let Some(need) = sgd_core::needs_passphrase(error) {
+            return Some(SignInRequest::Passphrase(PassphrasePrompt {
+                key_path: need.key_path.clone(),
+                rejected: need.rejected,
+            }));
+        }
+        if let Some(key) = sgd_core::unknown_host_key(error) {
+            return Some(SignInRequest::UnknownHostKey(UnknownHostPrompt {
+                host: key.host.clone(),
+                port: key.port,
+                key_type: key.key_type.clone(),
+                fingerprint: key.fingerprint.clone(),
+                known_key_types: key.known_key_types.clone(),
+                known_hosts_file: key.known_hosts_file.clone(),
+                token: EngineToken::new(key.clone()),
+            }));
+        }
+        if let Some(changed) = sgd_core::host_key_changed(error) {
+            return Some(SignInRequest::HostKeyChanged(HostKeyChangedPrompt {
+                host: changed.host.clone(),
+                port: changed.port,
+                key_type: changed.key_type.clone(),
+                fingerprint: changed.fingerprint.clone(),
+                known_fingerprints: changed.known_fingerprints.clone(),
+                revoked: changed.revoked,
+                known_hosts_file: None,
+            }));
+        }
+        if let Some(certificate) = sgd_core::untrusted_certificate(error) {
+            return Some(SignInRequest::Certificate(CertificatePrompt {
+                host: certificate.host.clone(),
+                port: None,
+                fingerprint: certificate.fingerprint.clone(),
+                token: EngineToken::new(certificate.der.clone()),
+            }));
+        }
+        None
+    }
+
+    fn can_save_credentials(&self) -> bool {
+        // The engine reads saved sign-ins only for now; writing them comes with the credential store's next step.
+        false
+    }
+
+    fn apply(&self, request: &SignInRequest, answer: SignInAnswer) -> anyhow::Result<Option<String>> {
+        match (request, answer) {
+            (SignInRequest::UnknownHostKey(prompt), SignInAnswer::TrustHostKey) => {
+                let key = prompt
+                    .token
+                    .get::<sgd_core::UnknownHostKey>()
+                    .ok_or_else(|| anyhow::anyhow!("The server's key is no longer known."))?;
+                self.git.trust_host_key(key)?;
+                Ok(None)
+            }
+            (SignInRequest::Passphrase(prompt), SignInAnswer::Passphrase(secret)) => {
+                self.git.set_ssh_passphrase(&prompt.key_path, Some(secret.expose()));
+                Ok(None)
+            }
+            (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, secret, .. }) => {
+                self.git.set_session_credential(&prompt.url, &username, secret.expose());
+                Ok(None)
+            }
+            (SignInRequest::WindowsAccount(prompt), SignInAnswer::ApproveWindowsAccount) => {
+                self.git.approve_windows_sign_in(&prompt.host);
+                Ok(None)
+            }
+            (SignInRequest::Certificate(prompt), SignInAnswer::TrustCertificate) => {
+                let der = prompt
+                    .token
+                    .get::<Vec<u8>>()
+                    .ok_or_else(|| anyhow::anyhow!("The server's certificate is no longer known."))?;
+                self.git.trust_certificate(der);
+                Ok(None)
+            }
+            _ => anyhow::bail!("That answer does not fit the question."),
+        }
+    }
+}
+
+/// The saved GitHub sign-ins of the engine's store.
+pub struct CoreGitHubAccounts {
+    git: Git,
+}
+
+/// The accounts of `git`'s store, for the GitHub accounts dialog.
+pub fn github_accounts(git: &Git) -> std::sync::Arc<dyn crate::settings::GitHubAccounts> {
+    std::sync::Arc::new(CoreGitHubAccounts { git: git.clone() })
+}
+
+impl crate::settings::GitHubAccounts for CoreGitHubAccounts {
+    fn list(&self, cancel: &sgd_core::Cancel) -> anyhow::Result<Vec<String>> {
+        self.git.list_github_accounts(cancel)
+    }
+
+    fn forget(&self, account: &str) -> anyhow::Result<()> {
+        self.git.forget_github_account(account)
+    }
+
+    fn can_save(&self) -> bool {
+        // The store is read only for now (see `CoreEngine::can_save_credentials`).
+        false
+    }
+
+    fn sign_in(&self, username: &str, token: &crate::secret::Secret) -> anyhow::Result<()> {
+        self.git.set_session_credential("https://github.com/", username, token.expose());
+        Ok(())
+    }
+}

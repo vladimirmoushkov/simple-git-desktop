@@ -14,6 +14,7 @@ use gpui::{
     MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
     Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
+use sgd_workspace::secret::{Secret, wipe_string};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::controls::a11y::{A11y, AccessibleExt as _};
@@ -93,6 +94,9 @@ mod key_tests {
     }
 }
 
+/// What a secret field paints for each character.
+const BULLET: &str = "\u{2022}";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextInputEvent {
     Changed,
@@ -103,6 +107,10 @@ pub enum TextInputEvent {
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    /// A secret field (a password, a passphrase, a token) keeps its text here, not in `content`: one buffer of fixed
+    /// capacity, edited in place and overwritten when it is cleared or dropped. It paints one bullet per character,
+    /// tells assistive technology and text services nothing, and copies nothing out.
+    secret: Option<Secret>,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -126,6 +134,7 @@ impl TextInput {
         TextInput {
             focus_handle: cx.focus_handle(),
             content: "".into(),
+            secret: None,
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -137,6 +146,80 @@ impl TextInput {
             label: SharedString::default(),
             help: SharedString::default(),
             had_focus: false,
+        }
+    }
+
+    /// Makes this a secret field (see `secret`). Call it before the field gets text.
+    pub fn secret(mut self) -> Self {
+        self.secret = Some(Secret::new());
+        self
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    /// A copy of a secret field's text for the one call that needs it (an empty secret for a normal field).
+    pub fn take_secret(&self) -> Secret {
+        match &self.secret {
+            Some(secret) => secret.clone(),
+            None => Secret::new(),
+        }
+    }
+
+    /// Overwrites a secret field's text and the selection (the dialog closed, or the answer was given).
+    pub fn clear_secret(&mut self, cx: &mut Context<Self>) {
+        if let Some(secret) = &mut self.secret {
+            secret.clear();
+            self.selected_range = 0..0;
+            self.marked_range = None;
+            cx.notify();
+        }
+    }
+
+    /// The text, whichever way it is kept. A secret field's text is read through `take_secret`, never here.
+    fn txt(&self) -> &str {
+        match &self.secret {
+            Some(secret) => secret.expose(),
+            None => &self.content,
+        }
+    }
+
+    /// Replaces `range` with `new_text` and returns how many bytes went in (a secret field takes no more than its
+    /// capacity).
+    fn splice(&mut self, range: Range<usize>, new_text: &str) -> usize {
+        if let Some(secret) = &mut self.secret {
+            return secret.replace_range(range, new_text);
+        }
+        self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
+        new_text.len()
+    }
+
+    /// The text painted: the content, or one bullet per user-perceived character in a secret field.
+    fn displayed(&self) -> SharedString {
+        match &self.secret {
+            Some(secret) if !secret.is_empty() => BULLET.repeat(secret.expose().graphemes(true).count()).into(),
+            Some(_) => "".into(),
+            None => self.content.clone(),
+        }
+    }
+
+    /// Where `offset` (in the text) is in what is painted.
+    fn displayed_offset(&self, offset: usize) -> usize {
+        match &self.secret {
+            Some(secret) => secret.expose()[..offset.min(secret.len())].graphemes(true).count() * BULLET.len(),
+            None => offset,
+        }
+    }
+
+    /// The reverse of `displayed_offset`: the text offset of a painted one.
+    fn text_offset(&self, displayed: usize) -> usize {
+        match &self.secret {
+            Some(secret) => {
+                let count = displayed / BULLET.len();
+                secret.expose().grapheme_indices(true).nth(count).map(|(index, _)| index).unwrap_or(secret.len())
+            }
+            None => displayed,
         }
     }
 
@@ -194,25 +277,31 @@ impl TextInput {
 
     /// Puts `text` in the field without telling the owner (the owner changed its own model): the caret goes to the end.
     pub fn sync_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.content.as_ref() != text {
-            self.content = text.to_string().into();
-            self.selected_range = self.content.len()..self.content.len();
+        if self.txt() != text {
+            self.replace_all(text);
+            self.selected_range = self.txt().len()..self.txt().len();
             self.marked_range = None;
             cx.notify();
         }
     }
 
+    /// The text; empty for a secret field (read that with `take_secret`).
     pub fn text(&self) -> &str {
-        &self.content
+        if self.secret.is_some() { "" } else { &self.content }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.content.is_empty()
+        self.txt().is_empty()
+    }
+
+    fn replace_all(&mut self, text: &str) {
+        let end = self.txt().len();
+        self.splice(0..end, text);
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.content = text.to_string().into();
-        self.selected_range = self.content.len()..self.content.len();
+        self.replace_all(text);
+        self.selected_range = self.txt().len()..self.txt().len();
         self.marked_range = None;
         cx.emit(TextInputEvent::Changed);
         cx.notify();
@@ -244,7 +333,7 @@ impl TextInput {
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, window, cx);
-        self.select_to(self.content.len(), window, cx)
+        self.select_to(self.txt().len(), window, cx)
     }
 
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
@@ -252,7 +341,7 @@ impl TextInput {
     }
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.content.len(), window, cx);
+        self.move_to(self.txt().len(), window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,18 +397,26 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            if self.secret.is_some() {
+                // A pasted secret has no line breaks (a copied token often ends with one); the copy made here is wiped.
+                let line: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                self.replace_text_in_range(None, &line, window, cx);
+                wipe_string(line);
+            } else {
+                self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            }
         }
     }
 
+    /// Copy and Cut do nothing in a secret field: the clipboard is shared with every program.
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if self.secret.is_none() && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if self.secret.is_none() && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
             self.replace_text_in_range(None, "", window, cx)
         }
@@ -337,13 +434,13 @@ impl TextInput {
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        if self.content.is_empty() {
+        if self.txt().is_empty() {
             return 0;
         }
         let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref()) else {
             return 0;
         };
-        line.closest_index_for_x(position.x - bounds.left())
+        self.text_offset(line.closest_index_for_x(position.x - bounds.left()))
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -363,7 +460,7 @@ impl TextInput {
     fn offset_from_utf16(&self, offset: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
-        for ch in self.content.chars() {
+        for ch in self.txt().chars() {
             if utf16_count >= offset {
                 break;
             }
@@ -376,7 +473,7 @@ impl TextInput {
     fn offset_to_utf16(&self, offset: usize) -> usize {
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
-        for ch in self.content.chars() {
+        for ch in self.txt().chars() {
             if utf8_count >= offset {
                 break;
             }
@@ -395,14 +492,11 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content.grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0)
+        self.txt().grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.content
-            .grapheme_indices(true)
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
-            .unwrap_or(self.content.len())
+        self.txt().grapheme_indices(true).find_map(|(idx, _)| (idx > offset).then_some(idx)).unwrap_or(self.txt().len())
     }
 }
 
@@ -414,6 +508,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.secret.is_some() {
+            return None;
+        }
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
@@ -436,7 +533,7 @@ impl EntityInputHandler for TextInput {
     }
 
     fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
-        Some(self.content.encode_utf16().count())
+        Some(self.txt().encode_utf16().count())
     }
 
     fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
@@ -464,8 +561,8 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        let inserted = self.splice(range.clone(), new_text);
+        self.selected_range = range.start + inserted..range.start + inserted;
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
@@ -489,12 +586,14 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
+        let inserted = self.splice(range.clone(), new_text);
+        // A secret field marks no composition: what an input method composes goes in as typed text, as bullets.
+        if inserted > 0 && self.secret.is_none() {
+            self.marked_range = Some(range.start..range.start + inserted);
         } else {
             self.marked_range = None;
         }
+        let new_text = &new_text[..inserted];
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
         let inserted_length_utf16 = new_text.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
@@ -518,6 +617,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.secret.is_some() {
+            return None;
+        }
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.content {
             return None;
@@ -545,6 +647,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.secret.is_some() {
+            return None;
+        }
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.content {
@@ -601,9 +706,10 @@ impl gpui::Element for TextElement {
     ) -> Self::PrepaintState {
         let palette = *Palette::get(cx);
         let input = self.input.read(cx);
-        let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
+        let content = input.displayed();
+        let selected_range =
+            input.displayed_offset(input.selected_range.start)..input.displayed_offset(input.selected_range.end);
+        let cursor = input.displayed_offset(input.cursor_offset());
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -702,14 +808,19 @@ impl Render for TextInput {
         // C#: a TextBox focused by `Focus(NavigationMethod.Tab)` (the dialog's first focus) selects its text.
         let focused = self.focus_handle.is_focused(window);
         if focused && !self.had_focus && crate::controls::button::is_host_focus(&self.focus_handle, cx) {
-            self.selected_range = 0..self.content.len();
+            self.selected_range = 0..self.txt().len();
             self.selection_reversed = false;
         }
         self.had_focus = focused;
-        let a11y = A11y::text_input(self.accessible_name().clone(), self.content.clone())
-            .placeholder(self.placeholder.clone())
-            .help(self.help.clone())
-            .disabled(self.disabled);
+        // A secret field is a password field to assistive technology, with no value.
+        let a11y = if self.secret.is_some() {
+            A11y::new(gpui::Role::PasswordInput, self.accessible_name().clone())
+        } else {
+            A11y::text_input(self.accessible_name().clone(), self.content.clone())
+        }
+        .placeholder(self.placeholder.clone())
+        .help(self.help.clone())
+        .disabled(self.disabled);
         let this = cx.entity().downgrade();
         div()
             .id("text-input")
@@ -777,4 +888,152 @@ pub fn field_frame(input: &Entity<TextInput>, leading: Option<&'static str>, win
         .text_size(px(13.))
         .children(leading.map(|path| crate::kit::icon(path, 14., palette.text_subtle)))
         .child(input.clone())
+}
+
+#[cfg(any(test, feature = "selfcheck"))]
+mod secret_tests {
+    use gpui::{Entity, Role, TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::controls::a11y::testing::A11yTree;
+
+    fn field(cx: &mut TestAppContext, secret: bool) -> (Entity<TextInput>, &'static mut VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(Palette::light());
+            bind_keys(cx);
+        });
+        let (input, visual) = cx.add_window_view(move |_, cx| {
+            let input = TextInput::new("Password", cx).label("Password");
+            if secret { input.secret() } else { input }
+        });
+        let visual: &'static mut VisualTestContext = Box::leak(Box::new(visual.clone()));
+        let handle = input.read_with(visual, |input, _| input.focus_handle.clone());
+        visual.update(|window, cx| window.focus(&handle, cx));
+        (input, visual)
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_secret_field_keeps_its_text_out_of_everything_but_take_secret(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, true);
+        cx.simulate_input("hunter2 \u{1f600}x");
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.text(), "", "text() does not give a secret out");
+            assert_eq!(input.take_secret().expose(), "hunter2 \u{1f600}x");
+            assert_eq!(input.displayed().as_ref(), BULLET.repeat(10), "one bullet per character, the emoji one too");
+            assert!(!format!("{:?}", input.take_secret()).contains("hunter"));
+        });
+        let tree = A11yTree::of(cx);
+        let node = tree.expect(Role::PasswordInput, "Password");
+        assert_eq!(node.value, None, "no value reaches assistive technology");
+        let json = cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        assert!(!json.contains("hunter"), "the secret is nowhere in the accessibility tree");
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_secret_field_gives_nothing_to_text_services_or_the_clipboard(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, true);
+        cx.simulate_input("abc");
+        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("before"),
+            "Copy does nothing"
+        );
+        cx.simulate_keystrokes("ctrl-x");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("before"),
+            "Cut does nothing"
+        );
+        assert_eq!(
+            input.read_with(cx, |input, _| input.take_secret().expose().to_string()),
+            "abc",
+            "Cut keeps the text"
+        );
+        input.update_in(cx, |input, window, cx| {
+            assert_eq!(input.text_for_range(0..3, &mut None, window, cx), None);
+            assert_eq!(input.bounds_for_range(0..3, Bounds::default(), window, cx), None);
+            assert_eq!(input.character_index_for_point(point(px(1.), px(1.)), window, cx), None);
+        });
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_pasted_secret_loses_its_line_breaks_and_a_composition_is_not_marked(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, true);
+        cx.write_to_clipboard(ClipboardItem::new_string("tok en\r\n".into()));
+        cx.simulate_keystrokes("ctrl-v");
+        input.update_in(cx, |input, window, cx| {
+            assert_eq!(input.take_secret().expose(), "tok en");
+            input.replace_and_mark_text_in_range(None, "xy", None, window, cx);
+            assert!(input.marked_range.is_none(), "no composition text is marked, so none is painted as it is");
+            assert_eq!(input.take_secret().expose(), "tok enxy");
+        });
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn the_caret_moves_by_whole_characters_and_a_click_maps_back(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, true);
+        cx.simulate_input("a\u{1f468}\u{200d}\u{1f469}b");
+        input.update(cx, |input, _| {
+            let family = "\u{1f468}\u{200d}\u{1f469}";
+            assert_eq!(input.displayed().chars().count(), 3, "a, the family sign as one, b");
+            let end = input.txt().len();
+            assert_eq!(input.previous_boundary(end), 1 + family.len());
+            assert_eq!(input.previous_boundary(1 + family.len()), 1);
+            assert_eq!(input.displayed_offset(1 + family.len()), 2 * BULLET.len());
+            assert_eq!(input.text_offset(2 * BULLET.len()), 1 + family.len());
+        });
+        cx.simulate_keystrokes("left left");
+        input.read_with(cx, |input, _| assert_eq!(input.cursor_offset(), 1));
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn clearing_a_secret_field_empties_it_and_nothing_keeps_a_history_or_word_moves(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, true);
+        cx.simulate_input("one two");
+        // The field binds no undo, redo, word movement or word deletion, and no double-click selection.
+        for key in ["ctrl-z", "ctrl-y", "ctrl-shift-z", "ctrl-left", "ctrl-right", "ctrl-backspace", "ctrl-delete"] {
+            assert!(
+                bindings(false).iter().all(|b| b.match_keystrokes(&[gpui::Keystroke::parse(key).unwrap()]).is_none()),
+                "{key}"
+            );
+        }
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(input.read_with(cx, |input, _| input.take_secret().expose().to_string()), "one two");
+        input.update(cx, |input, cx| input.clear_secret(cx));
+        input.read_with(cx, |input, _| {
+            assert!(input.is_empty());
+            assert_eq!(input.displayed().as_ref(), "");
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        assert!(input.read_with(cx, |input, _| input.is_empty()), "Ctrl+Z does not bring it back");
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_secret_field_takes_at_most_its_capacity_without_moving_its_buffer(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, true);
+        let before = input.read_with(cx, |input, _| input.secret.as_ref().unwrap().expose().as_ptr());
+        cx.simulate_input(&"x".repeat(1500));
+        input.read_with(cx, |input, _| {
+            let secret = input.secret.as_ref().unwrap();
+            assert_eq!(secret.len(), sgd_workspace::secret::SECRET_CAPACITY);
+            assert_eq!(secret.expose().as_ptr(), before);
+        });
+    }
+
+    #[sgd_selfcheck_macros::view_test]
+    fn a_normal_field_is_unchanged(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx, false);
+        cx.simulate_input("hello world");
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("hello world"));
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.text(), "hello world");
+            assert_eq!(input.displayed().as_ref(), "hello world");
+            assert!(!input.is_secret());
+        });
+        let tree = A11yTree::of(cx);
+        assert_eq!(tree.expect(Role::TextInput, "Password").value.as_deref(), Some("hello world"));
+    }
 }

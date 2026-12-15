@@ -1,6 +1,7 @@
 //! Port of `Settings/AuthenticationFieldsViewModel.cs`: the authentication fields of a remote (R32's
-//! `RemoteAuthenticationFields`), reusable in Repository settings and the clone dialog: mode, SSH client, private key
-//! file, and what was detected for the mode (Git Credential Manager, the OpenSSH agent, Pageant). The host sets the
+//! `RemoteAuthenticationFields`), reusable in Repository settings and the clone dialog: the mode, the private key file
+//! and what was found for the mode (the SSH agent). The built-in engine needs no SSH client program, so there is no
+//! client field. The host sets the
 //! URL as it changes and reads `value` and `validation_error`. Discovery and file checks run on workers; results
 //! apply on the UI thread, latest wins.
 //!
@@ -22,7 +23,7 @@ use sgd_core::Cancel;
 use super::remote_authentication::{AuthenticationMode, AuthenticationRules, RemoteUrls};
 use super::{GitAuthentication, GitAuthenticationKind};
 use crate::platform::{
-    AgentStatus, FileFilter, FilePicker, KnownFolder, OsFamily, OsPaths, SshClientKind, SystemProbe, ToolDiscovery,
+    AgentStatus, FileFilter, FilePicker, KnownFolder, OsFamily, OsPaths, SystemProbe, ToolDiscovery,
 };
 
 /// Raised when the mode or a path changes (the host re-validates). C#: `Changed`.
@@ -36,7 +37,6 @@ pub struct AuthenticationFields {
     modes: Vec<AuthenticationMode>,
     mode: AuthenticationMode,
     previous: GitAuthenticationKind,
-    client_path: String,
     key_path: String,
     url: String,
     detection_text: Option<String>,
@@ -63,7 +63,6 @@ impl AuthenticationFields {
             modes,
             mode: AuthenticationMode::GIT_DEFAULTS,
             previous: GitAuthenticationKind::GitDefaults,
-            client_path: String::new(),
             key_path: String::new(),
             url: String::new(),
             detection_text: None,
@@ -95,18 +94,6 @@ impl AuthenticationFields {
         }
         self.mode = mode;
         self.on_mode_changed(cx);
-    }
-
-    pub fn client_path(&self) -> &str {
-        &self.client_path
-    }
-
-    pub fn set_client_path(&mut self, path: impl Into<String>, cx: &mut Context<Self>) {
-        let path = path.into();
-        if self.client_path != path {
-            self.client_path = path;
-            self.on_path_changed(cx);
-        }
     }
 
     pub fn key_path(&self) -> &str {
@@ -145,19 +132,8 @@ impl AuthenticationFields {
         }
     }
 
-    pub fn show_client(&self) -> bool {
-        matches!(
-            self.mode.kind,
-            GitAuthenticationKind::OpenSshKey | GitAuthenticationKind::OpenSshAgent | GitAuthenticationKind::Pageant
-        )
-    }
-
     pub fn show_key(&self) -> bool {
         self.mode.kind == GitAuthenticationKind::OpenSshKey
-    }
-
-    pub fn client_label(&self) -> &'static str {
-        if self.mode.kind == GitAuthenticationKind::Pageant { "Plink client" } else { "SSH client" }
     }
 
     pub fn mode_description(&self) -> &'static str {
@@ -187,20 +163,15 @@ impl AuthenticationFields {
         self.is_detecting
     }
 
-    /// `None` for Git defaults; otherwise the mode with only the paths it uses.
+    /// `None` for Automatic; otherwise the mode with only the path it uses.
     pub fn value(&self) -> Option<GitAuthentication> {
         let kind = self.mode.kind;
         match kind {
             GitAuthenticationKind::GitDefaults => None,
-            GitAuthenticationKind::HttpsGcm => Some(GitAuthentication { kind, client_path: None, key_path: None }),
-            GitAuthenticationKind::OpenSshKey => Some(GitAuthentication {
-                kind,
-                client_path: Some(self.client_path.trim().to_string()),
-                key_path: Some(self.key_path.trim().to_string()),
-            }),
-            _ => {
-                Some(GitAuthentication { kind, client_path: Some(self.client_path.trim().to_string()), key_path: None })
+            GitAuthenticationKind::OpenSshKey => {
+                Some(GitAuthentication { kind, client_path: None, key_path: Some(self.key_path.trim().to_string()) })
             }
+            _ => Some(GitAuthentication { kind, client_path: None, key_path: None }),
         }
     }
 
@@ -208,13 +179,10 @@ impl AuthenticationFields {
     pub fn validation_error(&self) -> Option<String> {
         let url = self.url.trim();
         if self.mode.kind == GitAuthenticationKind::HttpsGcm && !url.is_empty() && !RemoteUrls::is_https(url) {
-            return Some("Choose an HTTPS URL for Git Credential Manager.".into());
+            return Some("Choose an HTTPS URL to sign in with an account name.".into());
         }
-        if self.show_client() && !url.is_empty() && !RemoteUrls::is_ssh(url) {
+        if self.is_ssh_mode() && !url.is_empty() && !RemoteUrls::is_ssh(url) {
             return Some("Choose an SSH URL for this authentication method.".into());
-        }
-        if self.show_client() && self.client_path.trim().is_empty() {
-            return Some(format!("Choose the {}.", self.client_label().to_lowercase()));
         }
         if self.show_key() && self.key_path.trim().is_empty() {
             return Some("Choose the private key file.".into());
@@ -222,8 +190,8 @@ impl AuthenticationFields {
         self.path_problem.clone()
     }
 
-    pub fn client_error(&self) -> Option<String> {
-        self.path_problem.clone().filter(|problem| self.show_client() && problem.contains("client"))
+    fn is_ssh_mode(&self) -> bool {
+        matches!(self.mode.kind, GitAuthenticationKind::OpenSshKey | GitAuthenticationKind::OpenSshAgent)
     }
 
     pub fn key_error(&self) -> Option<String> {
@@ -233,15 +201,14 @@ impl AuthenticationFields {
     /// Shows a saved mode without auto-filling or clearing anything.
     pub fn set_value(&mut self, authentication: Option<&GitAuthentication>, cx: &mut Context<Self>) {
         self.restoring = true;
+        // A choice an older version saved shows as the nearest mode (Pageant is the agent); its client path is ignored.
         let kind = authentication.map_or(GitAuthenticationKind::GitDefaults, |a| a.kind);
-        self.mode =
-            self.modes.iter().copied().find(|mode| mode.kind == kind).unwrap_or(AuthenticationMode::GIT_DEFAULTS);
-        self.client_path = authentication.and_then(|a| a.client_path.clone()).unwrap_or_default();
+        self.mode = AuthenticationMode::of(kind);
         self.key_path = authentication.and_then(|a| a.key_path.clone()).unwrap_or_default();
         self.previous = self.mode.kind;
         self.restoring = false;
         cx.notify();
-        self.detect(false, cx);
+        self.detect(cx);
         self.check_paths(cx);
     }
 
@@ -272,32 +239,6 @@ impl AuthenticationFields {
         })
     }
 
-    /// Picks the SSH client with the file picker (C#: `BrowseClientAsync`).
-    pub fn browse_client(&mut self, cx: &mut Context<Self>) {
-        let Some(files) = self.files.clone() else { return };
-        let os = self.discovery.probe().os();
-        let filters = if os == OsFamily::Windows {
-            vec![FileFilter::new(
-                if self.mode.kind == GitAuthenticationKind::Pageant {
-                    "Plink (plink.exe)"
-                } else {
-                    "SSH client (*.exe)"
-                },
-                &["*.exe"],
-            )]
-        } else {
-            Vec::new()
-        };
-        let start = if self.client_path.is_empty() { None } else { OsPaths::parent(os, &self.client_path) };
-        let title = format!("Choose the {}", self.client_label().to_lowercase());
-        let pick = files.pick_file(&title, start.as_deref(), &filters, cx);
-        self.pick_task = cx.spawn(async move |this, cx| {
-            if let Ok(Some(picked)) = pick.await {
-                let _ = this.update(cx, |this, cx| this.set_client_path(picked, cx));
-            }
-        });
-    }
-
     /// Picks the private key file (C#: `BrowseKeyAsync`).
     pub fn browse_key(&mut self, cx: &mut Context<Self>) {
         let Some(files) = self.files.clone() else { return };
@@ -323,17 +264,10 @@ impl AuthenticationFields {
         if self.restoring {
             return;
         }
-        let kind = self.mode.kind;
-        // R32: switching to or from Pageant clears the client path (Plink and OpenSSH clients are not interchangeable).
-        if (kind == GitAuthenticationKind::Pageant) != (self.previous == GitAuthenticationKind::Pageant)
-            && !self.client_path.is_empty()
-        {
-            self.client_path.clear();
-        }
-        self.previous = kind;
+        self.previous = self.mode.kind;
         self.path_problem = None;
         cx.notify();
-        self.detect(true, cx);
+        self.detect(cx);
         self.check_paths(cx);
         cx.emit(AuthenticationFieldsChanged);
     }
@@ -347,12 +281,12 @@ impl AuthenticationFields {
         cx.emit(AuthenticationFieldsChanged);
     }
 
-    /// Finds the client (auto-filling an empty field) and describes the agent, Pageant or GCM, on a worker.
-    fn detect(&mut self, autofill: bool, cx: &mut Context<Self>) {
+    /// Describes the agent for the mode, on a worker.
+    fn detect(&mut self, cx: &mut Context<Self>) {
         self.detection_generation += 1;
         let generation = self.detection_generation;
         let kind = self.mode.kind;
-        if kind == GitAuthenticationKind::GitDefaults {
+        if kind != GitAuthenticationKind::OpenSshAgent {
             self.detection_text = None;
             self.is_detecting = false;
             self.detection_task = Task::ready(());
@@ -361,9 +295,9 @@ impl AuthenticationFields {
         }
         self.is_detecting = true;
         let discovery = self.discovery.clone();
-        let job = cx.background_spawn(async move { detect_for(&discovery, kind) });
+        let job = cx.background_spawn(async move { agent_status(&discovery) });
         self.detection_task = cx.spawn(async move |this, cx| {
-            let (client, status) = job.await;
+            let status = job.await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.detection_generation || this.mode.kind != kind {
                     return;
@@ -371,13 +305,6 @@ impl AuthenticationFields {
                 this.is_detecting = false;
                 this.detection_text = Some(status.description).filter(|text| !text.is_empty());
                 this.detection_ok = status.available;
-                if autofill
-                    && let Some(client) = client
-                    && this.client_path.is_empty()
-                    && this.show_client()
-                {
-                    this.set_client_path(client, cx);
-                }
                 cx.notify();
             });
         });
@@ -413,54 +340,26 @@ impl AuthenticationFields {
     }
 }
 
-/// The client found for the mode and what the OS says about its agent or manager. Blocking file checks.
-fn detect_for(discovery: &ToolDiscovery, kind: GitAuthenticationKind) -> (Option<String>, AgentStatus) {
-    let mut client: Option<String> = None;
-    let mut status = match kind {
-        GitAuthenticationKind::HttpsGcm => {
-            let manager = discovery.credential_manager();
-            AgentStatus { available: manager.available(), description: manager.description }
-        }
-        GitAuthenticationKind::Pageant => {
-            client = discovery.ssh_clients(SshClientKind::Plink).into_iter().next();
-            discovery.pageant()
-        }
-        GitAuthenticationKind::OpenSshAgent => {
-            client = discovery.ssh_clients(SshClientKind::OpenSsh).into_iter().next();
-            discovery.open_ssh_agent()
-        }
-        _ => {
-            client = discovery.ssh_clients(SshClientKind::OpenSsh).into_iter().next();
-            AgentStatus {
-                available: true,
-                description: if client.is_none() { "No OpenSSH client was found.".into() } else { String::new() },
-            }
-        }
-    };
-    if client.is_none() && kind != GitAuthenticationKind::HttpsGcm {
-        let lead = if kind == GitAuthenticationKind::Pageant {
-            "Plink was not found. Install PuTTY (or PuTTY-CAC for a YubiKey) or choose plink.exe."
-        } else {
-            "No OpenSSH client was found. Choose the ssh program."
-        };
-        let tail = if !status.description.is_empty() && kind != GitAuthenticationKind::OpenSshKey {
-            format!(" {}", status.description)
-        } else {
-            String::new()
-        };
-        status = AgentStatus { available: false, description: format!("{lead}{tail}") };
+/// What the OS says about the agents: the OpenSSH agent, and Pageant on Windows. Blocking file checks.
+fn agent_status(discovery: &ToolDiscovery) -> AgentStatus {
+    let open_ssh = discovery.open_ssh_agent();
+    if discovery.probe().os() != OsFamily::Windows {
+        return open_ssh;
     }
-    (client, status)
+    let pageant = discovery.pageant();
+    let description = [open_ssh.description.as_str(), pageant.description.as_str()]
+        .iter()
+        .filter(|text| !text.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    AgentStatus { available: open_ssh.available || pageant.available, description }
 }
 
 /// The first problem with the paths a mode uses. C#: `PathProblem`.
 fn path_problem(value: &GitAuthentication, probe: &dyn SystemProbe) -> Option<String> {
-    if matches!(value.kind, GitAuthenticationKind::HttpsGcm | GitAuthenticationKind::GitDefaults) {
+    if value.kind != GitAuthenticationKind::OpenSshKey {
         return None;
-    }
-    let client = value.client_path.as_deref();
-    if client.is_some_and(|path| !path.trim().is_empty()) && !AuthenticationRules::is_client(client, probe) {
-        return Some("Choose an installed SSH client executable.".into());
     }
     let key = value.key_path.as_deref();
     if value.kind == GitAuthenticationKind::OpenSshKey

@@ -479,10 +479,15 @@ pub(crate) fn has_simple_attribute_file(path: &Path, name: Option<&str>) -> bool
     if metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
         return false;
     }
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .is_some_and(|text| has_simple_attribute_text(&text, name))
+    // One byte more than the limit is read at most, so a file that grew after the check is never read whole.
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| {
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, SMALL_WORKING_FILE_LIMIT + 1), &mut bytes)
+    });
+    if read.is_err() || bytes.len() as u64 > SMALL_WORKING_FILE_LIMIT {
+        return false;
+    }
+    String::from_utf8(bytes).ok().is_some_and(|text| has_simple_attribute_text(&text, name))
 }
 
 pub(crate) fn shared_attribute_files(location: &RepositoryLocation, system_files: &[PathBuf]) -> Vec<PathBuf> {
@@ -524,6 +529,8 @@ fn supports_workspace_status(config: &git2::Config) -> bool {
     for key in [
         "extensions.objectformat",
         "core.attributesfile",
+        // Git reads attributes from this tree-ish too (libgit2 ignores it): a rule there could convert content.
+        "attr.tree",
         "core.excludesfile",
         "core.checkstat",
         "status.renames",

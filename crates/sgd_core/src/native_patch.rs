@@ -169,6 +169,8 @@ fn diff_config_is_plain(config: &git2::Config) -> bool {
         || config.get_i32("diff.interhunkcontext").map(|v| v > 0).unwrap_or(false)
         || config_has(config, "core.bigfilethreshold")
         || config_has(config, "core.abbrev")
+        // Attributes also come from this tree-ish in Git; libgit2 ignores the setting, so a conversion rule there is lost.
+        || config_has(config, "attr.tree")
         // Git prints a blank context line as an empty line (no leading space); libgit2 does not.
         || config.get_bool("diff.suppressblankempty").unwrap_or(false))
 }

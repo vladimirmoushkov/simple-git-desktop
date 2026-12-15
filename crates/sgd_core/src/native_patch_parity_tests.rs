@@ -792,3 +792,40 @@ fn untracked_full_context_and_ignore_whitespace() {
     whitespace.ignore_whitespace = true;
     untracked(&repo, "ignore whitespace (not reproduced)", &whitespace, Expect::NotHandled(true));
 }
+
+/// `attr.tree` names a tree-ish whose `.gitattributes` Git applies too; libgit2 ignores the setting. With a branch whose
+/// `.gitattributes` says `* text=auto`, Git converts a CRLF file and a native answer would not: every route declines
+/// (the in-process readers cannot see the tree's rule).
+#[test]
+fn attr_tree_is_declined() {
+    let repo = Repo::new("attr-tree");
+    repo.keep_line_endings();
+    repo.write("t.txt", b"a\nb\nc\n");
+    repo.commit_all();
+    repo.run(&["switch", "--quiet", "-c", "attrs"]);
+    repo.write(".gitattributes", b"* text=auto\n");
+    repo.commit_all();
+    repo.run(&["switch", "--quiet", "main"]);
+    repo.config("attr.tree", "attrs");
+    repo.write("t.txt", b"a\r\nB\r\nc\r\n");
+    unstaged(
+        &repo,
+        "attr.tree names a branch with `* text=auto`",
+        &repo.request(DiffKind::Worktree, "t.txt"),
+        Expect::NotHandled(true),
+    );
+    repo.write("new.txt", b"x\r\ny\r\n");
+    untracked(
+        &repo,
+        "attr.tree names a branch with `* text=auto`",
+        &repo.request(DiffKind::Untracked, "new.txt"),
+        Expect::NotHandled(true),
+    );
+    repo.run(&["add", "t.txt"]);
+    staged(
+        &repo,
+        "attr.tree names a branch with `* text=auto`",
+        &repo.request(DiffKind::Index, "t.txt"),
+        Expect::NotHandled(true),
+    );
+}

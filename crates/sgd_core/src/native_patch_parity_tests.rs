@@ -987,7 +987,8 @@ fn staged_case_only_rename() {
     staged(&repo, "case-only rename, the old name", &repo.request(DiffKind::Index, "case.txt"), Expect::Match);
     let mut pair = repo.request(DiffKind::Index, "Case.txt");
     pair.old_path = Some("case.txt".into());
-    staged(&repo, "case-only rename, both names", &pair, Expect::NotHandled(true));
+    // A pair of the two names is an exact rename now: the in-process route answers it as Git does.
+    staged(&repo, "case-only rename, both names", &pair, Expect::Match);
 }
 
 #[test]

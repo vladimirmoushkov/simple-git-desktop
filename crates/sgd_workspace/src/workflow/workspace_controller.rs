@@ -449,24 +449,34 @@ impl WorkspaceController {
         let own = self.git.clone();
         let startup = self.startup.clone();
         let watch = self.watch.clone();
+        let busy_cancel = cancel.clone();
         let recent: Vec<RecentRepository> = self.settings.read(cx).current().recent.clone();
         let path = path.to_path_buf();
         let read = cx.background_spawn(async move {
             let full = std::path::absolute(&path).unwrap_or(path);
-            let (git, location, status) = match startup.as_ref().and_then(|startup| startup.take(&full)) {
-                // The first open reuses the read `main` started for the same checkout (StartupRead).
-                Some(early) => {
-                    let early = early?;
-                    (early.git, early.location, early.status)
-                }
-                None => {
-                    let git = own;
-                    let location = git.open(&full)?;
-                    // The watcher starts while the status is read.
-                    watch.watch(&location);
-                    let status = git.status(&location)?;
-                    (git, location, status)
-                }
+            let fresh = || {
+                let git = own.clone();
+                let location = git.open(&full)?;
+                // The watcher starts while the status is read.
+                watch.watch(&location);
+                let status = git.status(&location)?;
+                anyhow::Ok((git, location, status))
+            };
+            // The first open reuses the read `main` started for the same checkout (StartupRead).
+            let first = match startup.as_ref().and_then(|startup| startup.take(&full)) {
+                Some(early) => early.map(|early| (early.git, early.location, early.status)),
+                None => fresh(),
+            };
+            // A checkout another program is writing at that moment (Busy) is read once more after a pause, so the
+            // open is not lost to a race; if it is still busy the failure says "try again" and the user opens it again.
+            let (git, location, status) = match first {
+                Err(error) if sgd_core::busy(&error).is_some() => retry_when_busy(
+                    Err(error),
+                    OPEN_BUSY_PAUSE,
+                    || busy_cancel.as_ref().is_some_and(|token| token.is_cancelled()),
+                    fresh,
+                )?,
+                other => other?,
             };
             watch.watch(&location);
             let (unstaged, staged) = ChangesWorkflow::build_lists(&status);
@@ -935,5 +945,84 @@ impl WorkspaceController {
 impl WorkspaceSession {
     fn clone_parts(&self) -> (Git, RepositoryLocation) {
         (self.git.clone(), self.location.clone())
+    }
+}
+
+/// How long an open waits before it reads a busy checkout once more.
+const OPEN_BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// `first` when it is not a `Busy` failure; otherwise, after `pause` (and unless `cancelled`), one more `again`.
+/// Another failure, or a second `Busy`, is returned as it is.
+fn retry_when_busy<T>(
+    first: anyhow::Result<T>,
+    pause: std::time::Duration,
+    cancelled: impl Fn() -> bool,
+    again: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match first {
+        Err(error) if sgd_core::busy(&error).is_some() && !cancelled() => {
+            std::thread::sleep(pause);
+            if cancelled() { Err(error) } else { again() }
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod open_retry_tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use super::retry_when_busy;
+
+    fn busy() -> anyhow::Error {
+        anyhow::Error::new(sgd_core::Busy {
+            operation: "status".into(),
+            reason: "the index changed while it was read".into(),
+        })
+    }
+
+    #[test]
+    fn a_busy_open_is_read_once_more() {
+        let again = Cell::new(0);
+        let read = retry_when_busy(
+            Err(busy()),
+            Duration::ZERO,
+            || false,
+            || {
+                again.set(again.get() + 1);
+                Ok(7)
+            },
+        );
+        assert_eq!(read.unwrap(), 7);
+        assert_eq!(again.get(), 1);
+    }
+
+    #[test]
+    fn a_checkout_that_stays_busy_fails_as_busy_after_one_retry() {
+        let again = Cell::new(0);
+        let read: anyhow::Result<u8> = retry_when_busy(
+            Err(busy()),
+            Duration::ZERO,
+            || false,
+            || {
+                again.set(again.get() + 1);
+                Err(busy())
+            },
+        );
+        let error = read.unwrap_err();
+        assert!(sgd_core::busy(&error).is_some(), "{error:#}");
+        assert!(format!("{error:#}").contains("Try again"), "{error:#}");
+        assert_eq!(again.get(), 1, "one retry, not a loop");
+    }
+
+    #[test]
+    fn other_results_and_a_cancelled_open_are_not_retried() {
+        let never = || -> anyhow::Result<u8> { panic!("read again") };
+        assert_eq!(retry_when_busy(Ok(1), Duration::ZERO, || false, never).unwrap(), 1);
+        let other = retry_when_busy(Err(anyhow::anyhow!("not a repository")), Duration::ZERO, || false, never);
+        assert_eq!(other.unwrap_err().to_string(), "not a repository");
+        let cancelled = retry_when_busy(Err(busy()), Duration::ZERO, || true, never);
+        assert!(sgd_core::busy(&cancelled.unwrap_err()).is_some());
     }
 }

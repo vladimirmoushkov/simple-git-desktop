@@ -1115,7 +1115,12 @@ fn workspace_change(path: &str, state: git2::Status) -> Option<Change> {
     if state.is_empty() || !(state & !(index_changes | working_changes)).is_empty() {
         return None;
     }
-    let index = match state & index_changes {
+    // libgit2 flags a rename that also changed content as renamed and modified; Git's record is a rename.
+    let mut index_state = state & index_changes;
+    if index_state.contains(S::INDEX_RENAMED) {
+        index_state = S::INDEX_RENAMED;
+    }
+    let index = match index_state {
         s if s == S::INDEX_NEW => 'A',
         s if s == S::INDEX_MODIFIED => 'M',
         s if s == S::INDEX_DELETED => 'D',

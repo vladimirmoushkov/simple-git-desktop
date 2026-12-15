@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use gpui::TestAppContext;
 use sgd_core::{Git, ReadOptions, ReadRoute};
-use sgd_workspace::WorkspaceView;
 use sgd_workspace::settings::AppSettings;
+use sgd_workspace::workflow::WorkspaceView;
 
 use common::{Harness, Sandbox};
 

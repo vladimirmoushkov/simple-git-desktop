@@ -179,11 +179,12 @@ fn an_inventory_the_engine_cannot_read_is_unsupported_with_its_reason() {
     let location = git.open(&f.path).expect("open");
     assert_eq!(git.read_inventory(&location, None).expect("with includes").branches.len(), 1);
     assert!(git.cli_attempts().is_empty());
-    // A `hasconfig:` include is not followed by the library the engine reads with: declined, with its reason.
+    // A `hasconfig:` include is not followed by the library the engine reads with: the open declines, with its reason.
     run(&f.path, &["config", "includeIf.hasconfig:remote.*.url:*.example.com/*.path", "extra.cfg"]);
     let git = native();
-    let location = git.open(&f.path).expect("open");
-    assert_declined(git.read_inventory(&location, None), &git, "a hasconfig include");
+    let error = git.open(&f.path).expect_err("hasconfig include");
+    assert!(format!("{error:#}").contains("hasconfig"), "{error:#}");
+    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -231,8 +232,8 @@ fn the_startup_read_shares_the_apps_engine() {
     let f = fixture("native_startup_shared");
     let result = sgd_core::start_read(f.path.clone(), f.git.clone()).wait().expect("not taken yet").expect("read");
     // A refused read on the startup read's Git is recorded on the app's own instance: one engine, not two.
-    let _ = result.git.worktrees(&result.location);
-    assert_eq!(f.git.cli_attempts(), ["worktree"]);
+    let _ = result.git.get_remote_page_for(&result.location, "origin");
+    assert_eq!(f.git.cli_attempts(), ["remote"]);
 }
 
 #[test]

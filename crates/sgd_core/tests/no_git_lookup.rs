@@ -95,9 +95,9 @@ fn without_test_modules(text: &str) -> (String, Vec<String>) {
         }
         // An inline module: blank it up to the matching brace.
         let end = matching_brace(&chars, cursor);
-        for blank in index..=end {
-            if output[blank] != '\n' {
-                output[blank] = ' ';
+        for slot in &mut output[index..=end] {
+            if *slot != '\n' {
+                *slot = ' ';
             }
         }
         index = end + 1;

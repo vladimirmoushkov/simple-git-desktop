@@ -15,100 +15,24 @@
 //! `lib.rs` (not part of this lane's files) does not export `native_patch`.
 
 use super::*;
+use crate::index_tests::common;
 use crate::parse::{parse_patch, split_patch_lines};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct Environment {
-    root: PathBuf,
-    git: PathBuf,
-}
-
-/// HOME and XDG_CONFIG_HOME point into a private folder before Git or libgit2 first reads a configuration (the only
-/// process-wide change, made once, as `tests/common` does). The system configuration stays as installed.
-fn environment() -> &'static Environment {
-    static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
-    ENVIRONMENT.get_or_init(|| {
-        let temp = std::env::temp_dir();
-        // The long form of the folder: a temporary folder named with 8.3 short names (`C:\Users\NAME~1\...`) is not
-        // the path Git and libgit2 report, and the in-process routes decline a checkout whose two spellings differ.
-        // On Windows `canonicalize` adds the `\\?\` prefix, which is dropped again.
-        let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
-        let temp = match temp.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
-            Some(plain) if !plain.starts_with("UNC\\") => PathBuf::from(plain),
-            _ => temp,
-        };
-        let root = temp.join(format!("simplegit-nativepatch-{}", std::process::id()));
-        let home = root.join("home");
-        std::fs::create_dir_all(home.join(".config").join("git")).expect("create the test home");
-        std::fs::write(
-            home.join(".gitconfig"),
-            "[user]\n\tname = Patch Parity\n\temail = parity@example.com\n[init]\n\tdefaultBranch = main\n\
-             [gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
-        )
-        .expect("write the test .gitconfig");
-        // SAFETY: runs once, before this module starts Git or reads a configuration.
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
-            std::env::set_var("GIT_TERMINAL_PROMPT", "0");
-        }
-        let git = match std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").filter(|v| !v.is_empty()) {
-            Some(chosen) => PathBuf::from(chosen),
-            None => {
-                Git::find().expect("Git is required for these tests (it is the oracle).").executable.as_ref().clone()
-            }
-        };
-        Environment { root, git }
-    })
-}
-
-fn clear_read_only(path: &Path) {
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                let mut permissions = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                permissions.set_readonly(false);
-                let _ = std::fs::set_permissions(&p, permissions);
-                if meta.is_dir() {
-                    clear_read_only(&p);
-                }
-            }
-        }
-    }
-}
-
-fn try_delete(path: &Path) {
-    for _ in 0..5 {
-        if !path.exists() {
-            return;
-        }
-        clear_read_only(path);
-        if std::fs::remove_dir_all(path).is_ok() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-}
-
+/// One disposable repository. The process-wide test environment (HOME, XDG_CONFIG_HOME, the temporary root with the
+/// long path names, the Git executable) is `tests/common`'s, the same for every test of this binary. No configuration is
+/// set here: a case that needs one (`core.autocrlf=false` for CRLF in the blobs, for example) sets it itself, so the
+/// others run under the machine's own system configuration (Git for Windows: `core.autocrlf=true`).
 struct Repo {
     root: PathBuf,
     git: Git,
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        try_delete(&self.root);
-    }
+    _sandbox: common::Sandbox,
 }
 
 fn run_git(directory: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
     use std::io::Write;
-    let mut command = Command::new(&environment().git);
+    let mut command = Command::new(common::git_executable());
     command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
     command
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -136,16 +60,23 @@ fn run_git(directory: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
 
 impl Repo {
     fn new(name: &str) -> Repo {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let root = environment().root.join(format!("{name}-{}", COUNTER.fetch_add(1, Ordering::Relaxed) + 1));
+        let sandbox = common::Sandbox::new(name);
+        let root = sandbox.path(&["repo"]);
         std::fs::create_dir_all(&root).expect("create the repository folder");
         run_git(&root, &["init", "--quiet", "--initial-branch=main"], None);
-        run_git(&root, &["config", "core.autocrlf", "false"], None);
-        run_git(&root, &["config", "core.safecrlf", "false"], None);
-        let git = Git::with_executable(environment().git.clone());
-        // Where Git reads its configuration is known before the first read, so the in-process routes are allowed.
-        git.locations().confirmed();
-        Repo { root, git }
+        let git = common::git();
+        Repo { root, git, _sandbox: sandbox }
+    }
+
+    /// A repository setting (`git config`), for the cases that need one.
+    fn config(&self, key: &str, value: &str) {
+        self.run(&["config", key, value]);
+    }
+
+    /// CRLF must reach the index and the working files unconverted, whatever the system configuration says.
+    fn keep_line_endings(&self) {
+        self.config("core.autocrlf", "false");
+        self.config("core.safecrlf", "false");
     }
 
     fn write(&self, relative: &str, content: &[u8]) {
@@ -190,10 +121,10 @@ impl Repo {
         self.git.open(&self.root).expect("open the checkout")
     }
 
-    /// What `Git::patch` reads today when no native route answers: `git diff` with `patch_arguments`.
+    /// What `Git::patch` reads today when no native route answers: `git diff` with `display_arguments`.
     fn command_route(&self, request: &DiffRequest) -> Vec<u8> {
-        let arguments = crate::patch_arguments(request).expect("the arguments");
-        let mut command = Command::new(&environment().git);
+        let arguments = crate::display_arguments(request).expect("the arguments");
+        let mut command = Command::new(common::git_executable());
         command
             .current_dir(&request.directory)
             .args(["--no-pager", "-c", "color.ui=false", "-c", "core.quotepath=false", "--literal-pathspecs"])
@@ -360,6 +291,7 @@ fn staged_empty_files() {
 #[test]
 fn staged_line_endings_and_final_newline() {
     let repo = Repo::new("staged-eol");
+    repo.keep_line_endings();
     repo.write("crlf.txt", b"first\r\nsecond\r\nthird\r\n");
     repo.write("no-newline.txt", b"one\ntwo\nthree");
     repo.write("mixed.txt", b"lf\r\ncrlf\nlf again\n");
@@ -537,6 +469,7 @@ fn staged_intent_to_add_and_unchanged_are_not_handled() {
 #[test]
 fn untracked_text_empty_and_names() {
     let repo = Repo::new("untracked-basic");
+    repo.keep_line_endings();
     repo.write("seed.txt", b"seed\n");
     repo.commit_all();
     repo.write("new.txt", lines(7, "new line").as_bytes());
@@ -593,6 +526,7 @@ fn untracked_unix_only_cases() {
 #[test]
 fn existing_unstaged_path() {
     let repo = Repo::new("unstaged");
+    repo.keep_line_endings();
     repo.write("m.txt", source_lines().as_bytes());
     repo.write("gone.txt", b"one\n");
     repo.write("crlf.txt", b"a\r\nb\r\n");
@@ -644,4 +578,217 @@ fn existing_commit_path() {
     committed(&repo, "deleted", &make(&second, None, "gone.txt"), Expect::Match);
     committed(&repo, "root commit (against the empty tree)", &make(&root, None, "m.txt"), Expect::Match);
     committed(&repo, "explicit parent", &make(&second, Some(&root), "m.txt"), Expect::Match);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Conversion, configuration and attribute cases (review G1: D1, D2 and the parity gaps).
+
+/// Git converts a file on its way into the repository, even for `diff --no-index`: CRLF becomes LF under
+/// `core.autocrlf=true|input` and under `text`/`eol` attributes. The native route hashes and diffs raw bytes, so it
+/// must decline whenever a carriage return could be converted.
+#[test]
+fn untracked_conversion_is_declined() {
+    for value in ["true", "input"] {
+        let repo = Repo::new("untracked-autocrlf");
+        repo.config("core.autocrlf", value);
+        repo.config("core.safecrlf", "false");
+        repo.write("seed.txt", b"seed\n");
+        repo.commit_all();
+        repo.write("crlf.txt", b"a\r\nb\r\n");
+        repo.write("lf.txt", b"a\nb\n");
+        untracked(
+            &repo,
+            &format!("CRLF file, core.autocrlf={value}"),
+            &repo.request(DiffKind::Untracked, "crlf.txt"),
+            Expect::NotHandled(true),
+        );
+        untracked(
+            &repo,
+            &format!("LF-only file, core.autocrlf={value} (nothing to convert)"),
+            &repo.request(DiffKind::Untracked, "lf.txt"),
+            Expect::Match,
+        );
+    }
+    for (label, attributes) in
+        [("`* text=auto`", "* text=auto\n"), ("`*.txt eol=crlf`", "*.txt eol=crlf\n"), ("`*.txt text`", "*.txt text\n")]
+    {
+        let repo = Repo::new("untracked-attributes");
+        repo.keep_line_endings();
+        repo.write(".gitattributes", attributes.as_bytes());
+        repo.write("seed.txt", b"seed\n");
+        repo.commit_all();
+        repo.write("crlf.txt", b"a\r\nb\r\n");
+        repo.write("lf.txt", b"a\nb\n");
+        untracked(
+            &repo,
+            &format!("CRLF file, {label}"),
+            &repo.request(DiffKind::Untracked, "crlf.txt"),
+            Expect::NotHandled(true),
+        );
+        // Nothing is converted here, but the guard is by attribute and conservative: Git's bytes are the same.
+        untracked(
+            &repo,
+            &format!("LF-only file, {label} (declined by the attribute, conservatively)"),
+            &repo.request(DiffKind::Untracked, "lf.txt"),
+            Expect::NotHandled(true),
+        );
+    }
+}
+
+/// The staged side is made of blobs, already converted by `git add`: the conversion rules do not matter to it.
+#[test]
+fn staged_under_conversion_settings() {
+    let repo = Repo::new("staged-autocrlf");
+    repo.config("core.autocrlf", "true");
+    repo.config("core.safecrlf", "false");
+    repo.write("seed.txt", b"seed\n");
+    repo.commit_all();
+    repo.write("crlf.txt", b"a\r\nb\r\n");
+    repo.run(&["add", "crlf.txt"]);
+    staged(&repo, "CRLF file added, core.autocrlf=true", &repo.request(DiffKind::Index, "crlf.txt"), Expect::Match);
+    let attributes = Repo::new("staged-text-auto");
+    attributes.keep_line_endings();
+    attributes.write(".gitattributes", b"* text=auto\n");
+    attributes.write("t.txt", b"one\ntwo\n");
+    attributes.commit_all();
+    attributes.write("t.txt", b"one\r\nTWO\r\n");
+    attributes.run(&["add", "t.txt"]);
+    staged(&attributes, "CRLF edit, `* text=auto`", &attributes.request(DiffKind::Index, "t.txt"), Expect::Match);
+}
+
+/// The existing unstaged route, with a CRLF working file under `core.autocrlf`: Git's exact bytes (libgit2
+/// applies the same conversion), as measured.
+#[test]
+fn existing_unstaged_path_with_autocrlf() {
+    for value in ["true", "input"] {
+        let repo = Repo::new("unstaged-autocrlf");
+        repo.config("core.autocrlf", value);
+        repo.config("core.safecrlf", "false");
+        repo.write("crlf.txt", b"a\r\nb\r\nc\r\n");
+        repo.commit_all();
+        repo.write("crlf.txt", b"a\r\nB\r\nc\r\n");
+        unstaged(
+            &repo,
+            &format!("CRLF working file, core.autocrlf={value}"),
+            &repo.request(DiffKind::Worktree, "crlf.txt"),
+            Expect::Match,
+        );
+    }
+}
+
+/// `diff.suppressBlankEmpty=true`: Git prints a blank context line as an empty line, libgit2 as a single space. Every
+/// native route must decline (the command route forces the option off, see `tests/patch_equivalence.rs`).
+#[test]
+fn suppress_blank_empty_is_declined() {
+    let repo = Repo::new("blank-context");
+    repo.config("diff.suppressBlankEmpty", "true");
+    repo.write("m.txt", source_lines().as_bytes());
+    let root = repo.commit_all();
+    repo.write("m.txt", source_lines().replace("let value = 5;", "let value = 55;").as_bytes());
+    unstaged(
+        &repo,
+        "blank context line, suppressBlankEmpty",
+        &repo.request(DiffKind::Worktree, "m.txt"),
+        Expect::NotHandled(true),
+    );
+    repo.run(&["add", "m.txt"]);
+    staged(
+        &repo,
+        "blank context line, suppressBlankEmpty",
+        &repo.request(DiffKind::Index, "m.txt"),
+        Expect::NotHandled(true),
+    );
+    repo.run(&["commit", "--quiet", "-m", "second"]);
+    let second = repo.run(&["rev-parse", "HEAD"]).trim().to_string();
+    let mut request = repo.request(DiffKind::Commit, "m.txt");
+    request.commit = Some(second);
+    request.parent = Some(root);
+    committed(&repo, "blank context line, suppressBlankEmpty", &request, Expect::NotHandled(true));
+}
+
+#[test]
+fn staged_and_unstaged_changes_of_one_file() {
+    let repo = Repo::new("staged-and-unstaged");
+    repo.write("m.txt", source_lines().as_bytes());
+    repo.commit_all();
+    repo.write("m.txt", source_lines().replace("let value = 3;", "let value = 33;").as_bytes());
+    repo.run(&["add", "m.txt"]);
+    repo.write(
+        "m.txt",
+        source_lines()
+            .replace("let value = 3;", "let value = 33;")
+            .replace("let value = 20;", "let value = 200;")
+            .as_bytes(),
+    );
+    staged(
+        &repo,
+        "the staged half of a file with unstaged edits",
+        &repo.request(DiffKind::Index, "m.txt"),
+        Expect::Match,
+    );
+    unstaged(&repo, "the unstaged half of a staged file", &repo.request(DiffKind::Worktree, "m.txt"), Expect::Match);
+}
+
+#[test]
+fn staged_case_only_rename() {
+    let repo = Repo::new("staged-case-rename");
+    repo.config("core.ignorecase", "true");
+    repo.write("case.txt", source_lines().as_bytes());
+    repo.commit_all();
+    std::fs::rename(repo.root.join("case.txt"), repo.root.join("tmp-case.txt")).unwrap();
+    std::fs::rename(repo.root.join("tmp-case.txt"), repo.root.join("Case.txt")).unwrap();
+    repo.run(&["rm", "--cached", "--quiet", "case.txt"]);
+    repo.run(&["add", "Case.txt"]);
+    staged(&repo, "case-only rename, the new name", &repo.request(DiffKind::Index, "Case.txt"), Expect::Match);
+    staged(&repo, "case-only rename, the old name", &repo.request(DiffKind::Index, "case.txt"), Expect::Match);
+    let mut pair = repo.request(DiffKind::Index, "Case.txt");
+    pair.old_path = Some("case.txt".into());
+    staged(&repo, "case-only rename, both names", &pair, Expect::NotHandled(true));
+}
+
+#[test]
+fn staged_binary_and_driver_attributes_are_declined() {
+    let repo = Repo::new("staged-attributes");
+    repo.write(".gitattributes", b"*.dat -diff\n*.bin binary\n*.cfg diff=custom\n");
+    repo.config("diff.custom.xfuncname", "^\\[.*\\]$");
+    for name in ["x.dat", "y.bin", "z.cfg", "plain.txt"] {
+        repo.write(name, b"[a]\none\ntwo\n");
+    }
+    repo.commit_all();
+    for name in ["x.dat", "y.bin", "z.cfg", "plain.txt"] {
+        repo.write(name, b"[a]\none\nTWO\n");
+    }
+    repo.run(&["add", "-A"]);
+    staged(&repo, "`-diff` attribute", &repo.request(DiffKind::Index, "x.dat"), Expect::NotHandled(true));
+    staged(&repo, "`binary` attribute", &repo.request(DiffKind::Index, "y.bin"), Expect::NotHandled(true));
+    staged(&repo, "`diff=<driver>` attribute", &repo.request(DiffKind::Index, "z.cfg"), Expect::NotHandled(true));
+    staged(&repo, "a file no rule applies to", &repo.request(DiffKind::Index, "plain.txt"), Expect::Match);
+}
+
+#[test]
+fn staged_gitlink_modified_and_deleted_are_declined() {
+    let repo = Repo::new("staged-gitlink-more");
+    repo.write("a.txt", b"a\n");
+    repo.commit_all();
+    repo.run(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
+    repo.run(&["commit", "--quiet", "-m", "with a submodule"]);
+    repo.run(&["update-index", "--cacheinfo", "160000,2222222222222222222222222222222222222222,vendor/lib"]);
+    staged(&repo, "gitlink modified", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+    repo.run(&["commit", "--quiet", "-m", "moved the submodule"]);
+    repo.run(&["update-index", "--force-remove", "vendor/lib"]);
+    staged(&repo, "gitlink deleted", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+}
+
+#[test]
+fn untracked_full_context_and_ignore_whitespace() {
+    let repo = Repo::new("untracked-options");
+    repo.write("seed.txt", b"seed\n");
+    repo.commit_all();
+    repo.write("new.txt", b"one\n  two\n\nfour  \n");
+    let mut full = repo.request(DiffKind::Untracked, "new.txt");
+    full.full_context = true;
+    untracked(&repo, "full context", &full, Expect::Match);
+    let mut whitespace = repo.request(DiffKind::Untracked, "new.txt");
+    whitespace.ignore_whitespace = true;
+    untracked(&repo, "ignore whitespace (not reproduced)", &whitespace, Expect::NotHandled(true));
 }

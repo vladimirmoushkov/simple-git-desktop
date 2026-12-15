@@ -319,3 +319,53 @@ fn fixture_history_patches_match_git_medium() {
 fn fixture_history_patches_match_git_large() {
     fixture_history_patches_match_git("large", 16);
 }
+
+/// `diff.suppressBlankEmpty=true` makes Git print a blank context line as an empty line. The displayed patch must not
+/// depend on it: the command route forces the option off (the parser reads an empty line as the end of a hunk), the
+/// in-process routes decline, and an exported patch keeps the user's setting.
+#[test]
+fn suppress_blank_empty_does_not_change_the_displayed_patch() {
+    let sandbox = Sandbox::new("suppress_blank_empty_display");
+    let repo = sandbox.init("repo");
+    let text: String = (1..=12).map(|n| if n % 4 == 0 { "\n".to_string() } else { format!("line {n}\n") }).collect();
+    sandbox.write(&repo, "m.txt", &text);
+    let root = sandbox.commit(&repo, "base");
+    sandbox.write(&repo, "m.txt", &text.replace("line 2\n", "line two\n"));
+    let second = sandbox.commit(&repo, "second");
+    sandbox.write(&repo, "m.txt", &text.replace("line 2\n", "line two\n").replace("line 6\n", "line six\n"));
+
+    let read = |setting: &str| {
+        run(&repo, &["config", "diff.suppressBlankEmpty", setting]);
+        // Fresh instances: nothing cached from the other setting.
+        let (native, command) = routes(FOUR_MIB);
+        let location = native.open(&repo).expect("open");
+        let worktree = request(&location, "m.txt", DiffKind::Worktree, None, None);
+        let commit = request(&location, "m.txt", DiffKind::Commit, Some(&second), Some(&root));
+        let mut results = Vec::new();
+        for request in [&worktree, &commit] {
+            let by_command = command.patch(&location, request).expect("git diff");
+            let by_default = native.patch(&location, request).expect("patch");
+            results.push((by_command, by_default, native.last_route("patch").map(String::from)));
+        }
+        let mut exported = Vec::new();
+        command.export_diff(&worktree, &mut exported, None).expect("export");
+        (results, String::from_utf8_lossy(&exported).into_owned())
+    };
+    let (plain, plain_export) = read("false");
+    let (suppressed, suppressed_export) = read("true");
+    for ((plain_command, plain_default, _), (command, default, route)) in plain.iter().zip(&suppressed) {
+        assert_eq!(plain_command, plain_default, "the default route equals Git's without the setting");
+        assert_eq!(command, plain_command, "the command route does not depend on the setting");
+        assert_eq!(default, plain_command, "the default route does not depend on the setting");
+        assert_eq!(route.as_deref(), Some("command"), "the in-process route declines under the setting");
+        assert!(
+            command.iter().any(|line| line.kind == PatchLineKind::Context && line.text == " "),
+            "the blank context line is a context line"
+        );
+    }
+    assert!(plain_export.contains("\n \n"), "the control prints the blank context line with a space");
+    assert!(
+        suppressed_export.contains("\n\n") && !suppressed_export.contains("\n \n"),
+        "an exported patch keeps the user's setting"
+    );
+}

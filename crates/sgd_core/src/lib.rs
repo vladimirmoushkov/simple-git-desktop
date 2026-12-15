@@ -645,7 +645,7 @@ impl Git {
             && request.old_path.is_none()
             && !request.full_context
             && !request.ignore_whitespace
-            && location.worktree_path.as_ref() == Some(&request.directory)
+            && location.worktree_path.as_ref().is_some_and(|worktree| native::same_path(worktree, &request.directory))
         {
             preview = match request.kind {
                 DiffKind::Worktree => native_patch::try_small_working_patch(self, location, request),
@@ -659,7 +659,7 @@ impl Git {
         if let Some(text) = preview {
             return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
         }
-        let args = patch_arguments(request)?;
+        let args = display_arguments(request)?;
         let options = RunOptions { literal_paths: true, ..Default::default() };
         let result = self.run_with(&request.directory, &args, &options)?;
         result.ensure_success(if request.kind == DiffKind::Untracked { &[1] } else { &[] })?;
@@ -767,6 +767,15 @@ fn read_working_file(path: &Path, limit: u64) -> Option<String> {
         return None;
     }
     source_text::syntax_source(&bytes)
+}
+
+/// `patch_arguments` for a patch that is parsed for display (`Git::patch`). `diff.suppressBlankEmpty` is forced off:
+/// with it Git prints a blank context line as an empty line, which the parser reads as the end of a hunk (and the
+/// line numbers after it shift). An exported patch (`export_diff`) keeps the user's setting.
+pub(crate) fn display_arguments(request: &DiffRequest) -> Result<Vec<String>> {
+    let mut args = vec!["-c".to_string(), "diff.suppressBlankEmpty=false".to_string()];
+    args.extend(patch_arguments(request)?);
+    Ok(args)
 }
 
 /// C#: `PatchArguments`.

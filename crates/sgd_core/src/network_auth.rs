@@ -181,6 +181,8 @@ pub(crate) struct NetworkSettings {
     passphrases: Mutex<HashMap<PathBuf, String>>,
     /// The server certificates the person decided to trust, each for one host and port only.
     trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
+    /// (connect, read) in milliseconds; None is the default of [`DEFAULT_CONNECT_TIMEOUT`] and [`DEFAULT_READ_TIMEOUT`].
+    timeouts: Mutex<Option<(u32, u32)>>,
 }
 
 impl std::fmt::Debug for NetworkSettings {
@@ -279,7 +281,34 @@ impl NetworkSettings {
     }
 }
 
+/// How long a connection may take to be made, and how long a silent server is waited for (per wait, not in total).
+pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl Git {
+    /// Sets how long the network operations of this `Git` wait to connect and for a server that says nothing (every
+    /// wait on its own). libgit2 holds these two numbers once per process: the latest operation's setting is the one
+    /// in force while it runs.
+    pub fn set_network_timeouts(&self, connect: std::time::Duration, read: std::time::Duration) {
+        let millis = |duration: std::time::Duration| duration.as_millis().clamp(1, i32::MAX as u128) as u32;
+        *self.network().timeouts.lock().unwrap() = Some((millis(connect), millis(read)));
+    }
+
+    /// Puts this `Git`'s timeouts in force for the operation that is starting.
+    pub(crate) fn apply_network_timeouts(&self) {
+        let (connect, read) = self
+            .network()
+            .timeouts
+            .lock()
+            .unwrap()
+            .unwrap_or((DEFAULT_CONNECT_TIMEOUT.as_millis() as u32, DEFAULT_READ_TIMEOUT.as_millis() as u32));
+        // SAFETY: libgit2 stores two integers; a concurrent connection reads one or the other value, both valid.
+        unsafe {
+            let _ = git2::opts::set_server_connect_timeout_in_milliseconds(connect as i32);
+            let _ = git2::opts::set_server_timeout_in_milliseconds(read as i32);
+        }
+    }
+
     pub(crate) fn network(&self) -> &NetworkSettings {
         &self.inner.network
     }

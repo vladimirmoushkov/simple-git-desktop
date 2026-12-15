@@ -7,8 +7,8 @@ use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::network_auth::{NetworkSettings, StoredCredential};
 use crate::network_error::{
-    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, UnknownHostKey,
-    UntrustedCertificate, refused,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, TimedOut,
+    UnknownHostKey, UntrustedCertificate, refused,
 };
 use crate::network_policy::{RemoteSettings, check_remote, is_http, is_ssh};
 use crate::network_ssh::{
@@ -160,6 +160,7 @@ impl<'a> Link<'a> {
         cancel: &'a Cancel,
     ) -> Result<Link<'a>> {
         let settings = check_remote(git, config, url)?;
+        git.apply_network_timeouts();
         let home = home_directory(git);
         let mut link = Link {
             git,
@@ -520,6 +521,9 @@ impl<'a> Link<'a> {
         }
         let message = error.message().to_string();
         let lower = message.to_ascii_lowercase();
+        if (lower.contains("timed out") || lower.contains("timeout")) && !self.cancel.is_cancelled() {
+            return TimedOut { host: self.host.clone(), port: self.port }.into();
+        }
         if let Some(redirect) = redirect_refused_in(&message) {
             return redirect.into();
         }

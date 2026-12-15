@@ -75,11 +75,29 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   with `GIT_ECERTIFICATE`. (The check of a retried request runs after the request went out, because WinHTTP reports the
   certificate of an accepted-with-errors connection only then; the application's own rule, one certificate per operation,
   closes the later connections.)
+- **Timeouts** (`winhttp_connect`, `winhttp_stream_connect`). WinHTTP waited without limit. It now uses the values of
+  `GIT_OPT_SET_SERVER_CONNECT_TIMEOUT` and `GIT_OPT_SET_SERVER_TIMEOUT` (the socket stream's, which `ssh` already honours) and
+  keeps its old defaults when they are 0.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c
 +++ b/libgit2/src/libgit2/transports/winhttp.c
-@@ -157,6 +157,17 @@
+@@ -35,6 +35,14 @@
+ #define UUID_LENGTH_CCH	32
+ #define TIMEOUT_INFINITE -1
+ #define DEFAULT_CONNECT_TIMEOUT 60000
++
++/*
++ * Simple Git Desktop: the timeouts GIT_OPT_SET_SERVER_CONNECT_TIMEOUT and GIT_OPT_SET_SERVER_TIMEOUT set (the socket
++ * stream's, which libssh2 already honours). Upstream's WinHTTP transport ignored them and waited without limit for a
++ * silent server. 0 keeps the old values.
++ */
++extern int git_socket_stream__connect_timeout;
++extern int git_socket_stream__timeout;
+ #ifndef WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
+ #define WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH 0
+ #endif
+@@ -157,6 +165,17 @@
  		goto done;
  	}
  
@@ -97,7 +115,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	if ((error = user_len = git_utf8_to_16_alloc(&user, c->username)) < 0)
  		goto done;
  
-@@ -218,15 +229,27 @@
+@@ -218,15 +237,27 @@
  	const char *username,
  	const char *password)
  {
@@ -129,7 +147,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  static int acquire_fallback_cred(
  	git_credential **cred,
  	const char *url,
-@@ -282,8 +305,15 @@
+@@ -282,8 +313,15 @@
  
  	return error;
  }
@@ -147,7 +165,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int error;
  	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
-@@ -307,15 +337,28 @@
+@@ -307,15 +345,28 @@
  		return -1;
  	}
  
@@ -177,7 +195,31 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (error < 0 && git_error_last()->klass == GIT_ERROR_NONE)
  		git_error_set(GIT_ERROR_HTTP, "user cancelled certificate check");
-@@ -925,7 +968,7 @@
+@@ -378,8 +429,9 @@
+ 	BOOL peerdist = FALSE;
+ 	int error = -1;
+ 	unsigned long disable_redirects = WINHTTP_DISABLE_REDIRECTS;
+-	int default_timeout = TIMEOUT_INFINITE;
+-	int default_connect_timeout = DEFAULT_CONNECT_TIMEOUT;
++	int default_timeout = git_socket_stream__timeout > 0 ? git_socket_stream__timeout : TIMEOUT_INFINITE;
++	int default_connect_timeout =
++		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
+ 	DWORD autologon_policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+ 
+ 	const char *service_url = s->service_url;
+@@ -782,8 +834,9 @@
+ 	git_str ipv6 = GIT_STR_INIT, ua = GIT_STR_INIT;
+ 	const char *host;
+ 	int error = -1;
+-	int default_timeout = TIMEOUT_INFINITE;
+-	int default_connect_timeout = DEFAULT_CONNECT_TIMEOUT;
++	int default_timeout = git_socket_stream__timeout > 0 ? git_socket_stream__timeout : TIMEOUT_INFINITE;
++	int default_connect_timeout =
++		git_socket_stream__connect_timeout > 0 ? git_socket_stream__connect_timeout : DEFAULT_CONNECT_TIMEOUT;
+ 	bool has_ua = true;
+ 	DWORD protocols =
+ 		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
+@@ -925,7 +978,7 @@
  	return success ? 0 : -1;
  }
  
@@ -186,7 +228,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int request_failed = 1, error, attempts = 0;
  	DWORD ignore_flags, send_request_error;
-@@ -960,7 +1003,7 @@
+@@ -960,7 +1013,7 @@
  		if (!cert_valid ||
  			(!request_failed && s->status_sending_request_reached)) {
  			git_error_clear();
@@ -195,7 +237,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				if (git_error_last()->klass == GIT_ERROR_NONE)
  					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
  
-@@ -995,6 +1038,41 @@
+@@ -995,6 +1048,41 @@
  	return error;
  }
  
@@ -237,7 +279,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  static int acquire_credentials(
  	HINTERNET request,
  	winhttp_server *server,
-@@ -1032,13 +1110,10 @@
+@@ -1032,13 +1120,10 @@
  				return error;
  		}
  
@@ -255,7 +297,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1220,19 +1295,52 @@
+@@ -1220,19 +1305,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -317,7 +359,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1349,17 @@
+@@ -1241,11 +1359,17 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {

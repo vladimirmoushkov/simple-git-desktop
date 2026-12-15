@@ -13,7 +13,7 @@ mod harness;
 use harness::{PASSWORD, Scratch, USER, commit, count_launches, init, run_git, serial};
 use sgd_core::{
     Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, redirect_refused,
-    untrusted_certificate,
+    timed_out, untrusted_certificate,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -248,4 +248,26 @@ fn a_cancel_after_the_point_of_no_return_does_not_turn_a_finished_push_into_a_ca
     assert!(writing.get(), "the push never got to writing objects");
     assert!(result.is_ok(), "the finished push was reported as: {:#}", result.unwrap_err());
     assert_eq!(rev(&bare, "main"), rev(&target, "main"));
+}
+
+// ---- 10: a silent server -----------------------------------------------------------------------------------------------
+
+/// Finding 10. A server that accepts the connection and never answers made the operation wait for ever (and Cancel
+/// could not reach it). Now the wait ends with the typed `TimedOut` after the read timeout.
+#[test]
+fn a_server_that_never_answers_ends_the_operation_with_a_timeout() {
+    gated!();
+    let scratch = Scratch::new("g2_silent");
+    let server = harness::fixture("silent", &["--mode", "silent"]);
+    let git = engine();
+    git.set_credential_store(Arc::new(FakeStore::default()));
+    git.set_network_timeouts(std::time::Duration::from_secs(3), std::time::Duration::from_secs(3));
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &format!("http://127.0.0.1:{}/a.git", server.port)]);
+    let location = git.open(&work).unwrap();
+    let started = std::time::Instant::now();
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    let waited = started.elapsed();
+    assert!(timed_out(&error).is_some(), "not a timeout: {error:#}");
+    assert!(waited < std::time::Duration::from_secs(30), "waited {waited:?}");
 }

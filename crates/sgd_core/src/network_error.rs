@@ -190,6 +190,26 @@ impl std::fmt::Display for CertificateChanged {
 
 impl std::error::Error for CertificateChanged {}
 
+/// The server did not answer in time (it did not accept the connection, or said nothing for the read timeout; see
+/// [`crate::Git::set_network_timeouts`]). Nothing was changed. The person can try again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedOut {
+    pub host: String,
+    pub port: u16,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{} did not answer in time. Nothing was changed. Check the address and the network, then try again.",
+            self.host, self.port
+        )
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
 /// The server answered with a redirect to another server (another host or port, or a downgrade from https). The
 /// engine never follows it: the saved sign-in, the Windows account and any trusted certificate belong to the server the
 /// person chose. Nothing was sent to the new address.
@@ -266,6 +286,11 @@ pub fn untrusted_certificate(error: &anyhow::Error) -> Option<&UntrustedCertific
 
 /// The [`CertificateChanged`] inside `error`, if that is what it is.
 pub fn certificate_changed(error: &anyhow::Error) -> Option<&CertificateChanged> {
+    find(error)
+}
+
+/// The [`TimedOut`] inside `error`, if that is what it is.
+pub fn timed_out(error: &anyhow::Error) -> Option<&TimedOut> {
     find(error)
 }
 

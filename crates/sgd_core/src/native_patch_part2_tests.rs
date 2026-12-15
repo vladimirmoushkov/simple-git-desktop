@@ -116,3 +116,103 @@ fn a_renamed_empty_file_is_a_rename() {
     request.commit = Some(commit);
     committed(&repo, "an empty file renamed, committed", &request, Expect::Match);
 }
+
+// @@section P4
+/// Text that is not UTF-8 (Windows-1252, Shift-JIS, a stray byte): Git's bytes are the answer; the preview shows what
+/// the command route's parser showed (invalid bytes as U+FFFD), and an export has Git's exact bytes.
+#[test]
+fn text_that_is_not_utf8_is_answered_with_git_bytes() {
+    let repo = Repo::new("non-utf8");
+    repo.keep_line_endings();
+    let latin1 = |word: &str| -> Vec<u8> {
+        (0..30).flat_map(|n| format!("line {n} {word} caf").into_bytes().into_iter().chain([0xE9, b'\n'])).collect()
+    };
+    let sjis: Vec<u8> = (0..30).flat_map(|n| [format!("n{n} ").as_bytes(), &[0x82, 0xA0, 0x82, 0xA2, b'\n']].concat()).collect();
+    repo.write("latin1.txt", &latin1("before"));
+    repo.write("sjis.txt", &sjis);
+    repo.write("function.txt", &[b"caf\xE9 function\n".as_slice(), "x\n".repeat(20).as_bytes(), b"tail\n"].concat());
+    repo.commit_all();
+    repo.write("latin1.txt", &latin1("after"));
+    repo.write("sjis.txt", &[sjis.as_slice(), b"more \x82\xA0\n"].concat());
+    repo.write("function.txt", &[b"caf\xE9 function\n".as_slice(), "x\n".repeat(20).as_bytes(), b"TAIL\n"].concat());
+    for name in ["latin1.txt", "sjis.txt", "function.txt"] {
+        unstaged(&repo, &format!("{name}, unstaged"), &repo.request(DiffKind::Worktree, name), Expect::Match);
+    }
+    repo.write("new.txt", &latin1("new"));
+    untracked(&repo, "a new Latin-1 file", &repo.request(DiffKind::Untracked, "new.txt"), Expect::Match);
+    repo.run(&["add", "-A"]);
+    for name in ["latin1.txt", "sjis.txt", "function.txt", "new.txt"] {
+        staged(&repo, &format!("{name}, staged"), &repo.request(DiffKind::Index, name), Expect::Match);
+    }
+    // The export is Git's exact bytes, and the preview text is their lossy decoding.
+    let request = repo.request(DiffKind::Index, "latin1.txt");
+    let git_bytes = repo.command_route(&request);
+    let exported = try_export_patch(&repo.git, &repo.location(), &request).expect("export");
+    assert_eq!(exported, git_bytes, "an export of non-UTF-8 text is Git's bytes");
+    assert!(std::str::from_utf8(&exported).is_err());
+    let preview = try_patch(&repo.git, &repo.location(), &request).expect("preview");
+    assert_eq!(preview, String::from_utf8_lossy(&git_bytes));
+    assert!(preview.contains('\u{FFFD}'));
+}
+
+/// What Git keeps of a function line that is not valid UTF-8: its longest valid prefix.
+#[test]
+fn a_function_line_that_is_not_utf8_is_cut_where_git_cuts_it() {
+    let repo = Repo::new("function-bytes");
+    repo.keep_line_endings();
+    let variants: [(&str, &[u8]); 8] = [
+        ("stray continuation", b"n \x82\xA0"),
+        ("complete two-byte", b"n \xC3\xA9"),
+        ("cut three-byte", b"n \xE3\x81"),
+        ("complete three-byte", b"n \xE3\x81\x82"),
+        ("lead then ASCII", b"n \xC3("),
+        ("valid then stray", b"n \xC3\xA9\x82"),
+        ("no space before", b"n\x82\xA0"),
+        ("overlong", b"n \xC0\x80"),
+    ];
+    let file = |function: &[u8], tail: &[u8]| -> Vec<u8> {
+        let mut bytes = function.to_vec();
+        bytes.push(b'\n');
+        for n in 1..=12 {
+            bytes.extend_from_slice(format!(" {n}\n").as_bytes());
+        }
+        bytes.extend_from_slice(tail);
+        bytes
+    };
+    for (index, (_, function)) in variants.iter().enumerate() {
+        repo.write(&format!("f{index}.txt"), &file(function, b"tail\n"));
+    }
+    repo.commit_all();
+    for (index, (label, function)) in variants.iter().enumerate() {
+        repo.write(&format!("f{index}.txt"), &file(function, b"TAIL\n"));
+        unstaged(&repo, label, &repo.request(DiffKind::Worktree, &format!("f{index}.txt")), Expect::Match);
+    }
+}
+
+// @@section P5
+/// Git LFS: the staged changes and a commit compare the pointer files (two blobs, no filter runs); the working file goes
+/// through the `lfs` filter, which is not reproduced, and says so.
+#[test]
+fn git_lfs_pointers_are_compared_and_the_working_file_is_declined() {
+    let repo = Repo::new("lfs");
+    repo.keep_line_endings();
+    let pointer = |oid: &str, size: u32| {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n").into_bytes()
+    };
+    repo.write(".gitattributes", b"*.psd filter=lfs diff=lfs merge=lfs -text\n");
+    repo.write("art.psd", &pointer(&"a".repeat(64), 1000));
+    repo.commit_all();
+    repo.write("art.psd", &pointer(&"b".repeat(64), 2048));
+    repo.run(&["add", "art.psd"]);
+    staged(&repo, "an LFS pointer edited, staged", &repo.request(DiffKind::Index, "art.psd"), Expect::Match);
+    repo.run(&["commit", "--quiet", "-m", "new art"]);
+    let commit = repo.run(&["rev-parse", "HEAD"]).trim().to_string();
+    let mut request = repo.request(DiffKind::Commit, "art.psd");
+    request.commit = Some(commit);
+    committed(&repo, "an LFS pointer edited, committed", &request, Expect::Match);
+    // The working file is converted by the filter: not reproduced, whatever its content.
+    repo.write("art.psd", &pointer(&"c".repeat(64), 4096));
+    unstaged(&repo, "an LFS file edited, unstaged", &repo.request(DiffKind::Worktree, "art.psd"), Expect::NotHandled(true));
+    let declined = try_small_working_patch(&repo.git, &repo.location(), &repo.request(DiffKind::Worktree, "art.psd"), &Purpose::display(&repo.git));
+    assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("filter")), "{declined:?}");
+}

@@ -190,7 +190,7 @@ enum Expect {
 }
 
 /// Runs one case: `native` is what the function under test answered for `request`.
-fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<String>, expect: Expect) {
+fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<Vec<u8>>, expect: Expect) {
     let git_bytes = repo.command_route(request);
     let expect = match expect {
         Expect::Same if git_bytes.is_empty() => Expect::Empty,
@@ -211,7 +211,7 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<String>
         (Some(text), Expect::FunctionText) => {
             let git_text = String::from_utf8_lossy(&git_bytes).into_owned();
             assert_eq!(
-                without_function_text(&text),
+                without_function_text(&String::from_utf8_lossy(&text)),
                 without_function_text(&git_text),
                 "{label}: differs from `git diff` by more than the text after the hunk headers"
             );
@@ -223,13 +223,17 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<String>
         }
         (Some(text), Expect::Match) => {
             assert!(!text.is_empty(), "{label}: the native route answered with an empty text");
-            if text.as_bytes() != git_bytes.as_slice() {
+            if text != git_bytes {
                 println!("PARITY {label}: MISMATCH");
-                assert_eq!(text, String::from_utf8_lossy(&git_bytes), "{label}: bytes differ from `git diff`");
+                assert_eq!(
+                    String::from_utf8_lossy(&text),
+                    String::from_utf8_lossy(&git_bytes),
+                    "{label}: bytes differ from `git diff`"
+                );
                 panic!("{label}: bytes differ from `git diff` (not valid UTF-8 on one side)");
             }
             let git_text = String::from_utf8_lossy(&git_bytes).into_owned();
-            let native_lines = parse_patch(&split_patch_lines(&text, 1024 * 1024));
+            let native_lines = parse_patch(&split_patch_lines(&String::from_utf8_lossy(&text), 1024 * 1024));
             let git_lines = parse_patch(&split_patch_lines(&git_text, 1024 * 1024));
             assert_eq!(native_lines, git_lines, "{label}: parsed PatchLine sequences differ");
             println!("PARITY {label}: match ({} bytes, {} lines)", text.len(), git_lines.len());
@@ -266,7 +270,7 @@ fn without_function_text(text: &str) -> String {
 
 /// What a route answered: the text, or None where it said it does not reproduce the file. A route that failed or was
 /// busy is not a decline: it ends the test.
-fn answer(route: Route<String>) -> Option<String> {
+fn answer(route: Route<Vec<u8>>) -> Option<Vec<u8>> {
     match route {
         Ok(text) => Some(text),
         Err(Stop::Unsupported(reason)) => {

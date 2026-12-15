@@ -99,7 +99,7 @@ impl Git {
             match native_patch::try_export_patch(self, location, request) {
                 Ok(text) => {
                     self.used("export", true);
-                    for chunk in text.as_bytes().chunks(64 * 1024) {
+                    for chunk in text.chunks(64 * 1024) {
                         if let Some(cancel) = cancel {
                             cancel.check()?;
                         }

@@ -77,7 +77,7 @@ fn io_stop(path: &Path, error: &std::io::Error) -> Stop {
 }
 
 /// `route`, again after a short pause while it answers `Busy` (at most three more times).
-pub(crate) fn with_retries(mut route: impl FnMut() -> Route<String>) -> Route<String> {
+pub(crate) fn with_retries<T>(mut route: impl FnMut() -> Route<T>) -> Route<T> {
     for _ in 0..3 {
         match route() {
             Err(Stop::Busy(_)) => std::thread::sleep(std::time::Duration::from_millis(40)),
@@ -231,9 +231,6 @@ fn classify_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> R
     for side in [old, new] {
         if side.is_empty() {
             continue;
-        }
-        if std::str::from_utf8(side).is_err() {
-            return unsupported("the text is not valid UTF-8 (Windows-1252, Shift-JIS and the like are not shown yet)");
         }
         // The preview reader splits lines at line feeds: a carriage return that is not before one is not reproduced.
         let mut rest = side;
@@ -402,7 +399,7 @@ fn render_pair(
     rename: Option<(&str, u64)>,
     old: Option<&Side>,
     new: Option<&Side>,
-) -> Route<String> {
+) -> Route<Vec<u8>> {
     let limit = prepared.limit;
     if old.is_none() && new.is_none() {
         return unsupported("neither side of the file exists");
@@ -422,7 +419,7 @@ fn render_pair(
         && old.id == new.id
         && old.mode == new.mode
     {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     let empty: &[u8] = &[];
     let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
@@ -465,10 +462,10 @@ fn render_pair(
         body,
     };
     if same_object || (old_bytes.is_empty() && new_bytes.is_empty()) {
-        return Ok(format::pair_header(&pair(format::Body::Nothing)));
+        return Ok(format::pair_header(&pair(format::Body::Nothing)).into_bytes());
     }
     if binary {
-        return Ok(format::pair_header(&pair(format::Body::Binary)));
+        return Ok(format::pair_header(&pair(format::Body::Binary)).into_bytes());
     }
     let mut options = request_diff_options(request, &prepared.config);
     let hunk_path = Some(Path::new(path));
@@ -479,7 +476,7 @@ fn render_pair(
         // for it when the modes are the same; with a mode change it prints that, which is not reproduced.
         return match (old, new) {
             (Some(old), Some(new)) if request.ignore_whitespace && old.mode == new.mode && rename.is_none() => {
-                Ok(String::new())
+                Ok(Vec::new())
             }
             _ => unsupported(
                 "the two sides differ only in white space that the comparison ignores, together with a mode change or a rename",
@@ -489,9 +486,7 @@ fn render_pair(
     let content = patch
         .to_buf()
         .map_err(|error| Stop::Unsupported(format!("libgit2 could not print the patch ({error})")))?;
-    let text =
-        std::str::from_utf8(&content).map_err(|_| Stop::Unsupported("the patch text is not valid UTF-8".into()))?;
-    format::rebuild(text, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
+    format::rebuild(&content, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
         .or_stop("libgit2's hunks have a shape the patch text cannot be rebuilt from")
 }
 
@@ -525,7 +520,7 @@ fn render_rename(
     old_path: &str,
     sides: (&Side, &Side),
     others_absent: bool,
-) -> Route<String> {
+) -> Route<Vec<u8>> {
     let (old, new) = sides;
     if !others_absent {
         return unsupported(
@@ -569,7 +564,8 @@ fn render_rename(
     }
     let deleted = render_pair(location, prepared, request, old_path, None, Some(old), None)?;
     let created = render_pair(location, prepared, request, &request.path, None, None, Some(new))?;
-    Ok(if old_path.as_bytes() < request.path.as_bytes() { deleted + &created } else { created + &deleted })
+    let (first, second) = if old_path.as_bytes() < request.path.as_bytes() { (deleted, created) } else { (created, deleted) };
+    Ok([first, second].concat())
 }
 
 /// `path` is a plain relative path inside the checkout (no `..`, no alias), as a request's path must be.
@@ -886,7 +882,7 @@ pub(crate) fn try_small_working_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Route<String> {
+) -> Route<Vec<u8>> {
     if request.kind != DiffKind::Worktree {
         return unsupported("this is not a request for the unstaged changes of a file");
     }
@@ -924,7 +920,7 @@ pub(crate) fn try_small_commit_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Route<String> {
+) -> Route<Vec<u8>> {
     let commit_id = request.commit.as_deref().unwrap_or("");
     if request.kind != DiffKind::Commit || commit_id.len() != 40 {
         return unsupported("the commit is not named by its full id");
@@ -1006,7 +1002,7 @@ pub(crate) fn try_staged_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Route<String> {
+) -> Route<Vec<u8>> {
     if request.kind != DiffKind::Index {
         return unsupported("this is not a request for the staged changes of a file");
     }
@@ -1039,7 +1035,7 @@ pub(crate) fn try_conflict_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Route<String> {
+) -> Route<Vec<u8>> {
     if request.kind != DiffKind::Conflict {
         return unsupported("this is not a request for a conflicted file");
     }
@@ -1075,7 +1071,7 @@ pub(crate) fn try_untracked_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Route<String> {
+) -> Route<Vec<u8>> {
     if request.kind != DiffKind::Untracked {
         return unsupported("this is not a request for an untracked file");
     }
@@ -1099,9 +1095,14 @@ pub(crate) fn try_untracked_patch(
 }
 
 /// The patch of one file for any kind of request, in-process.
+/// Text that is not UTF-8 is decoded the way the command route's output is (invalid bytes become U+FFFD).
 pub(crate) fn try_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<String> {
     let purpose = Purpose::display(git);
-    with_retries(|| route(git, location, request, &purpose))
+    let bytes = with_retries(|| route(git, location, request, &purpose))?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
 }
 
 /// What one in-process read of a patch is for: the preview (up to the fast-path limit, `diff.suppressBlankEmpty` forced
@@ -1126,7 +1127,7 @@ impl Purpose {
     }
 }
 
-fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Route<String> {
+fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Route<Vec<u8>> {
     match request.kind {
         DiffKind::Worktree => try_small_working_patch(git, location, request, purpose),
         DiffKind::Commit => try_small_commit_patch(git, location, request, purpose),
@@ -1138,7 +1139,7 @@ fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpos
 
 /// The text `git diff` writes for `request` (the arguments of `patch_arguments`, the user's configuration kept), made
 /// in-process.
-pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<String> {
+pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<Vec<u8>> {
     let purpose = Purpose::export(git);
     let text = with_retries(|| route(git, location, request, &purpose))?;
     let worktree = location.worktree_path.as_ref().or_stop("the repository has no working folder")?;
@@ -1156,10 +1157,10 @@ pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request
 }
 
 /// `diff.suppressBlankEmpty`: a context line that is only the context marker prints as an empty line.
-fn apply_suppress_blank_empty(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        result.push_str(if line == " \n" { "\n" } else { line });
+fn apply_suppress_blank_empty(text: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(text.len());
+    for line in text.split_inclusive(|byte| *byte == b'\n') {
+        result.extend_from_slice(if line == b" \n" { b"\n" } else { line });
     }
     result
 }

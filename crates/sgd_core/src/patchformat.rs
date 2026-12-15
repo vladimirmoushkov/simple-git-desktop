@@ -83,16 +83,17 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
 }
 
 struct Hunk<'a> {
-    range: &'a str,
+    range: &'a [u8],
     old_start: i64,
     old_count: i64,
 }
 
-/// `@@ -a[,b] +c[,d] @@[ context]`
-fn parse_hunk(line: &str) -> Option<Hunk<'_>> {
-    let close = line.get(3..)?.find(" @@")?;
+/// `@@ -a[,b] +c[,d] @@[ context]` (the context may be any bytes; only the ranges are read).
+fn parse_hunk(line: &[u8]) -> Option<Hunk<'_>> {
+    let close = line.get(3..)?.windows(3).position(|window| window == b" @@")?;
     let range = &line[..3 + close + 3];
-    let ranges: Vec<&str> = line[3..3 + close].split(' ').collect();
+    let ranges_text = std::str::from_utf8(&line[3..3 + close]).ok()?;
+    let ranges: Vec<&str> = ranges_text.split(' ').collect();
     if ranges.len() != 2 || !ranges[0].starts_with('-') || !ranges[1].starts_with('+') {
         return None;
     }
@@ -121,7 +122,7 @@ fn records(content: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// xemit.c/xdiff def_ff: a line starting with a letter, '_' or '$'; at most 80 bytes; trailing white space removed.
-fn function_text(line: &[u8]) -> Option<String> {
+fn function_text(line: &[u8]) -> Option<Vec<u8>> {
     if line.is_empty() || !(line[0].is_ascii_alphabetic() || line[0] == b'_' || line[0] == b'$') {
         return None;
     }
@@ -129,42 +130,36 @@ fn function_text(line: &[u8]) -> Option<String> {
     while length > 0 && matches!(line[length - 1], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
         length -= 1;
     }
-    // Git then drops a UTF-8 sequence cut by the 80-byte limit (spaces before it stay; measured on Git 2.46).
-    let mut lead = length as i64 - 1;
-    while lead >= 0 && (length as i64 - lead) <= 4 && (line[lead as usize] & 0xC0) == 0x80 {
-        lead -= 1;
-    }
-    if lead >= 0 && line[lead as usize] >= 0xC0 {
-        let byte = line[lead as usize];
-        let needed = if byte >= 0xF0 {
-            4
-        } else if byte >= 0xE0 {
-            3
-        } else {
-            2
-        };
-        if length - (lead as usize) < needed {
-            length = lead as usize;
-        }
-    }
-    Some(String::from_utf8_lossy(&line[..length]).into_owned())
+    // Git then keeps the longest valid UTF-8 prefix: a sequence cut by the 80-byte limit, and any invalid byte with
+    // what follows it, are dropped (measured on Git 2.4x: `n \xC3(` gives `n `, `n \xC3\xA9\x82` gives `n \xC3\xA9`).
+    // The white space before the cut stays.
+    length = match std::str::from_utf8(&line[..length]) {
+        Ok(_) => length,
+        Err(error) => error.valid_up_to(),
+    };
+    Some(line[..length].to_vec())
 }
 
 /// Replaces libgit2's header with `header` and every hunk header's function context with Git's, computed from the old
-/// side. None when the text does not have the expected shape (C#: `GitPatchFormat.Rebuild`).
-pub(crate) fn rebuild(libgit2_patch: &str, header: &str, old_content: &[u8]) -> Option<String> {
-    let first = if libgit2_patch.starts_with("@@ ") { 0 } else { libgit2_patch.find("\n@@ ").map(|i| i + 1)? };
+/// side. The content is bytes: whatever the two sides hold is carried through as it is. None when the text does not
+/// have the expected shape (C#: `GitPatchFormat.Rebuild`).
+pub(crate) fn rebuild(libgit2_patch: &[u8], header: &str, old_content: &[u8]) -> Option<Vec<u8>> {
+    let first = if libgit2_patch.starts_with(b"@@ ") {
+        0
+    } else {
+        libgit2_patch.windows(4).position(|window| window == b"\n@@ ")? + 1
+    };
     let records = records(old_content);
-    let mut result = String::with_capacity(libgit2_patch.len() + 64);
-    result.push_str(header);
+    let mut result = Vec::with_capacity(libgit2_patch.len() + 64);
+    result.extend_from_slice(header.as_bytes());
     let mut previous_start: i64 = -1;
-    let mut function = String::new();
+    let mut function: Vec<u8> = Vec::new();
     let mut position = first;
     while position < libgit2_patch.len() {
-        let end = libgit2_patch[position..].find('\n').map(|i| position + i);
+        let end = libgit2_patch[position..].iter().position(|byte| *byte == b'\n').map(|i| position + i);
         let line_end = end.unwrap_or(libgit2_patch.len());
         let line = &libgit2_patch[position..line_end];
-        if line.starts_with("@@ ") {
+        if line.starts_with(b"@@ ") {
             let hunk = parse_hunk(line)?;
             // xemit.c: s1 is the hunk's first old line (0-based); search from s1 - 1 back to the previous hunk's s1 - 1.
             let start = if hunk.old_count != 0 { hunk.old_start - 1 } else { hunk.old_start };
@@ -178,16 +173,16 @@ pub(crate) fn rebuild(libgit2_patch: &str, header: &str, old_content: &[u8]) -> 
                 candidate -= 1;
             }
             previous_start = start - 1;
-            result.push_str(hunk.range);
+            result.extend_from_slice(hunk.range);
             if !function.is_empty() {
-                result.push(' ');
-                result.push_str(&function);
+                result.push(b' ');
+                result.extend_from_slice(&function);
             }
-            result.push('\n');
+            result.push(b'\n');
         } else {
-            result.push_str(line);
+            result.extend_from_slice(line);
             if end.is_some() {
-                result.push('\n');
+                result.push(b'\n');
             }
         }
         match end {

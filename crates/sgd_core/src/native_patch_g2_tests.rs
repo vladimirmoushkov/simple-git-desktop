@@ -86,9 +86,9 @@ fn only_the_owners_execute_bit_makes_a_file_executable() {
 fn a_declined_rename_names_the_real_reason() {
     let repo = Repo::new("rename-reason");
     repo.keep_line_endings();
-    let latin1: Vec<u8> =
-        (0..40).flat_map(|n| format!("line {n} caf").into_bytes().into_iter().chain([0xE9, b'\n'])).collect();
-    repo.write("old.txt", &latin1);
+    // A carriage return that is not before a line feed is not reproduced (the preview's lines are split at line feeds).
+    let lone_cr: Vec<u8> = (0..40).flat_map(|n| format!("line {n}\rtail\n").into_bytes()).collect();
+    repo.write("old.txt", &lone_cr);
     repo.commit_all();
     repo.run(&["mv", "old.txt", "new.txt"]);
     repo.run(&["add", "-A"]);
@@ -97,7 +97,7 @@ fn a_declined_rename_names_the_real_reason() {
     let result = try_staged_patch(&repo.git, &repo.location(), &request, &Purpose::display(&repo.git));
     match result {
         Err(Stop::Unsupported(reason)) => {
-            assert!(reason.contains("UTF-8"), "the reason is the encoding: {reason}");
+            assert!(reason.contains("carriage return"), "the reason is the line ending: {reason}");
             assert!(!reason.contains("renamed"), "{reason}");
         }
         other => panic!("{other:?}"),
@@ -233,7 +233,7 @@ fn the_system_attributes_file_is_read_past() {
 // D5: only a real "no such entry" is absent
 
 /// The answer of a commit read of `request`.
-fn commit_answer(repo: &Repo, request: &DiffRequest) -> Route<String> {
+fn commit_answer(repo: &Repo, request: &DiffRequest) -> Route<Vec<u8>> {
     try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git))
 }
 

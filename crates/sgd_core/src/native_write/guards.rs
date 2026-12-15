@@ -2,9 +2,10 @@
 //! situation. Each refusal is an [`Unsupported`](crate::Unsupported) error, except the ones Git itself raises (a branch
 //! in use elsewhere, a conflict), which carry Git's own words and exit code.
 
+use super::checkout_guards::Change;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
-use git2::{AttrCheckFlags, AttrValue, Config, ObjectType, Repository, RepositoryState};
+use git2::{AttrCheckFlags, AttrValue, Config, ErrorCode, ObjectType, Repository, RepositoryState};
 use std::path::{Path, PathBuf};
 
 fn flag(config: &Config, key: &str) -> bool {
@@ -12,14 +13,30 @@ fn flag(config: &Config, key: &str) -> bool {
 }
 
 /// The first setting that makes a commit differ from Git's, with the reason, or None. Owner decision 6: signing,
-/// a commit encoding other than UTF-8, `commit.cleanup=scissors`, a comment character that is `auto` or longer than
-/// one ASCII character. A signing error must never produce an unsigned commit, so signing is refused, not skipped.
+/// a commit encoding other than UTF-8, `commit.cleanup=scissors`, and (with `commit.cleanup=strip`, the only mode in
+/// which the comment character matters for a message given on the command line) a comment character that is `auto`
+/// or longer than one ASCII character. A signing setting that is on, or that cannot be read as a boolean (Git stops
+/// the commit for it), is refused: it must never produce an unsigned commit.
 pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
-    if flag(config, "commit.gpgsign") {
-        return Some((
-            "commit.gpgSign".into(),
-            "commit.gpgSign is on, and signed commits are not available yet (the commit would be unsigned)".into(),
-        ));
+    match config.get_bool("commit.gpgsign") {
+        Ok(true) => {
+            return Some((
+                "commit.gpgSign".into(),
+                "commit.gpgSign is on, and signed commits are not available yet (the commit would be unsigned)".into(),
+            ));
+        }
+        Ok(false) => {}
+        Err(error) if error.code() == ErrorCode::NotFound => {}
+        Err(error) => {
+            return Some((
+                "commit.gpgSign".into(),
+                format!(
+                    "commit.gpgSign cannot be read as a yes or no value ({}); Git stops the commit for that, and so does \
+                     this engine (it would otherwise make an unsigned commit)",
+                    error.message()
+                ),
+            ));
+        }
     }
     if let Ok(encoding) = config.get_string("i18n.commitencoding")
         && !encoding.eq_ignore_ascii_case("utf-8")
@@ -30,22 +47,26 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
             format!("i18n.commitEncoding is {encoding}, and only UTF-8 commits can be made here"),
         ));
     }
-    if let Ok(cleanup) = config.get_string("commit.cleanup")
-        && cleanup.eq_ignore_ascii_case("scissors")
-    {
+    let cleanup = config.get_string("commit.cleanup").ok();
+    if cleanup.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("scissors")) {
         return Some(("commit.cleanup".into(), "commit.cleanup is scissors, which is not available yet".into()));
     }
-    let setting = config
-        .get_string("core.commentstring")
-        .map(|v| ("core.commentString", v))
-        .or_else(|_| config.get_string("core.commentchar").map(|v| ("core.commentChar", v)));
-    if let Ok((key, value)) = setting
-        && comment_char_of(&value).is_none()
-    {
-        return Some((
-            key.into(),
-            format!("{key} is {value:?}; only a single ASCII character can be used for the commit message"),
-        ));
+    if cleanup.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("strip")) {
+        let setting = config
+            .get_string("core.commentstring")
+            .map(|v| ("core.commentString", v))
+            .or_else(|_| config.get_string("core.commentchar").map(|v| ("core.commentChar", v)));
+        if let Ok((key, value)) = setting
+            && comment_char_of(&value).is_none()
+        {
+            return Some((
+                key.into(),
+                format!(
+                    "{key} is {value:?}; with commit.cleanup=strip only a single ASCII character can be used for the \
+                     commit message"
+                ),
+            ));
+        }
     }
     None
 }
@@ -101,6 +122,27 @@ pub fn refuse_state_for_commit(repo: &Repository) -> Result<()> {
         RepositoryState::ApplyMailbox | RepositoryState::ApplyMailboxOrRebase => "a mailbox apply is in progress",
     };
     Err(unsupported_error("commit", format!("{what}; finish or abort it first")))
+}
+
+/// Git refuses to switch branches (or to create one with `switch -c`) while a merge, rebase, cherry-pick, revert or
+/// mailbox apply is in progress. A bisect does not stop it.
+pub fn refuse_state_for_switch(repo: &Repository) -> Result<()> {
+    let (doing, quit) = match repo.state() {
+        RepositoryState::Clean | RepositoryState::Bisect => return Ok(()),
+        RepositoryState::Merge => ("merging", "git merge --quit"),
+        RepositoryState::Revert | RepositoryState::RevertSequence => ("reverting", "git revert --quit"),
+        RepositoryState::CherryPick | RepositoryState::CherryPickSequence => {
+            ("cherry-picking", "git cherry-pick --quit")
+        }
+        RepositoryState::Rebase | RepositoryState::RebaseInteractive | RepositoryState::RebaseMerge => {
+            ("rebasing", "git rebase --quit")
+        }
+        RepositoryState::ApplyMailbox | RepositoryState::ApplyMailboxOrRebase => ("applying a patch", "git am --quit"),
+    };
+    Err(git_error(
+        format!("fatal: cannot switch branch while {doing}\nConsider \"{quit}\" or \"git worktree add\"."),
+        128,
+    ))
 }
 
 /// Where a branch is in use. `place` is "main worktree" or the worktree's folder name under `worktrees/`.
@@ -191,13 +233,17 @@ pub enum BranchVerb {
     Rename,
 }
 
-/// Paths (of `paths`) that a `filter` attribute applies to: staging, checkout and switch refuse these (owner decision
-/// 5; LFS is the common case). The attributes are read the way Git reads them for the working tree and the index.
+/// Paths (of `paths`) that a `filter` or a `working-tree-encoding` attribute applies to: staging, checkout and switch
+/// refuse these (owner decision 5; LFS is the common case; libgit2 writes such a file as it is in the repository,
+/// UTF-8, where Git converts it). The attributes are read the way Git reads them for the working tree and the index.
 pub fn filtered_paths<'a>(repo: &Repository, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut found = Vec::new();
     for path in paths {
-        let value = repo.get_attr(Path::new(path), "filter", AttrCheckFlags::INDEX_THEN_FILE).ok().flatten();
-        if matches!(AttrValue::from_string(value), AttrValue::String(_)) {
+        let named = ["filter", "working-tree-encoding"].iter().any(|attribute| {
+            let value = repo.get_attr(Path::new(path), attribute, AttrCheckFlags::INDEX_THEN_FILE).ok().flatten();
+            matches!(AttrValue::from_string(value), AttrValue::String(_))
+        });
+        if named {
             found.push(path.to_string());
         }
     }
@@ -213,7 +259,8 @@ pub fn refuse_filtered(repo: &Repository, operation: &str, paths: &[String]) -> 
     Err(unsupported_error(
         operation.to_string(),
         format!(
-            "{} {} a filter attribute (Git LFS or a clean/smudge filter), which is not run yet: {}{}; nothing was changed",
+            "{} {} a filter or working-tree-encoding attribute (Git LFS, a clean/smudge filter or a text encoding), \
+             which is not applied yet: {}{}; nothing was changed",
             found.len(),
             if found.len() == 1 { "path has" } else { "paths have" },
             shown.join(", "),
@@ -222,39 +269,34 @@ pub fn refuse_filtered(repo: &Repository, operation: &str, paths: &[String]) -> 
     ))
 }
 
-/// For a switch: the paths the move from `from` to `to` changes, plus the `.gitattributes` files among them whose old
-/// or new text names a `filter`, which can change the meaning of paths this scan did not look at.
-pub fn switch_paths(repo: &Repository, from: Option<&git2::Tree<'_>>, to: &git2::Tree<'_>) -> Result<Vec<String>> {
-    let diff = repo.diff_tree_to_tree(from, Some(to), None)?;
+/// For a switch: the paths the move changes, plus a check of the `.gitattributes` files among them whose old or new
+/// text names a `filter` or a `working-tree-encoding`, which can change the meaning of paths this scan did not look at.
+pub fn switch_paths(repo: &Repository, changes: &[Change]) -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    let mut attribute_files = Vec::new();
-    for delta in diff.deltas() {
-        for file in [delta.old_file(), delta.new_file()] {
-            if let Some(path) = file.path().and_then(Path::to_str) {
-                if path.ends_with(".gitattributes") {
-                    attribute_files.push((path.to_string(), file.id()));
+    for change in changes {
+        if change.path.ends_with(".gitattributes") {
+            for (id, _) in [change.old, change.new].into_iter().flatten() {
+                let named =
+                    repo.find_object(id, Some(ObjectType::Blob)).ok().and_then(|o| o.into_blob().ok()).is_some_and(
+                        |blob| {
+                            let text = String::from_utf8_lossy(blob.content());
+                            text.contains("filter") || text.contains("working-tree-encoding")
+                        },
+                    );
+                if named {
+                    return Err(unsupported_error(
+                        "switch branches",
+                        format!(
+                            "{} names a filter or working-tree-encoding attribute (Git LFS, a clean/smudge filter or a \
+                             text encoding), which is not applied yet; nothing was changed",
+                            change.path
+                        ),
+                    ));
                 }
-                paths.push(path.to_string());
             }
         }
+        paths.push(change.path.clone());
     }
-    for (path, id) in attribute_files {
-        let named = repo
-            .find_object(id, Some(ObjectType::Blob))
-            .ok()
-            .and_then(|o| o.into_blob().ok())
-            .is_some_and(|blob| String::from_utf8_lossy(blob.content()).contains("filter"));
-        if named {
-            return Err(unsupported_error(
-                "switch branches",
-                format!(
-                    "{path} names a filter attribute (Git LFS or a clean/smudge filter), which is not run yet; nothing was changed"
-                ),
-            ));
-        }
-    }
-    paths.sort();
-    paths.dedup();
     Ok(paths)
 }
 

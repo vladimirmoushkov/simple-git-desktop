@@ -508,7 +508,7 @@ fn renames_in_staged_changes_and_commits() {
         ("names with spaces", "with space old.txt", "with space new.txt", Expect::Match),
         ("binary, exact", "binary-old.dat", "binary-new.dat", Expect::Match),
         ("binary, edited", "binary-edited-old.dat", "binary-edited-new.dat", Expect::Match),
-        ("empty file", "empty-old.txt", "empty-new.txt", Expect::NotHandled(true)),
+        ("empty file", "empty-old.txt", "empty-new.txt", Expect::Match),
         ("moved to another folder", "dir/one/file.txt", "dir/two/file.txt", Expect::Match),
         ("new name sorts first", "z-late-old.txt", "a-early-new.txt", Expect::Match),
     ];

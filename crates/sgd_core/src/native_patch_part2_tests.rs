@@ -24,6 +24,8 @@ fn binary_bytes(len: usize, seed: u64) -> Vec<u8> {
 #[test]
 fn binary_files_of_any_size_are_printed_as_binary() {
     let repo = Repo::new("binary-sizes");
+    // The files are "large" for a display limit of 512 KiB (the default, 4 MiB, is covered where text is).
+    repo.display_limit(512 * 1024);
     repo.keep_line_endings();
     let big = 3 * 1024 * 1024;
     repo.write("seed.txt", b"seed\n");

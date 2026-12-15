@@ -116,7 +116,9 @@ fn abbrev_setting(config: &git2::Config) -> Route<Option<usize>> {
         Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Ok(Some(40)),
         Some(value) => match config.get_i32("core.abbrev") {
             Ok(length) if (4..=40).contains(&length) => Ok(Some(length as usize)),
-            _ => unsupported(format!("core.abbrev has a value ({value}) that the in-process read does not use")),
+            _ => unsupported(format!(
+                "core.abbrev has a value ({value}) that is not a number from 4 to 40, \"no\" or \"auto\""
+            )),
         },
         None => unsupported("core.abbrev has no value or a value that is not text"),
     }
@@ -210,7 +212,7 @@ fn classify_large_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>
         }
         return Ok(true);
     }
-    unsupported(format!("a text file larger than {} KiB is not shown in-process", limit / 1024))
+    unsupported(format!("a text file larger than {} KiB is not shown", limit / 1024))
 }
 
 /// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
@@ -535,7 +537,7 @@ fn render_rename(
         return unsupported("a submodule is not paired as a rename");
     }
     if old.id != new.id && (old.is_large() || new.is_large()) {
-        return unsupported("a renamed file above the byte limit is compared by content, which is not done in-process");
+        return unsupported("a renamed file whose content is larger than the size limit is not compared");
     }
     let score = if old.id == new.id {
         similarity::MAX_SCORE

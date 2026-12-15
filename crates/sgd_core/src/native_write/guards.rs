@@ -81,9 +81,7 @@ pub fn refuse_sparse_checkout(repo: &Repository, operation: &str) -> Result<()> 
         if flag(&config, key) {
             return Err(unsupported_error(
                 operation.to_string(),
-                format!(
-                    "core.sparseCheckout is on in this repository, which is not supported yet; nothing was changed"
-                ),
+                "core.sparseCheckout is on in this repository, which is not supported yet; nothing was changed",
             ));
         }
     }

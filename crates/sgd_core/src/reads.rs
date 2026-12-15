@@ -176,7 +176,15 @@ impl Git {
         let _ = worktree;
         // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
         // state is never "not supported", and the next refresh reads the repository again.
-        match read_with_retries(|| native::read_status(self, location), std::time::Duration::from_millis(40)) {
+        // One scan per checkout at a time with one waiting: a newer request stops an older scan at its next checkpoint.
+        let key = location.git_directory.to_string_lossy().to_string();
+        let scanned = self.engine().scans.run(&key, |stop| {
+            read_with_retries(
+                || native::read_status_stoppable(self, location, stop),
+                std::time::Duration::from_millis(40),
+            )
+        });
+        match scanned {
             Ok(status) => {
                 self.used("status", true);
                 Ok(status)

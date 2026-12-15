@@ -75,6 +75,10 @@ pub(crate) struct Native {
     pub abbreviations: crate::patchformat::AbbreviationCache,
     /// libgit2 handles opened so far (tests; C#: `NativeHandlesOpened`).
     pub opened: AtomicUsize,
+    /// One status scan per checkout at a time, one waiting (`scan_gate`).
+    pub scans: crate::scan_gate::ScanGate,
+    /// Digests of LFS files in the working folder (`native_lfs`).
+    pub lfs: crate::native_lfs::LfsCache,
 }
 
 impl std::fmt::Debug for Native {
@@ -96,6 +100,8 @@ impl Native {
             indexes: Default::default(),
             abbreviations: Default::default(),
             opened: AtomicUsize::new(0),
+            scans: Default::default(),
+            lfs: Default::default(),
         }
     }
 }
@@ -504,6 +510,9 @@ struct ConversionRules<'a> {
     config: &'a git2::Config,
     /// The attribute files outside the repository that libgit2 may not read (the selected Git's system file).
     foreign: &'a [PathBuf],
+    /// Digests of LFS files, and whether the scan was superseded.
+    lfs: &'a crate::native_lfs::LfsCache,
+    stop: &'a dyn Fn() -> bool,
 }
 
 impl ConversionRules<'_> {
@@ -572,11 +581,32 @@ impl ConversionRules<'_> {
 /// answers: a filter, `ident` or `working-tree-encoding` attribute, a split or sparse index, assume-unchanged,
 /// skip-worktree and intent-to-add entries, and the like, each with its reason.
 pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<RepositoryStatus, Decline> {
-    read_status_with(git, location, false)
+    read_status_with(git, location, false, &|| false)
+}
+
+/// `read_status` that ends early, with `scan_gate::SUPERSEDED` as its reason, once `stop` is true (a newer request for
+/// the same checkout exists).
+pub(crate) fn read_status_stoppable(
+    git: &Git,
+    location: &RepositoryLocation,
+    stop: &dyn Fn() -> bool,
+) -> Result<RepositoryStatus, Decline> {
+    read_status_with(git, location, false, stop)
+}
+
+/// A checkpoint of a scan: stops it when a newer request exists.
+fn checkpoint(stop: &dyn Fn() -> bool) -> Result<(), Decline> {
+    if stop() { Err(Decline::new(crate::scan_gate::SUPERSEDED)) } else { Ok(()) }
 }
 
 /// `read_status`; `no_renames` is `--no-renames` (the count of changes inside a submodule).
-fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) -> Result<RepositoryStatus, Decline> {
+fn read_status_with(
+    git: &Git,
+    location: &RepositoryLocation,
+    no_renames: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<RepositoryStatus, Decline> {
+    checkpoint(stop)?;
     let system_files = git.standard_attribute_files_reason()?;
     let git_directory = &location.git_directory;
     let operation_before = operation(git_directory);
@@ -627,7 +657,7 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
     }
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
-    let rules = ConversionRules { repo, config: &config, foreign: &system_files };
+    let rules = ConversionRules { repo, config: &config, foreign: &system_files, lfs: &git.engine().lfs, stop };
     match &index {
         Some(index) => {
             exceptions = index_exceptions(index, config_bool(&config, "core.ignorecase").unwrap_or(false));
@@ -789,7 +819,9 @@ fn collect_changes(
         // Git pairs the deleted and the created files itself (`native_renames`), in its own order of preference.
         .renames_head_to_index(false)
         .renames_index_to_workdir(false);
+    checkpoint(rules.stop)?;
     let statuses = repo.statuses(Some(&mut options)).or_decline("libgit2 could not read the status")?;
+    checkpoint(rules.stop)?;
     // Which stages each unmerged path has (1 base, 2 ours, 3 theirs): the letters of the `u` records.
     let mut stages: HashMap<&str, u8> = HashMap::new();
     if let Some(index) = index {
@@ -809,7 +841,10 @@ fn collect_changes(
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     let mut folders: HashMap<String, bool> = HashMap::new();
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
-    for entry in statuses.iter() {
+    for (position, entry) in statuses.iter().enumerate() {
+        if position % 256 == 255 {
+            checkpoint(rules.stop)?;
+        }
         let Ok(path) = entry.path() else {
             // A name that is not text: its file is named as unread, the others keep their rows.
             let name = String::from_utf8_lossy(entry.path_bytes()).into_owned();
@@ -875,8 +910,29 @@ fn collect_changes(
             match rules.of(path) {
                 Ok(Conversion::None) => {}
                 Ok(Conversion::Lfs) => {
-                    exceptions.unread.push(UnreadPath { path: path.to_string(), reason: "it is an LFS file".into() });
-                    continue;
+                    // The pointer of the index against the working file (`native_lfs`); a type change is Git's to read.
+                    let verdict = if state.contains(git2::Status::WT_TYPECHANGE) {
+                        None
+                    } else {
+                        lfs_verdict(repo, index, directory, path, &rules)
+                    };
+                    match verdict {
+                        Some(crate::native_lfs::Verdict::Unchanged) => {
+                            state &= !git2::Status::WT_MODIFIED;
+                            if state.is_empty() {
+                                continue;
+                            }
+                        }
+                        Some(crate::native_lfs::Verdict::Modified) => {}
+                        None => {
+                            checkpoint(rules.stop)?;
+                            exceptions.unread.push(UnreadPath {
+                                path: path.to_string(),
+                                reason: "it is an LFS file that could not be compared with its pointer".into(),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 Ok(Conversion::Other(reason)) | Err(reason) => {
                     exceptions.unread.push(UnreadPath { path: path.to_string(), reason });
@@ -985,6 +1041,26 @@ fn collect_changes(
         !gone[row - 1]
     });
     Ok(changes)
+}
+
+/// An LFS file of the working folder against the pointer in the index.
+fn lfs_verdict(
+    repo: &Repository,
+    index: Option<&IndexFile>,
+    directory: &Path,
+    path: &str,
+    rules: &ConversionRules<'_>,
+) -> Option<crate::native_lfs::Verdict> {
+    let entry = index?.find(path)?;
+    let id = Oid::from_bytes(&entry.id).ok()?;
+    // A blob above a pointer's size is not a pointer: it is compared as such without reading it.
+    let (size, _) = repo.odb().ok()?.read_header(id).ok()?;
+    if size > 1024 {
+        // Not a pointer: the clean filter would write one, so the file is modified.
+        return Some(crate::native_lfs::Verdict::Modified);
+    }
+    let content = repo.find_blob(id).ok()?.content().to_vec();
+    rules.lfs.compare(&format!("{}|{path}", directory.display()), &directory.join(path), &content, rules.stop)
 }
 
 /// The mode of `path` in HEAD's tree (0 when it is not there).
@@ -1825,7 +1901,7 @@ pub(crate) fn count_unreferenced(repo: &Repository) -> Option<usize> {
 /// folder with nothing tracked in it once) prints in the checkout at `directory`.
 pub(crate) fn count_changes_inside(git: &Git, directory: &Path) -> Result<usize, Decline> {
     let location = git.open(directory).or_decline("the submodule cannot be opened")?;
-    let status = read_status_with(git, &location, true)?;
+    let status = read_status_with(git, &location, true, &|| false)?;
     let index_path = location.git_directory.join("index");
     let mut tracked_folders: HashSet<String> = HashSet::new();
     if index_path.exists() {

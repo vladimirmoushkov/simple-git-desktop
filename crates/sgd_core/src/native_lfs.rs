@@ -1,0 +1,231 @@
+//! Git LFS files in the status, compared in-process.
+//!
+//! Git runs a file whose `filter=lfs` through the clean filter before it compares it with the index, and the index holds
+//! a pointer (`version`, `oid sha256:<hex>`, `size <bytes>`). So a working file is unchanged when its SHA-256 and its size
+//! are the pointer's. That is safe for the status only, and only under these conditions (G2 review, answer 2): the path
+//! matches `filter=lfs` and that filter is configured and there is no `lfs.extension.*` (the caller decides this,
+//! `Conversion::Lfs`); the indexed blob is a canonical pointer (anything else is a file the clean filter would turn into
+//! a pointer, so it is modified); the size is compared first, then a streamed, cancellable SHA-256, cached by the file's
+//! path, size and modification time; an empty file against a pointer is modified (the clean filter passes it through as
+//! an empty blob), and so is a file that holds pointer text, even its own pointer (measured against git-lfs 3.5.1: Git
+//! shows it modified); an empty file against the empty blob is unchanged. Staging and the diffs of an unstaged LFS file stay refused: they need the clean filter's output.
+
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+/// What the comparison found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// The working file is the pointer's content: Git's status shows no change.
+    Unchanged,
+    /// Git's clean filter would give another blob than the indexed one.
+    Modified,
+}
+
+/// A parsed canonical pointer.
+#[derive(Debug, PartialEq, Eq)]
+struct Pointer {
+    oid: String,
+    size: u64,
+}
+
+const VERSION: &str = "version https://git-lfs.github.com/spec/v1";
+/// A pointer is a few lines (about 130 bytes); a blob or file above this is not one.
+const POINTER_LIMIT: u64 = 1024;
+/// Most files whose digests are remembered.
+const CACHE_ENTRIES: usize = 4096;
+
+/// The canonical pointer `bytes` hold, or None (not text, other keys, another order, a changed spelling: Git LFS writes
+/// one form only, and an indexed blob in any other form is not what the clean filter would write).
+fn canonical_pointer(bytes: &[u8]) -> Option<Pointer> {
+    if bytes.len() as u64 > POINTER_LIMIT {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.split('\n');
+    if lines.next()? != VERSION {
+        return None;
+    }
+    let oid = lines.next()?.strip_prefix("oid sha256:")?;
+    let size = lines.next()?.strip_prefix("size ")?;
+    if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let parsed: u64 = size.parse().ok()?;
+    let pointer = Pointer { oid: oid.to_string(), size: parsed };
+    (format!("{VERSION}\noid sha256:{}\nsize {}\n", pointer.oid, pointer.size) == text).then_some(pointer)
+}
+
+/// Digests of working files already computed, by path, size and modification time. Bounded.
+#[derive(Default)]
+pub(crate) struct LfsCache {
+    digests: Mutex<HashMap<String, (u64, SystemTime, String)>>,
+}
+
+impl std::fmt::Debug for LfsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LfsCache")
+    }
+}
+
+impl LfsCache {
+    fn get(&self, path: &str, size: u64, modified: SystemTime) -> Option<String> {
+        let digests = self.digests.lock().unwrap();
+        digests.get(path).filter(|(s, m, _)| *s == size && *m == modified).map(|(_, _, digest)| digest.clone())
+    }
+
+    fn put(&self, path: &str, size: u64, modified: SystemTime, digest: String) {
+        let mut digests = self.digests.lock().unwrap();
+        if digests.len() >= CACHE_ENTRIES && !digests.contains_key(path) {
+            // A bounded table: when it is full the oldest knowledge is as good as none, so start again.
+            digests.clear();
+        }
+        digests.insert(path.to_string(), (size, modified, digest));
+    }
+
+    /// Entries held (tests).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.digests.lock().unwrap().len()
+    }
+
+    /// Whether the working `file` is what the indexed LFS `blob` stands for. `stop` ends the hashing early (the answer
+    /// is then None); `key` names the file in the cache.
+    pub(crate) fn compare(&self, key: &str, file: &Path, blob: &[u8], stop: &dyn Fn() -> bool) -> Option<Verdict> {
+        let metadata = std::fs::metadata(file).ok()?;
+        let size = metadata.len();
+        if blob.is_empty() {
+            // The clean filter passes an empty file through as the empty blob.
+            return Some(if size == 0 { Verdict::Unchanged } else { Verdict::Modified });
+        }
+        let Some(pointer) = canonical_pointer(blob) else { return Some(Verdict::Modified) };
+        if size == 0 {
+            // `git lfs clean` passes an empty file through as an empty blob, never as a pointer.
+            return Some(Verdict::Modified);
+        }
+        if size != pointer.size {
+            return Some(Verdict::Modified);
+        }
+        let modified = metadata.modified().ok()?;
+        let digest = match self.get(key, size, modified) {
+            Some(digest) => digest,
+            None => {
+                let digest = sha256(file, stop)?;
+                // The file may have been written while it was read: remember only what the stamps vouch for.
+                if std::fs::metadata(file).ok().is_some_and(|after| after.len() == size && after.modified().ok() == Some(modified)) {
+                    self.put(key, size, modified, digest.clone());
+                }
+                digest
+            }
+        };
+        Some(if digest == pointer.oid { Verdict::Unchanged } else { Verdict::Modified })
+    }
+}
+
+/// The SHA-256 of a file, read in chunks; None when `stop` turns true or the file cannot be read.
+fn sha256(file: &Path, stop: &dyn Fn() -> bool) -> Option<String> {
+    let mut reader = std::fs::File::open(file).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        if stop() {
+            return None;
+        }
+        let read = reader.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pointer_text(content: &[u8]) -> String {
+        let digest: String = Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect();
+        format!("{VERSION}\noid sha256:{digest}\nsize {}\n", content.len())
+    }
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("simplegit-lfs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn only_the_canonical_form_is_a_pointer() {
+        let good = pointer_text(b"hello lfs");
+        assert!(canonical_pointer(good.as_bytes()).is_some());
+        assert!(canonical_pointer(good.replace("size 9", "size 09").as_bytes()).is_none());
+        assert!(canonical_pointer(good.trim_end().as_bytes()).is_none(), "the last newline is part of it");
+        assert!(canonical_pointer(good.to_uppercase().as_bytes()).is_none());
+        assert!(canonical_pointer(b"plain text\n").is_none());
+        assert!(canonical_pointer(format!("{good}ext-0-foo sha256:00\n").as_bytes()).is_none(), "extra keys");
+    }
+
+    #[test]
+    fn a_file_is_compared_with_its_pointer_by_size_then_digest_and_the_digest_is_cached() {
+        let dir = folder("compare");
+        let content = b"the big file content".repeat(1000);
+        let pointer = pointer_text(&content);
+        let file = dir.join("big.bin");
+        std::fs::write(&file, &content).unwrap();
+        let cache = LfsCache::default();
+        let never = || false;
+        assert_eq!(cache.compare("big.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Unchanged));
+        assert_eq!(cache.len(), 1);
+        // The same size and another content: modified.
+        let mut other = content.clone();
+        other[10] ^= 1;
+        std::fs::write(&file, &other).unwrap();
+        assert_eq!(cache.compare("big.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        // Another size is decided without hashing.
+        std::fs::write(&file, b"short").unwrap();
+        assert_eq!(cache.compare("big.bin", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_files_pointer_text_and_a_blob_that_is_not_a_pointer() {
+        let dir = folder("edges");
+        let content = b"data data data".to_vec();
+        let pointer = pointer_text(&content);
+        let cache = LfsCache::default();
+        let never = || false;
+        let file = dir.join("f");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(cache.compare("f", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        // The pointer text itself in the working folder (not smudged) is modified, as git-lfs 3.5.1 makes Git say.
+        std::fs::write(&file, pointer.as_bytes()).unwrap();
+        assert_eq!(cache.compare("f", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        std::fs::write(&file, pointer_text(b"other").as_bytes()).unwrap();
+        assert_eq!(cache.compare("f", &file, pointer.as_bytes(), &never), Some(Verdict::Modified));
+        // An indexed blob that is not a canonical pointer: the clean filter would write one, so it is modified.
+        std::fs::write(&file, &content).unwrap();
+        assert_eq!(cache.compare("f", &file, b"not a pointer\n", &never), Some(Verdict::Modified));
+        // Stopped while hashing: no answer.
+        let big = b"x".repeat(2000);
+        std::fs::write(&file, &big).unwrap();
+        assert_eq!(cache.compare("f", &file, pointer_text(&big).as_bytes(), &|| true), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cache_is_bounded() {
+        let cache = LfsCache::default();
+        let now = SystemTime::now();
+        for i in 0..CACHE_ENTRIES + 10 {
+            cache.put(&format!("f{i}"), 1, now, "d".into());
+        }
+        assert!(cache.len() <= CACHE_ENTRIES);
+    }
+}

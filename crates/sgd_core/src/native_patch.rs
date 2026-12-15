@@ -196,6 +196,21 @@ fn pair_abbreviations(
     Ok((name(old)?, name(new)?))
 }
 
+/// A pair with a side above the byte limit (only the first bytes of it are held): shown only as "Binary files differ",
+/// when Git's own test (or the diff attribute) says so; a large text file is not shown in-process.
+fn classify_large_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> Route<bool> {
+    if forced == Some(true) {
+        return Ok(true);
+    }
+    if git_treats_as_binary(old) || git_treats_as_binary(new) {
+        if forced == Some(false) {
+            return unsupported("the file's diff attribute makes Git show content with a NUL byte as text");
+        }
+        return Ok(true);
+    }
+    unsupported(format!("a text file larger than {} KiB is not shown in-process", limit / 1024))
+}
+
 /// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
 /// or binary by Git's test, or too odd to vouch for (None).
 fn classify_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> Route<bool> {
@@ -236,7 +251,27 @@ fn classify_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> R
 struct Side {
     mode: u32,
     id: Oid,
+    /// The whole content, or only its first `PREFIX_BYTES` when `size` says the side is larger (`is_large`).
     bytes: Vec<u8>,
+    size: u64,
+}
+
+/// What Git looks at to tell binary from text (`buffer_is_binary`).
+const PREFIX_BYTES: usize = 8000;
+
+/// The most a large packed blob is read whole when the object store cannot stream it (only loose objects stream).
+const LARGE_READ_CAP: u64 = 256 * 1024 * 1024;
+
+impl Side {
+    fn new(mode: u32, id: Oid, bytes: Vec<u8>) -> Side {
+        let size = bytes.len() as u64;
+        Side { mode, id, bytes, size }
+    }
+
+    /// A side above the byte limit: only its first bytes are held, enough to tell that it is binary.
+    fn is_large(&self) -> bool {
+        self.size > self.bytes.len() as u64
+    }
 }
 
 /// A regular file, an executable file or a symbolic link. A submodule, a folder or anything else is not a side.
@@ -244,20 +279,37 @@ fn is_file_mode(mode: u32) -> bool {
     matches!(mode, 0o100644 | 0o100755 | 0o120000)
 }
 
-/// The blob `id` for a side, at most `limit` bytes, with the reason when it is not (too large, not a blob) or cannot be
-/// read.
-fn blob_for<'r>(repo: &'r Repository, id: Oid, limit: u64, what: &str) -> Route<git2::Blob<'r>> {
-    let (size, kind) = repo
-        .odb()
-        .and_then(|odb| odb.read_header(id))
-        .map_err(|error| Stop::Failed(format!("the object of {what} could not be read ({error})")))?;
+/// The content of the blob `id` for a side: all of it up to `limit` bytes, and above that its first bytes and its size
+/// (the side is then "large": shown only where it is binary). The reason when it is not a blob or cannot be read.
+fn blob_for(repo: &Repository, id: Oid, limit: u64, what: &str) -> Route<(Vec<u8>, u64)> {
+    let failed = |error: git2::Error| Stop::Failed(format!("the object of {what} could not be read ({error})"));
+    let odb = repo.odb().map_err(failed)?;
+    let (size, kind) = odb.read_header(id).map_err(failed)?;
     if kind != git2::ObjectType::Blob {
         return unsupported(format!("{what} is not a file"));
     }
-    if size as u64 > limit {
-        return unsupported(format!("{what} is larger than {} KiB", limit / 1024));
+    let size = size as u64;
+    if size <= limit {
+        let blob = repo.find_blob(id).map_err(failed)?;
+        return Ok((blob.content().to_vec(), size));
     }
-    repo.find_blob(id).map_err(|error| Stop::Failed(format!("the object of {what} could not be read ({error})")))
+    // Large: the first bytes, streamed where the store can (a loose object), else the object is read once.
+    let mut prefix = Vec::with_capacity(PREFIX_BYTES);
+    let streamed = match odb.reader(id) {
+        Ok((mut reader, _, _)) => {
+            use std::io::Read;
+            (&mut reader).take(PREFIX_BYTES as u64).read_to_end(&mut prefix).is_ok()
+        }
+        Err(_) => false,
+    };
+    if !streamed {
+        if size > LARGE_READ_CAP {
+            return unsupported(format!("{what} is larger than {} MiB and in a pack", LARGE_READ_CAP / (1024 * 1024)));
+        }
+        let object = odb.read(id).map_err(failed)?;
+        prefix = object.data()[..PREFIX_BYTES.min(object.data().len())].to_vec();
+    }
+    Ok((prefix, size))
 }
 
 /// libgit2's "no such path" answer of a tree lookup: the path is not in the tree. Any other error (a tree object that
@@ -266,8 +318,25 @@ fn is_absent_path(error: &git2::Error) -> bool {
     error.code() == git2::ErrorCode::NotFound && error.class() == git2::ErrorClass::Tree
 }
 
+/// A submodule's pointer as Git compares it: the text `Subproject commit <id>` with the mode 160000.
+fn gitlink_side(id: Oid) -> Side {
+    Side::new(0o160000, id, format!("Subproject commit {id}\n").into_bytes())
+}
+
+/// What kind of thing a mode is, for "the same kind on both sides" (a file, a link, a submodule).
+fn kind_of_mode(mode: u32) -> u32 {
+    mode & 0o170000
+}
+
 /// The tree entry at `path` as a side. Ok(None): no entry.
-fn tree_side(repo: &Repository, tree: Option<&git2::Tree>, path: &str, limit: u64) -> Route<Option<Side>> {
+/// `gitlinks`: a submodule's pointer is a side too (its text is `Subproject commit <id>`).
+fn tree_side(
+    repo: &Repository,
+    tree: Option<&git2::Tree>,
+    path: &str,
+    limit: u64,
+    gitlinks: bool,
+) -> Route<Option<Side>> {
     let Some(tree) = tree else { return Ok(None) };
     let entry = match tree.get_path(Path::new(path)) {
         Ok(entry) => entry,
@@ -278,17 +347,26 @@ fn tree_side(repo: &Repository, tree: Option<&git2::Tree>, path: &str, limit: u6
     };
     let mode = entry.filemode_raw() as u32;
     if entry.kind() == Some(git2::ObjectType::Commit) {
-        return unsupported(format!("{path} is a submodule"));
+        if !gitlinks {
+            return unsupported(format!("{path} is a submodule"));
+        }
+        return Ok(Some(gitlink_side(entry.id())));
     }
     if !is_file_mode(mode) || entry.kind() != Some(git2::ObjectType::Blob) {
         return unsupported(format!("{path} is a folder or has a mode other than a file or a link"));
     }
-    let blob = blob_for(repo, entry.id(), limit, path)?;
-    Ok(Some(Side { mode, id: entry.id(), bytes: blob.content().to_vec() }))
+    let (bytes, size) = blob_for(repo, entry.id(), limit, path)?;
+    Ok(Some(Side { mode, id: entry.id(), bytes, size }))
 }
 
 /// The index entry as a side (the stage-0 entry only). Ok(None): no entry.
-fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64) -> Route<Option<Side>> {
+fn index_side(
+    repo: &Repository,
+    index: &IndexFile,
+    path: &str,
+    limit: u64,
+    gitlinks: bool,
+) -> Route<Option<Side>> {
     if has_unmerged_entry(index, path) {
         return unsupported("the file has a merge conflict that is not resolved");
     }
@@ -297,14 +375,19 @@ fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64) -> R
         return unsupported("the file is marked intent-to-add");
     }
     if entry.mode & 0o170000 == 0o160000 {
-        return unsupported(format!("{path} is a submodule"));
+        if !gitlinks {
+            return unsupported(format!("{path} is a submodule"));
+        }
+        let id = Oid::from_bytes(&entry.id)
+            .map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+        return Ok(Some(gitlink_side(id)));
     }
     if !is_file_mode(entry.mode) {
         return unsupported(format!("{path} has a mode other than a file or a link"));
     }
     let id = Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
-    let blob = blob_for(repo, id, limit, path)?;
-    Ok(Some(Side { mode: entry.mode, id, bytes: blob.content().to_vec() }))
+    let (bytes, size) = blob_for(repo, id, limit, path)?;
+    Ok(Some(Side { mode: entry.mode, id, bytes, size }))
 }
 
 /// The two sides printed as `git diff` prints them (the request's `full_context` and `ignore_whitespace` honoured).
@@ -324,11 +407,15 @@ fn render_pair(
     if old.is_none() && new.is_none() {
         return unsupported("neither side of the file exists");
     }
-    // A link and a file are different kinds (Git prints a deletion and an addition): not this function's case.
+    // A link, a file and a submodule are different kinds (Git prints a deletion and an addition): not this
+    // function's case.
     if let (Some(old), Some(new)) = (old, new)
-        && (old.mode == 0o120000) != (new.mode == 0o120000)
+        && kind_of_mode(old.mode) != kind_of_mode(new.mode)
     {
-        return unsupported("the file changed between a link and a regular file");
+        return unsupported("the path changed between a file, a link and a submodule");
+    }
+    if old.is_some_and(|side| side.mode == 0o160000) || new.is_some_and(|side| side.mode == 0o160000) {
+        submodule_display_problem(location, prepared)?;
     }
     if rename.is_none()
         && let (Some(old), Some(new)) = (old, new)
@@ -341,7 +428,7 @@ fn render_pair(
     let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
     let new_bytes = new.map_or(empty, |side| side.bytes.as_slice());
     if let Some(threshold) = prepared.big_file_threshold
-        && (old_bytes.len() as u64 > threshold || new_bytes.len() as u64 > threshold)
+        && (old.is_some_and(|side| side.size > threshold) || new.is_some_and(|side| side.size > threshold))
     {
         return unsupported("a side is larger than core.bigFileThreshold, which Git prints as binary");
     }
@@ -358,7 +445,12 @@ fn render_pair(
             setting.function_driver.take().unwrap_or_default()
         ));
     }
-    let binary = classify_sides(old_bytes, new_bytes, limit, setting.binary)?;
+    let large = old.is_some_and(Side::is_large) || new.is_some_and(Side::is_large);
+    let binary = if large {
+        classify_large_sides(old_bytes, new_bytes, limit, setting.binary)?
+    } else {
+        classify_sides(old_bytes, new_bytes, limit, setting.binary)?
+    };
     let same_object = matches!((old, new), (Some(old), Some(new)) if old.id == new.id);
     let (old_name, new_name) =
         pair_abbreviations(location, &prepared.abbreviation, old.map(|s| s.id), new.map(|s| s.id))?;
@@ -403,6 +495,25 @@ fn render_pair(
         .or_stop("libgit2's hunks have a shape the patch text cannot be rebuilt from")
 }
 
+/// Settings that change how Git prints a submodule's change (`diff.submodule`, `diff.ignoreSubmodules`, a
+/// `submodule.<name>.ignore` or an `ignore` in `.gitmodules`): the in-process pointer lines are Git's default only.
+fn submodule_display_problem(location: &RepositoryLocation, prepared: &Prepared<'_>) -> Route<()> {
+    let config = &prepared.config;
+    let mut ignored = config_has(config, "diff.submodule") || config_has(config, "diff.ignoresubmodules");
+    if let Ok(mut entries) = config.entries(Some(r"^submodule\..*\.ignore$")) {
+        ignored |= entries.next().is_some();
+    }
+    if let Some(worktree) = &location.worktree_path
+        && let Ok(text) = std::fs::read_to_string(worktree.join(".gitmodules"))
+    {
+        ignored |= text.to_ascii_lowercase().contains("ignore");
+    }
+    if ignored {
+        return unsupported("a setting changes how Git prints a submodule's change (diff.submodule, diff.ignoreSubmodules or an ignore setting)");
+    }
+    Ok(())
+}
+
 /// A request that names another old path: Git's rename detection (`-M`) pairs the deleted old path with the created new
 /// one when they are alike enough (50 %, `native_similarity`), and otherwise prints the two as a deletion and an
 /// addition, in path order. `old`/`new` are the sides at the old and new path; `others_absent`: the other side holds
@@ -428,6 +539,12 @@ fn render_rename(
         return unsupported("the old name is not a path inside the checkout");
     }
     let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
+    if old.mode == 0o160000 || new.mode == 0o160000 {
+        return unsupported("a submodule is not paired as a rename");
+    }
+    if old.id != new.id && (old.is_large() || new.is_large()) {
+        return unsupported("a renamed file above the byte limit is compared by content, which is not done in-process");
+    }
     let score = if old.id == new.id {
         similarity::MAX_SCORE
     } else if regular(old) && regular(new) && !old.bytes.is_empty() && !new.bytes.is_empty() {
@@ -436,8 +553,9 @@ fn render_rename(
     } else {
         0
     };
-    // Empty files and links are only ever renamed by identity, and an empty blob is never paired.
-    if score >= similarity::MINIMUM_SCORE && !(old.id == new.id && old.bytes.is_empty()) {
+    // Empty files and links are only ever renamed by identity (Git pairs two empty files: `diff.renames` keeps
+    // `--rename-empty` on).
+    if score >= similarity::MINIMUM_SCORE {
         let percent = similarity::percent(score);
         return render_pair(
             location,
@@ -448,9 +566,6 @@ fn render_rename(
             Some(old),
             Some(new),
         );
-    }
-    if old.id == new.id {
-        return unsupported("the renamed file is empty: Git pairs an empty file with another by identity only");
     }
     let deleted = render_pair(location, prepared, request, old_path, None, Some(old), None)?;
     let created = render_pair(location, prepared, request, &request.path, None, None, Some(new))?;
@@ -528,6 +643,47 @@ impl Prepared<'_> {
             std::borrow::Cow::Borrowed(_) => None,
         };
         Ok(converted.unwrap_or(bytes))
+    }
+}
+
+impl Prepared<'_> {
+    /// The side a working file makes (None: the file is gone). `mode_of` gives the Git mode for the executable bit.
+    /// A file above the byte limit is a side only when Git stores it unchanged and it is binary: the stream is hashed,
+    /// never held (the conversions that rewrite content are not run on a file this large).
+    fn working_side(
+        &self,
+        path: &str,
+        working: Working,
+        mode_of: impl Fn(bool) -> u32,
+    ) -> Route<Option<Side>> {
+        match working {
+            Working::Missing => Ok(None),
+            Working::File { bytes, executable } => {
+                let bytes = self.convert(path, bytes)?;
+                Ok(Some(Side::new(mode_of(executable), hash_blob(&bytes)?, bytes)))
+            }
+            Working::Large { prefix, size, modified, executable } => {
+                let action = convert::action_for(self.repo(), &self.config, path).or_stop(
+                    "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
+                )?;
+                // Git leaves the bytes alone for `-text`, and for `text=auto` (and `core.autocrlf`) on content with a NUL.
+                let verbatim = action == convert::Action::Verbatim
+                    || (action == convert::Action::Auto && git_treats_as_binary(&prefix));
+                if !verbatim {
+                    return unsupported(format!(
+                        "the working file is larger than {} KiB and Git would convert it on the way in",
+                        self.limit / 1024
+                    ));
+                }
+                let id = Oid::hash_file(git2::ObjectType::Blob, &self.file)
+                    .map_err(|error| Stop::Failed(format!("the working file could not be hashed ({error})")))?;
+                let after = std::fs::metadata(&self.file).map_err(|error| io_stop(&self.file, &error))?;
+                if after.len() != size || after.modified().ok() != modified {
+                    return busy(format!("{} changed while it was read", self.file.display()));
+                }
+                Ok(Some(Side { mode: mode_of(executable), id, bytes: prefix, size }))
+            }
+        }
     }
 }
 
@@ -636,10 +792,12 @@ fn prepare<'a>(
     })
 }
 
-/// The working file of a request: missing (a deletion), or a regular file within the limit with its executable bit.
+/// The working file of a request: missing (a deletion), a regular file within the limit with its executable bit, or a
+/// regular file above it (its first bytes, its size and modification time: `Prepared::working_side` hashes it).
 enum Working {
     Missing,
     File { bytes: Vec<u8>, executable: bool },
+    Large { prefix: Vec<u8>, size: u64, modified: Option<std::time::SystemTime>, executable: bool },
 }
 
 fn read_working(file: &Path, limit: u64) -> Route<Working> {
@@ -651,9 +809,6 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
     if !metadata.is_file() || is_reparse_point(file) {
         return unsupported("the working file is a link or a folder");
     }
-    if metadata.len() > limit {
-        return unsupported(format!("the working file is larger than {} KiB", limit / 1024));
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -662,20 +817,6 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
             return unsupported("the working file is offline (a cloud file that is not downloaded)");
         }
     }
-    let bytes = {
-        use std::io::Read;
-        let opened = std::fs::File::open(file).map_err(|error| io_stop(file, &error))?;
-        let mut bytes = Vec::new();
-        opened.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| io_stop(file, &error))?;
-        bytes
-    };
-    let after = std::fs::metadata(file).map_err(|error| io_stop(file, &error))?;
-    if bytes.len() as u64 != metadata.len()
-        || after.len() != metadata.len()
-        || after.modified().ok() != metadata.modified().ok()
-    {
-        return busy(format!("{} changed while it was read", file.display()));
-    }
     #[cfg(not(windows))]
     let executable = {
         use std::os::unix::fs::PermissionsExt;
@@ -683,6 +824,27 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
     };
     #[cfg(windows)]
     let executable = false;
+    let large = metadata.len() > limit;
+    let want = if large { PREFIX_BYTES as u64 } else { limit.saturating_add(1) };
+    let bytes = {
+        use std::io::Read;
+        let opened = std::fs::File::open(file).map_err(|error| io_stop(file, &error))?;
+        let mut bytes = Vec::new();
+        opened.take(want).read_to_end(&mut bytes).map_err(|error| io_stop(file, &error))?;
+        bytes
+    };
+    let after = std::fs::metadata(file).map_err(|error| io_stop(file, &error))?;
+    let read_all = !large && bytes.len() as u64 == metadata.len();
+    if !(large || read_all)
+        || (large && (bytes.len() as u64) < want.min(metadata.len()))
+        || after.len() != metadata.len()
+        || after.modified().ok() != metadata.modified().ok()
+    {
+        return busy(format!("{} changed while it was read", file.display()));
+    }
+    if large {
+        return Ok(Working::Large { prefix: bytes, size: metadata.len(), modified: metadata.modified().ok(), executable });
+    }
     Ok(Working::File { bytes, executable })
 }
 
@@ -744,16 +906,12 @@ pub(crate) fn try_small_working_patch(
         return unsupported("the path is a submodule or a link");
     }
     let entry_mode = entry.mode;
-    let old = index_side(repo, &prepared.index, &request.path, prepared.limit)?
+    let old = index_side(repo, &prepared.index, &request.path, prepared.limit, false)?
         .or_stop("the file is not in the index")?;
-    let new = match read_working(&prepared.file, prepared.limit)? {
-        Working::Missing => None,
-        Working::File { bytes, executable } => {
-            let bytes = prepared.convert(&request.path, bytes)?;
-            let mode = working_mode(&prepared.config, Some(entry_mode), executable);
-            Some(Side { mode, id: hash_blob(&bytes)?, bytes })
-        }
-    };
+    let working = read_working(&prepared.file, prepared.limit)?;
+    let new = prepared.working_side(&request.path, working, |executable| {
+        working_mode(&prepared.config, Some(entry_mode), executable)
+    })?;
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, Some(&old), new.as_ref())
 }
@@ -807,17 +965,17 @@ pub(crate) fn try_small_commit_patch(
         },
     };
     if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
-        let old = tree_side(repo, before.as_ref(), old_path, prepared.limit)?;
-        let new = tree_side(repo, Some(&after), &request.path, prepared.limit)?;
-        let new_before = tree_side(repo, before.as_ref(), &request.path, prepared.limit)?;
-        let old_after = tree_side(repo, Some(&after), old_path, prepared.limit)?;
+        let old = tree_side(repo, before.as_ref(), old_path, prepared.limit, true)?;
+        let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
+        let new_before = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true)?;
+        let old_after = tree_side(repo, Some(&after), old_path, prepared.limit, true)?;
         let old = old.or_stop("the old name is not in the parent commit")?;
         let new = new.or_stop("the new name is not in the commit")?;
         let others_absent = new_before.is_none() && old_after.is_none();
         return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
     }
-    let old = tree_side(repo, before.as_ref(), &request.path, prepared.limit)?;
-    let new = tree_side(repo, Some(&after), &request.path, prepared.limit)?;
+    let old = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true)?;
+    let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
 
@@ -856,19 +1014,19 @@ pub(crate) fn try_staged_patch(
     let repo = prepared.repo();
     let head = head_tree(repo)?;
     if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
-        let old = tree_side(repo, head.as_ref(), old_path, prepared.limit)?;
-        let new = index_side(repo, &prepared.index, &request.path, prepared.limit)?;
+        let old = tree_side(repo, head.as_ref(), old_path, prepared.limit, true)?;
+        let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true)?;
         // The old path must be gone from the index and the new one not in HEAD: a rename, not a copy or an overwrite.
-        let new_in_head = tree_side(repo, head.as_ref(), &request.path, prepared.limit)?;
-        let old_in_index = index_side(repo, &prepared.index, old_path, prepared.limit)?;
+        let new_in_head = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true)?;
+        let old_in_index = index_side(repo, &prepared.index, old_path, prepared.limit, true)?;
         prepared.index_unchanged()?;
         let old = old.or_stop("the old name is not in HEAD")?;
         let new = new.or_stop("the new name is not in the index")?;
         let others_absent = new_in_head.is_none() && old_in_index.is_none();
         return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
     }
-    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit)?;
-    let new = index_side(repo, &prepared.index, &request.path, prepared.limit)?;
+    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true)?;
+    let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true)?;
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
@@ -891,21 +1049,17 @@ pub(crate) fn try_conflict_patch(
     let prepared = prepare(git, location, request, purpose, false)?;
     let repo = prepared.repo();
     let head = head_tree(repo)?;
-    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit)?;
+    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, false)?;
     let start = prepared.index.entries.partition_point(|entry| entry.path.as_bytes() < request.path.as_bytes());
     let staged_mode = prepared.index.entries[start..]
         .iter()
         .find(|entry| entry.path == request.path)
         .map(|entry| entry.mode)
         .filter(|mode| is_file_mode(*mode));
-    let new = match read_working(&prepared.file, prepared.limit)? {
-        Working::Missing => None,
-        Working::File { bytes, executable } => {
-            let bytes = prepared.convert(&request.path, bytes)?;
-            let mode = working_mode(&prepared.config, staged_mode, executable);
-            Some(Side { mode, id: hash_blob(&bytes)?, bytes })
-        }
-    };
+    let working = read_working(&prepared.file, prepared.limit)?;
+    let new = prepared.working_side(&request.path, working, |executable| {
+        working_mode(&prepared.config, staged_mode, executable)
+    })?;
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
@@ -936,12 +1090,10 @@ pub(crate) fn try_untracked_patch(
     if has_unmerged_entry(&prepared.index, &request.path) {
         return unsupported("the file has a merge conflict that is not resolved");
     }
-    let Working::File { bytes, executable } = read_working(&prepared.file, prepared.limit)? else {
-        return unsupported("the file is gone");
-    };
-    let bytes = prepared.convert(&request.path, bytes)?;
-    let mode = if executable { 0o100755 } else { 0o100644 };
-    let new = Side { mode, id: hash_blob(&bytes)?, bytes };
+    let working = read_working(&prepared.file, prepared.limit)?;
+    let new = prepared
+        .working_side(&request.path, working, |executable| if executable { 0o100755 } else { 0o100644 })?
+        .or_stop("the file is gone")?;
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, None, Some(&new))
 }
@@ -1087,7 +1239,11 @@ pub(crate) fn try_blob_side(
         // The commit must resolve here; a path it does not hold is answered like `cat-file` answers it (no text),
         // without a process. So is an entry that is not a file (a folder, a submodule's commit).
         let tree = repo.revparse_single(&target).ok()?.peel_to_commit().ok()?.tree().ok()?;
-        let Ok(entry) = tree.get_path(Path::new(path)) else { return Some(None) };
+        let entry = match tree.get_path(Path::new(path)) {
+            Ok(entry) => entry,
+            Err(error) if is_absent_path(&error) => return Some(None),
+            Err(_) => return None,
+        };
         if entry.kind() != Some(git2::ObjectType::Blob) {
             return Some(None);
         }

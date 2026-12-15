@@ -557,12 +557,12 @@ fn staged_modes_and_symlinks() {
 }
 
 #[test]
-fn staged_submodule_entry_is_not_handled() {
+fn staged_submodule_entry_shows_the_pointer() {
     let repo = Repo::new("staged-gitlink");
     repo.write("a.txt", b"a\n");
     repo.commit_all();
     repo.run(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
-    staged(&repo, "gitlink added", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+    staged(&repo, "gitlink added", &repo.request(DiffKind::Index, "vendor/lib"), Expect::Match);
 }
 
 #[test]
@@ -1040,17 +1040,17 @@ fn staged_case_only_rename() {
 }
 
 #[test]
-fn staged_gitlink_modified_and_deleted_are_declined() {
+fn staged_gitlink_modified_and_deleted_show_the_pointer() {
     let repo = Repo::new("staged-gitlink-more");
     repo.write("a.txt", b"a\n");
     repo.commit_all();
     repo.run(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
     repo.run(&["commit", "--quiet", "-m", "with a submodule"]);
     repo.run(&["update-index", "--cacheinfo", "160000,2222222222222222222222222222222222222222,vendor/lib"]);
-    staged(&repo, "gitlink modified", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+    staged(&repo, "gitlink modified", &repo.request(DiffKind::Index, "vendor/lib"), Expect::Match);
     repo.run(&["commit", "--quiet", "-m", "moved the submodule"]);
     repo.run(&["update-index", "--force-remove", "vendor/lib"]);
-    staged(&repo, "gitlink deleted", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+    staged(&repo, "gitlink deleted", &repo.request(DiffKind::Index, "vendor/lib"), Expect::Match);
 }
 
 #[test]
@@ -1106,3 +1106,6 @@ fn attr_tree_is_declined() {
 
 #[path = "native_patch_g2_tests.rs"]
 mod g2;
+
+#[path = "native_patch_part2_tests.rs"]
+mod part2;

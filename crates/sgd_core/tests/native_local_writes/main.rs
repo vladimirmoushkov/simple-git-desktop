@@ -13,5 +13,6 @@ mod support;
 mod branches;
 mod commit;
 mod concurrency;
+mod g2_f04_lock_order;
 mod hooks;
 mod init;

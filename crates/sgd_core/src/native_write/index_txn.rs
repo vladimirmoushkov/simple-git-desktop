@@ -1,7 +1,8 @@
 //! The owned index lock ("index transaction"): the only way these writes change the index.
 //!
 //! What it does, and why (every point has a test in `tests/native_local_writes/` or in the wave-1 prototype tests):
-//! - It takes `index.lock` with an exclusive create, the protocol Git uses, *before* it reads the index, and holds it
+//! - It takes `index.lock` with an exclusive create, the protocol Git uses, and only then reads the index (the one look
+//!   before the lock only declines an index this engine cannot read, without creating a file), and holds the lock
 //!   until the final rename. A competing Git or libgit2 writer fails cleanly meanwhile, and no update is lost. A lock
 //!   somebody else holds is never removed, and a stale one is never deleted: the error names `index.lock`.
 //! - The edits happen in a private copy of the index next to it (`index.sgd-<pid>-<n>`), not in the lock file itself:
@@ -184,15 +185,18 @@ impl IndexTxn {
                 format!("the index cannot be read by this engine ({}); nothing was changed", e.message()),
             )
         };
-        // Declined before any file is created.
-        let before = match std::fs::read(&target) {
-            Ok(bytes) => {
-                Index::open(&target).map_err(|e| unreadable(&e))?;
-                Some(bytes)
+        let read_index = || -> Result<Option<Vec<u8>>> {
+            match std::fs::read(&target) {
+                Ok(bytes) => {
+                    Index::open(&target).map_err(|e| unreadable(&e))?;
+                    Ok(Some(bytes))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(crate::process::git_error(format!("fatal: {e}"), 128)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(crate::process::git_error(format!("fatal: {e}"), 128)),
         };
+        // A first look, before any file is created: an index this engine cannot read is declined without a trace.
+        read_index()?;
         sweep(&git_dir);
         run_before_lock_hook();
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
@@ -209,6 +213,9 @@ impl IndexTxn {
         ));
         // From here on the guard removes what we created on any failure.
         let guard = Guard { lock, work: work.clone(), done: false };
+        // The index is read now that the lock is ours: a `git add` or `git pull` that finished before this point is part
+        // of what we edit, and nobody can change the file until we are done.
+        let before = read_index()?;
         if let Some(bytes) = &before {
             let mut file =
                 std::fs::OpenOptions::new().write(true).create_new(true).open(&work).map_err(|e| io_anyhow(&e))?;

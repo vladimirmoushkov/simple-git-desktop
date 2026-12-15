@@ -1,0 +1,583 @@
+//! Harness for the native-transport prototype (lane D). Everything here is the *test side*: it may run Git,
+//! Python and OpenSSH to build fixtures and to serve disposable remotes on 127.0.0.1. The side under test is libgit2
+//! through the `git2` crate and must start no process; `count_launches` proves that.
+//!
+//! How the launch count works (Windows): `init` puts the test process into a job object after the servers have
+//! started, so every process this test binary starts later (and its descendants) is counted by the job
+//! (`TotalProcesses`), while the servers and what they start are outside the job. Tests are serialised with
+//! `serial()`, so a counted closure never overlaps the harness's own Git calls. On other systems the counter is not
+//! implemented here (`launches()` returns None) and the tests that need it fail instead of passing silently.
+//!
+//! The binary is opt-in: without `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` every test prints a skip and returns, and
+//! `init()` is never called (no server, no Python, no OpenSSL command line, no job object). The binary sets
+//! process-wide environment variables in `init()` (HOME and friends, so that nothing of the owner's setup is read),
+//! which AGENTS.md forbids in an ordinary test binary: that is why it has to stay a binary of its own, serialised
+//! with `serial()`, and gated.
+#![allow(dead_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// The environment variable that turns the transport tests on.
+pub const GATE: &str = "SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS";
+
+/// True when the owner or CI asked for the transport tests (they need Python 3, OpenSSH, openssl and Git).
+pub fn enabled() -> bool {
+    std::env::var(GATE).is_ok_and(|v| v == "1")
+}
+
+pub const USER: &str = "alice";
+pub const PASSWORD: &str = "s3cret-for-tests";
+
+pub struct Init {
+    pub root: PathBuf,
+    pub git: PathBuf,
+    pub ssh_keygen: PathBuf,
+    pub ssh: Option<PathBuf>,
+    pub python: String,
+    pub servers: Servers,
+    #[cfg(windows)]
+    job: isize,
+}
+
+pub struct Servers {
+    pub http: Server,
+    pub http_auth: Server,
+    pub https_auth: Server,
+    pub ssh_ed25519: Server,
+    pub keys: Keys,
+}
+
+pub struct Keys {
+    pub ed25519: PathBuf,
+}
+
+/// A server process of the harness. Its stdin is the lifeline: the process exits when this test binary ends.
+pub struct Server {
+    pub port: u16,
+    pub root: PathBuf,
+    pub log: PathBuf,
+    child: Mutex<Child>,
+}
+
+impl Server {
+    pub fn pid(&self) -> u32 {
+        self.child.lock().unwrap().id()
+    }
+
+    /// Ends this server (by its process handle, which is its process ID) and waits for it.
+    fn stop(&self) {
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// The request headers the HTTP server logged: `METHOD PATH te=<transfer-encoding> len=<content-length> body=<bytes
+    /// received or ABORTED>`.
+    pub fn header_log(&self) -> Vec<String> {
+        fs::read_to_string(format!("{}.headers", self.log.display()))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Log lines written since `since` lines.
+    pub fn log_lines(&self) -> Vec<String> {
+        fs::read_to_string(&self.log).map(|text| text.lines().map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// The SSH server's protocol debug log (algorithm lists, failures); empty for other servers.
+    pub fn debug_log(&self) -> String {
+        fs::read_to_string(format!("{}.paramiko", self.log.display())).unwrap_or_default()
+    }
+
+    /// A new bare repository `name.git` under the server root; returns its path.
+    pub fn bare(&self, name: &str) -> PathBuf {
+        let path = self.root.join(format!("{name}.git"));
+        run_git(&self.root, &["init", "--quiet", "--bare", "--initial-branch=main", path.to_str().unwrap()]);
+        path
+    }
+}
+
+fn find_program(names: &[&str]) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        for name in names {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+static INIT: OnceLock<Init> = OnceLock::new();
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Tests of this binary take turns: the launch counter and the shared servers' logs need it.
+pub fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn init() -> &'static Init {
+    INIT.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!("simplegit-nt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config").join("git")).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            "[user]\n\tname = Transport Tests\n\temail = transport-tests@example.com\n[init]\n\tdefaultBranch = main\n\
+             [gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
+        )
+        .unwrap();
+        // SAFETY: runs once inside `get_or_init`, before any test of this binary starts libgit2 or a thread that
+        // reads the environment (every test begins with `init()`).
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::set_var("GIT_TERMINAL_PROMPT", "0");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+            // The oracle Git and the servers' Git read only the private configuration.
+            std::env::set_var("GIT_CONFIG_GLOBAL", home.join(".gitconfig"));
+            // Nothing of the owner's SSH setup can be used by accident.
+            std::env::remove_var("SSH_AUTH_SOCK");
+            std::env::remove_var("SSH_ASKPASS");
+        }
+        // libgit2 reads its configuration from these places only (it would otherwise look in `%PROGRAMDATA%` and
+        // next to a Git it finds on the PATH).
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        // SAFETY: before libgit2 is used by any test thread.
+        unsafe {
+            use git2::{ConfigLevel, opts::set_search_path};
+            set_search_path(ConfigLevel::System, &empty).unwrap();
+            set_search_path(ConfigLevel::ProgramData, &empty).unwrap();
+            set_search_path(ConfigLevel::Global, &home).unwrap();
+            set_search_path(ConfigLevel::XDG, home.join(".config").join("git")).unwrap();
+        }
+
+        let git = std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| find_program(&["git.exe", "git"]))
+            .expect("a Git executable is needed as the test oracle");
+        let ssh_keygen =
+            find_program(&["ssh-keygen.exe", "ssh-keygen"]).expect("ssh-keygen is needed to make test keys");
+        let ssh = find_program(&["ssh.exe", "ssh"]);
+        let python = std::env::var("SGD_TEST_PYTHON")
+            .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
+
+        let keys = make_keys(&root, &ssh_keygen);
+        let (cert, key) = make_certificate(&root, "tls");
+        // A second certificate, which no server uses: the "wrong pin" of the TLS tests.
+        make_certificate(&root, "tls-other");
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport");
+        let http_script = scripts.join("http_backend_server.py");
+        let ssh_script = scripts.join("ssh_server.py");
+        let git_text = git.to_str().unwrap().to_string();
+        let authorized = [format!("{}.pub", keys.ed25519.display())];
+
+        let http = start(&python, &http_script, &root.join("http"), &["--git", &git_text]);
+        let http_auth = start(
+            &python,
+            &http_script,
+            &root.join("http-auth"),
+            &["--git", &git_text, "--user", USER, "--password", PASSWORD],
+        );
+        let https_auth = start(
+            &python,
+            &http_script,
+            &root.join("https-auth"),
+            &[
+                "--git",
+                &git_text,
+                "--user",
+                USER,
+                "--password",
+                PASSWORD,
+                "--tls-cert",
+                cert.to_str().unwrap(),
+                "--tls-key",
+                key.to_str().unwrap(),
+            ],
+        );
+        let ssh_server = |name: &str, host_key_type: &str| {
+            let host_key = root.join(format!("host-{host_key_type}"));
+            keygen(&ssh_keygen, host_key_type, &host_key);
+            let mut args = vec![
+                "--git".to_string(),
+                git_text.clone(),
+                "--host-key".to_string(),
+                host_key.to_str().unwrap().to_string(),
+                "--authorized".to_string(),
+            ];
+            args.extend(authorized.iter().cloned());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            start(&python, &ssh_script, &root.join(name), &args)
+        };
+        let ssh_ed25519 = ssh_server("ssh-ed25519", "ed25519");
+
+        let servers = Servers { http, http_auth, https_auth, ssh_ed25519, keys };
+        #[cfg(windows)]
+        let job = job::join();
+        // Counter control: the job counts a start of a process. Without this a broken counter would let every
+        // `launched == 0` assertion pass.
+        #[cfg(windows)]
+        {
+            let before = job::total_processes(job);
+            let status = Command::new(&git).arg("--version").stdout(Stdio::null()).status().expect("run git --version");
+            assert!(status.success());
+            let after = job::total_processes(job);
+            assert!(after > before, "the launch counter did not see a process start ({before} -> {after})");
+        }
+        // SAFETY: `atexit` registers a plain function that runs when the test binary ends.
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> i32;
+        }
+        extern "C" fn cleanup() {
+            if let Some(init) = INIT.get() {
+                for server in
+                    [&init.servers.http, &init.servers.http_auth, &init.servers.https_auth, &init.servers.ssh_ed25519]
+                {
+                    server.stop();
+                }
+                // Exactly this run's folder (named by its process ID), never a pattern.
+                remove_all(&init.root);
+            }
+        }
+        // SAFETY: see above.
+        assert_eq!(unsafe { atexit(cleanup) }, 0);
+        Init {
+            root,
+            git,
+            ssh_keygen,
+            ssh,
+            python,
+            servers,
+            #[cfg(windows)]
+            job,
+        }
+    })
+}
+
+fn keygen(ssh_keygen: &Path, kind: &str, path: &Path) {
+    let status = Command::new(ssh_keygen)
+        .args(["-q", "-t", kind, "-N", ""])
+        .arg("-f")
+        .arg(path)
+        .stdout(Stdio::null())
+        .status()
+        .expect("run ssh-keygen");
+    assert!(status.success(), "ssh-keygen {kind}");
+}
+
+fn make_keys(root: &Path, ssh_keygen: &Path) -> Keys {
+    let dir = root.join("keys");
+    fs::create_dir_all(&dir).unwrap();
+    let ed25519 = dir.join("user-ed25519");
+    keygen(ssh_keygen, "ed25519", &ed25519);
+    Keys { ed25519 }
+}
+
+/// A test CA and a server certificate for localhost signed by it (made with the OpenSSL command line of the harness).
+/// The tests pin the CA (`ca.der`), never the server certificate: webpki (rustls) refuses a certificate that is a CA
+/// as an end-entity certificate (`CaUsedAsEndEntity`), which is what `openssl req -x509` makes by default.
+fn make_certificate(root: &Path, folder: &str) -> (PathBuf, PathBuf) {
+    let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl is needed to make a test certificate");
+    let dir = root.join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&std::ffi::OsStr], what: &str| {
+        let status = Command::new(&openssl)
+            .args(args)
+            .current_dir(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run openssl");
+        assert!(status.success(), "openssl {what}");
+    };
+    let os = |text: &'static str| std::ffi::OsStr::new(text);
+    fs::write(
+        dir.join("server.ext"),
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+    run(
+        &[
+            os("req"),
+            os("-x509"),
+            os("-newkey"),
+            os("rsa:2048"),
+            os("-nodes"),
+            os("-days"),
+            os("2"),
+            os("-subj"),
+            os("/CN=sgd-test-ca"),
+            os("-addext"),
+            os("basicConstraints=critical,CA:TRUE"),
+            os("-keyout"),
+            os("ca.key"),
+            os("-out"),
+            os("ca.pem"),
+        ],
+        "req (CA)",
+    );
+    run(&[os("x509"), os("-outform"), os("der"), os("-in"), os("ca.pem"), os("-out"), os("ca.der")], "x509 (CA der)");
+    run(
+        &[
+            os("req"),
+            os("-newkey"),
+            os("rsa:2048"),
+            os("-nodes"),
+            os("-subj"),
+            os("/CN=localhost"),
+            os("-keyout"),
+            os("key.pem"),
+            os("-out"),
+            os("server.csr"),
+        ],
+        "req (server)",
+    );
+    run(
+        &[
+            os("x509"),
+            os("-req"),
+            os("-in"),
+            os("server.csr"),
+            os("-CA"),
+            os("ca.pem"),
+            os("-CAkey"),
+            os("ca.key"),
+            os("-CAcreateserial"),
+            os("-days"),
+            os("2"),
+            os("-extfile"),
+            os("server.ext"),
+            os("-out"),
+            os("cert.pem"),
+        ],
+        "x509 (server)",
+    );
+    (dir.join("cert.pem"), dir.join("key.pem"))
+}
+
+fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
+    fs::create_dir_all(root).unwrap();
+    let log = root.join("requests.log");
+    let mut command = Command::new(python);
+    command.arg(script).args(extra).arg("--root").arg(root).arg("--log").arg(&log);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().unwrap_or_else(|e| panic!("start {}: {e}", script.display()));
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port: u16 = line.strip_prefix("READY ").and_then(|rest| rest.trim().parse().ok()).unwrap_or_else(|| {
+        panic!("{} did not start: {line:?} (needs Python 3 and, for SSH, paramiko)", script.display())
+    });
+    Server { port, root: root.to_path_buf(), log, child: Mutex::new(child) }
+}
+
+// ---- oracle Git ---------------------------------------------------------------------------------------------------
+
+/// Runs the harness's Git (the oracle) and returns its output; panics on failure.
+pub fn run_git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new(&init().git).current_dir(dir).args(args).output().expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed ({}) in {}: stderr {:?} stdout {:?}",
+        output.status,
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Like `run_git` but returns the exit status and the combined output.
+pub fn try_git(dir: &Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new(&init().git).current_dir(dir).args(args).output().expect("run git");
+    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    (output.status.success(), text.trim().to_string())
+}
+
+/// A scratch folder of one test, removed afterwards.
+pub struct Scratch {
+    pub dir: PathBuf,
+}
+
+impl Scratch {
+    pub fn new(name: &str) -> Scratch {
+        let dir = init().root.join("work").join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Scratch { dir }
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// A working repository with one commit on `main` (file `a.txt`).
+    pub fn work(&self, name: &str) -> PathBuf {
+        let dir = self.path(name);
+        fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "--quiet", "--initial-branch=main"]);
+        commit(&dir, "a.txt", "a\n", "one");
+        dir
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        remove_all(&self.dir);
+    }
+}
+
+/// Removes a folder, clearing the read-only flags Git sets on object files on Windows.
+pub fn remove_all(path: &Path) {
+    for _ in 0..5 {
+        if fs::remove_dir_all(path).is_ok() || !path.exists() {
+            return;
+        }
+        clear_read_only(path);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn clear_read_only(path: &Path) {
+    let Ok(entries) = fs::read_dir(path) else { return };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            clear_read_only(&entry.path());
+        } else if let Ok(metadata) = entry.metadata() {
+            let mut permissions = metadata.permissions();
+            if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(entry.path(), permissions);
+            }
+        }
+    }
+}
+
+/// Writes `file`, commits it and returns the new commit ID.
+pub fn commit(dir: &Path, file: &str, content: &str, message: &str) -> String {
+    fs::write(dir.join(file), content).unwrap();
+    run_git(dir, &["add", "--", file]);
+    run_git(dir, &["commit", "--quiet", "-m", message]);
+    run_git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A commit holding `files` files of pseudo-random bytes, so a transfer takes several progress reports. The bytes depend
+/// on the prefix and the message (a hash of both), so two calls with different arguments never produce the same blobs.
+pub fn commit_bulk(dir: &Path, prefix: &str, files: usize, bytes: usize, message: &str) -> String {
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    for byte in prefix.bytes().chain([0]).chain(message.bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ hash ^ ((files as u64) << 17);
+    for index in 0..files {
+        let mut data = Vec::with_capacity(bytes);
+        for _ in 0..bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data.push((state >> 24) as u8);
+        }
+        fs::write(dir.join(format!("{prefix}-{index}.bin")), data).unwrap();
+    }
+    run_git(dir, &["add", "--", "."]);
+    run_git(dir, &["commit", "--quiet", "-m", message]);
+    run_git(dir, &["rev-parse", "HEAD"])
+}
+
+// ---- launch counter ------------------------------------------------------------------------------------------------
+
+/// Processes this test binary has started since `init` (None where the counter is not implemented).
+pub fn launches() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        Some(job::total_processes(init().job))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Runs `body` and returns how many processes were started meanwhile. Fails the test where the counter is missing.
+pub fn count_launches<T>(body: impl FnOnce() -> T) -> (T, u32) {
+    let before = launches().expect("the launch counter is implemented for Windows only so far");
+    let value = body();
+    let after = launches().unwrap();
+    (value, after - before)
+}
+
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> isize;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn GetCurrentProcess() -> isize;
+        fn QueryInformationJobObject(job: isize, class: i32, info: *mut c_void, length: u32, returned: *mut u32)
+        -> i32;
+    }
+
+    /// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Accounting {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_user_time: i64,
+        this_period_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+    }
+
+    pub fn join() -> isize {
+        // SAFETY: plain Win32 calls with valid arguments.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            assert!(job != 0, "CreateJobObjectW failed");
+            assert!(
+                AssignProcessToJobObject(job, GetCurrentProcess()) != 0,
+                "AssignProcessToJobObject failed (a parent job without nesting support?)"
+            );
+            job
+        }
+    }
+
+    pub fn total_processes(job: isize) -> u32 {
+        let mut info = Accounting::default();
+        let mut returned = 0u32;
+        // SAFETY: `info` is a valid JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) of the size passed.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                1,
+                (&mut info as *mut Accounting).cast(),
+                std::mem::size_of::<Accounting>() as u32,
+                &mut returned,
+            )
+        };
+        assert!(ok != 0, "QueryInformationJobObject failed");
+        info.total_processes
+    }
+}

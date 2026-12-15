@@ -11,6 +11,13 @@ git2.workspace = true
 log.workspace = true
 serde_json.workspace = true
 
+# Only the transport spike in tests/native_transport (an HTTP(S) subtransport for libgit2 over ureq and rustls with the
+# platform verifier). The same versions and features as sgd_app's update check (crates/sgd_app/Cargo.toml), so
+# Cargo.lock gains no package. ring, not aws-lc-rs: no cmake or NASM.
+[dev-dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
 # Slows a Git transport stream for the fetch and push tests (port of tests/SimpleGit.Core.Tests.Throttle).
 [[bin]]
 name = "simplegit-throttle"

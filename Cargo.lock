@@ -5435,7 +5435,9 @@ dependencies = [
  "anyhow",
  "git2",
  "log",
+ "rustls",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

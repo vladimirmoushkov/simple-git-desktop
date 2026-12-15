@@ -216,6 +216,7 @@ fn what_is_not_made_is_unsupported_and_never_empty() {
         sandbox.write(path, "huge.txt", &text(450_000).replace("line 5\n", "line five\n"));
         sandbox.write(path, "ok.txt", "b\n");
     });
+    world.native.set_read_options(ReadOptions { native_patch_byte_limit: 512 * 1024, ..ReadOptions::default() });
     let ok = request(&world, "ok.txt", DiffKind::Worktree);
     same(&world, "control", &ok);
     for name in ["big.txt", "huge.txt"] {
@@ -232,6 +233,9 @@ fn what_is_not_made_is_unsupported_and_never_empty() {
     let mut by_git = Vec::new();
     world.command.export_diff(&big, &mut by_git, None).expect("export by git");
     assert!(exported == by_git, "the export of a file over the display limit differs from `git diff`");
+    // The default limit is 4 MiB: the 660 KB file is answered for the display too, the 5 MB one is not.
+    world.native.set_read_options(ReadOptions::default());
+    same(&world, "a 660 KB text file under the default limit", &big);
     // Over the export limit: Unsupported, and nothing is written.
     let huge = request(&world, "huge.txt", DiffKind::Worktree);
     let mut written = Vec::new();

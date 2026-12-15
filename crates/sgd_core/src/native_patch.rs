@@ -87,10 +87,12 @@ pub(crate) fn with_retries<T>(mut route: impl FnMut() -> Route<T>) -> Route<T> {
     route()
 }
 
-/// Largest blob or working file (each side) whose patch is computed in-process by default (C#:
-/// `DefaultNativePatchByteLimit`; `ReadOptions::native_patch_byte_limit`). Above about 512 KiB a new `git diff`
-/// process is as fast as libgit2 plus the guards; the patches stay byte-identical up to at least 4 MiB.
-pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 512 * 1024;
+/// Largest text blob or working file (each side) whose patch is computed in-process by default. Measured cold (a new
+/// engine, open and read and parse, a lock-file-like text with three edited lines; a complete rewrite in brackets;
+/// medians of 10 reads on a busy machine): 1 MiB 71 ms, 2 MiB 118 ms, 4 MiB 183 ms (202 ms); a new `git diff` process
+/// took 700 to 900 ms for the same reads. Binary files of any size are answered too (only their first 8000 bytes are
+/// read), a larger text file goes to Git (`tools/nogit/README.md`, "Timing the comparison reads").
+pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
 
 /// Why the configuration changes what `git diff` prints in a way the in-process patch does not reproduce (None: it
@@ -1113,8 +1115,8 @@ pub(crate) struct Purpose {
     pub export: bool,
 }
 
-/// Largest file (each side) an export makes in-process. The patches stay byte-identical to at least 4 MiB; an export
-/// writes as it goes and is cancelled between chunks, so it has no first-rows budget to protect.
+/// Largest file (each side) an export makes in-process (the display limit is the same now). An export writes as it
+/// goes and is cancelled between chunks, so it has no first-rows budget to protect.
 pub const EXPORT_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 
 impl Purpose {

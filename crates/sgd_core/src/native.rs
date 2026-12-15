@@ -46,7 +46,7 @@ pub struct ReadOptions {
     /// Largest index (entry count) for which the workspace status may be read in-process (C#: 12,000). Above it
     /// Git's own status was faster on every measured repository.
     pub native_status_entry_limit: usize,
-    /// Largest side (bytes) of a patch made in-process (C#: `NativePatchByteLimit`, 512 KiB).
+    /// Largest side (bytes) of a patch made in-process (C#: `NativePatchByteLimit`, 512 KiB; 4 MiB measured in the Rust edition).
     pub native_patch_byte_limit: u64,
 }
 

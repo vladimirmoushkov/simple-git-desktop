@@ -68,6 +68,11 @@ impl Repo {
         Repo { root, git, _sandbox: sandbox }
     }
 
+    /// The largest side the display reads in-process, for the cases that need a small file to be "large".
+    fn display_limit(&self, bytes: u64) {
+        self.git.set_read_options(ReadOptions { native_patch_byte_limit: bytes, ..ReadOptions::default() });
+    }
+
     /// A repository setting (`git config`), for the cases that need one.
     fn config(&self, key: &str, value: &str) {
         self.run(&["config", key, value]);
@@ -587,8 +592,9 @@ fn staged_binary() {
 #[test]
 fn staged_over_the_limit_is_not_handled() {
     let repo = Repo::new("staged-large");
+    repo.display_limit(512 * 1024);
     let big = lines(40_000, "a line that makes the file long enough");
-    assert!(big.len() as u64 > NATIVE_PATCH_BYTE_LIMIT);
+    assert!(big.len() as u64 > 512 * 1024);
     repo.write("big.txt", big.as_bytes());
     repo.commit_all();
     repo.write("big.txt", format!("{big}one more line\n").as_bytes());
@@ -651,6 +657,7 @@ fn untracked_text_empty_and_names() {
 #[test]
 fn untracked_binary_unborn_and_limit() {
     let repo = Repo::new("untracked-more");
+    repo.display_limit(512 * 1024);
     repo.write("data.bin", &[1, 2, 0, 3, 4]);
     repo.write("text.txt", b"one\n");
     let big = lines(40_000, "a line that makes the file long enough");
@@ -682,6 +689,7 @@ fn untracked_unix_only_cases() {
 #[test]
 fn existing_unstaged_path() {
     let repo = Repo::new("unstaged");
+    repo.display_limit(512 * 1024);
     repo.keep_line_endings();
     repo.write("m.txt", source_lines().as_bytes());
     repo.write("gone.txt", b"one\n");

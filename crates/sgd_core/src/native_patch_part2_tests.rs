@@ -216,3 +216,31 @@ fn git_lfs_pointers_are_compared_and_the_working_file_is_declined() {
     let declined = try_small_working_patch(&repo.git, &repo.location(), &repo.request(DiffKind::Worktree, "art.psd"), &Purpose::display(&repo.git));
     assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("filter")), "{declined:?}");
 }
+
+// @@section P6
+/// The default limit is 4 MiB per side: a lock file of 2 MiB is answered in-process, one over the limit is not (and says
+/// so).
+#[test]
+fn a_text_file_under_four_mib_is_answered_by_default() {
+    let repo = Repo::new("default-limit");
+    repo.keep_line_endings();
+    let lock = |size: usize, bump: &str| -> String {
+        let mut text = String::new();
+        let mut n = 0;
+        while text.len() < size {
+            n += 1;
+            let version = if n % 4001 == 0 { bump } else { "1.0.0" };
+            text.push_str(&format!("    \"pkg-{n}\": {{\n      \"version\": \"{version}\"\n    }},\n"));
+        }
+        text
+    };
+    repo.write("lock.json", lock(2 * 1024 * 1024, "1.0.0").as_bytes());
+    repo.write("huge.json", lock(4 * 1024 * 1024 + 4096, "1.0.0").as_bytes());
+    repo.commit_all();
+    repo.write("lock.json", lock(2 * 1024 * 1024, "9.9.9").as_bytes());
+    repo.write("huge.json", lock(4 * 1024 * 1024 + 4096, "9.9.9").as_bytes());
+    unstaged(&repo, "2 MiB lock file", &repo.request(DiffKind::Worktree, "lock.json"), Expect::Match);
+    unstaged(&repo, "over 4 MiB", &repo.request(DiffKind::Worktree, "huge.json"), Expect::NotHandled(true));
+    let declined = try_small_working_patch(&repo.git, &repo.location(), &repo.request(DiffKind::Worktree, "huge.json"), &Purpose::display(&repo.git));
+    assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("larger than")), "{declined:?}");
+}

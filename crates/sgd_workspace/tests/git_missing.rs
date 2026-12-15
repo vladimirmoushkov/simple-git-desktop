@@ -126,17 +126,22 @@ fn common_same(left: &Path, right: &Path) -> bool {
 }
 
 #[gpui::test]
-fn what_the_engine_cannot_read_yet_is_an_error_naming_it_never_a_clean_checkout(cx: &mut TestAppContext) {
+fn a_refused_status_still_opens_the_checkout_and_says_why(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("git_missing_unsupported");
     let checkout = sandbox.repository("unsupported", &[("a.txt", "one\n")]);
-    // A Git LFS attribute: Git runs the clean filter when it compares the file, which the built-in status cannot do.
-    sandbox.write(&checkout, ".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
-    common::run(&checkout, &["add", ".gitattributes"]);
+    // A split index: Git's own code reads it, so the built-in status refuses the whole read (D1 of the G2 review: the
+    // checkout opens anyway, History and the branches work, and Changes says why it has no list).
+    common::run(&checkout, &["config", "core.splitindex", "true"]);
     let (harness, git) = start(cx, Some(&checkout));
-    let error = error_text(&harness, cx).expect("an error is shown");
-    assert!(error.contains("Simple Git Desktop can't read the status yet: "), "{error}");
-    assert!(!error.contains("Git was not found") && !error.to_lowercase().contains("install git"), "{error}");
-    assert!(!harness.controller.read_with(cx, |c, _| c.has_session()), "no session is a clean checkout");
+    let session = harness.controller.read_with(cx, |c, _| c.session().cloned()).expect("the checkout opens");
+    assert_eq!(error_text(&harness, cx), None, "no error: the reason is shown in Changes");
+    let reason = session.status.refused.clone().expect("the refusal is kept for Changes");
+    assert!(reason.contains("Simple Git Desktop can't read the status yet: "), "{reason}");
+    assert!(!reason.contains("Git was not found") && !reason.to_lowercase().contains("install git"), "{reason}");
+    assert_eq!(session.status.branch.as_deref(), Some("main"));
+    assert!(session.status.head.is_some(), "History starts from HEAD");
+    assert!(session.status.changes.is_empty());
+    assert!(harness.unstaged_paths(cx).is_empty());
     // The decline is a reason, not a process: nothing asked for a Git program.
     assert_nothing_asked_for_git(&git);
 }

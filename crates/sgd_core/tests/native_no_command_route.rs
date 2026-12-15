@@ -246,9 +246,11 @@ fn sync_tips_and_ranges_the_engine_cannot_read_are_unsupported_with_their_reason
 fn the_startup_read_shares_the_apps_engine() {
     let f = fixture("native_startup_shared");
     let result = sgd_core::start_read(f.path.clone(), f.git.clone()).wait().expect("not taken yet").expect("read");
+    // Nothing the startup read did asked for a program (the remote list is native now).
+    assert!(f.git.cli_attempts().is_empty(), "{:?}", f.git.cli_attempts());
     // A refused read on the startup read's Git is recorded on the app's own instance: one engine, not two.
-    let _ = result.git.get_remote_page_for(&result.location, "origin");
-    assert_eq!(f.git.cli_attempts(), ["remote"]);
+    let _ = result.git.read_speed_up(&result.location, &Cancel::new());
+    assert_eq!(f.git.cli_attempts().len(), 1, "{:?}", f.git.cli_attempts());
 }
 
 #[test]

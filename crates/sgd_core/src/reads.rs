@@ -145,6 +145,18 @@ impl Git {
         Ok(status)
     }
 
+    /// `status`, but a status the built-in engine refuses (`Unsupported`) still opens the checkout: HEAD, the branch,
+    /// the upstream and the operation are read without the working folder, and `refused` carries the reason for
+    /// Changes to show. Any other failure is returned as it is.
+    pub fn status_or_refusal(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {
+        match self.status(location) {
+            Err(error) if self.is_native() && unsupported(&error).is_some() => {
+                native::read_status_basics(self, location, format!("{error:#}")).map_err(|_| error)
+            }
+            other => other,
+        }
+    }
+
     /// The status of the built-in engine: in-process, or `Unsupported` with the reason it declined. There is no
     /// command route to fall back to, and no answer is guessed.
     fn status_native(&self, location: &RepositoryLocation) -> Result<RepositoryStatus> {

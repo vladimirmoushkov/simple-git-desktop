@@ -219,6 +219,8 @@ pub struct WorkspaceController {
     check_task: Option<Task<()>>,
     baseline: Option<Baseline>,
     refreshes_skipped: u32,
+    /// The notice about files the status left out is on the status row (and goes when they are read again).
+    unread_notice: bool,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -333,6 +335,7 @@ impl WorkspaceController {
             check_task: None,
             baseline: None,
             refreshes_skipped: 0,
+            unread_notice: false,
             _subscriptions: subscriptions,
         }
     }
@@ -459,7 +462,7 @@ impl WorkspaceController {
                 let location = git.open(&full)?;
                 // The watcher starts while the status is read.
                 watch.watch(&location);
-                let status = git.status(&location)?;
+                let status = git.status_or_refusal(&location)?;
                 anyhow::Ok((git, location, status))
             };
             // The first open reuses the read `main` started for the same checkout (StartupRead).
@@ -527,6 +530,16 @@ impl WorkspaceController {
         cx.notify();
     }
 
+    /// The files the status could not read exactly are named on the status row; the notice goes when there are none.
+    fn show_unread_notice(&mut self, status: &RepositoryStatus, cx: &mut Context<Self>) {
+        let text = unread_notice(status);
+        if text.is_none() && !self.unread_notice {
+            return;
+        }
+        self.unread_notice = text.is_some();
+        self.operations.update(cx, |tracker, cx| tracker.show_notice(text.map(Into::into), Vec::new(), cx));
+    }
+
     fn set_opening(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.is_opening != value {
             self.is_opening = value;
@@ -579,6 +592,7 @@ impl WorkspaceController {
             changes.set_visible(changes_view);
             changes.load(Some(session.clone()), unstaged, staged, changes_view, true, cx);
         });
+        self.show_unread_notice(&session.status, cx);
         // Started on the worker already; a newer open may have watched another checkout meanwhile.
         self.watch.watch(&session.location);
         self.baseline = None;
@@ -631,7 +645,7 @@ impl WorkspaceController {
             // What the read starts from: an unchanged signal and stamps later mean this status is still Git's answer.
             let sequence = watch.sequence();
             let before = watch.is_watching(&location).then(|| Baseline::read(&git, &location, sequence));
-            let status = git.status(&location)?;
+            let status = git.status_or_refusal(&location)?;
             // Kept only when nothing moved during the read: a stamp that changed meanwhile leaves the next activation
             // to read again.
             let baseline = before.filter(|before| *before == Baseline::read(&git, &location, sequence));
@@ -715,6 +729,7 @@ impl WorkspaceController {
         self.merge_inside(&next, &mut unstaged, &mut staged, cx);
         self.changes
             .update(cx, |changes, cx| changes.load(Some(next.clone()), unstaged, staged, changes_view, false, cx));
+        self.show_unread_notice(&next.status, cx);
         // F5 reads every submodule again; an automatic refresh reads only those that may have changed.
         self.submodule_scan.update(cx, |scanner, cx| scanner.scan(&next, !background, Some(scan), cx));
         self.history.update(cx, |history, cx| {
@@ -888,7 +903,10 @@ impl WorkspaceController {
             let changes = self.changes.read(cx);
             changes.unstaged().len() + changes.staged().len()
         };
-        let head = self.session.as_ref().is_some_and(|session| session.status.head.is_some());
+        // A status that was refused, or that left files out, does not say the checkout is clean.
+        let head = self.session.as_ref().is_some_and(|session| {
+            session.status.head.is_some() && session.status.refused.is_none() && session.status.unread.is_empty()
+        });
         if clean && self.view == WorkspaceView::Changes && head && count == 0 {
             self.set_view(WorkspaceView::History, cx);
         }
@@ -1025,4 +1043,18 @@ mod open_retry_tests {
         let cancelled = retry_when_busy(Err(busy()), Duration::ZERO, || true, never);
         assert!(sgd_core::busy(&cancelled.unwrap_err()).is_some());
     }
+}
+
+/// What the status row says about files the status left out (D5, D2): the first one with its reason, and how many more.
+pub fn unread_notice(status: &RepositoryStatus) -> Option<String> {
+    let first = status.unread.first()?;
+    let more = match status.unread.len() - 1 {
+        0 => String::new(),
+        1 => " and 1 more file".to_string(),
+        n => format!(" and {n} more files"),
+    };
+    Some(format!(
+        "Changes to {}{more} are not listed: {}. Git shows them (git status).",
+        first.path, first.reason
+    ))
 }

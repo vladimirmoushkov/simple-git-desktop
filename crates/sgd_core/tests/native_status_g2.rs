@@ -223,3 +223,20 @@ fn d2_an_attribute_rule_concerns_the_files_it_matches() {
     assert_same(&path, "an attribute naming a filter that is not configured");
 }
 
+/// D1 (core part): a status the engine refuses still gives HEAD, the branch and the operation, with the reason.
+#[test]
+fn d1_a_refused_status_still_gives_head_and_the_branch() {
+    let sandbox = Sandbox::new("g2_d1");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    run(&path, &["config", "core.splitindex", "true"]);
+    sandbox.write(&path, "a.txt", "two\n");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    assert!(built_in.status(&location).is_err(), "the status itself is refused");
+    let got = built_in.status_or_refusal(&location).expect("the basics");
+    assert_eq!(got.branch.as_deref(), Some("main"));
+    assert_eq!(got.head.as_deref(), Some(run(&path, &["rev-parse", "HEAD"]).trim()));
+    assert!(got.changes.is_empty() && got.unread.is_empty());
+    assert!(got.refused.as_deref().is_some_and(|reason| reason.contains("split")), "{got:?}");
+    assert!(built_in.cli_attempts().is_empty());
+}

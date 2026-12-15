@@ -633,52 +633,7 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
             }
         }
     }
-    // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
-    let (tip, branch, head_name) = match repo.head() {
-        Ok(head) => {
-            let tip = head.peel_to_commit().or_decline("HEAD does not point to a commit")?.id();
-            let detached = repo.head_detached().or_decline("HEAD cannot be read")?;
-            let branch = if detached { None } else { head.shorthand().ok().map(str::to_string) };
-            (Some(tip), branch, head.name().ok().map(str::to_string))
-        }
-        Err(error) if unborn_ok && error.code() == git2::ErrorCode::UnbornBranch => {
-            let reference = repo.find_reference("HEAD").or_decline("HEAD cannot be read")?;
-            let target = reference
-                .symbolic_target()
-                .or_decline("HEAD cannot be read")?
-                .or_decline("HEAD cannot be read")?
-                .to_string();
-            let branch = target.strip_prefix("refs/heads/").map(str::to_string);
-            (None, branch, Some(target))
-        }
-        Err(_) => return Err(Decline::new("HEAD does not point to a commit (an unborn branch)")),
-    };
-    let mut upstream_name = None;
-    let (mut ahead, mut behind) = (0u32, 0u32);
-    if let (Some(branch_name), Some(head_name)) = (&branch, &head_name)
-        && config_has(&config, &format!("branch.{branch_name}.merge"))
-    {
-        // `# branch.upstream` names the tracking branch even when it is gone (and then there is no `# branch.ab`).
-        let full = repo.branch_upstream_name(head_name).or_decline("the upstream branch name cannot be read")?;
-        let full = full.as_str().or_decline("the upstream branch name is not text")?;
-        match repo.find_reference(full) {
-            Ok(tracking) => {
-                let upstream_tip =
-                    tracking.peel_to_commit().or_decline("the upstream branch does not point to a commit")?.id();
-                if let Some(tip) = tip {
-                    // The same count as `rev-list --left-right --count`: commits on either side of the merge base.
-                    let (left, right) = repo
-                        .graph_ahead_behind(tip, upstream_tip)
-                        .or_decline("the branch and its upstream could not be compared")?;
-                    ahead = u32::try_from(left).or_decline("the branch is too far ahead")?;
-                    behind = u32::try_from(right).or_decline("the branch is too far behind")?;
-                }
-                upstream_name = Some(short_reference(full));
-            }
-            Err(error) if error.code() == git2::ErrorCode::NotFound => upstream_name = Some(short_reference(full)),
-            Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
-        }
-    }
+    let BranchState { tip, branch, upstream: upstream_name, ahead, behind } = branch_state(repo, &config, unborn_ok)?;
     let mut changes = collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions, &rules)?;
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
@@ -705,6 +660,91 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
         submodule_content: true,
         unread: unread_sorted(std::mem::take(&mut exceptions.unread)),
         refused: None,
+    })
+}
+
+/// Where HEAD stands: its commit, its branch, the branch it tracks and how far the two are apart.
+struct BranchState {
+    tip: Option<Oid>,
+    branch: Option<String>,
+    upstream: Option<String>,
+    ahead: u32,
+    behind: u32,
+}
+
+fn branch_state(repo: &Repository, config: &git2::Config, unborn_ok: bool) -> Result<BranchState, Decline> {
+    // HEAD must exist (an unborn branch is Git's, except for the built-in engine), and a detached HEAD has no branch.
+    let (tip, branch, head_name) = match repo.head() {
+        Ok(head) => {
+            let tip = head.peel_to_commit().or_decline("HEAD does not point to a commit")?.id();
+            let detached = repo.head_detached().or_decline("HEAD cannot be read")?;
+            let branch = if detached { None } else { head.shorthand().ok().map(str::to_string) };
+            (Some(tip), branch, head.name().ok().map(str::to_string))
+        }
+        Err(error) if unborn_ok && error.code() == git2::ErrorCode::UnbornBranch => {
+            let reference = repo.find_reference("HEAD").or_decline("HEAD cannot be read")?;
+            let target = reference
+                .symbolic_target()
+                .or_decline("HEAD cannot be read")?
+                .or_decline("HEAD cannot be read")?
+                .to_string();
+            let branch = target.strip_prefix("refs/heads/").map(str::to_string);
+            (None, branch, Some(target))
+        }
+        Err(_) => return Err(Decline::new("HEAD does not point to a commit (an unborn branch)")),
+    };
+    let mut upstream_name = None;
+    let (mut ahead, mut behind) = (0u32, 0u32);
+    if let (Some(branch_name), Some(head_name)) = (&branch, &head_name)
+        && config_has(config, &format!("branch.{branch_name}.merge"))
+    {
+        // `# branch.upstream` names the tracking branch even when it is gone (and then there is no `# branch.ab`).
+        let full = repo.branch_upstream_name(head_name).or_decline("the upstream branch name cannot be read")?;
+        let full = full.as_str().or_decline("the upstream branch name is not text")?;
+        match repo.find_reference(full) {
+            Ok(tracking) => {
+                let upstream_tip =
+                    tracking.peel_to_commit().or_decline("the upstream branch does not point to a commit")?.id();
+                if let Some(tip) = tip {
+                    // The same count as `rev-list --left-right --count`: commits on either side of the merge base.
+                    let (left, right) = repo
+                        .graph_ahead_behind(tip, upstream_tip)
+                        .or_decline("the branch and its upstream could not be compared")?;
+                    ahead = u32::try_from(left).or_decline("the branch is too far ahead")?;
+                    behind = u32::try_from(right).or_decline("the branch is too far behind")?;
+                }
+                upstream_name = Some(short_reference(full));
+            }
+            Err(error) if error.code() == git2::ErrorCode::NotFound => upstream_name = Some(short_reference(full)),
+            Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
+        }
+    }
+    Ok(BranchState { tip, branch, upstream: upstream_name, ahead, behind })
+}
+
+/// What a refused status still gives: HEAD, the branch, the upstream and the operation, which need neither the index
+/// nor the working folder. The checkout opens with these, History and the branches work, and Changes shows `refusal`.
+pub(crate) fn read_status_basics(
+    git: &Git,
+    location: &RepositoryLocation,
+    refusal: String,
+) -> Result<RepositoryStatus, Decline> {
+    let directory = location.worktree_path.as_ref().or_decline("the repository has no working folder")?;
+    let lease = git.engine().open(git, directory, location).or_decline("the repository cannot be opened")?;
+    let repo = lease.repository();
+    let config = repo.config().or_decline("the configuration cannot be read")?;
+    let BranchState { tip, branch, upstream, ahead, behind } = branch_state(repo, &config, true)?;
+    Ok(RepositoryStatus {
+        head: tip.map(|tip| tip.to_string()),
+        branch,
+        upstream,
+        ahead,
+        behind,
+        changes: Vec::new(),
+        operation: operation(&location.git_directory),
+        submodule_content: true,
+        unread: Vec::new(),
+        refused: Some(refusal),
     })
 }
 

@@ -1040,25 +1040,6 @@ fn staged_case_only_rename() {
 }
 
 #[test]
-fn staged_binary_and_driver_attributes_are_declined() {
-    let repo = Repo::new("staged-attributes");
-    repo.write(".gitattributes", b"*.dat -diff\n*.bin binary\n*.cfg diff=custom\n");
-    repo.config("diff.custom.xfuncname", "^\\[.*\\]$");
-    for name in ["x.dat", "y.bin", "z.cfg", "plain.txt"] {
-        repo.write(name, b"[a]\none\ntwo\n");
-    }
-    repo.commit_all();
-    for name in ["x.dat", "y.bin", "z.cfg", "plain.txt"] {
-        repo.write(name, b"[a]\none\nTWO\n");
-    }
-    repo.run(&["add", "-A"]);
-    staged(&repo, "`-diff` attribute", &repo.request(DiffKind::Index, "x.dat"), Expect::NotHandled(true));
-    staged(&repo, "`binary` attribute", &repo.request(DiffKind::Index, "y.bin"), Expect::NotHandled(true));
-    staged(&repo, "`diff=<driver>` attribute", &repo.request(DiffKind::Index, "z.cfg"), Expect::NotHandled(true));
-    staged(&repo, "a file no rule applies to", &repo.request(DiffKind::Index, "plain.txt"), Expect::Match);
-}
-
-#[test]
 fn staged_gitlink_modified_and_deleted_are_declined() {
     let repo = Repo::new("staged-gitlink-more");
     repo.write("a.txt", b"a\n");

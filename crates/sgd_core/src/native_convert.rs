@@ -77,11 +77,16 @@ pub(super) fn action_for(repo: &Repository, config: &git2::Config, path: &str) -
         let bytes = repo.get_attr_bytes(std::path::Path::new(path), name, flags).ok()?;
         Some(AttrValue::from_bytes(bytes))
     };
-    // The historical `crlf` attribute and the others that change the content are outside the "simple" attributes.
-    for name in ["crlf", "ident", "filter", "working-tree-encoding"] {
-        if !matches!(value(name)?, AttrValue::Unspecified) {
+    // `ident` and `filter` (and `working-tree-encoding`) change the content when they are set to something; unset
+    // (`-ident`, which libgit2's `binary` macro sets) is the same as absent.
+    for name in ["ident", "filter", "working-tree-encoding"] {
+        if !matches!(value(name)?, AttrValue::Unspecified | AttrValue::False) {
             return None;
         }
+    }
+    // The historical `crlf` attribute counts only where `text` says nothing (convert.c `convert_attrs`).
+    if matches!(value("text")?, AttrValue::Unspecified) && !matches!(value("crlf")?, AttrValue::Unspecified) {
+        return None;
     }
     let mut action = match value("text")? {
         AttrValue::True => Some(Action::Text),

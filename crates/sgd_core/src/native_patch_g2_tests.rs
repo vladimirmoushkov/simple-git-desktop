@@ -110,6 +110,126 @@ fn a_declined_rename_names_the_real_reason() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// D1: attributes decided per path and per attribute
+
+/// `export-ignore`, `linguist-*`, `merge` and `whitespace` cannot change a diff: files they apply to are read like any
+/// other.
+#[test]
+fn attributes_that_cannot_change_a_diff_are_ignored() {
+    let repo = Repo::new("attributes-ignored");
+    repo.keep_line_endings();
+    repo.write(
+        ".gitattributes",
+        b"/tests export-ignore\nvendor/** linguist-vendored\n*.md merge=union whitespace=fix\n*.txt linguist-language=Text\n",
+    );
+    for path in ["tests/a.txt", "vendor/x/b.txt", "notes.md", "plain.txt"] {
+        through_every_route(&repo, path, path, BEFORE, AFTER, Expect::Match);
+    }
+    repo.write("tests/new.txt", b"x\ny\n");
+    untracked(&repo, "export-ignore folder", &repo.request(DiffKind::Untracked, "tests/new.txt"), Expect::Match);
+    repo.write("vendor/new.txt", b"x\ny\n");
+    untracked(&repo, "linguist-vendored", &repo.request(DiffKind::Untracked, "vendor/new.txt"), Expect::Match);
+}
+
+/// `-diff` and the `binary` macro make a binary diff.
+#[test]
+fn minus_diff_and_binary_make_a_binary_diff() {
+    let repo = Repo::new("attributes-binary");
+    repo.keep_line_endings();
+    repo.write(".gitattributes", b"package-lock.json -diff\n*.png binary\n");
+    for path in ["package-lock.json", "logo.png", "plain.txt"] {
+        through_every_route(&repo, path, path, BEFORE, AFTER, Expect::Match);
+    }
+    repo.write("other.png", b"not a picture\n");
+    untracked(&repo, "binary macro", &repo.request(DiffKind::Untracked, "other.png"), Expect::Match);
+}
+
+/// A diff driver only chooses the text after `@@` (`--no-textconv --no-ext-diff`): the preview shows the default
+/// one, and an export, which must be Git's bytes, is left to Git.
+#[test]
+fn a_diff_driver_changes_only_the_function_text_and_an_export_is_declined() {
+    let repo = Repo::new("attributes-driver");
+    repo.keep_line_endings();
+    repo.write(".gitattributes", b"*.cs text diff=csharp\n*.cfg diff=custom\n");
+    repo.config("diff.custom.xfuncname", "^\\[.*\\]$");
+    let before = "[a]\nx\ny\nz\nw\nv\nu\nt\ns\nr\nq\n".as_bytes();
+    let after = "[a]\nx\ny\nz\nw\nv\nu\nt\ns\nr\nQ\n".as_bytes();
+    through_every_route(&repo, "csharp driver", "Program.cs", before, after, Expect::FunctionText);
+    through_every_route(&repo, "configured driver", "app.cfg", before, after, Expect::FunctionText);
+    repo.write("app.cfg", [after, b"more\n"].concat().as_slice());
+    repo.run(&["add", "app.cfg"]);
+    let request = repo.request(DiffKind::Index, "app.cfg");
+    let export = try_export_patch(&repo.git, &repo.location(), &request);
+    assert!(
+        matches!(&export, Err(Stop::Unsupported(reason)) if reason.contains("diff driver")),
+        "an export must be Git's bytes: the function text comes from a driver, so it is declined: {export:?}"
+    );
+}
+
+/// `diff` set shows binary-looking content as text, which libgit2 does not: declined for content with a NUL, answered
+/// otherwise. `diff.<driver>.binary` does the same per driver.
+#[test]
+fn diff_set_and_driver_binary_settings() {
+    let repo = Repo::new("attributes-diff-set");
+    repo.keep_line_endings();
+    repo.write(".gitattributes", b"*.dat diff\n*.cfg diff=custom\n*.bin diff=never\n");
+    repo.config("diff.custom.binary", "true");
+    repo.config("diff.never.binary", "false");
+    through_every_route(&repo, "diff set, text content", "a.dat", BEFORE, AFTER, Expect::Match);
+    through_every_route(&repo, "driver with binary=true", "b.cfg", BEFORE, AFTER, Expect::Match);
+    through_every_route(&repo, "driver with binary=false, text content", "c.bin", BEFORE, AFTER, Expect::Match);
+    repo.write("zero.dat", b"one\0two\n");
+    repo.commit_all();
+    repo.write("zero.dat", b"one\0TWO\n");
+    unstaged(&repo, "diff set, content with a NUL", &repo.request(DiffKind::Worktree, "zero.dat"), Expect::NotHandled(true));
+    repo.write("zero.bin", b"one\0two\n");
+    repo.commit_all();
+    repo.write("zero.bin", b"one\0TWO\n");
+    unstaged(&repo, "binary=false, content with a NUL", &repo.request(DiffKind::Worktree, "zero.bin"), Expect::NotHandled(true));
+}
+
+/// Nested `.gitattributes` and `info/attributes` apply to their own paths only.
+#[test]
+fn nested_and_info_attributes_apply_to_their_own_paths() {
+    let repo = Repo::new("attributes-nested");
+    repo.keep_line_endings();
+    repo.write("sub/.gitattributes", b"*.log -diff\n");
+    repo.write(".git/info/attributes", b"*.tmp -diff\n");
+    for path in ["sub/x.log", "x.log", "y.tmp", "sub/deeper/y.tmp"] {
+        through_every_route(&repo, path, path, BEFORE, AFTER, Expect::Match);
+    }
+}
+
+/// `core.attributesFile`: a rule that cannot change the diff is read past, one that makes it binary is followed, one that
+/// changes the conversion of a working file is declined (and only there).
+#[test]
+fn core_attributes_file() {
+    let repo = Repo::new("attributes-core-file");
+    repo.keep_line_endings();
+    let outside = repo.root.parent().expect("a parent").join("global-attributes");
+    std::fs::write(&outside, b"*.dat -diff\n*.txt linguist-language=Text\n*.crlf text eol=crlf\n").expect("write");
+    repo.config("core.attributesfile", &outside.to_string_lossy().replace('\\', "/"));
+    through_every_route(&repo, "an unrelated rule", "a.txt", BEFORE, AFTER, Expect::Match);
+    through_every_route(&repo, "a -diff rule", "b.dat", BEFORE, AFTER, Expect::Match);
+    repo.write("c.crlf", BEFORE);
+    repo.commit_all();
+    repo.write("c.crlf", AFTER);
+    unstaged(&repo, "a text eol rule, unstaged", &repo.request(DiffKind::Worktree, "c.crlf"), Expect::NotHandled(true));
+    repo.run(&["add", "c.crlf"]);
+    staged(&repo, "a text eol rule, staged", &repo.request(DiffKind::Index, "c.crlf"), Expect::Match);
+}
+
+/// The selected Git's own system file (Git for Windows' sets `diff=astextplain` for office documents) names a driver that
+/// has no function patterns and is not binary: it changes nothing.
+#[test]
+fn the_system_attributes_file_is_read_past() {
+    let repo = Repo::new("attributes-system");
+    repo.keep_line_endings();
+    through_every_route(&repo, "a .doc file", "report.doc", BEFORE, AFTER, Expect::Match);
+    through_every_route(&repo, "a .pdf file", "paper.pdf", BEFORE, AFTER, Expect::Match);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // D5: only a real "no such entry" is absent
 
 /// The answer of a commit read of `request`.

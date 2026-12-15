@@ -93,89 +93,10 @@ pub(crate) fn with_retries(mut route: impl FnMut() -> Route<String>) -> Route<St
 pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 512 * 1024;
 const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
 
-/// C#: `HasSimpleAttributes(index, repo, checkout, file, systemFiles)`: the attribute files that can apply to the
-/// file contain only text and eol attributes (working files, or their index versions where a file is missing).
-fn has_simple_attributes(
-    index: &IndexFile,
-    repo: &Repository,
-    location: &RepositoryLocation,
-    file: &Path,
-    system_files: &[PathBuf],
-) -> bool {
-    attributes_allow(index, repo, location, file, system_files)
-}
-
-fn attribute_text_allowed(text: &str, name: &str) -> bool {
-    has_simple_attribute_text(text, Some(name))
-}
-
-fn attribute_file_allowed(path: &Path, name: &str) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else { return true };
-    if !metadata.is_file() {
-        return true;
-    }
-    if metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
-        return false;
-    }
-    read_limited(path, SMALL_WORKING_FILE_LIMIT)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .is_some_and(|text| attribute_text_allowed(&text, name))
-}
-
-fn attributes_allow(
-    index: &IndexFile,
-    repo: &Repository,
-    location: &RepositoryLocation,
-    file: &Path,
-    system_files: &[PathBuf],
-) -> bool {
-    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return false };
-    for attributes in shared_attribute_files(location, system_files) {
-        if !attribute_file_allowed(&attributes, &name) {
-            return false;
-        }
-    }
-    let Some(root) = location.worktree_path.as_ref().map(full_path) else { return false };
-    let mut directory = file.parent().map(Path::to_path_buf);
-    while let Some(current) = directory {
-        // A folder that is gone (a deleted file's) has no attribute file of its own: the index may still name one.
-        if current.exists() && (!current.is_dir() || is_reparse_point(&current)) {
-            return false;
-        }
-        let path = current.join(".gitattributes");
-        let Some(folder) = relative_inside(&root, &current) else { return false };
-        let relative =
-            if folder.is_empty() { ".gitattributes".to_string() } else { format!("{folder}/.gitattributes") };
-        if !attribute_file_allowed(&path, &name) {
-            return false;
-        }
-        if !path.is_file()
-            && let Some(entry) = index.find(&relative)
-        {
-            let Ok(oid) = Oid::from_bytes(&entry.id) else { return false };
-            let Some(blob) = blob_within(repo, oid, SMALL_WORKING_FILE_LIMIT) else { return false };
-            if blob.is_binary() {
-                return false;
-            }
-            match std::str::from_utf8(blob.content()) {
-                Ok(text) if attribute_text_allowed(text, &name) => {}
-                _ => return false,
-            }
-        }
-        if same_path(&current, &root) {
-            return true;
-        }
-        directory = current.parent().map(Path::to_path_buf);
-    }
-    false
-}
-
 /// Why the configuration changes what `git diff` prints in a way the in-process patch does not reproduce (None: it
 /// does not).
 fn plain_config_problem(config: &git2::Config, export: bool) -> Option<&'static str> {
-    if config_has(config, "core.attributesfile") {
-        Some("the configuration sets core.attributesFile")
-    } else if config.get_i32("diff.interhunkcontext").map(|v| v > 0).unwrap_or(false) {
+    if config.get_i32("diff.interhunkcontext").map(|v| v > 0).unwrap_or(false) {
         Some("the configuration sets diff.interHunkContext")
     } else if config_has(config, "core.bigfilethreshold") {
         Some("the configuration sets core.bigFileThreshold")
@@ -201,26 +122,6 @@ fn blob_within(repo: &Repository, id: Oid, limit: u64) -> Option<git2::Blob<'_>>
         return None;
     }
     repo.find_blob(id).ok()
-}
-
-/// The content of a working file, at most `limit` bytes: reads one byte more than that, so a file that grew since its
-/// metadata was read is never read whole.
-fn read_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= limit).then_some(bytes)
-}
-
-/// `directory` relative to `root` with `/` separators: lexically first, else through what both resolve to (a short
-/// 8.3 spelling or a link on one side). None when `directory` is not inside `root`.
-fn relative_inside(root: &Path, directory: &Path) -> Option<String> {
-    let text = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    if let Ok(relative) = full_path(directory).strip_prefix(full_path(root)) {
-        return Some(text(relative));
-    }
-    let (root, directory) = (std::fs::canonicalize(root).ok()?, std::fs::canonicalize(directory).ok()?);
-    directory.strip_prefix(root).ok().map(text)
 }
 
 fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
@@ -291,11 +192,19 @@ fn pair_abbreviations(
 
 /// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
 /// or binary by Git's test, or too odd to vouch for (None).
-fn classify_sides(old: &[u8], new: &[u8], limit: u64) -> Route<bool> {
+fn classify_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> Route<bool> {
     if old.len() as u64 > limit || new.len() as u64 > limit {
         return unsupported(format!("a side is larger than {} KiB", limit / 1024));
     }
+    // `-diff`, the `binary` macro and a driver with `binary` set: Git prints "Binary files differ" whatever the content.
+    if forced == Some(true) {
+        return Ok(true);
+    }
     if git_treats_as_binary(old) || git_treats_as_binary(new) {
+        // `diff` set (or a driver with `binary = false`) makes Git print binary-looking content as text.
+        if forced == Some(false) {
+            return unsupported("the file's diff attribute makes Git show content with a NUL byte as text");
+        }
         return Ok(true);
     }
     for side in [old, new] {
@@ -425,7 +334,20 @@ fn render_pair(
     let empty: &[u8] = &[];
     let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
     let new_bytes = new.map_or(empty, |side| side.bytes.as_slice());
-    let binary = classify_sides(old_bytes, new_bytes, limit)?;
+    let mut setting = prepared.diff_setting(path)?;
+    if let Some((from, _)) = rename {
+        // Git decides per side by its own path: two names with different settings are not reproduced.
+        if prepared.diff_setting(from)? != setting {
+            return unsupported("the old and the new name have different diff attributes");
+        }
+    }
+    if setting.function_driver.is_some() && prepared.export {
+        return unsupported(format!(
+            "the diff driver {:?} chooses the text after @@ in the hunk headers, and an export must be Git's own text",
+            setting.function_driver.take().unwrap_or_default()
+        ));
+    }
+    let binary = classify_sides(old_bytes, new_bytes, limit, setting.binary)?;
     let same_object = matches!((old, new), (Some(old), Some(new)) if old.id == new.id);
     let (old_name, new_name) =
         pair_abbreviations(location, &prepared.abbreviation, old.map(|s| s.id), new.map(|s| s.id))?;
@@ -498,7 +420,7 @@ fn render_rename(
     let score = if old.id == new.id {
         similarity::MAX_SCORE
     } else if regular(old) && regular(new) && !old.bytes.is_empty() && !new.bytes.is_empty() {
-        classify_sides(&old.bytes, &new.bytes, prepared.limit)?;
+        classify_sides(&old.bytes, &new.bytes, prepared.limit, None)?;
         similarity::score(&old.bytes, &new.bytes)
     } else {
         0
@@ -543,11 +465,21 @@ struct Prepared<'a> {
     file: PathBuf,
     index_path: PathBuf,
     index_before: Option<(u64, std::time::SystemTime)>,
+    export: bool,
+    /// The attribute files the selected Git reads that libgit2 may not (`attributes::diff_setting`).
+    foreign_attribute_files: Vec<PathBuf>,
+    /// The comparison reads a side from the working folder: the conversion attributes matter too.
+    working: bool,
 }
 
 impl Prepared<'_> {
     fn repo(&self) -> &Repository {
         self.lease.repository()
+    }
+
+    /// What the attributes say about the diff of `path`.
+    fn diff_setting(&self, path: &str) -> Route<attributes::DiffSetting> {
+        Ok(attributes::diff_setting(self.repo(), &self.config, &self.foreign_attribute_files, path, self.working)?)
     }
 
     /// The index changed since `prepare` read it: the answer would mix two states.
@@ -670,12 +602,20 @@ fn prepare<'a>(
     let abbreviation = git.engine().abbreviations.cached(&location.common_directory).or_stop(
         "the repository borrows objects from another (alternates), has an incremental multi-pack index, or has a pack index in a form that is not read",
     )?;
-    if !has_simple_attributes(&index, repo, location, &file, &system_files) {
-        return unsupported(
-            "an attribute rule applies to the file that is not text or eol (a filter, a diff driver, binary), or an attribute file is large",
-        );
-    }
-    Ok(Prepared { lease, config, abbreviation, index, limit, file, index_path, index_before })
+    let working = matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict);
+    Ok(Prepared {
+        lease,
+        config,
+        abbreviation,
+        index,
+        limit,
+        file,
+        index_path,
+        index_before,
+        export: purpose.export,
+        foreign_attribute_files: system_files,
+        working,
+    })
 }
 
 /// The working file of a request: missing (a deletion), or a regular file within the limit with its executable bit.
@@ -1061,6 +1001,9 @@ fn apply_suppress_blank_empty(text: &str) -> String {
 #[cfg(test)]
 #[path = "native_patch_parity_tests.rs"]
 mod parity_tests;
+
+#[path = "native_attributes.rs"]
+mod attributes;
 
 #[path = "native_convert.rs"]
 mod convert;

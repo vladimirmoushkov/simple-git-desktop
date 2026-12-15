@@ -996,12 +996,7 @@ fn suppress_blank_empty_does_not_change_the_preview() {
         Expect::Match,
     );
     repo.run(&["add", "m.txt"]);
-    staged(
-        &repo,
-        "blank context line, suppressBlankEmpty",
-        &repo.request(DiffKind::Index, "m.txt"),
-        Expect::Match,
-    );
+    staged(&repo, "blank context line, suppressBlankEmpty", &repo.request(DiffKind::Index, "m.txt"), Expect::Match);
     repo.run(&["commit", "--quiet", "-m", "second"]);
     let second = repo.run(&["rev-parse", "HEAD"]).trim().to_string();
     let mut request = repo.request(DiffKind::Commit, "m.txt");

@@ -127,7 +127,8 @@ fn text_that_is_not_utf8_is_answered_with_git_bytes() {
     let latin1 = |word: &str| -> Vec<u8> {
         (0..30).flat_map(|n| format!("line {n} {word} caf").into_bytes().into_iter().chain([0xE9, b'\n'])).collect()
     };
-    let sjis: Vec<u8> = (0..30).flat_map(|n| [format!("n{n} ").as_bytes(), &[0x82, 0xA0, 0x82, 0xA2, b'\n']].concat()).collect();
+    let sjis: Vec<u8> =
+        (0..30).flat_map(|n| [format!("n{n} ").as_bytes(), &[0x82, 0xA0, 0x82, 0xA2, b'\n']].concat()).collect();
     repo.write("latin1.txt", &latin1("before"));
     repo.write("sjis.txt", &sjis);
     repo.write("function.txt", &[b"caf\xE9 function\n".as_slice(), "x\n".repeat(20).as_bytes(), b"tail\n"].concat());
@@ -212,8 +213,18 @@ fn git_lfs_pointers_are_compared_and_the_working_file_is_declined() {
     committed(&repo, "an LFS pointer edited, committed", &request, Expect::Match);
     // The working file is converted by the filter: not reproduced, whatever its content.
     repo.write("art.psd", &pointer(&"c".repeat(64), 4096));
-    unstaged(&repo, "an LFS file edited, unstaged", &repo.request(DiffKind::Worktree, "art.psd"), Expect::NotHandled(true));
-    let declined = try_small_working_patch(&repo.git, &repo.location(), &repo.request(DiffKind::Worktree, "art.psd"), &Purpose::display(&repo.git));
+    unstaged(
+        &repo,
+        "an LFS file edited, unstaged",
+        &repo.request(DiffKind::Worktree, "art.psd"),
+        Expect::NotHandled(true),
+    );
+    let declined = try_small_working_patch(
+        &repo.git,
+        &repo.location(),
+        &repo.request(DiffKind::Worktree, "art.psd"),
+        &Purpose::display(&repo.git),
+    );
     assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("filter")), "{declined:?}");
 }
 
@@ -241,6 +252,11 @@ fn a_text_file_under_four_mib_is_answered_by_default() {
     repo.write("huge.json", lock(4 * 1024 * 1024 + 4096, "9.9.9").as_bytes());
     unstaged(&repo, "2 MiB lock file", &repo.request(DiffKind::Worktree, "lock.json"), Expect::Match);
     unstaged(&repo, "over 4 MiB", &repo.request(DiffKind::Worktree, "huge.json"), Expect::NotHandled(true));
-    let declined = try_small_working_patch(&repo.git, &repo.location(), &repo.request(DiffKind::Worktree, "huge.json"), &Purpose::display(&repo.git));
+    let declined = try_small_working_patch(
+        &repo.git,
+        &repo.location(),
+        &repo.request(DiffKind::Worktree, "huge.json"),
+        &Purpose::display(&repo.git),
+    );
     assert!(matches!(&declined, Err(Stop::Unsupported(reason)) if reason.contains("larger than")), "{declined:?}");
 }

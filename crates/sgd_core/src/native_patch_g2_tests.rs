@@ -181,11 +181,21 @@ fn diff_set_and_driver_binary_settings() {
     repo.write("zero.dat", b"one\0two\n");
     repo.commit_all();
     repo.write("zero.dat", b"one\0TWO\n");
-    unstaged(&repo, "diff set, content with a NUL", &repo.request(DiffKind::Worktree, "zero.dat"), Expect::NotHandled(true));
+    unstaged(
+        &repo,
+        "diff set, content with a NUL",
+        &repo.request(DiffKind::Worktree, "zero.dat"),
+        Expect::NotHandled(true),
+    );
     repo.write("zero.bin", b"one\0two\n");
     repo.commit_all();
     repo.write("zero.bin", b"one\0TWO\n");
-    unstaged(&repo, "binary=false, content with a NUL", &repo.request(DiffKind::Worktree, "zero.bin"), Expect::NotHandled(true));
+    unstaged(
+        &repo,
+        "binary=false, content with a NUL",
+        &repo.request(DiffKind::Worktree, "zero.bin"),
+        Expect::NotHandled(true),
+    );
 }
 
 /// Nested `.gitattributes` and `info/attributes` apply to their own paths only.
@@ -434,5 +444,10 @@ fn per_file_and_per_diff_settings_are_applied() {
     staged(&repo, "core.abbrev=9, staged", &repo.request(DiffKind::Index, "t.txt"), Expect::Match);
     // A file larger than core.bigFileThreshold is binary to Git: not reproduced, and said so.
     repo.config("core.bigFileThreshold", "10");
-    staged(&repo, "core.bigFileThreshold below the file", &repo.request(DiffKind::Index, "t.txt"), Expect::NotHandled(true));
+    staged(
+        &repo,
+        "core.bigFileThreshold below the file",
+        &repo.request(DiffKind::Index, "t.txt"),
+        Expect::NotHandled(true),
+    );
 }

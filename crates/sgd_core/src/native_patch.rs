@@ -359,13 +359,7 @@ fn tree_side(
 }
 
 /// The index entry as a side (the stage-0 entry only). Ok(None): no entry.
-fn index_side(
-    repo: &Repository,
-    index: &IndexFile,
-    path: &str,
-    limit: u64,
-    gitlinks: bool,
-) -> Route<Option<Side>> {
+fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitlinks: bool) -> Route<Option<Side>> {
     if has_unmerged_entry(index, path) {
         return unsupported("the file has a merge conflict that is not resolved");
     }
@@ -377,8 +371,8 @@ fn index_side(
         if !gitlinks {
             return unsupported(format!("{path} is a submodule"));
         }
-        let id = Oid::from_bytes(&entry.id)
-            .map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+        let id =
+            Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
         return Ok(Some(gitlink_side(id)));
     }
     if !is_file_mode(entry.mode) {
@@ -485,9 +479,8 @@ fn render_pair(
             ),
         };
     }
-    let content = patch
-        .to_buf()
-        .map_err(|error| Stop::Unsupported(format!("libgit2 could not print the patch ({error})")))?;
+    let content =
+        patch.to_buf().map_err(|error| Stop::Unsupported(format!("libgit2 could not print the patch ({error})")))?;
     format::rebuild(&content, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
         .or_stop("libgit2's hunks have a shape the patch text cannot be rebuilt from")
 }
@@ -506,7 +499,9 @@ fn submodule_display_problem(location: &RepositoryLocation, prepared: &Prepared<
         ignored |= text.to_ascii_lowercase().contains("ignore");
     }
     if ignored {
-        return unsupported("a setting changes how Git prints a submodule's change (diff.submodule, diff.ignoreSubmodules or an ignore setting)");
+        return unsupported(
+            "a setting changes how Git prints a submodule's change (diff.submodule, diff.ignoreSubmodules or an ignore setting)",
+        );
     }
     Ok(())
 }
@@ -566,7 +561,8 @@ fn render_rename(
     }
     let deleted = render_pair(location, prepared, request, old_path, None, Some(old), None)?;
     let created = render_pair(location, prepared, request, &request.path, None, None, Some(new))?;
-    let (first, second) = if old_path.as_bytes() < request.path.as_bytes() { (deleted, created) } else { (created, deleted) };
+    let (first, second) =
+        if old_path.as_bytes() < request.path.as_bytes() { (deleted, created) } else { (created, deleted) };
     Ok([first, second].concat())
 }
 
@@ -648,12 +644,7 @@ impl Prepared<'_> {
     /// The side a working file makes (None: the file is gone). `mode_of` gives the Git mode for the executable bit.
     /// A file above the byte limit is a side only when Git stores it unchanged and it is binary: the stream is hashed,
     /// never held (the conversions that rewrite content are not run on a file this large).
-    fn working_side(
-        &self,
-        path: &str,
-        working: Working,
-        mode_of: impl Fn(bool) -> u32,
-    ) -> Route<Option<Side>> {
+    fn working_side(&self, path: &str, working: Working, mode_of: impl Fn(bool) -> u32) -> Route<Option<Side>> {
         match working {
             Working::Missing => Ok(None),
             Working::File { bytes, executable } => {
@@ -755,7 +746,8 @@ fn prepare<'a>(
         if let Some(problem) = objects_problem(repo, location) {
             return unsupported(problem);
         }
-    } else if !(repo.workdir().is_some_and(|w| same_path(w, worktree)) && same_path(repo.path(), &location.git_directory))
+    } else if !(repo.workdir().is_some_and(|w| same_path(w, worktree))
+        && same_path(repo.path(), &location.git_directory))
     {
         return unsupported("the repository was opened at another folder than the one the request is about");
     }
@@ -841,7 +833,12 @@ fn read_working(file: &Path, limit: u64) -> Route<Working> {
         return busy(format!("{} changed while it was read", file.display()));
     }
     if large {
-        return Ok(Working::Large { prefix: bytes, size: metadata.len(), modified: metadata.modified().ok(), executable });
+        return Ok(Working::Large {
+            prefix: bytes,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            executable,
+        });
     }
     Ok(Working::File { bytes, executable })
 }
@@ -1055,9 +1052,8 @@ pub(crate) fn try_conflict_patch(
         .map(|entry| entry.mode)
         .filter(|mode| is_file_mode(*mode));
     let working = read_working(&prepared.file, prepared.limit)?;
-    let new = prepared.working_side(&request.path, working, |executable| {
-        working_mode(&prepared.config, staged_mode, executable)
-    })?;
+    let new = prepared
+        .working_side(&request.path, working, |executable| working_mode(&prepared.config, staged_mode, executable))?;
     prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }

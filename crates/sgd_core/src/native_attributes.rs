@@ -43,11 +43,7 @@ const BUILT_IN_DRIVERS: [&str; 26] = [
 
 /// The names whose value can change what Git prints for a side it reads from the working folder or a blob.
 fn relevant_names(working: bool) -> &'static [&'static str] {
-    if working {
-        &["diff", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding"]
-    } else {
-        &["diff"]
-    }
+    if working { &["diff", "text", "eol", "crlf", "filter", "ident", "working-tree-encoding"] } else { &["diff"] }
 }
 
 /// The `diff` setting of `path` (a path relative to the checkout, with `/`).
@@ -105,9 +101,8 @@ fn resolve(config: &git2::Config, setting: Setting) -> Result<DiffSetting, Decli
                     Err(_) => return Err(Decline::new(format!("diff.{driver}.binary is not a boolean"))),
                 }
             }
-            let configured = ["xfuncname", "funcname"]
-                .iter()
-                .any(|name| config.get_entry(&format!("diff.{driver}.{name}")).is_ok());
+            let configured =
+                ["xfuncname", "funcname"].iter().any(|name| config.get_entry(&format!("diff.{driver}.{name}")).is_ok());
             if configured || BUILT_IN_DRIVERS.contains(&driver.as_str()) {
                 result.function_driver = Some(driver);
             }

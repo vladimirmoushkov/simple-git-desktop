@@ -406,11 +406,8 @@ fn a_locked_working_file_is_busy_and_not_unsupported() {
         sandbox.write(path, "m.txt", &text(20).replace("line 2\n", "line two\n"));
     });
     let request = request(&world, "m.txt", DiffKind::Worktree);
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(world.path.join("m.txt"))
-        .expect("hold the file");
+    let held =
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(world.path.join("m.txt")).expect("hold the file");
     let error = world.native.patch(&world.location, &request).expect_err("the file is held");
     assert!(unsupported(&error).is_none(), "a held file is not 'not supported': {error:#}");
     let busy = sgd_core::busy(&error).expect("Busy");

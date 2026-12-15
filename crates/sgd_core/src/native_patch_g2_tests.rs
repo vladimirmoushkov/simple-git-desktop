@@ -262,6 +262,8 @@ fn a_missing_tree_object_is_not_an_absent_file() {
     let tree = repo.run(&["rev-parse", "HEAD~1:dir"]).trim().to_string();
     let loose = repo.root.join(".git").join("objects").join(&tree[..2]).join(&tree[2..]);
     let mut permissions = std::fs::metadata(&loose).expect("a loose tree object").permissions();
+    // Git writes loose objects read-only, and a read-only file cannot be removed on Windows.
+    #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(false);
     std::fs::set_permissions(&loose, permissions).expect("make it writable");
     std::fs::remove_file(&loose).expect("remove the tree object");

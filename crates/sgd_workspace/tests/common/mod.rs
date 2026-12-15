@@ -57,8 +57,15 @@ fn environment() -> &'static Environment {
              [core]\n\tautocrlf = false\n",
         )
         .expect("write the test Git configuration");
+        // GIT_CONFIG_GLOBAL replaces only the global file: `HOME` and `XDG_CONFIG_HOME` still name the real profile,
+        // where `~/.config/git/config` (refused by the built-in engine) and the XDG ignore and attributes files would
+        // reach the tests. A private, empty XDG folder stands in for both (Core.Tests do the same).
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".config").join("git")).expect("create the test home");
         // SAFETY: runs once, before any test of this binary reads the environment or starts Git (see above).
         unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
             std::env::set_var("GIT_CONFIG_GLOBAL", &config);
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::set_var("GIT_TERMINAL_PROMPT", "0");

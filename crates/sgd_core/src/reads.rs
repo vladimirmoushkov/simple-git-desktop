@@ -177,7 +177,7 @@ impl Git {
         match options.status {
             ReadRoute::Native => true,
             ReadRoute::Command => false,
-            ReadRoute::Auto | ReadRoute::Helper => {
+            ReadRoute::Auto => {
                 native::read_index_header(&location.git_directory.join("index"))
                     .is_some_and(|(_, count)| count <= options.native_status_entry_limit)
                     && self.engine().routes.prefer_native(&location.git_directory.to_string_lossy())

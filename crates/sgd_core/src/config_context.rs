@@ -76,6 +76,14 @@ pub fn git_for_windows_roots() -> Vec<PathBuf> {
     git_for_windows_roots_in(&|name| std::env::var(name).ok())
 }
 
+/// [`git_for_windows_roots`] over given variables (tests point `ProgramFiles` and `LOCALAPPDATA` at a fake install).
+#[doc(hidden)]
+pub fn git_for_windows_roots_for(variables: &[(String, String)]) -> Vec<PathBuf> {
+    git_for_windows_roots_in(&|name| {
+        variables.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.clone())
+    })
+}
+
 /// [`git_for_windows_roots`] over the variables `variable` gives (a test points them at a fake install).
 pub(crate) fn git_for_windows_roots_in(variable: Variables<'_>) -> Vec<PathBuf> {
     let mut found = Vec::new();

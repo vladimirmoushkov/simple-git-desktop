@@ -25,21 +25,20 @@ fn every_way_to_run_git_is_refused_and_recorded() {
     let owned = git
         .run_with(&folder(), &args(&["-c", "core.quotepath=false", "log", "-n", "1"]), &RunOptions::default())
         .unwrap_err();
-    let helper = git.inner.process.start_helper(&folder(), &args(&["diff-tree", "--stdin"])).unwrap_err();
     let stream = git
         .inner
         .process
         .run_owned(&folder(), &args(&["fetch", "origin"]), &RunOptions { interactive: true, ..Default::default() })
         .unwrap_err();
 
-    for (error, operation) in [(&run, "status"), (&owned, "log"), (&helper, "diff-tree --stdin"), (&stream, "fetch")] {
+    for (error, operation) in [(&run, "status"), (&owned, "log"), (&stream, "fetch")] {
         let found = unsupported(error).unwrap_or_else(|| panic!("{error:#} is not Unsupported"));
         assert_eq!(found.operation, format!("do \"{operation}\""));
         assert!(!error.to_string().contains("Git program"), "{error}");
         assert!(error.to_string().starts_with(&format!("Simple Git Desktop can't do \"{operation}\" yet: ")));
     }
-    assert_eq!(git.cli_attempts(), ["status", "log", "diff-tree --stdin", "fetch"]);
-    assert!(Git::cli_attempts_total() >= before + 4);
+    assert_eq!(git.cli_attempts(), ["status", "log", "fetch"]);
+    assert!(Git::cli_attempts_total() >= before + 3);
 }
 
 #[test]
@@ -52,16 +51,9 @@ fn the_attempt_list_is_bounded_but_the_count_is_not() {
 }
 
 #[test]
-fn locations_version_and_warm_up_start_nothing() {
+fn locations_and_version_start_nothing() {
     let git = Git::native(Vec::new());
-    let location = RepositoryLocation {
-        common_directory: folder().join("simplegit-none").join(".git"),
-        git_directory: folder().join("simplegit-none").join(".git"),
-        worktree_path: Some(folder().join("simplegit-none")),
-        is_bare: false,
-    };
     assert!(git.version().is_none());
-    git.warm_up(&location);
     let locations = git.locations().current().expect("the built-in engine knows its locations at once");
     assert!(locations.git_version.is_none());
     assert!(git.locations().confirmed().is_some());

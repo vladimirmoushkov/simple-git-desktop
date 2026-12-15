@@ -27,7 +27,6 @@ fn main() -> anyhow::Result<()> {
         route = match value.as_str() {
             "command" => ReadRoute::Command,
             "native" => ReadRoute::Native,
-            "helper" => ReadRoute::Helper,
             _ => ReadRoute::Auto,
         };
     }
@@ -76,7 +75,7 @@ fn main() -> anyhow::Result<()> {
         ms(started),
         git.executable().map(|p| p.display().to_string()).unwrap_or_default()
     );
-    let other = if route == ReadRoute::Helper { ReadRoute::Auto } else { route };
+    let other = route;
     git.set_read_options(ReadOptions {
         status: other,
         history: other,
@@ -468,9 +467,6 @@ fn files_compare(git: &Git, location: &RepositoryLocation, commits: usize, extra
     for name in extra {
         history.extend(git.history_page(location, name, 0, 1)?.items);
     }
-    let started = Instant::now();
-    git.warm_up(location);
-    println!("warm_up (cold start of the helper): {:.1} ms; helpers started {}", ms(started), git.helpers_started());
     let read = |route: ReadRoute,
                 commit: &str,
                 parent: Option<&str>|
@@ -480,71 +476,51 @@ fn files_compare(git: &Git, location: &RepositoryLocation, commits: usize, extra
         let files = git.commit_files(location, commit, parent)?;
         Ok((files, ms(started), git.last_route("commit_files").unwrap_or("?")))
     };
-    let (mut helper_used, mut helper_fell, mut native_used, mut native_fell, mut mismatched, mut reads) =
-        (0, 0, 0, 0, 0, 0);
-    let (mut helper_ms, mut command_ms) = (Vec::new(), Vec::new());
+    let (mut native_used, mut native_fell, mut mismatched, mut reads) = (0, 0, 0, 0);
+    let (mut native_ms, mut command_ms) = (Vec::new(), Vec::new());
     for commit in &history {
         let mut parents: Vec<Option<&str>> = vec![None];
         parents.extend(commit.parents.iter().map(|p| Some(p.as_str())));
         for parent in parents {
             reads += 1;
             let (expected, command_time, _) = read(ReadRoute::Command, &commit.id, parent)?;
-            let (helper, helper_time, helper_route) = read(ReadRoute::Helper, &commit.id, parent)?;
-            let (native, _, native_route) = read(ReadRoute::Native, &commit.id, parent)?;
-            let render = |files: &[CommitFile]| {
-                files
-                    .iter()
-                    .map(|f| {
-                        format!(
-                            "{:?}
-",
-                            f
-                        )
-                    })
-                    .collect::<String>()
-            };
-            let expected_text = render(&expected);
-            for (name, route, files) in [("helper", helper_route, &helper), ("native", native_route, &native)] {
-                if render(files) != expected_text {
-                    mismatched += 1;
-                    println!(
-                        "MISMATCH {name} {} parent {:?}: command {} files, {name} {} files",
-                        &commit.id[..8],
-                        parent.map(|p| &p[..8]),
-                        expected.len(),
-                        files.len()
-                    );
-                }
-                match (name, route) {
-                    ("helper", "helper") => helper_used += 1,
-                    ("helper", _) => helper_fell += 1,
-                    ("native", "native") => native_used += 1,
-                    _ => native_fell += 1,
-                }
+            let (native, native_time, native_route) = read(ReadRoute::Native, &commit.id, parent)?;
+            let render = |files: &[CommitFile]| files.iter().map(|f| format!("{f:?}\n")).collect::<String>();
+            if render(&native) != render(&expected) {
+                mismatched += 1;
+                println!(
+                    "MISMATCH native {} parent {:?}: command {} files, native {} files",
+                    &commit.id[..8],
+                    parent.map(|p| &p[..8]),
+                    expected.len(),
+                    native.len()
+                );
             }
-            if helper_route == "helper" {
-                helper_ms.push(helper_time);
+            if native_route == "native" {
+                native_used += 1;
+                native_ms.push(native_time);
                 command_ms.push(command_time);
+            } else {
+                native_fell += 1;
             }
             if commit.subject.starts_with("bench:") {
                 println!(
-                    "{} {:<50} parent {:?}: {} files; command {:.1} ms, helper {:.1} ms ({})",
+                    "{} {:<50} parent {:?}: {} files; command {:.1} ms, native {:.1} ms ({})",
                     &commit.id[..8],
                     commit.subject,
                     parent.map(|p| &p[..8]),
                     expected.len(),
                     command_time,
-                    helper_time,
-                    helper_route
+                    native_time,
+                    native_route
                 );
             }
         }
     }
     println!(
-        "reads {reads}: helper answered {helper_used} / fell back {helper_fell}; native answered {native_used} / fell back {native_fell}; mismatched {mismatched}; median ms helper {:.2}, command {:.1}; helpers started {}",
-        median(&mut helper_ms),
+        "reads {reads}: native answered {native_used} / fell back {native_fell}; mismatched {mismatched}; median ms native {:.2}, command {:.1}",
+        median(&mut native_ms),
         median(&mut command_ms),
-        git.helpers_started()
     );
     git.set_read_options(base);
     git.close_repository(location);

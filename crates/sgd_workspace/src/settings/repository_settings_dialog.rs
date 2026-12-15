@@ -121,6 +121,8 @@ pub struct RepositorySettingsDialog {
     speed_up_read: Option<SpeedUpReading>,
     speed_up_problem: Option<String>,
     speed_up: bool,
+    /// Speed up Git is not offered under the built-in engine: no checkbox, no read, nothing changed.
+    speed_up_offered: bool,
 }
 
 impl RepositorySettingsDialog {
@@ -184,10 +186,14 @@ impl RepositorySettingsDialog {
             speed_up_read: None,
             speed_up_problem: None,
             speed_up: false,
+            speed_up_offered: true,
         };
         dialog.identity = dialog.rebuild_identity_choices(&selected, cx);
         dialog.load(cx);
-        dialog.load_speed_up(cx);
+        dialog.speed_up_offered = !dialog.host.engine_is_builtin(cx);
+        if dialog.speed_up_offered {
+            dialog.load_speed_up(cx);
+        }
         dialog
     }
 
@@ -384,6 +390,12 @@ impl RepositorySettingsDialog {
     }
 
     // ------------------------------------------------------------------ speed up Git
+
+    /// Whether the dialog shows the Speed up Git checkbox at all: not under the built-in engine, which has no Git
+    /// program to turn the speed-ups on in.
+    pub fn speed_up_offered(&self) -> bool {
+        self.speed_up_offered
+    }
 
     pub fn speed_up_label(&self) -> &'static str {
         SPEED_UP_LABEL

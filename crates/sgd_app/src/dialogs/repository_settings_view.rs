@@ -203,15 +203,18 @@ impl Render for RepositorySettingsView {
             .children(identity_detail.map(|detail| hint_line(detail, false, false, &palette)));
 
         let speed_dialog = self.dialog.clone();
-        let speed_box = div()
-            .child(
-                CheckBox::new("speed-up", speed_label, speed_on)
-                    .help(speed_hint.clone())
-                    .enabled(speed_enabled)
-                    .focus(&self.speed_up)
-                    .on_toggle(move |on, _, cx| speed_dialog.update(cx, |dialog, cx| dialog.set_speed_up(on, cx))),
-            )
-            .child(hint_line(speed_hint, false, true, &palette));
+        let speed_offered = self.dialog.read(cx).speed_up_offered();
+        let speed_box = speed_offered.then(|| {
+            div()
+                .child(
+                    CheckBox::new("speed-up", speed_label, speed_on)
+                        .help(speed_hint.clone())
+                        .enabled(speed_enabled)
+                        .focus(&self.speed_up)
+                        .on_toggle(move |on, _, cx| speed_dialog.update(cx, |dialog, cx| dialog.set_speed_up(on, cx))),
+                )
+                .child(hint_line(speed_hint, false, true, &palette))
+        });
 
         let cancel_dialog = self.dialog.clone();
         let cancel = can_cancel.then(|| {
@@ -322,7 +325,7 @@ impl Render for RepositorySettingsView {
                     )),
             )
             .child(identity_box)
-            .child(speed_box)
+            .children(speed_box)
             .child(
                 div()
                     .flex()

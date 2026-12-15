@@ -82,7 +82,7 @@ impl Git {
         if !same_path(repo.path(), &location.common_directory)
             || config_has(&config, "core.worktree")
             || config_has(&config, "extensions.relativeworktrees")
-            || has_include(&config)?
+            || crate::native::unreadable_include(&config).is_some()
             || has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
             || has_link_in_path(&location.common_directory)
@@ -149,21 +149,6 @@ impl Git {
 /// The result of a read thread; a panic in it is an error of the read.
 fn joined<T>(result: std::thread::Result<Result<T>>) -> Result<T> {
     result.unwrap_or_else(|_| Err(anyhow::anyhow!("A read failed.")))
-}
-
-/// True when the configuration has an `include` or `includeIf` entry. None when it cannot be read.
-fn has_include(config: &Config) -> Option<bool> {
-    let mut found = false;
-    config
-        .entries(None)
-        .ok()?
-        .for_each(|entry| {
-            if entry.name().is_some_and(|name| name.len() >= 7 && name[..7].eq_ignore_ascii_case("include")) {
-                found = true;
-            }
-        })
-        .ok()?;
-    Some(found)
 }
 
 struct NativeWorktree {

@@ -417,8 +417,15 @@ impl Git {
     ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
         cancel.check()?;
+        if let Some(found) = crate::native::try_pending_tip(self, location, tip, local_only) {
+            self.used("pending_tip", true);
+            return Ok(found);
+        }
+        self.used("pending_tip", false);
         self.no_command_route("read the newest commit not yet published", || {
-            "finding the newest commit that no remote branch contains is not available yet".to_string()
+            "the commit could not be read here (a replaced or grafted commit, a message in another encoding, or a \
+             setting that changes what Git shows)"
+                .to_string()
         })?;
         let mut args = strings(&[
             "log",
@@ -450,6 +457,12 @@ impl Git {
     /// `git rev-list --count <tip> --`. C#: `CountCommitsAsync`.
     pub fn count_commits(&self, location: &RepositoryLocation, tip: &str) -> Result<u64> {
         ensure_object_id(tip)?;
+        if let Some(count) = crate::native::try_count_commits(self, location, tip) {
+            self.used("count_commits", true);
+            return Ok(count);
+        }
+        self.used("count_commits", false);
+        self.no_command_route("count the commits", || "the commits could not be counted here".to_string())?;
         let result = self.run(location.command_directory(), &["rev-list", "--count", tip, "--"])?;
         result.ensure_success(&[])?;
         result.output.trim().parse::<u64>().map_err(|_| git_error("Git returned an unexpected commit count.", -1))

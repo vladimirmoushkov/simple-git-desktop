@@ -16,7 +16,6 @@ mod comparison;
 mod config_context;
 mod conflicts;
 mod credentials;
-mod helper;
 mod history;
 mod history_search;
 mod index;
@@ -70,7 +69,7 @@ pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 #[cfg(test)]
 pub(crate) use comparison::display_arguments;
 pub(crate) use comparison::patch_arguments;
-pub use config_context::git_for_windows_roots;
+pub use config_context::{git_for_windows_roots, git_for_windows_roots_for};
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
@@ -115,7 +114,6 @@ struct Inner {
     options: RwLock<ReadOptions>,
     version: OnceLock<Option<GitVersion>>,
     native: native::Native,
-    helpers: helper::HelperPool,
     routes_used: std::sync::Mutex<std::collections::HashMap<&'static str, &'static str>>,
     /// Write locks and the caches of the write side (`state.rs`).
     state: state::State,
@@ -180,7 +178,6 @@ impl Git {
                 options: RwLock::new(ReadOptions::default()),
                 version: OnceLock::new(),
                 native: native::Native::new(),
-                helpers: helper::HelperPool::new(),
                 routes_used: Default::default(),
                 state: Default::default(),
                 locations: OnceLock::new(),
@@ -255,37 +252,16 @@ impl Git {
         self.inner.routes_used.lock().unwrap().insert(read, route);
     }
 
-    /// Starts the long-lived diff-tree helper for the repository ahead of the first History selection, so the first
-    /// commit file list does not wait for a process start (C#: `WarmUpAsync`). Blocking: call it on a background
-    /// thread after opening. Optional, and safe to call repeatedly; a failure to start is not an error.
-    pub fn warm_up(&self, location: &RepositoryLocation) {
-        if self.is_native() {
-            return; // The helper is a Git process; there is none to warm.
-        }
-        let _ = self.inner.helpers.try_use(self, location, |_| Ok(()));
-    }
-
-    /// Stops this library's helper processes and closes its cached handles for every checkout of the repository
-    /// (C#: `CloseRepository`). Call it when the UI closes a repository, and before the app writes to a repository
-    /// whose helper might hold files (a repack on Windows). Later reads reopen what they need.
-    pub fn close_repository(&self, location: &RepositoryLocation) {
-        self.inner.helpers.release(location);
+    /// Closes this library's cached handles for every checkout of the repository (C#: `CloseRepository`). Call it
+    /// when the UI closes a repository, and before the app writes to a repository whose files a handle might hold (a
+    /// repack on Windows). Later reads reopen what they need.
+    pub fn close_repository(&self, _location: &RepositoryLocation) {
         self.inner.native.release_handles();
-    }
-
-    /// Diff-tree helpers started so far (the dump example and the benchmarks).
-    pub fn helpers_started(&self) -> usize {
-        self.inner.helpers.started()
     }
 
     /// A variable as Git will see it: this instance's environment first, then the process's (C#: `Variable`).
     pub(crate) fn variable(&self, key: &str) -> Option<String> {
         self.inner.process.variable(key)
-    }
-
-    /// Helper processes still running in this process, across every instance (tests; C#: `HelperRegistry.Count`).
-    pub fn helpers_running() -> usize {
-        helper::RUNNING.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// libgit2 handles this instance opened (tests; C#: `NativeHandlesOpened`).

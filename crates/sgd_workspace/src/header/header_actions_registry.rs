@@ -132,11 +132,15 @@ impl HeaderActions {
             Path::new(recent.trim_end_matches(['/', '\\'])).parent().map(|parent| parent.to_string_lossy().into_owned())
         });
         let speed_up = self.settings.read(cx).current().speed_up_git.unwrap_or(true);
+        let built_in = self.workspace.read(cx).git().is_native();
         let choice = self.hooks.authentication_choice(cx);
         let os = self.os;
         let actions = cx.weak_entity();
         let dialog = cx.new(|_| {
             let mut dialog = CloneDialog::new(parent.clone(), choice, speed_up, os);
+            if built_in {
+                dialog.hide_speed_up();
+            }
             dialog.run = Some(Rc::new(move |dialog, cancel, cx| Self::run_clone(actions.clone(), dialog, cancel, cx)));
             dialog
         });
@@ -160,12 +164,16 @@ impl HeaderActions {
             if !shown.await {
                 return;
             }
-            let (cloned, checked) =
-                dialog.read_with(cx, |dialog, _| (dialog.cloned_path.clone(), dialog.speed_up_checked()));
+            let (cloned, checked, offered) = dialog.read_with(cx, |dialog, _| {
+                (dialog.cloned_path.clone(), dialog.speed_up_checked(), dialog.speed_up_offered())
+            });
             let Some(cloned) = cloned else { return };
             this.update(cx, |this, cx| {
-                this.settings
-                    .update(cx, |store, cx| store.update_in(cx, |settings| settings.speed_up_git = Some(checked)));
+                // Not offered (the built-in engine): the remembered answer stays as it is.
+                if offered {
+                    this.settings
+                        .update(cx, |store, cx| store.update_in(cx, |settings| settings.speed_up_git = Some(checked)));
+                }
                 this.open_after_add(
                     &cloned,
                     Some("Repository cloned".into()),

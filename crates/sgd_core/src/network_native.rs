@@ -17,6 +17,7 @@
 use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::model::{RemoteRewrite, RepositoryLocation};
+use crate::native_write::hooks::{HookSet, Strength};
 use crate::network_conn::Link;
 use crate::network_policy::{check_local_push_target, local_path};
 use crate::network_refs::{self, Plan, RemoteRef, Spec, TagMode, apply, followed_tags, plan, stale};
@@ -56,6 +57,58 @@ fn is_missing_remote(name: &str) -> anyhow::Error {
         ),
         128,
     )
+}
+
+/// The replacement of the longest `url.<base>.<suffix>` prefix that `url` starts with, as Git's `alias_url` does it.
+fn replace_prefix(config: &Config, url: &str, suffix: &str) -> Option<String> {
+    let mut entries = config.entries(Some(&format!(r"url\..*\.{suffix}"))).ok()?;
+    let mut best: Option<(usize, String)> = None;
+    while let Some(Ok(entry)) = entries.next() {
+        let (Ok(name), Ok(value)) = (entry.name(), entry.value()) else { continue };
+        if value.is_empty()
+            || !url.starts_with(value)
+            || best.as_ref().is_some_and(|(length, _)| value.len() <= *length)
+        {
+            continue;
+        }
+        let base = name.strip_prefix("url.").and_then(|rest| rest.strip_suffix(&format!(".{suffix}")));
+        if let Some(base) = base {
+            best = Some((value.len(), format!("{base}{}", &url[value.len()..])));
+        }
+    }
+    best.map(|(_, replaced)| replaced)
+}
+
+/// `url.<base>.insteadOf` applied to an address (the longest matching prefix wins).
+pub(crate) fn instead_of(config: &Config, url: &str) -> String {
+    replace_prefix(config, url, "insteadof").unwrap_or_else(|| url.to_string())
+}
+
+fn config_values(config: &Config, key: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Ok(mut entries) = config.multivar(key, None) {
+        while let Some(Ok(entry)) = entries.next() {
+            if let Ok(value) = entry.value() {
+                found.push(value.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The addresses of a remote the way Git works them out: every `remote.<name>.url` with `insteadOf` applied; for a
+/// push the `pushurl` ones (with `insteadOf`), else the urls with `insteadOf` and then `pushInsteadOf`.
+fn remote_addresses(config: &Config, name: &str, push: bool) -> Vec<String> {
+    let urls: Vec<String> =
+        config_values(config, &format!("remote.{name}.url")).iter().map(|url| instead_of(config, url)).collect();
+    if !push {
+        return urls;
+    }
+    let push_urls = config_values(config, &format!("remote.{name}.pushurl"));
+    if !push_urls.is_empty() {
+        return push_urls.iter().map(|url| instead_of(config, url)).collect();
+    }
+    urls.into_iter().map(|url| replace_prefix(config, &url, "pushinsteadof").unwrap_or(url)).collect()
 }
 
 /// What `branch.<name>.remote` and `.merge` say about a branch: the remote and the branch it follows there.
@@ -165,7 +218,9 @@ impl<'a> Engine<'a> {
         };
         let profile = authentication_for(profiles, Some(&name));
         let remote = self.repo.find_remote(&name).map_err(|_| is_missing_remote(&name))?;
-        let url = remote.url().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?.to_string();
+        // Git fetches from the first address of the remote (libgit2 reports the last one).
+        let url =
+            remote_addresses(&self.config, &name, false).into_iter().next().ok_or_else(|| is_missing_remote(&name))?;
         let specs: Vec<String> =
             remote.fetch_refspecs().iter().flat_map(|all| all.iter().flatten().flatten().map(String::from)).collect();
         drop(remote);
@@ -247,7 +302,8 @@ impl<'a> Engine<'a> {
         }
         self.guard_current_branch(&plan)?;
         self.report(Progress::phase(Progress::FINISHING, false));
-        let deletes = if prune || prune_tags {
+        // `pruneTags` only adds the tags to what `prune` removes: alone it removes nothing (Git's own rule).
+        let deletes = if prune {
             let mut prune_specs = specs.clone();
             if prune_tags {
                 prune_specs.push(Spec::parse("refs/tags/*:refs/tags/*").expect("a refspec"));
@@ -353,13 +409,19 @@ impl<'a> Engine<'a> {
         profile: Option<&GitAuthentication>,
     ) -> Result<()> {
         let remote = self.repo.find_remote(remote_name).map_err(|_| is_missing_remote(remote_name))?;
-        let url = remote
-            .pushurl()
-            .ok()
-            .flatten()
-            .map(str::to_string)
-            .or_else(|| remote.url().ok().map(str::to_string))
-            .ok_or_else(|| is_missing_remote(remote_name))?;
+        // Git pushes to every address of a remote; the engine pushes to one, so several are refused.
+        let mut addresses = remote_addresses(&self.config, remote_name, true);
+        if addresses.len() > 1 {
+            return Err(crate::network_error::refused(
+                format!("remote.{remote_name}.pushurl"),
+                format!(
+                    "The remote '{remote_name}' has {} push addresses and Git pushes to all of them, which Simple Git \
+                     Desktop does not do. Keep one address (git remote set-url --push).",
+                    addresses.len()
+                ),
+            ));
+        }
+        let url = addresses.pop().ok_or_else(|| is_missing_remote(remote_name))?;
         let fetch_specs: Vec<Spec> = remote
             .fetch_refspecs()
             .iter()
@@ -376,7 +438,9 @@ impl<'a> Engine<'a> {
             };
             check_local_push_target(&absolute)?;
         }
-        self.check_pre_push_hook()?;
+        let mut hooks = HookSet::locate(self.git, &self.repo);
+        hooks.ensure_runnable("push", &["pre-push"])?;
+        let hooks = RefCell::new(hooks);
         self.cancel.check()?;
         self.report(Progress::phase(Progress::CONNECTING, true));
         let mut anonymous = self
@@ -385,6 +449,7 @@ impl<'a> Engine<'a> {
             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         let rejection: RefCell<Option<anyhow::Error>> = RefCell::new(None);
         let refused_by_remote: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+        let accepted_by_remote: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let new_value: RefCell<Option<Oid>> = RefCell::new(None);
         let display = link.display_url.clone();
         let force = spec.force;
@@ -393,7 +458,12 @@ impl<'a> Engine<'a> {
         {
             link.new_connection();
             let mut callbacks = link.callbacks();
-            callbacks.sideband_progress(|data| self.on_sideband(data));
+            // Once the objects are on their way the push is not stopped: a request to stop is not an answer to the
+            // remote's messages (returning false would abort a push the remote is already acting on).
+            callbacks.sideband_progress(|data| {
+                self.on_sideband(data);
+                true
+            });
             callbacks.push_negotiation(|updates| {
                 self.cancel.check().map_err(|_| git2::Error::from_str("cancelled"))?;
                 for update in updates {
@@ -420,6 +490,31 @@ impl<'a> Engine<'a> {
                         return Err(git2::Error::from_str("non-fast-forward"));
                     }
                 }
+                // Git's pre-push hook: arguments the remote's name and address; a line per reference on its input.
+                let mut input = String::new();
+                for update in updates {
+                    let local = update.src_refname().unwrap_or("");
+                    input.push_str(&format!(
+                        "{local} {} {} {}\n",
+                        update.dst(),
+                        update.dst_refname().unwrap_or(""),
+                        update.src()
+                    ));
+                }
+                let arguments = [remote_name.to_string(), url.clone()];
+                let ran = hooks.borrow_mut().run(
+                    "pre-push",
+                    &arguments,
+                    Some(input.as_bytes()),
+                    &[],
+                    Strength::Aborts,
+                    self.cancel,
+                );
+                if let Err(error) = ran {
+                    let cancelled = crate::cancel::is_cancelled(&error);
+                    *rejection.borrow_mut() = Some(error);
+                    return Err(git2::Error::from_str(if cancelled { "cancelled" } else { "the pre-push hook failed" }));
+                }
                 // Past this point the push cannot be stopped.
                 self.report(Progress { phase: "Writing objects".into(), can_cancel: false, ..Progress::phase("", false) });
                 Ok(())
@@ -436,8 +531,9 @@ impl<'a> Engine<'a> {
                 });
             });
             callbacks.push_update_reference(|name, status| {
-                if let Some(status) = status {
-                    refused_by_remote.borrow_mut().push((name.to_string(), status.to_string()));
+                match status {
+                    Some(status) => refused_by_remote.borrow_mut().push((name.to_string(), status.to_string())),
+                    None => accepted_by_remote.borrow_mut().push(name.to_string()),
                 }
                 Ok(())
             });
@@ -462,6 +558,17 @@ impl<'a> Engine<'a> {
             text.push_str(&format!("error: failed to push some refs to '{}'", link.display_url));
             return Err(git_error(text, 1));
         }
+        // Success is the remote saying so about the reference: a reply without a line for it is not a success.
+        if let Some(reason) = push_outcome(&dst, &accepted_by_remote.into_inner()) {
+            return Err(git_error(
+                format!(
+                    "error: {reason}\nerror: failed to push some refs to '{}'\nhint: The push may or may not have \
+                     reached the remote. Fetch to see where {dst} is now.",
+                    link.display_url
+                ),
+                1,
+            ));
+        }
         // The remote-tracking reference of what was pushed (Git: "update by push").
         if let Some(oid) = new_value.into_inner() {
             for fetch_spec in &fetch_specs {
@@ -477,28 +584,14 @@ impl<'a> Engine<'a> {
         // An old value this repository does not have cannot be an ancestor: Git rejects that push as well.
         self.repo.graph_descendant_of(new, old).unwrap_or(false)
     }
+}
 
-    /// A `pre-push` hook of this repository would run for Git; the built-in engine does not run hooks.
-    fn check_pre_push_hook(&self) -> Result<()> {
-        let hooks = match self.config.get_path("core.hooksPath") {
-            Ok(path) => path,
-            Err(_) => self.repo.path().join("hooks"),
-        };
-        let found = std::fs::read_dir(&hooks).into_iter().flatten().flatten().any(|entry| {
-            let file = entry.file_name().to_string_lossy().to_string();
-            file == "pre-push" || file.strip_prefix("pre-push.").is_some_and(|rest| rest != "sample")
-        });
-        if found {
-            return Err(crate::network_error::refused(
-                "hooks/pre-push",
-                format!(
-                    "This repository has a pre-push hook ({}), which Simple Git Desktop does not run, so the push is \
-                     refused. Remove the hook, or push from a terminal.",
-                    hooks.join("pre-push").display()
-                ),
-            ));
-        }
-        Ok(())
+/// Whether the remote reported the update of `reference` as done: None when it did, else what to tell the person.
+fn push_outcome(reference: &str, accepted: &[String]) -> Option<String> {
+    if accepted.iter().any(|name| name == reference) {
+        None
+    } else {
+        Some(format!("the remote did not report an update of {reference}"))
     }
 }
 
@@ -695,7 +788,9 @@ impl Git {
                 }
                 None => remote.to_string(),
             };
-            let link = Link::new(self, &global, &address, profile, cancel)?;
+            // `url.<base>.insteadOf` decides where the engine connects; the repository keeps the address as typed.
+            let connect = instead_of(&global, &address);
+            let link = Link::new(self, &global, &connect, profile, cancel)?;
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {
                     report(progress_value);
@@ -735,7 +830,13 @@ impl Git {
             checkout.dry_run();
             let mut builder = RepoBuilder::new();
             builder.fetch_options(fetch).with_checkout(checkout).clone_local(CloneLocal::None);
-            builder.clone(&link.connect_url, &stage).map_err(|error| link.map_error(error))?;
+            let cloned = builder.clone(&link.connect_url, &stage).map_err(|error| link.map_error(error))?;
+            // The address the person typed (an SSH alias, an address `insteadOf` rewrites), not the one the connection
+            // was made to, is what the repository remembers, as with Git.
+            cloned
+                .remote_set_url("origin", &address)
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            drop(cloned);
             cancel.check()?;
             report(Progress::phase(Progress::FINISHING, false));
             if existed {
@@ -871,5 +972,18 @@ impl Git {
             None => Ok(None),
             Some(remote) => self.get_remote_page_for(location, &remote),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_push_succeeds_only_when_the_remote_reports_the_reference() {
+        let accepted = vec!["refs/heads/other".to_string()];
+        assert!(push_outcome("refs/heads/main", &accepted).is_some(), "no line for the reference is not a success");
+        assert!(push_outcome("refs/heads/main", &[]).is_some());
+        assert!(push_outcome("refs/heads/main", &["refs/heads/main".to_string()]).is_none());
     }
 }

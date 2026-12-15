@@ -12,8 +12,8 @@ mod harness;
 
 use harness::{PASSWORD, Scratch, USER, commit, count_launches, init, run_git, serial};
 use sgd_core::{
-    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, is_cancelled, needs_sign_in,
-    network_refused, redirect_refused, untrusted_certificate,
+    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, redirect_refused,
+    untrusted_certificate,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -211,4 +211,41 @@ fn a_second_certificate_in_one_operation_is_refused_and_gets_no_credentials() {
     assert_ne!(changed.accepted, changed.presented, "{changed:?}");
     let seen = requests(&server);
     assert!(!seen.is_empty() && seen.iter().all(|line| line.ends_with("auth=none")), "credentials were sent: {seen:?}");
+}
+
+// ---- 7: what a push reports ------------------------------------------------------------------------------------------
+
+/// Finding 7. A request to cancel that arrives once the objects are on their way was not ignored: the remote's own
+/// messages (`remote: ...`, here from a post-receive hook) were answered with "stop", so a push the server had applied
+/// was reported as cancelled. Now the push completes and says so.
+#[test]
+fn a_cancel_after_the_point_of_no_return_does_not_turn_a_finished_push_into_a_cancelled_one() {
+    gated!();
+    let scratch = Scratch::new("g2_cancel_push");
+    let servers = &init().servers;
+    let bare = servers.http.bare("g2-cancel");
+    let seed = scratch.work("seed-cancel");
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+    // the server says something after it received the pack
+    std::fs::write(bare.join("hooks").join("post-receive"), "#!/bin/sh\necho stored >&2\nexit 0\n").unwrap();
+    let git = engine();
+    let target = scratch.path("clone");
+    let address = format!("http://127.0.0.1:{}/g2-cancel.git", servers.http.port);
+    let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
+    commit(&target, "pushed.txt", "p\n", "to push");
+    run_git(&target, &["branch", "--set-upstream-to=origin/main"]);
+
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let writing = std::cell::Cell::new(false);
+    let progress = |report: sgd_core::Progress| {
+        if report.phase == "Writing objects" {
+            writing.set(true);
+            stop.cancel();
+        }
+    };
+    let result = no_launch(|| git.push_with_progress(&location, "main", None, Some(&progress), &cancel, None));
+    assert!(writing.get(), "the push never got to writing objects");
+    assert!(result.is_ok(), "the finished push was reported as: {:#}", result.unwrap_err());
+    assert_eq!(rev(&bare, "main"), rev(&target, "main"));
 }

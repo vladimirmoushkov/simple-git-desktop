@@ -72,7 +72,8 @@ fn git_value(directory: &Path, key: &str, global_only: bool) -> Option<(String, 
     let mut command = std::process::Command::new(common::git_executable());
     command.current_dir(directory).arg("config");
     if global_only {
-        command.arg("--global");
+        // `--global` alone ignores `include` directives; the app's global read follows them.
+        command.args(["--global", "--includes"]);
     }
     let output = command.args(["--show-scope", "--get", key]).output().expect("run git");
     if !output.status.success() {
@@ -191,7 +192,7 @@ fn include_if_gitdir_and_onbranch_are_followed_like_git() {
     let (path, location) = repo(&sandbox, "work");
     let extra_gitdir = sandbox.write(&sandbox.root, "by-folder.cfg", "[user]\n\tname = By Folder\n");
     let extra_branch = sandbox.write(&sandbox.root, "by-branch.cfg", "[user]\n\temail = branch@example.com\n");
-    let folder = format!("{}/", path.to_string_lossy().replace('\\', "/"));
+    let folder = format!("{}/", git_folder(&path));
     files.set_xdg("");
     files.set_home(&format!(
         "[includeIf \"gitdir:{folder}\"]\n\tpath = {}\n[includeIf \"onbranch:main\"]\n\tpath = {}\n",
@@ -217,4 +218,108 @@ fn the_search_folders_are_the_test_homes() {
     assert!(locations.config_global.iter().any(|file| file.starts_with(home())), "{locations:?}");
     assert!(git.locations().confirmed().is_some());
     assert!(locations.git_version.is_none());
+}
+
+fn forward(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The checkout's folder as Git spells it (long names, forward slashes), which is what `gitdir:` patterns are matched
+/// against: the temporary folder may be reached through a short (8.3) name.
+fn git_folder(path: &Path) -> String {
+    run(path, &["rev-parse", "--show-toplevel"]).trim().to_string()
+}
+
+#[test]
+fn include_if_gitdir_i_matches_ignoring_case_like_git() {
+    let files = GlobalFiles::take();
+    let sandbox = Sandbox::new("config_gitdir_i");
+    let (path, location) = repo(&sandbox, "work");
+    let extra = sandbox.write(&sandbox.root, "by-folder-i.cfg", "[user]\n\tname = By Folder I\n");
+    let shouted = format!("{}/", git_folder(&path).to_uppercase());
+    files.set_xdg("");
+    files.set_home(&format!("[includeIf \"gitdir/i:{shouted}\"]\n\tpath = {}\n", forward(&extra)));
+    let git = native();
+    assert_author_matches(&git, Some(&location), &path, "gitdir/i with another case");
+    // Not vacuous: Git itself follows the include here.
+    assert_eq!(git_value(&path, "user.name", false).unwrap().0, "By Folder I");
+    assert_eq!(git.configured_author(Some(&location)).unwrap().identity.name, "By Folder I");
+}
+
+#[test]
+fn a_relative_include_path_is_relative_to_the_file_that_includes_it() {
+    let files = GlobalFiles::take();
+    let sandbox = Sandbox::new("config_relative_include");
+    let (path, location) = repo(&sandbox, "work");
+    let global_extra = home().join("relative-include-global.cfg");
+    std::fs::write(&global_extra, "[user]\n\temail = relative-global@example.com\n").unwrap();
+    // The repository's own configuration: relative to .git/config.
+    let local_extra = path.join(".git").join("relative-include-local.cfg");
+    std::fs::write(&local_extra, "[user]\n\tname = Relative Local\n").unwrap();
+    files.set_xdg("");
+    files.set_home("[include]\n\tpath = relative-include-global.cfg\n");
+    run(&path, &["config", "include.path", "relative-include-local.cfg"]);
+    let git = native();
+    assert_author_matches(&git, Some(&location), &path, "relative includes");
+    let author = git.configured_author(Some(&location)).unwrap();
+    assert_eq!(author.identity.name, "Relative Local");
+    assert_eq!(author.identity.email, "relative-global@example.com");
+    assert_author_matches(&git, None, &path, "relative include, global only");
+    let _ = std::fs::remove_file(&global_extra);
+}
+
+#[test]
+fn include_if_gitdir_in_a_linked_worktree_matches_the_worktrees_git_directory_like_git() {
+    let files = GlobalFiles::take();
+    let sandbox = Sandbox::new("config_gitdir_linked");
+    let (main, _) = repo(&sandbox, "main");
+    let linked = sandbox.path(&["linked"]);
+    run(&main, &["worktree", "add", "--quiet", "-b", "side", linked.to_str().unwrap()]);
+    let by_main = sandbox.write(&sandbox.root, "by-main.cfg", "[user]\n\tname = By Main Folder\n");
+    let by_linked = sandbox.write(&sandbox.root, "by-linked.cfg", "[user]\n\temail = by-linked@example.com\n");
+    files.set_xdg("");
+    // A linked worktree's git directory is `main/.git/worktrees/linked`: inside main's folder, outside its own.
+    files.set_home(&format!(
+        "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+        git_folder(&main),
+        forward(&by_main),
+        git_folder(&linked),
+        forward(&by_linked),
+    ));
+    let git = native();
+    for (directory, case) in [(&main, "main checkout"), (&linked, "linked worktree")] {
+        let location = git.open(directory).expect("open");
+        assert_author_matches(&git, Some(&location), directory, case);
+    }
+    // Not vacuous: Git matches the main folder's pattern for both checkouts (the linked worktree's git directory is
+    // inside it) and the linked folder's pattern for neither.
+    assert_eq!(git_value(&main, "user.name", false).unwrap().0, "By Main Folder");
+    assert_eq!(git_value(&linked, "user.name", false).unwrap().0, "By Main Folder");
+    assert!(git_value(&linked, "user.email", false).is_none_or(|(email, _)| email != "by-linked@example.com"));
+}
+
+#[test]
+fn include_if_hasconfig_is_declined_not_ignored() {
+    let files = GlobalFiles::take();
+    let sandbox = Sandbox::new("config_hasconfig");
+    let (path, location) = repo(&sandbox, "work");
+    run(&path, &["remote", "add", "origin", "https://example.com/team/work.git"]);
+    let extra = sandbox.write(&sandbox.root, "by-remote.cfg", "[user]\n\tname = By Remote\n");
+    files.set_xdg("");
+    files.set_home(&format!(
+        "[includeIf \"hasconfig:remote.*.url:https://example.com/**\"]\n\tpath = {}\n",
+        forward(&extra)
+    ));
+    // Git follows the include.
+    assert_eq!(git_value(&path, "user.name", false).unwrap().0, "By Remote");
+    // libgit2 1.9.7 does not: every read that would show the difference says so.
+    let git = native();
+    let error = git.open(&path).unwrap_err();
+    let found = sgd_core::unsupported(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert!(found.requirement.contains("hasconfig"), "{found:?}");
+    let error = git.configured_author(Some(&location)).unwrap_err();
+    assert!(sgd_core::unsupported(&error).is_some_and(|u| u.requirement.contains("hasconfig")), "{error:#}");
+    let error = git.configured_author(None).unwrap_err();
+    assert!(sgd_core::unsupported(&error).is_some(), "{error:#}");
+    assert!(git.cli_attempts().is_empty());
 }

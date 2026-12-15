@@ -193,10 +193,12 @@ fn another_object_format_is_unsupported_not_guessed() {
         .status()
         .map(|status| status.success())
         .unwrap_or(false);
-    if !made {
-        eprintln!("this Git cannot make a sha256 repository: case skipped, not counted as a pass");
-        return;
-    }
+    // Git 2.29 and later make sha256 repositories, and the app needs 2.36: not being able to is the test machine's
+    // fault, said loudly. A skipped case is never counted as a pass.
+    assert!(
+        made,
+        "this Git cannot make a sha256 repository (git init --object-format=sha256); the app needs Git 2.36+"
+    );
     let error = native().open(&repo).unwrap_err();
     assert!(unsupported(&error).is_some(), "{error:#}");
 }
@@ -236,4 +238,57 @@ fn core_worktree_is_unsupported_not_guessed() {
     run_with(&[], &repo, &["config", "core.worktree", elsewhere.to_str().unwrap()]);
     let error = native().open(&repo).unwrap_err();
     assert!(unsupported(&error).is_some(), "{error:#}");
+}
+
+#[test]
+fn a_dot_git_file_pointing_at_a_missing_git_directory_fails_as_git_fails() {
+    let sandbox = Sandbox::new("open_dot_git_missing_target");
+    let broken = sandbox.path(&["broken"]);
+    std::fs::create_dir_all(&broken).unwrap();
+    let missing = sandbox.path(&["not-there.git"]);
+    std::fs::write(broken.join(".git"), format!("gitdir: {}\n", missing.display().to_string().replace('\\', "/")))
+        .unwrap();
+    assert!(oracle(&[], &broken).is_none(), "Git opened a checkout whose git directory is missing");
+    let git = native();
+    let error = git.open(&broken).unwrap_err();
+    assert!(unsupported(&error).is_none(), "{error:#}");
+    assert!(git.cli_attempts().is_empty());
+}
+
+#[test]
+fn core_bare_true_in_a_normal_layout_opens_as_git_does() {
+    let sandbox = Sandbox::new("open_core_bare_normal_layout");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    run(&repo, &["config", "core.bare", "true"]);
+    // Git treats it as a bare repository with no working folder, from the checkout's folder too.
+    compare(&repo, "core.bare=true next to a working folder");
+    assert!(native().open(&repo).unwrap().worktree_path.is_none());
+}
+
+#[test]
+fn a_held_index_lock_does_not_keep_a_checkout_from_opening_or_reading() {
+    let sandbox = Sandbox::new("open_index_lock");
+    let repo = sandbox.init("repo");
+    sandbox.write(&repo, "a.txt", "one\n");
+    sandbox.commit(&repo, "first");
+    sandbox.write(&repo, "a.txt", "two\n");
+    sandbox.write(&repo, "new.txt", "new\n");
+    let summary = |status: &sgd_core::RepositoryStatus| -> Vec<String> {
+        status.changes.iter().map(|c| format!("{}{} {}", c.index_code, c.worktree_code, c.path)).collect()
+    };
+    // Another program (an editor's `git status`, a commit in progress) holds the lock.
+    let lock = repo.join(".git").join("index.lock");
+    std::fs::write(&lock, "").unwrap();
+    let git = native();
+    let location = git.open(&repo).expect("open while the lock is held");
+    let held = git.status(&location).expect("a held lock is not 'not supported'");
+    let expected = summary(&common::git().status_command(&location).expect("Git's own status"));
+    assert_eq!(summary(&held), expected);
+    assert_eq!(expected, [".M a.txt", "?? new.txt"].map(String::from));
+    // It goes away: the next read is the same, nothing to recover from.
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(summary(&git.status(&location).unwrap()), expected);
+    assert!(git.cli_attempts().is_empty(), "{:?}", git.cli_attempts());
 }

@@ -782,6 +782,9 @@ fn a_git_path_saved_by_an_earlier_version_is_never_run_and_is_written_back_uncha
     rig.open(cx, &repo);
     drain(cx, 100);
     let attempts_after_open = git.cli_attempts();
+    // Idle for 5 s of simulated time, past the 2 s prewarm: nothing more is asked for.
+    drain(cx, 5000);
+    assert_eq!(git.cli_attempts(), attempts_after_open, "the idle shell asked for a Git program");
     // Settings opens, Copy diagnostics copies, and the old path is still there, unrun and unchanged.
     assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
     let settings = rig.dialog::<SettingsDialog>(cx);
@@ -1024,6 +1027,23 @@ fn the_offer_asks_once_after_the_startup_open_and_counts_folders_that_exist(cx: 
     let mut reloaded = SettingsStore::new(SettingsLocation::new(rig._folder.path(&["settings.json"])));
     reloaded.load();
     assert!(reloaded.current().speed_up_git_offered);
+}
+
+#[gpui::test]
+fn the_offer_is_not_made_under_the_built_in_engine_and_keeps_its_one_time_flag(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("offer-built-in");
+    let first = repository(&sandbox, "first");
+    let second = repository(&sandbox, "second");
+    let git = Git::native(Vec::new());
+    let rig = Rig::with_git(cx, git.clone(), |settings| {
+        settings.speed_up_git_offered = false;
+        settings.recent.extend([recent(&first), recent(&second)]);
+    });
+    rig.start(cx, Some(&first));
+    drain(cx, 5000);
+    assert_eq!(rig.notice(cx), None, "the built-in engine cannot speed Git up, so nothing is offered");
+    assert!(!rig.current_settings(cx).speed_up_git_offered, "the one-time flag was used up by an offer never made");
+    assert!(rig.notice_buttons(cx).is_empty());
 }
 
 #[gpui::test]

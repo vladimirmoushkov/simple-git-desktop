@@ -1,0 +1,209 @@
+//! The built-in engine has no command route: a read that has two routes (in-process, then a Git program) and whose
+//! in-process answer declines is `Unsupported` with that reason, and no Git program is asked for (no attempt is
+//! recorded). Each case below is one such read, set up so the in-process answer declines.
+//!
+//! The same reads answer in-process on an ordinary repository: those controls are asserted first, so a decline here is
+//! the case's doing and not a broken fixture. Git (the installed one) only builds the fixtures.
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::{Cancel, DiffKind, DiffRequest, Git, ReadOptions, RepositoryLocation, Unsupported, unsupported};
+use std::path::PathBuf;
+
+fn native() -> Git {
+    common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
+    Git::native(Vec::new())
+}
+
+struct Fixture {
+    _sandbox: Sandbox,
+    path: PathBuf,
+    git: Git,
+    location: RepositoryLocation,
+    tip: String,
+}
+
+fn fixture(name: &str) -> Fixture {
+    let sandbox = Sandbox::new(name);
+    let path = sandbox.init("repo");
+    sandbox.write(&path, "a.txt", "one\n");
+    sandbox.write(&path, "b.txt", "two\n");
+    sandbox.commit(&path, "first");
+    sandbox.write(&path, "a.txt", "one changed\n");
+    let tip = sandbox.commit(&path, "second");
+    // An uncommitted edit, so the working patch of a.txt has lines.
+    sandbox.write(&path, "a.txt", "one working copy\n");
+    let git = native();
+    let location = git.open(&path).expect("open");
+    Fixture { _sandbox: sandbox, path, git, location, tip }
+}
+
+/// The error is `Unsupported` with a reason of its own (not the refused command's text), and nothing was asked for.
+fn assert_declined<T: std::fmt::Debug>(result: anyhow::Result<T>, git: &Git, case: &str) -> Unsupported {
+    let error = result.expect_err(case);
+    let found = unsupported(&error).unwrap_or_else(|| panic!("{case}: not Unsupported: {error:#}")).clone();
+    assert!(!found.requirement.is_empty(), "{case}: no reason");
+    assert!(
+        !found.requirement.contains("which the built-in Git engine does not run"),
+        "{case}: the reason is the refused command's, not the decline's: {found:?}"
+    );
+    assert!(git.cli_attempts().is_empty(), "{case}: a Git program was asked for: {:?}", git.cli_attempts());
+    found
+}
+
+fn worktree_request(fixture: &Fixture, kind: DiffKind) -> DiffRequest {
+    DiffRequest {
+        directory: fixture.location.worktree_path.clone().expect("a checkout"),
+        path: "a.txt".into(),
+        old_path: None,
+        kind,
+        commit: None,
+        parent: None,
+        ignore_whitespace: false,
+        full_context: false,
+    }
+}
+
+#[test]
+fn history_older_than_the_newest_256_commits_is_unsupported_with_its_reason() {
+    let f = fixture("native_history_paging");
+    // Control: the first page is read in-process.
+    let page = f.git.history_page(&f.location, &f.tip, 0, 200).expect("the first page");
+    assert_eq!(page.items.len(), 2);
+    assert!(f.git.cli_attempts().is_empty());
+    // Page 2 starts at 200 and asks for 201: past what the engine reads.
+    let found = assert_declined(f.git.history_page(&f.location, &f.tip, 1, 200), &f.git, "page 2");
+    assert!(found.requirement.contains("256"), "{found:?}");
+    assert_eq!(found.operation, "history");
+    // A name that is not a commit ID is not resolved by a Git program either.
+    assert_declined(f.git.history_page(&f.location, "main", 0, 200), &f.git, "a branch name");
+}
+
+#[test]
+fn a_history_search_of_the_messages_is_unsupported_with_its_reason() {
+    let f = fixture("native_history_search");
+    assert_declined(f.git.history_search_page(&f.location, &f.tip, "first", 0, 50), &f.git, "message search");
+    // Control: a commit ID that exists is found in-process.
+    let found = f.git.history_search_page(&f.location, &f.tip, &f.tip[..12], 0, 50).expect("by ID");
+    assert_eq!(found.items.len(), 1);
+    assert!(f.git.cli_attempts().is_empty());
+}
+
+#[test]
+fn the_files_of_a_commit_in_a_bare_repository_or_a_large_index_are_unsupported_with_their_reason() {
+    let f = fixture("native_commit_files");
+    // Control: a small checkout answers in-process.
+    let files = f.git.commit_files(&f.location, &f.tip, None).expect("commit files");
+    assert_eq!(files.len(), 1);
+    assert!(f.git.cli_attempts().is_empty());
+
+    // An index over the limit (the limit is lowered instead of writing 12,000 files).
+    f.git.set_read_options(ReadOptions { native_status_entry_limit: 1, ..Default::default() });
+    let found = assert_declined(f.git.commit_files(&f.location, &f.tip, None), &f.git, "a large index");
+    assert!(found.requirement.contains("index"), "{found:?}");
+
+    // A bare repository.
+    let sandbox = Sandbox::new("native_commit_files_bare");
+    let bare = sandbox.path(&["bare.git"]);
+    run(&f.path, &["clone", "--quiet", "--bare", f.path.to_str().unwrap(), bare.to_str().unwrap()]);
+    let git = native();
+    let location = git.open(&bare).expect("open bare");
+    assert!(location.worktree_path.is_none());
+    let found = assert_declined(git.commit_files(&location, &f.tip, None), &git, "a bare repository");
+    assert!(found.requirement.contains("bare"), "{found:?}");
+}
+
+#[test]
+fn a_patch_that_is_not_made_in_process_is_unsupported_with_its_reason() {
+    let f = fixture("native_patch");
+    // Control: a small working file's patch is made in-process.
+    let lines = f.git.patch(&f.location, &worktree_request(&f, DiffKind::Worktree)).expect("patch");
+    assert!(!lines.is_empty());
+    assert!(f.git.cli_attempts().is_empty());
+    // An untracked file.
+    std::fs::write(f.path.join("new.txt"), "new\n").unwrap();
+    let mut request = worktree_request(&f, DiffKind::Untracked);
+    request.path = "new.txt".into();
+    let found = assert_declined(f.git.patch(&f.location, &request), &f.git, "untracked");
+    assert!(found.requirement.contains("untracked"), "{found:?}");
+    // A renamed file, a patch with full context, one ignoring whitespace.
+    let mut renamed = worktree_request(&f, DiffKind::Worktree);
+    renamed.old_path = Some("old.txt".into());
+    assert_declined(f.git.patch(&f.location, &renamed), &f.git, "renamed");
+    let mut full = worktree_request(&f, DiffKind::Worktree);
+    full.full_context = true;
+    assert_declined(f.git.patch(&f.location, &full), &f.git, "full context");
+    // The text of a side for colouring that the in-process read cannot give.
+    let mut side = worktree_request(&f, DiffKind::Index);
+    side.path = "missing.txt".into();
+    let _ = f.git.side_text(&f.location, &side, false);
+    assert!(f.git.cli_attempts().is_empty(), "side_text: {:?}", f.git.cli_attempts());
+}
+
+#[test]
+fn an_inventory_the_engine_cannot_read_is_unsupported_with_its_reason() {
+    let f = fixture("native_inventory");
+    let inventory = f.git.read_inventory(&f.location, None).expect("control");
+    assert_eq!(inventory.branches.len(), 1);
+    assert!(f.git.cli_attempts().is_empty());
+    // An include in the repository's configuration is left to Git by the in-process read.
+    std::fs::write(f.path.join(".git").join("extra.cfg"), "[core]\n\tabbrev = 10\n").unwrap();
+    run(&f.path, &["config", "include.path", "extra.cfg"]);
+    let git = native();
+    let location = git.open(&f.path).expect("open");
+    assert_declined(git.read_inventory(&location, None), &git, "an included configuration file");
+}
+
+#[test]
+fn a_stash_list_the_engine_cannot_read_is_unsupported_with_its_reason() {
+    let f = fixture("native_stash");
+    run(&f.path, &["stash", "push", "--quiet", "-m", "saved"]);
+    let git = native();
+    let location = git.open(&f.path).expect("open");
+    // Control.
+    assert_eq!(git.stashes(&location).expect("stashes").len(), 1);
+    assert!(git.cli_attempts().is_empty());
+    // A grafts file changes what Git lists: the in-process read declines.
+    std::fs::create_dir_all(f.path.join(".git").join("info")).unwrap();
+    std::fs::write(f.path.join(".git").join("info").join("grafts"), "").unwrap();
+    assert_declined(git.stashes(&location), &git, "a grafts file");
+}
+
+#[test]
+fn sync_tips_and_ranges_the_engine_cannot_read_are_unsupported_with_their_reason() {
+    let f = fixture("native_sync");
+    // Control: HEAD is read in-process, and a branch with no upstream has none.
+    let tips = f.git.read_sync_tips(&f.location).expect("tips");
+    assert_eq!(tips.head.as_deref(), Some(f.tip.as_str()));
+    assert!(tips.upstream.is_none());
+    assert!(f.git.cli_attempts().is_empty());
+    // A range is a `git log`, with no in-process route yet.
+    assert_declined(f.git.list_unpublished_commits(&f.location, 6), &f.git, "unpublished commits");
+    // The sync card's newest unpublished commit is a `git log` too.
+    assert_declined(f.git.read_pending_tip(&f.location, &f.tip, true, &Cancel::new()), &f.git, "pending tip");
+    // HEAD at a commit that is not in the repository: the in-process read declines.
+    std::fs::write(f.path.join(".git").join("HEAD"), format!("{}\n", "1".repeat(40))).unwrap();
+    let git = native();
+    let location = git.open(&f.path).expect("open");
+    assert_declined(git.read_sync_tips(&location), &git, "HEAD at a missing commit");
+}
+
+#[test]
+fn the_startup_read_shares_the_apps_engine() {
+    let f = fixture("native_startup_shared");
+    let result = sgd_core::start_read(f.path.clone(), f.git.clone()).wait().expect("not taken yet").expect("read");
+    // A refused read on the startup read's Git is recorded on the app's own instance: one engine, not two.
+    let _ = result.git.worktrees(&result.location);
+    assert_eq!(f.git.cli_attempts(), ["worktree"]);
+}
+
+#[test]
+fn speed_up_git_is_unsupported_with_its_reason_before_anything_is_asked_for() {
+    let f = fixture("native_speed_up");
+    let cancel = Cancel::new();
+    let found = assert_declined(f.git.read_speed_up(&f.location, &cancel), &f.git, "read");
+    assert_eq!(found.operation, "Speed up Git");
+    assert_declined(f.git.apply_speed_up(&f.location, &cancel), &f.git, "apply");
+    assert_declined(f.git.remove_speed_up(&f.location, &cancel), &f.git, "remove");
+}

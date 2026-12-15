@@ -35,6 +35,11 @@ fn start(cx: &mut TestAppContext, checkout: Option<&Path>) -> (Harness, Git) {
     });
     assert!(settled, "the open did not finish");
     common::drain(cx, 100);
+    // An idle shell asks for nothing: 5 s of simulated time, past the 2 s the settings feature waits before its
+    // prewarm (`settings_feature.rs`) and the 1.5 s warm-up the C# app had, adds no attempt.
+    let before = git.cli_attempts();
+    common::drain(cx, 5000);
+    assert_eq!(git.cli_attempts(), before, "the idle shell asked for a Git program");
     (harness, git)
 }
 
@@ -46,10 +51,10 @@ fn error_text(harness: &Harness, cx: &mut TestAppContext) -> Option<String> {
 /// checkout open, these may be refused (`Unsupported`) and recorded; nothing else may be. Never `version`, `var`,
 /// `diff-tree`, `rev-parse` or any discovery. Wave 2 empties this list. What each name is, as seen in the tests:
 /// `for-each-ref` (the branch list and the worktree selector's branches), `worktree` (`worktree list`), `remote` (the
-/// remote names), `log` (the sync card's pending tip, `log --max-count=1 <tip> --not --remotes`), `diff` (the first
-/// untracked file's `diff --no-index` comparison), and `stash`, `branch`, `submodule` (their lists).
-const ALLOWED_REFUSED_AFTER_OPEN: [&str; 8] =
-    ["worktree", "for-each-ref", "stash", "remote", "branch", "submodule", "log", "diff"];
+/// remote names), and `stash`, `branch`, `submodule` (their lists). A read that has an in-process route too (History
+/// pages, a patch, the sync card's commit range, the inventory, the stash list) is `Unsupported` with its reason
+/// and records nothing, so `log` and `diff` are not here (`sgd_core/tests/native_no_command_route.rs`).
+const ALLOWED_REFUSED_AFTER_OPEN: [&str; 6] = ["worktree", "for-each-ref", "stash", "remote", "branch", "submodule"];
 
 /// What this instance was refused is a subset of the allow-list.
 fn assert_only_allowed_attempts(git: &Git) {
@@ -175,6 +180,23 @@ fn no_path_shows_the_welcome_state_and_does_no_git_work(cx: &mut TestAppContext)
     assert!(!harness.controller.read_with(cx, |c, _| c.has_session()));
     assert!(!harness.controller.read_with(cx, |c, _| c.is_opening()));
     assert_eq!(error_text(&harness, cx), None);
-    common::drain(cx, 300);
+    common::drain(cx, 5000);
     assert_nothing_asked_for_git(&git);
+}
+
+#[gpui::test]
+fn a_held_index_lock_does_not_keep_the_checkout_from_opening(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("git_missing_index_lock");
+    let checkout = sandbox.repository("locked", &[("a.txt", "one\n")]);
+    sandbox.write(&checkout, "a.txt", "changed\n");
+    // Another program (an editor's status, a commit in progress) holds the index lock at the moment of the open.
+    let lock = checkout.join(".git").join("index.lock");
+    std::fs::write(&lock, "").unwrap();
+    let (harness, git) = start(cx, Some(&checkout));
+    assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "{:?}", error_text(&harness, cx));
+    assert_eq!(error_text(&harness, cx), None);
+    assert_eq!(harness.unstaged_paths(cx), ["a.txt"]);
+    // The lock goes away and a refresh reads the same.
+    std::fs::remove_file(&lock).unwrap();
+    assert_only_allowed_attempts(&git);
 }

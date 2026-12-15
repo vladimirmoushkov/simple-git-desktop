@@ -30,6 +30,13 @@ mod native;
 mod native_open;
 mod native_patch;
 mod network;
+mod network_auth;
+mod network_conn;
+mod network_error;
+mod network_native;
+mod network_policy;
+mod network_refs;
+mod network_ssh;
 pub mod operations;
 mod parse;
 mod patchformat;
@@ -73,6 +80,11 @@ pub(crate) use comparison::patch_arguments;
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
+pub use network_auth::{CredentialStore, StoredCredential, SystemCredentialStore};
+pub use network_error::{
+    HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, SignInReason, UnknownHostKey, UntrustedCertificate,
+    host_key_changed, needs_passphrase, needs_sign_in, network_refused, unknown_host_key, untrusted_certificate,
+};
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;
 pub use reads::status_arguments;
@@ -121,6 +133,8 @@ struct Inner {
     locations: OnceLock<locations::GitLocationResolver>,
     /// Where the built-in engine reads configuration (native mode only; see `config_context`).
     config: OnceLock<config_context::ConfigContext>,
+    /// Sign-ins, approvals and trust decisions of the network engine (`network_auth.rs`).
+    network: network_auth::NetworkSettings,
 }
 
 /// "git version 2.46.2.windows.1" gives (2, 46, 2).
@@ -184,6 +198,7 @@ impl Git {
                 state: Default::default(),
                 locations: OnceLock::new(),
                 config: OnceLock::new(),
+                network: Default::default(),
             }),
         }
     }

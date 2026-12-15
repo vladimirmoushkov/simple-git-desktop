@@ -59,6 +59,9 @@ impl Git {
             Flavour::Plain => None,
         };
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
+            if self.is_native() {
+                return self.native_fetch(location, cancel, progress, authentication);
+            }
             let directory = location.command_directory();
             let remote = if authentication.is_some_and(|a| !a.is_empty()) {
                 self.fetch_remote(directory, Some(cancel))?
@@ -164,6 +167,9 @@ impl Git {
             Flavour::Plain => (None, None),
         };
         self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
+            if self.is_native() {
+                return self.native_push(location, branch, first_remote, cancel, progress, authentication);
+            }
             let directory = require_worktree(location)?;
             let tracked = matches!(flavour, Flavour::Tracked(_));
             if let Some(tracking) = self.find_upstream_cancellable(&directory, branch, lock_cancel)? {
@@ -213,6 +219,9 @@ impl Git {
     ) -> Result<()> {
         self.in_write_lock_with_progress(location, cancel, progress, None, || {
             cancel.check()?;
+            if self.is_native() {
+                return self.native_rewrite_remote(location, rewrite, progress, cancel, authentication);
+            }
             let directory = self.verify_remote_rewrite(location, rewrite)?;
             cancel.check()?;
             let args: Vec<String> = [
@@ -279,6 +288,9 @@ impl Git {
         authentication: Option<&GitAuthentication>,
     ) -> Result<RepositoryLocation> {
         let (path, parent) = self.check_clone(remote, directory, authentication)?;
+        if self.is_native() {
+            return self.native_clone(remote, &path, &parent, None, cancel, authentication);
+        }
         let args: Vec<String> = ["clone", "--", remote, &path.to_string_lossy()].map(String::from).into();
         let result = self.run_transport(&parent, &args, Some(cancel), authentication, false, false, None)?;
         result.ensure_success(&[])?;
@@ -297,6 +309,9 @@ impl Git {
     ) -> Result<RepositoryLocation> {
         let (path, parent) = self.check_clone(remote, directory, authentication)?;
         cancel.check()?;
+        if self.is_native() {
+            return self.native_clone(remote, &path, &parent, progress, cancel, authentication);
+        }
         let existed = path.try_exists()?;
         if existed {
             check_empty_destination(&path, None)?;
@@ -405,7 +420,11 @@ impl Git {
         }
         let path = full_path(directory);
         let parent = path.parent().ok_or_else(|| invalid_argument("Choose a parent folder."))?.to_path_buf();
-        if let Some(profile) = authentication {
+        // The built-in engine starts no SSH client, so a profile's client program is unused there; the profile is
+        // checked against the address when the connection is made.
+        if let Some(profile) = authentication
+            && !self.is_native()
+        {
             profile.validate(remote)?;
         }
         Ok((path, parent))
@@ -413,6 +432,9 @@ impl Git {
 
     /// The names of the repository's remotes (`git remote`).
     pub fn list_remotes(&self, location: &RepositoryLocation) -> Result<Vec<String>> {
+        if self.is_native() {
+            return self.native_list_remotes(location);
+        }
         let result = self.run(location.command_directory(), &["remote"])?;
         result.ensure_success(&[])?;
         Ok(lines(&result.output).into_iter().map(String::from).collect())
@@ -421,6 +443,9 @@ impl Git {
     /// The web page of a branch's remote: the tracked remote's, else `origin`, else the first remote (C#:
     /// `GetRemotePageAsync`). The address is an absolute URL as text; None when the remote has no web page.
     pub fn get_remote_page(&self, location: &RepositoryLocation, branch: Option<&str>) -> Result<Option<String>> {
+        if self.is_native() {
+            return self.native_get_remote_page(location, branch);
+        }
         let mut remote: Option<String> = None;
         if let Some(branch) = branch {
             let key = format!("branch.{branch}.remote");
@@ -445,6 +470,9 @@ impl Git {
     /// The web page of one remote (C#: `GetRemotePageForAsync`): an HTTPS address from an http, https or ssh URL or
     /// from `user@host:owner/repo`, without credentials, query and the `.git` suffix.
     pub fn get_remote_page_for(&self, location: &RepositoryLocation, remote: &str) -> Result<Option<String>> {
+        if self.is_native() {
+            return Ok(remote_page(self.native_remote_url(location, remote)?.trim()));
+        }
         let result = self.run(location.command_directory(), &["remote", "get-url", "--", remote])?;
         result.ensure_success(&[])?;
         Ok(remote_page(result.output.trim()))
@@ -520,7 +548,7 @@ fn is_host_name(name: &str) -> bool {
     })
 }
 
-fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
+pub(crate) fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
     for entry in fs::read_dir(path)? {
         if Some(entry?.path().as_path()) != stage {
             return Err(git_error("The destination is no longer empty. Choose an empty folder.", -1));
@@ -530,7 +558,7 @@ fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
 }
 
 /// Retry while a cancelled process releases its files. Never empty the clone dialog's destination.
-fn remove_clone(path: &Path) {
+pub(crate) fn remove_clone(path: &Path) {
     for _ in 0..10 {
         if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir()) {
             return;

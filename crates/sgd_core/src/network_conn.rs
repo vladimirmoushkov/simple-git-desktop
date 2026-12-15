@@ -1,0 +1,619 @@
+//! One connection of the built-in network engine: where it goes (the address after `ssh_config`), how it signs in, how
+//! it decides whether to trust the server, and what a failure of libgit2's transport means for the person. libgit2
+//! does the transport (WinHTTP, SecureTransport or OpenSSL for HTTPS, libssh2 for SSH); this file is the policy around
+//! it. Nothing here starts a program.
+
+use crate::Git;
+use crate::cancel::{Cancel, Cancelled};
+use crate::network_auth::{NetworkSettings, StoredCredential};
+use crate::network_error::{
+    HostKeyChanged, NeedsPassphrase, NeedsSignIn, SignInReason, UnknownHostKey, UntrustedCertificate, refused,
+};
+use crate::network_policy::{RemoteSettings, check_remote, is_http, is_ssh};
+use crate::network_ssh::{
+    Context, DiskFiles, HostKeyCheck, SshSettings, check_host_key, fingerprint, key_needs_passphrase, key_type_of,
+    parse_known_hosts, resolve,
+};
+use crate::process::git_error;
+use crate::transport::{GitAuthentication, GitAuthenticationKind, Url};
+use anyhow::Result;
+use git2::cert::Cert;
+use git2::{CertificateCheckStatus, Config, Cred, CredentialType, Error as GitError, ProxyOptions, RemoteCallbacks};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+
+/// `HOME`; on Windows then `HOMEDRIVE` + `HOMEPATH`, then `USERPROFILE` (this instance's variables first).
+pub(crate) fn home_directory(git: &Git) -> Option<PathBuf> {
+    let get = |key: &str| git.variable(key).filter(|value| !value.is_empty());
+    if let Some(home) = get("HOME") {
+        return Some(PathBuf::from(home));
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    if let (Some(drive), Some(path)) = (get("HOMEDRIVE"), get("HOMEPATH")) {
+        let combined = PathBuf::from(format!("{drive}{path}"));
+        if combined.is_dir() {
+            return Some(combined);
+        }
+    }
+    get("USERPROFILE").map(PathBuf::from)
+}
+
+#[derive(Debug, Clone)]
+enum SshMethod {
+    Agent,
+    Key { private: PathBuf, public: Option<PathBuf> },
+}
+
+/// The most key and agent tries of one connection. A server allows a handful (OpenSSH: six) before it hangs up.
+const MAXIMUM_SSH_TRIES: usize = 8;
+/// One ask and one retry for a password or token.
+const MAXIMUM_HTTP_TRIES: u32 = 2;
+
+#[derive(Default)]
+struct LinkState {
+    http_tries: Cell<u32>,
+    ssh_next: Cell<usize>,
+    methods: RefCell<Option<Vec<SshMethod>>>,
+    /// The key a passphrase was just used for (a wrong one shows up as a file error).
+    last_key: RefCell<Option<(PathBuf, bool)>>,
+    needs_passphrase: RefCell<Option<NeedsPassphrase>>,
+    error: RefCell<Option<anyhow::Error>>,
+    tried_http: RefCell<Vec<StoredCredential>>,
+    /// A certificate the system did not vouch for, kept in case the connection fails because of it.
+    pending_certificate: RefCell<Option<(String, Vec<u8>)>>,
+}
+
+/// What one connection to a remote needs.
+pub(crate) struct Link<'a> {
+    pub git: &'a Git,
+    pub cancel: &'a Cancel,
+    pub settings: RemoteSettings,
+    /// The address as the repository names it, with no password (for messages and FETCH_HEAD).
+    pub display_url: String,
+    /// The address libgit2 connects to: the same, with `ssh_config`'s host name, user and port applied.
+    pub connect_url: String,
+    host: String,
+    port: u16,
+    ssh: Option<SshSettings>,
+    ssh_user: Option<String>,
+    home: Option<PathBuf>,
+    profile: Option<&'a GitAuthentication>,
+    state: LinkState,
+}
+
+/// The pieces of an SSH address.
+struct SshAddress {
+    user: Option<String>,
+    host: String,
+    port: Option<u16>,
+    /// The path as it is sent to the server (`/x` for `ssh://h/x`, `x` for `h:x`).
+    path: String,
+    scp: bool,
+}
+
+fn parse_ssh_address(url: &str) -> Option<SshAddress> {
+    if let Some(parsed) = Url::parse(url) {
+        let user = (!parsed.user_info.is_empty()).then(|| parsed.user_info.split(':').next().unwrap_or("").to_string());
+        let path =
+            if parsed.query.is_empty() { parsed.path.clone() } else { format!("{}?{}", parsed.path, parsed.query) };
+        return Some(SshAddress { user, host: parsed.host, port: parsed.port, path, scp: false });
+    }
+    let (user, rest) = match url.split_once('@') {
+        Some((user, rest)) if !user.contains(['/', ':']) => (Some(user.to_string()), rest),
+        _ => (None, url),
+    };
+    let (host, path) = rest.split_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    Some(SshAddress { user, host: host.to_string(), port: None, path: path.to_string(), scp: true })
+}
+
+/// The address with `ssh_config` applied: another host name, a user, a port.
+fn rewrite_ssh_url(address: &SshAddress, settings: &SshSettings) -> String {
+    let host = settings.host_name.clone().unwrap_or_else(|| address.host.clone());
+    let user = address.user.clone().or_else(|| settings.user.clone());
+    let port = address.port.or(settings.port);
+    let user_part = user.map(|user| format!("{user}@")).unwrap_or_default();
+    let host_part = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
+    match (address.scp, port.filter(|port| *port != 22)) {
+        (true, None) => format!("{user_part}{host_part}:{}", address.path),
+        (true, Some(port)) => {
+            // `ssh://` has no relative paths: `~/` is the form libgit2 turns back into a home-relative one
+            let path =
+                if address.path.starts_with('/') { address.path.clone() } else { format!("/~/{}", address.path) };
+            format!("ssh://{user_part}{host_part}:{port}{path}")
+        }
+        (false, port) => {
+            let port_part = port.map(|port| format!(":{port}")).unwrap_or_default();
+            format!("ssh://{user_part}{host_part}{port_part}{}", address.path)
+        }
+    }
+}
+
+/// The address without a password (Git writes that form to FETCH_HEAD and shows it in messages).
+pub(crate) fn anonymize_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let (authority, tail) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, ""),
+    };
+    match authority.rfind('@') {
+        Some(at) if authority[..at].contains(':') || scheme.starts_with("http") => {
+            format!("{scheme}://{}{tail}", &authority[at + 1..])
+        }
+        _ => url.to_string(),
+    }
+}
+
+impl<'a> Link<'a> {
+    /// Checks the settings for `url` and works out the connection. Fails, naming the setting, for what the engine
+    /// refuses.
+    pub(crate) fn new(
+        git: &'a Git,
+        config: &Config,
+        url: &str,
+        profile: Option<&'a GitAuthentication>,
+        cancel: &'a Cancel,
+    ) -> Result<Link<'a>> {
+        let settings = check_remote(git, config, url)?;
+        let home = home_directory(git);
+        let mut link = Link {
+            git,
+            cancel,
+            settings,
+            display_url: anonymize_url(url),
+            connect_url: url.to_string(),
+            host: String::new(),
+            port: 0,
+            ssh: None,
+            ssh_user: None,
+            home,
+            profile,
+            state: LinkState::default(),
+        };
+        if is_ssh(url)
+            && crate::network_policy::local_path(url).is_none()
+            && let Some(address) = parse_ssh_address(url)
+        {
+            let files = DiskFiles;
+            let context = Context {
+                home: link.home.as_deref(),
+                host: &address.host,
+                user: address.user.as_deref(),
+                files: &files,
+            };
+            let resolved = resolve(&context)?;
+            link.connect_url = rewrite_ssh_url(&address, &resolved);
+            link.host = resolved.host_name.clone().unwrap_or_else(|| address.host.clone());
+            link.port = address.port.or(resolved.port).unwrap_or(22);
+            link.ssh_user = address.user.or_else(|| resolved.user.clone()).or_else(|| local_user(git));
+            link.ssh = Some(resolved);
+        } else if let Some(parsed) = Url::parse(url) {
+            link.host = parsed.host.clone();
+            link.port = parsed.port.or(parsed.default_port()).unwrap_or(0);
+        }
+        if let Some(profile) = link.profile {
+            link.check_profile(profile, url)?;
+        }
+        Ok(link)
+    }
+
+    fn check_profile(&self, profile: &GitAuthentication, url: &str) -> Result<()> {
+        match profile.kind {
+            GitAuthenticationKind::GitDefaults => {}
+            GitAuthenticationKind::HttpsGcm => {
+                if !is_http(url) {
+                    return Err(crate::cancel::invalid_argument("Choose an HTTPS URL for Git Credential Manager."));
+                }
+            }
+            kind => {
+                if !is_ssh(url) {
+                    return Err(crate::cancel::invalid_argument("Choose an SSH URL for this authentication method."));
+                }
+                if kind == GitAuthenticationKind::OpenSshKey {
+                    let found = profile.key_path.as_deref().is_some_and(|path| Path::new(path).is_file());
+                    if !found {
+                        return Err(crate::cancel::invalid_argument("Choose an existing private key file."));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the counting of tries again: a new connection asks for its own sign-in.
+    pub(crate) fn new_connection(&self) {
+        self.state.http_tries.set(0);
+        self.state.ssh_next.set(0);
+        *self.state.methods.borrow_mut() = None;
+        self.state.tried_http.borrow_mut().clear();
+        *self.state.needs_passphrase.borrow_mut() = None;
+        *self.state.last_key.borrow_mut() = None;
+        *self.state.error.borrow_mut() = None;
+    }
+
+    pub(crate) fn is_ssh(&self) -> bool {
+        self.ssh.is_some()
+    }
+
+    fn network(&self) -> &NetworkSettings {
+        self.git.network()
+    }
+
+    fn known_hosts_file(&self) -> PathBuf {
+        self.ssh
+            .as_ref()
+            .and_then(|ssh| ssh.user_known_hosts_file.clone())
+            .or_else(|| self.home.as_ref().map(|home| home.join(".ssh").join("known_hosts")))
+            .unwrap_or_else(|| PathBuf::from("known_hosts"))
+    }
+
+    fn fail(&self, error: impl Into<anyhow::Error>, message: &str) -> GitError {
+        let mut slot = self.state.error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(error.into());
+        }
+        GitError::from_str(message)
+    }
+
+    /// The methods to try for SSH, in order.
+    fn ssh_methods(&self) -> Vec<SshMethod> {
+        let key_of = |path: &Path| {
+            let mut public = path.as_os_str().to_os_string();
+            public.push(".pub");
+            let public = PathBuf::from(public);
+            SshMethod::Key { private: path.to_path_buf(), public: public.is_file().then_some(public) }
+        };
+        if let Some(profile) = self.profile {
+            match profile.kind {
+                GitAuthenticationKind::OpenSshKey => {
+                    return profile.key_path.iter().map(|path| key_of(Path::new(path))).collect();
+                }
+                GitAuthenticationKind::OpenSshAgent | GitAuthenticationKind::Pageant => return vec![SshMethod::Agent],
+                _ => {}
+            }
+        }
+        let configured: Vec<PathBuf> =
+            self.ssh.iter().flat_map(|ssh| ssh.identity_files.iter().cloned()).filter(|path| path.is_file()).collect();
+        let only = self.ssh.as_ref().is_some_and(|ssh| ssh.identities_only);
+        let mut files = configured;
+        if (files.is_empty() || !only)
+            && let Some(home) = &self.home
+        {
+            for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+                let path = home.join(".ssh").join(name);
+                if path.is_file() && !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        }
+        let mut methods = Vec::new();
+        if !only {
+            methods.push(SshMethod::Agent);
+        }
+        methods.extend(files.iter().map(|path| key_of(path)));
+        methods.truncate(MAXIMUM_SSH_TRIES);
+        methods
+    }
+
+    fn http_credentials(&self, url: &str, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
+        let tries = self.state.http_tries.get();
+        self.state.http_tries.set(tries + 1);
+        let needs = |reason: SignInReason, username: Option<String>| NeedsSignIn {
+            url: self.display_url.clone(),
+            host: self.host.clone(),
+            username,
+            reason,
+        };
+        let last_user = self.state.tried_http.borrow().last().map(|tried| tried.username.clone());
+        let refused_before = !self.state.tried_http.borrow().is_empty();
+        let refusal = |reason: SignInReason| {
+            self.fail(needs(reason, username.map(str::to_string).or(last_user.clone())), "sign-in refused")
+        };
+        if tries >= MAXIMUM_HTTP_TRIES {
+            return Err(refusal(if refused_before { SignInReason::Rejected } else { SignInReason::NothingStored }));
+        }
+        if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) {
+            let candidates = match self.network().candidates(url, username) {
+                Ok(found) => found,
+                Err(reason) => {
+                    log::debug!("saved sign-ins could not be read: {reason}");
+                    Vec::new()
+                }
+            };
+            let next = {
+                let tried = self.state.tried_http.borrow();
+                candidates.into_iter().find(|candidate| !tried.contains(candidate))
+            };
+            if let Some(candidate) = next {
+                self.state.tried_http.borrow_mut().push(candidate.clone());
+                return Cred::userpass_plaintext(&candidate.username, &candidate.secret);
+            }
+        }
+        if allowed.contains(CredentialType::DEFAULT) {
+            if self.network().is_approved(&self.host) {
+                return Cred::default();
+            }
+            return Err(refusal(SignInReason::WindowsAccountNotApproved));
+        }
+        Err(refusal(if refused_before { SignInReason::Rejected } else { SignInReason::NothingStored }))
+    }
+
+    fn ssh_credentials(&self, username: Option<&str>, allowed: CredentialType) -> Result<Cred, GitError> {
+        let user = username.map(str::to_string).or_else(|| self.ssh_user.clone()).unwrap_or_default();
+        if allowed.contains(CredentialType::USERNAME) && !allowed.contains(CredentialType::SSH_KEY) {
+            return Cred::username(&user);
+        }
+        if !allowed.contains(CredentialType::SSH_KEY) {
+            return Err(self.fail(
+                git_error(
+                    format!(
+                        "{} does not accept SSH keys here (it offers a password or an interactive prompt, which \
+                         Simple Git Desktop does not support over SSH).",
+                        self.host
+                    ),
+                    128,
+                ),
+                "the server accepts no key",
+            ));
+        }
+        let mut methods = self.state.methods.borrow_mut();
+        let methods = methods.get_or_insert_with(|| self.ssh_methods());
+        // a key the last try used with a passphrase that did not open it, or that the server refused
+        while let Some(method) = methods.get(self.state.ssh_next.get()).cloned() {
+            self.state.ssh_next.set(self.state.ssh_next.get() + 1);
+            match method {
+                SshMethod::Agent => {
+                    *self.state.last_key.borrow_mut() = None;
+                    return Cred::ssh_key_from_agent(&user);
+                }
+                SshMethod::Key { private, public } => {
+                    let passphrase = self.network().passphrase(&private);
+                    if passphrase.is_none() && key_needs_passphrase(&private) {
+                        *self.state.needs_passphrase.borrow_mut() =
+                            Some(NeedsPassphrase { key_path: private.clone(), rejected: false });
+                        continue;
+                    }
+                    *self.state.last_key.borrow_mut() = Some((private.clone(), passphrase.is_some()));
+                    // With a passphrase, let libssh2 read the public key out of the private one: a wrong passphrase then
+                    // fails there ("Unable to extract public key", see `map_error`) instead of as a refused sign-in, which
+                    // cannot be told from a server that does not know the key.
+                    let public = if passphrase.is_some() { None } else { public.as_deref() };
+                    return Cred::ssh_key(&user, public, &private, passphrase.as_deref());
+                }
+            }
+        }
+        let error: anyhow::Error = match self.state.needs_passphrase.borrow().clone() {
+            Some(needs) => needs.into(),
+            None => git_error(
+                format!(
+                    "Permission denied: {} did not accept {}'s keys. Add the key to your SSH agent, or choose a key \
+                     file for this remote.",
+                    self.host, user
+                ),
+                128,
+            ),
+        };
+        Err(self.fail(error, "no more keys to try"))
+    }
+
+    fn certificate(&self, cert: &Cert<'_>, host: &str) -> Result<CertificateCheckStatus, GitError> {
+        if let Some(hostkey) = cert.as_hostkey() {
+            let Some(key) = hostkey.hostkey() else {
+                return Err(self.fail(
+                    git_error("The server's host key could not be read.", 128),
+                    "the host key could not be read",
+                ));
+            };
+            let key_type = key_type_of(key).unwrap_or_else(|| "unknown".to_string());
+            let file = self.known_hosts_file();
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let entries = parse_known_hosts(&text);
+            return match check_host_key(&entries, host, self.port_or_default(), &key_type, key) {
+                HostKeyCheck::Trusted => Ok(CertificateCheckStatus::CertificateOk),
+                HostKeyCheck::Revoked => Err(self.fail(
+                    HostKeyChanged {
+                        host: host.to_string(),
+                        port: self.port_or_default(),
+                        key_type,
+                        fingerprint: fingerprint(key),
+                        known_fingerprints: Vec::new(),
+                        revoked: true,
+                    },
+                    "the host key is revoked",
+                )),
+                HostKeyCheck::Changed(known) => Err(self.fail(
+                    HostKeyChanged {
+                        host: host.to_string(),
+                        port: self.port_or_default(),
+                        key_type,
+                        fingerprint: fingerprint(key),
+                        known_fingerprints: known,
+                        revoked: false,
+                    },
+                    "the host key has changed",
+                )),
+                HostKeyCheck::Unknown(known_types) => Err(self.fail(
+                    UnknownHostKey {
+                        host: host.to_string(),
+                        port: self.port_or_default(),
+                        key_type,
+                        fingerprint: fingerprint(key),
+                        key: key.to_vec(),
+                        known_key_types: known_types,
+                        known_hosts_file: file,
+                    },
+                    "the host key is not known",
+                )),
+            };
+        }
+        if let Some(x509) = cert.as_x509() {
+            let der = x509.data();
+            if self.network().is_certificate_trusted(der) {
+                return Ok(CertificateCheckStatus::CertificateOk);
+            }
+            // The system's own verdict decides everything else (`valid` is not given here). If the connection then
+            // fails because of the certificate, `map_error` turns this into `UntrustedCertificate`.
+            *self.state.pending_certificate.borrow_mut() = Some((host.to_string(), der.to_vec()));
+            return Ok(CertificateCheckStatus::CertificatePassthrough);
+        }
+        Ok(CertificateCheckStatus::CertificatePassthrough)
+    }
+
+    fn port_or_default(&self) -> u16 {
+        if self.port == 0 { 22 } else { self.port }
+    }
+
+    /// The callbacks every connection needs (credentials and certificate checks). Callers add progress.
+    pub(crate) fn callbacks(&self) -> RemoteCallbacks<'_> {
+        let mut callbacks = RemoteCallbacks::new();
+        callbacks.credentials(move |url, username, allowed| {
+            if self.cancel.is_cancelled() {
+                return Err(GitError::from_str("cancelled"));
+            }
+            if self.is_ssh() {
+                self.ssh_credentials(username, allowed)
+            } else {
+                self.http_credentials(url, username, allowed)
+            }
+        });
+        callbacks.certificate_check(move |cert, host| self.certificate(cert, host));
+        callbacks
+    }
+
+    pub(crate) fn proxy(&self) -> ProxyOptions<'_> {
+        let mut options = ProxyOptions::new();
+        options.auto();
+        options
+    }
+
+    pub(crate) fn headers(&self) -> Vec<&str> {
+        self.settings.extra_headers.iter().map(String::as_str).collect()
+    }
+
+    /// What a libgit2 failure means for the person: a typed error from a callback, a cancellation, or Git's own words.
+    pub(crate) fn map_error(&self, error: GitError) -> anyhow::Error {
+        if let Some(typed) = self.state.error.borrow_mut().take() {
+            return typed;
+        }
+        if self.cancel.is_cancelled() {
+            return anyhow::Error::new(Cancelled);
+        }
+        let message = error.message().to_string();
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("wrong passphrase") || lower.contains("unable to extract public key") {
+            if let Some((path, true)) = self.state.last_key.borrow().clone() {
+                return NeedsPassphrase { key_path: path, rejected: true }.into();
+            }
+            if let Some((path, false)) = self.state.last_key.borrow().clone() {
+                return NeedsPassphrase { key_path: path, rejected: false }.into();
+            }
+        }
+        if lower.contains("unable to exchange encryption keys") && self.is_ssh() {
+            let known = self.known_key_types();
+            let detail = if known.is_empty() {
+                String::new()
+            } else {
+                format!(" Your known_hosts file lists only {} for it.", known.join(", "))
+            };
+            return refused(
+                "known_hosts",
+                format!(
+                    "{} offers a host key of another type than the one your known_hosts file holds, so the SSH \
+                     connection could not start.{detail} Remove that line from the known_hosts file, or connect \
+                     once with OpenSSH so it lists the key type the server offers.",
+                    self.host
+                ),
+            );
+        }
+        if lower.contains("failed to resolve address")
+            || lower.contains("connection refused")
+            || lower.contains("timed out")
+        {
+            return git_error(format!("fatal: unable to access '{}': {message}", self.display_url), 128);
+        }
+        if error.code() == git2::ErrorCode::Certificate
+            && let Some((host, der)) = self.state.pending_certificate.borrow().clone()
+        {
+            return Git::untrusted_certificate_error(&host, &der);
+        }
+        if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
+            if !self.is_ssh() {
+                return NeedsSignIn {
+                    url: self.display_url.clone(),
+                    host: self.host.clone(),
+                    username: self.state.tried_http.borrow().last().map(|tried| tried.username.clone()),
+                    reason: if self.state.http_tries.get() == 0 {
+                        SignInReason::NothingStored
+                    } else {
+                        SignInReason::Rejected
+                    },
+                }
+                .into();
+            }
+            return git_error(format!("Permission denied: {} did not accept the sign-in ({message}).", self.host), 128);
+        }
+        git_error(format!("fatal: unable to access '{}': {message}", self.display_url), 128)
+    }
+
+    fn known_key_types(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.known_hosts_file()).unwrap_or_default();
+        let entries = parse_known_hosts(&text);
+        match check_host_key(&entries, &self.host, self.port_or_default(), "", &[]) {
+            HostKeyCheck::Unknown(types) => types,
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn local_user(git: &Git) -> Option<String> {
+    ["USER", "USERNAME", "LOGNAME"].iter().find_map(|name| git.variable(name).filter(|value| !value.is_empty()))
+}
+
+impl Git {
+    /// The certificate a TLS connection was refused with, as an error the workspace can show: used where a callback
+    /// has the certificate (see `UntrustedCertificate`).
+    pub(crate) fn untrusted_certificate_error(host: &str, der: &[u8]) -> anyhow::Error {
+        UntrustedCertificate { host: host.to_string(), fingerprint: fingerprint(der), der: der.to_vec() }.into()
+    }
+
+    /// Adds the host key of an `UnknownHostKey` error to its known_hosts file, after the person checked the
+    /// fingerprint. Nothing else ever writes known_hosts, and a line is never replaced.
+    pub fn trust_host_key(&self, key: &UnknownHostKey) -> std::io::Result<()> {
+        crate::network_ssh::append_known_host(&key.known_hosts_file, &key.host, key.port, &key.key_type, &key.key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_addresses_are_rewritten_with_the_settings() {
+        let settings = SshSettings {
+            host_name: Some("real.example.com".into()),
+            user: Some("deploy".into()),
+            port: Some(2222),
+            ..Default::default()
+        };
+        let scp = parse_ssh_address("alias:owner/repo.git").unwrap();
+        assert_eq!(rewrite_ssh_url(&scp, &settings), "ssh://deploy@real.example.com:2222/~/owner/repo.git");
+        let scp_user = parse_ssh_address("me@alias:/srv/repo.git").unwrap();
+        assert_eq!(rewrite_ssh_url(&scp_user, &settings), "ssh://me@real.example.com:2222/srv/repo.git");
+        let url = parse_ssh_address("ssh://alias/owner/repo.git").unwrap();
+        assert_eq!(rewrite_ssh_url(&url, &settings), "ssh://deploy@real.example.com:2222/owner/repo.git");
+        let none = SshSettings::default();
+        assert_eq!(rewrite_ssh_url(&scp, &none), "alias:owner/repo.git");
+        let url_port = parse_ssh_address("ssh://git@h:2200/x").unwrap();
+        assert_eq!(rewrite_ssh_url(&url_port, &settings), "ssh://git@real.example.com:2200/x");
+    }
+
+    #[test]
+    fn passwords_are_left_out_of_displayed_addresses() {
+        assert_eq!(anonymize_url("https://user:secret@example.com/r.git"), "https://example.com/r.git");
+        assert_eq!(anonymize_url("https://user@example.com/r.git"), "https://example.com/r.git");
+        assert_eq!(anonymize_url("ssh://git@example.com/r.git"), "ssh://git@example.com/r.git");
+        assert_eq!(anonymize_url("git@example.com:r.git"), "git@example.com:r.git");
+    }
+}

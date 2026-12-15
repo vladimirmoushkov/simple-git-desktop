@@ -223,6 +223,25 @@ fn d2_an_attribute_rule_concerns_the_files_it_matches() {
     assert_same(&path, "an attribute naming a filter that is not configured");
 }
 
+/// D8: replace refs change what Git's status counts and shows; libgit2 ignores them, so the status is refused (the
+/// checkout still opens, see D1).
+#[test]
+fn d8_a_replace_ref_refuses_the_status() {
+    let sandbox = Sandbox::new("g2_d8");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    sandbox.write(&path, "a.txt", "two\n");
+    let second = sandbox.commit(&path, "second");
+    sandbox.write(&path, "a.txt", "three\n");
+    sandbox.commit(&path, "third");
+    run(&path, &["replace", &second, "HEAD"]);
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let error = built_in.status(&location).expect_err("a replace ref");
+    let found = sgd_core::unsupported(&error).unwrap_or_else(|| panic!("not Unsupported: {error:#}"));
+    assert!(found.requirement.contains("replace"), "{found:?}");
+    assert!(built_in.cli_attempts().is_empty());
+}
+
 /// D1 (core part): a status the engine refuses still gives HEAD, the branch and the operation, with the reason.
 #[test]
 fn d1_a_refused_status_still_gives_head_and_the_branch() {

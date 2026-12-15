@@ -617,6 +617,13 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
     if let Some(decline) = unreadable_include(&config) {
         return Err(decline);
     }
+    // Git applies replace refs and grafts to every commit it reads (the ahead and behind counts, the tree it compares
+    // the index with); libgit2 applies neither, so every row could be wrong.
+    if location.common_directory.join("info").join("grafts").exists()
+        || repo.references_glob("refs/replace/*").map(|mut found| found.next().is_some()).unwrap_or(true)
+    {
+        return Err(Decline::new("the repository has replace refs or grafts, which libgit2 does not apply as Git does"));
+    }
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
     let rules = ConversionRules { repo, config: &config, foreign: &system_files };

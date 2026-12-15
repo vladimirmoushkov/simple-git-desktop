@@ -93,7 +93,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev \
-            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev pkg-config
+
+      # Windows and macOS build OpenSSL 3 from source (openssl-src). On Windows that needs a full Perl: the runner image's
+      # Strawberry Perl, not the stripped one in Git for Windows' usr/bin. Not run by the lane that wrote it: unverified.
+      - name: Perl for OpenSSL
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
 
       - name: Toolchain
         run: |

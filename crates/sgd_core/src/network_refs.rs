@@ -1,0 +1,429 @@
+//! Reference updates of the built-in fetch: which local references a fetch changes and why a change is refused
+//! (`fetch.c` of Git: `get_ref_map`, `update_local_ref`, `prune_refs`), and the one atomic transaction that applies
+//! them. libgit2 only downloads the objects; this is the part that decides what the references become.
+
+use anyhow::Result;
+use git2::{Oid, Repository, Signature};
+use std::collections::HashSet;
+
+/// One entry of a remote's reference advertisement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteRef {
+    pub name: String,
+    pub oid: Oid,
+    /// The branch a symbolic reference (HEAD) points at.
+    pub symref_target: Option<String>,
+}
+
+/// `[+]src[:dst]` of a fetch refspec, with at most one `*` on each side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Spec {
+    pub force: bool,
+    pub src: String,
+    pub dst: Option<String>,
+}
+
+impl Spec {
+    pub fn parse(text: &str) -> Option<Spec> {
+        let (force, rest) = match text.strip_prefix('+') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (src, dst) = match rest.split_once(':') {
+            Some((src, dst)) => (src, (!dst.is_empty()).then(|| dst.to_string())),
+            None => (rest, None),
+        };
+        if src.is_empty() {
+            return None;
+        }
+        let spec = Spec { force, src: src.to_string(), dst };
+        if spec.src.matches('*').count() > 1
+            || spec.dst.as_ref().is_some_and(|dst| dst.matches('*').count() != spec.src.matches('*').count())
+        {
+            return None;
+        }
+        Some(spec)
+    }
+
+    pub fn is_glob(&self) -> bool {
+        self.src.contains('*')
+    }
+
+    /// The part of `name` the `*` of the source stands for; `Some("")` for an exact match.
+    fn capture<'n>(&self, name: &'n str) -> Option<&'n str> {
+        match self.src.split_once('*') {
+            None => (name == self.src).then_some(""),
+            Some((prefix, suffix)) => {
+                let middle = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                (name.len() >= prefix.len() + suffix.len()).then_some(middle)
+            }
+        }
+    }
+
+    /// The local reference `name` (a remote reference) is stored in.
+    pub fn local_name(&self, name: &str) -> Option<String> {
+        let capture = self.capture(name)?;
+        let dst = self.dst.as_ref()?;
+        Some(dst.replacen('*', capture, 1))
+    }
+
+    /// The remote reference a local reference `local` is the copy of.
+    pub fn remote_name(&self, local: &str) -> Option<String> {
+        let dst = self.dst.as_ref()?;
+        let capture = match dst.split_once('*') {
+            None => (local == dst).then_some(""),
+            Some((prefix, suffix)) => {
+                let middle = local.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                (local.len() >= prefix.len() + suffix.len()).then_some(middle)
+            }
+        }?;
+        Some(self.src.replacen('*', capture, 1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TagMode {
+    /// Tags that point into the history that is there after the fetch.
+    Auto,
+    All,
+    No,
+}
+
+/// A local reference a fetch will set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Update {
+    pub local: String,
+    pub oid: Oid,
+    pub force: bool,
+    /// The remote reference it comes from.
+    pub source: String,
+}
+
+/// A fetched object that is recorded in FETCH_HEAD, whether or not a local reference follows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fetched {
+    pub source: String,
+    pub oid: Oid,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub updates: Vec<Update>,
+    pub fetched: Vec<Fetched>,
+}
+
+/// The advertisement without peeled entries (`refs/tags/x^{}`), which only say where a tag ends.
+pub(crate) fn without_peeled(heads: &[RemoteRef]) -> Vec<&RemoteRef> {
+    heads.iter().filter(|head| !head.name.ends_with("^{}")).collect()
+}
+
+/// The commit an annotated tag finally points at (its `^{}` entry), else the tag's own object.
+pub(crate) fn peeled_oid(heads: &[RemoteRef], name: &str) -> Option<Oid> {
+    let peeled = format!("{name}^{{}}");
+    heads
+        .iter()
+        .find(|head| head.name == peeled)
+        .or_else(|| heads.iter().find(|head| head.name == name))
+        .map(|head| head.oid)
+}
+
+/// What the specs ask for, from the advertisement. `Err` names a reference the remote does not have (Git: "couldn't
+/// find remote ref").
+pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::result::Result<Plan, String> {
+    let visible = without_peeled(heads);
+    let mut plan = Plan::default();
+    let mut seen_local = HashSet::new();
+    let mut seen_source = HashSet::new();
+    let mut add_fetched = |plan: &mut Plan, head: &RemoteRef| {
+        if seen_source.insert(head.name.clone()) {
+            plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid });
+        }
+    };
+    for spec in specs {
+        let mut matched = false;
+        for head in &visible {
+            if spec.capture(&head.name).is_none() {
+                continue;
+            }
+            matched = true;
+            add_fetched(&mut plan, head);
+            if let Some(local) = spec.local_name(&head.name)
+                && seen_local.insert(local.clone())
+            {
+                plan.updates.push(Update { local, oid: head.oid, force: spec.force, source: head.name.clone() });
+            }
+        }
+        if !matched && !spec.is_glob() {
+            return Err(spec.src.clone());
+        }
+    }
+    if tags == TagMode::All {
+        for head in &visible {
+            if head.name.starts_with("refs/tags/") {
+                add_fetched(&mut plan, head);
+                if seen_local.insert(head.name.clone()) {
+                    plan.updates.push(Update {
+                        local: head.name.clone(),
+                        oid: head.oid,
+                        force: false,
+                        source: head.name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Tags (`Auto` mode) the fetch also takes: a tag the repository does not have yet whose target is there after the
+/// download. `exists` tells whether an object is in the repository, `has_ref` whether a reference is.
+pub(crate) fn followed_tags(
+    heads: &[RemoteRef],
+    planned: &Plan,
+    exists: &dyn Fn(Oid) -> bool,
+    has_ref: &dyn Fn(&str) -> bool,
+) -> Vec<Update> {
+    let covered: HashSet<&str> = planned.updates.iter().map(|update| update.local.as_str()).collect();
+    without_peeled(heads)
+        .into_iter()
+        .filter(|head| head.name.starts_with("refs/tags/"))
+        .filter(|head| !covered.contains(head.name.as_str()) && !has_ref(&head.name))
+        .filter(|head| peeled_oid(heads, &head.name).is_some_and(exists))
+        .map(|head| Update { local: head.name.clone(), oid: head.oid, force: false, source: head.name.clone() })
+        .collect()
+}
+
+/// The local references to delete (`--prune`): copies, by a refspec, of remote references the remote no longer has.
+/// `locals` are the symbolic-free reference names of the repository.
+pub(crate) fn stale(specs: &[Spec], heads: &[RemoteRef], locals: &[String]) -> Vec<String> {
+    let advertised: HashSet<&str> = without_peeled(heads).into_iter().map(|head| head.name.as_str()).collect();
+    let mut stale = Vec::new();
+    for spec in specs.iter().filter(|spec| spec.dst.is_some()) {
+        for local in locals {
+            if let Some(source) = spec.remote_name(local)
+                && !advertised.contains(source.as_str())
+                && !stale.contains(local)
+            {
+                stale.push(local.clone());
+            }
+        }
+    }
+    stale
+}
+
+/// How one reference changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Unchanged,
+    New,
+    FastForward,
+    Forced,
+}
+
+/// Why a reference cannot change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    NonFastForward,
+    ClobbersTag,
+}
+
+pub(crate) fn classify(repo: &Repository, update: &Update, old: Option<Oid>) -> std::result::Result<Change, Refusal> {
+    let Some(old) = old else { return Ok(Change::New) };
+    if old == update.oid {
+        return Ok(Change::Unchanged);
+    }
+    if update.local.starts_with("refs/tags/") {
+        return if update.force { Ok(Change::Forced) } else { Err(Refusal::ClobbersTag) };
+    }
+    if repo.graph_descendant_of(update.oid, old).unwrap_or(false) {
+        return Ok(Change::FastForward);
+    }
+    if update.force { Ok(Change::Forced) } else { Err(Refusal::NonFastForward) }
+}
+
+/// The reflog text Git writes for a fetch.
+pub(crate) fn reflog_message(remote: &str, local: &str, change: Change) -> String {
+    let what = match change {
+        Change::FastForward => "fast-forward",
+        Change::Forced => "forced-update",
+        _ if local.starts_with("refs/tags/") => "storing tag",
+        _ if local.starts_with("refs/heads/") || local.starts_with("refs/remotes/") => "storing head",
+        _ => "storing ref",
+    };
+    format!("fetch {remote}: {what}")
+}
+
+/// Sets and deletes references in one transaction: all of them, or none. Returns the changes made.
+pub(crate) fn apply(
+    repo: &Repository,
+    remote: &str,
+    updates: &[Update],
+    deletes: &[String],
+) -> Result<Vec<(String, Change)>> {
+    let mut transaction = repo.transaction().map_err(lock_error)?;
+    for name in deletes {
+        transaction.lock_ref(name).map_err(lock_error)?;
+    }
+    for update in updates {
+        transaction.lock_ref(&update.local).map_err(lock_error)?;
+    }
+    let signature = repo
+        .signature()
+        .or_else(|_| Signature::now("Simple Git Desktop", "noreply@localhost"))
+        .map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
+    // Decided under the locks: what each reference is now.
+    let mut changes = Vec::new();
+    let mut refused = Vec::new();
+    let mut writes = Vec::new();
+    for update in updates {
+        let old = repo.refname_to_id(&update.local).ok();
+        match classify(repo, update, old) {
+            Ok(Change::Unchanged) => changes.push((update.local.clone(), Change::Unchanged)),
+            Ok(change) => {
+                writes.push((update, change));
+                changes.push((update.local.clone(), change));
+            }
+            Err(reason) => refused.push((update, reason)),
+        }
+    }
+    if !refused.is_empty() {
+        let mut text = String::new();
+        for (update, reason) in &refused {
+            let why = match reason {
+                Refusal::NonFastForward => "non-fast-forward",
+                Refusal::ClobbersTag => "would clobber existing tag",
+            };
+            text.push_str(&format!(" ! [rejected]        {} -> {} ({why})\n", update.source, update.local));
+        }
+        text.push_str("error: some local refs could not be updated; try running\n 'git remote prune' to remove any old, conflicting branches");
+        return Err(crate::process::git_error(text, 1));
+    }
+    for name in deletes {
+        transaction.remove(name).map_err(lock_error)?;
+    }
+    for (update, change) in &writes {
+        let message = reflog_message(remote, &update.local, *change);
+        transaction.set_target(&update.local, update.oid, Some(&signature), &message).map_err(lock_error)?;
+    }
+    transaction.commit().map_err(lock_error)?;
+    for name in deletes {
+        changes.push((name.clone(), Change::Forced));
+    }
+    Ok(changes)
+}
+
+fn lock_error(error: git2::Error) -> anyhow::Error {
+    crate::process::git_error(
+        format!(
+            "error: cannot update the references: {}\nhint: a stale branch may be in the way; try pruning.",
+            error.message()
+        ),
+        1,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(byte: u8) -> Oid {
+        Oid::from_bytes(&[byte; 20]).unwrap()
+    }
+
+    fn head(name: &str, byte: u8) -> RemoteRef {
+        RemoteRef { name: name.to_string(), oid: oid(byte), symref_target: None }
+    }
+
+    fn specs(list: &[&str]) -> Vec<Spec> {
+        list.iter().map(|text| Spec::parse(text).unwrap()).collect()
+    }
+
+    #[test]
+    fn refspecs_map_names_both_ways() {
+        let spec = Spec::parse("+refs/heads/*:refs/remotes/origin/*").unwrap();
+        assert!(spec.force && spec.is_glob());
+        assert_eq!(spec.local_name("refs/heads/feature/x").as_deref(), Some("refs/remotes/origin/feature/x"));
+        assert_eq!(spec.local_name("refs/tags/v1"), None);
+        assert_eq!(spec.remote_name("refs/remotes/origin/main").as_deref(), Some("refs/heads/main"));
+        assert_eq!(spec.remote_name("refs/heads/main"), None);
+        let exact = Spec::parse("refs/heads/main:refs/remotes/o/main").unwrap();
+        assert!(!exact.force && !exact.is_glob());
+        assert_eq!(exact.local_name("refs/heads/main").as_deref(), Some("refs/remotes/o/main"));
+        assert_eq!(exact.local_name("refs/heads/other"), None);
+        assert!(Spec::parse("refs/heads/*:refs/remotes/o/x").is_none());
+        assert!(Spec::parse("").is_none());
+        assert_eq!(Spec::parse("HEAD").unwrap().dst, None);
+    }
+
+    #[test]
+    fn a_plan_lists_the_references_the_specs_match() {
+        let heads = vec![
+            head("HEAD", 1),
+            head("refs/heads/main", 1),
+            head("refs/heads/topic", 2),
+            head("refs/tags/v1", 3),
+            head("refs/tags/v1^{}", 4),
+        ];
+        let found = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::Auto).unwrap();
+        let names: Vec<&str> = found.updates.iter().map(|update| update.local.as_str()).collect();
+        assert_eq!(names, ["refs/remotes/origin/main", "refs/remotes/origin/topic"]);
+        assert!(found.updates.iter().all(|update| update.force));
+        assert_eq!(found.fetched.len(), 2);
+        let all = plan(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, TagMode::All).unwrap();
+        assert!(
+            all.updates.iter().any(|update| update.local == "refs/tags/v1" && update.oid == oid(3) && !update.force)
+        );
+        assert_eq!(
+            plan(&specs(&["refs/heads/missing:refs/remotes/o/missing"]), &heads, TagMode::No),
+            Err("refs/heads/missing".to_string())
+        );
+        let head_only = plan(&specs(&["HEAD"]), &heads, TagMode::No).unwrap();
+        assert!(head_only.updates.is_empty());
+        assert_eq!(head_only.fetched, vec![Fetched { source: "HEAD".into(), oid: oid(1) }]);
+    }
+
+    #[test]
+    fn tags_that_point_into_local_history_are_followed() {
+        let heads = vec![
+            head("refs/tags/v1", 3),
+            head("refs/tags/v1^{}", 4),
+            head("refs/tags/light", 5),
+            head("refs/tags/far", 6),
+        ];
+        let nothing = Plan::default();
+        let exists = |id: Oid| id == oid(4) || id == oid(5);
+        let has_ref = |_: &str| false;
+        let followed = followed_tags(&heads, &nothing, &exists, &has_ref);
+        let names: Vec<&str> = followed.iter().map(|update| update.local.as_str()).collect();
+        assert_eq!(names, ["refs/tags/v1", "refs/tags/light"]);
+        // an existing tag is not touched
+        let has_v1 = |name: &str| name == "refs/tags/v1";
+        let again = followed_tags(&heads, &nothing, &exists, &has_v1);
+        assert_eq!(again.len(), 1);
+        assert_eq!(peeled_oid(&heads, "refs/tags/v1"), Some(oid(4)));
+        assert_eq!(peeled_oid(&heads, "refs/tags/light"), Some(oid(5)));
+    }
+
+    #[test]
+    fn prune_finds_copies_of_references_the_remote_dropped() {
+        let heads = vec![head("refs/heads/main", 1)];
+        let locals: Vec<String> =
+            ["refs/remotes/origin/main", "refs/remotes/origin/gone", "refs/remotes/other/x", "refs/heads/local"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let found = stale(&specs(&["+refs/heads/*:refs/remotes/origin/*"]), &heads, &locals);
+        assert_eq!(found, ["refs/remotes/origin/gone"]);
+    }
+
+    #[test]
+    fn reflog_messages_follow_git() {
+        assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::New), "fetch origin: storing head");
+        assert_eq!(
+            reflog_message("origin", "refs/remotes/origin/x", Change::FastForward),
+            "fetch origin: fast-forward"
+        );
+        assert_eq!(reflog_message("origin", "refs/tags/v1", Change::New), "fetch origin: storing tag");
+        assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::Forced), "fetch origin: forced-update");
+    }
+}

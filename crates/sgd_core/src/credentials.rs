@@ -22,8 +22,15 @@ impl Git {
         Ok(result.output.trim().to_string())
     }
 
-    /// The GitHub accounts the manager knows (`git credential-manager github list --no-ui`).
+    /// The GitHub accounts the manager knows (`git credential-manager github list --no-ui`; the built-in engine reads
+    /// the saved sign-ins itself).
     pub fn list_github_accounts(&self, cancel: &Cancel) -> Result<Vec<String>> {
+        if self.is_native() {
+            // Read from the sign-in store directly (nothing is started). Signing in and out need the manager and
+            // stay unsupported in this mode.
+            cancel.check()?;
+            return self.saved_github_accounts();
+        }
         let args: Vec<String> = ["credential-manager", "github", "list", "--no-ui"].map(String::from).into();
         let options = RunOptions { cancel: Some(cancel.clone()), ..Default::default() };
         let result = self.run_with(&current_directory(), &args, &options)?;

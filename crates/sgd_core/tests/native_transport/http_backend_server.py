@@ -15,6 +15,7 @@ self-signed certificate). Every request is appended to --log as `METHOD PATH STA
 import argparse
 import base64
 import os
+import time
 import ssl
 import subprocess
 import sys
@@ -29,7 +30,7 @@ LOG_LOCK = threading.Lock()
 def log(line, suffix=""):
     if ARGS.log:
         with LOG_LOCK, open(ARGS.log + suffix, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+            f.write((f"[{time.monotonic():.3f}] " if os.environ.get("NETLIB_LOG_TIME") else "") + line + "\n")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -69,6 +70,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self):
         parts = urlsplit(self.path)
+        if ARGS.redirect_from and parts.path.startswith(ARGS.redirect_from):
+            target = ARGS.redirect_to + parts.path[len(ARGS.redirect_from):] + ("?" + parts.query if parts.query else "")
+            if ARGS.redirect_host:
+                origin = ARGS.redirect_host
+                if origin.startswith("self"):
+                    # "self" = this server's own origin; "self-localhost" = the same port under the name localhost.
+                    name = "localhost" if origin == "self-localhost" else "127.0.0.1"
+                    origin = f"{'https' if ARGS.tls_cert else 'http'}://{name}:{self.server.server_address[1]}"
+                target = origin + target
+            self._body()
+            self.send_response(301)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            log(f"{self.command} {self.path} 301 -> {target}")
+            return
         te = self.headers.get("Transfer-Encoding", "none").lower()
         length = self.headers.get("Content-Length", "none")
         try:
@@ -78,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{self.command} {parts.path} te={te} len={length} body=ABORTED", ".headers")
             self.close_connection = True
             return
-        log(f"{self.command} {parts.path} te={te} len={length} body={len(body)}", ".headers")
+        log(f"{self.command} {parts.path} te={te} len={length} body={len(body)} git-protocol={self.headers.get('Git-Protocol', '-')} via={self.headers.get('Via', '-')} ua={self.headers.get('User-Agent', '-')}", ".headers")
         authed = "auth" if self.headers.get("Authorization") else "anon"
         if not self._authorized():
             self.send_response(401)
@@ -160,6 +177,9 @@ def main():
     p.add_argument("--tls-cert")
     p.add_argument("--tls-key")
     p.add_argument("--log")
+    p.add_argument("--redirect-from")
+    p.add_argument("--redirect-to")
+    p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")
     ARGS = p.parse_args()
     watch_parent()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

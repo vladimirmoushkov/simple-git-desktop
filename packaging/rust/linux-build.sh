@@ -11,7 +11,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   build-essential ca-certificates curl git libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev \
-  libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config >/dev/null
+  libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev pkg-config >/dev/null
 if ! command -v rustup >/dev/null 2>&1; then
   [ -x /root/.cargo/bin/rustup ] || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none >/dev/null
 fi

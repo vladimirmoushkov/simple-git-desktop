@@ -102,7 +102,7 @@ impl Git {
         let mut branches: Vec<(Vec<u8>, BranchReference)> = Vec::new();
         for reference in repo.references().ok()? {
             let reference = reference.ok()?;
-            let name = reference.name()?;
+            let name = reference.name().ok()?;
             let Some(short) = name.strip_prefix("refs/heads/") else { continue };
             if reference.kind() != Some(ReferenceType::Direct)
                 || reference.target().is_none()
@@ -122,7 +122,7 @@ impl Git {
         let entries = config.entries(None).ok()?;
         entries
             .for_each(|entry| {
-                let Some(key) = entry.name() else { return };
+                let Ok(key) = entry.name() else { return };
                 if key.len() >= "remote.".len()
                     && key[.."remote.".len()].eq_ignore_ascii_case("remote.")
                     && let Some(last) = key.rfind('.')
@@ -158,7 +158,7 @@ fn has_include(config: &Config) -> Option<bool> {
         .entries(None)
         .ok()?
         .for_each(|entry| {
-            if entry.name().is_some_and(|name| name.len() >= 7 && name[..7].eq_ignore_ascii_case("include")) {
+            if entry.name().is_ok_and(|name| name.len() >= 7 && name[..7].eq_ignore_ascii_case("include")) {
                 found = true;
             }
         })

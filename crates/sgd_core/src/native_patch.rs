@@ -306,7 +306,7 @@ pub(crate) fn try_small_working_patch(
         format::abbreviate(&location.common_directory, &packs, &delta.new_file().id().to_string(), abbreviation.0)?;
     let content = patch.to_buf().ok()?;
     format::rebuild(
-        content.as_str()?,
+        content.as_str().ok()?,
         &format::header(&request.path, format::Kind::Modified, &old_name, &new_name),
         &old_content,
     )
@@ -401,7 +401,7 @@ pub(crate) fn try_small_commit_patch(
     let new_name = format::abbreviate(&location.common_directory, &packs, &new_id, minimum)?;
     let content = patch.to_buf().ok()?;
     let old_content = old.map(|(_, content)| content).unwrap_or_default();
-    format::rebuild(content.as_str()?, &format::header(&request.path, kind, &old_name, &new_name), &old_content)
+    format::rebuild(content.as_str().ok()?, &format::header(&request.path, kind, &old_name, &new_name), &old_content)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -601,7 +601,7 @@ pub(crate) fn try_staged_patch(git: &Git, location: &RepositoryLocation, request
             return None;
         }
         let content = patch.to_buf().ok()?;
-        format::rebuild(content.as_str()?, &format::pair_header(&pair(format::Body::Hunks)), &old_bytes)?
+        format::rebuild(content.as_str().ok()?, &format::pair_header(&pair(format::Body::Hunks)), &old_bytes)?
     };
     if index_stamp(&index_path) != index_before {
         return None;
@@ -700,7 +700,7 @@ pub(crate) fn try_untracked_patch(git: &Git, location: &RepositoryLocation, requ
     let mut patch =
         git2::Patch::from_buffers(&[], None, &bytes, Some(Path::new(&request.path)), Some(&mut options)).ok()?;
     let content = patch.to_buf().ok()?;
-    format::rebuild(content.as_str()?, &format::pair_header(&pair(format::Body::Hunks)), &[])
+    format::rebuild(content.as_str().ok()?, &format::pair_header(&pair(format::Body::Hunks)), &[])
 }
 
 #[cfg(test)]

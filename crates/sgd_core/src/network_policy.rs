@@ -1,0 +1,358 @@
+//! What the built-in network engine refuses before it connects, and why. libgit2's transports ignore, or cannot honour,
+//! several settings Git reads. Ignoring one silently would change what the person asked for (a pinned CA, a client
+//! certificate, a verification switch, an SSH command), so each is refused with a message that names the setting.
+//!
+//! Refused: `http.sslVerify=false` (and `GIT_SSL_NO_VERIFY`), client certificates (`http.sslCert`, `http.sslKey`),
+//! `http.sslCAInfo` and `http.sslCAPath` on Windows and macOS (WinHTTP and SecureTransport read the system store only),
+//! `core.sshCommand` and `GIT_SSH_COMMAND` (they name a program this engine never starts), custom remote helpers
+//! (`ext::`, `name::address`), and a push to a local repository that has a working tree, hooks or `receive.*`
+//! settings (libgit2's local push runs none of them).
+
+use crate::Git;
+use crate::network_error::refused;
+use anyhow::Result;
+use git2::Config;
+use std::path::{Path, PathBuf};
+
+/// What the settings of a remote ask for that the engine can honour.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RemoteSettings {
+    /// `http.extraHeader` lines, in order.
+    pub extra_headers: Vec<String>,
+    /// `http.sslCAInfo` and `http.sslCAPath` (Linux only; elsewhere they are refused).
+    pub ca_file: Option<PathBuf>,
+    pub ca_dir: Option<PathBuf>,
+}
+
+fn is_false(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "no" | "off" | "0")
+}
+
+fn is_true(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1" | "")
+}
+
+/// The values of `http.<key>` that apply to `url`: the plain `http.<key>` and `http.<prefix>.<key>` for a prefix of the
+/// address, in file order. (Git applies the most specific one last; callers read the last.)
+pub(crate) fn http_values(config: &Config, url: &str, key: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let Ok(mut entries) = config.entries(Some("^http\\.")) else { return values };
+    while let Some(Ok(entry)) = entries.next() {
+        let Ok(name) = entry.name() else { continue };
+        // `[http] sslVerify` alone has no value (Git reads it as true), and `value()` panics for it.
+        let value = if entry.has_value() {
+            match entry.value() {
+                Ok(value) => value,
+                Err(_) => continue,
+            }
+        } else {
+            ""
+        };
+        let name = name.to_ascii_lowercase();
+        let rest = &name["http.".len()..];
+        if rest == key.to_ascii_lowercase() {
+            values.push(value.to_string());
+        } else if let Some(prefix) = rest.strip_suffix(&format!(".{}", key.to_ascii_lowercase())) {
+            let url = url.to_ascii_lowercase();
+            let prefix = prefix.trim_end_matches('/');
+            if url == prefix || url.strip_prefix(prefix).is_some_and(|tail| tail.starts_with('/')) {
+                values.push(value.to_string());
+            }
+        }
+    }
+    values
+}
+
+fn env_set(git: &Git, name: &str) -> bool {
+    git.variable(name).is_some_and(|value| !value.is_empty())
+}
+
+fn is_remote_helper(url: &str) -> bool {
+    let Some((name, _)) = url.split_once("::") else { return false };
+    !name.is_empty()
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+pub(crate) fn is_ssh(url: &str) -> bool {
+    if let Some(parsed) = crate::transport::Url::parse(url) {
+        return parsed.scheme == "ssh" || parsed.scheme == "git+ssh" || parsed.scheme == "ssh+git";
+    }
+    if url.contains("://") {
+        return false;
+    }
+    // scp-like: user@host:path (a colon before any slash, and not a drive letter)
+    match (url.find(':'), url.find(['/', '\\'])) {
+        (Some(colon), slash) => colon > 1 && slash.is_none_or(|slash| colon < slash),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_http(url: &str) -> bool {
+    crate::transport::Url::parse(url).is_some_and(|parsed| matches!(parsed.scheme.as_str(), "http" | "https"))
+}
+
+/// Checks the settings that apply to a connection to `url` and returns what can be honoured.
+pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<RemoteSettings> {
+    if is_remote_helper(url) {
+        return Err(refused(
+            "remote helper",
+            format!("The address {url} needs a remote helper program, which Simple Git Desktop does not start."),
+        ));
+    }
+    let mut settings = RemoteSettings::default();
+    if is_http(url) {
+        if http_values(config, url, "sslVerify").last().is_some_and(|value| is_false(value)) {
+            return Err(refused(
+                "http.sslVerify",
+                "This repository sets http.sslVerify to false, which turns certificate checks off. Simple Git Desktop \
+                 refuses that setting. Trust the server's certificate instead, or remove the setting.",
+            ));
+        }
+        if env_set(git, "GIT_SSL_NO_VERIFY") {
+            return Err(refused(
+                "GIT_SSL_NO_VERIFY",
+                "The environment variable GIT_SSL_NO_VERIFY turns certificate checks off. Simple Git Desktop refuses \
+                 it. Unset it to continue.",
+            ));
+        }
+        for key in ["sslCert", "sslKey"] {
+            if !http_values(config, url, key).is_empty() {
+                return Err(refused(
+                    format!("http.{key}"),
+                    format!(
+                        "This repository sets http.{key}, a client certificate. Simple Git Desktop does not support \
+                         client certificates yet."
+                    ),
+                ));
+            }
+        }
+        if http_values(config, url, "sslCertPasswordProtected").last().is_some_and(|value| is_true(value)) {
+            return Err(refused(
+                "http.sslCertPasswordProtected",
+                "This repository uses a password-protected client certificate (http.sslCertPasswordProtected). \
+                 Simple Git Desktop does not support client certificates yet.",
+            ));
+        }
+        for name in ["GIT_SSL_CERT", "GIT_SSL_KEY"] {
+            if env_set(git, name) {
+                return Err(refused(
+                    name,
+                    format!("The environment variable {name} names a client certificate, which is not supported yet."),
+                ));
+            }
+        }
+        let ca_info = http_values(config, url, "sslCAInfo").pop().or_else(|| git.variable("GIT_SSL_CAINFO"));
+        let ca_path = http_values(config, url, "sslCAPath").pop().or_else(|| git.variable("GIT_SSL_CAPATH"));
+        let ca_info = ca_info.filter(|value| !value.is_empty());
+        let ca_path = ca_path.filter(|value| !value.is_empty());
+        if cfg!(target_os = "linux") {
+            settings.ca_file = ca_info.map(PathBuf::from);
+            settings.ca_dir = ca_path.map(PathBuf::from);
+        } else if ca_info.is_some() || ca_path.is_some() {
+            let setting = if ca_info.is_some() { "http.sslCAInfo" } else { "http.sslCAPath" };
+            return Err(refused(
+                setting,
+                format!(
+                    "This repository sets {setting}. On this system the connection is checked against the system \
+                     certificate store only, so a separate certificate file is not supported. Add the authority to \
+                     the system store, or remove the setting."
+                ),
+            ));
+        }
+        settings.extra_headers =
+            http_values(config, url, "extraHeader").into_iter().filter(|h| !h.is_empty()).collect();
+    }
+    if is_ssh(url) {
+        if let Ok(command) = config.get_string("core.sshCommand")
+            && !command.trim().is_empty()
+        {
+            return Err(refused(
+                "core.sshCommand",
+                "This repository sets core.sshCommand, which names an SSH program. Simple Git Desktop connects with \
+                 its own SSH and never starts one. Remove the setting, or put the options in your ssh_config.",
+            ));
+        }
+        for name in ["GIT_SSH_COMMAND", "GIT_SSH"] {
+            if env_set(git, name) {
+                return Err(refused(
+                    name,
+                    format!(
+                        "The environment variable {name} names an SSH program. Simple Git Desktop connects with its \
+                         own SSH and never starts one. Unset it to continue."
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(settings)
+}
+
+/// The folder a local address (a path or `file://`) names; None for a network address.
+pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
+    if let Some(rest) = url.strip_prefix("file://") {
+        // file:///C:/dir -> C:/dir, file:///srv/x -> /srv/x, file://localhost/x
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode(rest);
+        let trimmed =
+            decoded.strip_prefix('/').filter(|tail| tail.as_bytes().get(1) == Some(&b':')).unwrap_or(&decoded);
+        return Some(PathBuf::from(trimmed));
+    }
+    if url.contains("://") || is_remote_helper(url) {
+        return None;
+    }
+    if is_ssh(url) {
+        // `C:\x` and `C:/x` have a colon too, but a drive letter is not a host
+        let bytes = url.as_bytes();
+        let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !drive {
+            return None;
+        }
+    }
+    Some(PathBuf::from(url))
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(code) = text.get(index + 1..index + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(code);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const SERVER_HOOKS: [&str; 8] = [
+    "pre-receive",
+    "update",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "push-to-checkout",
+    "proc-receive",
+    "pre-auto-gc",
+];
+
+/// A push into a local repository is made by libgit2 itself: no `receive-pack` runs, so no hook runs and no `receive.*`
+/// setting is read. Plain bare repositories are fine; anything that would have changed the outcome is refused.
+pub(crate) fn check_local_push_target(path: &Path) -> Result<()> {
+    let name = path.display();
+    let target = git2::Repository::open(path).map_err(|error| {
+        crate::process::git_error(format!("The repository {name} could not be opened: {}.", error.message()), 128)
+    })?;
+    if !target.is_bare() {
+        return Err(refused(
+            "local push",
+            format!(
+                "{name} is a repository with a working tree. Pushing into it could leave its files out of step with \
+                 its branch, so it is refused. Push to a bare repository, or fetch from {name} instead."
+            ),
+        ));
+    }
+    let config = target.config().ok();
+    if let Some(config) = &config {
+        if let Ok(mut entries) = config.entries(Some("^receive\\.")) {
+            while let Some(Ok(entry)) = entries.next() {
+                if let Ok(key) = entry.name() {
+                    return Err(refused(
+                        key.to_string(),
+                        format!(
+                            "{name} sets {key}, which only Git's own receive-pack reads. Simple Git Desktop pushes \
+                             into local repositories itself and does not apply it, so the push is refused."
+                        ),
+                    ));
+                }
+            }
+        }
+        if config.get_string("core.hookspath").is_ok_and(|value| !value.trim().is_empty()) {
+            return Err(refused(
+                "core.hooksPath",
+                format!(
+                    "{name} sets core.hooksPath, so it may run hooks on a push. Simple Git Desktop does not run hooks."
+                ),
+            ));
+        }
+    }
+    let hooks = target.path().join("hooks");
+    for hook in SERVER_HOOKS {
+        let found = std::fs::read_dir(&hooks).into_iter().flatten().flatten().any(|entry| {
+            let file = entry.file_name().to_string_lossy().to_string();
+            file == hook || file.strip_prefix(hook).is_some_and(|rest| rest.starts_with('.') && rest != ".sample")
+        });
+        if found {
+            return Err(refused(
+                format!("hooks/{hook}"),
+                format!(
+                    "{name} has a {hook} hook, which Simple Git Desktop does not run on a push, so the push is refused."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_addresses_are_told_from_network_ones() {
+        assert_eq!(local_path("C:\\srv\\repo.git"), Some(PathBuf::from("C:\\srv\\repo.git")));
+        assert_eq!(local_path("C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
+        assert_eq!(local_path("file:///C:/srv/repo.git"), Some(PathBuf::from("C:/srv/repo.git")));
+        assert_eq!(local_path("file:///srv/repo%20x.git"), Some(PathBuf::from("/srv/repo x.git")));
+        assert_eq!(local_path("/srv/repo.git"), Some(PathBuf::from("/srv/repo.git")));
+        assert_eq!(local_path("../repo.git"), Some(PathBuf::from("../repo.git")));
+        assert_eq!(local_path("https://example.com/a.git"), None);
+        assert_eq!(local_path("git@example.com:owner/repo.git"), None);
+        assert_eq!(local_path("ssh://git@example.com/repo"), None);
+        assert_eq!(local_path("ext::sh -c x"), None);
+        assert!(is_ssh("git@example.com:owner/repo.git"));
+        assert!(is_ssh("ssh://example.com/x"));
+        assert!(!is_ssh("C:\\x"));
+        assert!(!is_ssh("https://example.com/x"));
+    }
+
+    #[test]
+    fn url_specific_settings_apply_to_their_prefix_only() {
+        let dir = std::env::temp_dir().join(format!("simplegit-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        std::fs::write(
+            &file,
+            "[http]\n\tsslVerify = true\n[http \"https://internal.example.com/\"]\n\tsslVerify = false\n\textraHeader = X-One: 1\n",
+        )
+        .unwrap();
+        let config = Config::open(&file).unwrap();
+        assert_eq!(http_values(&config, "https://internal.example.com/repo.git", "sslVerify"), vec!["true", "false"]);
+        assert_eq!(http_values(&config, "https://other.example.com/repo.git", "sslVerify"), vec!["true"]);
+        assert_eq!(
+            http_values(&config, "https://internal.example.com.evil.test/x", "extraHeader"),
+            Vec::<String>::new()
+        );
+        assert_eq!(http_values(&config, "https://internal.example.com/repo.git", "extraHeader"), vec!["X-One: 1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_setting_without_a_value_does_not_panic_and_reads_as_empty() {
+        let dir = std::env::temp_dir().join(format!("simplegit-policy-novalue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        std::fs::write(&file, "[http]\n\tsslVerify\n\textraHeader = X-One: 1\n[receive]\n\tdenyDeletes\n").unwrap();
+        let config = Config::open(&file).unwrap();
+        // empty means true for a boolean (`is_true("")`), so this is not read as `sslVerify = false`
+        assert_eq!(http_values(&config, "https://example.com/r.git", "sslVerify"), vec![""]);
+        assert!(is_true(""));
+        assert_eq!(http_values(&config, "https://example.com/r.git", "extraHeader"), vec!["X-One: 1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

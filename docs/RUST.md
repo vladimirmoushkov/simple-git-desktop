@@ -410,6 +410,15 @@ cargo fmt --all --check                         # rustfmt.toml: 120 columns
 
 A full GPUI build takes 5–10 minutes the first time in a new worktree. Run one heavy build or test run at a time.
 
+**Network libraries.** The built-in network engine uses libgit2's own transports (`git2` with `https` and `ssh`):
+WinHTTP on Windows, SecureTransport on macOS, OpenSSL on Linux, and libssh2 with OpenSSL for SSH on every system.
+- Windows and macOS build OpenSSL 3 into the app (`openssl-src`, from the `vendored` feature of `openssl-sys`). The build
+  needs a full Perl: on macOS the system's, on Windows Strawberry Perl, found through `OPENSSL_SRC_PERL` (the Perl of Git
+  for Windows is too small). NASM is not needed: without it OpenSSL builds without assembly.
+- Linux links the distribution's OpenSSL 3: install `libssl-dev` to build, and the packages depend on `libssl3`.
+- `crates/sgd_core/build.rs` fails the build when the OpenSSL found is older than 3.0 or is LibreSSL.
+- `third_party/libgit2-sys` holds libgit2-sys with two patches (`third_party/libgit2-sys/README.md`).
+
 `.github/workflows/rust.yml` runs the format check, then clippy and the tests of the whole workspace (`--workspace
 --locked --profile dev-opt`) on Windows x64, Linux x64 and macOS on Apple silicon. `Cargo.lock` must be up to date:
 a dependency change commits the lock file with it.

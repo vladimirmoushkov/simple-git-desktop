@@ -203,7 +203,7 @@ fn identity_resolution_differs() {
         ),
     );
     assert!(by_git.contains("Configured Author"));
-    assert_eq!(sig.name(), Some("Fixture Committer"), "libgit2 ignores author.* and committer.* keys");
+    assert_eq!(sig.name().ok(), Some("Fixture Committer"), "libgit2 ignores author.* and committer.* keys");
 
     // Without any identity both refuse; with user.useConfigOnly and no config, Git refuses where it would guess.
     let sb2 = Sandbox::new("identity2");

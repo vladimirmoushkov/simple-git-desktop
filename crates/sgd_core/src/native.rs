@@ -800,12 +800,16 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
         Ok(head) => {
             let tip = head.peel_to_commit().or_decline("HEAD does not point to a commit")?.id();
             let detached = repo.head_detached().or_decline("HEAD cannot be read")?;
-            let branch = if detached { None } else { head.shorthand().map(str::to_string) };
-            (Some(tip), branch, head.name().map(str::to_string))
+            let branch = if detached { None } else { head.shorthand().ok().map(str::to_string) };
+            (Some(tip), branch, head.name().ok().map(str::to_string))
         }
         Err(error) if unborn_ok && error.code() == git2::ErrorCode::UnbornBranch => {
             let reference = repo.find_reference("HEAD").or_decline("HEAD cannot be read")?;
-            let target = reference.symbolic_target().or_decline("HEAD cannot be read")?.to_string();
+            let target = reference
+                .symbolic_target()
+                .or_decline("HEAD cannot be read")?
+                .or_decline("HEAD cannot be read")?
+                .to_string();
             let branch = target.strip_prefix("refs/heads/").map(str::to_string);
             (None, branch, Some(target))
         }
@@ -1006,7 +1010,7 @@ pub(crate) fn porcelain_diff_matches_plumbing(git: &Git, location: &RepositoryLo
             .entries(None)
             .ok()?
             .for_each(|entry| {
-                if let Some(name) = entry.name() {
+                if let Ok(name) = entry.name() {
                     let name = name.to_ascii_lowercase();
                     ignored |= name.starts_with("submodule.") && name.ends_with(".ignore");
                 }
@@ -1071,8 +1075,9 @@ fn git_subject(message: &str) -> String {
 
 fn is_utf8_encoding(commit: &git2::Commit) -> bool {
     match commit.message_encoding() {
-        None | Some("") => true,
-        Some(encoding) => encoding.eq_ignore_ascii_case("UTF-8"),
+        Ok(None) | Ok(Some("")) => true,
+        Ok(Some(encoding)) => encoding.eq_ignore_ascii_case("UTF-8"),
+        Err(_) => false,
     }
 }
 
@@ -1117,9 +1122,9 @@ pub(crate) fn try_read_recent_history(git: &Git, location: &RepositoryLocation, 
         commits.push(Commit {
             id: current.id().to_string(),
             parents: parents.iter().map(|p| p.id().to_string()).collect(),
-            author: author.name()?.to_string(),
+            author: author.name().ok()?.to_string(),
             date: iso_date(when.seconds(), when.offset_minutes(), zulu == Some(true)),
-            subject: git_subject(current.message()?),
+            subject: git_subject(current.message().ok()?),
         });
         for parent in parents {
             if !seen.insert(parent.id()) {
@@ -1160,9 +1165,9 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     Some(Commit {
         id: commit.id().to_string(),
         parents: commit.parent_ids().map(|id| id.to_string()).collect(),
-        author: author.name()?.to_string(),
+        author: author.name().ok()?.to_string(),
         date: iso_date(when.seconds(), when.offset_minutes(), zulu == Some(true)),
-        subject: git_subject(commit.message()?),
+        subject: git_subject(commit.message().ok()?),
     })
 }
 

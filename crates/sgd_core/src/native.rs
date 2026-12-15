@@ -766,15 +766,14 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
         return Err(decline);
     }
     status_settings_supported(&config)?;
+    let mut exceptions = IndexExceptions::default();
     let mut attribute_files = shared_attribute_files(location, &system_files);
     if let Ok(path) = config.get_path("core.attributesfile") {
         attribute_files.push(path);
     }
     match &index {
         Some(index) => {
-            if let Some(reason) = unsupported_index_entry(index, &config) {
-                return Err(Decline::new(reason));
-            }
+            exceptions = index_exceptions(index);
             if let Some(reason) = status_attributes_problem(repo, location, index, &attribute_files) {
                 return Err(Decline::new(reason));
             }
@@ -834,7 +833,7 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
             Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
         }
     }
-    let mut changes = collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames)?;
+    let mut changes = collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions)?;
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
         || operation(git_directory) != operation_before
@@ -858,7 +857,7 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
         // The answer is the whole status, as `git status` without `--ignore-submodules`: what changed inside each
         // submodule is in it.
         submodule_content: true,
-        unread: Vec::new(),
+        unread: unread_sorted(std::mem::take(&mut exceptions.unread)),
         refused: None,
     })
 }
@@ -876,6 +875,7 @@ fn collect_changes(
     config: &git2::Config,
     tip: Option<Oid>,
     no_renames: bool,
+    exceptions: &mut IndexExceptions,
 ) -> Result<Vec<Change>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies (declined).
     let renames = !no_renames
@@ -909,9 +909,27 @@ fn collect_changes(
     // ties Git and libgit2 may break differently.
     let (mut sources, mut targets): (Vec<Oid>, Vec<Oid>) = (Vec::new(), Vec::new());
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
+    let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     for entry in statuses.iter() {
-        let path = entry.path().or_decline("a path is not valid text")?;
-        let state = entry.status();
+        let Ok(path) = entry.path() else {
+            // A name that is not text: its file is named as unread, the others keep their rows.
+            let name = String::from_utf8_lossy(entry.path_bytes()).into_owned();
+            if !refused.contains(&name) {
+                exceptions.unread.push(UnreadPath { path: name, reason: NOT_TEXT.to_string() });
+            }
+            continue;
+        };
+        if refused.contains(path) {
+            continue;
+        }
+        let mut state = entry.status();
+        if exceptions.unchecked.contains(path) {
+            // Git does not look at the working file of an assume-unchanged or skip-worktree entry.
+            state &= !(git2::Status::WT_MODIFIED | git2::Status::WT_DELETED | git2::Status::WT_TYPECHANGE);
+            if state.is_empty() {
+                continue;
+            }
+        }
         if state.contains(git2::Status::CONFLICTED) {
             let mask = stages.get(path).copied().or_decline("a conflicted path has no unmerged index entries")?;
             let letters = match mask {
@@ -1203,35 +1221,50 @@ fn status_settings_supported(config: &git2::Config) -> Result<(), Decline> {
     Ok(())
 }
 
-/// An index entry Git's status treats in a way only its own code reproduces, with the reason.
-fn unsupported_index_entry(index: &IndexFile, config: &git2::Config) -> Option<String> {
-    let symlinks = config_bool(config, "core.symlinks").unwrap_or(true);
+fn unread_sorted(mut unread: Vec<UnreadPath>) -> Vec<UnreadPath> {
+    unread.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    unread.dedup_by(|a, b| a.path == b.path);
+    unread
+}
+
+const NOT_TEXT: &str = "its name is not valid text";
+
+/// What single index entries ask of the status: files it leaves out (with the reason), and files whose working copy Git
+/// does not look at. Any other entry of the index is read as it is.
+#[derive(Default)]
+struct IndexExceptions {
+    /// Left out of the changes and named in `RepositoryStatus::unread`.
+    unread: Vec<UnreadPath>,
+    /// Assume-unchanged and skip-worktree entries: Git trusts the index and does not compare their working files.
+    unchecked: HashSet<String>,
+}
+
+/// An index entry Git's status treats in a way only its own code reproduces, with the reason. A refusal covers the
+/// file it concerns, never the whole status (a refused status leaves the user no Changes list, and a wrong row is
+/// acted on by "Stage all").
+fn index_exceptions(index: &IndexFile) -> IndexExceptions {
+    let mut found = IndexExceptions::default();
     for entry in &index.entries {
-        if entry.assume_valid {
-            return Some(format!(
-                "{} is marked assume-unchanged, which Git's status trusts and libgit2's does not",
-                entry.path
-            ));
-        }
-        if entry.skip_worktree {
-            return Some(format!("{} is marked skip-worktree (a sparse checkout)", entry.path));
-        }
-        if entry.intent_to_add {
-            return Some(format!("{} is intent-to-add", entry.path));
-        }
-        match entry.mode {
-            0o100644 | 0o100755 | 0o160000 => {}
-            0o120000 if symlinks => {}
-            0o120000 => return Some(format!("{} is a symbolic link and core.symlinks is off", entry.path)),
-            other => {
-                return Some(format!("{} has the mode {other:o}, which is not a file, link or submodule", entry.path));
+        let reason = if entry.invalid_text {
+            Some(NOT_TEXT.to_string())
+        } else if entry.intent_to_add {
+            Some("it is intent-to-add (git add -N)".to_string())
+        } else if entry.stage != 0 && entry.mode == 0o160000 {
+            Some("it is an unmerged submodule".to_string())
+        } else {
+            match entry.mode {
+                // With `core.symlinks` off, Git and libgit2 both read a link as a file holding its target.
+                0o100644 | 0o100755 | 0o160000 | 0o120000 => None,
+                other => Some(format!("its mode {other:o} is not a file, link or submodule")),
             }
-        }
-        if entry.stage != 0 && entry.mode == 0o160000 {
-            return Some(format!("{} is an unmerged submodule", entry.path));
+        };
+        if let Some(reason) = reason {
+            found.unread.push(UnreadPath { path: entry.path.clone(), reason });
+        } else if entry.assume_valid || entry.skip_worktree {
+            found.unchecked.insert(entry.path.clone());
         }
     }
-    None
+    found
 }
 
 // ---------------------------------------------------------------------------------------------------------------

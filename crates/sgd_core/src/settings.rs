@@ -132,7 +132,7 @@ impl Git {
         })?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };
-            let (Some(name), Some(value)) = (entry.name(), entry.value()) else { continue };
+            let (Ok(name), Ok(value)) = (entry.name(), entry.value()) else { continue };
             let level = entry.level();
             if location.is_none() && !matches!(level, ConfigLevel::Global | ConfigLevel::XDG) {
                 continue;

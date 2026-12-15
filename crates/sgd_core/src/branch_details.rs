@@ -56,10 +56,10 @@ impl Git {
                 }
                 continue;
             }
-            let Some(reference_name) = branch.get().name() else { continue };
+            let Ok(reference_name) = branch.get().name() else { continue };
             // The configured upstream, even when its remote-tracking ref is gone (then there are no counts).
             let Ok(upstream_ref) = repository.branch_upstream_name(reference_name) else { continue };
-            let Some(upstream_ref) = upstream_ref.as_str() else { continue };
+            let Ok(upstream_ref) = upstream_ref.as_str() else { continue };
             let upstream = upstream_ref.strip_prefix("refs/remotes/").unwrap_or(upstream_ref).to_string();
             let tip = branch.get().peel_to_commit().ok().map(|commit| commit.id());
             let upstream_tip = repository.find_reference(upstream_ref).ok().and_then(|r| r.peel_to_commit().ok());

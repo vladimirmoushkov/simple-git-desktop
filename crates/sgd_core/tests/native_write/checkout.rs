@@ -71,7 +71,7 @@ pub fn native_switch(dir: &Path, branch: &str) -> Result<(), String> {
     let target =
         txn.repo.find_reference(&full).map_err(|e| describe(&e))?.peel_to_commit().map_err(|e| describe(&e))?;
     let head = txn.repo.find_reference("HEAD").map_err(|e| describe(&e))?;
-    let old_target = head.symbolic_target().ok_or("detached HEAD")?.to_string();
+    let old_target = head.symbolic_target().ok().flatten().ok_or("detached HEAD")?.to_string();
     let from = old_target.strip_prefix("refs/heads/").unwrap_or(&old_target).to_string();
     drop(head);
     let mut options = git2::build::CheckoutBuilder::new();
@@ -98,7 +98,7 @@ pub fn native_reset(dir: &Path, rev: &str, kind: git2::ResetType) -> Result<(), 
         .and_then(|o| o.peel_to_commit())
         .map_err(|e| format!("revision: {}", describe(&e)))?;
     let head = txn.repo.head().map_err(|e| describe(&e))?;
-    let branch = head.name().filter(|n| n.starts_with("refs/heads/")).ok_or("detached HEAD")?.to_string();
+    let branch = head.name().ok().filter(|n| n.starts_with("refs/heads/")).ok_or("detached HEAD")?.to_string();
     let old = head.target().ok_or("unborn branch")?;
     drop(head);
     match kind {

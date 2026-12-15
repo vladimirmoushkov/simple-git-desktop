@@ -20,6 +20,18 @@ fn child_started(count: u64) {
 }
 
 impl Git {
+    /// What a route that did not answer means here. `Unsupported`: the reason a command Git is asked instead for (and
+    /// the built-in engine reports). A file or the index that was busy or changing is `Busy` for the built-in engine
+    /// ("try again"), and a file that could not be read is that error: neither is "not supported". A command Git asks
+    /// Git itself in both cases and shows Git's own message.
+    fn route_stopped(&self, operation: &str, stop: native_patch::Stop) -> Result<String> {
+        match stop {
+            native_patch::Stop::Busy(reason) if self.is_native() => Err(busy_error(operation, reason)),
+            native_patch::Stop::Failed(message) if self.is_native() => Err(anyhow::anyhow!(message)),
+            other => Ok(other.reason().to_string()),
+        }
+    }
+
     /// The number of Git programs the comparison reads have started so far (see `COMMAND_CHILDREN`).
     pub fn comparison_children() -> u64 {
         COMMAND_CHILDREN.load(Ordering::Relaxed)
@@ -29,21 +41,19 @@ impl Git {
     /// PatchReadOptions.Complete)`: a small text file's working or commit patch is made in-process when every guard
     /// holds (`native_patch`), byte-identical to Git's output; otherwise `git diff`.
     pub fn patch(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
-        let preview = if self.read_options().patch != native::ReadRoute::Command {
-            native_patch::try_patch(self, location, request)
-        } else {
-            None
-        };
-        self.used("patch", preview.is_some());
-        if let Some(text) = preview {
-            return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
-        }
-        self.no_command_route("read the patch of a file", || {
-            if self.read_options().patch == native::ReadRoute::Command {
-                "the read is set to the command-line route, which is turned off".to_string()
-            } else {
-                native_patch::explain_decline(self, location, request, &native_patch::Purpose::display(self))
+        let mut declined = None;
+        if self.read_options().patch != native::ReadRoute::Command {
+            match native_patch::try_patch(self, location, request) {
+                Ok(text) => {
+                    self.used("patch", true);
+                    return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
+                }
+                Err(stop) => declined = Some(self.route_stopped("the patch of a file", stop)?),
             }
+        }
+        self.used("patch", false);
+        self.no_command_route("read the patch of a file", || {
+            declined.unwrap_or_else(|| "the read is set to the command-line route, which is turned off".to_string())
         })?;
         let args = display_arguments(request)?;
         let options = RunOptions { literal_paths: true, ..Default::default() };
@@ -84,27 +94,27 @@ impl Git {
         if let Some(cancel) = cancel {
             cancel.check()?;
         }
-        if self.read_options().patch != native::ReadRoute::Command
-            && let Some(text) = native_patch::try_export_patch(self, location, request)
-        {
-            self.used("export", true);
-            for chunk in text.as_bytes().chunks(64 * 1024) {
-                if let Some(cancel) = cancel {
-                    cancel.check()?;
+        let mut declined = None;
+        if self.read_options().patch != native::ReadRoute::Command {
+            match native_patch::try_export_patch(self, location, request) {
+                Ok(text) => {
+                    self.used("export", true);
+                    for chunk in text.as_bytes().chunks(64 * 1024) {
+                        if let Some(cancel) = cancel {
+                            cancel.check()?;
+                        }
+                        destination.write_all(chunk)?;
+                    }
+                    if let Some(cancel) = cancel {
+                        cancel.check()?;
+                    }
+                    return Ok(());
                 }
-                destination.write_all(chunk)?;
+                Err(stop) => declined = Some(self.route_stopped("the patch of a file", stop)?),
             }
-            if let Some(cancel) = cancel {
-                cancel.check()?;
-            }
-            return Ok(());
         }
         self.no_command_route("export the patch of a file", || {
-            if self.read_options().patch == native::ReadRoute::Command {
-                "the read is set to the command-line route, which is turned off".to_string()
-            } else {
-                native_patch::explain_decline(self, location, request, &native_patch::Purpose::export(self))
-            }
+            declined.unwrap_or_else(|| "the read is set to the command-line route, which is turned off".to_string())
         })?;
         self.used("export", false);
         self.export_diff(request, destination, cancel)
@@ -170,11 +180,14 @@ impl Git {
 /// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, decoded like a `StreamReader` (byte order
 /// marks honoured, see `source_text`), no NUL.
 fn read_working_file(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    // One byte more than the limit is read at most: a file that grew since the check is never read whole.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > limit {
         return None;
     }

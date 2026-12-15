@@ -69,3 +69,76 @@ fn a_binary_looking_index_blob_does_not_stop_the_conversion() {
     }
 }
 
+/// Git looks at the owner's execute bit only.
+#[test]
+fn only_the_owners_execute_bit_makes_a_file_executable() {
+    assert!(owner_executable(0o100755));
+    assert!(owner_executable(0o100744));
+    assert!(owner_executable(0o100700));
+    assert!(!owner_executable(0o100644));
+    assert!(!owner_executable(0o100010), "group alone");
+    assert!(!owner_executable(0o100001), "others alone");
+    assert!(!owner_executable(0o100654));
+}
+
+/// A rename that is declined says why it was declined, not a rename reason that does not apply.
+#[test]
+fn a_declined_rename_names_the_real_reason() {
+    let repo = Repo::new("rename-reason");
+    repo.keep_line_endings();
+    let latin1: Vec<u8> =
+        (0..40).flat_map(|n| format!("line {n} caf").into_bytes().into_iter().chain([0xE9, b'\n'])).collect();
+    repo.write("old.txt", &latin1);
+    repo.commit_all();
+    repo.run(&["mv", "old.txt", "new.txt"]);
+    repo.run(&["add", "-A"]);
+    let mut request = repo.request(DiffKind::Index, "new.txt");
+    request.old_path = Some("old.txt".into());
+    let result = try_staged_patch(&repo.git, &repo.location(), &request, &Purpose::display(&repo.git));
+    match result {
+        Err(Stop::Unsupported(reason)) => {
+            assert!(reason.contains("UTF-8"), "the reason is the encoding: {reason}");
+            assert!(!reason.contains("renamed"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // A working-folder request that names an old path says what is true of it.
+    let mut working = repo.request(DiffKind::Worktree, "new.txt");
+    working.old_path = Some("old.txt".into());
+    let result = try_small_working_patch(&repo.git, &repo.location(), &working, &Purpose::display(&repo.git));
+    assert!(matches!(&result, Err(Stop::Unsupported(reason)) if reason.contains("renamed")), "{result:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// D5: only a real "no such entry" is absent
+
+/// The answer of a commit read of `request`.
+fn commit_answer(repo: &Repo, request: &DiffRequest) -> Route<String> {
+    try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git))
+}
+
+#[test]
+fn a_missing_tree_object_is_not_an_absent_file() {
+    let repo = Repo::new("missing-tree");
+    repo.keep_line_endings();
+    repo.write("dir/file.txt", BEFORE);
+    repo.write("other.txt", b"x\n");
+    repo.commit_all();
+    repo.write("dir/file.txt", AFTER);
+    let second = repo.commit_all();
+    let mut request = repo.request(DiffKind::Commit, "dir/file.txt");
+    request.commit = Some(second);
+    // The folder `dir` of the parent commit: its tree object is gone (a damaged repository).
+    let tree = repo.run(&["rev-parse", "HEAD~1:dir"]).trim().to_string();
+    let loose = repo.root.join(".git").join("objects").join(&tree[..2]).join(&tree[2..]);
+    let mut permissions = std::fs::metadata(&loose).expect("a loose tree object").permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(&loose, permissions).expect("make it writable");
+    std::fs::remove_file(&loose).expect("remove the tree object");
+    let answer = commit_answer(&repo, &request);
+    assert!(
+        matches!(&answer, Err(Stop::Failed(reason)) if reason.contains("dir/file.txt")),
+        "a tree that cannot be read must not be answered as 'the file is new', and is not a decline: {answer:?}"
+    );
+}
+

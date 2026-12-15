@@ -264,28 +264,41 @@ fn without_function_text(text: &str) -> String {
         .collect()
 }
 
+/// What a route answered: the text, or None where it said it does not reproduce the file. A route that failed or was
+/// busy is not a decline: it ends the test.
+fn answer(route: Route<String>) -> Option<String> {
+    match route {
+        Ok(text) => Some(text),
+        Err(Stop::Unsupported(reason)) => {
+            println!("declined: {reason}");
+            None
+        }
+        Err(other) => panic!("the route failed instead of declining: {other:?}"),
+    }
+}
+
 fn staged(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_staged_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git));
+    let native = answer(try_staged_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("staged/{label}"), request, native, expect);
 }
 
 fn untracked(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_untracked_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git));
+    let native = answer(try_untracked_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("untracked/{label}"), request, native, expect);
 }
 
 fn unstaged(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_small_working_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git));
+    let native = answer(try_small_working_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("unstaged/{label}"), request, native, expect);
 }
 
 fn conflicted(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_conflict_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git));
+    let native = answer(try_conflict_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("conflict/{label}"), request, native, expect);
 }
 
 fn committed(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git));
+    let native = answer(try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("commit/{label}"), request, native, expect);
 }
 

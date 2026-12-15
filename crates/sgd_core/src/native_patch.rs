@@ -1,7 +1,7 @@
 //! In-process patches and diff sides (ports of `TryReadSmallWorkingPatch` in `GitRepository.Preview.cs` and
 //! `TryReadSmallCommitPatch` in `GitRepository.CommitRead.cs`). libgit2 computes the hunks, `patchformat` makes the text
-//! Git's. Every guard of the C# code is kept; a failed guard or any libgit2 error returns None, and the caller runs
-//! `git diff` instead.
+//! Git's. A route either answers or stops with a `Stop` that says why: the reason is the guard's own, so that what the
+//! person reads is true of this file (a file that is busy or cannot be read is `Busy` or `Failed`, never "not supported").
 
 use crate::Git;
 use crate::index::IndexFile;
@@ -9,34 +9,89 @@ use crate::index::index_stamp;
 use crate::model::*;
 use crate::native::*;
 use crate::patchformat as format;
-use crate::process::full_path;
+use crate::process::{Decline, full_path};
 use git2::{DiffOptions, Oid, Repository};
 use std::path::{Path, PathBuf};
+
+/// Why an in-process route did not answer. Every guard names its own reason: the words reach the person that sees "Simple
+/// Git Desktop can't read the patch of a file yet: ...", so they must be true for this file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// Not reproduced in-process. A command Git is asked instead.
+    Unsupported(String),
+    /// A file, the index or the repository was changing or held by another program: a retry can pass.
+    Busy(String),
+    /// A file or an object could not be read (permission denied, damaged): what the system said.
+    Failed(String),
+}
+
+pub(crate) type Route<T> = Result<T, Stop>;
+
+impl Stop {
+    pub(crate) fn reason(&self) -> &str {
+        match self {
+            Stop::Unsupported(reason) | Stop::Busy(reason) | Stop::Failed(reason) => reason,
+        }
+    }
+}
+
+impl From<Decline> for Stop {
+    fn from(decline: Decline) -> Stop {
+        if decline.is_transient() {
+            Stop::Busy(decline.reason().to_string())
+        } else {
+            Stop::Unsupported(decline.reason().to_string())
+        }
+    }
+}
+
+fn unsupported<T>(reason: impl Into<String>) -> Route<T> {
+    Err(Stop::Unsupported(reason.into()))
+}
+
+fn busy<T>(reason: impl Into<String>) -> Route<T> {
+    Err(Stop::Busy(reason.into()))
+}
+
+/// `Option` to a route result with a reason for the `None`.
+trait OrStop<T> {
+    fn or_stop(self, reason: &str) -> Route<T>;
+}
+
+impl<T> OrStop<T> for Option<T> {
+    fn or_stop(self, reason: &str) -> Route<T> {
+        self.ok_or_else(|| Stop::Unsupported(reason.to_string()))
+    }
+}
+
+/// What the system said about a file it would not read. A sharing or lock violation is another program holding it
+/// (`Busy`, a retry can pass); anything else (permission denied, a damaged disk) is what it is.
+fn io_stop(path: &Path, error: &std::io::Error) -> Stop {
+    let held = matches!(error.raw_os_error(), Some(32) | Some(33)) && cfg!(windows)
+        || matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy);
+    if held {
+        Stop::Busy(format!("{} is in use by another program ({error})", path.display()))
+    } else {
+        Stop::Failed(format!("{} could not be read ({error})", path.display()))
+    }
+}
+
+/// `route`, again after a short pause while it answers `Busy` (at most three more times).
+pub(crate) fn with_retries(mut route: impl FnMut() -> Route<String>) -> Route<String> {
+    for _ in 0..3 {
+        match route() {
+            Err(Stop::Busy(_)) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            other => return other,
+        }
+    }
+    route()
+}
 
 /// Largest blob or working file (each side) whose patch is computed in-process by default (C#:
 /// `DefaultNativePatchByteLimit`; `ReadOptions::native_patch_byte_limit`). Above about 512 KiB a new `git diff`
 /// process is as fast as libgit2 plus the guards; the patches stay byte-identical up to at least 4 MiB.
 pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 512 * 1024;
 const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
-
-/// The content when Git and libgit2 both treat it as plain text and the preview reader splits it into the same lines
-/// as Git's output: no NUL byte, valid non-empty UTF-8, carriage returns only before line feeds (C#: `ReadPlainText`).
-fn is_plain_text(bytes: &[u8], limit: u64) -> bool {
-    if bytes.len() as u64 > limit
-        || bytes.contains(&0)
-        || std::str::from_utf8(bytes).map(|t| t.is_empty()).unwrap_or(true)
-    {
-        return false;
-    }
-    let mut rest = bytes;
-    while let Some(carriage_return) = rest.iter().position(|b| *b == b'\r') {
-        if carriage_return + 1 == rest.len() || rest[carriage_return + 1] != b'\n' {
-            return false;
-        }
-        rest = &rest[carriage_return + 2..];
-    }
-    true
-}
 
 /// C#: `HasSimpleAttributes(index, repo, checkout, file, systemFiles)`: the attribute files that can apply to the
 /// file contain only text and eol attributes (working files, or their index versions where a file is missing).
@@ -224,30 +279,42 @@ fn pair_abbreviations(
     abbreviation: &(usize, std::sync::Arc<Vec<PathBuf>>),
     old: Option<Oid>,
     new: Option<Oid>,
-) -> Option<(String, String)> {
+) -> Route<(String, String)> {
     let zeros = "0".repeat(40);
     let name = |id: Option<Oid>| {
         let id = id.map(|id| id.to_string()).unwrap_or_else(|| zeros.clone());
         format::abbreviate(&location.common_directory, &abbreviation.1, &id, abbreviation.0)
+            .or_stop("a pack index of the repository could not be read to shorten the object ids")
     };
-    Some((name(old)?, name(new)?))
+    Ok((name(old)?, name(new)?))
 }
 
 /// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
 /// or binary by Git's test, or too odd to vouch for (None).
-fn classify_sides(old: &[u8], new: &[u8], limit: u64) -> Option<bool> {
+fn classify_sides(old: &[u8], new: &[u8], limit: u64) -> Route<bool> {
     if old.len() as u64 > limit || new.len() as u64 > limit {
-        return None;
+        return unsupported(format!("a side is larger than {} KiB", limit / 1024));
     }
     if git_treats_as_binary(old) || git_treats_as_binary(new) {
-        return Some(true);
+        return Ok(true);
     }
     for side in [old, new] {
-        if !side.is_empty() && !is_plain_text(side, limit) {
-            return None;
+        if side.is_empty() {
+            continue;
+        }
+        if std::str::from_utf8(side).is_err() {
+            return unsupported("the text is not valid UTF-8 (Windows-1252, Shift-JIS and the like are not shown yet)");
+        }
+        // The preview reader splits lines at line feeds: a carriage return that is not before one is not reproduced.
+        let mut rest = side;
+        while let Some(carriage_return) = rest.iter().position(|b| *b == b'\r') {
+            if rest.get(carriage_return + 1) != Some(&b'\n') {
+                return unsupported("the text has a carriage return that is not before a line feed");
+            }
+            rest = &rest[carriage_return + 2..];
         }
     }
-    Some(false)
+    Ok(false)
 }
 
 /// One side of a file pair: the Git mode, the object id and the content as Git would store it.
@@ -262,37 +329,73 @@ fn is_file_mode(mode: u32) -> bool {
     matches!(mode, 0o100644 | 0o100755 | 0o120000)
 }
 
-/// The tree entry at `path` as a side: Outer None: not vouched for (a folder or submodule there, or too large).
-/// Some(None): no entry.
-fn tree_side(repo: &Repository, tree: Option<&git2::Tree>, path: &str, limit: u64) -> Option<Option<Side>> {
-    let Some(tree) = tree else { return Some(None) };
-    let Ok(entry) = tree.get_path(Path::new(path)) else { return Some(None) };
-    let mode = entry.filemode_raw() as u32;
-    if !is_file_mode(mode) || entry.kind() != Some(git2::ObjectType::Blob) {
-        return None;
+/// The blob `id` for a side, at most `limit` bytes, with the reason when it is not (too large, not a blob) or cannot be
+/// read.
+fn blob_for<'r>(repo: &'r Repository, id: Oid, limit: u64, what: &str) -> Route<git2::Blob<'r>> {
+    let (size, kind) = repo
+        .odb()
+        .and_then(|odb| odb.read_header(id))
+        .map_err(|error| Stop::Failed(format!("the object of {what} could not be read ({error})")))?;
+    if kind != git2::ObjectType::Blob {
+        return unsupported(format!("{what} is not a file"));
     }
-    let blob = blob_within(repo, entry.id(), limit)?;
-    Some(Some(Side { mode, id: entry.id(), bytes: blob.content().to_vec() }))
+    if size as u64 > limit {
+        return unsupported(format!("{what} is larger than {} KiB", limit / 1024));
+    }
+    repo.find_blob(id).map_err(|error| Stop::Failed(format!("the object of {what} could not be read ({error})")))
 }
 
-/// The index entry as a side (the stage-0 entry only): Outer None: not vouched for. Some(None): no entry.
-fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64) -> Option<Option<Side>> {
+/// libgit2's "no such path" answer of a tree lookup: the path is not in the tree. Any other error (a tree object that
+/// is missing or damaged) is not "absent".
+fn is_absent_path(error: &git2::Error) -> bool {
+    error.code() == git2::ErrorCode::NotFound && error.class() == git2::ErrorClass::Tree
+}
+
+/// The tree entry at `path` as a side. Ok(None): no entry.
+fn tree_side(repo: &Repository, tree: Option<&git2::Tree>, path: &str, limit: u64) -> Route<Option<Side>> {
+    let Some(tree) = tree else { return Ok(None) };
+    let entry = match tree.get_path(Path::new(path)) {
+        Ok(entry) => entry,
+        Err(error) if is_absent_path(&error) => return Ok(None),
+        Err(error) => {
+            return Err(Stop::Failed(format!("the tree entry of {path} could not be read ({error})")));
+        }
+    };
+    let mode = entry.filemode_raw() as u32;
+    if entry.kind() == Some(git2::ObjectType::Commit) {
+        return unsupported(format!("{path} is a submodule"));
+    }
+    if !is_file_mode(mode) || entry.kind() != Some(git2::ObjectType::Blob) {
+        return unsupported(format!("{path} is a folder or has a mode other than a file or a link"));
+    }
+    let blob = blob_for(repo, entry.id(), limit, path)?;
+    Ok(Some(Side { mode, id: entry.id(), bytes: blob.content().to_vec() }))
+}
+
+/// The index entry as a side (the stage-0 entry only). Ok(None): no entry.
+fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64) -> Route<Option<Side>> {
     if has_unmerged_entry(index, path) {
-        return None;
+        return unsupported("the file has a merge conflict that is not resolved");
     }
-    let Some(entry) = index.find(path) else { return Some(None) };
-    if entry.intent_to_add || !is_file_mode(entry.mode) {
-        return None;
+    let Some(entry) = index.find(path) else { return Ok(None) };
+    if entry.intent_to_add {
+        return unsupported("the file is marked intent-to-add");
     }
-    let id = Oid::from_bytes(&entry.id).ok()?;
-    let blob = blob_within(repo, id, limit)?;
-    Some(Some(Side { mode: entry.mode, id, bytes: blob.content().to_vec() }))
+    if entry.mode & 0o170000 == 0o160000 {
+        return unsupported(format!("{path} is a submodule"));
+    }
+    if !is_file_mode(entry.mode) {
+        return unsupported(format!("{path} has a mode other than a file or a link"));
+    }
+    let id = Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+    let blob = blob_for(repo, id, limit, path)?;
+    Ok(Some(Side { mode: entry.mode, id, bytes: blob.content().to_vec() }))
 }
 
 /// The two sides printed as `git diff` prints them (the request's `full_context` and `ignore_whitespace` honoured).
 /// `Some("")` when Git prints nothing: the sides are the same object and mode, or they differ only in white space
-/// that `ignore_whitespace` skips. None for a pair this does not reproduce. `rename`: the old path and similarity
-/// percentage of a pair Git detected as a rename.
+/// that `ignore_whitespace` skips. Unsupported for a pair this does not reproduce. `rename`: the old path and
+/// similarity percentage of a pair Git detected as a rename.
 fn render_pair(
     location: &RepositoryLocation,
     prepared: &Prepared<'_>,
@@ -301,23 +404,23 @@ fn render_pair(
     rename: Option<(&str, u64)>,
     old: Option<&Side>,
     new: Option<&Side>,
-) -> Option<String> {
+) -> Route<String> {
     let limit = prepared.limit;
     if old.is_none() && new.is_none() {
-        return None;
+        return unsupported("neither side of the file exists");
     }
     // A link and a file are different kinds (Git prints a deletion and an addition): not this function's case.
     if let (Some(old), Some(new)) = (old, new)
         && (old.mode == 0o120000) != (new.mode == 0o120000)
     {
-        return None;
+        return unsupported("the file changed between a link and a regular file");
     }
     if rename.is_none()
         && let (Some(old), Some(new)) = (old, new)
         && old.id == new.id
         && old.mode == new.mode
     {
-        return Some(String::new());
+        return Ok(String::new());
     }
     let empty: &[u8] = &[];
     let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
@@ -337,32 +440,40 @@ fn render_pair(
         body,
     };
     if same_object || (old_bytes.is_empty() && new_bytes.is_empty()) {
-        return Some(format::pair_header(&pair(format::Body::Nothing)));
+        return Ok(format::pair_header(&pair(format::Body::Nothing)));
     }
     if binary {
-        return Some(format::pair_header(&pair(format::Body::Binary)));
+        return Ok(format::pair_header(&pair(format::Body::Binary)));
     }
     let mut options = request_diff_options(request, &prepared.config);
     let hunk_path = Some(Path::new(path));
-    let mut patch = git2::Patch::from_buffers(old_bytes, hunk_path, new_bytes, hunk_path, Some(&mut options)).ok()?;
+    let mut patch = git2::Patch::from_buffers(old_bytes, hunk_path, new_bytes, hunk_path, Some(&mut options))
+        .map_err(|error| Stop::Unsupported(format!("libgit2 could not compare the two sides ({error})")))?;
     if patch.num_hunks() == 0 {
         // Different objects without a hunk: a change in white space that `ignore_whitespace` skips. Git prints nothing
         // for it when the modes are the same; with a mode change it prints that, which is not reproduced.
         return match (old, new) {
             (Some(old), Some(new)) if request.ignore_whitespace && old.mode == new.mode && rename.is_none() => {
-                Some(String::new())
+                Ok(String::new())
             }
-            _ => None,
+            _ => unsupported(
+                "the two sides differ only in white space that the comparison ignores, together with a mode change or a rename",
+            ),
         };
     }
-    let content = patch.to_buf().ok()?;
-    format::rebuild(content.as_str()?, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
+    let content = patch
+        .to_buf()
+        .map_err(|error| Stop::Unsupported(format!("libgit2 could not print the patch ({error})")))?;
+    let text =
+        std::str::from_utf8(&content).map_err(|_| Stop::Unsupported("the patch text is not valid UTF-8".into()))?;
+    format::rebuild(text, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
+        .or_stop("libgit2's hunks have a shape the patch text cannot be rebuilt from")
 }
 
 /// A request that names another old path: Git's rename detection (`-M`) pairs the deleted old path with the created new
 /// one when they are alike enough (50 %, `native_similarity`), and otherwise prints the two as a deletion and an
-/// addition, in path order. `old`/`new` are the sides at the old and new path; `old_at_new` and `new_at_old` are
-/// what the other side holds at the other path (a copy or an overwrite is not a rename: declined).
+/// addition, in path order. `old`/`new` are the sides at the old and new path; `others_absent`: the other side holds
+/// nothing at the other path (a copy or an overwrite is not a rename).
 fn render_rename(
     location: &RepositoryLocation,
     prepared: &Prepared<'_>,
@@ -370,10 +481,18 @@ fn render_rename(
     old_path: &str,
     sides: (&Side, &Side),
     others_absent: bool,
-) -> Option<String> {
+) -> Route<String> {
     let (old, new) = sides;
-    if !others_absent || format::needs_quoting(old_path) || request_file_path(old_path).is_none() {
-        return None;
+    if !others_absent {
+        return unsupported(
+            "the old name is still there, or the new name was there before: a copy or an overwrite, not a rename",
+        );
+    }
+    if format::needs_quoting(old_path) {
+        return unsupported("the old name has a character that Git writes in quotes");
+    }
+    if request_file_path(old_path).is_none() {
+        return unsupported("the old name is not a path inside the checkout");
     }
     let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
     let score = if old.id == new.id {
@@ -398,11 +517,11 @@ fn render_rename(
         );
     }
     if old.id == new.id {
-        return None;
+        return unsupported("the renamed file is empty: Git pairs an empty file with another by identity only");
     }
     let deleted = render_pair(location, prepared, request, old_path, None, Some(old), None)?;
     let created = render_pair(location, prepared, request, &request.path, None, None, Some(new))?;
-    Some(if old_path.as_bytes() < request.path.as_bytes() { deleted + &created } else { created + &deleted })
+    Ok(if old_path.as_bytes() < request.path.as_bytes() { deleted + &created } else { created + &deleted })
 }
 
 /// `path` is a plain relative path inside the checkout (no `..`, no alias), as a request's path must be.
@@ -432,21 +551,30 @@ impl Prepared<'_> {
     }
 
     /// The index changed since `prepare` read it: the answer would mix two states.
-    fn index_unchanged(&self) -> bool {
-        index_stamp(&self.index_path) == self.index_before
+    fn index_unchanged(&self) -> Route<()> {
+        if index_stamp(&self.index_path) == self.index_before {
+            Ok(())
+        } else {
+            busy("the index changed while the file was read")
+        }
     }
 
-    /// `bytes` as Git stores them (`native_convert`). None for a conversion that is not reproduced.
-    fn convert(&self, path: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
-        let action = convert::action_for(self.repo(), &self.config, path)?;
+    /// `bytes` as Git stores them (`native_convert`).
+    fn convert(&self, path: &str, bytes: Vec<u8>) -> Route<Vec<u8>> {
+        let action = convert::action_for(self.repo(), &self.config, path).or_stop(
+            "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
+        )?;
         if action == convert::Action::Verbatim {
-            return Some(bytes);
+            return Ok(bytes);
         }
-        if convert::safecrlf_dies(&self.config)? {
-            return None;
+        if convert::safecrlf_dies(&self.config).or_stop("core.safecrlf has a value Git would reject")? {
+            return unsupported(
+                "the configuration sets core.safecrlf to true, which makes Git refuse some conversions",
+            );
         }
         let index_has_cr = if action == convert::Action::Auto && bytes.contains(&b'\r') {
-            convert::index_blob_has_cr(&self.index, self.repo(), path, self.limit)?
+            convert::index_blob_has_cr(&self.index, self.repo(), path, self.limit)
+                .or_stop("the index's copy of the file could not be read to see whether it has carriage returns")?
         } else {
             false
         };
@@ -454,26 +582,50 @@ impl Prepared<'_> {
             std::borrow::Cow::Owned(converted) => Some(converted),
             std::borrow::Cow::Borrowed(_) => None,
         };
-        Some(converted.unwrap_or(bytes))
+        Ok(converted.unwrap_or(bytes))
+    }
+}
+
+/// Why the objects of a repository handle cannot be read as Git reads them: grafts, replacement refs, a shallow
+/// history, or a handle on another folder than the one the request is about. None: they can.
+fn objects_problem(repo: &Repository, location: &RepositoryLocation) -> Option<String> {
+    let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
+    let at_common = same_path(repo.path(), &location.common_directory)
+        && !same_path(&location.common_directory, &location.git_directory);
+    if !(at_git_directory || at_common) {
+        return Some("the repository was opened at another folder than the one the request is about".into());
+    }
+    if repo.is_shallow() {
+        return Some("the repository is shallow".into());
+    }
+    if location.common_directory.join("info").join("grafts").exists() {
+        return Some("the repository has a grafts file".into());
+    }
+    match repo.references_glob("refs/replace/*") {
+        Ok(mut references) => references.next().is_some().then(|| "the repository has replacement refs".to_string()),
+        Err(error) => Some(format!("the replacement refs could not be listed ({error})")),
     }
 }
 
 /// The request's checkout, and its handle, configuration, index and abbreviation inputs, when every guard that all the
-/// file-pair routes share holds (see `explain_decline` for the reasons).
+/// file-pair routes share holds.
 fn prepare<'a>(
     git: &'a Git,
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
     objects_only: bool,
-) -> Option<Prepared<'a>> {
-    let worktree = location.worktree_path.as_ref()?;
+) -> Route<Prepared<'a>> {
+    let worktree = location.worktree_path.as_ref().or_stop("the repository has no working folder")?;
     if !same_path(&request.directory, worktree) {
-        return None;
+        return unsupported("the file is in another checkout than the one that was opened");
     }
-    let system_files = git.standard_attribute_files()?;
+    let system_files = git.standard_attribute_files_reason()?;
     let limit = purpose.limit;
-    let file = request_file(request)?;
+    if format::needs_quoting(&request.path) {
+        return unsupported("the file's name has a character that Git writes in quotes");
+    }
+    let file = request_file(request).or_stop("the file's name is not a path inside the checkout")?;
     let index_path = location.git_directory.join("index");
     let index_before = index_stamp(&index_path);
     // A repository that never staged anything has no index file: that is an empty index, not an unknown one.
@@ -481,96 +633,131 @@ fn prepare<'a>(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::sync::Arc::new(IndexFile { version: 2, entries: Vec::new(), extensions: Vec::new() })
         }
-        _ => git.engine().indexes.read(&index_path)?,
+        Err(error) => return Err(io_stop(&index_path, &error)),
+        Ok(_) => match git.engine().indexes.read(&index_path) {
+            Some(index) => index,
+            // A changed stamp: another program was writing it. Otherwise it is in a form that is not read.
+            None if index_stamp(&index_path) != index_before => {
+                return busy("the index changed while it was read");
+            }
+            None => return unsupported("the index is in a form Simple Git Desktop does not read"),
+        },
     };
     if index.has_extension("link") || index.has_extension("sdir") {
-        return None;
+        return unsupported("the repository uses a split or sparse index");
     }
     // A commit comparison reads objects only: it opens where commit reads do (a linked worktree's handle lacks the
     // repository configuration). The others read the checkout.
-    let lease =
-        git.engine().open(git, &if objects_only { object_directory(location) } else { worktree.clone() }, location)?;
+    let lease = git
+        .engine()
+        .open(git, &if objects_only { object_directory(location) } else { worktree.clone() }, location)
+        .or_stop("the repository could not be opened for reading")?;
     let repo = lease.repository();
-    let config = repo.config().ok()?;
-    let opened_right = if objects_only {
-        can_read_commit_objects(repo, location)
-    } else {
-        repo.workdir().is_some_and(|w| same_path(w, worktree)) && same_path(repo.path(), &location.git_directory)
-    };
-    if !opened_right || plain_config_problem(&config, purpose.export).is_some() || format::needs_quoting(&request.path)
+    let config = repo
+        .config()
+        .map_err(|error| Stop::Failed(format!("the repository's configuration could not be read ({error})")))?;
+    if objects_only {
+        if let Some(problem) = objects_problem(repo, location) {
+            return unsupported(problem);
+        }
+    } else if !(repo.workdir().is_some_and(|w| same_path(w, worktree)) && same_path(repo.path(), &location.git_directory))
     {
-        return None;
+        return unsupported("the repository was opened at another folder than the one the request is about");
     }
-    let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
+    if let Some(problem) = plain_config_problem(&config, purpose.export) {
+        return unsupported(problem);
+    }
+    let abbreviation = git.engine().abbreviations.cached(&location.common_directory).or_stop(
+        "the repository borrows objects from another (alternates), has an incremental multi-pack index, or has a pack index in a form that is not read",
+    )?;
     if !has_simple_attributes(&index, repo, location, &file, &system_files) {
-        return None;
+        return unsupported(
+            "an attribute rule applies to the file that is not text or eol (a filter, a diff driver, binary), or an attribute file is large",
+        );
     }
-    Some(Prepared { lease, config, abbreviation, index, limit, file, index_path, index_before })
+    Ok(Prepared { lease, config, abbreviation, index, limit, file, index_path, index_before })
 }
 
 /// The working file of a request: missing (a deletion), or a regular file within the limit with its executable bit.
-/// None for anything else (a link, a folder, a file that is large, offline or changing while it is read).
 enum Working {
     Missing,
     File { bytes: Vec<u8>, executable: bool },
 }
 
-fn read_working(file: &Path, limit: u64) -> Option<Working> {
+fn read_working(file: &Path, limit: u64) -> Route<Working> {
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Working::Missing),
-        Err(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Working::Missing),
+        Err(error) => return Err(io_stop(file, &error)),
     };
-    if !metadata.is_file() || metadata.len() > limit || is_reparse_point(file) {
-        return None;
+    if !metadata.is_file() || is_reparse_point(file) {
+        return unsupported("the working file is a link or a folder");
+    }
+    if metadata.len() > limit {
+        return unsupported(format!("the working file is larger than {} KiB", limit / 1024));
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if metadata.file_attributes() & 0x1000 != 0 {
-            return None; // FILE_ATTRIBUTE_OFFLINE
+            // FILE_ATTRIBUTE_OFFLINE
+            return unsupported("the working file is offline (a cloud file that is not downloaded)");
         }
     }
-    let bytes = read_limited(file, limit)?;
-    let after = std::fs::metadata(file).ok()?;
+    let bytes = {
+        use std::io::Read;
+        let opened = std::fs::File::open(file).map_err(|error| io_stop(file, &error))?;
+        let mut bytes = Vec::new();
+        opened.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| io_stop(file, &error))?;
+        bytes
+    };
+    let after = std::fs::metadata(file).map_err(|error| io_stop(file, &error))?;
     if bytes.len() as u64 != metadata.len()
         || after.len() != metadata.len()
-        || after.modified().ok()? != metadata.modified().ok()?
+        || after.modified().ok() != metadata.modified().ok()
     {
-        return None;
+        return busy(format!("{} changed while it was read", file.display()));
     }
     #[cfg(not(windows))]
     let executable = {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        owner_executable(metadata.permissions().mode())
     };
     #[cfg(windows)]
     let executable = false;
-    Some(Working::File { bytes, executable })
+    Ok(Working::File { bytes, executable })
+}
+
+/// Git's `canon_mode` and `ce_mode_from_stat` look at the owner's execute bit only (`S_IXUSR`): a file that only its
+/// group or others can execute is 100644.
+#[cfg(any(unix, test))]
+fn owner_executable(mode: u32) -> bool {
+    mode & 0o100 != 0
 }
 
 /// The mode Git gives a working file that has an index entry (`ce_mode_from_stat`): the file system's with
-/// `core.filemode`, else the entry's own. None where the file system's answer is not reproduced (Windows with
-/// `core.filemode=true`).
-fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool) -> Option<u32> {
+/// `core.filemode`, else the entry's own. On Windows Git has no execute bit to read, so a regular file is 100644
+/// whatever `core.filemode` says.
+fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool) -> u32 {
     let trust = config.get_bool("core.filemode").unwrap_or(!cfg!(windows));
     if trust {
-        if cfg!(windows) {
-            return None;
-        }
-        return Some(if executable { 0o100755 } else { 0o100644 });
+        return if executable { 0o100755 } else { 0o100644 };
     }
-    Some(entry_mode.filter(|mode| matches!(mode, 0o100644 | 0o100755)).unwrap_or(0o100644))
+    entry_mode.filter(|mode| matches!(mode, 0o100644 | 0o100755)).unwrap_or(0o100644)
 }
 
-fn hash_blob(bytes: &[u8]) -> Option<Oid> {
-    Oid::hash_object(git2::ObjectType::Blob, bytes).ok()
+fn hash_blob(bytes: &[u8]) -> Route<Oid> {
+    Oid::hash_object(git2::ObjectType::Blob, bytes)
+        .map_err(|error| Stop::Failed(format!("the content could not be hashed ({error})")))
 }
 
 /// A pair with a rename or copy detection of its own is not made here (`request.old_path` names another file).
 fn is_rename_pair(request: &DiffRequest) -> bool {
     request.old_path.as_ref().is_some_and(|old| *old != request.path)
 }
+
+const RENAMED_WORKING_FILE: &str =
+    "the file was renamed, and only staged changes and commits pair a renamed file's changes";
 
 /// Unstaged changes of one small file: the index entry against the working file, converted as Git converts it
 /// (C#: `TryReadSmallWorkingPatch`; also deleted files, empty and binary files, executable files and mode changes).
@@ -579,29 +766,37 @@ pub(crate) fn try_small_working_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Option<String> {
-    if request.kind != DiffKind::Worktree || is_rename_pair(request) {
-        return None;
+) -> Route<String> {
+    if request.kind != DiffKind::Worktree {
+        return unsupported("this is not a request for the unstaged changes of a file");
+    }
+    if is_rename_pair(request) {
+        return unsupported(RENAMED_WORKING_FILE);
     }
     let prepared = prepare(git, location, request, purpose, false)?;
     let repo = prepared.repo();
-    let entry = prepared.index.find(&request.path)?;
-    if entry.assume_valid || entry.skip_worktree || entry.intent_to_add || !entry.is_regular_file() {
-        return None;
+    let entry = prepared.index.find(&request.path).or_stop("the file is not in the index")?;
+    if entry.assume_valid || entry.skip_worktree {
+        return unsupported("the file is marked assume-unchanged or skip-worktree");
+    }
+    if entry.intent_to_add {
+        return unsupported("the file is marked intent-to-add");
+    }
+    if !entry.is_regular_file() {
+        return unsupported("the path is a submodule or a link");
     }
     let entry_mode = entry.mode;
-    let old = index_side(repo, &prepared.index, &request.path, prepared.limit)??;
+    let old = index_side(repo, &prepared.index, &request.path, prepared.limit)?
+        .or_stop("the file is not in the index")?;
     let new = match read_working(&prepared.file, prepared.limit)? {
         Working::Missing => None,
         Working::File { bytes, executable } => {
             let bytes = prepared.convert(&request.path, bytes)?;
-            let mode = working_mode(&prepared.config, Some(entry_mode), executable)?;
+            let mode = working_mode(&prepared.config, Some(entry_mode), executable);
             Some(Side { mode, id: hash_blob(&bytes)?, bytes })
         }
     };
-    if !prepared.index_unchanged() {
-        return None;
-    }
+    prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, Some(&old), new.as_ref())
 }
 
@@ -613,31 +808,44 @@ pub(crate) fn try_small_commit_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Option<String> {
-    let commit_id = request.commit.as_deref()?;
-    if request.kind != DiffKind::Commit
-        || commit_id.len() != 40
-        || request.parent.as_deref().is_some_and(|p| p.len() != 40)
-    {
-        return None;
+) -> Route<String> {
+    let commit_id = request.commit.as_deref().unwrap_or("");
+    if request.kind != DiffKind::Commit || commit_id.len() != 40 {
+        return unsupported("the commit is not named by its full id");
+    }
+    if request.parent.as_deref().is_some_and(|p| p.len() != 40) {
+        return unsupported("the parent commit is not named by its full id");
     }
     let prepared = prepare(git, location, request, purpose, true)?;
     let repo = prepared.repo();
-    let after_commit = repo.find_commit(Oid::from_str(commit_id).ok()?).ok()?;
-    let after = after_commit.tree().ok()?;
+    let read_commit = |id: Oid| {
+        repo.find_commit(id).map_err(|error| Stop::Failed(format!("the commit {id} could not be read ({error})")))
+    };
+    fn read_tree<'r>(commit: &git2::Commit<'r>) -> Route<git2::Tree<'r>> {
+        commit
+            .tree()
+            .map_err(|error| Stop::Failed(format!("the tree of commit {} could not be read ({error})", commit.id())))
+    }
+    let after_commit = read_commit(Oid::from_str(commit_id).map_err(|e| Stop::Unsupported(e.to_string()))?)?;
+    let after = read_tree(&after_commit)?;
     let before = match request.parent.as_deref() {
         Some(parent) => {
             // The parent must be one of the commit's parents: anything else is not "the actual selected parent".
-            let parent = Oid::from_str(parent).ok()?;
+            let parent = Oid::from_str(parent).map_err(|e| Stop::Unsupported(e.to_string()))?;
             if !after_commit.parent_ids().any(|id| id == parent) {
-                return None;
+                return unsupported("the chosen parent is not a parent of the commit");
             }
-            Some(repo.find_commit(parent).ok()?.tree().ok()?)
+            Some(read_tree(&read_commit(parent)?)?)
         }
         None => match after_commit.parent_count() {
             0 => None,
-            1 => Some(after_commit.parent(0).ok()?.tree().ok()?),
-            _ => return None,
+            1 => {
+                let parent = after_commit
+                    .parent(0)
+                    .map_err(|error| Stop::Failed(format!("the parent commit could not be read ({error})")))?;
+                Some(read_tree(&parent)?)
+            }
+            _ => return unsupported("the commit is a merge, and its parent for the comparison was not chosen"),
         },
     };
     if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
@@ -645,7 +853,8 @@ pub(crate) fn try_small_commit_patch(
         let new = tree_side(repo, Some(&after), &request.path, prepared.limit)?;
         let new_before = tree_side(repo, before.as_ref(), &request.path, prepared.limit)?;
         let old_after = tree_side(repo, Some(&after), old_path, prepared.limit)?;
-        let (old, new) = (old?, new?);
+        let old = old.or_stop("the old name is not in the parent commit")?;
+        let new = new.or_stop("the new name is not in the commit")?;
         let others_absent = new_before.is_none() && old_after.is_none();
         return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
     }
@@ -654,29 +863,36 @@ pub(crate) fn try_small_commit_patch(
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
 
-/// The HEAD tree of the checkout (None when HEAD is unborn). Outer None: HEAD is not readable.
-fn head_tree(repo: &Repository) -> Option<Option<git2::Tree<'_>>> {
+/// The HEAD tree of the checkout (None when HEAD is unborn).
+fn head_tree(repo: &Repository) -> Route<Option<git2::Tree<'_>>> {
     match repo.head() {
-        Ok(head) => Some(Some(head.peel_to_commit().ok()?.tree().ok()?)),
-        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Some(None),
-        Err(_) => None,
+        Ok(head) => {
+            let commit = head
+                .peel_to_commit()
+                .map_err(|error| Stop::Failed(format!("the commit HEAD names could not be read ({error})")))?;
+            commit
+                .tree()
+                .map(Some)
+                .map_err(|error| Stop::Failed(format!("the tree of HEAD could not be read ({error})")))
+        }
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(None),
+        Err(error) => Err(Stop::Failed(format!("HEAD could not be read ({error})"))),
     }
 }
 
 /// `git diff --cached -- <path>`: the HEAD tree (an empty tree when HEAD is unborn) against the index, for one file,
 /// in-process. Added, deleted and modified regular files, executable files and mode-only changes, symbolic links,
 /// binary files, empty files, `full_context` and `ignore_whitespace`.
-/// None for: a rename pair (`old_path`), a type change, a submodule, a conflict, an intent-to-add entry, a path Git
-/// quotes, a file over the byte limit, a configuration or attribute the in-process diff does not reproduce, a split
-/// or sparse index.
+/// Unsupported for: a type change, a submodule, a conflict, an intent-to-add entry, a path Git quotes, a file over the
+/// byte limit, a configuration or attribute the in-process diff does not reproduce, a split or sparse index.
 pub(crate) fn try_staged_patch(
     git: &Git,
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Option<String> {
+) -> Route<String> {
     if request.kind != DiffKind::Index {
-        return None;
+        return unsupported("this is not a request for the staged changes of a file");
     }
     let prepared = prepare(git, location, request, purpose, false)?;
     let repo = prepared.repo();
@@ -687,18 +903,15 @@ pub(crate) fn try_staged_patch(
         // The old path must be gone from the index and the new one not in HEAD: a rename, not a copy or an overwrite.
         let new_in_head = tree_side(repo, head.as_ref(), &request.path, prepared.limit)?;
         let old_in_index = index_side(repo, &prepared.index, old_path, prepared.limit)?;
-        if !prepared.index_unchanged() {
-            return None;
-        }
-        let (old, new) = (old?, new?);
+        prepared.index_unchanged()?;
+        let old = old.or_stop("the old name is not in HEAD")?;
+        let new = new.or_stop("the new name is not in the index")?;
         let others_absent = new_in_head.is_none() && old_in_index.is_none();
         return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
     }
     let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit)?;
     let new = index_side(repo, &prepared.index, &request.path, prepared.limit)?;
-    if !prepared.index_unchanged() {
-        return None;
-    }
+    prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
 
@@ -710,9 +923,12 @@ pub(crate) fn try_conflict_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Option<String> {
-    if request.kind != DiffKind::Conflict || is_rename_pair(request) {
-        return None;
+) -> Route<String> {
+    if request.kind != DiffKind::Conflict {
+        return unsupported("this is not a request for a conflicted file");
+    }
+    if is_rename_pair(request) {
+        return unsupported(RENAMED_WORKING_FILE);
     }
     let prepared = prepare(git, location, request, purpose, false)?;
     let repo = prepared.repo();
@@ -728,20 +944,18 @@ pub(crate) fn try_conflict_patch(
         Working::Missing => None,
         Working::File { bytes, executable } => {
             let bytes = prepared.convert(&request.path, bytes)?;
-            let mode = working_mode(&prepared.config, staged_mode, executable)?;
+            let mode = working_mode(&prepared.config, staged_mode, executable);
             Some(Side { mode, id: hash_blob(&bytes)?, bytes })
         }
     };
-    if !prepared.index_unchanged() {
-        return None;
-    }
+    prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
 }
 
 /// `git diff --no-index -- /dev/null <path>`: a file that is in neither the index nor the repository's history, as a
 /// new file, in-process. Regular files only (no links), plain text, an empty file or binary by Git's test; the content
-/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). None for a
-/// file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff does
+/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). Unsupported for
+/// a file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff does
 /// not reproduce. The mode is Git's `canon_mode` of the file (executable where the file system has the bit; Windows
 /// files are 100644).
 pub(crate) fn try_untracked_patch(
@@ -749,29 +963,39 @@ pub(crate) fn try_untracked_patch(
     location: &RepositoryLocation,
     request: &DiffRequest,
     purpose: &Purpose,
-) -> Option<String> {
+) -> Route<String> {
+    if request.kind != DiffKind::Untracked {
+        return unsupported("this is not a request for an untracked file");
+    }
     // `full_context` changes nothing for an all-added file; `-w` is not reproduced (Git decides what a whitespace-only
     // line is), so that request goes to Git.
-    if request.kind != DiffKind::Untracked || request.ignore_whitespace || is_rename_pair(request) {
-        return None;
+    if request.ignore_whitespace {
+        return unsupported("a patch of an untracked file that ignores white space is not made yet");
+    }
+    if is_rename_pair(request) {
+        return unsupported(RENAMED_WORKING_FILE);
     }
     let prepared = prepare(git, location, request, purpose, false)?;
-    if prepared.index.find(&request.path).is_some() || has_unmerged_entry(&prepared.index, &request.path) {
-        return None;
+    if prepared.index.find(&request.path).is_some() {
+        return unsupported("the file is in the index, so it is not untracked");
     }
-    let Working::File { bytes, executable } = read_working(&prepared.file, prepared.limit)? else { return None };
+    if has_unmerged_entry(&prepared.index, &request.path) {
+        return unsupported("the file has a merge conflict that is not resolved");
+    }
+    let Working::File { bytes, executable } = read_working(&prepared.file, prepared.limit)? else {
+        return unsupported("the file is gone");
+    };
     let bytes = prepared.convert(&request.path, bytes)?;
     let mode = if executable { 0o100755 } else { 0o100644 };
     let new = Side { mode, id: hash_blob(&bytes)?, bytes };
-    if !prepared.index_unchanged() {
-        return None;
-    }
+    prepared.index_unchanged()?;
     render_pair(location, &prepared, request, &request.path, None, None, Some(&new))
 }
 
-/// The patch of one file for any kind of request, in-process. None where a guard fails (`explain_decline` says which).
-pub(crate) fn try_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
-    route(git, location, request, &Purpose::display(git))
+/// The patch of one file for any kind of request, in-process.
+pub(crate) fn try_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<String> {
+    let purpose = Purpose::display(git);
+    with_retries(|| route(git, location, request, &purpose))
 }
 
 /// What one in-process read of a patch is for: the preview (up to the fast-path limit, `diff.suppressBlankEmpty` forced
@@ -796,7 +1020,7 @@ impl Purpose {
     }
 }
 
-fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Option<String> {
+fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Route<String> {
     match request.kind {
         DiffKind::Worktree => try_small_working_patch(git, location, request, purpose),
         DiffKind::Commit => try_small_commit_patch(git, location, request, purpose),
@@ -807,15 +1031,22 @@ fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpos
 }
 
 /// The text `git diff` writes for `request` (the arguments of `patch_arguments`, the user's configuration kept), made
-/// in-process, or None where `explain_decline` says why not.
-pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
+/// in-process.
+pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<String> {
     let purpose = Purpose::export(git);
-    let text = route(git, location, request, &purpose)?;
+    let text = with_retries(|| route(git, location, request, &purpose))?;
+    let worktree = location.worktree_path.as_ref().or_stop("the repository has no working folder")?;
     let suppress = {
-        let lease = git.engine().open(git, location.worktree_path.as_ref()?, location)?;
-        lease.repository().config().ok()?.get_bool("diff.suppressblankempty").unwrap_or(false)
+        let lease =
+            git.engine().open(git, worktree, location).or_stop("the repository could not be opened for reading")?;
+        lease
+            .repository()
+            .config()
+            .map_err(|error| Stop::Failed(format!("the repository's configuration could not be read ({error})")))?
+            .get_bool("diff.suppressblankempty")
+            .unwrap_or(false)
     };
-    Some(if suppress { apply_suppress_blank_empty(&text) } else { text })
+    Ok(if suppress { apply_suppress_blank_empty(&text) } else { text })
 }
 
 /// `diff.suppressBlankEmpty`: a context line that is only the context marker prints as an empty line.
@@ -825,123 +1056,6 @@ fn apply_suppress_blank_empty(text: &str) -> String {
         result.push_str(if line == " \n" { "\n" } else { line });
     }
     result
-}
-
-/// Why `try_patch` answered None, in words for the person that sees "Simple Git Desktop can't read the patch of a file
-/// yet: ...". Re-checks the guards in the order the routes do. Only runs after a decline, so it may read again.
-pub(crate) fn explain_decline(
-    git: &Git,
-    location: &RepositoryLocation,
-    request: &DiffRequest,
-    purpose: &Purpose,
-) -> String {
-    explain(git, location, request, purpose)
-        .unwrap_or_else(|| "the file or a setting changes how Git shows it in a way that is not reproduced".to_string())
-}
-
-fn explain(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Option<String> {
-    let limit = purpose.limit;
-    let kib = |bytes: u64| format!("{} KiB", bytes / 1024);
-    if is_rename_pair(request) {
-        return Some(
-            if matches!(request.kind, DiffKind::Index | DiffKind::Commit) {
-                "the file was renamed or copied, and this one is an empty file, a link, a copy, or has the old name still"
-            } else {
-                "the file was renamed, and only staged changes and commits pair a renamed file's changes"
-            }
-            .into(),
-        );
-    }
-    let worktree = location.worktree_path.as_ref()?;
-    if !same_path(&request.directory, worktree) {
-        return Some("the file is in another checkout than the one that was opened".into());
-    }
-    if let Err(decline) = git.standard_attribute_files_reason() {
-        return Some(decline.reason().to_string());
-    }
-    if format::needs_quoting(&request.path) {
-        return Some("the file's name has a character that Git writes in quotes".into());
-    }
-    if request_file(request).is_none() {
-        return Some("the file's name is not a path inside the checkout".into());
-    }
-    {
-        let lease = git.engine().open(git, worktree, location)?;
-        let repo = lease.repository();
-        if let Some(problem) =
-            repo.config().ok().as_ref().and_then(|config| plain_config_problem(config, purpose.export))
-        {
-            return Some(problem.into());
-        }
-        if request.kind == DiffKind::Commit {
-            if request.commit.as_deref().is_none_or(|c| c.len() != 40) {
-                return Some("the commit is not named by its full id".into());
-            }
-            if request.parent.is_none()
-                && let Ok(commit) = repo.find_commit(Oid::from_str(request.commit.as_deref()?).ok()?)
-                && commit.parent_count() > 1
-            {
-                return Some("the commit is a merge, and its parent for the comparison was not chosen".into());
-            }
-        }
-        if let Ok(config) = repo.config()
-            && convert::safecrlf_dies(&config).unwrap_or(true)
-            && request.kind != DiffKind::Commit
-            && request.kind != DiffKind::Index
-        {
-            return Some(
-                "the configuration sets core.safecrlf to true, which makes Git refuse some conversions".into(),
-            );
-        }
-    }
-    let file = request_file(request)?;
-    if let Ok(metadata) = std::fs::symlink_metadata(&file)
-        && matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict)
-    {
-        if !metadata.is_file() {
-            return Some("the working file is a link or a folder".into());
-        }
-        if metadata.len() > limit {
-            return Some(format!("the working file is larger than {}", kib(limit)));
-        }
-    }
-    if request.kind == DiffKind::Untracked && request.ignore_whitespace {
-        return Some("a patch of an untracked file that ignores white space is not made yet".into());
-    }
-    let index_path = location.git_directory.join("index");
-    if let Some(index) = git.engine().indexes.read(&index_path) {
-        if index.has_extension("link") || index.has_extension("sdir") {
-            return Some("the repository uses a split or sparse index".into());
-        }
-        if has_unmerged_entry(&index, &request.path) && request.kind != DiffKind::Conflict {
-            return Some("the file has a merge conflict that is not resolved".into());
-        }
-        if let Some(entry) = index.find(&request.path) {
-            if entry.intent_to_add {
-                return Some("the file is marked intent-to-add".into());
-            }
-            if entry.assume_valid || entry.skip_worktree {
-                return Some("the file is marked assume-unchanged or skip-worktree".into());
-            }
-            if !is_file_mode(entry.mode) {
-                return Some("the path is a submodule".into());
-            }
-        }
-        if let Some(system_files) = git.standard_attribute_files() {
-            let lease = git.engine().open(git, worktree, location)?;
-            if !has_simple_attributes(&index, lease.repository(), location, &file, &system_files) {
-                return Some(
-                    "an attribute rule applies to the file that is not text or eol (a filter, a diff driver, binary), or an \
-                     attribute file is large"
-                        .into(),
-                );
-            }
-        }
-    }
-    Some(format!(
-        "the file is binary-looking with odd line endings, is not valid UTF-8 text, is larger than {}, or is a type change",
-        kib(limit)
-    ))
 }
 
 #[cfg(test)]

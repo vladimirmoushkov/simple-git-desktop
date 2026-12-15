@@ -396,3 +396,87 @@ fn a_name_git_quotes_is_declined_with_a_reason() {
     }
     assert!(world.native.cli_attempts().is_empty());
 }
+
+/// A working file that another program holds open exclusively is "try again" (`Busy`), never "not supported", and the
+/// reason is what the system said.
+#[cfg(windows)]
+#[test]
+fn a_locked_working_file_is_busy_and_not_unsupported() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let world = world("native_locked_file", |sandbox, path| {
+        sandbox.write(path, "m.txt", &text(20));
+        sandbox.commit(path, "base");
+        sandbox.write(path, "m.txt", &text(20).replace("line 2\n", "line two\n"));
+    });
+    let request = request(&world, "m.txt", DiffKind::Worktree);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(world.path.join("m.txt"))
+        .expect("hold the file");
+    let error = world.native.patch(&world.location, &request).expect_err("the file is held");
+    assert!(unsupported(&error).is_none(), "a held file is not 'not supported': {error:#}");
+    let busy = sgd_core::busy(&error).expect("Busy");
+    assert!(busy.reason.contains("m.txt"), "{busy:?}");
+    drop(held);
+    world.native.patch(&world.location, &request).expect("the file is free again");
+}
+
+/// A working file that cannot be read (no permission) is that error, with the real reason.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_working_file_is_its_own_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = world("native_unreadable_file", |sandbox, path| {
+        sandbox.write(path, "m.txt", &text(20));
+        sandbox.commit(path, "base");
+        sandbox.write(path, "m.txt", &text(20).replace("line 2\n", "line two\n"));
+    });
+    let file = world.path.join("m.txt");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("remove the rights");
+    if std::fs::File::open(&file).is_ok() {
+        return; // running as a user the mode does not stop
+    }
+    let error = world.native.patch(&world.location, &request(&world, "m.txt", DiffKind::Worktree)).expect_err("denied");
+    assert!(unsupported(&error).is_none(), "{error:#}");
+    assert!(format!("{error:#}").to_lowercase().contains("permission denied"), "{error:#}");
+}
+
+/// A cancellation between two chunks of an export stops it: part of the text was written, the error is the
+/// cancellation, and the caller's temporary file is the one that is dropped.
+#[test]
+fn an_export_cancelled_midway_stops_after_some_bytes() {
+    let world = world("native_export_midway", |sandbox, path| {
+        sandbox.write(path, "big.txt", &text(10000));
+        sandbox.commit(path, "base");
+        sandbox.write(path, "big.txt", &text(10000).replace("line ", "LINE "));
+    });
+    let request = request(&world, "big.txt", DiffKind::Worktree);
+    struct CancelsAfter<'a> {
+        cancel: &'a Cancel,
+        after: usize,
+        written: usize,
+    }
+    impl std::io::Write for CancelsAfter<'_> {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.written += buffer.len();
+            if self.written >= self.after {
+                self.cancel.cancel();
+            }
+            Ok(buffer.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut full = Vec::new();
+    world.native.export_patch(&world.location, &request, &mut full, None).expect("export");
+    assert!(full.len() > 200 * 1024, "the fixture's patch is large: {}", full.len());
+    let cancel = Cancel::new();
+    let mut writer = CancelsAfter { cancel: &cancel, after: 64 * 1024, written: 0 };
+    let error =
+        world.native.export_patch(&world.location, &request, &mut writer, Some(&cancel)).expect_err("cancelled");
+    assert!(sgd_core::is_cancelled(&error), "{error:#}");
+    assert!(writer.written >= 64 * 1024 && writer.written < full.len(), "{} of {}", writer.written, full.len());
+    assert!(world.native.cli_attempts().is_empty());
+}

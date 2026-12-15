@@ -184,6 +184,13 @@ pub fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The environment the engine under test gets: no Git for Windows installation to read a system file from (its places,
+/// `%ProgramFiles%` and `%LOCALAPPDATA%`, are an empty folder), like the oracle's `GIT_CONFIG_NOSYSTEM`.
+pub fn engine_variables() -> Vec<(String, String)> {
+    let empty = init().root.join("empty").display().to_string();
+    vec![("ProgramFiles".to_string(), empty.clone()), ("LOCALAPPDATA".to_string(), empty)]
+}
+
 pub fn init() -> &'static Init {
     INIT.get_or_init(|| {
         let root = std::env::temp_dir().join(format!("simplegit-nt-{}", std::process::id()));

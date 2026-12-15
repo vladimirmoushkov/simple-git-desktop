@@ -13,9 +13,21 @@ use sgd_core::{Cancel, Git, Progress, RemoteRewrite, is_cancelled, network_refus
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
+/// The engine, with no Git for Windows installation to read a system file from: the places the engine looks at
+/// (`%ProgramFiles%` and `%LOCALAPPDATA%`) are an empty folder, like the oracle's `GIT_CONFIG_NOSYSTEM`. Only the
+/// environment given to the engine changes; the process's own does not.
 fn native() -> Git {
     common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
-    Git::native(Vec::new())
+    static EMPTY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let empty = EMPTY.get_or_init(|| {
+        let folder = std::env::temp_dir().join(format!("simplegit-nn-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    });
+    Git::native(vec![
+        ("ProgramFiles".to_string(), empty.display().to_string()),
+        ("LOCALAPPDATA".to_string(), empty.display().to_string()),
+    ])
 }
 
 /// The engine under test started nothing and tried no command-line Git.

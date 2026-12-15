@@ -1,0 +1,261 @@
+//! The hook runner against real Git running the same hooks. The hooks are simple shell scripts that log their
+//! arguments, standard input, working folder and `GIT_*` environment. A hook that runs `git` itself is the user's own
+//! code and is only used here to make a competing change.
+
+use super::support::*;
+use sgd_core::native_write::{CommitRequest, commit, create_branch, delete_branch, hook_failed, switch_branch};
+use sgd_core::{Cancel, Git};
+use std::path::{Path, PathBuf};
+
+const ALL: [&str; 8] = [
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "post-checkout",
+    "post-index-change",
+    "reference-transaction",
+    "post-rewrite",
+];
+
+fn forward(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+fn install(dir: &Path, name: &str, body: &str) {
+    let folder = git_dir(dir).join("hooks");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn logging_body(log: &Path) -> String {
+    format!(
+        r#"name=$(basename "$0")
+{{
+echo "== $name $*"
+echo "pwd: $(pwd | sed 's#.*/##')"
+if [ "$name" = reference-transaction ]; then while read -r line; do echo "stdin: $line"; done; fi
+env | grep -E '^GIT_' | grep -v -E '^GIT_(AUTHOR_DATE|COMMITTER_DATE|EXEC_PATH|OPTIONAL_LOCKS|TERMINAL_PROMPT|CONFIG_NOSYSTEM|CONFIG_GLOBAL)=' | sort
+}} >> "{}"
+"#,
+        forward(log)
+    )
+}
+
+fn install_logging(dir: &Path, log: &Path) {
+    for name in ALL {
+        install(dir, name, &logging_body(log));
+    }
+}
+
+fn take(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let _ = std::fs::remove_file(log);
+    text.replace('\r', "").replace("pwd: git", "pwd: <repo>").replace("pwd: native", "pwd: <repo>")
+}
+
+fn compare(what: &str, g: &str, n: &str) {
+    evidence(&format!("hooks {what} git"), g.replace('\n', " | "));
+    evidence(&format!("hooks {what} native"), n.replace('\n', " | "));
+    assert_eq!(g, n, "{what}: the hooks saw something different from what they see under Git");
+}
+
+#[test]
+fn hooks_see_what_they_see_under_git() {
+    let sb = Sandbox::new("hooks_logging");
+    let pair = Pair::new(&sb);
+    let (log_g, log_n) = (sb.path("g.log"), sb.path("n.log"));
+    install_logging(&pair.git, &log_g);
+    install_logging(&pair.native, &log_n);
+    let location = pair.location();
+
+    // commit
+    pair.both(|d| {
+        write(d, "h.txt", "h\n");
+        git_ok(d, &["add", "h.txt"]);
+    });
+    let oracle = git_dated_try(&pair.git, T0 + 3000, &["commit", "-q", "-m", "with hooks"]);
+    assert!(oracle.ok(), "{}", oracle.text());
+    let request = CommitRequest { message: "with hooks".into(), default_identity: None };
+    let outcome = commit(&native_dated(T0 + 3000), &location, &request, &Cancel::new()).unwrap();
+    assert_eq!(head_id(&pair.git), outcome.id);
+    compare("commit", &take(&log_g), &take(&log_n));
+
+    // create a branch
+    let _ = git_try(&pair.git, &["switch", "-q", "-c", "hooked"]);
+    create_branch(&native(), &location, "hooked", &Cancel::new()).unwrap();
+    compare("create branch", &take(&log_g), &take(&log_n));
+
+    // switch (the files change)
+    git_ok(&pair.git, &["switch", "-q", "other"]);
+    switch_branch(&native(), &location, "other", &Cancel::new()).unwrap();
+    compare("switch", &take(&log_g), &take(&log_n));
+
+    // delete
+    git_ok(&pair.git, &["branch", "--delete", "--", "hooked"]);
+    delete_branch(&native(), &location, "hooked", false, &Cancel::new()).unwrap();
+    compare("delete branch", &take(&log_g), &take(&log_n));
+    assert_same("after the hooked operations", &pair);
+}
+
+#[test]
+fn a_refusing_hook_stops_the_commit_with_its_output() {
+    let sb = Sandbox::new("hooks_refuse");
+    let pair = Pair::new(&sb);
+    for name in ["pre-commit", "commit-msg", "prepare-commit-msg"] {
+        pair.both(|d| {
+            install(d, name, "echo \"policy says no\" >&2\necho \"to stdout\"\nexit 1");
+            write(d, "r.txt", "r\n");
+            git_ok(d, &["add", "r.txt"]);
+        });
+        let before = (head_id(&pair.native), index_bytes(&pair.native));
+        let oracle = git_dated_try(&pair.git, T0, &["commit", "-q", "-m", "refused"]);
+        assert_eq!(oracle.code, 1, "{name}: {}", oracle.text());
+        let request = CommitRequest { message: "refused".into(), default_identity: None };
+        let error = commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err(name);
+        let failed = hook_failed(&error).unwrap_or_else(|| panic!("{name}: not a hook failure: {error}"));
+        assert_eq!(failed.hook, name);
+        assert_eq!(failed.code, 1);
+        assert!(failed.output.contains("policy says no") && failed.output.contains("to stdout"), "{}", failed.output);
+        assert!(error.to_string().contains("policy says no"));
+        assert_eq!((head_id(&pair.native), index_bytes(&pair.native)), before, "{name}: nothing may change");
+        assert_eq!(head_id(&pair.git), head_id(&pair.native));
+        assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
+        pair.both(|d| {
+            std::fs::remove_file(git_dir(d).join("hooks").join(name)).unwrap();
+            git_ok(d, &["reset", "-q"]);
+        });
+    }
+}
+
+#[test]
+fn a_hook_may_rewrite_the_message() {
+    let sb = Sandbox::new("hooks_rewrite");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        install(d, "commit-msg", "printf '\\nReviewed-by: Test <t@example.com>\\n' >> \"$1\"");
+        install(d, "prepare-commit-msg", "printf 'prefix: ' | cat - \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"");
+        write(d, "w.txt", "w\n");
+        git_ok(d, &["add", "w.txt"]);
+    });
+    let (oracle, native) = commit_pair(&pair, "rewritten", T0 + 3100);
+    assert!(oracle.ok(), "{}", oracle.text());
+    native.unwrap();
+    assert_eq!(head_id(&pair.git), head_id(&pair.native));
+    let body = git_ok(&pair.native, &["log", "-1", "--format=%B"]);
+    assert!(body.starts_with("prefix: rewritten") && body.contains("Reviewed-by: Test"), "{body}");
+}
+
+#[test]
+fn a_failing_post_commit_hook_is_reported_and_the_commit_stands() {
+    let sb = Sandbox::new("hooks_post_commit");
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        install(d, "post-commit", "echo after >&2\nexit 3");
+        write(d, "p.txt", "p\n");
+        git_ok(d, &["add", "p.txt"]);
+    });
+    let (oracle, native) = commit_pair(&pair, "stands", T0 + 3200);
+    evidence("post-commit exit under git", oracle.text());
+    let outcome = native.expect("the commit stands");
+    assert_eq!(outcome.id, head_id(&pair.git));
+    let run = outcome.hooks.iter().find(|h| h.hook == "post-commit").expect("reported");
+    assert_eq!(run.code, 3);
+    assert!(run.output.contains("after"));
+}
+
+#[test]
+fn only_active_hooks_run() {
+    let sb = Sandbox::new("hooks_discovery");
+    let pair = Pair::new(&sb);
+    let log = sb.path("d.log");
+    // a sample is never active
+    write(&git_dir(&pair.native), "hooks/pre-commit.sample", "#!/bin/sh\nexit 1\n");
+    // core.hooksPath replaces the folder
+    write(&pair.native, "myhooks/pre-commit", &format!("#!/bin/sh\necho custom >> \"{}\"\n", forward(&log)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(pair.native.join("myhooks/pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    install(&pair.native, "pre-commit", &format!("echo standard >> \"{}\"", forward(&log)));
+    git_ok(&pair.native, &["config", "core.hooksPath", "myhooks"]);
+    write(&pair.native, "d.txt", "d\n");
+    git_ok(&pair.native, &["add", "d.txt"]);
+    let request = CommitRequest { message: "discovery".into(), default_identity: None };
+    commit(&native_dated(T0 + 3300), &pair.location(), &request, &Cancel::new()).unwrap();
+    assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "custom");
+}
+
+#[cfg(windows)]
+#[test]
+fn an_active_hook_without_sh_is_refused_before_anything_is_written() {
+    let sb = Sandbox::new("hooks_no_sh");
+    let pair = Pair::new(&sb);
+    install(&pair.native, "pre-commit", "exit 0");
+    write(&pair.native, "n.txt", "n\n");
+    git_ok(&pair.native, &["add", "n.txt"]);
+    let nowhere = sb.path("nowhere");
+    std::fs::create_dir_all(&nowhere).unwrap();
+    let git = native_with(&[("ProgramFiles", nowhere.to_str().unwrap()), ("LOCALAPPDATA", nowhere.to_str().unwrap())]);
+    let before = (snapshot(&pair.native), index_bytes(&pair.native), git_files(&pair.native));
+    let request = CommitRequest { message: "no shell".into(), default_identity: None };
+    let error = commit(&git, &pair.location(), &request, &Cancel::new()).expect_err("no sh");
+    let unsupported = sgd_core::unsupported(&error).unwrap_or_else(|| panic!("{error}"));
+    assert!(unsupported.requirement.contains("sh"), "{}", unsupported.requirement);
+    assert_eq!((snapshot(&pair.native), index_bytes(&pair.native), git_files(&pair.native)), before);
+    // without that hook nothing needs sh
+    std::fs::remove_file(git_dir(&pair.native).join("hooks/pre-commit")).unwrap();
+    commit(&git, &pair.location(), &request, &Cancel::new()).expect("no active hook, no sh needed");
+}
+
+#[test]
+fn cancelling_kills_the_hook_and_everything_it_started() {
+    let sb = Sandbox::new("hooks_cancel");
+    let pair = Pair::new(&sb);
+    let beat: PathBuf = sb.path("beat.txt");
+    install(
+        &pair.native,
+        "pre-commit",
+        &format!(
+            "i=0\nwhile true; do i=$((i+1)); echo $i > \"{}\"; sleep 0.2; done",
+            forward(&beat)
+        ),
+    );
+    write(&pair.native, "k.txt", "k\n");
+    git_ok(&pair.native, &["add", "k.txt"]);
+    let before = (head_id(&pair.native), index_bytes(&pair.native));
+    let cancel = Cancel::new();
+    let trigger = cancel.clone();
+    let location = pair.location();
+    let started = std::time::Instant::now();
+    let beat_for_thread = beat.clone();
+    let canceller = std::thread::spawn(move || {
+        // cancel once the hook has started beating
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !beat_for_thread.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        trigger.cancel();
+    });
+    let request = CommitRequest { message: "killed".into(), default_identity: None };
+    let error = commit(&native_dated(T0), &location, &request, &cancel).expect_err("cancelled");
+    canceller.join().unwrap();
+    assert!(sgd_core::is_cancelled(&error), "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    let first = std::fs::read_to_string(&beat).unwrap_or_default();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let second = std::fs::read_to_string(&beat).unwrap_or_default();
+    assert_eq!(first, second, "the hook (or its sleep) is still running after the cancel");
+    assert_eq!((head_id(&pair.native), index_bytes(&pair.native)), before);
+}
+
+#[allow(dead_code)]
+fn unused(_: &Git) {}

@@ -1,0 +1,438 @@
+//! Running Git's hooks without a Git program: finds the active hooks the way Git does and runs them with Git's `sh`
+//! (owner decision 4).
+//!
+//! **Finding.** `core.hooksPath` when set (`~/` expanded; a relative path is relative to the folder the hooks run in,
+//! the checkout's root), otherwise `<common dir>/hooks`. A hook is active when a file of its exact name exists there
+//! (so `pre-commit.sample` never is); on Unix it must also be executable (Git ignores a hook that is not, with a
+//! hint), on Windows any such file is (Git's `access(X_OK)` is an existence check there).
+//!
+//! **Running.** Through `sh -c 'exec "$0" "$@"' <hook> <arguments>`: the shell finds the interpreter from the hook's
+//! `#!` line exactly like Git's own spawn does, so a Python hook runs under Python, not under `sh`. `sh` is
+//! `/bin/sh` on Unix and `bin\sh.exe` (then `usr\bin\sh.exe`) under the two fixed Git for Windows install folders
+//! (`%ProgramFiles%\Git` and `%LOCALAPPDATA%\Programs\Git`) on Windows, looked up only when an active hook exists, with
+//! no PATH or registry search. With an active hook and no `sh`, [`HookSet::ensure_runnable`] refuses *before* the
+//! caller writes anything.
+//!
+//! Working folder, standard input, arguments and environment follow githooks(5) and what a real hook sees (the oracle
+//! tests dump both). Standard output goes where standard error does (Git's `stdout_to_stderr`); both are captured
+//! together and shown when the hook fails. Cancelling kills the hook's whole process tree: a Job object on Windows, the
+//! process group elsewhere. A hook that runs `git` itself is the user's own code; its descendants are the user's
+//! processes, not ours.
+//!
+//! Exit codes: [`Strength::Aborts`] hooks (pre-commit, prepare-commit-msg, commit-msg, reference-transaction
+//! `prepared`) stop the operation when they fail; the others only report.
+
+use crate::Cancel;
+use crate::Git;
+use crate::process::{git_error, unsupported_error};
+use anyhow::Result;
+use git2::Repository;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How a hook's exit code is treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strength {
+    /// A non-zero exit stops the operation (`HookFailed`).
+    Aborts,
+    /// A non-zero exit is reported in the outcome and nothing else happens.
+    Reports,
+}
+
+/// What a hook did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRun {
+    pub hook: String,
+    pub code: i32,
+    /// Standard output and error, interleaved as they came.
+    pub output: String,
+}
+
+/// A hook that stopped the operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookFailed {
+    pub hook: String,
+    pub code: i32,
+    pub output: String,
+}
+
+impl std::fmt::Display for HookFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let output = self.output.trim();
+        if output.is_empty() {
+            write!(f, "The {} hook failed (exit code {}).", self.hook, self.code)
+        } else {
+            write!(f, "The {} hook failed (exit code {}):\n{}", self.hook, self.code, output)
+        }
+    }
+}
+
+impl std::error::Error for HookFailed {}
+
+/// The hook that stopped an operation, if that is what `error` is.
+pub fn hook_failed(error: &anyhow::Error) -> Option<&HookFailed> {
+    error.chain().find_map(|cause| cause.downcast_ref::<HookFailed>())
+}
+
+/// The hooks of one checkout.
+pub struct HookSet {
+    directory: Option<PathBuf>,
+    /// Where hooks run: the checkout's root.
+    working: PathBuf,
+    /// The checkout's own Git folder and the common one.
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    environment: Vec<(String, String)>,
+    shell: Option<PathBuf>,
+    shell_roots: Vec<PathBuf>,
+}
+
+fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
+    match (path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")), home) {
+        (Some(rest), Some(home)) => Path::new(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+impl HookSet {
+    pub fn locate(git: &Git, repo: &Repository) -> HookSet {
+        let working = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
+        let home = git.variable("HOME").or_else(|| git.variable("USERPROFILE"));
+        let configured = repo
+            .config()
+            .ok()
+            .and_then(|c| c.get_path("core.hookspath").ok().map(|p| p.display().to_string()))
+            .filter(|p| !p.is_empty());
+        let directory = match configured {
+            Some(path) => {
+                let expanded = expand_home(&path, home.as_deref());
+                Some(if expanded.is_absolute() { expanded } else { working.join(expanded) })
+            }
+            None => Some(repo.commondir().join("hooks")),
+        };
+        // The two fixed install folders of Git for Windows (owner decision 2), nothing else.
+        let roots: Vec<PathBuf> = [("ProgramFiles", Path::new("Git")), ("LOCALAPPDATA", Path::new("Programs/Git"))]
+            .iter()
+            .filter_map(|(variable, suffix)| git.variable(variable).map(|base| PathBuf::from(base).join(suffix)))
+            .collect();
+        let mut environment: Vec<(String, String)> = git.process().environment().to_vec();
+        environment.retain(|(key, _)| !is_repository_variable(key));
+        HookSet {
+            directory,
+            working,
+            git_dir: repo.path().to_path_buf(),
+            common_dir: repo.commondir().to_path_buf(),
+            environment,
+            shell: None,
+            shell_roots: roots,
+        }
+    }
+
+    /// The hook `name`, when it is active.
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
+        let path = self.directory.as_ref()?.join(name);
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(path)
+    }
+
+    pub fn is_active(&self, name: &str) -> bool {
+        self.find(name).is_some()
+    }
+
+    /// The names of `candidates` that are active.
+    pub fn active<'a>(&self, candidates: &[&'a str]) -> Vec<&'a str> {
+        candidates.iter().copied().filter(|name| self.is_active(name)).collect()
+    }
+
+    /// Looks `sh` up, only when something needs it.
+    fn shell(&mut self) -> Option<PathBuf> {
+        if self.shell.is_none() {
+            self.shell = find_shell(&self.shell_roots);
+        }
+        self.shell.clone()
+    }
+
+    /// Refuses, before the caller writes anything, when one of `names` is active and there is no `sh` to run it.
+    pub fn ensure_runnable(&mut self, operation: &str, names: &[&str]) -> Result<()> {
+        let active = self.active(names);
+        if active.is_empty() || self.shell().is_some() {
+            return Ok(());
+        }
+        Err(unsupported_error(
+            operation.to_string(),
+            format!(
+                "the {} hook is active in this repository and needs `sh`, which was not found ({}); nothing was changed",
+                active[0],
+                if cfg!(windows) {
+                    "Git for Windows is expected in %ProgramFiles%\\Git or %LOCALAPPDATA%\\Programs\\Git"
+                } else {
+                    "/bin/sh is missing"
+                }
+            ),
+        ))
+    }
+
+    /// The folder hooks run in.
+    pub fn working_directory(&self) -> &Path {
+        &self.working
+    }
+
+    /// Runs the hook `name` if it is active; None when it is not. `extra_environment` is added to the inherited
+    /// environment (the variables Git sets for this hook).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        name: &str,
+        arguments: &[String],
+        stdin: Option<&[u8]>,
+        extra_environment: &[(String, String)],
+        strength: Strength,
+        cancel: &Cancel,
+    ) -> Result<Option<HookRun>> {
+        let Some(hook) = self.find(name) else { return Ok(None) };
+        cancel.check()?;
+        let Some(shell) = self.shell() else {
+            return Err(unsupported_error(
+                "run a hook",
+                format!("the {name} hook needs `sh`, which was not found; nothing was changed"),
+            ));
+        };
+        let mut command = Command::new(&shell);
+        let hook_text = hook.to_string_lossy().replace('\\', "/");
+        command.arg("-c").arg("exec \"$0\" \"$@\"").arg(&hook_text);
+        command.args(arguments.iter().map(OsString::from));
+        command.current_dir(&self.working);
+        for (key, _) in std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v))) {
+            if is_repository_variable(&key) {
+                command.env_remove(&key);
+            }
+        }
+        for (key, value) in &self.environment {
+            command.env(key, value);
+        }
+        for (key, value) in extra_environment {
+            command.env(key, value);
+        }
+        let run = spawn_and_wait(command, stdin, cancel, name)?;
+        if run.code != 0 && strength == Strength::Aborts {
+            return Err(anyhow::Error::new(HookFailed { hook: name.to_string(), code: run.code, output: run.output }));
+        }
+        Ok(Some(run))
+    }
+
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+}
+
+/// Variables that name a repository and that a hook must not inherit from the app's own environment (the CLI route
+/// removed the same ones from every Git process).
+fn is_repository_variable(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "GIT_DIR"
+            | "GIT_WORK_TREE"
+            | "GIT_COMMON_DIR"
+            | "GIT_INDEX_FILE"
+            | "GIT_OBJECT_DIRECTORY"
+            | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+            | "GIT_PREFIX"
+            | "GIT_EDITOR"
+    )
+}
+
+fn find_shell(roots: &[PathBuf]) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        let sh = PathBuf::from("/bin/sh");
+        return sh.is_file().then_some(sh);
+    }
+    for root in roots {
+        for candidate in [root.join("bin").join("sh.exe"), root.join("usr").join("bin").join("sh.exe")] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------------------- processes
+
+/// What it takes to end everything a hook started.
+#[derive(Clone)]
+struct Tree {
+    #[cfg(windows)]
+    job: isize,
+    #[cfg(unix)]
+    group: i32,
+}
+
+#[cfg(windows)]
+mod os {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *mut core::ffi::c_void, name: *const u16) -> isize;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: isize) -> i32;
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+    pub fn prepare(command: &mut Command) {
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    }
+
+    /// Puts the (suspended) child into a new job and lets it run, so nothing it starts can escape the job.
+    pub fn adopt(child: &std::process::Child) -> Tree {
+        let process = child.as_raw_handle() as isize;
+        // SAFETY: plain kernel32 calls on handles this function owns or borrows for the duration of the call.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            let mut assigned = false;
+            if job != 0 {
+                assigned = AssignProcessToJobObject(job, process) != 0;
+            }
+            NtResumeProcess(process);
+            Tree { job: if assigned { job } else { 0 } }
+        }
+    }
+
+    pub fn kill(tree: &Tree, child_id: u32) {
+        // SAFETY: the job handle is closed only by `release`, after the last kill.
+        unsafe {
+            if tree.job != 0 {
+                TerminateJobObject(tree.job, 1);
+            } else {
+                let _ = std::process::Command::new("taskkill").args(["/PID", &child_id.to_string(), "/T", "/F"]).output();
+            }
+        }
+    }
+
+    pub fn release(tree: &Tree) {
+        if tree.job != 0 {
+            // SAFETY: closes the job handle created in `adopt`; the tree is not used afterwards.
+            unsafe { CloseHandle(tree.job as *mut core::ffi::c_void) };
+        }
+    }
+}
+
+#[cfg(unix)]
+mod os {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+
+    pub fn prepare(command: &mut Command) {
+        command.process_group(0);
+    }
+
+    pub fn adopt(child: &std::process::Child) -> Tree {
+        Tree { group: child.id() as i32 }
+    }
+
+    pub fn kill_tree(tree: &Tree, _child_id: u32) {
+        // SAFETY: signals the process group this module created for the hook.
+        unsafe { kill(-tree.group, 9) };
+    }
+
+    pub fn release(_: &Tree) {}
+}
+
+#[cfg(unix)]
+use os::kill_tree as kill_it;
+#[cfg(windows)]
+use os::kill as kill_it;
+
+fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, name: &str) -> Result<HookRun> {
+    os::prepare(&mut command);
+    let (mut reader, writer) = std::io::pipe().map_err(|e| git_error(format!("fatal: {e}"), 128))?;
+    command
+        .stdout(writer.try_clone().map_err(|e| git_error(format!("fatal: {e}"), 128))?)
+        .stderr(writer)
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = command.spawn().map_err(|e| git_error(format!("fatal: cannot run the {name} hook: {e}"), 128))?;
+    // `command` still owns copies of the write end: drop them so the reader sees the end of the output.
+    drop(command);
+    let tree = os::adopt(&child);
+    let child_id = child.id();
+    let stopped = Arc::new(Mutex::new(false));
+    let registration = {
+        let (tree, stopped) = (tree.clone(), stopped.clone());
+        cancel.on_cancel(move || {
+            *stopped.lock().unwrap() = true;
+            kill_it(&tree, child_id);
+        })
+    };
+    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    {
+        let output = output.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => output.lock().unwrap().extend_from_slice(&buffer[..n]),
+                }
+            }
+            let _ = tx.send(());
+        });
+    }
+    if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+        });
+    }
+    let status = child.wait();
+    // A hook that left a background process holding the output must not hold us: wait a moment for the rest.
+    let _ = rx.recv_timeout(Duration::from_millis(1500));
+    drop(registration);
+    os::release(&tree);
+    let was_stopped = *stopped.lock().unwrap();
+    if was_stopped || cancel.is_cancelled() {
+        return Err(crate::cancel::Cancelled.into());
+    }
+    let status = status.map_err(|e| git_error(format!("fatal: the {name} hook could not be waited for: {e}"), 128))?;
+    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    Ok(HookRun { hook: name.to_string(), code: status.code().unwrap_or(-1), output: text })
+}
+
+/// Git's environment for a hook that sees an index: `GIT_INDEX_FILE` as an absolute path (Git passes the path it
+/// opened, relative to the working folder when it was started inside the checkout, absolute here), and for the
+/// commit flows `GIT_EDITOR=:` (no editor is ever started).
+pub fn index_environment(index: &Path) -> Vec<(String, String)> {
+    vec![("GIT_INDEX_FILE".to_string(), index.to_string_lossy().replace('\\', "/"))]
+}

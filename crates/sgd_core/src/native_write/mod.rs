@@ -1,0 +1,109 @@
+//! Local writes without a Git program: initialise, configure, commit, create, delete, rename and switch branches.
+//!
+//! Everything here is built on libgit2 and a small amount of our own code where libgit2 is not Git. The decisions
+//! behind each rule are in `artifacts/nogit/writes/prototype-verdicts.md`; the short version:
+//!
+//! - **One writer at a time on disk.** The index is written only through [`index_txn::IndexTxn`], which takes
+//!   `index.lock` first (exclusive create, Git's protocol), edits a copy and renames it over `index`. Refs are updated
+//!   only with an expected old value (`reference_matching`, create-only `reference`, never `force`). A lock somebody
+//!   else holds is never removed, and a stale one is never deleted automatically: the error names the file.
+//! - **The write gate (for the caller).** Native status no longer treats a held `index.lock` as "a write is in
+//!   progress", so the app's own gate must keep its refreshes and reads away from the repository while one of these
+//!   functions runs: take the repository's write lock (`Git::in_write_lock`, the operation tracker) around the call,
+//!   hold it until the call returns, and start no status refresh, History read or watcher-triggered refresh in
+//!   between. A terminal Git that holds a lock meanwhile makes the call fail with [`Busy`](crate::Busy) or a lock
+//!   error; the call never waits for it and never removes its lock.
+//! - **Refuse before writing.** What libgit2 cannot do exactly like Git (signing, a commit encoding, `scissors`
+//!   cleanup, an `auto` comment character, sparse checkouts, filters, a split or sparse index, a branch in use by
+//!   another worktree) is an [`Unsupported`](crate::Unsupported) error that names the setting, raised before the first
+//!   file or ref is touched.
+//! - **Hooks run, with Git's `sh`** (`hooks`). An active hook and no `sh`: refused before anything is written.
+//! - **No maintenance.** Nothing here starts `gc --auto` or `maintenance run --auto`, as Git does after some
+//!   commands. Loose objects pile up until Git runs in a terminal (owner decision 8).
+//!
+//! The functions are synchronous and block: call them from a worker, inside the repository's write lock.
+
+pub mod branches;
+pub mod commit;
+pub mod config;
+pub mod guards;
+pub mod hooks;
+pub mod identity;
+pub mod index_txn;
+pub mod init;
+pub mod refs;
+
+pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, switch_branch};
+pub use commit::{CommitOutcome, CommitRequest, commit};
+pub use config::{ConfigScope, get_config, set_config};
+pub use hooks::{HookFailed, HookRun, hook_failed};
+pub use init::init;
+
+
+use crate::Git;
+use crate::model::RepositoryLocation;
+use crate::process::{git_error, unsupported_error};
+use anyhow::Result;
+use git2::Repository;
+
+/// A fresh libgit2 handle for one write: the search paths come from the engine's configuration context (never from
+/// anything of our own), the checkout is opened at its working folder so that HEAD and the index are the
+/// worktree's own, and nothing is cached between writes.
+pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<Repository> {
+    if let Err(reason) = git.config_context().activate() {
+        return Err(unsupported_error(operation.to_string(), reason.reason().to_string()));
+    }
+    let Some(workdir) = location.worktree_path.as_ref() else {
+        return Err(unsupported_error(operation.to_string(), "the repository has no working folder (it is bare)"));
+    };
+    let repo = Repository::open(workdir).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
+    let config = repo
+        .config()
+        .map_err(|e| unsupported_error(operation.to_string(), format!("the configuration cannot be read ({e})")))?;
+    if let Some(decline) = crate::native::unreadable_include(&config) {
+        return Err(unsupported_error(operation.to_string(), decline.reason().to_string()));
+    }
+    Ok(repo)
+}
+
+/// A git2 error as Git would word a failed command (exit 128).
+pub(crate) fn fatal(error: &git2::Error) -> anyhow::Error {
+    git_error(format!("fatal: {}", error.message()), 128)
+}
+
+/// Whether a libgit2 error means "somebody else holds a lock".
+pub(crate) fn is_locked(error: &git2::Error) -> bool {
+    error.code() == git2::ErrorCode::Locked
+}
+
+/// A write that did not start because another program holds a lock the write needs (an `index.lock` or a ref lock).
+/// Nothing was changed and the other program's lock was left alone; the caller shows the message and may try again.
+/// [`lock_held`] finds it in an `anyhow::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockHeld {
+    /// What was asked ("commit", "switch branches").
+    pub operation: String,
+    /// The lock file that exists, as a path inside the repository.
+    pub lock: String,
+}
+
+impl std::fmt::Display for LockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Another program is using this repository, so the {} was not done and nothing was changed ({} exists). \
+             Try again in a moment. If no Git program is running, remove that file.",
+            self.operation, self.lock
+        )
+    }
+}
+
+impl std::error::Error for LockHeld {}
+
+pub fn lock_held(error: &anyhow::Error) -> Option<&LockHeld> {
+    error.chain().find_map(|cause| cause.downcast_ref::<LockHeld>())
+}
+
+pub(crate) fn lock_error(operation: &str, lock: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(LockHeld { operation: operation.to_string(), lock: lock.into() })
+}

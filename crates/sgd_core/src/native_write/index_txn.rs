@@ -1,0 +1,426 @@
+//! The owned index lock ("index transaction"): the only way these writes change the index.
+//!
+//! What it does, and why (every point has a test in `tests/native_local_writes/` or in the wave-1 prototype tests):
+//! - It takes `index.lock` with an exclusive create, the protocol Git uses, *before* it reads the index, and holds it
+//!   until the final rename. A competing Git or libgit2 writer fails cleanly meanwhile, and no update is lost. A lock
+//!   somebody else holds is never removed, and a stale one is never deleted: the error names `index.lock`.
+//! - The edits happen in a private copy of the index next to it (`index.sgd-<pid>-<n>`), not in the lock file itself:
+//!   libgit2 writes through `<file>.lock`, which would put a second, unexplained `index.lock.lock` into the
+//!   repository if a kill landed inside its write. The copy's own `.lock` has our name, never blocks Git, and files of
+//!   that name older than an hour are swept at the next start. At the end the copy replaces `index.lock` and then
+//!   `index`, so the lock file exists without a gap.
+//! - It uses a fresh `Repository` per write, so no long-lived handle keeps an `Index` that points at a temporary file.
+//! - The copy keeps the modification time of the index it was copied from: libgit2 judges "racily clean" entries
+//!   against the file it opened.
+//! - An index opened from a file other than `.git/index` has no settings (ignore case, file mode, symlinks all
+//!   zero), and git2 cannot call `git_index_set_caps`. `stage` therefore applies Git's rules itself (`ce_mode_from_stat`
+//!   and the case-insensitive alias rule; ASCII folding only, as Git does).
+//! - The final renames are retried for a bounded time on Windows sharing violations (libgit2 retries 10 times).
+//! - A missing index file is an empty index. An index libgit2 cannot read (a `link` split index, an `sdir` sparse
+//!   index, an unknown mandatory extension) is declined *before* any file is created.
+
+use crate::process::unsupported_error;
+use anyhow::Result;
+use git2::{Error, ErrorClass, ErrorCode, Index, IndexEntry, IndexTime, Repository};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const ASSUME_VALID: u16 = 0x8000;
+const MODE_LINK: u32 = 0o120000;
+const MODE_FILE: u32 = 0o100644;
+const MODE_EXEC: u32 = 0o100755;
+
+fn is_regular(mode: u32) -> bool {
+    mode == MODE_FILE || mode == MODE_EXEC
+}
+
+/// The three `core.*` switches that decide how Git turns a file into an index entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub filemode: bool,
+    pub symlinks: bool,
+    pub ignorecase: bool,
+}
+
+impl Settings {
+    pub fn read(repo: &Repository) -> Settings {
+        let config = repo.config().ok();
+        let get = |key: &str, default: bool| config.as_ref().and_then(|c| c.get_bool(key).ok()).unwrap_or(default);
+        Settings {
+            filemode: get("core.filemode", true),
+            symlinks: get("core.symlinks", true),
+            ignorecase: get("core.ignorecase", false),
+        }
+    }
+}
+
+fn io_error(error: &std::io::Error) -> Error {
+    Error::new(ErrorCode::GenericError, ErrorClass::Os, error.to_string())
+}
+
+/// Removes what the transaction created unless it was committed.
+struct Guard {
+    lock: PathBuf,
+    work: PathBuf,
+    done: bool,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let mut libgit2_lock = self.work.as_os_str().to_owned();
+        libgit2_lock.push(".lock");
+        let _ = std::fs::remove_file(libgit2_lock);
+        let _ = std::fs::remove_file(&self.work);
+        if !self.done {
+            let _ = std::fs::remove_file(&self.lock);
+        }
+    }
+}
+
+/// Case folding the way Git does it on a case-insensitive file system: ASCII only. (`to_lowercase` would also fold
+/// `K` (Kelvin sign) or `İ`, which Git keeps apart.)
+fn fold(bytes: &[u8]) -> Vec<u8> {
+    bytes.to_ascii_lowercase()
+}
+
+/// Lookup tables for `core.ignorecase`, built once on first use: folded path to the spelling in the index, and folded
+/// directory (with its trailing slash) to the spelling the index has for it.
+struct Fold {
+    paths: HashMap<Vec<u8>, Vec<u8>>,
+    dirs: HashMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Fold {
+    fn build(index: &Index) -> Fold {
+        let mut fold = Fold { paths: HashMap::new(), dirs: HashMap::new() };
+        for entry in index.iter() {
+            fold.add(&entry);
+        }
+        fold
+    }
+
+    fn add(&mut self, entry: &IndexEntry) {
+        if (entry.flags >> 12) & 3 == 0 {
+            self.paths.entry(fold(&entry.path)).or_insert_with(|| entry.path.clone());
+        }
+        for (at, byte) in entry.path.iter().enumerate() {
+            if *byte == b'/' {
+                let prefix = &entry.path[..=at];
+                self.dirs.entry(fold(prefix)).or_insert_with(|| prefix.to_vec());
+            }
+        }
+    }
+}
+
+pub struct IndexTxn {
+    /// A repository handle of its own, whose index is the locked copy.
+    pub repo: Repository,
+    pub index: Index,
+    pub settings: Settings,
+    guard: Guard,
+    target: PathBuf,
+    fold: Option<Fold>,
+    /// The index file's bytes as they were when the transaction began (for "did anything change").
+    before: Option<Vec<u8>>,
+}
+
+fn is_sweepable(name: &str) -> bool {
+    name.starts_with("index.sgd-")
+}
+
+fn sweep(git_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(git_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_sweepable(&name) {
+            continue;
+        }
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|age| age.as_secs() > 3600) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+impl IndexTxn {
+    /// Takes `index.lock` of the checkout at `dir` and opens its index from a private copy. `operation` names the
+    /// write in the errors ("commit"). A lock somebody else holds is `LockHeld`; nothing is changed then.
+    pub fn begin(dir: &Path, operation: &str) -> Result<IndexTxn> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let repo = Repository::open(dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
+        let git_dir = repo.path().to_path_buf();
+        let target = git_dir.join("index");
+        let lock = git_dir.join("index.lock");
+        let unreadable = |e: &Error| {
+            unsupported_error(
+                operation.to_string(),
+                format!("the index cannot be read by this engine ({}); nothing was changed", e.message()),
+            )
+        };
+        // Declined before any file is created.
+        let before = match std::fs::read(&target) {
+            Ok(bytes) => {
+                Index::open(&target).map_err(|e| unreadable(&e))?;
+                Some(bytes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(crate::process::git_error(format!("fatal: {e}"), 128)),
+        };
+        sweep(&git_dir);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(file) => drop(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(super::lock_error(operation, "index.lock"));
+            }
+            Err(e) => return Err(crate::process::git_error(format!("fatal: unable to create index.lock: {e}"), 128)),
+        }
+        let work = git_dir.join(format!(
+            "index.sgd-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // From here on the guard removes what we created on any failure.
+        let guard = Guard { lock, work: work.clone(), done: false };
+        if let Some(bytes) = &before {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&work).map_err(|e| io_anyhow(&e))?;
+            std::io::Write::write_all(&mut file, bytes).map_err(|e| io_anyhow(&e))?;
+            if let Ok(modified) = std::fs::metadata(&target).and_then(|m| m.modified()) {
+                file.set_modified(modified).map_err(|e| io_anyhow(&e))?;
+            }
+        }
+        let mut index = Index::open(&work).map_err(|e| unreadable(&e))?;
+        repo.set_index(&mut index).map_err(|e| unreadable(&e))?;
+        let settings = Settings::read(&repo);
+        Ok(IndexTxn { repo, index, settings, guard, target, fold: None, before })
+    }
+
+    /// `begin`, retrying only while the lock is held by somebody else, for at most `budget`. A lock that outlives the
+    /// budget is reported, never removed.
+    pub fn begin_retry(dir: &Path, operation: &str, budget: Duration) -> Result<IndexTxn> {
+        let started = Instant::now();
+        loop {
+            match IndexTxn::begin(dir, operation) {
+                Err(e) if super::lock_held(&e).is_some() && started.elapsed() < budget => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    pub fn lock_path(&self) -> &Path {
+        &self.guard.lock
+    }
+
+    /// The path of the index file this transaction will replace.
+    pub fn index_path(&self) -> &Path {
+        &self.target
+    }
+
+    /// Whether the index file's bytes differ from what the transaction started with (nothing is written until
+    /// `commit`; this answers after the edits, for "did this write change the index file").
+    pub fn bytes_before(&self) -> Option<&[u8]> {
+        self.before.as_deref()
+    }
+
+    fn fold(&mut self) -> &mut Fold {
+        if self.fold.is_none() {
+            self.fold = Some(Fold::build(&self.index));
+        }
+        self.fold.as_mut().unwrap()
+    }
+
+    /// Stage a path of the working tree the way `git add` does.
+    pub fn stage(&mut self, relative: &str) -> Result<(), Error> {
+        let existing = self.existing(relative);
+        // `git add` does not even look at an assume-unchanged file.
+        if let Some(entry) = &existing
+            && entry.flags & ASSUME_VALID != 0
+        {
+            return Ok(());
+        }
+        let path = match &existing {
+            Some(entry) => String::from_utf8_lossy(&entry.path).into_owned(),
+            None if self.settings.ignorecase => self.adjust_dirname_case(relative),
+            None => relative.to_string(),
+        };
+        self.index.add_path(Path::new(&path))?;
+        let Some(mut entry) = self.index.get_path(Path::new(&path), 0) else { return Ok(()) };
+        let wanted = self.mode_like_git(existing.as_ref().map(|e| e.mode), entry.mode);
+        if wanted != entry.mode {
+            entry.mode = wanted;
+            self.index.add(&entry)?;
+        }
+        if self.settings.ignorecase
+            && let Some(entry) = self.index.get_path(Path::new(&path), 0)
+        {
+            self.fold().add(&entry);
+        }
+        Ok(())
+    }
+
+    /// Only `Index::add_path`: what an index with no settings does by itself (the negative control of the tests).
+    pub fn stage_raw(&mut self, relative: &str) -> Result<(), Error> {
+        self.index.add_path(Path::new(relative))
+    }
+
+    /// Stage the deletion of a path (case-insensitive when `core.ignorecase` says so).
+    pub fn stage_delete(&mut self, relative: &str) -> Result<(), Error> {
+        let path = self
+            .existing(relative)
+            .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+            .unwrap_or_else(|| relative.to_string());
+        self.index.remove_path(Path::new(&path))
+    }
+
+    /// `update-index --chmod`: the entry keeps its id, only the mode changes.
+    pub fn stage_mode(&mut self, relative: &str, executable: bool) -> Result<(), Error> {
+        let mut entry =
+            self.index.get_path(Path::new(relative), 0).ok_or_else(|| Error::from_str("not in the index"))?;
+        entry.mode = if executable { MODE_EXEC } else { MODE_FILE };
+        self.index.add(&entry)
+    }
+
+    /// Unstage one path: its entry becomes the one in HEAD's tree, or disappears when HEAD has none.
+    pub fn unstage(&mut self, relative: &str) -> Result<(), Error> {
+        let path = self
+            .existing(relative)
+            .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+            .unwrap_or_else(|| relative.to_string());
+        let tree = match self.repo.head() {
+            Ok(head) => Some(head.peel_to_tree()?),
+            Err(e) if e.code() == ErrorCode::UnbornBranch => None,
+            Err(e) => return Err(e),
+        };
+        match tree.as_ref().map(|t| t.get_path(Path::new(&path))) {
+            Some(Ok(found)) => {
+                let entry = IndexEntry {
+                    ctime: IndexTime::new(0, 0),
+                    mtime: IndexTime::new(0, 0),
+                    dev: 0,
+                    ino: 0,
+                    mode: found.filemode() as u32,
+                    uid: 0,
+                    gid: 0,
+                    file_size: 0,
+                    id: found.id(),
+                    flags: 0,
+                    flags_extended: 0,
+                    path: path.as_bytes().to_vec(),
+                };
+                self.index.add(&entry)
+            }
+            Some(Err(e)) if e.code() != ErrorCode::NotFound => Err(e),
+            _ => self.index.remove_path(Path::new(&path)),
+        }
+    }
+
+    /// Git's `ce_mode_from_stat`: what mode a regular file gets when the platform cannot tell (or the user told Git
+    /// not to trust it). `existing` is the mode of the entry being replaced, `from_stat` what libgit2 computed.
+    fn mode_like_git(&self, existing: Option<u32>, from_stat: u32) -> u32 {
+        if !self.settings.symlinks && is_regular(from_stat) && existing == Some(MODE_LINK) {
+            return MODE_LINK;
+        }
+        if !self.settings.filemode && is_regular(from_stat) {
+            return match existing {
+                Some(mode) if is_regular(mode) => mode,
+                _ => MODE_FILE,
+            };
+        }
+        from_stat
+    }
+
+    /// The stage-0 entry for `relative`: exact, or (with `core.ignorecase`) the one that differs only in ASCII case.
+    fn existing(&mut self, relative: &str) -> Option<IndexEntry> {
+        if let Some(entry) = self.index.get_path(Path::new(relative), 0) {
+            return Some(entry);
+        }
+        if !self.settings.ignorecase {
+            return None;
+        }
+        let wanted = fold(self.adjust_dirname_case(relative).as_bytes());
+        let actual = self.fold().paths.get(&wanted)?.clone();
+        self.index.get_path(Path::new(&String::from_utf8_lossy(&actual).into_owned()), 0)
+    }
+
+    /// Git's `adjust_dirname_case`: directory components take the spelling the index already has.
+    fn adjust_dirname_case(&mut self, relative: &str) -> String {
+        if !self.settings.ignorecase {
+            return relative.to_string();
+        }
+        let bytes = relative.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut start = 0;
+        while let Some(slash) = bytes[start..].iter().position(|b| *b == b'/') {
+            let end = start + slash + 1;
+            let prefix_folded = fold(&[out.as_slice(), &bytes[start..end]].concat());
+            match self.fold().dirs.get(&prefix_folded) {
+                Some(actual) => out = actual.clone(),
+                None => out.extend_from_slice(&bytes[start..end]),
+            }
+            start = end;
+        }
+        out.extend_from_slice(&bytes[start..]);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Writes the edited index and moves it into place, unless its bytes equal what was there (then the lock is
+    /// released and `index` is untouched, as Git rolls back a lock it does not need). True when the file changed.
+    pub fn commit_if_changed(mut self) -> Result<bool, Error> {
+        if self.before.is_none() && self.index.is_empty() {
+            return Ok(false);
+        }
+        self.index.write()?;
+        let after = std::fs::read(&self.guard.work).map_err(|e| io_error(&e))?;
+        if self.before.as_deref() == Some(after.as_slice()) {
+            return Ok(false);
+        }
+        let budget = Duration::from_millis(300);
+        rename_with_retry(&self.guard.work, &self.guard.lock, budget)?;
+        rename_with_retry(&self.guard.lock, &self.target, budget)?;
+        self.guard.done = true;
+        Ok(true)
+    }
+
+    /// Writes the edited index into the copy and moves the copy over the lock and the lock over `index`. The lock is
+    /// removed on failure (the index is then unchanged).
+    pub fn commit(mut self) -> Result<(), Error> {
+        self.index.write()?;
+        let budget = Duration::from_millis(300);
+        rename_with_retry(&self.guard.work, &self.guard.lock, budget)?;
+        rename_with_retry(&self.guard.lock, &self.target, budget)?;
+        self.guard.done = true;
+        Ok(())
+    }
+}
+
+fn io_anyhow(error: &std::io::Error) -> anyhow::Error {
+    crate::process::git_error(format!("fatal: {error}"), 128)
+}
+
+/// `rename` retried for `budget` when Windows reports a sharing violation (somebody has the file open without delete
+/// sharing; typically an editor, a terminal's `git status` or an antivirus scan).
+pub fn rename_with_retry(from: &Path, to: &Path, budget: Duration) -> Result<(), Error> {
+    let started = Instant::now();
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if sharing_violation(&e) && started.elapsed() < budget => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(io_error(&e)),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn sharing_violation(error: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    error.kind() == std::io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn sharing_violation(_: &std::io::Error) -> bool {
+    false
+}

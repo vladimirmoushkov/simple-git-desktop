@@ -53,6 +53,7 @@ mod sync_commits;
 mod tracked;
 mod transport;
 mod unpushed;
+pub mod native_write;
 
 #[cfg(test)]
 mod index_tests;

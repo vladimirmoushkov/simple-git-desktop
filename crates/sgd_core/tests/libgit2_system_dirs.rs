@@ -33,7 +33,10 @@ fn child_prints_what_libgit2_found() {
     // Before any other libgit2 call sets or reads a search path.
     // SAFETY: reads a process-wide libgit2 option; nothing else runs in this process yet.
     let system = unsafe { git2::opts::get_search_path(git2::ConfigLevel::System) };
-    println!("SYSTEM={}", system.map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|e| format!("error: {e}")));
+    println!(
+        "SYSTEM={}",
+        system.map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|e| format!("error: {e}"))
+    );
     let repository = git2::Repository::init(dir.join("repo")).expect("init a repository");
     let value = repository.config().ok().and_then(|config| config.get_string("sgd.probe").ok());
     println!("PROBE={}", value.as_deref().unwrap_or("none"));
@@ -66,7 +69,10 @@ fn run_child(root: &Path, private_path: &std::ffi::OsStr) -> Vec<String> {
 }
 
 fn line<'a>(lines: &'a [String], key: &str) -> &'a str {
-    lines.iter().find_map(|l| l.split_once(key).map(|(_, rest)| rest)).unwrap_or_else(|| panic!("no {key} line in {lines:?}"))
+    lines
+        .iter()
+        .find_map(|l| l.split_once(key).map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("no {key} line in {lines:?}"))
 }
 
 #[test]
@@ -86,11 +92,19 @@ fn a_git_exe_on_path_does_not_become_libgit2s_system_folder() {
     println!("child output: {lines:?}");
     let _ = std::fs::remove_dir_all(&root);
 
-    assert_eq!(line(&lines, "PATH_FIRST_HAS_GIT_EXE="), "true", "the control: the fake git.exe is first on the child's PATH");
+    assert_eq!(
+        line(&lines, "PATH_FIRST_HAS_GIT_EXE="),
+        "true",
+        "the control: the fake git.exe is first on the child's PATH"
+    );
     let system = line(&lines, "SYSTEM=");
     assert!(
         system.is_empty(),
         "libgit2 guessed a system folder from a git.exe on PATH: {system:?} (the libgit2-sys patch is not in effect)"
     );
-    assert_eq!(line(&lines, "PROBE="), "none", "libgit2 read a system configuration of a Git installation found on PATH");
+    assert_eq!(
+        line(&lines, "PROBE="),
+        "none",
+        "libgit2 read a system configuration of a Git installation found on PATH"
+    );
 }

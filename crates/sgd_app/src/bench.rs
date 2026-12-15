@@ -464,6 +464,11 @@ impl Driver {
         let input = if scenario == "cold-first-diff" { "none" } else { "win32-postmessage" };
         sgd_trace::write("bench", json!({ "input": input, "name": scenario, "scaling": self.scale }));
         let result = self.scenario(&scenario, launch, cx).await;
+        // The process gate's idle scenario (`--set idleSeconds=N`): stay up so the 1.5 s warm-up and the 2 s tool
+        // discovery have run before `end`.
+        if let Some(seconds) = sgd_trace::option("idleSeconds").and_then(|v| v.parse::<u64>().ok()).filter(|&s| s > 0) {
+            self.settle(cx, seconds * 1000).await;
+        }
         let exit = match result {
             Ok(()) => 0,
             Err(error) => {
@@ -738,9 +743,12 @@ impl Driver {
             Either::Right(_) => bail!("the checkout could not be opened"),
             Either::Left((Err(_), _)) => bail!("usable: the wait was dropped"),
         }
-        let has_changes = self.read(cx, |workspace, cx| {
-            !workspace.unstaged_paths(cx).is_empty() || !workspace.staged_paths(cx).is_empty()
-        });
+        let (unstaged, staged) =
+            self.read(cx, |workspace, cx| (workspace.unstaged_paths(cx).len(), workspace.staged_paths(cx).len()));
+        // The process gate (tools/nogit) checks this count against its fixture: a system configuration that hides a file
+        // changes it.
+        sgd_trace::write("changes", json!({ "count": unstaged + staged, "unstaged": unstaged, "staged": staged }));
+        let has_changes = unstaged + staged > 0;
         if !has_changes {
             sgd_trace::write("note", json!({ "text": "checkout has no changes; no first diff" }));
             return Ok(());

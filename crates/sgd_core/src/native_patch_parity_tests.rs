@@ -68,6 +68,11 @@ impl Repo {
         Repo { root, git, _sandbox: sandbox }
     }
 
+    /// The largest side the display reads in-process, for the cases that need a small file to be "large".
+    fn display_limit(&self, bytes: u64) {
+        self.git.set_read_options(ReadOptions { native_patch_byte_limit: bytes, ..ReadOptions::default() });
+    }
+
     /// A repository setting (`git config`), for the cases that need one.
     fn config(&self, key: &str, value: &str) {
         self.run(&["config", key, value]);
@@ -89,6 +94,19 @@ impl Repo {
         String::from_utf8_lossy(&run_git(&self.root, args, None)).into_owned()
     }
 
+    /// A Git command that may exit with a failure (a merge that stops at a conflict).
+    fn run_allowing_failure(&self, args: &[&str]) {
+        let mut command = Command::new(common::git_executable());
+        command.current_dir(&self.root).args(args).env("LC_ALL", "C").stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let _ = command.status().expect("start git");
+    }
+
     fn commit_all(&self) -> String {
         self.run(&["add", "-A"]);
         self.run(&["commit", "--quiet", "--allow-empty", "-m", "base"]);
@@ -102,6 +120,15 @@ impl Repo {
             .trim()
             .to_string();
         self.run(&["update-index", "--add", "--cacheinfo", &format!("120000,{blob},{path}")]);
+    }
+
+    /// An index entry holding `bytes` exactly (no conversion), without touching the working file.
+    fn stage_blob(&self, path: &str, bytes: &[u8]) {
+        let blob = String::from_utf8(run_git(&self.root, &["hash-object", "-w", "--stdin"], Some(bytes)))
+            .expect("an id")
+            .trim()
+            .to_string();
+        self.run(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{path}")]);
     }
 
     fn request(&self, kind: DiffKind, path: &str) -> DiffRequest {
@@ -154,23 +181,64 @@ impl Repo {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Expect {
     Match,
+    /// Git's output is empty (nothing differs) and the native route must say so with an empty text, which is not the
+    /// same as "not handled".
+    Empty,
+    /// `Match` where Git prints a patch, `Empty` where Git prints nothing: the case is about what Git does with the
+    /// content, not about whether there is a difference.
+    Same,
+    /// Git's patch, except that the text after `@@ ... @@` in the hunk headers may be the default one: a diff driver
+    /// (`diff=csharp`) chooses it in Git, and a preview does not reproduce that.
+    FunctionText,
     /// The native function must decline. `true`: Git's own output must be non-empty (so an empty answer would be wrong).
     NotHandled(bool),
 }
 
 /// Runs one case: `native` is what the function under test answered for `request`.
-fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<String>, expect: Expect) {
+fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<Vec<u8>>, expect: Expect) {
     let git_bytes = repo.command_route(request);
+    let expect = match expect {
+        Expect::Same if git_bytes.is_empty() => Expect::Empty,
+        Expect::Same => Expect::Match,
+        other => other,
+    };
     match (native, expect) {
+        (Some(text), Expect::Empty) => {
+            assert!(git_bytes.is_empty(), "{label}: Git printed {} bytes, the case expected none", git_bytes.len());
+            assert!(text.is_empty(), "{label}: Git prints nothing, the native route answered {} bytes", text.len());
+            println!("PARITY {label}: match (both empty)");
+        }
+        (None, Expect::Empty) => {
+            println!("PARITY {label}: DECLINED");
+            panic!("{label}: expected an empty native answer (Git prints nothing), got 'not handled'");
+        }
+        (_, Expect::Same) => unreachable!("resolved above"),
+        (Some(text), Expect::FunctionText) => {
+            let git_text = String::from_utf8_lossy(&git_bytes).into_owned();
+            assert_eq!(
+                without_function_text(&String::from_utf8_lossy(&text)),
+                without_function_text(&git_text),
+                "{label}: differs from `git diff` by more than the text after the hunk headers"
+            );
+            println!("PARITY {label}: match except the function text");
+        }
+        (None, Expect::FunctionText) => {
+            println!("PARITY {label}: DECLINED");
+            panic!("{label}: expected an answer with the default function text, got 'not handled'");
+        }
         (Some(text), Expect::Match) => {
             assert!(!text.is_empty(), "{label}: the native route answered with an empty text");
-            if text.as_bytes() != git_bytes.as_slice() {
+            if text != git_bytes {
                 println!("PARITY {label}: MISMATCH");
-                assert_eq!(text, String::from_utf8_lossy(&git_bytes), "{label}: bytes differ from `git diff`");
+                assert_eq!(
+                    String::from_utf8_lossy(&text),
+                    String::from_utf8_lossy(&git_bytes),
+                    "{label}: bytes differ from `git diff`"
+                );
                 panic!("{label}: bytes differ from `git diff` (not valid UTF-8 on one side)");
             }
             let git_text = String::from_utf8_lossy(&git_bytes).into_owned();
-            let native_lines = parse_patch(&split_patch_lines(&text, 1024 * 1024));
+            let native_lines = parse_patch(&split_patch_lines(&String::from_utf8_lossy(&text), 1024 * 1024));
             let git_lines = parse_patch(&split_patch_lines(&git_text, 1024 * 1024));
             assert_eq!(native_lines, git_lines, "{label}: parsed PatchLine sequences differ");
             println!("PARITY {label}: match ({} bytes, {} lines)", text.len(), git_lines.len());
@@ -195,23 +263,51 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<String>
     }
 }
 
+/// `text` with what follows `@@ -a,b +c,d @@` in every hunk header removed.
+fn without_function_text(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| match line.strip_prefix("@@ ").and_then(|rest| rest.find(" @@")) {
+            Some(close) => format!("{}\n", &line[..3 + close + 3]),
+            None => line.to_string(),
+        })
+        .collect()
+}
+
+/// What a route answered: the text, or None where it said it does not reproduce the file. A route that failed or was
+/// busy is not a decline: it ends the test.
+fn answer(route: Route<Vec<u8>>) -> Option<Vec<u8>> {
+    match route {
+        Ok(text) => Some(text),
+        Err(Stop::Unsupported(reason)) => {
+            println!("declined: {reason}");
+            None
+        }
+        Err(other) => panic!("the route failed instead of declining: {other:?}"),
+    }
+}
+
 fn staged(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_staged_patch(&repo.git, &repo.location(), request);
+    let native = answer(try_staged_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("staged/{label}"), request, native, expect);
 }
 
 fn untracked(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_untracked_patch(&repo.git, &repo.location(), request);
+    let native = answer(try_untracked_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("untracked/{label}"), request, native, expect);
 }
 
 fn unstaged(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_small_working_patch(&repo.git, &repo.location(), request);
+    let native = answer(try_small_working_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("unstaged/{label}"), request, native, expect);
 }
 
+fn conflicted(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
+    let native = answer(try_conflict_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
+    judge(repo, &format!("conflict/{label}"), request, native, expect);
+}
+
 fn committed(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
-    let native = try_small_commit_patch(&repo.git, &repo.location(), request);
+    let native = answer(try_small_commit_patch(&repo.git, &repo.location(), request, &Purpose::display(&repo.git)));
     judge(repo, &format!("commit/{label}"), request, native, expect);
 }
 
@@ -264,11 +360,8 @@ fn staged_ignore_whitespace() {
     staged(&repo, "ignore whitespace, a real change too", &request, Expect::Match);
     let mut only = repo.request(DiffKind::Index, "only.txt");
     only.ignore_whitespace = true;
-    staged(&repo, "ignore whitespace, whitespace-only change", &only, WHITESPACE_ONLY);
+    staged(&repo, "ignore whitespace, whitespace-only change", &only, Expect::Empty);
 }
-
-/// Whitespace-only change with `-w`: Git prints nothing, which the in-process route does not reproduce: it declines.
-const WHITESPACE_ONLY: Expect = Expect::NotHandled(false);
 
 #[test]
 fn staged_empty_files() {
@@ -358,7 +451,7 @@ fn staged_rename_and_copy() {
     repo.run(&["add", "-A"]);
     let mut renamed = repo.request(DiffKind::Index, "new-name.txt");
     renamed.old_path = Some("old-name.txt".into());
-    staged(&repo, "rename with its old path", &renamed, Expect::NotHandled(true));
+    staged(&repo, "rename with its old path", &renamed, Expect::Match);
     staged(
         &repo,
         "rename, only the new path asked (Git shows an add)",
@@ -369,6 +462,74 @@ fn staged_rename_and_copy() {
     let mut copied = repo.request(DiffKind::Index, "copy.txt");
     copied.old_path = Some("original.txt".into());
     staged(&repo, "copy with an old path", &copied, Expect::NotHandled(false));
+}
+
+/// Renames in a staged change and in a commit: the similarity index, the rename header, the two-block fallback below
+/// 50 %, mode changes, binary files, names with spaces, and the pairs that are not renames.
+#[test]
+fn renames_in_staged_changes_and_commits() {
+    let repo = Repo::new("renames");
+    repo.keep_line_endings();
+    let body = source_lines();
+    let edited = body.replace("let value = 7;", "let value = 77;");
+    let rewritten: String = (1..=60).map(|n| format!("completely different line number {n}\n")).collect();
+    repo.write("exact-old.txt", body.as_bytes());
+    repo.write("edited-old.txt", body.as_bytes());
+    repo.write("rewritten-old.txt", body.as_bytes());
+    repo.write("a-mode-old.sh", body.as_bytes());
+    repo.write("with space old.txt", body.as_bytes());
+    repo.write("binary-old.dat", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    repo.write("binary-edited-old.dat", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    repo.write("empty-old.txt", b"");
+    repo.write("dir/one/file.txt", body.as_bytes());
+    repo.write("z-late-old.txt", body.as_bytes());
+    let parent = repo.commit_all();
+    repo.run(&["mv", "exact-old.txt", "exact-new.txt"]);
+    repo.run(&["mv", "edited-old.txt", "edited-new.txt"]);
+    repo.write("edited-new.txt", edited.as_bytes());
+    repo.run(&["mv", "rewritten-old.txt", "rewritten-new.txt"]);
+    repo.write("rewritten-new.txt", rewritten.as_bytes());
+    repo.run(&["mv", "a-mode-old.sh", "a-mode-new.sh"]);
+    repo.run(&["update-index", "--add", "--chmod=+x", "a-mode-new.sh"]);
+    repo.run(&["mv", "with space old.txt", "with space new.txt"]);
+    repo.run(&["mv", "binary-old.dat", "binary-new.dat"]);
+    repo.run(&["mv", "binary-edited-old.dat", "binary-edited-new.dat"]);
+    repo.write("binary-edited-new.dat", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 99]);
+    repo.run(&["mv", "empty-old.txt", "empty-new.txt"]);
+    std::fs::create_dir_all(repo.root.join("dir/two")).unwrap();
+    repo.run(&["mv", "dir/one/file.txt", "dir/two/file.txt"]);
+    repo.run(&["mv", "z-late-old.txt", "a-early-new.txt"]);
+    repo.run(&["add", "-A"]);
+    let pairs = [
+        ("exact", "exact-old.txt", "exact-new.txt", Expect::Match),
+        ("edited", "edited-old.txt", "edited-new.txt", Expect::Match),
+        ("rewritten, below 50 percent", "rewritten-old.txt", "rewritten-new.txt", Expect::Match),
+        ("mode change", "a-mode-old.sh", "a-mode-new.sh", Expect::Match),
+        ("names with spaces", "with space old.txt", "with space new.txt", Expect::Match),
+        ("binary, exact", "binary-old.dat", "binary-new.dat", Expect::Match),
+        ("binary, edited", "binary-edited-old.dat", "binary-edited-new.dat", Expect::Match),
+        ("empty file", "empty-old.txt", "empty-new.txt", Expect::NotHandled(true)),
+        ("moved to another folder", "dir/one/file.txt", "dir/two/file.txt", Expect::Match),
+        ("new name sorts first", "z-late-old.txt", "a-early-new.txt", Expect::Match),
+    ];
+    for (label, old, new, expect) in pairs {
+        let mut request = repo.request(DiffKind::Index, new);
+        request.old_path = Some(old.into());
+        staged(&repo, &format!("rename {label}"), &request, expect);
+        let mut ignoring = request.clone();
+        ignoring.full_context = true;
+        if matches!(expect, Expect::Match) {
+            staged(&repo, &format!("rename {label}, full context"), &ignoring, expect);
+        }
+    }
+    let commit = repo.commit_all();
+    for (label, old, new, expect) in pairs {
+        let mut request = repo.request(DiffKind::Commit, new);
+        request.commit = Some(commit.clone());
+        request.parent = Some(parent.clone());
+        request.old_path = Some(old.into());
+        committed(&repo, &format!("rename {label}"), &request, expect);
+    }
 }
 
 #[test]
@@ -405,12 +566,12 @@ fn staged_modes_and_symlinks() {
 }
 
 #[test]
-fn staged_submodule_entry_is_not_handled() {
+fn staged_submodule_entry_shows_the_pointer() {
     let repo = Repo::new("staged-gitlink");
     repo.write("a.txt", b"a\n");
     repo.commit_all();
     repo.run(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
-    staged(&repo, "gitlink added", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+    staged(&repo, "gitlink added", &repo.request(DiffKind::Index, "vendor/lib"), Expect::Match);
 }
 
 #[test]
@@ -431,8 +592,9 @@ fn staged_binary() {
 #[test]
 fn staged_over_the_limit_is_not_handled() {
     let repo = Repo::new("staged-large");
+    repo.display_limit(512 * 1024);
     let big = lines(40_000, "a line that makes the file long enough");
-    assert!(big.len() as u64 > NATIVE_PATCH_BYTE_LIMIT);
+    assert!(big.len() as u64 > 512 * 1024);
     repo.write("big.txt", big.as_bytes());
     repo.commit_all();
     repo.write("big.txt", format!("{big}one more line\n").as_bytes());
@@ -460,7 +622,7 @@ fn staged_intent_to_add_and_unchanged_are_not_handled() {
     repo.write("ita.txt", b"later\n");
     repo.run(&["add", "-N", "ita.txt"]);
     staged(&repo, "intent to add", &repo.request(DiffKind::Index, "ita.txt"), Expect::NotHandled(false));
-    staged(&repo, "nothing staged for the path", &repo.request(DiffKind::Index, "same.txt"), Expect::NotHandled(false));
+    staged(&repo, "nothing staged for the path", &repo.request(DiffKind::Index, "same.txt"), Expect::Empty);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -495,6 +657,7 @@ fn untracked_text_empty_and_names() {
 #[test]
 fn untracked_binary_unborn_and_limit() {
     let repo = Repo::new("untracked-more");
+    repo.display_limit(512 * 1024);
     repo.write("data.bin", &[1, 2, 0, 3, 4]);
     repo.write("text.txt", b"one\n");
     let big = lines(40_000, "a line that makes the file long enough");
@@ -526,6 +689,7 @@ fn untracked_unix_only_cases() {
 #[test]
 fn existing_unstaged_path() {
     let repo = Repo::new("unstaged");
+    repo.display_limit(512 * 1024);
     repo.keep_line_endings();
     repo.write("m.txt", source_lines().as_bytes());
     repo.write("gone.txt", b"one\n");
@@ -546,14 +710,9 @@ fn existing_unstaged_path() {
     );
     unstaged(&repo, "modified text", &repo.request(DiffKind::Worktree, "m.txt"), Expect::Match);
     unstaged(&repo, "CRLF modified", &repo.request(DiffKind::Worktree, "crlf.txt"), Expect::Match);
-    unstaged(
-        &repo,
-        "deleted in the working tree",
-        &repo.request(DiffKind::Worktree, "gone.txt"),
-        Expect::NotHandled(true),
-    );
-    unstaged(&repo, "binary", &repo.request(DiffKind::Worktree, "bin.dat"), Expect::NotHandled(true));
-    unstaged(&repo, "empty file gets text", &repo.request(DiffKind::Worktree, "empty.txt"), Expect::NotHandled(true));
+    unstaged(&repo, "deleted in the working tree", &repo.request(DiffKind::Worktree, "gone.txt"), Expect::Match);
+    unstaged(&repo, "binary", &repo.request(DiffKind::Worktree, "bin.dat"), Expect::Match);
+    unstaged(&repo, "empty file gets text", &repo.request(DiffKind::Worktree, "empty.txt"), Expect::Match);
     unstaged(&repo, "over the limit", &repo.request(DiffKind::Worktree, "big.txt"), Expect::NotHandled(true));
 }
 
@@ -586,53 +745,198 @@ fn existing_commit_path() {
 /// Git converts a file on its way into the repository, even for `diff --no-index`: CRLF becomes LF under
 /// `core.autocrlf=true|input` and under `text`/`eol` attributes. The native route hashes and diffs raw bytes, so it
 /// must decline whenever a carriage return could be converted.
+/// Content as written to the working file, and whether the preview parser takes it as text (a lone carriage return is
+/// not: Git still prints it, the in-process route declines).
+const CONVERSION_CONTENT: [(&str, &[u8], bool); 8] = [
+    ("crlf", b"a\r\nb\r\nc\r\n", true),
+    ("lf", b"a\nb\nc\n", true),
+    ("mixed", b"a\r\nb\nc\r\n", true),
+    ("crlf-no-final-newline", b"a\r\nb", true),
+    ("blank-crlf-lines", b"\r\n\r\n", true),
+    ("nul-and-crlf", b"a\0b\r\n", true),
+    ("lone-cr", b"a\r\nb\rc\r\n", false),
+    ("crlf-with-tab-and-accents", "d\u{e9}j\u{e0}\tvu\r\nx\r\n".as_bytes(), true),
+];
+
+const CONVERSION_ATTRIBUTES: [&str; 9] = [
+    "",
+    "* text=auto\n",
+    "*.txt text\n",
+    "*.txt -text\n",
+    "*.txt eol=crlf\n",
+    "*.txt eol=lf\n",
+    "* text=auto eol=crlf\n",
+    "* text=auto eol=lf\n",
+    "*.txt text=auto\n*.txt -text\n",
+];
+
+/// Git converts a working file on its way in (`core.autocrlf`, `text`, `eol`) even for an untracked file: the new
+/// file's patch and its blob id are those of the converted content. `native_convert` must give the same, for every
+/// content, setting and attribute combination, byte for byte.
 #[test]
-fn untracked_conversion_is_declined() {
-    for value in ["true", "input"] {
-        let repo = Repo::new("untracked-autocrlf");
-        repo.config("core.autocrlf", value);
+fn untracked_conversion_matches_git() {
+    for autocrlf in ["false", "true", "input"] {
+        for attributes in CONVERSION_ATTRIBUTES {
+            let repo = Repo::new("untracked-conversion");
+            repo.config("core.autocrlf", autocrlf);
+            repo.config("core.safecrlf", "false");
+            if !attributes.is_empty() {
+                repo.write(".gitattributes", attributes.as_bytes());
+            }
+            repo.write("seed.txt", b"seed\n");
+            repo.commit_all();
+            for (name, bytes, plain) in CONVERSION_CONTENT {
+                repo.write(&format!("{name}.txt"), bytes);
+                untracked(
+                    &repo,
+                    &format!("{name}, core.autocrlf={autocrlf}, attributes {attributes:?}"),
+                    &repo.request(DiffKind::Untracked, &format!("{name}.txt")),
+                    if plain { Expect::Match } else { Expect::NotHandled(true) },
+                );
+            }
+        }
+    }
+}
+
+/// The same matrix for an edited tracked file (the index holds what `git add` stored under the same settings).
+#[test]
+fn unstaged_conversion_matches_git() {
+    for autocrlf in ["false", "true", "input"] {
+        for attributes in CONVERSION_ATTRIBUTES {
+            let repo = Repo::new("unstaged-conversion");
+            repo.config("core.autocrlf", autocrlf);
+            repo.config("core.safecrlf", "false");
+            if !attributes.is_empty() {
+                repo.write(".gitattributes", attributes.as_bytes());
+            }
+            for (name, _, _) in CONVERSION_CONTENT {
+                repo.write(&format!("{name}.txt"), b"first\nsecond\nthird\n");
+            }
+            repo.commit_all();
+            for (name, bytes, plain) in CONVERSION_CONTENT {
+                repo.write(&format!("{name}.txt"), bytes);
+                unstaged(
+                    &repo,
+                    &format!("{name}, core.autocrlf={autocrlf}, attributes {attributes:?}"),
+                    &repo.request(DiffKind::Worktree, &format!("{name}.txt")),
+                    if plain { Expect::Same } else { Expect::NotHandled(true) },
+                );
+            }
+        }
+    }
+}
+
+/// A committed file that already has CRLF in the index is not converted by an `auto` setting (`has_crlf_in_index`):
+/// the working side keeps its carriage returns, both for a tracked file and when the index entry is a conflict stage.
+#[test]
+fn files_with_carriage_returns_in_the_index_are_not_converted() {
+    for autocrlf in ["true", "input"] {
+        for attributes in ["", "* text=auto\n", "*.txt text\n"] {
+            let repo = Repo::new("index-has-cr");
+            repo.config("core.autocrlf", "false");
+            repo.config("core.safecrlf", "false");
+            if !attributes.is_empty() {
+                repo.write(".gitattributes", attributes.as_bytes());
+            }
+            repo.write("kept.txt", b"one\r\ntwo\r\nthree\r\n");
+            repo.commit_all();
+            repo.config("core.autocrlf", autocrlf);
+            repo.write("kept.txt", b"one\r\nTWO\r\nthree\r\n");
+            unstaged(
+                &repo,
+                &format!("CR blob in the index, core.autocrlf={autocrlf}, attributes {attributes:?}"),
+                &repo.request(DiffKind::Worktree, "kept.txt"),
+                Expect::Same,
+            );
+        }
+    }
+}
+
+/// A conflicted file against HEAD (the markers are added lines): modified on both sides, deleted on one, added on both,
+/// and with a conversion setting that changes the working file's line endings.
+#[test]
+fn conflicted_files_against_head() {
+    for autocrlf in ["false", "true"] {
+        let repo = Repo::new("conflicts");
+        repo.config("core.autocrlf", autocrlf);
         repo.config("core.safecrlf", "false");
-        repo.write("seed.txt", b"seed\n");
+        repo.write("both.txt", source_lines().as_bytes());
+        repo.write("deleted-here.txt", b"one\ntwo\nthree\n");
+        repo.write("deleted-there.txt", b"one\ntwo\nthree\n");
         repo.commit_all();
-        repo.write("crlf.txt", b"a\r\nb\r\n");
-        repo.write("lf.txt", b"a\nb\n");
-        untracked(
-            &repo,
-            &format!("CRLF file, core.autocrlf={value}"),
-            &repo.request(DiffKind::Untracked, "crlf.txt"),
-            Expect::NotHandled(true),
-        );
-        untracked(
-            &repo,
-            &format!("LF-only file, core.autocrlf={value} (nothing to convert)"),
-            &repo.request(DiffKind::Untracked, "lf.txt"),
-            Expect::Match,
-        );
-    }
-    for (label, attributes) in
-        [("`* text=auto`", "* text=auto\n"), ("`*.txt eol=crlf`", "*.txt eol=crlf\n"), ("`*.txt text`", "*.txt text\n")]
-    {
-        let repo = Repo::new("untracked-attributes");
-        repo.keep_line_endings();
-        repo.write(".gitattributes", attributes.as_bytes());
-        repo.write("seed.txt", b"seed\n");
+        repo.run(&["checkout", "--quiet", "-b", "other"]);
+        repo.write("both.txt", source_lines().replace("let value = 3;", "let value = 33;").as_bytes());
+        repo.write("deleted-here.txt", b"one\nTWO\nthree\n");
+        repo.run(&["rm", "--quiet", "deleted-there.txt"]);
+        repo.write("added-by-both.txt", b"their line\n");
         repo.commit_all();
-        repo.write("crlf.txt", b"a\r\nb\r\n");
-        repo.write("lf.txt", b"a\nb\n");
-        untracked(
-            &repo,
-            &format!("CRLF file, {label}"),
-            &repo.request(DiffKind::Untracked, "crlf.txt"),
-            Expect::NotHandled(true),
-        );
-        // Nothing is converted here, but the guard is by attribute and conservative: Git's bytes are the same.
-        untracked(
-            &repo,
-            &format!("LF-only file, {label} (declined by the attribute, conservatively)"),
-            &repo.request(DiffKind::Untracked, "lf.txt"),
-            Expect::NotHandled(true),
-        );
+        repo.run(&["checkout", "--quiet", "main"]);
+        repo.write("both.txt", source_lines().replace("let value = 3;", "let value = 3000;").as_bytes());
+        repo.run(&["rm", "--quiet", "deleted-here.txt"]);
+        repo.write("deleted-there.txt", b"one\ntwo changed\nthree\n");
+        repo.write("added-by-both.txt", b"our line\n");
+        repo.commit_all();
+        repo.run_allowing_failure(&["merge", "--no-edit", "other"]);
+        for name in ["both.txt", "deleted-here.txt", "deleted-there.txt", "added-by-both.txt"] {
+            let mut request = repo.request(DiffKind::Conflict, name);
+            conflicted(&repo, &format!("{name}, core.autocrlf={autocrlf}"), &request, Expect::Same);
+            request.full_context = true;
+            conflicted(&repo, &format!("{name}, full context, core.autocrlf={autocrlf}"), &request, Expect::Same);
+        }
     }
+    // A conflict with CRLF markers (the working file was written by the merge as the index blobs are).
+    let repo = Repo::new("conflict-crlf");
+    repo.config("core.autocrlf", "true");
+    repo.config("core.safecrlf", "false");
+    repo.write("w.txt", b"a\r\nb\r\nc\r\n");
+    repo.commit_all();
+    repo.run(&["checkout", "--quiet", "-b", "other"]);
+    repo.write("w.txt", b"a\r\nTHEIRS\r\nc\r\n");
+    repo.commit_all();
+    repo.run(&["checkout", "--quiet", "main"]);
+    repo.write("w.txt", b"a\r\nOURS\r\nc\r\n");
+    repo.commit_all();
+    repo.run_allowing_failure(&["merge", "--no-edit", "other"]);
+    conflicted(&repo, "CRLF working file with markers", &repo.request(DiffKind::Conflict, "w.txt"), Expect::Same);
+}
+
+/// Unstaged mode changes and executable files (Unix only: Windows has no executable bit to set; reported as not
+/// runnable there, never as a pass).
+#[cfg(not(windows))]
+#[test]
+fn unstaged_modes_and_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new("unstaged-modes");
+    repo.keep_line_endings();
+    repo.write("script.sh", b"#!/bin/sh\necho one\n");
+    repo.write("tool.sh", b"#!/bin/sh\necho one\n");
+    repo.write("plain.txt", b"text\n");
+    repo.commit_all();
+    let chmod = |name: &str, mode: u32| {
+        std::fs::set_permissions(repo.root.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod("script.sh", 0o755);
+    chmod("tool.sh", 0o755);
+    repo.write("tool.sh", b"#!/bin/sh\necho two\n");
+    unstaged(&repo, "mode only", &repo.request(DiffKind::Worktree, "script.sh"), Expect::Match);
+    unstaged(&repo, "mode and content", &repo.request(DiffKind::Worktree, "tool.sh"), Expect::Match);
+    repo.config("core.filemode", "false");
+    unstaged(&repo, "mode only, core.filemode=false", &repo.request(DiffKind::Worktree, "script.sh"), Expect::Empty);
+    unstaged(
+        &repo,
+        "mode and content, core.filemode=false",
+        &repo.request(DiffKind::Worktree, "tool.sh"),
+        Expect::Match,
+    );
+    // A link where a file was: not made in-process.
+    std::fs::remove_file(repo.root.join("plain.txt")).unwrap();
+    std::os::unix::fs::symlink("target.txt", repo.root.join("plain.txt")).unwrap();
+    unstaged(
+        &repo,
+        "a link in place of a file",
+        &repo.request(DiffKind::Worktree, "plain.txt"),
+        Expect::NotHandled(true),
+    );
 }
 
 /// The staged side is made of blobs, already converted by `git add`: the conversion rules do not matter to it.
@@ -679,7 +983,7 @@ fn existing_unstaged_path_with_autocrlf() {
 /// `diff.suppressBlankEmpty=true`: Git prints a blank context line as an empty line, libgit2 as a single space. Every
 /// native route must decline (the command route forces the option off, see `tests/patch_equivalence.rs`).
 #[test]
-fn suppress_blank_empty_is_declined() {
+fn suppress_blank_empty_does_not_change_the_preview() {
     let repo = Repo::new("blank-context");
     repo.config("diff.suppressBlankEmpty", "true");
     repo.write("m.txt", source_lines().as_bytes());
@@ -689,21 +993,16 @@ fn suppress_blank_empty_is_declined() {
         &repo,
         "blank context line, suppressBlankEmpty",
         &repo.request(DiffKind::Worktree, "m.txt"),
-        Expect::NotHandled(true),
+        Expect::Match,
     );
     repo.run(&["add", "m.txt"]);
-    staged(
-        &repo,
-        "blank context line, suppressBlankEmpty",
-        &repo.request(DiffKind::Index, "m.txt"),
-        Expect::NotHandled(true),
-    );
+    staged(&repo, "blank context line, suppressBlankEmpty", &repo.request(DiffKind::Index, "m.txt"), Expect::Match);
     repo.run(&["commit", "--quiet", "-m", "second"]);
     let second = repo.run(&["rev-parse", "HEAD"]).trim().to_string();
     let mut request = repo.request(DiffKind::Commit, "m.txt");
     request.commit = Some(second);
     request.parent = Some(root);
-    committed(&repo, "blank context line, suppressBlankEmpty", &request, Expect::NotHandled(true));
+    committed(&repo, "blank context line, suppressBlankEmpty", &request, Expect::Match);
 }
 
 #[test]
@@ -743,40 +1042,22 @@ fn staged_case_only_rename() {
     staged(&repo, "case-only rename, the old name", &repo.request(DiffKind::Index, "case.txt"), Expect::Match);
     let mut pair = repo.request(DiffKind::Index, "Case.txt");
     pair.old_path = Some("case.txt".into());
-    staged(&repo, "case-only rename, both names", &pair, Expect::NotHandled(true));
+    // A pair of the two names is an exact rename now: the in-process route answers it as Git does.
+    staged(&repo, "case-only rename, both names", &pair, Expect::Match);
 }
 
 #[test]
-fn staged_binary_and_driver_attributes_are_declined() {
-    let repo = Repo::new("staged-attributes");
-    repo.write(".gitattributes", b"*.dat -diff\n*.bin binary\n*.cfg diff=custom\n");
-    repo.config("diff.custom.xfuncname", "^\\[.*\\]$");
-    for name in ["x.dat", "y.bin", "z.cfg", "plain.txt"] {
-        repo.write(name, b"[a]\none\ntwo\n");
-    }
-    repo.commit_all();
-    for name in ["x.dat", "y.bin", "z.cfg", "plain.txt"] {
-        repo.write(name, b"[a]\none\nTWO\n");
-    }
-    repo.run(&["add", "-A"]);
-    staged(&repo, "`-diff` attribute", &repo.request(DiffKind::Index, "x.dat"), Expect::NotHandled(true));
-    staged(&repo, "`binary` attribute", &repo.request(DiffKind::Index, "y.bin"), Expect::NotHandled(true));
-    staged(&repo, "`diff=<driver>` attribute", &repo.request(DiffKind::Index, "z.cfg"), Expect::NotHandled(true));
-    staged(&repo, "a file no rule applies to", &repo.request(DiffKind::Index, "plain.txt"), Expect::Match);
-}
-
-#[test]
-fn staged_gitlink_modified_and_deleted_are_declined() {
+fn staged_gitlink_modified_and_deleted_show_the_pointer() {
     let repo = Repo::new("staged-gitlink-more");
     repo.write("a.txt", b"a\n");
     repo.commit_all();
     repo.run(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/lib"]);
     repo.run(&["commit", "--quiet", "-m", "with a submodule"]);
     repo.run(&["update-index", "--cacheinfo", "160000,2222222222222222222222222222222222222222,vendor/lib"]);
-    staged(&repo, "gitlink modified", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+    staged(&repo, "gitlink modified", &repo.request(DiffKind::Index, "vendor/lib"), Expect::Match);
     repo.run(&["commit", "--quiet", "-m", "moved the submodule"]);
     repo.run(&["update-index", "--force-remove", "vendor/lib"]);
-    staged(&repo, "gitlink deleted", &repo.request(DiffKind::Index, "vendor/lib"), Expect::NotHandled(true));
+    staged(&repo, "gitlink deleted", &repo.request(DiffKind::Index, "vendor/lib"), Expect::Match);
 }
 
 #[test]
@@ -790,7 +1071,7 @@ fn untracked_full_context_and_ignore_whitespace() {
     untracked(&repo, "full context", &full, Expect::Match);
     let mut whitespace = repo.request(DiffKind::Untracked, "new.txt");
     whitespace.ignore_whitespace = true;
-    untracked(&repo, "ignore whitespace (not reproduced)", &whitespace, Expect::NotHandled(true));
+    untracked(&repo, "ignore whitespace", &whitespace, Expect::Same);
 }
 
 /// `attr.tree` names a tree-ish whose `.gitattributes` Git applies too; libgit2 ignores the setting. With a branch whose
@@ -829,3 +1110,9 @@ fn attr_tree_is_declined() {
         Expect::NotHandled(true),
     );
 }
+
+#[path = "native_patch_g2_tests.rs"]
+mod g2;
+
+#[path = "native_patch_part2_tests.rs"]
+mod part2;

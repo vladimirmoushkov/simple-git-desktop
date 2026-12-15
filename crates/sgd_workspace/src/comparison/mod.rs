@@ -2,5 +2,6 @@
 
 mod comparison_service;
 pub mod find;
+pub mod timings;
 
 pub use comparison_service::{ComparisonKey, ComparisonService, FileStamp, Loaded, WorktreeStamp};

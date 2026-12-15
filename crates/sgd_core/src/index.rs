@@ -18,6 +18,12 @@ pub(crate) struct IndexEntry {
     pub intent_to_add: bool,
 }
 
+impl IndexEntry {
+    pub fn is_regular_file(&self) -> bool {
+        self.mode == 0o100644 || self.mode == 0o100755
+    }
+}
+
 pub(crate) struct IndexFile {
     #[allow(dead_code)]
     pub version: u32,

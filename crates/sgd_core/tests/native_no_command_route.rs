@@ -140,19 +140,34 @@ fn a_patch_that_is_not_made_in_process_is_unsupported_with_its_reason() {
     let lines = f.git.patch(&f.location, &worktree_request(&f, DiffKind::Worktree)).expect("patch");
     assert!(!lines.is_empty());
     assert!(f.git.cli_attempts().is_empty());
-    // An untracked file.
+    // An untracked file is made in-process too, and so is a patch with full context.
     std::fs::write(f.path.join("new.txt"), "new\n").unwrap();
     let mut request = worktree_request(&f, DiffKind::Untracked);
     request.path = "new.txt".into();
-    let found = assert_declined(f.git.patch(&f.location, &request), &f.git, "untracked");
-    assert!(found.requirement.contains("untracked"), "{found:?}");
-    // A renamed file, a patch with full context, one ignoring whitespace.
-    let mut renamed = worktree_request(&f, DiffKind::Worktree);
-    renamed.old_path = Some("old.txt".into());
-    assert_declined(f.git.patch(&f.location, &renamed), &f.git, "renamed");
+    assert!(!f.git.patch(&f.location, &request).expect("untracked").is_empty());
     let mut full = worktree_request(&f, DiffKind::Worktree);
     full.full_context = true;
-    assert_declined(f.git.patch(&f.location, &full), &f.git, "full context");
+    assert!(!f.git.patch(&f.location, &full).expect("full context").is_empty());
+    assert!(f.git.cli_attempts().is_empty());
+    // An untracked file over the size limit.
+    std::fs::write(f.path.join("big.txt"), "a line of text that repeats\n".repeat(30_000)).unwrap();
+    let mut big = worktree_request(&f, DiffKind::Untracked);
+    big.path = "big.txt".into();
+    let found = assert_declined(f.git.patch(&f.location, &big), &f.git, "untracked, large");
+    assert_eq!(found.operation, "read the patch of a file");
+    assert!(found.requirement.contains("larger than"), "{found:?}");
+    // A renamed file that is not staged (only staged changes and commits pair a rename).
+    let mut renamed = worktree_request(&f, DiffKind::Worktree);
+    renamed.old_path = Some("old.txt".into());
+    let found = assert_declined(f.git.patch(&f.location, &renamed), &f.git, "renamed");
+    assert!(found.requirement.contains("renamed"), "{found:?}");
+    // A file with an attribute that changes how Git reads it (a filter, as Git LFS sets).
+    std::fs::write(f.path.join(".gitattributes"), "*.lfs filter=lfs diff=lfs merge=lfs -text\n").unwrap();
+    std::fs::write(f.path.join("pointer.lfs"), "version https://git-lfs.github.com/spec/v1\n").unwrap();
+    let mut pointer = worktree_request(&f, DiffKind::Untracked);
+    pointer.path = "pointer.lfs".into();
+    let found = assert_declined(f.git.patch(&f.location, &pointer), &f.git, "an LFS-style file");
+    assert!(found.requirement.contains("attribute"), "{found:?}");
     // The text of a side for colouring that the in-process read cannot give.
     // Control: the committed text of a.txt is read in-process.
     let control = f.git.side_text(&f.location, &worktree_request(&f, DiffKind::Index), false).expect("control");

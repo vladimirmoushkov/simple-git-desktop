@@ -16,13 +16,14 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task};
 use sgd_core::{DiffKind, DiffRequest, Git, RepositoryLocation};
 use sgd_model::{Document, Status};
 
 use super::ConflictKind;
+use crate::comparison::timings::{self, Field};
 use crate::comparison::{ComparisonService, Loaded};
 use crate::operations::OperationError;
 use crate::shell::ViewState;
@@ -108,6 +109,8 @@ pub struct ComparisonWorkflow {
     syntax_task: Option<Task<()>>,
     syntax_busy: bool,
     timings: Timings,
+    /// The diagnostic number and start of the request being read (`comparison::timings`; id 0 when they are off).
+    request_timing: (u64, Instant),
     external_action: Option<ExternalAction>,
 }
 
@@ -138,6 +141,7 @@ impl ComparisonWorkflow {
             syntax_task: None,
             syntax_busy: false,
             timings: Timings::default(),
+            request_timing: (0, Instant::now()),
             external_action: None,
         }
     }
@@ -325,9 +329,15 @@ impl ComparisonWorkflow {
         self.reading = true;
         let service = self.service.clone();
         let read_request = request.clone();
+        let requested = Instant::now();
+        let id = timings::next_id();
+        self.request_timing = (id, requested);
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result =
-                cx.background_spawn(async move { service.read(&git, &checkout, &read_request, head.as_deref()) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    service.read_timed(&git, &checkout, &read_request, head.as_deref(), requested, id)
+                })
+                .await;
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| this.finish(generation, request, result, cx)).ok();
         }));
@@ -363,6 +373,18 @@ impl ComparisonWorkflow {
             }
         };
         let document = loaded.document;
+        let (timing_id, requested) = self.request_timing;
+        if timing_id != 0 {
+            timings::write(
+                "rows",
+                timing_id,
+                &[
+                    ("kind", Field::Word(timings::kind_name(request.kind))),
+                    ("applied_ms", Field::Number(requested.elapsed().as_secs_f64() * 1000.0)),
+                    ("children", Field::Count(loaded.children)),
+                ],
+            );
+        }
         // Revalidated unchanged (C#: the shown document is kept and `Presented` raised): nothing is redrawn.
         if let Some(shown) = &self.document
             && Arc::ptr_eq(&shown.document, &document)
@@ -404,6 +426,9 @@ impl ComparisonWorkflow {
         self.syntax_busy = true;
         cx.emit(ComparisonEvent::ColoursPending);
         let generation = self.generation;
+        let (timing_id, _) = self.request_timing;
+        let shown_at = Instant::now();
+        let children_before = Git::comparison_children();
         self.syntax_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(250)).await;
             let parsed = document.clone();
@@ -424,9 +449,20 @@ impl ComparisonWorkflow {
             crate::latency::draw_main_soon();
             this.update(cx, |this, cx| {
                 this.syntax_busy = false;
-                if this.generation != generation
-                    && !this.document.as_ref().is_some_and(|shown| Arc::ptr_eq(&shown.document, &document))
-                {
+                let superseded = this.generation != generation
+                    && !this.document.as_ref().is_some_and(|shown| Arc::ptr_eq(&shown.document, &document));
+                if timing_id != 0 {
+                    timings::write(
+                        "colour",
+                        timing_id,
+                        &[
+                            ("colour_ms", Field::Number(shown_at.elapsed().as_secs_f64() * 1000.0)),
+                            ("children", Field::Count(Git::comparison_children().saturating_sub(children_before))),
+                            ("superseded", Field::Flag(superseded)),
+                        ],
+                    );
+                }
+                if superseded {
                     return;
                 }
                 if let Some(tokens) = tokens {

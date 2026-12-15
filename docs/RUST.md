@@ -234,6 +234,35 @@ second patch. `LineStaging` reads that index patch on a worker and maps its adde
 numbers in the working comparison. A new document retires the old task. The result is a bitset indexed by source
 row, separate from the picks for the next operation. The drawing code and the visible AccessKit nodes share it.
 
+### Comparison reads without a Git program
+
+`Git::patch`, `Git::export_patch` and `Git::side_text` (`sgd_core::comparison`) read every kind of comparison in
+process: staged (HEAD tree against the index, an absent tree for an unborn HEAD), unstaged (index against the working
+file), untracked (an absent old side), a conflicted file (HEAD against the working file, so the markers are added
+lines), and a commit, stash or History selection (a tree against its actual parent: the root, the only parent, or the
+explicit parent of a merge). `native_patch` gathers the two sides of the file, `native_convert` converts a working file
+as Git does on its way in (`core.autocrlf`, `text`, `eol`), `patchformat` prints Git's header and function context
+around libgit2's hunks, and `native_similarity` is Git's rename score (`-M`, 50 %). Every route has a parity test against
+`git diff` (`native_patch_parity_tests.rs`, `tests/native_comparison.rs`); the built-in engine never starts a Git
+program, and a case the routes do not answer is `Unsupported` with its own plain reason, never an empty diff. A file
+that is locked, changing or unreadable is `Busy` or an I/O error with the real reason, never "not supported". What
+is answered: text up to 4 MiB per side for the preview and for an export (cold preview of a 4 MiB lock-file-like text
+about 180 ms, a complete rewrite 200 ms), binary files of any size (only their first 8000 bytes are read, a working
+file is hashed as a stream), a submodule's pointer in a commit or the staged changes, empty renamed files, and text that is
+not UTF-8 (a preview shows what the command route's parser showed, invalid bytes as U+FFFD; an export is Git's bytes).
+Attributes are read per path and per name: only `diff` (and, for a working file, `text`, `eol`, `crlf`, `filter`,
+`ident`, `working-tree-encoding`) can change a diff, from the repository's files, `info/attributes`,
+`core.attributesFile` and the selected Git's system file. What is declined, each with its reason: a text file over
+4 MiB, a name Git writes in quotes, a lone carriage return, a type change, an intent-to-add file, a split or sparse index,
+alternates, an incremental multi-pack index, a filter (Git LFS) on a working file, a diff driver or `core.bigFileThreshold`
+that changes what Git prints (an export of a file with a function-name driver; the preview shows the default function
+text), and `attr.tree`, `diff.submodule` and a submodule `ignore` setting.
+
+Set `SIMPLE_GIT_DESKTOP_COMPARISON_TIMINGS` to a file name to record one JSON line per comparison event (`read`,
+`rows`, `colour`; see `sgd_workspace::comparison::timings`): kind, a size bucket, cache status, the worker's onset, the
+patch and document times, and how many Git programs the comparison started. It holds no path, content, commit id or
+URL, and it is off unless the variable is set.
+
 ### Large comparisons
 
 A document indexes collapsed bands and long Unicode lines during its background build. A checkpoint every 256

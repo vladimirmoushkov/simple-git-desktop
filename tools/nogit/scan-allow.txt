@@ -1,58 +1,47 @@
 # Production places that still name git: the inventory of the baseline (RC1+BUILD004) that the migration must empty.
 # One entry per line: <regex over the path below crates/>|<regex over the trimmed code line>. '#' starts a comment.
 # Two kinds are listed: (1) lookups and candidate lists for a Git executable (tool_discovery, process, settings), and
-# (2) places that HAND ON the selected Git (history_actions.rs: `git show` in a terminal; process.rs: the runner).
 # An empty list is the goal. Run with -AllowList <an empty file> to see every hit. The scan reports stale entries.
 # Regenerated after the scan stopped skipping production code that follows a test module: lib.rs, native.rs, platform/mod.rs, and the rest.
+# Wave 2 (lane B, comparison): regenerated from -PrintInventory. Entries for lookups that lanes A and C removed are gone;
+# comparison.rs and reads.rs keep their command-route argument lists until the command route is deleted (the built-in engine never
+# runs them). Listed for the first time, none of them a launch, for the lead to review: sgd_app selfcheck/package.rs (asserts the
+# built-in engine has NO executable), sgd_core examples/dump.rs (prints the executable), config_context.rs (the user's `git`
+# configuration FOLDER under XDG_CONFIG_HOME, a path).
 ^sgd_app/examples/diff_demo\.rs$|^let\ git\ =\ Git::find\(\)\.expect\("git"\);$
+^sgd_app/src/selfcheck/package\.rs$|^assert!\(git\.executable\(\)\.is_none\(\)\);$
+^sgd_core/examples/dump\.rs$|^git\.executable\(\)\.map\(\|p\|\ p\.display\(\)\.to_string\(\)\)\.unwrap_or_default\(\)$
+^sgd_core/src/comparison\.rs$|^"--no-ext-diff",$
+^sgd_core/src/config_context\.rs$|^match\ xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\ \{$
+^sgd_core/src/config_context\.rs$|^paths\.xdg\ =\ Some\(xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\.unwrap_or_else\(\|\|\ nothing\.clone\(\)\)\);$
+^sgd_core/src/config_context\.rs$|^config_global\.push\(xdg\.join\("git"\)\.join\("config"\)\);$
+^sgd_core/src/config_context\.rs$|^let\ attribute_global\ =\ xdg\.as_ref\(\)\.map\(\|xdg\|\ xdg\.join\("git"\)\.join\("attributes"\)\);$
+^sgd_core/src/lib\.rs$|^let\ rest\ =\ text\.split\("git\ version\ "\)\.nth\(1\)\?;$
+^sgd_core/src/locations\.rs$|^while\ let\ Some\(position\)\ =\ search\.find\("git\ version\ "\)\ \{$
+^sgd_core/src/locations\.rs$|^let\ rest\ =\ &search\[position\ \+\ "git\ version\ "\.len\(\)\.\.];$
+^sgd_core/src/locations\.rs$|^}\ else\ if\ text\.starts_with\("git\ version\ "\)\ \{$
+^sgd_core/src/locations\.rs$|^text\.push_str\(&format!\("git\ version\ \{major}\.\{minor}\.\{patch}\\n"\)\);$
 ^sgd_core/src/locations\.rs$|^attributes_global:\ Some\(xdg\.join\("git"\)\.join\("attributes"\)\),$
 ^sgd_core/src/locations\.rs$|^config_global:\ vec!\[xdg\.join\("git"\)\.join\("config"\),\ home\.join\("\.gitconfig"\)],$
-^sgd_core/src/locations\.rs$|^let\ rest\ =\ &search\[position\ \+\ "git\ version\ "\.len\(\)\.\.];$
-^sgd_core/src/locations\.rs$|^text\.push_str\(&format!\("git\ version\ \{major}\.\{minor}\.\{patch}\\n"\)\);$
-^sgd_core/src/locations\.rs$|^while\ let\ Some\(position\)\ =\ search\.find\("git\ version\ "\)\ \{$
-^sgd_core/src/locations\.rs$|^}\ else\ if\ text\.starts_with\("git\ version\ "\)\ \{$
 ^sgd_core/src/native\.rs$|^&&\ path\.parent\(\)\.and_then\(\|parent\|\ parent\.file_name\(\)\)\.is_some_and\(\|folder\|\ folder\ ==\ "git"\)$
 ^sgd_core/src/native\.rs$|^files\.push\(config_home\.join\("git"\)\.join\("attributes"\)\);$
 ^sgd_core/src/native\.rs$|^files\.push\(user\.join\("\.config"\)\.join\("git"\)\.join\("attributes"\)\);$
-^sgd_core/src/process\.rs$|^\.join\("git"\)$
-^sgd_core/src/process\.rs$|^\.join\("git\.exe"\),$
+^sgd_core/src/process\.rs$|^command\.args\(\["--no-pager",\ "-c",\ "color\.ui=false",\ "-c",\ "core\.quotepath=false"]\);$
+^sgd_core/src/process\.rs$|^command\.arg\("--literal-pathspecs"\);$
+^sgd_core/src/process\.rs$|^let\ is_git_exe\ =\ path\.file_name\(\)\?\.to_string_lossy\(\)\.eq_ignore_ascii_case\("git\.exe"\);$
 ^sgd_core/src/process\.rs$|^\.map\(\|target\|\ root\.join\(target\)\.join\("bin"\)\.join\("git\.exe"\)\)$
+^sgd_core/src/process\.rs$|^candidates\.push\(dir\.join\("git\.exe"\)\);$
 ^sgd_core/src/process\.rs$|^candidates\.push\(PathBuf::from\(home\)\.join\("Git"\)\.join\("cmd"\)\.join\("git\.exe"\)\);$
 ^sgd_core/src/process\.rs$|^candidates\.push\(PathBuf::from\(local\)\.join\("Programs"\)\.join\("Git"\)\.join\("cmd"\)\.join\("git\.exe"\)\);$
-^sgd_core/src/process\.rs$|^candidates\.push\(dir\.join\("git\.exe"\)\);$
-^sgd_core/src/process\.rs$|^command\.arg\("--literal-pathspecs"\);$
-^sgd_core/src/process\.rs$|^command\.args\(\["--no-pager",\ "-c",\ "color\.ui=false",\ "-c",\ "core\.quotepath=false"]\);$
-^sgd_core/src/process\.rs$|^if\ cfg!\(target_os\ =\ "macos"\)\ &&\ candidate\ ==\ Path::new\("/usr/bin/git"\)\ \{$
+^sgd_core/src/process\.rs$|^\.join\("git"\)$
+^sgd_core/src/process\.rs$|^\.join\("git\.exe"\),$
 ^sgd_core/src/process\.rs$|^let\ candidate\ =\ directory\.join\("git"\);$
-^sgd_core/src/process\.rs$|^let\ is_git_exe\ =\ path\.file_name\(\)\?\.to_string_lossy\(\)\.eq_ignore_ascii_case\("git\.exe"\);$
+^sgd_core/src/process\.rs$|^if\ cfg!\(target_os\ =\ "macos"\)\ &&\ candidate\ ==\ Path::new\("/usr/bin/git"\)\ \{$
+^sgd_core/src/reads\.rs$|^&\["status",\ "--porcelain=v2",\ "--branch",\ "--untracked-files=all",\ "-z"]$
+^sgd_core/src/reads\.rs$|^"--porcelain=v2",$
 ^sgd_core/src/revisions\.rs$|^&\["diff",\ "--cached",\ "--quiet",\ "--no-ext-diff",\ "--ita-invisible-in-index",\ expected_head,\ "--"],$
 ^sgd_core/src/settings\.rs$|^line\.get\(\.\.12\)\.is_some_and\(\|p\|\ p\.eq_ignore_ascii_case\("git\ version\ "\)\)\.then\(\|\|\ line\.to_string\(\)\)$
 ^sgd_core/src/speed_up\.rs$|^\.field\("git",\ &self\.git\)$
 ^sgd_core/src/speed_up\.rs$|^const\ MARKER:\ &str\ =\ "git\ version\ ";$
 ^sgd_core/src/submodules\.rs$|^pub\ const\ SUBMODULE_STATUS_ARGUMENTS:\ \[&str;\ 4]\ =\ \["status",\ "--porcelain=v2",\ "-z",\ "--no-renames"];$
-^sgd_workspace/src/platform/mod\.rs$|^sgd_core::Git::find\(\)\.ok\(\)\.map\(\|git\|\ git\.executable\.display\(\)\.to_string\(\)\)$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^"/bin/git",$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^"/usr/bin/git",$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^"/usr/local/bin/git",$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\("/opt/homebrew/bin/git"\.into\(\)\);$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\("/usr/bin/git"\.into\(\)\);$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\("/usr/local/bin/git"\.into\(\)\);$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\(self\.join\(&\[&directory,\ "git"]\)\);$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\(self\.join\(&\[&directory,\ "git\.exe"]\)\);$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\(self\.join\(&\[&home,\ "scoop",\ "apps",\ "git",\ "current",\ "cmd",\ "git\.exe"]\)\);$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\(self\.join\(&\[&local,\ "Programs",\ "Git",\ "cmd",\ "git\.exe"]\)\);$
-^sgd_workspace/src/platform/tool_discovery\.rs$|^locations\.push\(self\.join\(&\[&root,\ "Git",\ "cmd",\ "git\.exe"]\)\);$
-^sgd_workspace/src/settings/settings_dialog\.rs$|^vec!\[FileFilter::new\("Git\ \(git\.exe\)",\ &\["git\.exe",\ "\*\.exe"]\)]$
-^sgd_workspace/src/settings/settings_feature\.rs$|^\.map\(\|session\|\ session\.git\.executable\.to_string_lossy\(\)\.into_owned\(\)\)$
 ^sgd_workspace/src/workflow/cherry_pick_dialog\.rs$|^let\ mut\ parts:\ Vec<String>\ =\ vec!\["git"\.into\(\),\ "cherry-pick"\.into\(\)];$
-^sgd_workspace/src/workflow/history_actions\.rs$|^\["--no-pager",\ "show",\ "--no-ext-diff",\ "--stat",\ "--format=fuller",\ &item\.commit\.id,\ "--"]$
-^sgd_workspace/src/workflow/history_actions\.rs$|^let\ \(directory,\ git\)\ =\ \(session\.checkout_path\(\),\ session\.git\.executable\.display\(\)\.to_string\(\)\);$
-
-^sgd_core/examples/dump\.rs$|^git\.executable\(\)\.map\(\|p\|\ p\.display\(\)\.to_string\(\)\)\.unwrap_or_default\(\)$
-^sgd_core/src/config_context\.rs$|^match\ xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\ \{$
-^sgd_core/src/config_context\.rs$|^paths\.xdg\ =\ Some\(xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\.unwrap_or_else\(\|\|\ nothing\.clone\(\)\)\);$
-^sgd_core/src/config_context\.rs$|^config_global\.push\(xdg\.join\("git"\)\.join\("config"\)\);$
-^sgd_core/src/config_context\.rs$|^let\ attribute_global\ =\ xdg\.as_ref\(\)\.map\(\|xdg\|\ xdg\.join\("git"\)\.join\("attributes"\)\);$
-^sgd_core/src/reads\.rs$|^\&\["status",\ "\-\-porcelain=v2",\ "\-\-branch",\ "\-\-untracked\-files=all",\ "\-z"\]$
-^sgd_core/src/reads\.rs$|^"\-\-porcelain=v2",$
-^sgd_core/src/lib\.rs$|^let\ rest\ =\ text\.split\("git\ version\ "\)\.nth\(1\)\?;$

@@ -8,50 +8,56 @@ use crate::process::*;
 use crate::{Git, native, native_patch, source_text};
 use anyhow::Result;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// How many Git programs the comparison reads in this process have started (the command route of `patch`,
+/// `export_diff` and `side_text`). Always zero for the built-in engine, which has no command route. A diagnostic
+/// reads it before and after a request to count its children (`sgd_workspace`'s comparison timings).
+static COMMAND_CHILDREN: AtomicU64 = AtomicU64::new(0);
+
+fn child_started(count: u64) {
+    COMMAND_CHILDREN.fetch_add(count, Ordering::Relaxed);
+}
 
 impl Git {
+    /// What a route that did not answer means here. `Unsupported`: the reason a command Git is asked instead for (and
+    /// the built-in engine reports). A file or the index that was busy or changing is `Busy` for the built-in engine
+    /// ("try again"), and a file that could not be read is that error: neither is "not supported". A command Git asks
+    /// Git itself in both cases and shows Git's own message.
+    fn route_stopped(&self, operation: &str, stop: native_patch::Stop) -> Result<String> {
+        match stop {
+            native_patch::Stop::Busy(reason) if self.is_native() => Err(busy_error(operation, reason)),
+            native_patch::Stop::Failed(message) if self.is_native() => Err(anyhow::anyhow!(message)),
+            other => Ok(other.reason().to_string()),
+        }
+    }
+
+    /// The number of Git programs the comparison reads have started so far (see `COMMAND_CHILDREN`).
+    pub fn comparison_children() -> u64 {
+        COMMAND_CHILDREN.load(Ordering::Relaxed)
+    }
+
     /// The patch for one file, complete (no line limit). C#: `ReadPreviewDiffLinesAsync(location, request,
     /// PatchReadOptions.Complete)`: a small text file's working or commit patch is made in-process when every guard
     /// holds (`native_patch`), byte-identical to Git's output; otherwise `git diff`.
     pub fn patch(&self, location: &RepositoryLocation, request: &DiffRequest) -> Result<Vec<PatchLine>> {
-        let mut preview = None;
-        if self.read_options().patch != native::ReadRoute::Command
-            && request.old_path.is_none()
-            && !request.full_context
-            && !request.ignore_whitespace
-            && location.worktree_path.as_ref().is_some_and(|worktree| native::same_path(worktree, &request.directory))
-        {
-            preview = match request.kind {
-                DiffKind::Worktree => native_patch::try_small_working_patch(self, location, request),
-                DiffKind::Commit if request.commit.as_ref().is_some_and(|c| c.len() == 40) => {
-                    native_patch::try_small_commit_patch(self, location, request)
+        let mut declined = None;
+        if self.read_options().patch != native::ReadRoute::Command {
+            match native_patch::try_patch(self, location, request) {
+                Ok(text) => {
+                    self.used("patch", true);
+                    return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
                 }
-                _ => None,
-            };
-        }
-        self.used("patch", preview.is_some());
-        if let Some(text) = preview {
-            return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
-        }
-        self.no_command_route("read the patch of a file", || {
-            if self.read_options().patch == native::ReadRoute::Command {
-                "the read is set to the command-line route, which is turned off".to_string()
-            } else if request.old_path.is_some() {
-                "the file was renamed, and renames are not paired yet".to_string()
-            } else if request.full_context || request.ignore_whitespace {
-                "a patch with full context or without whitespace is not made yet".to_string()
-            } else if request.kind == DiffKind::Untracked {
-                "the patch of an untracked file is not made yet".to_string()
-            } else if !matches!(request.kind, DiffKind::Worktree | DiffKind::Commit) {
-                "only the patch of a working file or a commit is made".to_string()
-            } else {
-                "the file is large or binary, or a setting (an attribute, a filter, a rename or whitespace rule) changes \
-                 how Git shows it"
-                    .to_string()
+                Err(stop) => declined = Some(self.route_stopped("the patch of a file", stop)?),
             }
+        }
+        self.used("patch", false);
+        self.no_command_route("read the patch of a file", || {
+            declined.unwrap_or_else(|| "the read is set to the command-line route, which is turned off".to_string())
         })?;
         let args = display_arguments(request)?;
         let options = RunOptions { literal_paths: true, ..Default::default() };
+        child_started(1);
         let result = self.run_with(&request.directory, &args, &options)?;
         result.ensure_success(if request.kind == DiffKind::Untracked { &[1] } else { &[] })?;
         // PatchReadOptions.Complete: lines up to 1 MiB of characters, carriage returns kept.
@@ -68,8 +74,52 @@ impl Git {
         cancel: Option<&Cancel>,
     ) -> Result<()> {
         let args = patch_arguments(request)?;
+        child_started(1);
         self.process().copy_output(&request.directory, &args, destination, request.kind == DiffKind::Untracked, cancel)
     }
+
+    /// Writes the full patch of `request` to `destination`, the bytes `git diff` would write (the user's
+    /// `diff.suppressBlankEmpty` kept). A supported file is made in-process: the whole text is made before the first
+    /// byte is written, so a decline or a cancel before then leaves `destination` untouched, and it is written in
+    /// chunks with the token checked between them. Anything else is `Unsupported` for the built-in engine, and `git
+    /// diff` (`export_diff`) for a command Git. The caller owns the destination: it writes to a temporary file and
+    /// moves it over the target only on success.
+    pub fn export_patch(
+        &self,
+        location: &RepositoryLocation,
+        request: &DiffRequest,
+        destination: &mut dyn std::io::Write,
+        cancel: Option<&Cancel>,
+    ) -> Result<()> {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        let mut declined = None;
+        if self.read_options().patch != native::ReadRoute::Command {
+            match native_patch::try_export_patch(self, location, request) {
+                Ok(text) => {
+                    self.used("export", true);
+                    for chunk in text.chunks(64 * 1024) {
+                        if let Some(cancel) = cancel {
+                            cancel.check()?;
+                        }
+                        destination.write_all(chunk)?;
+                    }
+                    if let Some(cancel) = cancel {
+                        cancel.check()?;
+                    }
+                    return Ok(());
+                }
+                Err(stop) => declined = Some(self.route_stopped("the patch of a file", stop)?),
+            }
+        }
+        self.no_command_route("export the patch of a file", || {
+            declined.unwrap_or_else(|| "the read is set to the command-line route, which is turned off".to_string())
+        })?;
+        self.used("export", false);
+        self.export_diff(request, destination, cancel)
+    }
+
     /// Full text of one side for syntax colouring (None when binary or over the limits). C#: `ReadDiffSideAsync`.
     pub fn side_text(
         &self,
@@ -109,10 +159,10 @@ impl Git {
             return Ok(text);
         }
         self.no_command_route("read the text of a file for syntax colouring", || {
-            "the file's text could not be read (it is large or binary, or a setting changes how Git reads it)"
-                .to_string()
+            native_patch::explain_side_decline(self, location, request)
         })?;
         let spec = format!("{revision}:{path}");
+        child_started(2);
         let size = self.run(&request.directory, &["cat-file", "-s", &spec])?;
         let Ok(bytes) = size.output.trim().parse::<u64>() else { return Ok(None) };
         if size.exit_code != 0 || bytes > SYNTAX_SOURCE_LIMIT {
@@ -130,11 +180,14 @@ impl Git {
 /// C#: the working-file branch of `ReadDiffSideAsync`: at most 2 MiB, no link, decoded like a `StreamReader` (byte order
 /// marks honoured, see `source_text`), no NUL.
 fn read_working_file(path: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    // One byte more than the limit is read at most: a file that grew since the check is never read whole.
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > limit {
         return None;
     }

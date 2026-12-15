@@ -1,7 +1,7 @@
 //! In-process patches and diff sides (ports of `TryReadSmallWorkingPatch` in `GitRepository.Preview.cs` and
 //! `TryReadSmallCommitPatch` in `GitRepository.CommitRead.cs`). libgit2 computes the hunks, `patchformat` makes the text
-//! Git's. Every guard of the C# code is kept; a failed guard or any libgit2 error returns None, and the caller runs
-//! `git diff` instead.
+//! Git's. A route either answers or stops with a `Stop` that says why: the reason is the guard's own, so that what the
+//! person reads is true of this file (a file that is busy or cannot be read is `Busy` or `Failed`, never "not supported").
 
 use crate::Git;
 use crate::index::IndexFile;
@@ -9,170 +9,117 @@ use crate::index::index_stamp;
 use crate::model::*;
 use crate::native::*;
 use crate::patchformat as format;
-use crate::process::full_path;
-use git2::{Delta, DiffOptions, FileMode, Oid, Repository};
+use crate::process::{Decline, full_path};
+use git2::{DiffOptions, Oid, Repository};
 use std::path::{Path, PathBuf};
 
-/// Largest blob or working file (each side) whose patch is computed in-process by default (C#:
-/// `DefaultNativePatchByteLimit`; `ReadOptions::native_patch_byte_limit`). Above about 512 KiB a new `git diff`
-/// process is as fast as libgit2 plus the guards; the patches stay byte-identical up to at least 4 MiB.
-pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 512 * 1024;
+/// Why an in-process route did not answer. Every guard names its own reason: the words reach the person that sees "Simple
+/// Git Desktop can't read the patch of a file yet: ...", so they must be true for this file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// Not reproduced in-process. A command Git is asked instead.
+    Unsupported(String),
+    /// A file, the index or the repository was changing or held by another program: a retry can pass.
+    Busy(String),
+    /// A file or an object could not be read (permission denied, damaged): what the system said.
+    Failed(String),
+}
+
+pub(crate) type Route<T> = Result<T, Stop>;
+
+impl Stop {
+    pub(crate) fn reason(&self) -> &str {
+        match self {
+            Stop::Unsupported(reason) | Stop::Busy(reason) | Stop::Failed(reason) => reason,
+        }
+    }
+}
+
+impl From<Decline> for Stop {
+    fn from(decline: Decline) -> Stop {
+        if decline.is_transient() {
+            Stop::Busy(decline.reason().to_string())
+        } else {
+            Stop::Unsupported(decline.reason().to_string())
+        }
+    }
+}
+
+fn unsupported<T>(reason: impl Into<String>) -> Route<T> {
+    Err(Stop::Unsupported(reason.into()))
+}
+
+fn busy<T>(reason: impl Into<String>) -> Route<T> {
+    Err(Stop::Busy(reason.into()))
+}
+
+/// `Option` to a route result with a reason for the `None`.
+trait OrStop<T> {
+    fn or_stop(self, reason: &str) -> Route<T>;
+}
+
+impl<T> OrStop<T> for Option<T> {
+    fn or_stop(self, reason: &str) -> Route<T> {
+        self.ok_or_else(|| Stop::Unsupported(reason.to_string()))
+    }
+}
+
+/// What the system said about a file it would not read. A sharing or lock violation is another program holding it
+/// (`Busy`, a retry can pass); anything else (permission denied, a damaged disk) is what it is.
+fn io_stop(path: &Path, error: &std::io::Error) -> Stop {
+    let held = matches!(error.raw_os_error(), Some(32) | Some(33)) && cfg!(windows)
+        || matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy);
+    if held {
+        Stop::Busy(format!("{} is in use by another program ({error})", path.display()))
+    } else {
+        Stop::Failed(format!("{} could not be read ({error})", path.display()))
+    }
+}
+
+/// `route`, again after a short pause while it answers `Busy` (at most three more times).
+pub(crate) fn with_retries<T>(mut route: impl FnMut() -> Route<T>) -> Route<T> {
+    for _ in 0..3 {
+        match route() {
+            Err(Stop::Busy(_)) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            other => return other,
+        }
+    }
+    route()
+}
+
+/// Largest text blob or working file (each side) whose patch is computed in-process by default. Measured cold (a new
+/// engine, open and read and parse, a lock-file-like text with three edited lines; a complete rewrite in brackets;
+/// medians of 10 reads on a busy machine): 1 MiB 71 ms, 2 MiB 118 ms, 4 MiB 183 ms (202 ms); a new `git diff` process
+/// took 700 to 900 ms for the same reads. Binary files of any size are answered too (only their first 8000 bytes are
+/// read), a larger text file goes to Git (`tools/nogit/README.md`, "Timing the comparison reads").
+pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
 
-/// The content when Git and libgit2 both treat it as plain text and the preview reader splits it into the same lines
-/// as Git's output: no NUL byte, valid non-empty UTF-8, carriage returns only before line feeds (C#: `ReadPlainText`).
-fn is_plain_text(bytes: &[u8], limit: u64) -> bool {
-    if bytes.len() as u64 > limit
-        || bytes.contains(&0)
-        || std::str::from_utf8(bytes).map(|t| t.is_empty()).unwrap_or(true)
-    {
-        return false;
-    }
-    let mut rest = bytes;
-    while let Some(carriage_return) = rest.iter().position(|b| *b == b'\r') {
-        if carriage_return + 1 == rest.len() || rest[carriage_return + 1] != b'\n' {
-            return false;
-        }
-        rest = &rest[carriage_return + 2..];
-    }
-    true
-}
-
-/// C#: `TryGetWorkingFile`. Returns the file's length and write time.
-fn working_file(request: &DiffRequest, limit: u64) -> Option<(PathBuf, u64, std::time::SystemTime)> {
-    let directory = full_path(&request.directory);
-    let path = full_path(directory.join(&request.path));
-    let relative = path.strip_prefix(&directory).ok()?.to_string_lossy().replace('\\', "/");
-    if relative != request.path {
-        return None;
-    }
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > limit || is_reparse_point(&path) {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x1000 != 0 {
-            return None; // FILE_ATTRIBUTE_OFFLINE
-        }
-    }
-    Some((path, metadata.len(), metadata.modified().ok()?))
-}
-
-/// C#: `HasSimpleAttributes(index, repo, checkout, file, systemFiles)`: the attribute files that can apply to the
-/// file contain only text and eol attributes (working files, or their index versions where a file is missing).
-fn has_simple_attributes(
-    index: &IndexFile,
-    repo: &Repository,
-    location: &RepositoryLocation,
-    file: &Path,
-    system_files: &[PathBuf],
-) -> bool {
-    attributes_allow(index, repo, location, file, system_files, false)
-}
-
-/// True when `text` has a rule that can apply to `name` and sets anything but `-text`: such a rule may convert the
-/// content on its way into the repository (`text`, `text=auto`, `eol=...`). Rules for a different extension are skipped.
-fn converts_content(text: &str, name: &str) -> bool {
-    for line in text.lines() {
-        let rule = line.trim();
-        if rule.is_empty() || rule.starts_with('#') {
-            continue;
-        }
-        let mut fields = rule.split([' ', '\t']).filter(|f| !f.is_empty());
-        let pattern = fields.next().unwrap_or("");
-        if pattern.len() > 2
-            && pattern.starts_with("*.")
-            && pattern[2..].bytes().all(|b| b.is_ascii_alphanumeric())
-            && !name.to_lowercase().ends_with(&pattern[1..].to_lowercase())
-        {
-            continue;
-        }
-        if fields.any(|value| value != "-text") {
-            return true;
-        }
-    }
-    false
-}
-
-fn attribute_text_allowed(text: &str, name: &str, strict: bool) -> bool {
-    has_simple_attribute_text(text, Some(name)) && !(strict && converts_content(text, name))
-}
-
-fn attribute_file_allowed(path: &Path, name: &str, strict: bool) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else { return true };
-    if !metadata.is_file() {
-        return true;
-    }
-    if metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
-        return false;
-    }
-    read_limited(path, SMALL_WORKING_FILE_LIMIT)
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .is_some_and(|text| attribute_text_allowed(&text, name, strict))
-}
-
-/// `has_simple_attributes`; with `strict`, also false when any attribute rule that can apply to the file may convert
-/// its content (`text`, `text=auto`, `eol=...`), as an untracked file's to-repository conversion needs.
-fn attributes_allow(
-    index: &IndexFile,
-    repo: &Repository,
-    location: &RepositoryLocation,
-    file: &Path,
-    system_files: &[PathBuf],
-    strict: bool,
-) -> bool {
-    let Some(name) = file.file_name().map(|n| n.to_string_lossy().to_string()) else { return false };
-    for attributes in shared_attribute_files(location, system_files) {
-        if !attribute_file_allowed(&attributes, &name, strict) {
-            return false;
-        }
-    }
-    let Some(root) = location.worktree_path.as_ref().map(full_path) else { return false };
-    let mut directory = file.parent().map(Path::to_path_buf);
-    while let Some(current) = directory {
-        if !current.is_dir() || is_reparse_point(&current) {
-            return false;
-        }
-        let path = current.join(".gitattributes");
-        let Some(folder) = relative_inside(&root, &current) else { return false };
-        let relative =
-            if folder.is_empty() { ".gitattributes".to_string() } else { format!("{folder}/.gitattributes") };
-        if !attribute_file_allowed(&path, &name, strict) {
-            return false;
-        }
-        if !path.is_file()
-            && let Some(entry) = index.find(&relative)
-        {
-            let Ok(oid) = Oid::from_bytes(&entry.id) else { return false };
-            let Some(blob) = blob_within(repo, oid, SMALL_WORKING_FILE_LIMIT) else { return false };
-            if blob.is_binary() {
-                return false;
-            }
-            match std::str::from_utf8(blob.content()) {
-                Ok(text) if attribute_text_allowed(text, &name, strict) => {}
-                _ => return false,
-            }
-        }
-        if same_path(&current, &root) {
-            return true;
-        }
-        directory = current.parent().map(Path::to_path_buf);
-    }
-    false
-}
-
-/// Configuration that changes what `git diff` prints and that the in-process patch does not reproduce.
-fn diff_config_is_plain(config: &git2::Config) -> bool {
-    !(config_has(config, "core.attributesfile")
-        || config.get_i32("diff.interhunkcontext").map(|v| v > 0).unwrap_or(false)
-        || config_has(config, "core.bigfilethreshold")
-        || config_has(config, "core.abbrev")
+/// Why the configuration changes what `git diff` prints in a way the in-process patch does not reproduce (None: it
+/// does not). Settings that change one file's diff (`core.bigFileThreshold`) are checked against the file instead.
+fn plain_config_problem(config: &git2::Config) -> Option<&'static str> {
+    if config_has(config, "attr.tree") {
         // Attributes also come from this tree-ish in Git; libgit2 ignores the setting, so a conversion rule there is lost.
-        || config_has(config, "attr.tree")
-        // Git prints a blank context line as an empty line (no leading space); libgit2 does not.
-        || config.get_bool("diff.suppressblankempty").unwrap_or(false))
+        Some("the configuration sets attr.tree")
+    } else {
+        None
+    }
+}
+
+/// `core.abbrev`: the shortest abbreviation Git prints (the object ids are still lengthened until they are unique).
+/// Ok(None): automatic. Err: a value Git would reject.
+fn abbrev_setting(config: &git2::Config) -> Route<Option<usize>> {
+    let Ok(entry) = config.get_entry("core.abbrev") else { return Ok(None) };
+    let value = if entry.has_value() { std::str::from_utf8(entry.value_bytes()).ok() } else { None };
+    match value {
+        Some(value) if value.eq_ignore_ascii_case("auto") => Ok(None),
+        Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Ok(Some(40)),
+        Some(value) => match config.get_i32("core.abbrev") {
+            Ok(length) if (4..=40).contains(&length) => Ok(Some(length as usize)),
+            _ => unsupported(format!("core.abbrev has a value ({value}) that the in-process read does not use")),
+        },
+        None => unsupported("core.abbrev has no value or a value that is not text"),
+    }
 }
 
 /// The blob `id` when its size (from the object database's header, before anything is decompressed) is at most
@@ -185,249 +132,31 @@ fn blob_within(repo: &Repository, id: Oid, limit: u64) -> Option<git2::Blob<'_>>
     repo.find_blob(id).ok()
 }
 
-/// The content of a working file, at most `limit` bytes: reads one byte more than that, so a file that grew since its
-/// metadata was read is never read whole.
-fn read_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= limit).then_some(bytes)
-}
-
-/// `directory` relative to `root` with `/` separators: lexically first, else through what both resolve to (a short
-/// 8.3 spelling or a link on one side). None when `directory` is not inside `root`.
-fn relative_inside(root: &Path, directory: &Path) -> Option<String> {
-    let text = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    if let Ok(relative) = full_path(directory).strip_prefix(full_path(root)) {
-        return Some(text(relative));
-    }
-    let (root, directory) = (std::fs::canonicalize(root).ok()?, std::fs::canonicalize(directory).ok()?);
-    directory.strip_prefix(root).ok().map(text)
-}
-
 fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
     let mut options = DiffOptions::new();
     options
         .pathspec(path)
         .disable_pathspec_match(true)
         .context_lines(3)
-        .interhunk_lines(0)
+        .interhunk_lines(config.get_i32("diff.interhunkcontext").ok().filter(|lines| *lines > 0).unwrap_or(0) as u32)
         .include_typechange(true)
         .indent_heuristic(config.get_bool("diff.indentheuristic").unwrap_or(true));
     options
 }
 
-/// Unstaged changes of one small text file (C#: `TryReadSmallWorkingPatch`).
-pub(crate) fn try_small_working_patch(
-    git: &Git,
-    location: &RepositoryLocation,
-    request: &DiffRequest,
-) -> Option<String> {
-    let system_files = git.standard_attribute_files()?;
-    let limit = git.read_options().native_patch_byte_limit;
-    let (file, length, write_time) = working_file(request, limit)?;
-    let worktree = location.worktree_path.as_ref()?;
-    let index_path = location.git_directory.join("index");
-    let index_write = std::fs::metadata(&index_path).ok()?.modified().ok()?;
-
-    let lease = git.engine().open(git, worktree, location)?;
-    let repo = lease.repository();
-    let config = repo.config().ok()?;
-    if !repo.workdir().is_some_and(|w| same_path(w, worktree))
-        || !same_path(repo.path(), &location.git_directory)
-        || !diff_config_is_plain(&config)
-        || format::needs_quoting(&request.path)
-    {
-        return None;
-    }
-    let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // With core.filemode, an executable working file makes Git print "old mode/new mode" lines.
-        if config.get_bool("core.filemode") != Ok(false)
-            && std::fs::metadata(&file).ok()?.permissions().mode() & 0o111 != 0
-        {
-            return None;
-        }
-    }
-
-    // The parsed index is current (checked by size and write time); a reused handle's Index object may not be.
-    let index = git.engine().indexes.read(&index_path)?;
-    if index.has_extension("link") || index.has_extension("sdir") {
-        return None;
-    }
-    let entry = index.find(&request.path)?;
-    if entry.mode != 0o100644 || entry.assume_valid || entry.skip_worktree || entry.intent_to_add {
-        return None;
-    }
-    let blob = blob_within(repo, Oid::from_bytes(&entry.id).ok()?, limit)?;
-    if blob.is_binary() {
-        return None;
-    }
-    if !has_simple_attributes(&index, repo, location, &file, &system_files) {
-        return None;
-    }
-    let working = read_limited(&file, limit)?;
-    if !is_plain_text(&working, limit) || !is_plain_text(blob.content(), limit) {
-        return None;
-    }
-    let old_content = blob.content().to_vec();
-
-    let mut libgit_index = repo.index().ok()?;
-    libgit_index.read(false).ok()?;
-    let mut options = diff_options(&request.path, &config);
-    let diff = repo.diff_index_to_workdir(Some(&libgit_index), Some(&mut options)).ok()?;
-    let mut patch = git2::Patch::from_diff(&diff, 0).ok()??;
-    let metadata = std::fs::metadata(&file).ok()?;
-    if metadata.len() != length
-        || metadata.modified().ok()? != write_time
-        || std::fs::metadata(&index_path).ok()?.modified().ok()? != index_write
-    {
-        return None;
-    }
-    let (_, added, deleted) = patch.line_stats().ok()?;
-    if added + deleted == 0 {
-        return None;
-    }
-    let delta = patch.delta();
-    if delta.status() != Delta::Modified
-        || delta.new_file().mode() != FileMode::Blob
-        || delta.old_file().mode() != FileMode::Blob
-        || delta.old_file().id() != Oid::from_bytes(&entry.id).ok()?
-        || delta.new_file().id().is_zero()
-    {
-        return None;
-    }
-    let (_, packs) = (abbreviation.0, abbreviation.1.clone());
-    let old_name =
-        format::abbreviate(&location.common_directory, &packs, &delta.old_file().id().to_string(), abbreviation.0)?;
-    let new_name =
-        format::abbreviate(&location.common_directory, &packs, &delta.new_file().id().to_string(), abbreviation.0)?;
-    let content = patch.to_buf().ok()?;
-    format::rebuild(
-        content.as_str().ok()?,
-        &format::header(&request.path, format::Kind::Modified, &old_name, &new_name),
-        &old_content,
-    )
-}
-
-/// A regular, plain-text blob at `path` in `tree`, or no entry (C#: `IsPlainCommitText`). Outer None: not plain.
-fn plain_commit_entry(
-    repo: &Repository,
-    tree: Option<&git2::Tree>,
-    path: &str,
-    limit: u64,
-) -> Option<Option<(Oid, Vec<u8>)>> {
-    let Some(tree) = tree else { return Some(None) };
-    let Ok(entry) = tree.get_path(Path::new(path)) else { return Some(None) };
-    if entry.filemode_raw() != 0o100644 {
-        return None;
-    }
-    let blob = blob_within(repo, entry.id(), limit)?;
-    if blob.is_binary() || !is_plain_text(blob.content(), limit) {
-        return None;
-    }
-    Some(Some((entry.id(), blob.content().to_vec())))
-}
-
-/// One file of a commit against its parent (C#: `TryReadSmallCommitPatch`). With no parent in the request the commit is
-/// compared with its only parent, or with the empty tree for a root commit (as `git diff-tree --root`).
-pub(crate) fn try_small_commit_patch(
-    git: &Git,
-    location: &RepositoryLocation,
-    request: &DiffRequest,
-) -> Option<String> {
-    let commit_id = request.commit.as_deref()?;
-    if commit_id.len() != 40 || request.parent.as_deref().is_some_and(|p| p.len() != 40) {
-        return None;
-    }
-    let system_files = git.standard_attribute_files()?;
-    let limit = git.read_options().native_patch_byte_limit;
-    let index_path = location.git_directory.join("index");
-    let index = git.engine().indexes.read(&index_path)?;
-
-    let lease = git.engine().open(git, &object_directory(location), location)?;
-    let repo = lease.repository();
-    let config = repo.config().ok()?;
-    if !can_read_commit_objects(repo, location)
-        || !diff_config_is_plain(&config)
-        || format::needs_quoting(&request.path)
-    {
-        return None;
-    }
-    let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
-    let after_commit = repo.find_commit(Oid::from_str(commit_id).ok()?).ok()?;
-    let after = after_commit.tree().ok()?;
-    let before = match request.parent.as_deref() {
-        Some(parent) => Some(repo.find_commit(Oid::from_str(parent).ok()?).ok()?.tree().ok()?),
-        None => match after_commit.parent_count() {
-            0 => None,
-            1 => Some(after_commit.parent(0).ok()?.tree().ok()?),
-            _ => return None,
-        },
-    };
-
-    let path = full_path(request.directory.join(&request.path));
-    let relative = path.strip_prefix(full_path(&request.directory)).ok()?.to_string_lossy().replace('\\', "/");
-    if relative != request.path || !has_simple_attributes(&index, repo, location, &path, &system_files) {
-        return None;
-    }
-    let old = plain_commit_entry(repo, before.as_ref(), &request.path, limit)?;
-    let new = plain_commit_entry(repo, Some(&after), &request.path, limit)?;
-    if old.is_none() && new.is_none() {
-        return None;
-    }
-
-    let mut options = diff_options(&request.path, &config);
-    let diff = repo.diff_tree_to_tree(before.as_ref(), Some(&after), Some(&mut options)).ok()?;
-    let mut patch = git2::Patch::from_diff(&diff, 0).ok()??;
-    let (_, added, deleted) = patch.line_stats().ok()?;
-    if added + deleted == 0 {
-        return None;
-    }
-    let kind = if old.is_none() {
-        format::Kind::Added
-    } else if new.is_none() {
-        format::Kind::Deleted
-    } else {
-        format::Kind::Modified
-    };
-    let zeros = "0".repeat(40);
-    let old_id = old.as_ref().map(|(id, _)| id.to_string()).unwrap_or_else(|| zeros.clone());
-    let new_id = new.as_ref().map(|(id, _)| id.to_string()).unwrap_or(zeros);
-    let (minimum, packs) = (abbreviation.0, abbreviation.1.clone());
-    let old_name = format::abbreviate(&location.common_directory, &packs, &old_id, minimum)?;
-    let new_name = format::abbreviate(&location.common_directory, &packs, &new_id, minimum)?;
-    let content = patch.to_buf().ok()?;
-    let old_content = old.map(|(_, content)| content).unwrap_or_default();
-    format::rebuild(content.as_str().ok()?, &format::header(&request.path, kind, &old_name, &new_name), &old_content)
-}
-
 // ---------------------------------------------------------------------------------------------------------------
-// Staged and untracked comparisons (no-Git migration, spec section 6 steps 2-4). Not wired into `Git::patch`: lane B
-// proves them against `git diff` first (`native_patch_parity_tests.rs`). Every guard that fails answers None, and a
-// text the guards cannot vouch for is never returned (an empty answer would be a wrong diff, not "not handled").
+// The file-pair routes (no-Git migration, spec section 6 steps 2-4). Every route gathers the two sides of one file
+// (blobs, or a working file converted as Git converts it on its way in), and `render_pair` prints them as Git does:
+// the header (`patchformat::pair_header`), libgit2's hunks for the content (`Patch::from_buffers`) with Git's function
+// context (`patchformat::rebuild`). Every guard that fails answers None, and a text the guards cannot vouch for is never
+// returned (an empty answer would be a wrong diff, not "not handled"): `Some("")` only where Git itself prints nothing.
 
 /// Git's own test (xdiff-interface.c `buffer_is_binary`): a NUL byte in the first 8000 bytes.
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
 fn git_treats_as_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
 
-/// The Git mode of a side that the header printing below reproduces (regular file, executable file, symbolic link).
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
-fn mode_bits(mode: FileMode) -> Option<u32> {
-    match mode {
-        FileMode::Blob => Some(0o100644),
-        FileMode::BlobExecutable => Some(0o100755),
-        FileMode::Link => Some(0o120000),
-        _ => None,
-    }
-}
-
 /// `request.path` joined to the checkout must come back as the same relative path (no `..`, no alias).
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
 fn request_file(request: &DiffRequest) -> Option<PathBuf> {
     let directory = full_path(&request.directory);
     let path = full_path(directory.join(&request.path));
@@ -436,14 +165,12 @@ fn request_file(request: &DiffRequest) -> Option<PathBuf> {
 }
 
 /// True when the index holds a conflict (a stage above 0) for `path`.
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
 fn has_unmerged_entry(index: &IndexFile, path: &str) -> bool {
     let start = index.entries.partition_point(|entry| entry.path.as_bytes() < path.as_bytes());
     index.entries[start..].iter().take_while(|entry| entry.path == path).any(|entry| entry.stage != 0)
 }
 
 /// The options of `diff_options`, plus the request's display options (`--unified=1000000`, `--ignore-all-space`).
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
 fn request_diff_options(request: &DiffRequest, config: &git2::Config) -> DiffOptions {
     let mut options = diff_options(&request.path, config);
     if request.full_context {
@@ -456,256 +183,1021 @@ fn request_diff_options(request: &DiffRequest, config: &git2::Config) -> DiffOpt
 }
 
 /// The abbreviations of the two objects of a pair (the absent side's is the zero id's, as in `try_small_commit_patch`).
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
 fn pair_abbreviations(
     location: &RepositoryLocation,
     abbreviation: &(usize, std::sync::Arc<Vec<PathBuf>>),
     old: Option<Oid>,
     new: Option<Oid>,
-) -> Option<(String, String)> {
+) -> Route<(String, String)> {
     let zeros = "0".repeat(40);
     let name = |id: Option<Oid>| {
         let id = id.map(|id| id.to_string()).unwrap_or_else(|| zeros.clone());
         format::abbreviate(&location.common_directory, &abbreviation.1, &id, abbreviation.0)
+            .or_stop("a pack index of the repository could not be read to shorten the object ids")
     };
-    Some((name(old)?, name(new)?))
+    Ok((name(old)?, name(new)?))
+}
+
+/// A pair with a side above the byte limit (only the first bytes of it are held): shown only as "Binary files differ",
+/// when Git's own test (or the diff attribute) says so; a large text file is not shown in-process.
+fn classify_large_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> Route<bool> {
+    if forced == Some(true) {
+        return Ok(true);
+    }
+    if git_treats_as_binary(old) || git_treats_as_binary(new) {
+        if forced == Some(false) {
+            return unsupported("the file's diff attribute makes Git show content with a NUL byte as text");
+        }
+        return Ok(true);
+    }
+    unsupported(format!("a text file larger than {} KiB is not shown in-process", limit / 1024))
 }
 
 /// What the two sides of a pair are, for the body of the header: text that the preview parser splits like Git's output,
 /// or binary by Git's test, or too odd to vouch for (None).
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
-fn classify_sides(old: &[u8], new: &[u8], limit: u64) -> Option<bool> {
+fn classify_sides(old: &[u8], new: &[u8], limit: u64, forced: Option<bool>) -> Route<bool> {
     if old.len() as u64 > limit || new.len() as u64 > limit {
-        return None;
+        return unsupported(format!("a side is larger than {} KiB", limit / 1024));
+    }
+    // `-diff`, the `binary` macro and a driver with `binary` set: Git prints "Binary files differ" whatever the content.
+    if forced == Some(true) {
+        return Ok(true);
     }
     if git_treats_as_binary(old) || git_treats_as_binary(new) {
-        return Some(true);
+        // `diff` set (or a driver with `binary = false`) makes Git print binary-looking content as text.
+        if forced == Some(false) {
+            return unsupported("the file's diff attribute makes Git show content with a NUL byte as text");
+        }
+        return Ok(true);
     }
     for side in [old, new] {
-        if !side.is_empty() && !is_plain_text(side, limit) {
-            return None;
+        if side.is_empty() {
+            continue;
+        }
+        // The preview reader splits lines at line feeds: a carriage return that is not before one is not reproduced.
+        let mut rest = side;
+        while let Some(carriage_return) = rest.iter().position(|b| *b == b'\r') {
+            if rest.get(carriage_return + 1) != Some(&b'\n') {
+                return unsupported("the text has a carriage return that is not before a line feed");
+            }
+            rest = &rest[carriage_return + 2..];
         }
     }
-    Some(false)
+    Ok(false)
 }
 
-/// `git diff --cached -- <path>`: the HEAD tree (an empty tree when HEAD is unborn) against the index, for one file,
-/// in-process through `diff_tree_to_index`. Added, deleted and modified regular files, executable files and mode-only
-/// changes, symbolic links, binary files, empty files, `full_context` and `ignore_whitespace`.
-/// None for: a rename pair (`old_path`), a type change, a submodule, a conflict, an intent-to-add entry, a path Git
-/// quotes, a file over the byte limit, a configuration or attribute the in-process diff does not reproduce, a split
-/// or sparse index.
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
-pub(crate) fn try_staged_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
-    if request.kind != DiffKind::Index || request.old_path.as_ref().is_some_and(|old| *old != request.path) {
-        return None;
+/// One side of a file pair: the Git mode, the object id and the content as Git would store it.
+struct Side {
+    mode: u32,
+    id: Oid,
+    /// The whole content, or only its first `PREFIX_BYTES` when `size` says the side is larger (`is_large`).
+    bytes: Vec<u8>,
+    size: u64,
+}
+
+/// What Git looks at to tell binary from text (`buffer_is_binary`).
+const PREFIX_BYTES: usize = 8000;
+
+/// The most a large packed blob is read whole when the object store cannot stream it (only loose objects stream).
+const LARGE_READ_CAP: u64 = 256 * 1024 * 1024;
+
+impl Side {
+    fn new(mode: u32, id: Oid, bytes: Vec<u8>) -> Side {
+        let size = bytes.len() as u64;
+        Side { mode, id, bytes, size }
     }
-    let worktree = location.worktree_path.as_ref()?;
-    if !same_path(&request.directory, worktree) {
-        return None;
+
+    /// A side above the byte limit: only its first bytes are held, enough to tell that it is binary.
+    fn is_large(&self) -> bool {
+        self.size > self.bytes.len() as u64
     }
-    let system_files = git.standard_attribute_files()?;
-    let limit = git.read_options().native_patch_byte_limit;
-    let file = request_file(request)?;
-    let index_path = location.git_directory.join("index");
-    let index_before = index_stamp(&index_path);
-    let index = git.engine().indexes.read(&index_path)?;
-    if index.has_extension("link") || index.has_extension("sdir") || has_unmerged_entry(&index, &request.path) {
-        return None;
+}
+
+/// A regular file, an executable file or a symbolic link. A submodule, a folder or anything else is not a side.
+fn is_file_mode(mode: u32) -> bool {
+    matches!(mode, 0o100644 | 0o100755 | 0o120000)
+}
+
+/// The content of the blob `id` for a side: all of it up to `limit` bytes, and above that its first bytes and its size
+/// (the side is then "large": shown only where it is binary). The reason when it is not a blob or cannot be read.
+fn blob_for(repo: &Repository, id: Oid, limit: u64, what: &str) -> Route<(Vec<u8>, u64)> {
+    let failed = |error: git2::Error| Stop::Failed(format!("the object of {what} could not be read ({error})"));
+    let odb = repo.odb().map_err(failed)?;
+    let (size, kind) = odb.read_header(id).map_err(failed)?;
+    if kind != git2::ObjectType::Blob {
+        return unsupported(format!("{what} is not a file"));
     }
-    if index.find(&request.path).is_some_and(|entry| entry.intent_to_add) {
-        return None;
+    let size = size as u64;
+    if size <= limit {
+        let blob = repo.find_blob(id).map_err(failed)?;
+        return Ok((blob.content().to_vec(), size));
     }
-    let lease = git.engine().open(git, worktree, location)?;
-    let repo = lease.repository();
-    let config = repo.config().ok()?;
-    if !repo.workdir().is_some_and(|w| same_path(w, worktree))
-        || !same_path(repo.path(), &location.git_directory)
-        || !diff_config_is_plain(&config)
-        || format::needs_quoting(&request.path)
-    {
-        return None;
-    }
-    let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
-    if !has_simple_attributes(&index, repo, location, &file, &system_files) {
-        return None;
-    }
-    let head = match repo.head() {
-        Ok(head) => Some(head.peel_to_commit().ok()?.tree().ok()?),
-        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
-        Err(_) => return None,
+    // Large: the first bytes, streamed where the store can (a loose object), else the object is read once.
+    let mut prefix = Vec::with_capacity(PREFIX_BYTES);
+    let streamed = match odb.reader(id) {
+        Ok((mut reader, _, _)) => {
+            use std::io::Read;
+            (&mut reader).take(PREFIX_BYTES as u64).read_to_end(&mut prefix).is_ok()
+        }
+        Err(_) => false,
     };
-    let mut current = repo.index().ok()?;
-    current.read(true).ok()?;
-    let mut options = request_diff_options(request, &config);
-    let diff = repo.diff_tree_to_index(head.as_ref(), Some(&current), Some(&mut options)).ok()?;
-    if diff.deltas().len() != 1 {
-        return None;
+    if !streamed {
+        if size > LARGE_READ_CAP {
+            return unsupported(format!("{what} is larger than {} MiB and in a pack", LARGE_READ_CAP / (1024 * 1024)));
+        }
+        let object = odb.read(id).map_err(failed)?;
+        prefix = object.data()[..PREFIX_BYTES.min(object.data().len())].to_vec();
     }
-    let delta = diff.get_delta(0)?;
-    // The sides must be named exactly as asked: under `core.ignorecase` libgit2 pairs `a.txt` with `A.txt`, Git does not.
-    let named = |file: git2::DiffFile<'_>| file.path().and_then(|p| p.to_str()) == Some(request.path.as_str());
-    let (old_named, new_named) = (named(delta.old_file()), named(delta.new_file()));
-    if match delta.status() {
-        Delta::Added => !new_named,
-        Delta::Deleted => !old_named,
-        _ => !(old_named && new_named),
-    } {
-        return None;
-    }
-    let (old_mode, new_mode) = match delta.status() {
-        Delta::Added => (None, mode_bits(delta.new_file().mode())),
-        Delta::Deleted => (mode_bits(delta.old_file().mode()), None),
-        Delta::Modified => (mode_bits(delta.old_file().mode()), mode_bits(delta.new_file().mode())),
-        _ => return None,
-    };
-    // A link and a file are different kinds (Git prints a deletion and an addition): not this function's case.
-    if let (Some(old), Some(new)) = (old_mode, new_mode)
-        && (old == 0o120000) != (new == 0o120000)
-    {
-        return None;
-    }
-    let (old_id, new_id) = (old_mode.map(|_| delta.old_file().id()), new_mode.map(|_| delta.new_file().id()));
-    if old_mode.is_none() && new_mode.is_none() || [old_id, new_id].iter().flatten().any(|id| id.is_zero()) {
-        return None;
-    }
-    let read = |id: Option<Oid>| -> Option<Vec<u8>> {
-        match id {
-            None => Some(Vec::new()),
-            Some(id) => Some(blob_within(repo, id, limit)?.content().to_vec()),
+    Ok((prefix, size))
+}
+
+/// libgit2's "no such path" answer of a tree lookup: the path is not in the tree. Any other error (a tree object that
+/// is missing or damaged) is not "absent".
+fn is_absent_path(error: &git2::Error) -> bool {
+    error.code() == git2::ErrorCode::NotFound && error.class() == git2::ErrorClass::Tree
+}
+
+/// A submodule's pointer as Git compares it: the text `Subproject commit <id>` with the mode 160000.
+fn gitlink_side(id: Oid) -> Side {
+    Side::new(0o160000, id, format!("Subproject commit {id}\n").into_bytes())
+}
+
+/// What kind of thing a mode is, for "the same kind on both sides" (a file, a link, a submodule).
+fn kind_of_mode(mode: u32) -> u32 {
+    mode & 0o170000
+}
+
+/// The tree entry at `path` as a side. Ok(None): no entry.
+/// `gitlinks`: a submodule's pointer is a side too (its text is `Subproject commit <id>`).
+fn tree_side(
+    repo: &Repository,
+    tree: Option<&git2::Tree>,
+    path: &str,
+    limit: u64,
+    gitlinks: bool,
+) -> Route<Option<Side>> {
+    let Some(tree) = tree else { return Ok(None) };
+    let entry = match tree.get_path(Path::new(path)) {
+        Ok(entry) => entry,
+        Err(error) if is_absent_path(&error) => return Ok(None),
+        Err(error) => {
+            return Err(Stop::Failed(format!("the tree entry of {path} could not be read ({error})")));
         }
     };
-    let (old_bytes, new_bytes) = (read(old_id)?, read(new_id)?);
-    let binary = classify_sides(&old_bytes, &new_bytes, limit)?;
-    let same_object = old_id.is_some() && old_id == new_id;
-    let (old_name, new_name) = pair_abbreviations(location, &abbreviation, old_id, new_id)?;
-    let both_empty = old_bytes.is_empty() && new_bytes.is_empty();
+    let mode = entry.filemode_raw() as u32;
+    if entry.kind() == Some(git2::ObjectType::Commit) {
+        if !gitlinks {
+            return unsupported(format!("{path} is a submodule"));
+        }
+        return Ok(Some(gitlink_side(entry.id())));
+    }
+    if !is_file_mode(mode) || entry.kind() != Some(git2::ObjectType::Blob) {
+        return unsupported(format!("{path} is a folder or has a mode other than a file or a link"));
+    }
+    let (bytes, size) = blob_for(repo, entry.id(), limit, path)?;
+    Ok(Some(Side { mode, id: entry.id(), bytes, size }))
+}
+
+/// The index entry as a side (the stage-0 entry only). Ok(None): no entry.
+fn index_side(repo: &Repository, index: &IndexFile, path: &str, limit: u64, gitlinks: bool) -> Route<Option<Side>> {
+    if has_unmerged_entry(index, path) {
+        return unsupported("the file has a merge conflict that is not resolved");
+    }
+    let Some(entry) = index.find(path) else { return Ok(None) };
+    if entry.intent_to_add {
+        return unsupported("the file is marked intent-to-add");
+    }
+    if entry.mode & 0o170000 == 0o160000 {
+        if !gitlinks {
+            return unsupported(format!("{path} is a submodule"));
+        }
+        let id =
+            Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+        return Ok(Some(gitlink_side(id)));
+    }
+    if !is_file_mode(entry.mode) {
+        return unsupported(format!("{path} has a mode other than a file or a link"));
+    }
+    let id = Oid::from_bytes(&entry.id).map_err(|error| Stop::Failed(format!("the index holds a bad id ({error})")))?;
+    let (bytes, size) = blob_for(repo, id, limit, path)?;
+    Ok(Some(Side { mode: entry.mode, id, bytes, size }))
+}
+
+/// The two sides printed as `git diff` prints them (the request's `full_context` and `ignore_whitespace` honoured).
+/// `Some("")` when Git prints nothing: the sides are the same object and mode, or they differ only in white space
+/// that `ignore_whitespace` skips. Unsupported for a pair this does not reproduce. `rename`: the old path and
+/// similarity percentage of a pair Git detected as a rename.
+fn render_pair(
+    location: &RepositoryLocation,
+    prepared: &Prepared<'_>,
+    request: &DiffRequest,
+    path: &str,
+    rename: Option<(&str, u64)>,
+    old: Option<&Side>,
+    new: Option<&Side>,
+) -> Route<Vec<u8>> {
+    let limit = prepared.limit;
+    if old.is_none() && new.is_none() {
+        return unsupported("neither side of the file exists");
+    }
+    // A link, a file and a submodule are different kinds (Git prints a deletion and an addition): not this
+    // function's case.
+    if let (Some(old), Some(new)) = (old, new)
+        && kind_of_mode(old.mode) != kind_of_mode(new.mode)
+    {
+        return unsupported("the path changed between a file, a link and a submodule");
+    }
+    if old.is_some_and(|side| side.mode == 0o160000) || new.is_some_and(|side| side.mode == 0o160000) {
+        submodule_display_problem(location, prepared)?;
+    }
+    if rename.is_none()
+        && let (Some(old), Some(new)) = (old, new)
+        && old.id == new.id
+        && old.mode == new.mode
+    {
+        return Ok(Vec::new());
+    }
+    let empty: &[u8] = &[];
+    let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
+    let new_bytes = new.map_or(empty, |side| side.bytes.as_slice());
+    if let Some(threshold) = prepared.big_file_threshold
+        && (old.is_some_and(|side| side.size > threshold) || new.is_some_and(|side| side.size > threshold))
+    {
+        return unsupported("a side is larger than core.bigFileThreshold, which Git prints as binary");
+    }
+    let mut setting = prepared.diff_setting(path)?;
+    if let Some((from, _)) = rename {
+        // Git decides per side by its own path: two names with different settings are not reproduced.
+        if prepared.diff_setting(from)? != setting {
+            return unsupported("the old and the new name have different diff attributes");
+        }
+    }
+    if setting.function_driver.is_some() && prepared.export {
+        return unsupported(format!(
+            "the diff driver {:?} chooses the text after @@ in the hunk headers, and an export must be Git's own text",
+            setting.function_driver.take().unwrap_or_default()
+        ));
+    }
+    let large = old.is_some_and(Side::is_large) || new.is_some_and(Side::is_large);
+    let binary = if large {
+        classify_large_sides(old_bytes, new_bytes, limit, setting.binary)?
+    } else {
+        classify_sides(old_bytes, new_bytes, limit, setting.binary)?
+    };
+    let same_object = matches!((old, new), (Some(old), Some(new)) if old.id == new.id);
+    let (old_name, new_name) =
+        pair_abbreviations(location, &prepared.abbreviation, old.map(|s| s.id), new.map(|s| s.id))?;
     let pair = |body| format::PairHeader {
-        path: &request.path,
-        old_mode,
-        new_mode,
+        path,
+        rename,
+        old_mode: old.map(|side| side.mode),
+        new_mode: new.map(|side| side.mode),
         old_abbreviation: &old_name,
         new_abbreviation: &new_name,
         same_object,
         body,
     };
-    let text = if same_object || both_empty {
-        format::pair_header(&pair(format::Body::Nothing))
-    } else if binary {
-        format::pair_header(&pair(format::Body::Binary))
-    } else {
-        let mut patch = git2::Patch::from_diff(&diff, 0).ok()??;
-        // Different objects without a hunk can only be a whitespace-only change under `ignore_whitespace`. Git prints
-        // nothing for it (or a header with its mode lines, depending on the mode): not reproduced, so ask Git.
-        if patch.num_hunks() == 0 {
-            return None;
-        }
-        let content = patch.to_buf().ok()?;
-        format::rebuild(content.as_str().ok()?, &format::pair_header(&pair(format::Body::Hunks)), &old_bytes)?
-    };
-    if index_stamp(&index_path) != index_before {
-        return None;
+    if same_object || (old_bytes.is_empty() && new_bytes.is_empty()) {
+        return Ok(format::pair_header(&pair(format::Body::Nothing)).into_bytes());
     }
-    Some(text)
+    if binary {
+        return Ok(format::pair_header(&pair(format::Body::Binary)).into_bytes());
+    }
+    let mut options = request_diff_options(request, &prepared.config);
+    let hunk_path = Some(Path::new(path));
+    let mut patch = git2::Patch::from_buffers(old_bytes, hunk_path, new_bytes, hunk_path, Some(&mut options))
+        .map_err(|error| Stop::Unsupported(format!("libgit2 could not compare the two sides ({error})")))?;
+    if patch.num_hunks() == 0 {
+        // Different objects without a hunk: a change in white space that `ignore_whitespace` skips. Git prints nothing
+        // for it when the modes are the same; with a mode change it prints that, which is not reproduced.
+        return match (old, new) {
+            (Some(old), Some(new)) if request.ignore_whitespace && old.mode == new.mode && rename.is_none() => {
+                Ok(Vec::new())
+            }
+            _ => unsupported(
+                "the two sides differ only in white space that the comparison ignores, together with a mode change or a rename",
+            ),
+        };
+    }
+    let content =
+        patch.to_buf().map_err(|error| Stop::Unsupported(format!("libgit2 could not print the patch ({error})")))?;
+    format::rebuild(&content, &format::pair_header(&pair(format::Body::Hunks)), old_bytes)
+        .or_stop("libgit2's hunks have a shape the patch text cannot be rebuilt from")
 }
 
-/// `git diff --no-index -- /dev/null <path>`: a file that is in neither the index nor the repository's history, as a
-/// new file, in-process (`Patch::from_buffers` with an absent old side). Regular files only (no links), plain text,
-/// an empty file or binary by Git's test; None for a file over the byte limit, a quoted path, a tracked path, or a
-/// configuration or attribute the in-process diff does not reproduce. The mode is Git's `canon_mode` of the file
-/// (executable where the file system has the bit; Windows files are 100644).
-#[allow(dead_code)] // not yet called: wired into `Git::patch` in a later wave
-pub(crate) fn try_untracked_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Option<String> {
-    // `full_context` changes nothing for an all-added file; `-w` is not reproduced (Git decides what a whitespace-only
-    // line is), so that request goes to Git.
-    if request.kind != DiffKind::Untracked
-        || request.ignore_whitespace
-        || request.old_path.as_ref().is_some_and(|old| *old != request.path)
+/// Settings that change how Git prints a submodule's change (`diff.submodule`, `diff.ignoreSubmodules`, a
+/// `submodule.<name>.ignore` or an `ignore` in `.gitmodules`): the in-process pointer lines are Git's default only.
+fn submodule_display_problem(location: &RepositoryLocation, prepared: &Prepared<'_>) -> Route<()> {
+    let config = &prepared.config;
+    let mut ignored = config_has(config, "diff.submodule") || config_has(config, "diff.ignoresubmodules");
+    if let Ok(mut entries) = config.entries(Some(r"^submodule\..*\.ignore$")) {
+        ignored |= entries.next().is_some();
+    }
+    if let Some(worktree) = &location.worktree_path
+        && let Ok(text) = std::fs::read_to_string(worktree.join(".gitmodules"))
     {
-        return None;
+        ignored |= text.to_ascii_lowercase().contains("ignore");
     }
-    let worktree = location.worktree_path.as_ref()?;
+    if ignored {
+        return unsupported(
+            "a setting changes how Git prints a submodule's change (diff.submodule, diff.ignoreSubmodules or an ignore setting)",
+        );
+    }
+    Ok(())
+}
+
+/// A request that names another old path: Git's rename detection (`-M`) pairs the deleted old path with the created new
+/// one when they are alike enough (50 %, `native_similarity`), and otherwise prints the two as a deletion and an
+/// addition, in path order. `old`/`new` are the sides at the old and new path; `others_absent`: the other side holds
+/// nothing at the other path (a copy or an overwrite is not a rename).
+fn render_rename(
+    location: &RepositoryLocation,
+    prepared: &Prepared<'_>,
+    request: &DiffRequest,
+    old_path: &str,
+    sides: (&Side, &Side),
+    others_absent: bool,
+) -> Route<Vec<u8>> {
+    let (old, new) = sides;
+    if !others_absent {
+        return unsupported(
+            "the old name is still there, or the new name was there before: a copy or an overwrite, not a rename",
+        );
+    }
+    if format::needs_quoting(old_path) {
+        return unsupported("the old name has a character that Git writes in quotes");
+    }
+    if request_file_path(old_path).is_none() {
+        return unsupported("the old name is not a path inside the checkout");
+    }
+    let regular = |side: &Side| matches!(side.mode, 0o100644 | 0o100755);
+    if old.mode == 0o160000 || new.mode == 0o160000 {
+        return unsupported("a submodule is not paired as a rename");
+    }
+    if old.id != new.id && (old.is_large() || new.is_large()) {
+        return unsupported("a renamed file above the byte limit is compared by content, which is not done in-process");
+    }
+    let score = if old.id == new.id {
+        similarity::MAX_SCORE
+    } else if regular(old) && regular(new) && !old.bytes.is_empty() && !new.bytes.is_empty() {
+        classify_sides(&old.bytes, &new.bytes, prepared.limit, None)?;
+        similarity::score(&old.bytes, &new.bytes)
+    } else {
+        0
+    };
+    // Empty files and links are only ever renamed by identity (Git pairs two empty files: `diff.renames` keeps
+    // `--rename-empty` on).
+    if score >= similarity::MINIMUM_SCORE {
+        let percent = similarity::percent(score);
+        return render_pair(
+            location,
+            prepared,
+            request,
+            &request.path,
+            Some((old_path, percent)),
+            Some(old),
+            Some(new),
+        );
+    }
+    let deleted = render_pair(location, prepared, request, old_path, None, Some(old), None)?;
+    let created = render_pair(location, prepared, request, &request.path, None, None, Some(new))?;
+    let (first, second) =
+        if old_path.as_bytes() < request.path.as_bytes() { (deleted, created) } else { (created, deleted) };
+    Ok([first, second].concat())
+}
+
+/// `path` is a plain relative path inside the checkout (no `..`, no alias), as a request's path must be.
+fn request_file_path(path: &str) -> Option<()> {
+    let plain = !path.is_empty()
+        && !path.contains('\\')
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+    plain.then_some(())
+}
+
+/// What every file-pair route needs: the parsed index, the leased handle, the configuration and the guards that are the
+/// same for all of them.
+struct Prepared<'a> {
+    lease: Lease<'a>,
+    config: git2::Config,
+    abbreviation: (usize, std::sync::Arc<Vec<PathBuf>>),
+    index: std::sync::Arc<IndexFile>,
+    limit: u64,
+    file: PathBuf,
+    index_path: PathBuf,
+    index_before: Option<(u64, std::time::SystemTime)>,
+    export: bool,
+    /// `core.bigFileThreshold`: Git prints a side larger than this as binary.
+    big_file_threshold: Option<u64>,
+    /// The attribute files the selected Git reads that libgit2 may not (`attributes::diff_setting`).
+    foreign_attribute_files: Vec<PathBuf>,
+    /// The comparison reads a side from the working folder: the conversion attributes matter too.
+    working: bool,
+}
+
+impl Prepared<'_> {
+    fn repo(&self) -> &Repository {
+        self.lease.repository()
+    }
+
+    /// What the attributes say about the diff of `path`.
+    fn diff_setting(&self, path: &str) -> Route<attributes::DiffSetting> {
+        Ok(attributes::diff_setting(self.repo(), &self.config, &self.foreign_attribute_files, path, self.working)?)
+    }
+
+    /// The index changed since `prepare` read it: the answer would mix two states.
+    fn index_unchanged(&self) -> Route<()> {
+        if index_stamp(&self.index_path) == self.index_before {
+            Ok(())
+        } else {
+            busy("the index changed while the file was read")
+        }
+    }
+
+    /// `bytes` as Git stores them (`native_convert`).
+    fn convert(&self, path: &str, bytes: Vec<u8>) -> Route<Vec<u8>> {
+        let action = convert::action_for(self.repo(), &self.config, path).or_stop(
+            "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
+        )?;
+        if action == convert::Action::Verbatim {
+            return Ok(bytes);
+        }
+        // `core.safecrlf=true` makes `git add` die where a round trip would change the file, but `git diff` only warns
+        // (on stderr) and prints the patch: the value does not matter here unless Git would reject it.
+        if !convert::safecrlf_is_valid(&self.config) {
+            return unsupported("core.safecrlf has a value Git would reject");
+        }
+        let index_has_cr = if action == convert::Action::Auto && bytes.contains(&b'\r') {
+            convert::index_blob_has_cr(&self.index, self.repo(), path, self.limit)
+                .or_stop("the index's copy of the file could not be read to see whether it has carriage returns")?
+        } else {
+            false
+        };
+        let converted = match convert::to_git(action, &bytes, index_has_cr) {
+            std::borrow::Cow::Owned(converted) => Some(converted),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        Ok(converted.unwrap_or(bytes))
+    }
+}
+
+impl Prepared<'_> {
+    /// The side a working file makes (None: the file is gone). `mode_of` gives the Git mode for the executable bit.
+    /// A file above the byte limit is a side only when Git stores it unchanged and it is binary: the stream is hashed,
+    /// never held (the conversions that rewrite content are not run on a file this large).
+    fn working_side(&self, path: &str, working: Working, mode_of: impl Fn(bool) -> u32) -> Route<Option<Side>> {
+        match working {
+            Working::Missing => Ok(None),
+            Working::File { bytes, executable } => {
+                let bytes = self.convert(path, bytes)?;
+                Ok(Some(Side::new(mode_of(executable), hash_blob(&bytes)?, bytes)))
+            }
+            Working::Large { prefix, size, modified, executable } => {
+                let action = convert::action_for(self.repo(), &self.config, path).or_stop(
+                    "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
+                )?;
+                // Git leaves the bytes alone for `-text`, and for `text=auto` (and `core.autocrlf`) on content with a NUL.
+                let verbatim = action == convert::Action::Verbatim
+                    || (action == convert::Action::Auto && git_treats_as_binary(&prefix));
+                if !verbatim {
+                    return unsupported(format!(
+                        "the working file is larger than {} KiB and Git would convert it on the way in",
+                        self.limit / 1024
+                    ));
+                }
+                let id = Oid::hash_file(git2::ObjectType::Blob, &self.file)
+                    .map_err(|error| Stop::Failed(format!("the working file could not be hashed ({error})")))?;
+                let after = std::fs::metadata(&self.file).map_err(|error| io_stop(&self.file, &error))?;
+                if after.len() != size || after.modified().ok() != modified {
+                    return busy(format!("{} changed while it was read", self.file.display()));
+                }
+                Ok(Some(Side { mode: mode_of(executable), id, bytes: prefix, size }))
+            }
+        }
+    }
+}
+
+/// Why the objects of a repository handle cannot be read as Git reads them: grafts, replacement refs, or a handle on another folder than the one the request is about. None: they can.
+fn objects_problem(repo: &Repository, location: &RepositoryLocation) -> Option<String> {
+    let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
+    let at_common = same_path(repo.path(), &location.common_directory)
+        && !same_path(&location.common_directory, &location.git_directory);
+    if !(at_git_directory || at_common) {
+        return Some("the repository was opened at another folder than the one the request is about".into());
+    }
+    if location.common_directory.join("info").join("grafts").exists() {
+        return Some("the repository has a grafts file".into());
+    }
+    match repo.references_glob("refs/replace/*") {
+        Ok(mut references) => references.next().is_some().then(|| "the repository has replacement refs".to_string()),
+        Err(error) => Some(format!("the replacement refs could not be listed ({error})")),
+    }
+}
+
+/// The request's checkout, and its handle, configuration, index and abbreviation inputs, when every guard that all the
+/// file-pair routes share holds.
+fn prepare<'a>(
+    git: &'a Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+    objects_only: bool,
+) -> Route<Prepared<'a>> {
+    let worktree = location.worktree_path.as_ref().or_stop("the repository has no working folder")?;
     if !same_path(&request.directory, worktree) {
-        return None;
+        return unsupported("the file is in another checkout than the one that was opened");
     }
-    let system_files = git.standard_attribute_files()?;
-    let limit = git.read_options().native_patch_byte_limit;
-    let (file, length, write_time) = working_file(request, limit)?;
+    let system_files = git.standard_attribute_files_reason()?;
+    let limit = purpose.limit;
+    if format::needs_quoting(&request.path) {
+        return unsupported("the file's name has a character that Git writes in quotes");
+    }
+    let file = request_file(request).or_stop("the file's name is not a path inside the checkout")?;
     let index_path = location.git_directory.join("index");
+    let index_before = index_stamp(&index_path);
     // A repository that never staged anything has no index file: that is an empty index, not an unknown one.
     let index = match std::fs::metadata(&index_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::sync::Arc::new(IndexFile { version: 2, entries: Vec::new(), extensions: Vec::new() })
         }
-        _ => git.engine().indexes.read(&index_path)?,
+        Err(error) => return Err(io_stop(&index_path, &error)),
+        Ok(_) => match git.engine().indexes.read(&index_path) {
+            Some(index) => index,
+            // A changed stamp: another program was writing it. Otherwise it is in a form that is not read.
+            None if index_stamp(&index_path) != index_before => {
+                return busy("the index changed while it was read");
+            }
+            None => return unsupported("the index is in a form Simple Git Desktop does not read"),
+        },
     };
-    if index.has_extension("link")
-        || index.has_extension("sdir")
-        || index.find(&request.path).is_some()
-        || has_unmerged_entry(&index, &request.path)
-    {
-        return None;
+    if index.has_extension("link") || index.has_extension("sdir") {
+        return unsupported("the repository uses a split or sparse index");
     }
-    let lease = git.engine().open(git, worktree, location)?;
+    // A commit comparison reads objects only: it opens where commit reads do (a linked worktree's handle lacks the
+    // repository configuration). The others read the checkout.
+    let lease = git
+        .engine()
+        .open(git, &if objects_only { object_directory(location) } else { worktree.clone() }, location)
+        .or_stop("the repository could not be opened for reading")?;
     let repo = lease.repository();
-    let config = repo.config().ok()?;
-    if !repo.workdir().is_some_and(|w| same_path(w, worktree))
-        || !same_path(repo.path(), &location.git_directory)
-        || !diff_config_is_plain(&config)
-        || format::needs_quoting(&request.path)
+    let config = repo
+        .config()
+        .map_err(|error| Stop::Failed(format!("the repository's configuration could not be read ({error})")))?;
+    if objects_only {
+        if let Some(problem) = objects_problem(repo, location) {
+            return unsupported(problem);
+        }
+    } else if !(repo.workdir().is_some_and(|w| same_path(w, worktree))
+        && same_path(repo.path(), &location.git_directory))
     {
-        return None;
+        return unsupported("the repository was opened at another folder than the one the request is about");
     }
-    let abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
-    if !attributes_allow(&index, repo, location, &file, &system_files, true) {
-        return None;
+    if let Some(problem) = plain_config_problem(&config) {
+        return unsupported(problem);
     }
-    let bytes = read_limited(&file, limit)?;
-    // Git converts a file on its way into the repository even for `--no-index`: CRLF becomes LF under
-    // `core.autocrlf=true|input` and under `text`/`eol` attributes (declined above). Only content without a carriage
-    // return is the same on both sides.
-    if bytes.contains(&b'\r') && config.get_string("core.autocrlf").is_ok_and(|v| !v.eq_ignore_ascii_case("false")) {
-        return None;
+    let mut abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
+    if let Some(length) = abbrev_setting(&config)? {
+        abbreviation.0 = length;
     }
-    let metadata = std::fs::metadata(&file).ok()?;
-    if bytes.len() as u64 != length || metadata.len() != length || metadata.modified().ok()? != write_time {
-        return None;
+    let big_file_threshold = match config.get_entry("core.bigfilethreshold") {
+        Err(_) => None,
+        Ok(_) => match config.get_i64("core.bigfilethreshold") {
+            Ok(threshold) if threshold >= 0 => Some(threshold as u64),
+            _ => return unsupported("core.bigFileThreshold is not a number"),
+        },
+    };
+    let working = matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict);
+    Ok(Prepared {
+        lease,
+        config,
+        abbreviation,
+        index,
+        limit,
+        file,
+        index_path,
+        index_before,
+        export: purpose.export,
+        big_file_threshold,
+        foreign_attribute_files: system_files,
+        working,
+    })
+}
+
+/// The working file of a request: missing (a deletion), a regular file within the limit with its executable bit, or a
+/// regular file above it (its first bytes, its size and modification time: `Prepared::working_side` hashes it).
+enum Working {
+    Missing,
+    File { bytes: Vec<u8>, executable: bool },
+    Large { prefix: Vec<u8>, size: u64, modified: Option<std::time::SystemTime>, executable: bool },
+}
+
+fn read_working(file: &Path, limit: u64) -> Route<Working> {
+    let metadata = match std::fs::symlink_metadata(file) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Working::Missing),
+        Err(error) => return Err(io_stop(file, &error)),
+    };
+    if !metadata.is_file() || is_reparse_point(file) {
+        return unsupported("the working file is a link or a folder");
     }
-    let binary = classify_sides(&[], &bytes, limit)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x1000 != 0 {
+            // FILE_ATTRIBUTE_OFFLINE
+            return unsupported("the working file is offline (a cloud file that is not downloaded)");
+        }
+    }
     #[cfg(not(windows))]
-    let mode = {
+    let executable = {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 }
+        owner_executable(metadata.permissions().mode())
     };
     #[cfg(windows)]
-    let mode = 0o100644;
-    let id = Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()?;
-    let (old_name, new_name) = pair_abbreviations(location, &abbreviation, None, Some(id))?;
-    let pair = |body| format::PairHeader {
-        path: &request.path,
-        old_mode: None,
-        new_mode: Some(mode),
-        old_abbreviation: &old_name,
-        new_abbreviation: &new_name,
-        same_object: false,
-        body,
+    let executable = false;
+    let large = metadata.len() > limit;
+    let want = if large { PREFIX_BYTES as u64 } else { limit.saturating_add(1) };
+    let bytes = {
+        use std::io::Read;
+        let opened = std::fs::File::open(file).map_err(|error| io_stop(file, &error))?;
+        let mut bytes = Vec::new();
+        opened.take(want).read_to_end(&mut bytes).map_err(|error| io_stop(file, &error))?;
+        bytes
     };
-    if bytes.is_empty() {
-        return Some(format::pair_header(&pair(format::Body::Nothing)));
+    let after = std::fs::metadata(file).map_err(|error| io_stop(file, &error))?;
+    let read_all = !large && bytes.len() as u64 == metadata.len();
+    if !(large || read_all)
+        || (large && (bytes.len() as u64) < want.min(metadata.len()))
+        || after.len() != metadata.len()
+        || after.modified().ok() != metadata.modified().ok()
+    {
+        return busy(format!("{} changed while it was read", file.display()));
     }
-    if binary {
-        return Some(format::pair_header(&pair(format::Body::Binary)));
+    if large {
+        return Ok(Working::Large {
+            prefix: bytes,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            executable,
+        });
     }
-    let mut options = request_diff_options(request, &config);
-    let mut patch =
-        git2::Patch::from_buffers(&[], None, &bytes, Some(Path::new(&request.path)), Some(&mut options)).ok()?;
-    let content = patch.to_buf().ok()?;
-    format::rebuild(content.as_str().ok()?, &format::pair_header(&pair(format::Body::Hunks)), &[])
+    Ok(Working::File { bytes, executable })
+}
+
+/// Git's `canon_mode` and `ce_mode_from_stat` look at the owner's execute bit only (`S_IXUSR`): a file that only its
+/// group or others can execute is 100644.
+#[cfg(any(unix, test))]
+fn owner_executable(mode: u32) -> bool {
+    mode & 0o100 != 0
+}
+
+/// The mode Git gives a working file that has an index entry (`ce_mode_from_stat`): the file system's with
+/// `core.filemode`, else the entry's own. On Windows Git has no execute bit to read, so a regular file is 100644
+/// whatever `core.filemode` says.
+fn working_mode(config: &git2::Config, entry_mode: Option<u32>, executable: bool) -> u32 {
+    let trust = config.get_bool("core.filemode").unwrap_or(!cfg!(windows));
+    if trust {
+        return if executable { 0o100755 } else { 0o100644 };
+    }
+    entry_mode.filter(|mode| matches!(mode, 0o100644 | 0o100755)).unwrap_or(0o100644)
+}
+
+fn hash_blob(bytes: &[u8]) -> Route<Oid> {
+    Oid::hash_object(git2::ObjectType::Blob, bytes)
+        .map_err(|error| Stop::Failed(format!("the content could not be hashed ({error})")))
+}
+
+/// A pair with a rename or copy detection of its own is not made here (`request.old_path` names another file).
+fn is_rename_pair(request: &DiffRequest) -> bool {
+    request.old_path.as_ref().is_some_and(|old| *old != request.path)
+}
+
+const RENAMED_WORKING_FILE: &str =
+    "the file was renamed, and only staged changes and commits pair a renamed file's changes";
+
+/// Unstaged changes of one small file: the index entry against the working file, converted as Git converts it
+/// (C#: `TryReadSmallWorkingPatch`; also deleted files, empty and binary files, executable files and mode changes).
+pub(crate) fn try_small_working_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+) -> Route<Vec<u8>> {
+    if request.kind != DiffKind::Worktree {
+        return unsupported("this is not a request for the unstaged changes of a file");
+    }
+    if is_rename_pair(request) {
+        return unsupported(RENAMED_WORKING_FILE);
+    }
+    let prepared = prepare(git, location, request, purpose, false)?;
+    let repo = prepared.repo();
+    let entry = prepared.index.find(&request.path).or_stop("the file is not in the index")?;
+    if entry.assume_valid || entry.skip_worktree {
+        return unsupported("the file is marked assume-unchanged or skip-worktree");
+    }
+    if entry.intent_to_add {
+        return unsupported("the file is marked intent-to-add");
+    }
+    if !entry.is_regular_file() {
+        return unsupported("the path is a submodule or a link");
+    }
+    let entry_mode = entry.mode;
+    let old = index_side(repo, &prepared.index, &request.path, prepared.limit, false)?
+        .or_stop("the file is not in the index")?;
+    let working = read_working(&prepared.file, prepared.limit)?;
+    let new = prepared.working_side(&request.path, working, |executable| {
+        working_mode(&prepared.config, Some(entry_mode), executable)
+    })?;
+    prepared.index_unchanged()?;
+    render_pair(location, &prepared, request, &request.path, None, Some(&old), new.as_ref())
+}
+
+/// One file of a commit against its parent (C#: `TryReadSmallCommitPatch`). With no parent in the request the commit is
+/// compared with its only parent, or with the empty tree for a root commit (as `git diff-tree --root`). A merge commit
+/// needs the parent in the request.
+pub(crate) fn try_small_commit_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+) -> Route<Vec<u8>> {
+    let commit_id = request.commit.as_deref().unwrap_or("");
+    if request.kind != DiffKind::Commit || commit_id.len() != 40 {
+        return unsupported("the commit is not named by its full id");
+    }
+    if request.parent.as_deref().is_some_and(|p| p.len() != 40) {
+        return unsupported("the parent commit is not named by its full id");
+    }
+    let prepared = prepare(git, location, request, purpose, true)?;
+    let repo = prepared.repo();
+    let read_commit = |id: Oid| {
+        repo.find_commit(id).map_err(|error| Stop::Failed(format!("the commit {id} could not be read ({error})")))
+    };
+    fn read_tree<'r>(commit: &git2::Commit<'r>) -> Route<git2::Tree<'r>> {
+        commit
+            .tree()
+            .map_err(|error| Stop::Failed(format!("the tree of commit {} could not be read ({error})", commit.id())))
+    }
+    let after_commit = read_commit(Oid::from_str(commit_id).map_err(|e| Stop::Unsupported(e.to_string()))?)?;
+    let after = read_tree(&after_commit)?;
+    let before = match request.parent.as_deref() {
+        Some(parent) => {
+            // The parent must be one of the commit's parents: anything else is not "the actual selected parent".
+            let parent = Oid::from_str(parent).map_err(|e| Stop::Unsupported(e.to_string()))?;
+            if !after_commit.parent_ids().any(|id| id == parent) {
+                return unsupported("the chosen parent is not a parent of the commit");
+            }
+            Some(read_tree(&read_commit(parent)?)?)
+        }
+        None => match after_commit.parent_count() {
+            0 => None,
+            1 => {
+                let parent = after_commit
+                    .parent(0)
+                    .map_err(|error| Stop::Failed(format!("the parent commit could not be read ({error})")))?;
+                Some(read_tree(&parent)?)
+            }
+            _ => return unsupported("the commit is a merge, and its parent for the comparison was not chosen"),
+        },
+    };
+    if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
+        let old = tree_side(repo, before.as_ref(), old_path, prepared.limit, true)?;
+        let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
+        let new_before = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true)?;
+        let old_after = tree_side(repo, Some(&after), old_path, prepared.limit, true)?;
+        let old = old.or_stop("the old name is not in the parent commit")?;
+        let new = new.or_stop("the new name is not in the commit")?;
+        let others_absent = new_before.is_none() && old_after.is_none();
+        return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
+    }
+    let old = tree_side(repo, before.as_ref(), &request.path, prepared.limit, true)?;
+    let new = tree_side(repo, Some(&after), &request.path, prepared.limit, true)?;
+    render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
+}
+
+/// The HEAD tree of the checkout (None when HEAD is unborn).
+fn head_tree(repo: &Repository) -> Route<Option<git2::Tree<'_>>> {
+    match repo.head() {
+        Ok(head) => {
+            let commit = head
+                .peel_to_commit()
+                .map_err(|error| Stop::Failed(format!("the commit HEAD names could not be read ({error})")))?;
+            commit
+                .tree()
+                .map(Some)
+                .map_err(|error| Stop::Failed(format!("the tree of HEAD could not be read ({error})")))
+        }
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(None),
+        Err(error) => Err(Stop::Failed(format!("HEAD could not be read ({error})"))),
+    }
+}
+
+/// `git diff --cached -- <path>`: the HEAD tree (an empty tree when HEAD is unborn) against the index, for one file,
+/// in-process. Added, deleted and modified regular files, executable files and mode-only changes, symbolic links,
+/// binary files, empty files, `full_context` and `ignore_whitespace`.
+/// Unsupported for: a type change, a submodule, a conflict, an intent-to-add entry, a path Git quotes, a file over the
+/// byte limit, a configuration or attribute the in-process diff does not reproduce, a split or sparse index.
+pub(crate) fn try_staged_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+) -> Route<Vec<u8>> {
+    if request.kind != DiffKind::Index {
+        return unsupported("this is not a request for the staged changes of a file");
+    }
+    let prepared = prepare(git, location, request, purpose, false)?;
+    let repo = prepared.repo();
+    let head = head_tree(repo)?;
+    if let Some(old_path) = request.old_path.as_deref().filter(|old| *old != request.path) {
+        let old = tree_side(repo, head.as_ref(), old_path, prepared.limit, true)?;
+        let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true)?;
+        // The old path must be gone from the index and the new one not in HEAD: a rename, not a copy or an overwrite.
+        let new_in_head = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true)?;
+        let old_in_index = index_side(repo, &prepared.index, old_path, prepared.limit, true)?;
+        prepared.index_unchanged()?;
+        let old = old.or_stop("the old name is not in HEAD")?;
+        let new = new.or_stop("the new name is not in the index")?;
+        let others_absent = new_in_head.is_none() && old_in_index.is_none();
+        return render_rename(location, &prepared, request, old_path, (&old, &new), others_absent);
+    }
+    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, true)?;
+    let new = index_side(repo, &prepared.index, &request.path, prepared.limit, true)?;
+    prepared.index_unchanged()?;
+    render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
+}
+
+/// `git diff HEAD -- <path>` of a conflicted file: HEAD against the working file, so the markers show as added lines
+/// (a combined diff would be a different product). The working file is converted as Git converts it, and a file the
+/// user deleted is a deletion.
+pub(crate) fn try_conflict_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+) -> Route<Vec<u8>> {
+    if request.kind != DiffKind::Conflict {
+        return unsupported("this is not a request for a conflicted file");
+    }
+    if is_rename_pair(request) {
+        return unsupported(RENAMED_WORKING_FILE);
+    }
+    let prepared = prepare(git, location, request, purpose, false)?;
+    let repo = prepared.repo();
+    let head = head_tree(repo)?;
+    let old = tree_side(repo, head.as_ref(), &request.path, prepared.limit, false)?;
+    let start = prepared.index.entries.partition_point(|entry| entry.path.as_bytes() < request.path.as_bytes());
+    let staged_mode = prepared.index.entries[start..]
+        .iter()
+        .find(|entry| entry.path == request.path)
+        .map(|entry| entry.mode)
+        .filter(|mode| is_file_mode(*mode));
+    let working = read_working(&prepared.file, prepared.limit)?;
+    let new = prepared
+        .working_side(&request.path, working, |executable| working_mode(&prepared.config, staged_mode, executable))?;
+    prepared.index_unchanged()?;
+    render_pair(location, &prepared, request, &request.path, None, old.as_ref(), new.as_ref())
+}
+
+/// `git diff --no-index -- /dev/null <path>`: a file that is in neither the index nor the repository's history, as a
+/// new file, in-process. Regular files only (no links), plain text, an empty file or binary by Git's test; the content
+/// is converted as Git converts it on its way in (`native_convert`: Git does that for `--no-index` too). Unsupported for
+/// a file over the byte limit, a quoted path, a tracked path, or a configuration or attribute the in-process diff does
+/// not reproduce. The mode is Git's `canon_mode` of the file (executable where the file system has the bit; Windows
+/// files are 100644).
+pub(crate) fn try_untracked_patch(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    purpose: &Purpose,
+) -> Route<Vec<u8>> {
+    if request.kind != DiffKind::Untracked {
+        return unsupported("this is not a request for an untracked file");
+    }
+    // `full_context` and `-w` change nothing for an all-added file.
+    if is_rename_pair(request) {
+        return unsupported(RENAMED_WORKING_FILE);
+    }
+    let prepared = prepare(git, location, request, purpose, false)?;
+    if prepared.index.find(&request.path).is_some() {
+        return unsupported("the file is in the index, so it is not untracked");
+    }
+    if has_unmerged_entry(&prepared.index, &request.path) {
+        return unsupported("the file has a merge conflict that is not resolved");
+    }
+    let working = read_working(&prepared.file, prepared.limit)?;
+    let new = prepared
+        .working_side(&request.path, working, |executable| if executable { 0o100755 } else { 0o100644 })?
+        .or_stop("the file is gone")?;
+    prepared.index_unchanged()?;
+    render_pair(location, &prepared, request, &request.path, None, None, Some(&new))
+}
+
+/// The patch of one file for any kind of request, in-process.
+/// Text that is not UTF-8 is decoded the way the command route's output is (invalid bytes become U+FFFD).
+pub(crate) fn try_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<String> {
+    let purpose = Purpose::display(git);
+    let bytes = with_retries(|| route(git, location, request, &purpose))?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    })
+}
+
+/// What one in-process read of a patch is for: the preview (up to the fast-path limit, `diff.suppressBlankEmpty` forced
+/// off as the command route forces it) or an export (Git's own bytes, user setting kept, a larger limit).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Purpose {
+    pub limit: u64,
+    pub export: bool,
+}
+
+/// Largest file (each side) an export makes in-process (the display limit is the same now). An export writes as it
+/// goes and is cancelled between chunks, so it has no first-rows budget to protect.
+pub const EXPORT_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
+
+impl Purpose {
+    pub(crate) fn display(git: &Git) -> Purpose {
+        Purpose { limit: git.read_options().native_patch_byte_limit, export: false }
+    }
+
+    pub(crate) fn export(git: &Git) -> Purpose {
+        Purpose { limit: git.read_options().native_patch_byte_limit.max(EXPORT_BYTE_LIMIT), export: true }
+    }
+}
+
+fn route(git: &Git, location: &RepositoryLocation, request: &DiffRequest, purpose: &Purpose) -> Route<Vec<u8>> {
+    match request.kind {
+        DiffKind::Worktree => try_small_working_patch(git, location, request, purpose),
+        DiffKind::Commit => try_small_commit_patch(git, location, request, purpose),
+        DiffKind::Index => try_staged_patch(git, location, request, purpose),
+        DiffKind::Untracked => try_untracked_patch(git, location, request, purpose),
+        DiffKind::Conflict => try_conflict_patch(git, location, request, purpose),
+    }
+}
+
+/// The text `git diff` writes for `request` (the arguments of `patch_arguments`, the user's configuration kept), made
+/// in-process.
+pub(crate) fn try_export_patch(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> Route<Vec<u8>> {
+    let purpose = Purpose::export(git);
+    let text = with_retries(|| route(git, location, request, &purpose))?;
+    let worktree = location.worktree_path.as_ref().or_stop("the repository has no working folder")?;
+    let suppress = {
+        let lease =
+            git.engine().open(git, worktree, location).or_stop("the repository could not be opened for reading")?;
+        lease
+            .repository()
+            .config()
+            .map_err(|error| Stop::Failed(format!("the repository's configuration could not be read ({error})")))?
+            .get_bool("diff.suppressblankempty")
+            .unwrap_or(false)
+    };
+    Ok(if suppress { apply_suppress_blank_empty(&text) } else { text })
+}
+
+/// `diff.suppressBlankEmpty`: a context line that is only the context marker prints as an empty line.
+fn apply_suppress_blank_empty(text: &[u8]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(text.len());
+    for line in text.split_inclusive(|byte| *byte == b'\n') {
+        result.extend_from_slice(if line == b" \n" { b"\n" } else { line });
+    }
+    result
 }
 
 #[cfg(test)]
 #[path = "native_patch_parity_tests.rs"]
 mod parity_tests;
+
+#[path = "native_attributes.rs"]
+mod attributes;
+
+#[path = "native_convert.rs"]
+mod convert;
+
+#[path = "native_similarity.rs"]
+mod similarity;
+
+/// Why `try_blob_side` answered None (the words after "can't read the text of a file for syntax colouring yet:").
+pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> String {
+    let explained = (|| {
+        let worktree = location.worktree_path.as_ref()?;
+        if !same_path(&request.directory, worktree) {
+            return Some("the file is in another checkout than the one that was opened".to_string());
+        }
+        if let Err(decline) = git.standard_attribute_files_reason() {
+            return Some(decline.reason().to_string());
+        }
+        let lease = git.engine().open(git, &object_directory(location), location)?;
+        if !can_read_commit_objects(lease.repository(), location) {
+            return Some("the repository is shallow or uses grafts or replacement refs".to_string());
+        }
+        let index = git.engine().indexes.read(&location.git_directory.join("index"))?;
+        if index.has_extension("link") || index.has_extension("sdir") {
+            return Some("the repository uses a split or sparse index".to_string());
+        }
+        None
+    })();
+    explained.unwrap_or_else(|| "the commit or the file's object could not be read".to_string())
+}
 
 /// The text of a blob side, in-process (C#: the cat-file helper's `ReadBlobAsync`). Outer None: ask Git; Some(None): the
 /// side has no text (missing, binary or over the limit). `revision` is "" for the index, else "HEAD" or a commit ID.
@@ -746,7 +1238,11 @@ pub(crate) fn try_blob_side(
         // The commit must resolve here; a path it does not hold is answered like `cat-file` answers it (no text),
         // without a process. So is an entry that is not a file (a folder, a submodule's commit).
         let tree = repo.revparse_single(&target).ok()?.peel_to_commit().ok()?.tree().ok()?;
-        let Ok(entry) = tree.get_path(Path::new(path)) else { return Some(None) };
+        let entry = match tree.get_path(Path::new(path)) {
+            Ok(entry) => entry,
+            Err(error) if is_absent_path(&error) => return Some(None),
+            Err(_) => return None,
+        };
         if entry.kind() != Some(git2::ObjectType::Blob) {
             return Some(None);
         }

@@ -208,3 +208,19 @@ Access that a hosted runner does not grant by default (unverified). What is poss
 
 The gate script for macOS should be added by lane D in wave 4, with the workflow, once `fs_usage` and `eslogger` have been
 tried on the real runner.
+
+## Timing the comparison reads
+
+`new-diff-fixture.ps1 -Out <folder>` makes a disposable checkout with 120 small files (about 80 lines), three commits and
+every kind of change: 20 unstaged, 40 staged, 20 files that are both, 10 untracked. Two measures use it, both read-only
+on the fixture:
+
+- the backend: `cargo run --profile dev-opt -p sgd_core --example patch_timing -- <checkout> <kind> <path> --samples 30`
+  (kinds `staged`, `unstaged`, `untracked`, `conflict`, `commit`; `--commit` and `--parent` for a commit) reads the same
+  request by the built-in engine and by Git, interleaved, cold and warm, and prints the sample count, median, p95 and
+  minimum. Run it with `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1` and `HOME` away from a real profile;
+- the window: `simplegit-bench run --target <candidate> --target-b <BUILD004> --abba --scenario select-file --repo
+  <checkout> --runs 10` (the bench's private desktop; see `tools/README.md`), the `changes.selectFile.first` milestone.
+
+`SIMPLE_GIT_DESKTOP_COMPARISON_TIMINGS=<file>` adds one JSON line per comparison event (`docs/RUST.md`, "Comparison
+reads without a Git program").

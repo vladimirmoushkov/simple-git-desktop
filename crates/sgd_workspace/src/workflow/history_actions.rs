@@ -11,7 +11,7 @@
 //!   GPUI's own and the launches are disabled.
 //! - `ResolveAuthor` (C#: a static hook nobody sets, so Git's configured identity signs a squash) is `set_resolve_author`
 //!   with a synchronous callback.
-//! - `ExportPatch` streams Git's patch with `Git::export_diff` into a temporary file next to the target, then moves it.
+//! - `ExportPatch` writes Git's patch with `Git::export_patch` into a temporary file next to the target, then moves it.
 //! - After a squash the checkout is re-read in the background (C#: `Refresh()`, which as a user-started read clears the
 //!   notice and any error the write just reported).
 //! - Failures of launches and the clipboard are reported like the registry's `Failed` handler does (the status row,
@@ -654,6 +654,8 @@ impl HistoryActions {
         let Some(session) = self.workspace.read(cx).session().cloned() else { return Task::ready(()) };
         let comparison = self.active_comparison(cx);
         let Some(request) = comparison.read(cx).request().cloned() else { return Task::ready(()) };
+        // The comparison's own checkout: a submodule's comparison reads in the submodule, not in the session's checkout.
+        let checkout = comparison.read(cx).checkout().cloned().unwrap_or_else(|| session.location.clone());
         let Some(files) = self.shared.platform.borrow().files.clone() else { return Task::ready(()) };
         let name = request.path.rsplit('/').next().unwrap_or(&request.path).to_string();
         let filters = [FileFilter::new("Patch files", &["*.patch", "*.diff"]), FileFilter::new("All files", &["*"])];
@@ -680,6 +682,7 @@ impl HistoryActions {
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let git = session.git.clone();
+                    let location = checkout.clone();
                     let (request, written) = (request.clone(), target.clone());
                     OperationTracker::run(
                         &this.operations,
@@ -689,7 +692,7 @@ impl HistoryActions {
                         cx,
                         move |handle| {
                             let cancel = handle.cancel().clone();
-                            async move { write_patch(&git, &request, Path::new(&written), &cancel) }
+                            async move { write_patch(&git, &location, &request, Path::new(&written), &cancel) }
                         },
                     )
                 })
@@ -1032,7 +1035,13 @@ fn file_reason(shared: &Shared, which: FileReason) -> Option<String> {
 
 /// Streams the patch into a temporary file next to `target`, then moves it over the target. The temporary file never
 /// outlives the call.
-fn write_patch(git: &sgd_core::Git, request: &DiffRequest, target: &Path, cancel: &Cancel) -> anyhow::Result<()> {
+fn write_patch(
+    git: &sgd_core::Git,
+    location: &sgd_core::RepositoryLocation,
+    request: &DiffRequest,
+    target: &Path,
+    cancel: &Cancel,
+) -> anyhow::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1045,7 +1054,7 @@ fn write_patch(git: &sgd_core::Git, request: &DiffRequest, target: &Path, cancel
     let result = (|| -> anyhow::Result<()> {
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let mut output = std::io::BufWriter::with_capacity(64 * 1024, file);
-        git.export_diff(request, &mut output, Some(cancel))?;
+        git.export_patch(location, request, &mut output, Some(cancel))?;
         output.flush()?;
         drop(output);
         std::fs::rename(&temporary, target)?;

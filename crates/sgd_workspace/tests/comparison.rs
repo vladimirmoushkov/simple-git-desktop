@@ -70,6 +70,37 @@ fn worktree_key_changes_when_the_file_changes() {
     assert_ne!(before, ComparisonService::create_key(&location, &request, Some("abc")));
 }
 
+/// Two linked worktrees of one repository share the common directory but not the checkout, the index or HEAD: the same
+/// relative path in each is a different comparison, and a change in one never invalidates or reuses the other's.
+#[test]
+fn keys_of_two_worktrees_of_one_repository_are_separate() {
+    let (first, first_location) = key_fixture("key_worktree_a");
+    let second = Sandbox::new("key_worktree_b");
+    let second_git = second.path(&[".git-worktree"]);
+    std::fs::create_dir_all(&second_git).unwrap();
+    std::fs::write(second_git.join("index"), "index-v1").unwrap();
+    std::fs::write(second.path(&["file.txt"]), "one\n").unwrap();
+    let second_location = RepositoryLocation {
+        common_directory: first_location.common_directory.clone(),
+        git_directory: second_git,
+        worktree_path: Some(second.root.clone()),
+        is_bare: false,
+    };
+    for kind in [DiffKind::Worktree, DiffKind::Index, DiffKind::Untracked, DiffKind::Conflict] {
+        let in_first = request(&first.root, "file.txt", kind);
+        let in_second = request(&second.root, "file.txt", kind);
+        let key_first = ComparisonService::create_key(&first_location, &in_first, Some("abc"));
+        let key_second = ComparisonService::create_key(&second_location, &in_second, Some("abc"));
+        assert_ne!(key_first, key_second, "{kind:?}: the same path in two worktrees is one key");
+        // An edit in the second worktree leaves the first's key alone, and changes the second's.
+        touch_later(&second.path(&["file.txt"]));
+        std::fs::write(second_location.git_directory.join("index"), "index-v2").unwrap();
+        assert_eq!(key_first, ComparisonService::create_key(&first_location, &in_first, Some("abc")), "{kind:?}");
+        assert_ne!(key_second, ComparisonService::create_key(&second_location, &in_second, Some("abc")), "{kind:?}");
+        std::fs::write(second_location.git_directory.join("index"), "index-v1").unwrap();
+    }
+}
+
 // C#: ComparisonKeyTests.Worktree_key_changes_when_the_index_or_head_changes.
 #[test]
 fn worktree_key_changes_when_the_index_or_head_changes() {

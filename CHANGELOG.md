@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Every comparison is read without a Git program: staged, unstaged, untracked and conflicted files, commits (the root, either parent of a merge) and stashes, with renamed files paired as Git pairs them, full context and ignoring white space. Line endings are converted as Git converts them (`core.autocrlf`, `text`, `eol`) before the comparison, so a CRLF file under `core.autocrlf=true` compares as Git compares it. Export patch writes the same bytes Git writes, up to 4 MiB per file. A file that is too large, not UTF-8 text, or that an attribute such as a Git LFS filter changes says so instead of showing an empty comparison.
 - The app reads repositories with its own built-in Git engine. It no longer looks for a Git installation: the Settings "Git executable" field, the "Git is required" panel on the Welcome view, Get Git and Check again are gone, and Settings shows the engine instead. A Git path saved by an earlier version is kept in the settings file and not used.
 - What the app cannot do yet fails with a message that names the operation and the reason, for example "Simple Git Desktop can't read the status yet: …". It is never shown as a clean checkout.
 - A commit's context menu has "Copy commit details" in place of "Show commit in terminal".

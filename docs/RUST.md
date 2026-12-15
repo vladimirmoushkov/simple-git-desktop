@@ -234,6 +234,25 @@ second patch. `LineStaging` reads that index patch on a worker and maps its adde
 numbers in the working comparison. A new document retires the old task. The result is a bitset indexed by source
 row, separate from the picks for the next operation. The drawing code and the visible AccessKit nodes share it.
 
+### Comparison reads without a Git program
+
+`Git::patch`, `Git::export_patch` and `Git::side_text` (`sgd_core::comparison`) read every kind of comparison in
+process: staged (HEAD tree against the index, an absent tree for an unborn HEAD), unstaged (index against the working
+file), untracked (an absent old side), a conflicted file (HEAD against the working file, so the markers are added
+lines), and a commit, stash or History selection (a tree against its actual parent: the root, the only parent, or the
+explicit parent of a merge). `native_patch` gathers the two sides of the file, `native_convert` converts a working file
+as Git does on its way in (`core.autocrlf`, `text`, `eol`), `patchformat` prints Git's header and function context
+around libgit2's hunks, and `native_similarity` is Git's rename score (`-M`, 50 %). Every route has a parity test against
+`git diff` (`native_patch_parity_tests.rs`, `tests/native_comparison.rs`); the built-in engine never starts a Git
+program, and a case the routes do not answer is `Unsupported` with a plain reason (`explain_decline`), never an empty
+diff. Limits: 512 KiB per side for the preview, 4 MiB for an export, UTF-8 text with CR only before LF, names Git would
+quote, and attributes other than `text` and `eol` (a filter such as Git LFS, a diff driver) are declined.
+
+Set `SIMPLE_GIT_DESKTOP_COMPARISON_TIMINGS` to a file name to record one JSON line per comparison event (`read`,
+`rows`, `colour`; see `sgd_workspace::comparison::timings`): kind, a size bucket, cache status, the worker's onset, the
+patch and document times, and how many Git programs the comparison started. It holds no path, content, commit id or
+URL, and it is off unless the variable is set.
+
 ### Large comparisons
 
 A document indexes collapsed bands and long Unicode lines during its background build. A checkpoint every 256

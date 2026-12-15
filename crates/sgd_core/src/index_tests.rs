@@ -2,7 +2,7 @@
 //! crate because the reader is crate-private. It uses the integration tests' harness (`tests/common`).
 
 #[path = "../tests/common/mod.rs"]
-mod common;
+pub(crate) mod common;
 
 use crate::index::{read_index, read_index_header};
 use common::{Sandbox, run};

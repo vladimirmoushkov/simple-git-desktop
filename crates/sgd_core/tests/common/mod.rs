@@ -25,9 +25,15 @@ struct Environment {
 fn environment() -> &'static Environment {
     static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| {
-        // Links resolved outside Windows (macOS: `/var` is a link to `/private/var`, and Git reports the latter).
+        // Links resolved (macOS: `/var` is a link to `/private/var`, and Git reports the latter) and, on Windows, the
+        // long name of every part: a temporary folder named with 8.3 short names (`C:\Users\NAME~1\...`) is not the
+        // path Git and libgit2 report. `canonicalize` adds the `\\?\` prefix there, which is dropped again.
         let temp = std::env::temp_dir();
-        let temp = if cfg!(windows) { temp } else { std::fs::canonicalize(&temp).unwrap_or(temp) };
+        let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
+        let temp = match temp.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+            Some(plain) if !plain.starts_with("UNC\\") => PathBuf::from(plain),
+            _ => temp,
+        };
         remove_stale_roots(&temp);
         let root = temp.join(format!("simplegit-core-tests-{}", std::process::id()));
         let home = root.join("home");

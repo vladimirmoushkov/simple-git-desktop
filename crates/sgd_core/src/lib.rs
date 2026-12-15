@@ -67,6 +67,8 @@ extern crate self as sgd_core;
 pub use branch_details::{BranchDetails, BranchTracking};
 pub use cancel::{Cancel, Cancelled, InvalidArgument, Linked, Registration, is_cancelled};
 pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
+#[cfg(test)]
+pub(crate) use comparison::display_arguments;
 pub(crate) use comparison::patch_arguments;
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;

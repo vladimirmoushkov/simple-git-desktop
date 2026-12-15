@@ -37,9 +37,13 @@ pub(super) enum Action {
 /// `core.autocrlf` of `config`. None for a value Git would reject.
 pub(super) fn autocrlf(config: &git2::Config) -> Option<AutoCrlf> {
     let Ok(entry) = config.get_entry("core.autocrlf") else { return Some(AutoCrlf::False) };
-    match entry.value() {
-        // `[core] autocrlf` with no value is true.
-        None => Some(AutoCrlf::True),
+    // `[core] autocrlf` with no value is true. (Reading such an entry's value panics: ask `has_value` first. `value`
+    // returns an Option in git2 0.20 and a Result in 0.21, so the bytes are decoded here.)
+    if !entry.has_value() {
+        return Some(AutoCrlf::True);
+    }
+    match std::str::from_utf8(entry.value_bytes()).ok() {
+        None => None,
         Some(value) if value.eq_ignore_ascii_case("input") => Some(AutoCrlf::Input),
         Some(_) => match config.get_bool("core.autocrlf") {
             Ok(true) => Some(AutoCrlf::True),
@@ -54,8 +58,11 @@ pub(super) fn autocrlf(config: &git2::Config) -> Option<AutoCrlf> {
 /// value Git would reject.
 pub(super) fn safecrlf_dies(config: &git2::Config) -> Option<bool> {
     let Ok(entry) = config.get_entry("core.safecrlf") else { return Some(false) };
-    match entry.value() {
-        None => Some(true),
+    if !entry.has_value() {
+        return Some(true);
+    }
+    match std::str::from_utf8(entry.value_bytes()).ok() {
+        None => None,
         Some(value) if value.eq_ignore_ascii_case("warn") => Some(false),
         Some(_) => config.get_bool("core.safecrlf").ok(),
     }
@@ -182,7 +189,7 @@ pub(super) fn to_git(action: Action, bytes: &[u8], index_has_cr: bool) -> Cow<'_
 }
 
 /// convert.c `has_crlf_in_index`: the index's blob for `path` (stage 0, else the "ours" stage of a conflict) contains
-/// a CR. Some(false) when the path is not in the index or is not a regular file. None when the blob is too large to
+/// a CRLF and does not look binary. Some(false) when the path is not in the index or is not a regular file. None when the blob is too large to
 /// read within `limit` or cannot be read.
 pub(super) fn index_blob_has_cr(index: &IndexFile, repo: &Repository, path: &str, limit: u64) -> Option<bool> {
     let start = index.entries.partition_point(|entry| entry.path.as_bytes() < path.as_bytes());
@@ -201,7 +208,13 @@ pub(super) fn index_blob_has_cr(index: &IndexFile, repo: &Repository, path: &str
         return Some(false);
     }
     let blob = super::blob_within(repo, Oid::from_bytes(&entry.id).ok()?, limit)?;
-    Some(blob.content().contains(&b'\r'))
+    let content = blob.content();
+    if !content.contains(&b'\r') {
+        return Some(false);
+    }
+    // `has_crlf_in_index`: the blob has CRLF and does not look binary (a CR alone does not count).
+    let stats = gather_stats(content);
+    Some(stats.crlf > 0 && !is_binary(&stats))
 }
 
 #[cfg(test)]

@@ -117,6 +117,15 @@ impl Repo {
         self.run(&["update-index", "--add", "--cacheinfo", &format!("120000,{blob},{path}")]);
     }
 
+    /// An index entry holding `bytes` exactly (no conversion), without touching the working file.
+    fn stage_blob(&self, path: &str, bytes: &[u8]) {
+        let blob = String::from_utf8(run_git(&self.root, &["hash-object", "-w", "--stdin"], Some(bytes)))
+            .expect("an id")
+            .trim()
+            .to_string();
+        self.run(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{path}")]);
+    }
+
     fn request(&self, kind: DiffKind, path: &str) -> DiffRequest {
         DiffRequest {
             directory: self.root.clone(),
@@ -173,6 +182,9 @@ enum Expect {
     /// `Match` where Git prints a patch, `Empty` where Git prints nothing: the case is about what Git does with the
     /// content, not about whether there is a difference.
     Same,
+    /// Git's patch, except that the text after `@@ ... @@` in the hunk headers may be the default one: a diff driver
+    /// (`diff=csharp`) chooses it in Git, and a preview does not reproduce that.
+    FunctionText,
     /// The native function must decline. `true`: Git's own output must be non-empty (so an empty answer would be wrong).
     NotHandled(bool),
 }
@@ -196,6 +208,19 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<String>
             panic!("{label}: expected an empty native answer (Git prints nothing), got 'not handled'");
         }
         (_, Expect::Same) => unreachable!("resolved above"),
+        (Some(text), Expect::FunctionText) => {
+            let git_text = String::from_utf8_lossy(&git_bytes).into_owned();
+            assert_eq!(
+                without_function_text(&text),
+                without_function_text(&git_text),
+                "{label}: differs from `git diff` by more than the text after the hunk headers"
+            );
+            println!("PARITY {label}: match except the function text");
+        }
+        (None, Expect::FunctionText) => {
+            println!("PARITY {label}: DECLINED");
+            panic!("{label}: expected an answer with the default function text, got 'not handled'");
+        }
         (Some(text), Expect::Match) => {
             assert!(!text.is_empty(), "{label}: the native route answered with an empty text");
             if text.as_bytes() != git_bytes.as_slice() {
@@ -227,6 +252,16 @@ fn judge(repo: &Repo, label: &str, request: &DiffRequest, native: Option<String>
             panic!("{label}: expected 'not handled', but the native route answered ({} bytes)", text.len());
         }
     }
+}
+
+/// `text` with what follows `@@ -a,b +c,d @@` in every hunk header removed.
+fn without_function_text(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| match line.strip_prefix("@@ ").and_then(|rest| rest.find(" @@")) {
+            Some(close) => format!("{}\n", &line[..3 + close + 3]),
+            None => line.to_string(),
+        })
+        .collect()
 }
 
 fn staged(repo: &Repo, label: &str, request: &DiffRequest, expect: Expect) {
@@ -1074,3 +1109,6 @@ fn attr_tree_is_declined() {
         Expect::NotHandled(true),
     );
 }
+
+#[path = "native_patch_g2_tests.rs"]
+mod g2;

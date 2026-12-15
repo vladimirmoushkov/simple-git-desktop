@@ -322,7 +322,7 @@ fn fixture_history_patches_match_git_large() {
 
 /// `diff.suppressBlankEmpty=true` makes Git print a blank context line as an empty line. The displayed patch must not
 /// depend on it: the command route forces the option off (the parser reads an empty line as the end of a hunk), the
-/// in-process routes decline, and an exported patch keeps the user's setting.
+/// in-process routes answer it with the setting off, and an exported patch keeps the user's setting.
 #[test]
 fn suppress_blank_empty_does_not_change_the_displayed_patch() {
     let sandbox = Sandbox::new("suppress_blank_empty_display");
@@ -357,7 +357,7 @@ fn suppress_blank_empty_does_not_change_the_displayed_patch() {
         assert_eq!(plain_command, plain_default, "the default route equals Git's without the setting");
         assert_eq!(command, plain_command, "the command route does not depend on the setting");
         assert_eq!(default, plain_command, "the default route does not depend on the setting");
-        assert_eq!(route.as_deref(), Some("command"), "the in-process route declines under the setting");
+        assert_eq!(route.as_deref(), Some("native"), "the in-process route answers under the setting");
         assert!(
             command.iter().any(|line| line.kind == PatchLineKind::Context && line.text == " "),
             "the blank context line is a context line"

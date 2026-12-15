@@ -630,7 +630,7 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
     let rules = ConversionRules { repo, config: &config, foreign: &system_files };
     match &index {
         Some(index) => {
-            exceptions = index_exceptions(index);
+            exceptions = index_exceptions(index, config_bool(&config, "core.ignorecase").unwrap_or(false));
         }
         None => {
             // No index file is an empty index only while HEAD is unborn, whatever its branch is called (a repository
@@ -807,6 +807,7 @@ fn collect_changes(
     // Submodule rows, described once the renames are known (a moved submodule is no longer in `.gitmodules`).
     let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
+    let mut folders: HashMap<String, bool> = HashMap::new();
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     for entry in statuses.iter() {
         let Ok(path) = entry.path() else {
@@ -903,6 +904,20 @@ fn collect_changes(
             Some(change) => change,
             None => return Err(Decline::new("a change is a kind that is not described yet")),
         };
+        if change.is_untracked {
+            if cfg!(windows) && std::fs::metadata(directory.join(path)).is_ok_and(|m| m.is_dir()) {
+                // A junction (or a link to a folder) is a folder to Git, which then applies the folder patterns
+                // (`node_modules/`) to it; libgit2 treats it as a link.
+                exceptions.unread.push(UnreadPath {
+                    path: path.to_string(),
+                    reason: "it is a link to a folder, which Git may read as a folder and libgit2 as a file".to_string(),
+                });
+                continue;
+            }
+            if under_ignored_folder(repo, path, &mut folders) {
+                continue;
+            }
+        }
         if let Some(delta) = &head_to_index
             && !state.contains(git2::Status::CONFLICTED)
         {
@@ -989,6 +1004,18 @@ pub(crate) fn blob_reader(repo: &Repository) -> impl FnMut(Oid) -> Option<Vec<u8
         let blob = repo.find_blob(id).ok()?;
         (blob.size() <= RENAME_FILE_LIMIT).then(|| blob.content().to_vec())
     }
+}
+
+/// Whether a folder above the untracked `path` is ignored. Git ignores everything under an ignored folder, whatever a
+/// later `!` pattern says about the names inside; libgit2 lists such files when the folder holds a tracked file.
+fn under_ignored_folder(repo: &Repository, path: &str, known: &mut HashMap<String, bool>) -> bool {
+    let Some((folder, _)) = path.rsplit_once('/') else { return false };
+    if let Some(answer) = known.get(folder) {
+        return *answer;
+    }
+    let ignored = repo.status_should_ignore(Path::new(&format!("{folder}/"))).unwrap_or(false);
+    known.insert(folder.to_string(), ignored);
+    ignored
 }
 
 fn plain_change(path: &str) -> Change {
@@ -1190,8 +1217,28 @@ struct IndexExceptions {
 /// An index entry Git's status treats in a way only its own code reproduces, with the reason. A refusal covers the
 /// file it concerns, never the whole status (a refused status leaves the user no Changes list, and a wrong row is
 /// acted on by "Stage all").
-fn index_exceptions(index: &IndexFile) -> IndexExceptions {
+fn index_exceptions(index: &IndexFile, ignore_case: bool) -> IndexExceptions {
     let mut found = IndexExceptions::default();
+    if ignore_case {
+        // Two tracked names that differ only in capitals are one file where the file system ignores case: Git's status
+        // reads the one working file for both, libgit2 for neither of them alike.
+        let mut folded: HashMap<String, Vec<&str>> = HashMap::new();
+        for entry in index.entries.iter().filter(|entry| entry.stage == 0) {
+            let names = folded.entry(entry.path.to_lowercase()).or_default();
+            if !names.contains(&entry.path.as_str()) {
+                names.push(&entry.path);
+            }
+        }
+        for names in folded.values().filter(|names| names.len() > 1) {
+            for name in names {
+                found.unread.push(UnreadPath {
+                    path: (*name).to_string(),
+                    reason: "another tracked name differs from it only in capitals, which this file system reads as one file"
+                        .to_string(),
+                });
+            }
+        }
+    }
     for entry in &index.entries {
         let reason = if entry.invalid_text {
             Some(NOT_TEXT.to_string())

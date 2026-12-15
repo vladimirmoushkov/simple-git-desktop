@@ -242,6 +242,57 @@ fn d8_a_replace_ref_refuses_the_status() {
     assert!(built_in.cli_attempts().is_empty());
 }
 
+/// D7 (Windows): two tracked names that differ only in capitals are one file there; the status names both as unread
+/// instead of listing a deletion Git does not.
+#[cfg(windows)]
+#[test]
+fn d7_names_that_differ_only_in_case_are_refused_for_those_files() {
+    let sandbox = Sandbox::new("g2_d7");
+    let path = repo(&sandbox, &[("other.txt", "o\n")]);
+    run(&path, &["config", "core.ignorecase", "true"]);
+    let id = blob(&path, "readme\n");
+    run(&path, &["update-index", "--add", "--cacheinfo", &format!("100644,{id},Readme.md")]);
+    run(&path, &["update-index", "--add", "--cacheinfo", &format!("100644,{id},readme.md")]);
+    sandbox.write(&path, "Readme.md", "readme\n");
+    sandbox.write(&path, "other.txt", "edited\n");
+    assert_same_but(&path, &["Readme.md", "readme.md"], "two names in two cases");
+}
+
+/// D9 (Windows): a junction named like an ignored folder is a folder to Git (ignored), a link to libgit2 (listed).
+#[cfg(windows)]
+#[test]
+fn d9_a_junction_in_an_ignored_folder_name_is_not_listed() {
+    let sandbox = Sandbox::new("g2_d9_junction");
+    let path = repo(&sandbox, &[(".gitignore", "node_modules/\n"), ("a.txt", "a\n")]);
+    let target = sandbox.path(&["elsewhere"]);
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("pkg.js"), "x\n").unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(path.join("node_modules"))
+        .arg(&target)
+        .output()
+        .expect("mklink");
+    assert!(made.status.success(), "{made:?}");
+    assert_same_but(&path, &["node_modules"], "a junction named like an ignored folder");
+}
+
+/// D9: a file under an ignored folder is ignored whatever a later `!` pattern says about its name, even where the
+/// folder holds a tracked file.
+#[test]
+fn d9_a_negated_pattern_does_not_unignore_the_files_of_an_ignored_folder() {
+    let sandbox = Sandbox::new("g2_d9_negation");
+    let path = repo(&sandbox, &[("top.txt", "t\n")]);
+    sandbox.write(&path, ".gitignore", "*\n!*.txt\n!.gitignore\n");
+    sandbox.write(&path, "sub/tracked.txt", "tracked\n");
+    run(&path, &["add", "-f", "sub/tracked.txt", ".gitignore"]);
+    run(&path, &["commit", "--quiet", "-m", "more"]);
+    sandbox.write(&path, "sub/neighbour.txt", "n\n");
+    sandbox.write(&path, "sub/tracked.txt", "edited\n");
+    sandbox.write(&path, "free.txt", "f\n");
+    assert_same(&path, "an ignored folder with a tracked file and a negated pattern");
+}
+
 /// D1 (core part): a status the engine refuses still gives HEAD, the branch and the operation, with the reason.
 #[test]
 fn d1_a_refused_status_still_gives_head_and_the_branch() {

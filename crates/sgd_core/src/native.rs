@@ -178,7 +178,7 @@ fn blend(previous: Option<f64>, sample: f64) -> f64 {
     }
 }
 
-pub(crate) use crate::index::{IndexEntry, IndexFile, index_stamp, read_index_header};
+pub(crate) use crate::index::{IndexFile, index_stamp, read_index_header};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Where Git reads its configuration (GitProcess.StandardAttributeFiles, GitLocations, LibGit2Search)
@@ -465,82 +465,6 @@ pub(crate) fn is_reparse_point(path: &Path) -> bool {
     }
 }
 
-/// Only text and eol attributes are "simple": they cannot change what a status or a patch shows. A plain extension
-/// glob cannot affect a file with a different suffix (`name` is the file's name; None for the status check).
-pub(crate) fn has_simple_attribute_text(text: &str, name: Option<&str>) -> bool {
-    for line in text.lines() {
-        let rule = line.trim();
-        if rule.is_empty() || rule.starts_with('#') {
-            continue;
-        }
-        let mut fields = rule.split([' ', '\t']).filter(|f| !f.is_empty());
-        let pattern = fields.next().unwrap_or("");
-        if let Some(name) = name
-            && pattern.len() > 2
-            && pattern.starts_with("*.")
-            && pattern[2..].bytes().all(|b| b.is_ascii_alphanumeric())
-            && !name.to_lowercase().ends_with(&pattern[1..].to_lowercase())
-        {
-            continue;
-        }
-        if name.is_none() {
-            // The status: only an attribute Git applies when it compares a file matters, and libgit2 applies `text`,
-            // `eol` and `crlf` itself (a macro may expand to anything, so it is not followed).
-            if pattern.starts_with("[attr]") || fields.any(status_attribute_matters) {
-                return false;
-            }
-            continue;
-        }
-        if fields.any(|value| !matches!(value, "text" | "-text" | "text=auto" | "eol=lf" | "eol=crlf")) {
-            return false;
-        }
-    }
-    true
-}
-
-/// An attribute setting (`name`, `-name`, `!name`, `name=value`) that changes the bytes Git compares for a file and that
-/// libgit2 does not apply: `filter`, `ident` and `working-tree-encoding`.
-fn status_attribute_matters(value: &str) -> bool {
-    let name = value.trim_start_matches(['-', '!']);
-    let name = name.split('=').next().unwrap_or(name);
-    matches!(name, "filter" | "ident" | "working-tree-encoding")
-}
-
-pub(crate) fn has_simple_attribute_file(path: &Path, name: Option<&str>) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else { return true };
-    if !metadata.is_file() {
-        return true; // File.Exists is false
-    }
-    if metadata.len() > SMALL_WORKING_FILE_LIMIT || is_reparse_point(path) {
-        return false;
-    }
-    // One byte more than the limit is read at most, so a file that grew after the check is never read whole.
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(path).and_then(|file| {
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, SMALL_WORKING_FILE_LIMIT + 1), &mut bytes)
-    });
-    if read.is_err() || bytes.len() as u64 > SMALL_WORKING_FILE_LIMIT {
-        return false;
-    }
-    String::from_utf8(bytes).ok().is_some_and(|text| has_simple_attribute_text(&text, name))
-}
-
-pub(crate) fn shared_attribute_files(location: &RepositoryLocation, system_files: &[PathBuf]) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = system_files.to_vec();
-    files.push(location.common_directory.join("info").join("attributes"));
-    if !same_path(&location.common_directory, &location.git_directory) {
-        files.push(location.git_directory.join("info").join("attributes"));
-    }
-    let user = env("USERPROFILE").map(PathBuf::from).unwrap_or_default();
-    let home = env("HOME").map(PathBuf::from).unwrap_or_else(|| user.clone());
-    let config_home = env("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-    files.push(config_home.join("git").join("attributes"));
-    if !same_path(&config_home, &user.join(".config")) {
-        files.push(user.join(".config").join("git").join("attributes"));
-    }
-    files
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // Status (GitRepository.WorkspaceStatus.cs)
 
@@ -562,150 +486,78 @@ fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
     config.get_bool(key).ok()
 }
 
-/// The reason an attribute rule keeps the status from being read in-process (a `filter`, `ident` or
-/// `working-tree-encoding` attribute, which Git applies when it compares files), or None.
-fn status_attributes_problem(
-    repo: &Repository,
-    location: &RepositoryLocation,
-    index: &IndexFile,
-    attribute_files: &[PathBuf],
-) -> Option<String> {
-    const REASON: &str =
-        "an attribute file sets filter, ident or working-tree-encoding, which Git applies when it compares files";
-    if supports_workspace_attributes(repo, location, index, attribute_files) { None } else { Some(REASON.to_string()) }
+/// What the attributes say about the bytes Git compares for one tracked file in the working folder.
+#[derive(Debug, PartialEq, Eq)]
+enum Conversion {
+    /// Nothing Git applies that libgit2 does not (`text`, `eol` and `crlf` are libgit2's too).
+    None,
+    /// `filter=lfs` with the LFS filter configured and no extension: the file is compared with its pointer.
+    Lfs,
+    /// A filter, `ident` or `working-tree-encoding` only Git applies: the file is not read, the reason says why.
+    Other(String),
 }
 
-fn supports_workspace_attributes(
-    repo: &Repository,
-    location: &RepositoryLocation,
-    index: &IndexFile,
-    attribute_files: &[PathBuf],
-) -> bool {
-    for file in attribute_files {
-        if !has_simple_attribute_file(file, None) {
-            return false;
-        }
-    }
-    let worktree = location.worktree_path.as_ref().unwrap();
-    // The working .gitattributes at each ancestor of a tracked path, including files Git's untracked list excludes.
-    let mut directories: HashSet<String> = HashSet::new();
-    directories.insert(String::new());
-    let mut attribute_entries: HashMap<&str, &IndexEntry> = HashMap::new();
-    for entry in &index.entries {
-        if entry.stage != 0 && (entry.path == ".gitattributes" || entry.path.ends_with("/.gitattributes")) {
-            return false;
-        }
-        if entry.path == ".gitattributes" || entry.path.ends_with("/.gitattributes") {
-            attribute_entries.insert(&entry.path, entry);
-        }
-        let mut relative = entry.path.as_str();
-        while let Some(split) = relative.rfind('/') {
-            relative = &relative[..split];
-            if !directories.insert(relative.to_string()) {
-                break;
-            }
-        }
-    }
-    // The directory checks are independent file-system queries (a few per directory, about 0.1 ms each on Windows),
-    // so they run on several threads; the rare attribute blob of a missing working file is read afterwards, here.
-    let directories: Vec<&String> = directories.iter().collect();
-    let failed = std::sync::atomic::AtomicBool::new(false);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
-    let chunk = directories.len().div_ceil(threads).max(32);
-    let missing: Vec<&IndexEntry> = std::thread::scope(|scope| {
-        let workers: Vec<_> = directories
-            .chunks(chunk)
-            .map(|part| {
-                let (failed, attribute_entries) = (&failed, &attribute_entries);
-                scope.spawn(move || {
-                    let mut missing = Vec::new();
-                    for relative in part {
-                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        match check_attribute_directory(worktree, relative, attribute_entries) {
-                            Some(Some(entry)) => missing.push(entry),
-                            Some(None) => {}
-                            None => failed.store(true, std::sync::atomic::Ordering::Relaxed),
-                        }
+/// What decides how the working files of a checkout are converted before Git compares them with the index.
+struct ConversionRules<'a> {
+    repo: &'a Repository,
+    config: &'a git2::Config,
+    /// The attribute files outside the repository that libgit2 may not read (the selected Git's system file).
+    foreign: &'a [PathBuf],
+}
+
+impl ConversionRules<'_> {
+    /// The conversion of `path` (relative to the checkout, with `/`), or why it cannot be told.
+    fn of(&self, path: &str) -> Result<Conversion, String> {
+        use crate::native_patch::attributes::{Setting, check_attribute_files_are_files, file_settings, foreign_files};
+        check_attribute_files_are_files(self.repo, path).map_err(|d| d.to_string())?;
+        let ignore_case = self.config.get_bool("core.ignorecase").unwrap_or(cfg!(windows));
+        // The files outside the repository, the lowest precedence first; a repository file (libgit2) wins over them.
+        let mut outside: HashMap<&'static str, Setting> = HashMap::new();
+        for file in foreign_files(self.config, self.foreign) {
+            for (name, setting) in file_settings(&file, path, ignore_case).map_err(|d| d.to_string())? {
+                for known in ["filter", "ident", "working-tree-encoding"] {
+                    if name == known {
+                        outside.insert(known, setting.clone());
                     }
-                    missing
-                })
-            })
-            .collect();
-        workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect()
-    });
-    if failed.into_inner() {
-        return false;
-    }
-    for entry in missing {
-        let Ok(oid) = Oid::from_bytes(&entry.id) else { return false };
-        let Ok(blob) = repo.find_blob(oid) else { return false };
-        if blob.size() as u64 > SMALL_WORKING_FILE_LIMIT || blob.is_binary() {
-            return false;
-        }
-        match std::str::from_utf8(blob.content()) {
-            Ok(text) if has_simple_attribute_text(text, None) => {}
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// One directory of `supports_workspace_attributes`: None when it rules the in-process route out (a linked
-/// directory, a working attribute file that is not simple); Some(Some(entry)) when its attribute file is tracked but
-/// missing on disk, so the tracked blob must be checked.
-fn check_attribute_directory<'a>(
-    worktree: &Path,
-    relative: &str,
-    attribute_entries: &HashMap<&str, &'a IndexEntry>,
-) -> Option<Option<&'a IndexEntry>> {
-    let directory = if relative.is_empty() { worktree.to_path_buf() } else { worktree.join(relative) };
-    let index_path =
-        || if relative.is_empty() { ".gitattributes".to_string() } else { format!("{relative}/.gitattributes") };
-    // Windows: one attribute query per path instead of opening handles (std's metadata opens each file, about four
-    // times per directory). Anything unusual (a link on the way) takes the full checks below.
-    #[cfg(windows)]
-    {
-        const DIRECTORY: u32 = 0x10;
-        const REPARSE_POINT: u32 = 0x400;
-        let directory_attributes = file_attributes(&directory);
-        if directory_attributes.is_none_or(|a| a & DIRECTORY != 0 && a & REPARSE_POINT == 0) {
-            match file_attributes(&directory.join(".gitattributes")) {
-                None => return Some(attribute_entries.get(index_path().as_str()).copied()),
-                Some(a) if a & (DIRECTORY | REPARSE_POINT) == DIRECTORY => return Some(None),
-                Some(a) if a & REPARSE_POINT == 0 => {
-                    return has_simple_attribute_file(&directory.join(".gitattributes"), None).then_some(None);
                 }
-                Some(_) => {}
             }
         }
+        let mut setting_of = |name: &'static str| -> Result<Setting, String> {
+            let value = self
+                .repo
+                .get_attr_bytes(Path::new(path), name, git2::AttrCheckFlags::FILE_THEN_INDEX)
+                .map_err(|error| format!("its attributes could not be read ({error})"))?;
+            Ok(match git2::AttrValue::from_bytes(value) {
+                git2::AttrValue::Unspecified => outside.remove(name).unwrap_or(Setting::Unspecified),
+                git2::AttrValue::True => Setting::Set,
+                git2::AttrValue::False => Setting::Unset,
+                git2::AttrValue::String(text) => Setting::Value(text.to_string()),
+                git2::AttrValue::Bytes(_) => return Err(format!("its {name} attribute is not text")),
+            })
+        };
+        if let Setting::Value(driver) = setting_of("filter")? {
+            // Git runs a driver only when it has a command for the way in (or a process, or must have one).
+            let configured = ["clean", "process", "required"]
+                .iter()
+                .any(|part| config_has(self.config, &format!("filter.{driver}.{part}")));
+            if configured {
+                let extensions =
+                    self.config.entries(Some("^lfs\\.extension\\.")).is_ok_and(|mut entries| entries.next().is_some());
+                return Ok(if driver == "lfs" && !extensions {
+                    Conversion::Lfs
+                } else {
+                    Conversion::Other(format!("the filter \"{driver}\" converts it, which only Git applies"))
+                });
+            }
+        }
+        if setting_of("ident")? == Setting::Set {
+            return Ok(Conversion::Other("its ident attribute rewrites it, which only Git applies".to_string()));
+        }
+        if matches!(setting_of("working-tree-encoding")?, Setting::Value(_)) {
+            return Ok(Conversion::Other("its working-tree-encoding converts it, which only Git applies".to_string()));
+        }
+        Ok(Conversion::None)
     }
-    if directory.is_dir() && is_reparse_point(&directory) {
-        return None;
-    }
-    let path = directory.join(".gitattributes");
-    if !has_simple_attribute_file(&path, None) {
-        return None;
-    }
-    if path.exists() {
-        return Some(None);
-    }
-    Some(attribute_entries.get(index_path().as_str()).copied())
-}
-
-/// `GetFileAttributesW`: None when the path does not exist (or cannot be queried).
-#[cfg(windows)]
-fn file_attributes(path: &Path) -> Option<u32> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileAttributesW(name: *const u16) -> u32;
-    }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: a NUL-terminated wide string that outlives the call.
-    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    (attributes != u32::MAX).then_some(attributes)
 }
 
 /// The workspace status read in-process (C#: `TryReadWorkspaceStatus`), or the reason it declines where Git could
@@ -767,16 +619,10 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
     }
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
-    let mut attribute_files = shared_attribute_files(location, &system_files);
-    if let Ok(path) = config.get_path("core.attributesfile") {
-        attribute_files.push(path);
-    }
+    let rules = ConversionRules { repo, config: &config, foreign: &system_files };
     match &index {
         Some(index) => {
             exceptions = index_exceptions(index);
-            if let Some(reason) = status_attributes_problem(repo, location, index, &attribute_files) {
-                return Err(Decline::new(reason));
-            }
         }
         None => {
             // No index file is an empty index only while HEAD is unborn, whatever its branch is called (a repository
@@ -833,7 +679,7 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
             Err(_) => return Err(Decline::new("the upstream branch cannot be read")),
         }
     }
-    let mut changes = collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions)?;
+    let mut changes = collect_changes(repo, directory, index.as_deref(), &config, tip, no_renames, &mut exceptions, &rules)?;
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
         || (!git.is_native() && lock.exists())
         || operation(git_directory) != operation_before
@@ -876,6 +722,7 @@ fn collect_changes(
     tip: Option<Oid>,
     no_renames: bool,
     exceptions: &mut IndexExceptions,
+    rules: &ConversionRules<'_>,
 ) -> Result<Vec<Change>, Decline> {
     // `status.renames` falls back to `diff.renames`; true and "copies" detect, "copies" also copies (declined).
     let renames = !no_renames
@@ -982,6 +829,20 @@ fn collect_changes(
                 .as_ref()
                 .and_then(|tree| tree.get_path(Path::new(path)).ok())
                 .is_some_and(|entry| entry.filemode() == 0o160000);
+        if state.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_TYPECHANGE) {
+            // Only a file libgit2 found different in the working folder can be converted differently by Git.
+            match rules.of(path) {
+                Ok(Conversion::None) => {}
+                Ok(Conversion::Lfs) => {
+                    exceptions.unread.push(UnreadPath { path: path.to_string(), reason: "it is an LFS file".into() });
+                    continue;
+                }
+                Ok(Conversion::Other(reason)) | Err(reason) => {
+                    exceptions.unread.push(UnreadPath { path: path.to_string(), reason });
+                    continue;
+                }
+            }
+        }
         if state.contains(git2::Status::INDEX_DELETED) && state.contains(git2::Status::WT_NEW) {
             // `git rm --cached` of a file that is still there: Git lists the staged deletion and the untracked file
             // as two records, libgit2 as one entry with both flags.

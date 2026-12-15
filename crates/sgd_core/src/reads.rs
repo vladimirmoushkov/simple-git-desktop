@@ -116,7 +116,9 @@ impl Git {
         let native_allowed = location.worktree_path.is_some() && self.use_native_status(location, options);
         if native_allowed {
             let status = match native::read_status(self, location) {
-                Ok(status) => Some(status),
+                Ok(status) if status.unread.is_empty() => Some(status),
+                // The command Git answers whole: a file the in-process read left out is Git's to read.
+                Ok(_) => None,
                 Err(decline) => {
                     if std::env::var_os("SGD_CORE_TRACE").is_some() {
                         eprintln!("  [status] the in-process read declined: {decline}");

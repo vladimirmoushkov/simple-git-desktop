@@ -112,7 +112,7 @@ fn resolve(config: &git2::Config, setting: Setting) -> Result<DiffSetting, Decli
 }
 
 /// `core.attributesFile` (when set) after the files the selected Git reads that libgit2 may not.
-fn foreign_files(config: &git2::Config, foreign: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn foreign_files(config: &git2::Config, foreign: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = foreign.to_vec();
     if let Ok(path) = config.get_path("core.attributesfile") {
         files.push(path);
@@ -122,7 +122,7 @@ fn foreign_files(config: &git2::Config, foreign: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Git ignores an in-tree `.gitattributes` that is a link; libgit2 may follow it. A link anywhere on the file's way up
 /// is a file whose rules the two would read differently.
-fn check_attribute_files_are_files(repo: &Repository, path: &str) -> Result<(), Decline> {
+pub(crate) fn check_attribute_files_are_files(repo: &Repository, path: &str) -> Result<(), Decline> {
     let Some(root) = repo.workdir() else { return Ok(()) };
     let mut directory = Path::new(path).parent();
     loop {
@@ -141,7 +141,7 @@ fn check_attribute_files_are_files(repo: &Repository, path: &str) -> Result<(), 
 
 /// What an attribute value says.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Setting {
+pub(crate) enum Setting {
     /// `name`
     Set,
     /// `-name`
@@ -154,7 +154,7 @@ enum Setting {
 
 /// The relevant settings `file` makes for `path`, in the order of its lines (a later line overrides an earlier one). A
 /// file that does not exist makes none.
-fn file_settings(file: &Path, path: &str, ignore_case: bool) -> Result<Vec<(String, Setting)>, Decline> {
+pub(crate) fn file_settings(file: &Path, path: &str, ignore_case: bool) -> Result<Vec<(String, Setting)>, Decline> {
     let metadata = match std::fs::metadata(file) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

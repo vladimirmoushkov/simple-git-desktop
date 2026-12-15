@@ -314,18 +314,25 @@ fn big_and_version_4_indexes_match_git() {
 }
 
 #[test]
-fn flagged_index_entries_are_declined_with_their_reason() {
+fn flagged_index_entries_are_read_as_git_reads_them() {
     let sandbox = Sandbox::new("w2_flags");
     let path = repo(&sandbox, &[("a.txt", "one\n"), ("b.txt", "two\n"), ("c.txt", "three\n")]);
     run(&path, &["update-index", "--skip-worktree", "a.txt"]);
-    assert_declined(&path, "skip-worktree", "skip-worktree");
+    sandbox.write(&path, "a.txt", "edited\n");
+    assert_same(&path, "skip-worktree");
     run(&path, &["update-index", "--no-skip-worktree", "a.txt"]);
     run(&path, &["update-index", "--assume-unchanged", "b.txt"]);
-    assert_declined(&path, "assume-unchanged", "assume-unchanged");
+    sandbox.write(&path, "b.txt", "edited\n");
+    assert_same(&path, "assume-unchanged");
     run(&path, &["update-index", "--no-assume-unchanged", "b.txt"]);
+    // An intent-to-add entry is named as unread; the other rows are Git's (`native_status_g2`).
     sandbox.write(&path, "new.txt", "n\n");
     run(&path, &["add", "--intent-to-add", "new.txt"]);
-    assert_declined(&path, "intent-to-add", "intent-to-add");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("the status without the intent-to-add file");
+    assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["new.txt"], "{status:?}");
+    assert!(status.unread[0].reason.contains("intent-to-add"), "{status:?}");
 }
 
 #[test]
@@ -343,9 +350,13 @@ fn excludes_and_attributes_files_from_the_configuration_are_followed() {
     sandbox.write(&path, "z.txt", "kept\n");
     sandbox.write(&path, "a.txt", "one\r\ntwo changed\r\n");
     assert_same(&path, "core.excludesFile and core.attributesFile");
-    // A filter in the attributes file is Git's to apply.
+    // A filter in the attributes file is Git's to apply: the file it converts is named as unread.
+    run(&path, &["config", "filter.shout.clean", "tr a-z A-Z"]);
     std::fs::write(&attributes, "*.txt filter=shout\n").unwrap();
-    assert_declined(&path, "filter", "a filter attribute in core.attributesFile");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("the status without the converted file");
+    assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["a.txt"], "{status:?}");
 }
 
 #[test]
@@ -366,8 +377,16 @@ fn binary_and_other_harmless_attributes_no_longer_decline() {
     sandbox.write(&path, "a.png", "png changed\n");
     sandbox.write(&path, "c.txt", "text\r\nchanged\r\n");
     assert_same(&path, "binary, -diff and linguist attributes");
-    sandbox.write(&path, ".gitattributes", "*.txt filter=lfs diff=lfs merge=lfs -text\n");
-    assert_declined(&path, "filter", "a filter attribute");
+    // A filter only Git applies: the file it converts is named as unread, the status stays (see `native_status_g2`).
+    run(&path, &["config", "filter.shout.clean", "tr a-z A-Z"]);
+    run(&path, &["config", "filter.shout.smudge", "cat"]);
+    sandbox.write(&path, ".gitattributes", "*.txt filter=shout\n");
+    let built_in = native();
+    let location = built_in.open(&path).expect("open");
+    let status = built_in.status(&location).expect("the status without the converted file");
+    assert_eq!(status.unread.iter().map(|u| u.path.as_str()).collect::<Vec<_>>(), ["c.txt"], "{status:?}");
+    assert!(status.unread[0].reason.contains("filter"), "{status:?}");
+    assert!(status.changes.iter().all(|change| change.path != "c.txt"), "{status:?}");
 }
 
 #[test]

@@ -47,8 +47,6 @@ fn repo(sandbox: &Sandbox, files: &[(&str, &str)]) -> PathBuf {
     path
 }
 
-const TEXT: &str = "line one of the file\nline two of the file\nline three of the file\nline four of the file\n";
-
 /// D4: a new or cloned empty repository whose branch is not `init.defaultBranch` opens.
 #[test]
 fn d4_an_empty_repository_on_any_branch_name_has_a_status() {
@@ -190,5 +188,38 @@ fn d5_an_index_path_that_is_not_text_is_refused_for_that_file_only() {
     assert_eq!(got.unread.len(), 1, "{got:?}");
     assert!(got.unread[0].path.contains("odd-"), "{got:?}");
     assert!(built_in.cli_attempts().is_empty());
+}
+
+fn attributes_repo(sandbox: &Sandbox) -> PathBuf {
+    let path = repo(
+        sandbox,
+        &[
+            (".gitattributes", "*.psd filter=lfs diff=lfs merge=lfs -text\n*.raw -filter\n*.up filter=up\n"),
+            ("a.txt", "a\n"),
+            ("b.raw", "raw\n"),
+            ("c.up", "lower\n"),
+        ],
+    );
+    path
+}
+
+/// D2: a rule counts only for the files it matches: one that matches no file (or switches the filter off) changes
+/// nothing, and a file it does match is named, the others keep their rows.
+#[test]
+fn d2_an_attribute_rule_concerns_the_files_it_matches() {
+    let sandbox = Sandbox::new("g2_d2");
+    let path = attributes_repo(&sandbox);
+    sandbox.write(&path, "a.txt", "edited\n");
+    sandbox.write(&path, "b.raw", "edited raw\n");
+    sandbox.write(&path, "d.txt", "untracked\n");
+    assert_same(&path, "a filter rule that matches no file, and a rule that switches the filter off");
+    run(&path, &["config", "filter.up.clean", "cat"]);
+    run(&path, &["config", "filter.up.smudge", "cat"]);
+    sandbox.write(&path, "c.up", "edited under a filter\n");
+    assert_same_but(&path, &["c.up"], "a file a configured filter applies to");
+    // The filter is not configured: Git does nothing with the attribute.
+    run(&path, &["config", "--unset", "filter.up.clean"]);
+    run(&path, &["config", "--unset", "filter.up.smudge"]);
+    assert_same(&path, "an attribute naming a filter that is not configured");
 }
 

@@ -1168,7 +1168,7 @@ fn apply_suppress_blank_empty(text: &[u8]) -> Vec<u8> {
 mod parity_tests;
 
 #[path = "native_attributes.rs"]
-mod attributes;
+pub(crate) mod attributes;
 
 #[path = "native_convert.rs"]
 mod convert;

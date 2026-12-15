@@ -70,6 +70,7 @@ pub use cherry_pick::{CHERRY_PICK_IN_PROGRESS, MISSING_COMMITS_LIMIT};
 #[cfg(test)]
 pub(crate) use comparison::display_arguments;
 pub(crate) use comparison::patch_arguments;
+pub use config_context::git_for_windows_roots;
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};

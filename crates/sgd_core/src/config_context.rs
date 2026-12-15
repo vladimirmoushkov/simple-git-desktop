@@ -6,8 +6,9 @@
 //! `HOMEDRIVE` + `HOMEPATH`, then `USERPROFILE`, as Git for Windows does), `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`,
 //! `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and `GIT_CEILING_DIRECTORIES`. Scopes and precedence are Git's: system,
 //! XDG, global (`~/.gitconfig`), local, worktree. The policy for the system scope: `GIT_CONFIG_SYSTEM` when set,
-//! `GIT_CONFIG_NOSYSTEM` honoured, otherwise `/etc/gitconfig` on Unix and `%PROGRAMDATA%\Git\config` on Windows. No path
-//! is derived from a Git installation.
+//! `GIT_CONFIG_NOSYSTEM` honoured, otherwise `/etc/gitconfig` on Unix; on Windows Git for Windows' `etc\gitconfig` at its
+//! two standard install roots (`git_for_windows_roots`) and `%PROGRAMDATA%\Git\config`. No path is found by searching
+//! PATH or the registry, and none is derived from a Git program.
 //!
 //! libgit2 finds its configuration through process-wide search paths, so they are set once, from the first context,
 //! before the first handle is opened (`activate`). A second context with other paths in the same process is refused
@@ -61,6 +62,50 @@ pub struct ConfigContext {
     ceilings: Vec<PathBuf>,
     /// A variable that keeps configuration-dependent reads from being answered in-process, with the reason.
     blocked: Option<Decline>,
+}
+
+/// The Git for Windows install roots found at the two standard places (owner decision 2 and 4): `%ProgramFiles%\Git`
+/// (a machine-wide install), then `%LOCALAPPDATA%\Programs\Git` (a per-user install). A folder is a root when it holds
+/// `etc\gitconfig` (or the older `mingw64\etc\gitconfig`) or `bin\sh.exe`; nothing is searched (no PATH, no registry)
+/// and nothing is started. The first root is the one whose system files are read; `bin\sh.exe` of a root is the shell
+/// of Git's hooks. Empty on other systems. Reads the process environment.
+pub fn git_for_windows_roots() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    git_for_windows_roots_in(&|name| std::env::var(name).ok())
+}
+
+/// [`git_for_windows_roots`] over the variables `variable` gives (a test points them at a fake install).
+pub(crate) fn git_for_windows_roots_in(variable: Variables<'_>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let candidates = [
+        non_empty(variable("ProgramFiles")).map(|base| PathBuf::from(base).join("Git")),
+        non_empty(variable("LOCALAPPDATA")).map(|base| PathBuf::from(base).join("Programs").join("Git")),
+    ];
+    for root in candidates.into_iter().flatten() {
+        let installed = root.join("etc").join("gitconfig").is_file()
+            || root.join("mingw64").join("etc").join("gitconfig").is_file()
+            || root.join("bin").join("sh.exe").is_file();
+        if installed && !found.contains(&root) {
+            found.push(root);
+        }
+    }
+    found
+}
+
+/// The folder libgit2 searches for `gitconfig` and the file, for the install `root`: `etc\gitconfig`, or the older
+/// layout's `mingw64\etc\gitconfig` when only that exists.
+fn system_config_in(root: &Path) -> (PathBuf, PathBuf) {
+    let folder = if !root.join("etc").join("gitconfig").is_file()
+        && root.join("mingw64").join("etc").join("gitconfig").is_file()
+    {
+        root.join("mingw64").join("etc")
+    } else {
+        root.join("etc")
+    };
+    let file = folder.join("gitconfig");
+    (folder, file)
 }
 
 /// The value of a variable, or None when unset.
@@ -164,11 +209,25 @@ impl ConfigContext {
                 },
                 None => {
                     if cfg!(windows) {
-                        // libgit2 would look for a Git installation next to git.exe on PATH: not here.
+                        // libgit2 would look for a Git installation next to git.exe on PATH: not here. Git for
+                        // Windows' own system file is read from its two standard install roots (owner decision 2),
+                        // found by a fixed-path check, never by PATH or the registry.
                         paths.system = Some(nothing.clone());
+                        if let Some(root) = git_for_windows_roots_in(variable).first() {
+                            let (folder, file) = system_config_in(root);
+                            paths.system = Some(folder);
+                            config_system = Some(file);
+                            let attributes_file = root.join("etc").join("gitattributes");
+                            if attributes_file.is_file() {
+                                attribute_system = Some(attributes_file.clone());
+                                attributes.push(attributes_file);
+                            }
+                        }
                         if let Some(data) = non_empty(variable("PROGRAMDATA")) {
                             let folder = PathBuf::from(data).join("Git");
-                            config_system = Some(folder.join("config"));
+                            if config_system.is_none() {
+                                config_system = Some(folder.join("config"));
+                            }
                             paths.programdata = Some(folder);
                         }
                     } else {

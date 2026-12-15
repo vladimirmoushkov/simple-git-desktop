@@ -160,18 +160,6 @@ impl Git {
             return Ok(RepositoryStatus { head, ..Default::default() });
         };
         let _ = worktree;
-        if let Some((_, count)) = native::read_index_header(&location.git_directory.join("index"))
-            && options.status == ReadRoute::Auto
-            && count > options.native_status_entry_limit
-        {
-            return Err(unsupported_error(
-                "read the status",
-                format!(
-                    "the index has {count} entries, more than the {} that are read",
-                    options.native_status_entry_limit
-                ),
-            ));
-        }
         // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
         // state is never "not supported", and the next refresh reads the repository again.
         match read_with_retries(|| native::read_status(self, location), std::time::Duration::from_millis(40)) {

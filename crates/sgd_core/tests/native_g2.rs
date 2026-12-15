@@ -12,10 +12,10 @@ mod harness;
 
 use harness::{PASSWORD, Scratch, USER, commit, count_launches, init, run_git, serial};
 use sgd_core::{
-    Cancel, CredentialStore, Git, SignInReason, StoredCredential, is_cancelled, needs_sign_in, network_refused,
-    redirect_refused, untrusted_certificate,
+    Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, is_cancelled, needs_sign_in,
+    network_refused, redirect_refused, untrusted_certificate,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 macro_rules! gated {
@@ -30,7 +30,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(Vec::new())
+    Git::native(harness::engine_variables())
 }
 
 /// Runs the engine's `body`: no process may start and no command-line Git may be tried meanwhile.
@@ -98,16 +98,18 @@ fn a_server_that_asks_for_negotiate_gets_no_windows_account_before_it_is_approve
     let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
     assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved, "{needed:?}");
     let seen = requests(&server);
-    assert!(!seen.is_empty() && seen.iter().all(|line| line.ends_with("auth=none")), "credentials were sent: {seen:?}");
+    // WinHTTP itself sends the first NTLM message (no credentials in it) when a server asks for Negotiate. What the
+    // account must not do is go on: no answer to the challenge (type 3 carries the proof of the password), and no
+    // replay of the request with the account's credentials. libgit2 replays only when it holds a credential.
+    let negotiate = |seen: &[String]| seen.iter().filter(|line| line.ends_with("auth=Negotiate")).count();
+    assert!(!seen.is_empty() && seen.iter().all(|line| !line.contains("msg=3")), "the account answered: {seen:?}");
+    assert!(negotiate(&seen) <= 1, "the request was replayed with the account: {seen:?}");
 
-    // after the person approved the host, the account is offered
+    // after the person approved the host, the account is applied and the request is replayed with it
     git.approve_windows_sign_in("127.0.0.1");
     let _ = no_launch(|| git.fetch(&location, &Cancel::new(), None));
     let seen = requests(&server);
-    assert!(
-        seen.iter().any(|line| line.ends_with("auth=Negotiate") || line.ends_with("auth=NTLM")),
-        "the approved host was not offered the Windows account: {seen:?}"
-    );
+    assert!(negotiate(&seen) >= 3, "the approved host was not offered the Windows account: {seen:?}");
 }
 
 // ---- 2: a redirect stays on the server the person chose --------------------------------------------------------------
@@ -139,4 +141,74 @@ fn a_redirect_to_another_server_is_refused_and_nothing_is_sent_there() {
     assert!(!refused.to.contains('@') && !refused.to.contains(PASSWORD), "{refused:?}");
     assert!(requests(&other).is_empty(), "the other server was contacted: {:?}", requests(&other));
     assert!(!target.exists());
+}
+
+// ---- 3 and 4: a trusted certificate is trusted for one server, and one certificate per operation ---------------------
+
+fn tls_server(name: &str, pairs: &[&(PathBuf, PathBuf, PathBuf)]) -> harness::Server {
+    let mut args: Vec<String> = vec!["--mode".into(), "certswap".into()];
+    for (cert, key, _) in pairs {
+        args.extend(["--cert".into(), cert.display().to_string(), "--key".into(), key.display().to_string()]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    harness::fixture(name, &args)
+}
+
+/// Finding 3. A certificate the person trusted was trusted for every host and port. Now it is trusted for the host and
+/// port that showed it.
+#[test]
+fn a_trusted_certificate_is_trusted_for_its_own_host_and_port_only() {
+    gated!();
+    let scratch = Scratch::new("g2_trust_scope");
+    let pair = harness::certificate("g2-cert-a");
+    let first = tls_server("tls-one", &[&pair]);
+    let second = tls_server("tls-two", &[&pair]);
+    let git = engine();
+    git.set_credential_store(Arc::new(FakeStore::default()));
+
+    let work = scratch.work("work");
+    let one = format!("https://localhost:{}/a.git", first.port);
+    let two = format!("https://localhost:{}/a.git", second.port);
+    let der = std::fs::read(&pair.2).unwrap();
+    git.trust_certificate("localhost", first.port, &der);
+
+    run_git(&work, &["remote", "add", "origin", &one]);
+    let location = git.open(&work).unwrap();
+    // the trusted server gets past TLS (and then asks for a sign-in, which the store does not have)
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert!(needs_sign_in(&error).is_some(), "the trusted server was refused: {error:#}");
+
+    run_git(&work, &["remote", "set-url", "origin", &two]);
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    let untrusted = untrusted_certificate(&error).unwrap_or_else(|| panic!("another port was trusted: {error:#}"));
+    assert_eq!(untrusted.port, second.port, "{untrusted:?}");
+    assert!(requests(&second).is_empty(), "something was sent to the other port: {:?}", requests(&second));
+}
+
+/// Finding 4. After one accepted certificate a connection accepted any other the person had trusted; and the
+/// credentials went to whichever server answered. Now the second certificate fails the operation before any sign-in is
+/// sent.
+#[test]
+fn a_second_certificate_in_one_operation_is_refused_and_gets_no_credentials() {
+    gated!();
+    let scratch = Scratch::new("g2_cert_swap");
+    let a = harness::certificate("g2-cert-swap-a");
+    let b = harness::certificate("g2-cert-swap-b");
+    let server = tls_server("tls-swap", &[&a, &b]);
+    let service = format!("https://localhost:{}", server.port);
+    let git = engine();
+    git.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
+    // both certificates are trusted for this server: the rule is about the second one anyway
+    git.trust_certificate("localhost", server.port, &std::fs::read(&a.2).unwrap());
+    git.trust_certificate("localhost", server.port, &std::fs::read(&b.2).unwrap());
+
+    let target = scratch.path("clone");
+    let error = no_launch(|| {
+        git.clone_repository(&format!("https://localhost:{}/a.git", server.port), &target, &Cancel::new(), None)
+    })
+    .unwrap_err();
+    let changed = certificate_changed(&error).unwrap_or_else(|| panic!("not a certificate-changed error: {error:#}"));
+    assert_ne!(changed.accepted, changed.presented, "{changed:?}");
+    let seen = requests(&server);
+    assert!(!seen.is_empty() && seen.iter().all(|line| line.ends_with("auth=none")), "credentials were sent: {seen:?}");
 }

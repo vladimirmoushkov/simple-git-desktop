@@ -7,8 +7,8 @@ use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::network_auth::{NetworkSettings, StoredCredential};
 use crate::network_error::{
-    HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, UnknownHostKey, UntrustedCertificate,
-    refused,
+    CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, UnknownHostKey,
+    UntrustedCertificate, refused,
 };
 use crate::network_policy::{RemoteSettings, check_remote, is_http, is_ssh};
 use crate::network_ssh::{
@@ -64,6 +64,8 @@ struct LinkState {
     tried_http: RefCell<Vec<StoredCredential>>,
     /// A certificate the system did not vouch for, kept in case the connection fails because of it.
     pending_certificate: RefCell<Option<(String, Vec<u8>)>>,
+    /// The first certificate this link accepted (DER). Any other one in the same operation is refused.
+    accepted_certificate: RefCell<Option<Vec<u8>>>,
 }
 
 /// What one connection to a remote needs.
@@ -451,7 +453,22 @@ impl<'a> Link<'a> {
         }
         if let Some(x509) = cert.as_x509() {
             let der = x509.data();
-            if self.network().is_certificate_trusted(der) {
+            let port = self.port;
+            // One certificate per operation: the first accepted one is the only one. A server (or something in
+            // between) that shows another after that gets nothing, whatever it is signed by.
+            if let Some(accepted) = self.state.accepted_certificate.borrow().as_ref()
+                && accepted != der
+            {
+                let changed = CertificateChanged {
+                    host: host.to_ascii_lowercase(),
+                    port,
+                    accepted: fingerprint(accepted),
+                    presented: fingerprint(der),
+                };
+                return Err(self.fail(changed, "another certificate was shown"));
+            }
+            *self.state.accepted_certificate.borrow_mut() = Some(der.to_vec());
+            if self.network().is_certificate_trusted(host, port, der) {
                 return Ok(CertificateCheckStatus::CertificateOk);
             }
             // The system's own verdict decides everything else (`valid` is not given here). If the connection then
@@ -540,7 +557,7 @@ impl<'a> Link<'a> {
         if error.code() == git2::ErrorCode::Certificate
             && let Some((host, der)) = self.state.pending_certificate.borrow().clone()
         {
-            return Git::untrusted_certificate_error(&host, &der);
+            return Git::untrusted_certificate_error(&host, self.port, &der);
         }
         if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
             if !self.is_ssh() {
@@ -586,8 +603,8 @@ fn local_user(git: &Git) -> Option<String> {
 impl Git {
     /// The certificate a TLS connection was refused with, as an error the workspace can show: used where a callback
     /// has the certificate (see `UntrustedCertificate`).
-    pub(crate) fn untrusted_certificate_error(host: &str, der: &[u8]) -> anyhow::Error {
-        UntrustedCertificate { host: host.to_string(), fingerprint: fingerprint(der), der: der.to_vec() }.into()
+    pub(crate) fn untrusted_certificate_error(host: &str, port: u16, der: &[u8]) -> anyhow::Error {
+        UntrustedCertificate { host: host.to_string(), port, fingerprint: fingerprint(der), der: der.to_vec() }.into()
     }
 
     /// Adds the host key of an `UnknownHostKey` error to its known_hosts file, after the person checked the

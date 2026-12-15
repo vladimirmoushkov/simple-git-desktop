@@ -179,7 +179,8 @@ pub(crate) struct NetworkSettings {
     store: Mutex<Option<Arc<dyn CredentialStore>>>,
     session: Mutex<Vec<(String, StoredCredential)>>,
     passphrases: Mutex<HashMap<PathBuf, String>>,
-    trusted_certificates: Mutex<Vec<Vec<u8>>>,
+    /// The server certificates the person decided to trust, each for one host and port only.
+    trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
 }
 
 impl std::fmt::Debug for NetworkSettings {
@@ -211,8 +212,13 @@ impl NetworkSettings {
         self.passphrases.lock().unwrap().get(key).cloned()
     }
 
-    pub(crate) fn is_certificate_trusted(&self, der: &[u8]) -> bool {
-        self.trusted_certificates.lock().unwrap().iter().any(|trusted| trusted == der)
+    pub(crate) fn is_certificate_trusted(&self, host: &str, port: u16, der: &[u8]) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.trusted_certificates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(h, p, trusted)| *h == host && *p == port && trusted == der)
     }
 
     fn store(&self) -> Arc<dyn CredentialStore> {
@@ -323,11 +329,14 @@ impl Git {
         };
     }
 
-    /// Trusts a server certificate (its DER bytes) that the system does not trust, after the person decided so.
-    pub fn trust_certificate(&self, der: &[u8]) {
+    /// Trusts a server certificate (its DER bytes) that the system does not trust, after the person decided so. The
+    /// trust holds for that host and port only (take them from the [`crate::UntrustedCertificate`]), for this `Git`
+    /// only.
+    pub fn trust_certificate(&self, host: &str, port: u16, der: &[u8]) {
+        let host = host.to_ascii_lowercase();
         let mut all = self.network().trusted_certificates.lock().unwrap();
-        if !all.iter().any(|known| known == der) {
-            all.push(der.to_vec());
+        if !all.iter().any(|(h, p, known)| *h == host && *p == port && known == der) {
+            all.push((host, port, der.to_vec()));
         }
     }
 

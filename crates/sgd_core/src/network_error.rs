@@ -140,10 +140,12 @@ impl std::fmt::Display for HostKeyChanged {
 impl std::error::Error for HostKeyChanged {}
 
 /// The server's TLS certificate is not trusted by the system. `der` is the certificate; the person may decide to trust
-/// it ([`crate::Git::trust_certificate`]).
+/// it ([`crate::Git::trust_certificate`], for this host and port).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedCertificate {
     pub host: String,
+    /// The port; the trust is for this host and port.
+    pub port: u16,
     /// "SHA256:" and the base64 of the certificate's SHA-256.
     pub fingerprint: String,
     pub der: Vec<u8>,
@@ -153,13 +155,40 @@ impl std::fmt::Display for UntrustedCertificate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "The certificate of {} is not trusted by this computer (fingerprint {}). The connection was refused.",
-            self.host, self.fingerprint
+            "The certificate of {}:{} is not trusted by this computer (fingerprint {}). The connection was refused.",
+            self.host, self.port, self.fingerprint
         )
     }
 }
 
 impl std::error::Error for UntrustedCertificate {}
+
+/// A server showed one certificate and, later in the same operation, another. The engine accepts one certificate per
+/// operation: the first was accepted (trusted by the system or by the person), the second is refused and nothing was
+/// sent over its connection. There is nothing to trust: it is either an attack or a server that rotates its
+/// certificate; the person can try again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateChanged {
+    pub host: String,
+    pub port: u16,
+    /// The certificate that was accepted ("SHA256:...").
+    pub accepted: String,
+    /// The one that was shown after it.
+    pub presented: String,
+}
+
+impl std::fmt::Display for CertificateChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{} showed the certificate {} after {} was accepted. The connection was refused and nothing was sent \
+             over it. Try again; if it happens again, the server or the network is not what it was.",
+            self.host, self.port, self.presented, self.accepted
+        )
+    }
+}
+
+impl std::error::Error for CertificateChanged {}
 
 /// The server answered with a redirect to another server (another host or port, or a downgrade from https). The
 /// engine never follows it: the saved sign-in, the Windows account and any trusted certificate belong to the server the
@@ -232,6 +261,11 @@ pub fn host_key_changed(error: &anyhow::Error) -> Option<&HostKeyChanged> {
 
 /// The [`UntrustedCertificate`] inside `error`, if that is what it is.
 pub fn untrusted_certificate(error: &anyhow::Error) -> Option<&UntrustedCertificate> {
+    find(error)
+}
+
+/// The [`CertificateChanged`] inside `error`, if that is what it is.
+pub fn certificate_changed(error: &anyhow::Error) -> Option<&CertificateChanged> {
     find(error)
 }
 

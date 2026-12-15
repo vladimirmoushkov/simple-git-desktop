@@ -43,7 +43,7 @@ macro_rules! gated {
 
 fn engine() -> Git {
     init();
-    Git::native(Vec::new())
+    Git::native(harness::engine_variables())
 }
 
 /// Runs the engine's `body`: no process may start and no command-line Git may be tried meanwhile.
@@ -369,15 +369,16 @@ fn https_refuses_an_untrusted_certificate_and_accepts_one_the_person_trusted() {
     assert!(!untrusted.der.is_empty() && untrusted.fingerprint.starts_with("SHA256:"), "{untrusted:?}");
     assert!(!target.exists());
     let der = untrusted.der.clone();
+    let untrusted = untrusted.clone();
 
     // trusting another certificate changes nothing
     let other = std::fs::read(&servers.other_ca_der).unwrap();
-    git.trust_certificate(&other);
+    git.trust_certificate(&untrusted.host, untrusted.port, &other);
     let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
     assert!(untrusted_certificate(&error).is_some(), "{error:#}");
 
     // the certificate the person decided to trust works, for this Git only
-    git.trust_certificate(&der);
+    git.trust_certificate(&untrusted.host, untrusted.port, &der);
     let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
     assert!(target.join("b.txt").is_file());
     commit(&target, "s.txt", "s\n", "secure");

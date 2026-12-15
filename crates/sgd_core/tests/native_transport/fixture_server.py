@@ -7,12 +7,14 @@ only, runs in its own process and ends when the test process that started it end
   python -I fixture_server.py --mode <mode> --root <dir> --log <file> [options]
 
 Modes
-  negotiate   every request gets `401` with `WWW-Authenticate: Negotiate` (and nothing else).
+  negotiate   every request gets `401` with `WWW-Authenticate: Negotiate`; an NTLM negotiate message (type 1) gets
+              the challenge (type 2) with it. The log shows `msg=<type>` for an NTLM message in the request.
   basic       every request gets `401` with `WWW-Authenticate: Basic`, then the connection is closed.
   redirect    every request gets a `301` to --to (an absolute address; `{path}` is replaced by the request's path and
               query).
   silent      accepts connections and never answers.
-  certswap    TLS; connection number N is served with the Nth of the --cert/--key pairs (round robin), and every request
+  certswap    TLS; a connection is served with the first --cert/--key pair until a request was answered, and
+              with the next pair after each answered request (the last one stays); every request
               gets `401` + `WWW-Authenticate: Basic` + `Connection: close`.
   hang        answers the first request's headers and then stops sending the body (a stalled transfer).
 
@@ -21,6 +23,8 @@ Prints `READY <port>` once it listens. The log has one line per event:
   REQ <n> <METHOD> <path> auth=<none|Basic|Negotiate|...>
 """
 import argparse
+import base64
+import struct
 import os
 import socket
 import ssl
@@ -30,8 +34,29 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ARGS = None
+# NTLMSSP type 2: signature, type, target name, flags, challenge, reserved, target info, version, then the payload
+def _ntlm_challenge(client_flags=0xE2088297):
+    name = "SGD".encode("utf-16-le")
+    info = (
+        struct.pack("<HH", 2, len(name)) + name  # MsvAvNbDomainName
+        + struct.pack("<HH", 1, len(name)) + name  # MsvAvNbComputerName
+        + struct.pack("<HH", 0, 0)  # MsvAvEOL
+    )
+    header = 56
+    return (
+        b"NTLMSSP\0" + struct.pack("<I", 2)
+        + struct.pack("<HHI", len(name), len(name), header)
+        + struct.pack("<I", (client_flags | 0x00800000 | 0x00020000 | 0x00000001) & ~0x00000002)
+        + b"01234567" + b"\0" * 8
+        + struct.pack("<HHI", len(info), len(info), header + len(name))
+        + struct.pack("<BBHBBBB", 6, 1, 7600, 0, 0, 0, 15)
+        + name + info
+    )
+
+
 LOCK = threading.Lock()
 COUNTER = [0]
+SERVED = [0]
 INDEX = {}
 
 
@@ -56,11 +81,27 @@ class Handler(BaseHTTPRequestHandler):
         self._drain()
         auth = self.headers.get("Authorization", "")
         scheme = auth.split(" ")[0] if auth else "none"
-        log(f"REQ {INDEX.get(self.client_address, 0)} {self.command} {self.path} auth={scheme}")
+        token = auth.split(" ", 1)[1] if " " in auth else ""
+        message = ""
+        try:
+            raw = base64.b64decode(token)
+            if raw.startswith(b"NTLMSSP\0"):
+                message = f" msg={raw[8]}"
+        except Exception:
+            pass
+        log(f"REQ {INDEX.get(self.client_address, 0)} {self.command} {self.path}{message} auth={scheme}")
+        with LOCK:
+            SERVED[0] += 1
         mode = ARGS.mode
         if mode == "negotiate":
             self.send_response(401)
-            self.send_header("WWW-Authenticate", "Negotiate")
+            # answers an NTLM negotiate message (type 1) with a challenge (type 2), so that a client that goes on
+            # sends its response (type 3: the proof of the account's password)
+            challenge = "Negotiate"
+            if message == " msg=1":
+                flags = struct.unpack("<I", base64.b64decode(token)[12:16])[0]
+                challenge += " " + base64.b64encode(_ntlm_challenge(flags)).decode()
+            self.send_header("WWW-Authenticate", challenge)
             self.send_header("Content-Length", "0")
             self.end_headers()
         elif mode in ("basic", "certswap"):
@@ -96,7 +137,8 @@ class Server(ThreadingHTTPServer):
             COUNTER[0] += 1
             index = COUNTER[0] - 1
         if ARGS.mode == "certswap":
-            pair = index % len(self.contexts)
+            with LOCK:
+                pair = min(SERVED[0], len(self.contexts) - 1)
             log(f"CONN {index} cert={pair}")
             connection = self.contexts[pair].wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
             connection.settimeout(10)

@@ -59,7 +59,8 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   resort used the account for any server in the Intranet or Trusted zone. All three are gone: empty credentials are refused
   for NTLM and Negotiate, and the account is sent only when the credentials callback returns `GIT_CREDENTIAL_DEFAULT`, which
   the app does for hosts the person approved. User information in a redirect target is dropped
-  (`git_net_url_apply_redirect`).
+  (`git_net_url_apply_redirect`). Not changed: with the autologon policy at "high" WinHTTP still sends the first NTLM
+  message (no password proof; it carries the computer and domain names) when a server asks for Negotiate, and nothing after it.
 - **Redirects stay on the server** (`git_net_url_apply_redirect`, used by both transports). A redirect is followed only on
   the first request (`info/refs`), and only to the same scheme, host and port, to a path on the same server, or from `http` to
   `https` on the same host with the default ports 80 and 443. Anything else fails with `cannot redirect from '<old>' to
@@ -68,6 +69,12 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   `git_net_url_apply_redirect` like `http.c`, passes the current address (not the first one) to the credentials callback, and
   frees `server.cred` (and forgets the mechanisms and the "address credentials presented" flag) whenever the scheme, host or
   port of the connection changes.
+- **One certificate per request** (`send_request`, `certificate_check`). After WinHTTP reported a certificate error, the
+  request was resent on a new connection with every certificate check off, and the callback then saw any certificate as
+  "valid". The first accepted certificate is now remembered for the request, and a connection that presents another one fails
+  with `GIT_ECERTIFICATE`. (The check of a retried request runs after the request went out, because WinHTTP reports the
+  certificate of an accepted-with-errors connection only then; the application's own rule, one certificate per operation,
+  closes the later connections.)
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c
@@ -122,18 +129,85 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  static int acquire_fallback_cred(
  	git_credential **cred,
  	const char *url,
-@@ -282,6 +305,7 @@
+@@ -282,8 +305,15 @@
  
  	return error;
  }
+-
+-static int certificate_check(winhttp_stream *s, int valid)
 +#endif
- 
- static int certificate_check(winhttp_stream *s, int valid)
++
++/*
++ * Simple Git Desktop: `accepted` holds the server certificate that the check of this request accepted first (DER). After
++ * WinHTTP reported a certificate error and the check accepted the certificate anyway, send_request switches the
++ * request's certificate checks off and sends it again, on a new connection. That connection would be accepted
++ * whoever answers; so a certificate other than the accepted one fails the request.
++ */
++static int certificate_check(winhttp_stream *s, int valid, git_str *accepted)
  {
-@@ -995,6 +1019,32 @@
+ 	int error;
+ 	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
+@@ -307,15 +337,28 @@
+ 		return -1;
+ 	}
+ 
++	if (accepted && accepted->size > 0 &&
++	    (accepted->size != cert_ctx->cbCertEncoded ||
++	     memcmp(accepted->ptr, cert_ctx->pbCertEncoded, accepted->size) != 0)) {
++		CertFreeCertificateContext(cert_ctx);
++		git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
++		return GIT_ECERTIFICATE;
++	}
++
+ 	git_error_clear();
+ 	cert.parent.cert_type = GIT_CERT_X509;
+ 	cert.data = cert_ctx->pbCertEncoded;
+ 	cert.len = cert_ctx->cbCertEncoded;
+ 	error = t->owner->connect_opts.callbacks.certificate_check((git_cert *) &cert, valid, t->server.url.host, t->owner->connect_opts.callbacks.payload);
+-	CertFreeCertificateContext(cert_ctx);
+ 
+ 	if (error == GIT_PASSTHROUGH)
+ 		error = valid ? 0 : GIT_ECERTIFICATE;
++
++	if (error == 0 && accepted && accepted->size == 0 &&
++	    git_str_set(accepted, (const char *)cert_ctx->pbCertEncoded, cert_ctx->cbCertEncoded) < 0)
++		error = -1;
++
++	CertFreeCertificateContext(cert_ctx);
+ 
+ 	if (error < 0 && git_error_last()->klass == GIT_ERROR_NONE)
+ 		git_error_set(GIT_ERROR_HTTP, "user cancelled certificate check");
+@@ -925,7 +968,7 @@
+ 	return success ? 0 : -1;
+ }
+ 
+-static int send_request(winhttp_stream *s, size_t len, bool chunked)
++static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
+ {
+ 	int request_failed = 1, error, attempts = 0;
+ 	DWORD ignore_flags, send_request_error;
+@@ -960,7 +1003,7 @@
+ 		if (!cert_valid ||
+ 			(!request_failed && s->status_sending_request_reached)) {
+ 			git_error_clear();
+-			if ((error = certificate_check(s, cert_valid)) < 0) {
++			if ((error = certificate_check(s, cert_valid, accepted)) < 0) {
+ 				if (git_error_last()->klass == GIT_ERROR_NONE)
+ 					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
+ 
+@@ -995,6 +1038,41 @@
  	return error;
  }
  
++static int send_request(winhttp_stream *s, size_t len, bool chunked)
++{
++	git_str accepted = GIT_STR_INIT;
++	int error = send_request_with(s, len, chunked, &accepted);
++
++	git_str_dispose(&accepted);
++	return error;
++}
++
 +/*
 + * Simple Git Desktop: what the credentials callback is told about the server: the address the connection has now
 + * (a redirect may have changed the scheme), without user information.
@@ -163,7 +237,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  static int acquire_credentials(
  	HINTERNET request,
  	winhttp_server *server,
-@@ -1032,13 +1082,10 @@
+@@ -1032,13 +1110,10 @@
  				return error;
  		}
  
@@ -181,7 +255,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1220,19 +1267,52 @@
+@@ -1220,19 +1295,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -243,7 +317,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1321,17 @@
+@@ -1241,11 +1349,17 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {

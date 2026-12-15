@@ -149,8 +149,8 @@ impl Git {
         let options = self.read_options();
         if options.status == ReadRoute::Command {
             return Err(unsupported_error(
-                "status",
-                "the read was forced onto the command route, which needs a Git program",
+                "read the status",
+                "the read is set to the command-line route, which is turned off",
             ));
         }
         let Some(worktree) = &location.worktree_path else {
@@ -165,9 +165,9 @@ impl Git {
             && count > options.native_status_entry_limit
         {
             return Err(unsupported_error(
-                "status",
+                "read the status",
                 format!(
-                    "the index has {count} entries, more than the {} the built-in status reads",
+                    "the index has {count} entries, more than the {} that are read",
                     options.native_status_entry_limit
                 ),
             ));
@@ -180,7 +180,7 @@ impl Git {
                 Ok(status)
             }
             Err(decline) if decline.is_transient() => Err(busy_error("status", decline.reason().to_string())),
-            Err(decline) => Err(unsupported_error("status", decline.reason().to_string())),
+            Err(decline) => Err(unsupported_error("read the status", decline.reason().to_string())),
         }
     }
 
@@ -239,17 +239,17 @@ impl Git {
         let lease = self
             .engine()
             .open(self, &directory, location)
-            .ok_or_else(|| unsupported_error("resolve HEAD", "the repository cannot be opened in-process"))?;
+            .ok_or_else(|| unsupported_error("read HEAD", "the repository cannot be opened"))?;
         let repository = lease.repository();
         match repository.head() {
             Ok(head) => match head.peel_to_commit() {
                 Ok(commit) => Ok(Some(commit.id().to_string())),
                 Err(error) => {
-                    Err(unsupported_error("resolve HEAD", format!("HEAD is not a commit ({})", error.message())))
+                    Err(unsupported_error("read HEAD", format!("HEAD is not a commit ({})", error.message())))
                 }
             },
             Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(None),
-            Err(error) => Err(unsupported_error("resolve HEAD", format!("HEAD cannot be read ({})", error.message()))),
+            Err(error) => Err(unsupported_error("read HEAD", format!("HEAD cannot be read ({})", error.message()))),
         }
     }
 

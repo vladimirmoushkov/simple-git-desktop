@@ -73,8 +73,8 @@ impl HeaderActions {
                 // without an attempt to run a Git program.
                 if git.is_native() {
                     let pending = anyhow::Error::new(sgd_core::Unsupported {
-                        operation: "Initialize".into(),
-                        requirement: "creating a repository has not been ported to the built-in Git engine".into(),
+                        operation: "create a repository".into(),
+                        requirement: "that is not available yet".into(),
                     });
                     this.operations.update(cx, |tracker, cx| {
                         tracker.report_error(OperationError::from_error(&pending, Some("Initialize")), cx)

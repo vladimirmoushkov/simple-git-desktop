@@ -292,8 +292,8 @@ impl TransportRoute {
         // A mode Core does not handle itself needs another program's environment around a Git program: the built-in
         // engine has no such program, so the route is not available (yet).
         Err(anyhow::Error::new(sgd_core::Unsupported {
-            operation: "Remote commands with this authentication mode".into(),
-            requirement: "the mode needs a Git program, and the built-in Git engine does not run one".into(),
+            operation: "use this sign-in mode for remote commands".into(),
+            requirement: "it is not available yet".into(),
         }))
     }
 }

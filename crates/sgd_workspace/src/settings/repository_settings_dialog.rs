@@ -490,8 +490,8 @@ impl RepositorySettingsDialog {
             },
             |dialog, error, _| {
                 dialog.speed_up_problem = Some(
-                    // The built-in engine's reason ("Speed up Git isn't supported by the built-in Git engine yet
-                    // (...)") is shown as it is: it is the answer, not a failure to read.
+                    // The app's own reason ("Simple Git Desktop can't use Speed up Git yet: ...") is shown as it
+                    // is: it is the answer, not a failure to read.
                     if let Some(unsupported) = sgd_core::unsupported(&error) {
                         unsupported.to_string()
                     } else if error.downcast_ref::<GitError>().is_some()

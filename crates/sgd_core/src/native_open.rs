@@ -51,7 +51,7 @@ fn trimmed(path: &Path) -> PathBuf {
 pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     let context = git.config_context();
     if let Err(reason) = context.activate() {
-        return Err(unsupported_error("open", reason.reason().to_string()));
+        return Err(unsupported_error("open this repository", reason.reason().to_string()));
     }
     let directory = trimmed(path);
     if !directory.is_dir() {
@@ -72,13 +72,16 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     let git_directory = trimmed(repository.path());
     let common_directory = trimmed(repository.commondir());
     let config = repository.config().map_err(|error| {
-        unsupported_error("open", format!("the repository's configuration cannot be read ({})", error.message()))
+        unsupported_error(
+            "open this repository",
+            format!("the repository's configuration cannot be read ({})", error.message()),
+        )
     })?;
     if let Some(decline) = crate::native::unreadable_include(&config) {
-        return Err(unsupported_error("open", decline.reason().to_string()));
+        return Err(unsupported_error("open this repository", decline.reason().to_string()));
     }
     if config_has(&config, "core.worktree") {
-        return Err(unsupported_error("open", "core.worktree is set"));
+        return Err(unsupported_error("open this repository", "core.worktree is set, which is not read yet"));
     }
     if repository.is_bare() {
         return Ok(RepositoryLocation { common_directory, git_directory, worktree_path: None, is_bare: true });
@@ -102,7 +105,10 @@ fn open_error(directory: &Path, ceilings: &[&Path], error: &git2::Error) -> anyh
             .iter()
             .any(|word| error.message().contains(word)) =>
         {
-            unsupported_error("open", format!("the repository format is not supported ({})", error.message()))
+            unsupported_error(
+                "open this repository",
+                format!("the repository format is not supported ({})", error.message()),
+            )
         }
         _ => git_error(format!("fatal: {}", error.message()), 128),
     }

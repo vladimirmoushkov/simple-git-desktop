@@ -36,16 +36,16 @@ impl Git {
         }
         self.used("history", commits.is_some());
         if commits.is_none() {
-            self.no_command_route("history", || {
+            self.no_command_route("read the history", || {
                 if options.history == ReadRoute::Command {
-                    "the read was forced onto the command route".to_string()
+                    "the read is set to the command-line route, which is turned off".to_string()
                 } else if skip + wanted > native::RECENT_HISTORY_LIMIT {
                     format!(
-                        "the built-in engine reads the newest {} commits; older ones need a Git program",
+                        "only the newest {} commits are read; older ones are not available yet",
                         native::RECENT_HISTORY_LIMIT
                     )
                 } else {
-                    "this history cannot be read in-process (a replaced or grafted commit, a commit message in another \
+                    "this history cannot be read yet (a replaced or grafted commit, a commit message in another \
                      encoding, or a setting that changes what Git shows)"
                         .to_string()
                 }
@@ -90,8 +90,8 @@ impl Git {
         if is_object_id(tip) {
             return Ok(tip.to_ascii_lowercase());
         }
-        self.no_command_route("history", || {
-            format!("{tip} is not a commit ID, and the built-in engine does not resolve names or revisions yet")
+        self.no_command_route("read the history", || {
+            format!("{tip} is not a commit ID, and branch names and revisions are not resolved yet")
         })?;
         let spec = format!("{tip}^{{commit}}");
         let result = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", &spec])?;
@@ -149,20 +149,17 @@ impl Git {
             return Ok(files);
         }
         self.used("commit_files", false);
-        self.no_command_route("the files of a commit", || {
+        self.no_command_route("read the files of a commit", || {
             if location.worktree_path.is_none() {
-                "a bare repository's commit files are not read in-process yet".to_string()
+                "the commit files of a bare repository are not read yet".to_string()
             } else if native::read_index_header(&location.git_directory.join("index"))
                 .is_none_or(|(_, count)| count > options.native_status_entry_limit)
             {
-                format!(
-                    "the index has more than the {} entries the built-in comparison reads",
-                    options.native_status_entry_limit
-                )
+                format!("the index has more than the {} entries that are read", options.native_status_entry_limit)
             } else {
-                "the comparison needs rename pairing, a submodule or a setting the built-in comparison does not \
-                 reproduce"
-                    .to_string()
+                "the comparison needs rename pairing, a submodule or a setting that is not reproduced \
+                 yet"
+                .to_string()
             }
         })?;
         self.commit_files_command(location, &commit, parent.as_deref())

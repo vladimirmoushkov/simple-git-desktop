@@ -34,10 +34,9 @@ fn every_way_to_run_git_is_refused_and_recorded() {
 
     for (error, operation) in [(&run, "status"), (&owned, "log"), (&helper, "diff-tree --stdin"), (&stream, "fetch")] {
         let found = unsupported(error).unwrap_or_else(|| panic!("{error:#} is not Unsupported"));
-        assert_eq!(found.operation, operation);
-        assert!(
-            error.to_string().starts_with(&format!("{operation} isn't supported by the built-in Git engine yet ("))
-        );
+        assert_eq!(found.operation, format!("do \"{operation}\""));
+        assert!(!error.to_string().contains("Git program"), "{error}");
+        assert!(error.to_string().starts_with(&format!("Simple Git Desktop can't do \"{operation}\" yet: ")));
     }
     assert_eq!(git.cli_attempts(), ["status", "log", "diff-tree --stdin", "fetch"]);
     assert!(Git::cli_attempts_total() >= before + 4);
@@ -72,14 +71,14 @@ fn locations_version_and_warm_up_start_nothing() {
 
 #[test]
 fn unsupported_is_not_a_git_error_a_cancellation_or_an_io_error() {
-    let unsupported_error = unsupported_error("fetch", "it needs a Git program");
+    let unsupported_error = unsupported_error("fetch the remote", "that is not available yet");
     assert!(unsupported(&unsupported_error).is_some());
     // Found through added context as well.
     let wrapped = unsupported_error.context("while fetching");
-    assert_eq!(unsupported(&wrapped).unwrap().requirement, "it needs a Git program");
+    assert_eq!(unsupported(&wrapped).unwrap().requirement, "that is not available yet");
     assert_eq!(
         wrapped.chain().last().unwrap().to_string(),
-        "fetch isn't supported by the built-in Git engine yet (it needs a Git program)."
+        "Simple Git Desktop can't fetch the remote yet: that is not available yet."
     );
 
     assert!(unsupported(&git_error("fatal: not a git repository", 128)).is_none());
@@ -96,7 +95,7 @@ fn busy_is_its_own_error_never_unsupported() {
     let found = busy(&error).expect("busy");
     assert_eq!(found.operation, "status");
     let text = found.to_string();
-    assert!(text.contains("Try again") && !text.contains("isn't supported"), "{text}");
+    assert!(text.contains("Try again") && !text.contains("can't"), "{text}");
     assert!(busy(&unsupported_error("status", "x")).is_none());
     assert!(busy(&git_error("fatal", 128)).is_none());
 }

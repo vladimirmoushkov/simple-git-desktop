@@ -136,8 +136,7 @@ fn what_the_engine_cannot_read_yet_is_an_error_naming_it_never_a_clean_checkout(
     common::run(&checkout, &["mv", "a.txt", "b.txt"]);
     let (harness, git) = start(cx, Some(&checkout));
     let error = error_text(&harness, cx).expect("an error is shown");
-    assert!(error.contains("isn't supported by the built-in Git engine yet"), "{error}");
-    assert!(error.contains("status"), "{error}");
+    assert!(error.contains("Simple Git Desktop can't read the status yet: "), "{error}");
     assert!(!error.contains("Git was not found") && !error.to_lowercase().contains("install git"), "{error}");
     assert!(!harness.controller.read_with(cx, |c, _| c.has_session()), "no session is a clean checkout");
     // The decline is a reason, not a process: nothing asked for a Git program.
@@ -154,7 +153,7 @@ fn a_read_forced_onto_the_command_route_is_unsupported_not_a_process(cx: &mut Te
     let harness = Harness::start(cx, git.clone(), Some(&checkout), None, Rc::new(folder), |_: &mut AppSettings| {});
     assert!(common::pump(cx, |cx| harness.operations.read_with(cx, |o, _| o.has_error())));
     let error = error_text(&harness, cx).unwrap();
-    assert!(error.contains("isn't supported by the built-in Git engine yet"), "{error}");
+    assert!(error.contains("Simple Git Desktop can't read the status yet: "), "{error}");
     assert_nothing_asked_for_git(&git);
 }
 
@@ -167,7 +166,7 @@ fn a_missing_folder_and_a_folder_that_is_not_a_repository_fail_as_git_fails(cx: 
     for path in [plain, missing] {
         let (harness, git) = start(cx, Some(&path));
         let error = error_text(&harness, cx).expect("an error is shown");
-        assert!(!error.contains("isn't supported by the built-in Git engine"), "{error}");
+        assert!(!error.contains("Simple Git Desktop can't"), "{error}");
         assert!(!error.contains("Git was not found"), "{error}");
         assert!(!harness.controller.read_with(cx, |c, _| c.has_session()));
         assert_nothing_asked_for_git(&git);

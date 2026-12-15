@@ -38,7 +38,7 @@ pub(crate) fn git_error(message: impl Into<String>, exit_code: i32) -> anyhow::E
 /// [`unsupported`] finds it in an `anyhow::Error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported {
-    /// What was asked, in words a person reads ("status", "history", "fetch").
+    /// What was asked, as a phrase that follows "can't" ("read the status", "read the history", "do \"fetch\"").
     pub operation: String,
     /// What is missing, or why the in-process read declined ("the index has more than 12000 entries").
     pub requirement: String,
@@ -46,7 +46,7 @@ pub struct Unsupported {
 
 impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} isn't supported by the built-in Git engine yet ({}).", self.operation, self.requirement)
+        write!(f, "Simple Git Desktop can't {} yet: {}.", self.operation, self.requirement)
     }
 }
 
@@ -741,8 +741,8 @@ impl GitProcess {
                 }
             }
             return Err(unsupported_error(
-                operation,
-                "it needs a Git program, which the built-in Git engine does not run",
+                format!("do \"{operation}\""),
+                "that part of Git is not built into Simple Git Desktop",
             ));
         };
         // Local commands (reads and writes, including hooks) start the real binary with the wrapper's environment

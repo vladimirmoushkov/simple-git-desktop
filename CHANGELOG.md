@@ -5,10 +5,10 @@
 ### Changed
 
 - The app reads repositories with its own built-in Git engine. It no longer looks for a Git installation: the Settings "Git executable" field, the "Git is required" panel on the Welcome view, Get Git and Check again are gone, and Settings shows the engine instead. A Git path saved by an earlier version is kept in the settings file and not used.
-- What the built-in engine cannot do yet fails with a message that names the operation and the reason, for example "status isn't supported by the built-in Git engine yet (…)". It is never shown as a clean checkout.
+- What the app cannot do yet fails with a message that names the operation and the reason, for example "Simple Git Desktop can't read the status yet: …". It is never shown as a clean checkout.
 - A commit's context menu has "Copy commit details" in place of "Show commit in terminal".
 - Copy diagnostics names the Git engine instead of the Git version and path.
-- Speed up Git is not available with the built-in engine yet: Repository settings says so under its box, and the one-time offer is not made. A repository that another Git program is writing to (a held `index.lock`) still opens; a read that raced with another program says to try again instead of "isn't supported". The "dubious ownership" message names the top-level folder and no longer shows a command to run.
+- Speed up Git is not available with the built-in engine yet: Repository settings says so under its box, and the one-time offer is not made. A repository that another Git program is writing to (a held `index.lock`) still opens; a read that raced with another program says to try again instead of "can't … yet". An open that meets such a race is read once more before it fails. The "dubious ownership" message names the top-level folder and no longer shows a command to run.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

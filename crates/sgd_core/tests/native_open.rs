@@ -178,7 +178,7 @@ fn an_extension_libgit2_does_not_know_is_unsupported_not_guessed() {
     let git = native();
     let error = git.open(&repo).unwrap_err();
     let found = unsupported(&error).unwrap_or_else(|| panic!("{error:#}"));
-    assert_eq!(found.operation, "open");
+    assert_eq!(found.operation, "open this repository");
     assert!(git.cli_attempts().is_empty());
 }
 

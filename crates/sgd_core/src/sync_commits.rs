@@ -26,8 +26,8 @@ impl Git {
             return Ok(tips);
         }
         self.used("sync_tips", false);
-        self.no_command_route("HEAD and its upstream", || {
-            "the built-in engine could not read the branch, its upstream or HEAD in-process".to_string()
+        self.no_command_route("read HEAD and its upstream", || {
+            "the branch, its upstream or HEAD could not be read".to_string()
         })?;
         let directory = location.command_directory();
         let head = self.run(directory, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
@@ -117,8 +117,8 @@ impl Git {
         range: &[String],
         limit: usize,
     ) -> Result<GitCommitRange> {
-        self.no_command_route("the commits of a range", || {
-            "listing the commits between two points is not read in-process yet".to_string()
+        self.no_command_route("read the commits of a range", || {
+            "listing the commits between two points is not available yet".to_string()
         })?;
         let directory = location.command_directory();
         let mut args: Vec<String> = vec![

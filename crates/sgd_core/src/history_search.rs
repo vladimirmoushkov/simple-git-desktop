@@ -35,12 +35,11 @@ impl Git {
             return Ok(StreamPage { number: page, items, has_next: false });
         }
         self.used("history", false);
-        self.no_command_route("searching the commit messages", || {
+        self.no_command_route("search the commit messages", || {
             if looks_like_commit_id(search) {
-                "the commit named by that ID could not be read in-process, and a message search needs a Git program"
-                    .to_string()
+                "the commit named by that ID could not be read, and a message search is not available yet".to_string()
             } else {
-                "a message search is not read in-process yet".to_string()
+                "a message search is not available yet".to_string()
             }
         })?;
         let criteria = self.history_arguments(location, tip, Some(search))?;

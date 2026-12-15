@@ -45,9 +45,15 @@ fn assert_declined<T: std::fmt::Debug>(result: anyhow::Result<T>, git: &Git, cas
     let found = unsupported(&error).unwrap_or_else(|| panic!("{case}: not Unsupported: {error:#}")).clone();
     assert!(!found.requirement.is_empty(), "{case}: no reason");
     assert!(
-        !found.requirement.contains("which the built-in Git engine does not run"),
+        !found.requirement.contains("not built into Simple Git Desktop"),
         "{case}: the reason is the refused command's, not the decline's: {found:?}"
     );
+    // The wording is plain: no jargon, and never a hint that installing Git would help.
+    let text = error.to_string();
+    for word in ["in-process", "Git program", "command route", "built-in"] {
+        assert!(!text.contains(word), "{case}: {word:?} in {text:?}");
+    }
+    assert!(text.starts_with("Simple Git Desktop can't "), "{case}: {text}");
     assert!(git.cli_attempts().is_empty(), "{case}: a Git program was asked for: {:?}", git.cli_attempts());
     found
 }
@@ -75,7 +81,7 @@ fn history_older_than_the_newest_256_commits_is_unsupported_with_its_reason() {
     // Page 2 starts at 200 and asks for 201: past what the engine reads.
     let found = assert_declined(f.git.history_page(&f.location, &f.tip, 1, 200), &f.git, "page 2");
     assert!(found.requirement.contains("256"), "{found:?}");
-    assert_eq!(found.operation, "history");
+    assert_eq!(found.operation, "read the history");
     // A name that is not a commit ID is not resolved by a Git program either.
     assert_declined(f.git.history_page(&f.location, "main", 0, 200), &f.git, "a branch name");
 }
@@ -135,10 +141,15 @@ fn a_patch_that_is_not_made_in_process_is_unsupported_with_its_reason() {
     full.full_context = true;
     assert_declined(f.git.patch(&f.location, &full), &f.git, "full context");
     // The text of a side for colouring that the in-process read cannot give.
+    // Control: the committed text of a.txt is read in-process.
+    let control = f.git.side_text(&f.location, &worktree_request(&f, DiffKind::Index), false).expect("control");
+    assert!(control.is_some_and(|text| text.contains("one changed")));
+    assert!(f.git.cli_attempts().is_empty());
+    // A request made for a folder other than the checkout is not read in-process.
     let mut side = worktree_request(&f, DiffKind::Index);
-    side.path = "missing.txt".into();
-    let _ = f.git.side_text(&f.location, &side, false);
-    assert!(f.git.cli_attempts().is_empty(), "side_text: {:?}", f.git.cli_attempts());
+    side.directory = f.path.parent().expect("a parent folder").to_path_buf();
+    let found = assert_declined(f.git.side_text(&f.location, &side, false), &f.git, "side_text");
+    assert_eq!(found.operation, "read the text of a file for syntax colouring");
 }
 
 #[test]
@@ -203,7 +214,7 @@ fn speed_up_git_is_unsupported_with_its_reason_before_anything_is_asked_for() {
     let f = fixture("native_speed_up");
     let cancel = Cancel::new();
     let found = assert_declined(f.git.read_speed_up(&f.location, &cancel), &f.git, "read");
-    assert_eq!(found.operation, "Speed up Git");
+    assert_eq!(found.operation, "use Speed up Git");
     assert_declined(f.git.apply_speed_up(&f.location, &cancel), &f.git, "apply");
     assert_declined(f.git.remove_speed_up(&f.location, &cancel), &f.git, "remove");
 }

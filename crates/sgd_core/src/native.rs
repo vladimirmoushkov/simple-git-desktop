@@ -537,9 +537,7 @@ pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
 pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
     let mut entries = config.entries(Some("^includeif\\.hasconfig:")).ok()?;
     entries.next().is_some().then(|| {
-        Decline::new(
-            "a configuration file has includeIf \"hasconfig:\", which the built-in Git engine does not follow yet",
-        )
+        Decline::new("a configuration file has includeIf \"hasconfig:\", which Simple Git Desktop does not follow yet")
     })
 }
 
@@ -855,9 +853,11 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     for entry in statuses.iter() {
         let path = entry.path().or_decline("a path is not valid text")?;
-        changes.push(workspace_change(path, entry.status()).or_decline(
-            "a change is a kind the built-in status does not describe yet (conflict, type change, folder, submodule)",
-        )?);
+        changes.push(
+            workspace_change(path, entry.status()).or_decline(
+                "a change is a kind that is not described yet (conflict, type change, folder, submodule)",
+            )?,
+        );
     }
     // Report Git's rename pairing when both sides of a staged move may be present.
     if changes.iter().any(|c| c.index_code == 'A') && changes.iter().any(|c| c.index_code == 'D') {

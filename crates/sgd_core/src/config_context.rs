@@ -105,7 +105,7 @@ impl ConfigContext {
                 match xdg.as_ref().map(|x| x.join("git")) {
                     Some(folder) if folder.join("config").exists() => {
                         xdg_conflict = Some(Decline::new(format!(
-                            "{} exists, Git ignores it while GIT_CONFIG_GLOBAL is set, and the built-in Git engine cannot skip it",
+                            "{} exists, Git ignores it while GIT_CONFIG_GLOBAL is set, and Simple Git Desktop cannot skip it",
                             folder.join("config").display()
                         )));
                         paths.xdg = Some(nothing.clone());
@@ -187,7 +187,7 @@ impl ConfigContext {
 
         for name in CHANGING {
             if non_empty(variable(name)).is_some() {
-                blocked = Some(Decline::new(format!("{name} is set and the built-in Git engine does not read it")));
+                blocked = Some(Decline::new(format!("{name} is set, which Simple Git Desktop does not read")));
                 break;
             }
         }
@@ -206,9 +206,7 @@ impl ConfigContext {
                             .iter()
                             .any(|prefix| key.starts_with(prefix));
                     (!harmless).then(|| {
-                        Decline::new(format!(
-                            "GIT_CONFIG_COUNT sets {key}, which the built-in Git engine does not read"
-                        ))
+                        Decline::new(format!("GIT_CONFIG_COUNT sets {key}, which Simple Git Desktop does not read"))
                     })
                 }),
                 _ => Some(Decline::new("GIT_CONFIG_COUNT is not a usable number".to_string())),
@@ -306,7 +304,7 @@ fn plan(active: Option<&(SearchPaths, Owner)>, wanted: &SearchPaths, owner: Owne
         Some((_, Owner::Command)) if owner == Owner::Native => Plan::Set,
         // And a command Git's alignment never replaces it: the command route asks Git itself instead.
         Some((_, Owner::Native)) if owner == Owner::Command => {
-            Plan::Refuse("the built-in engine owns libgit2's search paths in this process")
+            Plan::Refuse("Simple Git Desktop owns libgit2's search paths in this process")
         }
         Some(_) => Plan::Refuse(
             "libgit2 was already set up for another configuration in this process (search paths are process-wide)",

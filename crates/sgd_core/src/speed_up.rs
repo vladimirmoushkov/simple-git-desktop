@@ -117,8 +117,8 @@ impl Git {
     /// "Speed up Git" turns on Git's own file monitor and untracked cache, which only a Git program can run: the
     /// built-in engine refuses before it asks for one.
     fn no_speed_up_in_native(&self) -> Result<()> {
-        self.no_command_route("Speed up Git", || {
-            "it sets up Git's file monitor and untracked cache, which need a Git program".to_string()
+        self.no_command_route("use Speed up Git", || {
+            "it sets up Git's file monitor and untracked cache, which Simple Git Desktop does not run".to_string()
         })
     }
 

@@ -55,8 +55,8 @@ impl Git {
             return Ok(parse_stash_list(&native));
         }
         self.used("stash", false);
-        self.no_command_route("the stash list", || {
-            "the repository uses a feature the built-in reads do not follow yet (the reftable format, replaced or grafted commits, a shallow clone or an unusual reflog)"
+        self.no_command_route("read the stash list", || {
+            "the repository uses a feature that is not followed yet (the reftable format, replaced or grafted commits, a shallow clone or an unusual reflog)"
                 .to_string()
         })?;
         let result = self.run(directory, &["stash", "list", "-z", "--no-show-signature", STASH_FORMAT])?;

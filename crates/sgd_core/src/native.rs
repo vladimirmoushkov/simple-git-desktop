@@ -780,7 +780,10 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
             }
         }
         None => {
-            if !repo.is_empty().unwrap_or(false) {
+            // No index file is an empty index only while HEAD is unborn, whatever its branch is called (a repository
+            // is "empty" for libgit2 only when HEAD names `init.defaultBranch`).
+            let unborn = matches!(repo.head(), Err(error) if error.code() == git2::ErrorCode::UnbornBranch);
+            if !unborn {
                 return Err(Decline::new("the repository has commits but no index"));
             }
         }
@@ -855,6 +858,8 @@ fn read_status_with(git: &Git, location: &RepositoryLocation, no_renames: bool) 
         // The answer is the whole status, as `git status` without `--ignore-submodules`: what changed inside each
         // submodule is in it.
         submodule_content: true,
+        unread: Vec::new(),
+        refused: None,
     })
 }
 

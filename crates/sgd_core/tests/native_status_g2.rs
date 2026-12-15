@@ -259,3 +259,330 @@ fn d1_a_refused_status_still_gives_head_and_the_branch() {
     assert!(got.refused.as_deref().is_some_and(|reason| reason.contains("split")), "{got:?}");
     assert!(built_in.cli_attempts().is_empty());
 }
+
+/// A small deterministic generator (SplitMix64), so a failing case is reproduced by its seed.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+}
+
+/// The seed of this run: `SGD_RENAME_SEED` when set, else the clock. Printed, so a failure can be replayed.
+fn seed(part: u64) -> u64 {
+    let base = std::env::var("SGD_RENAME_SEED").ok().and_then(|text| text.parse::<u64>().ok()).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)
+    });
+    println!("SGD_RENAME_SEED={base} part={part}");
+    base.wrapping_add(part.wrapping_mul(0x1234_5678_9ABC))
+}
+
+fn lines_of(random: &mut Random, count: usize, tag: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| {
+            let words = 2 + random.below(6);
+            let mut line = format!("file{tag} line{i}");
+            for _ in 0..words {
+                line.push_str(&format!(" w{}", random.below(40)));
+            }
+            line
+        })
+        .collect()
+}
+
+fn join(lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+/// One generated case: a base commit, then a random set of moves, edits, copies, deletions and additions, staged.
+fn generate_case(random: &mut Random, root: &Path) -> Vec<(String, Option<String>)> {
+    let dirs = ["", "a/", "b/", "c/d/", "lib/"];
+    let names = ["main.py", "util.py", "parser.py", "notes.txt", "x.c", "data.json", "readme.md", "mod.rs"];
+    let count = 2 + random.below(13);
+    let mut files: Vec<(String, Vec<String>)> = Vec::new();
+    for index in 0..count {
+        let name = if random.chance(30) {
+            names[random.below(names.len())].to_string()
+        } else {
+            format!("f{index}_{}", names[random.below(names.len())])
+        };
+        let path = format!("{}{}", dirs[random.below(dirs.len())], name);
+        if files.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        let lines = match random.below(10) {
+            0 => Vec::new(),
+            1 => lines_of(random, 1, index),
+            2 if !files.is_empty() => files[random.below(files.len())].1.clone(),
+            _ => {
+                let size = 6 + random.below(30);
+                lines_of(random, size, index)
+            }
+        };
+        files.push((path, lines));
+    }
+    for (path, lines) in &files {
+        let full = root.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, if lines.is_empty() { String::new() } else { join(lines) }).unwrap();
+    }
+    run(root, &["add", "-A"]);
+    run(root, &["commit", "--quiet", "-m", "base"]);
+    let mut log = Vec::new();
+    let mut occupied: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+    for (path, lines) in files {
+        match random.below(10) {
+            0..=1 => {
+                // Deleted.
+                std::fs::remove_file(root.join(&path)).unwrap();
+                log.push((path, None));
+            }
+            2..=5 => {
+                // Moved, kept or with a new name, maybe edited.
+                let basename = path.rsplit('/').next().unwrap().to_string();
+                let new_name = if random.chance(50) { basename } else { format!("n{}_{}", random.below(100), basename) };
+                let new_path = format!("{}{}", dirs[random.below(dirs.len())], new_name);
+                if occupied.contains(&new_path) {
+                    continue;
+                }
+                let mut edited = lines.clone();
+                if !edited.is_empty() && random.chance(60) {
+                    let edits = 1 + random.below(edited.len().max(2) / 2 + 1);
+                    for _ in 0..edits {
+                        let at = random.below(edited.len());
+                        edited[at] = format!("edited {} {}", random.below(1000), edited[at]);
+                    }
+                }
+                std::fs::remove_file(root.join(&path)).unwrap();
+                let full = root.join(&new_path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, if edited.is_empty() { String::new() } else { join(&edited) }).unwrap();
+                occupied.push(new_path.clone());
+                log.push((path, Some(new_path)));
+            }
+            6 => {
+                // A copy: the file stays, and a second one with its content (maybe edited) is added.
+                let new_path = format!("{}copy_{}", dirs[random.below(dirs.len())], path.rsplit('/').next().unwrap());
+                if occupied.contains(&new_path) {
+                    continue;
+                }
+                let mut edited = lines.clone();
+                if !edited.is_empty() && random.chance(50) {
+                    let at = random.below(edited.len());
+                    edited[at] = format!("changed {}", edited[at]);
+                }
+                let full = root.join(&new_path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, if edited.is_empty() { String::new() } else { join(&edited) }).unwrap();
+                occupied.push(new_path);
+            }
+            _ => {}
+        }
+    }
+    if random.chance(40) {
+        let size = 5 + random.below(10);
+        let extra = lines_of(random, size, 9999);
+        let path = format!("{}new_{}.txt", dirs[random.below(dirs.len())], random.below(100));
+        if !occupied.contains(&path) {
+            let full = root.join(&path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, join(&extra)).unwrap();
+        }
+    }
+    run(root, &["add", "-A"]);
+    log
+}
+
+fn compare_random_cases(part: u64, cases: usize) {
+    let seed = seed(part);
+    let mut random = Random(seed);
+    let sandbox = Sandbox::new(&format!("g2_d6_random_{part}"));
+    for case in 0..cases {
+        let root = sandbox.path(&[&format!("case{case}")]);
+        std::fs::create_dir_all(&root).unwrap();
+        run(&root, &["init", "--quiet", "--initial-branch=main"]);
+        run(&root, &["config", "core.autocrlf", "false"]);
+        generate_case(&mut random, &root);
+        let what = format!("random case {case} of part {part} (SGD_RENAME_SEED base {seed})");
+        // SGD_RENAME_KEEP=<folder> keeps a copy of every generated case there, to look at a mismatch.
+        if let Ok(keep) = std::env::var("SGD_RENAME_KEEP") {
+            let target = Path::new(&keep).join(format!("part{part}-case{case}"));
+            let _ = std::fs::remove_dir_all(&target);
+            copy_tree(&root, &target);
+        }
+        assert_same(&root, &format!("{what}: the staged status"));
+        run(&root, &["commit", "--quiet", "--allow-empty", "-m", "moves"]);
+        let tip = run(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        let oracle = common::git();
+        let location = oracle.open(&root).expect("open");
+        let want = oracle.commit_files_command(&location, &tip, None).expect("git diff-tree");
+        let built_in = native();
+        let location = built_in.open(&root).expect("open");
+        let got = built_in.commit_files(&location, &tip, None).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!(format!("{want:#?}"), format!("{got:#?}"), "{what}: the files of the commit");
+        assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
+        sgd_core_cleanup(&root);
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            let _ = std::fs::copy(entry.path(), target);
+        }
+    }
+}
+
+fn sgd_core_cleanup(root: &Path) {
+    common::try_delete(root);
+}
+
+macro_rules! random_part {
+    ($name:ident, $part:expr) => {
+        /// D6: staged renames and the files of a commit, generated at random, equal Git's (60 cases a part).
+        #[test]
+        fn $name() {
+            compare_random_cases($part, 60);
+        }
+    };
+}
+random_part!(d6_random_cases_part_1, 1);
+random_part!(d6_random_cases_part_2, 2);
+random_part!(d6_random_cases_part_3, 3);
+random_part!(d6_random_cases_part_4, 4);
+
+fn write_many(sandbox: &Sandbox, root: &Path, files: &[(String, String)]) {
+    for (name, text) in files {
+        sandbox.write(root, name, text);
+    }
+}
+
+/// D6: `src/parser.py` moves to `lib/parser.py` with some lines edited while a closer copy `lib/parser_old.py` is
+/// added. Git 2.46.2 pairs the same file name when it is at least 75 % alike (6 edited lines: 75 %), and the closer
+/// copy otherwise (7 or 8 edited lines); the review expected the file name to win always. Measured against Git.
+#[test]
+fn d6_a_name_match_wins_from_75_percent_and_a_closer_copy_below() {
+    for (edited, name_wins) in [(5usize, true), (6, true), (7, false), (8, false)] {
+        let sandbox = Sandbox::new(&format!("g2_d6_basename_{edited}"));
+        let original: Vec<String> = (0..30).map(|i| format!("line number {i} of the parser source file")).collect();
+        let path = repo(&sandbox, &[("src/parser.py", &join(&original))]);
+        let mut moved = original.clone();
+        for line in moved.iter_mut().take(edited) {
+            line.push_str(" edited");
+        }
+        let mut closer = original.clone();
+        closer[3].push_str(" slightly");
+        std::fs::remove_file(path.join("src/parser.py")).unwrap();
+        sandbox.write(&path, "lib/parser.py", &join(&moved));
+        sandbox.write(&path, "lib/parser_old.py", &join(&closer));
+        run(&path, &["add", "-A"]);
+        let got = assert_same(&path, &format!("a name match against a closer copy, {edited} edited lines"));
+        let winner = if name_wins { "lib/parser.py" } else { "lib/parser_old.py" };
+        assert!(
+            got.changes.iter().any(|c| c.path == winner && c.old_path.as_deref() == Some("src/parser.py")),
+            "{edited}: {got:?}"
+        );
+    }
+}
+
+/// D6: moving 32 or more files, and two empty files, no longer refuses the status (and the answer is Git's).
+#[test]
+fn d6_many_moved_files_and_empty_files_have_a_status() {
+    let sandbox = Sandbox::new("g2_d6_many");
+    let mut random = Random(7);
+    let mut files: Vec<(String, String)> = (0..60)
+        .map(|i| (format!("old/file{i}.txt"), join(&lines_of(&mut random, 12, i))))
+        .collect();
+    files.push(("empty1".into(), String::new()));
+    files.push(("empty2".into(), String::new()));
+    let path = sandbox.init("repo");
+    write_many(&sandbox, &path, &files);
+    sandbox.commit(&path, "base");
+    std::fs::create_dir_all(path.join("new")).unwrap();
+    for i in 0..60 {
+        std::fs::rename(path.join(format!("old/file{i}.txt")), path.join(format!("new/renamed{i}.txt"))).unwrap();
+    }
+    std::fs::rename(path.join("empty1"), path.join("moved_empty1")).unwrap();
+    std::fs::rename(path.join("empty2"), path.join("moved_empty2")).unwrap();
+    run(&path, &["add", "-A"]);
+    let got = assert_same(&path, "sixty files and two empty files moved");
+    assert_eq!(got.changes.iter().filter(|c| c.index_code == 'R').count(), 62, "{got:?}");
+}
+
+/// D6: the rename limit. 250 files each renamed to a new name with an edit (so only the score pairs them).
+#[test]
+fn d6_the_rename_limit_is_git_s() {
+    let sandbox = Sandbox::new("g2_d6_limit");
+    let mut random = Random(11);
+    let path = sandbox.init("repo");
+    let mut texts = Vec::new();
+    for i in 0..250 {
+        let text = join(&lines_of(&mut random, 10, i));
+        sandbox.write(&path, &format!("d/f{i}.txt"), &text);
+        texts.push(text);
+    }
+    sandbox.commit(&path, "base");
+    for (i, text) in texts.iter().enumerate() {
+        std::fs::remove_file(path.join(format!("d/f{i}.txt"))).unwrap();
+        sandbox.write(&path, &format!("e/g{i}.txt"), &format!("{text}one more line\n"));
+    }
+    run(&path, &["add", "-A"]);
+    assert_same(&path, "250 renames with edits");
+}
+
+/// D6: a commit that adds 501 files and deletes one has its file list.
+#[test]
+fn d6_a_commit_with_501_added_files_and_one_deleted_has_its_files() {
+    let sandbox = Sandbox::new("g2_d6_501");
+    let path = repo(&sandbox, &[("gone.txt", "gone\nfor good\nand more text here\n")]);
+    std::fs::remove_file(path.join("gone.txt")).unwrap();
+    for i in 0..501 {
+        sandbox.write(&path, &format!("many/f{i}.txt"), &format!("file {i}\n"));
+    }
+    let tip = sandbox.commit(&path, "many");
+    let oracle = common::git();
+    let want = oracle.commit_files_command(&oracle.open(&path).unwrap(), &tip, None).unwrap();
+    let built_in = native();
+    let got = built_in.commit_files(&built_in.open(&path).unwrap(), &tip, None).expect("the files of the commit");
+    assert_eq!(format!("{want:?}"), format!("{got:?}"));
+    assert!(built_in.cli_attempts().is_empty());
+}
+
+/// D14: `git mv` of a submodule is a rename, as Git lists it.
+#[test]
+fn d14_a_moved_submodule_is_a_rename() {
+    let sandbox = Sandbox::new("g2_d14");
+    let library = sandbox.init("library");
+    sandbox.write(&library, "lib.txt", "library\n");
+    sandbox.commit(&library, "lib");
+    let path = repo(&sandbox, &[("a.txt", "a\n")]);
+    run_file_allowed(&path, &["submodule", "add", "--quiet", library.to_str().unwrap(), "vendor/lib"]);
+    run(&path, &["commit", "--quiet", "-m", "submodule"]);
+    std::fs::create_dir_all(path.join("third")).unwrap();
+    run_file_allowed(&path, &["mv", "vendor/lib", "third/lib"]);
+    let got = assert_same(&path, "a submodule moved");
+    assert!(got.changes.iter().any(|c| c.index_code == 'R' && c.path == "third/lib"), "{got:?}");
+}
+
+fn run_file_allowed(directory: &Path, args: &[&str]) -> String {
+    let mut full = vec!["-c", "protocol.file.allow=always"];
+    full.extend_from_slice(args);
+    run(directory, &full)
+}

@@ -27,6 +27,7 @@ mod model;
 mod mutation;
 mod native;
 mod native_open;
+mod native_renames;
 mod native_patch;
 pub mod native_write;
 mod network;

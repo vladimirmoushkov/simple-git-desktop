@@ -5,15 +5,15 @@
 use std::collections::HashMap;
 
 /// diffcore.h `MAX_SCORE`.
-pub(super) const MAX_SCORE: u64 = 60_000;
+pub(crate) const MAX_SCORE: u64 = 60_000;
 /// diffcore.h `DEFAULT_RENAME_SCORE`: the 50 % `-M` uses.
-pub(super) const MINIMUM_SCORE: u64 = 30_000;
+pub(crate) const MINIMUM_SCORE: u64 = 30_000;
 /// diffcore-delta.c `HASHBASE`.
 const HASHBASE: u32 = 107_927;
 
 /// diffcore-delta.c `hash_chars`: the bytes of `data` cut into lines of at most 64 bytes, each hashed, as a list of
 /// (hash, total bytes of the lines with that hash) in hash order. `is_text` makes the hash skip the CR of a CRLF.
-fn span_hashes(data: &[u8], is_text: bool) -> Vec<(u32, u32)> {
+pub(crate) fn span_hashes(data: &[u8], is_text: bool) -> Vec<(u32, u32)> {
     let mut totals: HashMap<u32, u32> = HashMap::new();
     let (mut accum1, mut accum2, mut n) = (0u32, 0u32, 0u32);
     for (i, &byte) in data.iter().enumerate() {

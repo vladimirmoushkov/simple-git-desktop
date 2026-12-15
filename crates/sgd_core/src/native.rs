@@ -5,6 +5,7 @@
 
 use crate::Git;
 use crate::model::*;
+use crate::native_renames::{Candidate, pair_renames};
 use crate::parse::operation;
 use crate::process::{Decline, OrDecline, full_path};
 use git2::{Delta, Oid, Repository, StatusOptions};
@@ -785,7 +786,8 @@ fn collect_changes(
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .include_ignored(false)
-        .renames_head_to_index(renames)
+        // Git pairs the deleted and the created files itself (`native_renames`), in its own order of preference.
+        .renames_head_to_index(false)
         .renames_index_to_workdir(false);
     let statuses = repo.statuses(Some(&mut options)).or_decline("libgit2 could not read the status")?;
     // Which stages each unmerged path has (1 base, 2 ours, 3 theirs): the letters of the `u` records.
@@ -799,9 +801,11 @@ fn collect_changes(
         Some(tip) => Some(repo.find_commit(tip).and_then(|c| c.tree()).or_decline("HEAD's tree cannot be read")?),
         None => None,
     };
-    // The blobs the staged additions and deletions (and rename ends) carry: equal blobs on two files of one side are
-    // ties Git and libgit2 may break differently.
-    let (mut sources, mut targets): (Vec<Oid>, Vec<Oid>) = (Vec::new(), Vec::new());
+    // The staged deletions and additions Git may pair as renames: the row each is, and the file.
+    let mut sources: Vec<(usize, Candidate)> = Vec::new();
+    let mut targets: Vec<(usize, Candidate)> = Vec::new();
+    // Submodule rows, described once the renames are known (a moved submodule is no longer in `.gitmodules`).
+    let mut submodules: Vec<(usize, git2::Status)> = Vec::new();
     let mut changes: Vec<Change> = Vec::with_capacity(statuses.len());
     let refused: HashSet<String> = exceptions.unread.iter().map(|unread| unread.path.clone()).collect();
     for entry in statuses.iter() {
@@ -858,17 +862,6 @@ fn collect_changes(
             continue;
         }
         let head_to_index = entry.head_to_index();
-        if let Some(delta) = &head_to_index {
-            match delta.status() {
-                Delta::Added => targets.push(delta.new_file().id()),
-                Delta::Deleted => sources.push(delta.old_file().id()),
-                Delta::Renamed => {
-                    targets.push(delta.new_file().id());
-                    sources.push(delta.old_file().id());
-                }
-                _ => {}
-            }
-        }
         // A submodule is a gitlink in the index or in HEAD (the deltas' modes are not asked: git2 panics on modes it
         // does not know).
         let gitlink = index.and_then(|index| index.find(path)).is_some_and(|entry| entry.mode == 0o160000)
@@ -895,6 +888,9 @@ fn collect_changes(
             // as two records, libgit2 as one entry with both flags.
             let mut deleted = plain_change(path);
             deleted.index_code = 'D';
+            if let Some(delta) = &head_to_index {
+                sources.push((changes.len(), Candidate { path: path.to_string(), id: delta.old_file().id(), mode: head_mode(&head_tree, path) }));
+            }
             changes.push(deleted);
             let mut untracked = plain_change(path);
             untracked.index_code = '?';
@@ -907,29 +903,92 @@ fn collect_changes(
             Some(change) => change,
             None => return Err(Decline::new("a change is a kind that is not described yet")),
         };
-        if state.contains(git2::Status::INDEX_RENAMED) {
-            // libgit2 names a renamed entry by its old path; Git's record is the new path, then the old one.
-            let delta = head_to_index.as_ref().or_decline("a rename has no HEAD-to-index record")?;
-            let old = delta.old_file().path().and_then(|old| old.to_str());
-            let new = delta.new_file().path().and_then(|new| new.to_str());
-            let (old, new) = old.zip(new).or_decline("a renamed path is not valid text")?;
-            change.path = new.to_string();
-            change.old_path = Some(old.to_string());
+        if let Some(delta) = &head_to_index
+            && !state.contains(git2::Status::CONFLICTED)
+        {
+            match delta.status() {
+                Delta::Added => targets.push((
+                    changes.len(),
+                    Candidate {
+                        path: path.to_string(),
+                        id: delta.new_file().id(),
+                        mode: index.and_then(|index| index.find(path)).map_or(0, |entry| entry.mode),
+                    },
+                )),
+                Delta::Deleted => sources.push((
+                    changes.len(),
+                    Candidate { path: path.to_string(), id: delta.old_file().id(), mode: head_mode(&head_tree, path) },
+                )),
+                _ => {}
+            }
         }
         if gitlink {
-            if change.old_path.is_some() {
-                return Err(Decline::new("a submodule was renamed"));
-            }
-            describe_submodule(repo, config, path, state, &mut change, head_tree.as_ref(), index)?;
+            submodules.push((changes.len(), state));
         }
         changes.push(change);
     }
-    // Git pairs deleted and added files by similarity in its own way: libgit2's pairs are used when the candidates
-    // cannot tie (no two added or two deleted files share content).
-    if renames && ambiguous_renames(&changes, &sources, &targets) {
-        return Err(Decline::new("deleted and added files with the same content could be renamed either way"));
+    // Renames, as Git pairs them.
+    let mut gone = vec![false; changes.len()];
+    let mut moved_submodule: HashMap<usize, ()> = HashMap::new();
+    if renames && !sources.is_empty() && !targets.is_empty() {
+        sources.sort_by(|a, b| a.1.path.as_bytes().cmp(b.1.path.as_bytes()));
+        targets.sort_by(|a, b| a.1.path.as_bytes().cmp(b.1.path.as_bytes()));
+        let from: Vec<Candidate> = sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let to: Vec<Candidate> = targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let limit = config.get_i64("diff.renamelimit").ok().filter(|limit| *limit > 0).map_or(STATUS_RENAME_LIMIT, |limit| limit as usize);
+        let mut read = blob_reader(repo);
+        for pair in pair_renames(&from, &to, limit, &mut read)? {
+            let (source_row, source) = &sources[pair.source];
+            let (target_row, target) = &targets[pair.target];
+            gone[*source_row] = true;
+            changes[*target_row].index_code = 'R';
+            changes[*target_row].old_path = Some(source.path.clone());
+            if source.mode == 0o160000 {
+                moved_submodule.insert(*target_row, ());
+            }
+        }
     }
+    for (row, state) in submodules {
+        if gone[row] {
+            continue;
+        }
+        let path = changes[row].path.clone();
+        let mut change = std::mem::replace(&mut changes[row], plain_change(&path));
+        let old_path = change.old_path.take();
+        describe_submodule(repo, config, &path, state, &mut change, head_tree.as_ref(), index)?;
+        if moved_submodule.contains_key(&row) {
+            // A renamed row has no object ids in Git's record (only an ordinary row has them).
+            change.head_object = None;
+            change.index_object = None;
+        }
+        change.old_path = old_path;
+        changes[row] = change;
+    }
+    let mut row = 0;
+    changes.retain(|_| {
+        row += 1;
+        !gone[row - 1]
+    });
     Ok(changes)
+}
+
+/// The mode of `path` in HEAD's tree (0 when it is not there).
+fn head_mode(tree: &Option<git2::Tree<'_>>, path: &str) -> u32 {
+    tree.as_ref().and_then(|tree| tree.get_path(Path::new(path)).ok()).map_or(0, |entry| entry.filemode() as u32)
+}
+
+/// Git's rename limit for the status (`diff.renameLimit` sets it).
+const STATUS_RENAME_LIMIT: usize = 1000;
+
+/// The largest file read to look for a rename; Git reads any size, and a larger file is not worth the memory here.
+const RENAME_FILE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// A reader of blobs for `pair_renames`.
+pub(crate) fn blob_reader(repo: &Repository) -> impl FnMut(Oid) -> Option<Vec<u8>> + '_ {
+    move |id| {
+        let blob = repo.find_blob(id).ok()?;
+        (blob.size() <= RENAME_FILE_LIMIT).then(|| blob.content().to_vec())
+    }
 }
 
 fn plain_change(path: &str) -> Change {
@@ -971,25 +1030,6 @@ fn rename_setting(config: &git2::Config, key: &str) -> Option<RenameSetting> {
             }
         }
     })
-}
-
-/// Whether Git could pair the staged additions and deletions differently from libgit2: two files on one side with the
-/// same content while the other side has that content too (a tie Git breaks by file name, libgit2 by its own order), or
-/// so many candidates that Git's `diff.renameLimit` (1000 by default, 1,000,000 pairs) and libgit2's (200) differ.
-fn ambiguous_renames(changes: &[Change], sources: &[Oid], targets: &[Oid]) -> bool {
-    let mut counts: HashMap<Oid, (usize, usize)> = HashMap::new();
-    for id in targets {
-        counts.entry(*id).or_default().0 += 1;
-    }
-    for id in sources {
-        counts.entry(*id).or_default().1 += 1;
-    }
-    if counts.values().any(|&(added, deleted)| (added >= 2 && deleted >= 1) || (deleted >= 2 && added >= 1)) {
-        return true;
-    }
-    let added = changes.iter().filter(|c| !c.is_untracked && matches!(c.index_code, 'A' | 'R')).count();
-    let deleted = changes.iter().filter(|c| !c.is_untracked && matches!(c.index_code, 'D' | 'R')).count();
-    added > 1 && deleted > 1 && added * deleted > 1000
 }
 
 /// The porcelain v2 fields of a submodule record: what changed inside it and the commits HEAD and the index record.
@@ -1550,31 +1590,51 @@ pub(crate) fn try_list_commit_files(
     };
     let mut options = git2::DiffOptions::new();
     options.include_typechange(true);
-    let mut diff = repo.diff_tree_to_tree(before.as_ref(), Some(&after.tree().ok()?), Some(&mut options)).ok()?;
-    let (added, deleted): (Vec<_>, Vec<_>) = {
-        let deltas: Vec<_> = diff.deltas().collect();
-        (
-            deltas.iter().filter(|d| d.status() == Delta::Added).map(|d| d.new_file().id()).collect(),
-            deltas.iter().filter(|d| d.status() == Delta::Deleted).map(|d| d.old_file().id()).collect(),
-        )
+    let after_tree = after.tree().ok()?;
+    let diff = repo.diff_tree_to_tree(before.as_ref(), Some(&after_tree), Some(&mut options)).ok()?;
+    let deltas: Vec<git2::DiffDelta<'_>> = diff.deltas().collect();
+    // Git's own pairing of the deleted and the created files (`git diff -M -l500`).
+    let mode_in = |tree: Option<&git2::Tree<'_>>, path: &str| {
+        tree.and_then(|tree| tree.get_path(Path::new(path)).ok()).map_or(0, |entry| entry.filemode() as u32)
     };
-    if !added.is_empty() && !deleted.is_empty() {
-        let tie = |ids: &[Oid]| ids.iter().collect::<HashSet<_>>().len() != ids.len();
-        if added.len() > 500 || deleted.len() > 500 || tie(&added) || tie(&deleted) {
-            return None;
+    let (mut sources, mut targets): (Vec<(usize, Candidate)>, Vec<(usize, Candidate)>) = (Vec::new(), Vec::new());
+    for (index, delta) in deltas.iter().enumerate() {
+        match delta.status() {
+            Delta::Deleted => {
+                let path = delta.old_file().path()?.to_str()?;
+                sources.push((index, Candidate { path: path.to_string(), id: delta.old_file().id(), mode: mode_in(before.as_ref(), path) }));
+            }
+            Delta::Added => {
+                let path = delta.new_file().path()?.to_str()?;
+                targets.push((index, Candidate { path: path.to_string(), id: delta.new_file().id(), mode: mode_in(Some(&after_tree), path) }));
+            }
+            _ => {}
         }
-        let mut find = git2::DiffFindOptions::new();
-        find.renames(true).rename_threshold(50).rename_limit(500);
-        diff.find_similar(Some(&mut find)).ok()?;
     }
-    let mut files = Vec::with_capacity(diff.deltas().len());
-    for delta in diff.deltas() {
+    let mut renamed: HashMap<usize, usize> = HashMap::new(); // target delta -> source delta
+    let mut paired_sources: HashSet<usize> = HashSet::new();
+    if !sources.is_empty() && !targets.is_empty() {
+        let from: Vec<Candidate> = sources.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let to: Vec<Candidate> = targets.iter().map(|(_, c)| Candidate { path: c.path.clone(), id: c.id, mode: c.mode }).collect();
+        let mut read = blob_reader(repo);
+        for pair in pair_renames(&from, &to, 500, &mut read).ok()? {
+            renamed.insert(targets[pair.target].0, sources[pair.source].0);
+            paired_sources.insert(sources[pair.source].0);
+        }
+    }
+    let mut files = Vec::with_capacity(deltas.len());
+    for (index, delta) in deltas.iter().enumerate() {
+        if paired_sources.contains(&index) {
+            continue;
+        }
         let (code, file, old_path) = match delta.status() {
-            Delta::Added => ('A', delta.new_file(), None),
+            Delta::Added => match renamed.get(&index) {
+                Some(source) => ('R', delta.new_file(), Some(deltas[*source].old_file().path()?.to_str()?.to_string())),
+                None => ('A', delta.new_file(), None),
+            },
             Delta::Modified => ('M', delta.new_file(), None),
             Delta::Deleted => ('D', delta.old_file(), None),
             Delta::Typechange => ('T', delta.new_file(), None),
-            Delta::Renamed => ('R', delta.new_file(), Some(delta.old_file().path()?.to_str()?.to_string())),
             _ => return None,
         };
         files.push(CommitFile { path: file.path()?.to_str()?.to_string(), old_path, code });

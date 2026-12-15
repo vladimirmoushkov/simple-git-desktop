@@ -1174,7 +1174,7 @@ pub(crate) mod attributes;
 mod convert;
 
 #[path = "native_similarity.rs"]
-mod similarity;
+pub(crate) mod similarity;
 
 /// Why `try_blob_side` answered None (the words after "can't read the text of a file for syntax colouring yet:").
 pub(crate) fn explain_side_decline(git: &Git, location: &RepositoryLocation, request: &DiffRequest) -> String {

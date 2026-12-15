@@ -125,6 +125,31 @@ pub struct IndexTxn {
     before: Option<Vec<u8>>,
 }
 
+thread_local! {
+    static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test support: runs `hook` on this thread at the moment between the first look at the index and the creation of
+/// `index.lock` of every [`IndexTxn::begin`] (a competing writer's chance to finish in between). `None` removes it.
+#[doc(hidden)]
+pub fn set_before_lock_hook(hook: Option<Box<dyn FnMut()>>) {
+    BEFORE_LOCK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+fn run_before_lock_hook() {
+    // taken out while it runs, so a hook that starts another transaction cannot recurse into itself
+    let taken = BEFORE_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = taken {
+        hook();
+        BEFORE_LOCK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
+
 fn is_sweepable(name: &str) -> bool {
     name.starts_with("index.sgd-")
 }
@@ -169,6 +194,7 @@ impl IndexTxn {
             Err(e) => return Err(crate::process::git_error(format!("fatal: {e}"), 128)),
         };
         sweep(&git_dir);
+        run_before_lock_hook();
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

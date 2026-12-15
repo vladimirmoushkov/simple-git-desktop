@@ -1220,19 +1220,29 @@ replay:
 			/* Replay the request */
 			winhttp_stream_close(s);
 
-			if (!git__prefixcmp_icase(location8, prefix_https)) {
+			/*
+			 * Simple Git Desktop: apply every kind of Location through git_net_url_apply_redirect, as http.c
+			 * does (a path, https:// and http:// to the same or another host). Upstream applied only https://
+			 * locations, so a relative or http:// redirect replayed the same request until "too many redirects".
+			 * A location with a host reconnects; a path on the same host keeps the connection.
+			 */
+			{
 				bool follow = (t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_NONE);
+				bool same_host = (location8[0] == '/');
 
-				/* Upgrade to secure connection; disconnect and start over */
 				if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0) {
 					git__free(location8);
 					return -1;
 				}
 
-				winhttp_close_connection(t);
+				if (!same_host) {
+					winhttp_close_connection(t);
 
-				if (winhttp_connect(t) < 0)
-					return -1;
+					if (winhttp_connect(t) < 0) {
+						git__free(location8);
+						return -1;
+					}
+				}
 			}
 
 			git__free(location8);

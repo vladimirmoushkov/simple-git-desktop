@@ -330,10 +330,10 @@ fn abbreviations_in_a_large_repository_match_git_for_every_kind() {
     assert!(widest >= 9, "the fixture is not large enough to lengthen the abbreviation ({widest})");
 }
 
-/// `core.safecrlf=true` makes Git refuse a conversion that would not round-trip: that stays Git's answer, so the built-in
-/// engine says it cannot read the file yet (with a reason) instead of printing a diff Git would not.
+/// `core.safecrlf=true` makes `git add` refuse a conversion that would not round-trip, but `git diff` only warns and
+/// prints the patch: the built-in engine prints the same lines and the same export, without a Git program.
 #[test]
-fn core_safecrlf_is_declined_with_a_reason_when_a_file_would_convert() {
+fn core_safecrlf_true_does_not_change_the_patch() {
     let world = world("native_safecrlf", |sandbox, path| {
         sandbox.write(path, "a.txt", "one\ntwo\n");
         sandbox.commit(path, "base");
@@ -342,13 +342,8 @@ fn core_safecrlf_is_declined_with_a_reason_when_a_file_would_convert() {
         sandbox.write(path, "a.txt", "one\ntwo\nthree\n");
     });
     let request = request(&world, "a.txt", DiffKind::Worktree);
-    let error = world.native.patch(&world.location, &request).expect_err("safecrlf is declined");
-    let found = unsupported(&error).expect("Unsupported with a reason");
-    assert!(
-        found.requirement.to_lowercase().contains("safecrlf") || found.requirement.contains("line end"),
-        "{found:?}"
-    );
-    assert!(world.native.cli_attempts().is_empty());
+    let lines = same(&world, "safecrlf=true", &request);
+    assert!(!lines.is_empty());
 }
 
 /// The user's `diff.suppressBlankEmpty=true` is part of an exported patch (the file a user sends on): the built-in
@@ -371,12 +366,10 @@ fn an_export_keeps_diff_suppress_blank_empty() {
     assert_eq!(String::from_utf8_lossy(&exported), String::from_utf8_lossy(&by_git));
     assert!(!String::from_utf8_lossy(&exported).contains("\n \n"), "the user's setting is kept in the export");
     assert!(world.native.cli_attempts().is_empty());
-    // The display never depends on it: the lines equal Git's with the option forced off.
-    let lines = world.native.patch(&world.location, &request);
-    match lines {
-        Ok(lines) => assert_eq!(lines, world.command.patch(&world.location, &request).unwrap()),
-        Err(error) => assert!(unsupported(&error).is_some(), "{error:#}"),
-    }
+    // The display never depends on it: the lines equal Git's with the option forced off, and are answered in-process.
+    let lines = world.native.patch(&world.location, &request).expect("the display is answered");
+    assert_eq!(lines, world.command.patch(&world.location, &request).unwrap());
+    assert!(world.native.cli_attempts().is_empty());
 }
 
 /// A name Git writes in quotes is declined with a reason, never answered with a header Git would not print (the names

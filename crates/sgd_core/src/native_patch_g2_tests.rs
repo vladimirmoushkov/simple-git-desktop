@@ -262,3 +262,177 @@ fn a_missing_tree_object_is_not_an_absent_file() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// D6: declines that were not needed
+
+/// `core.safecrlf=true` does not stop `git diff`: Git warns on stderr and prints the patch.
+#[test]
+fn safecrlf_true_does_not_stop_the_patch() {
+    for value in ["true", "warn", "false"] {
+        let repo = Repo::new("safecrlf");
+        repo.config("core.autocrlf", "false");
+        repo.write("tracked.txt", b"one\ntwo\nthree\n");
+        repo.commit_all();
+        repo.config("core.autocrlf", "true");
+        repo.config("core.safecrlf", value);
+        repo.write("tracked.txt", b"one\nTWO\nthree\n");
+        unstaged(
+            &repo,
+            &format!("safecrlf={value}, LF file under autocrlf=true"),
+            &repo.request(DiffKind::Worktree, "tracked.txt"),
+            Expect::Match,
+        );
+        repo.write("new.txt", b"x\ny\n");
+        untracked(
+            &repo,
+            &format!("safecrlf={value}, untracked LF file under autocrlf=true"),
+            &repo.request(DiffKind::Untracked, "new.txt"),
+            Expect::Match,
+        );
+    }
+    // A bare `safecrlf` is true as well.
+    let repo = Repo::new("safecrlf-bare");
+    repo.config("core.autocrlf", "false");
+    repo.write("tracked.txt", b"one\ntwo\nthree\n");
+    repo.commit_all();
+    let path = repo.root.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&path).expect("read the configuration");
+    text.push_str("[core]\n\tautocrlf = true\n[core]\n\tsafecrlf\n");
+    std::fs::write(&path, text).expect("write the configuration");
+    repo.write("tracked.txt", b"one\nTWO\nthree\n");
+    unstaged(&repo, "a bare core.safecrlf", &repo.request(DiffKind::Worktree, "tracked.txt"), Expect::Match);
+}
+
+/// The preview is made with `diff.suppressBlankEmpty` off, as the command route forces it, so the setting does not
+/// matter to it.
+#[test]
+fn suppress_blank_empty_does_not_stop_the_preview() {
+    let repo = Repo::new("suppress-blank-preview");
+    repo.keep_line_endings();
+    repo.config("diff.suppressBlankEmpty", "true");
+    repo.write("t.txt", b"one\n\ntwo\n\nthree\nfour\n");
+    repo.commit_all();
+    repo.write("t.txt", b"one\n\ntwo\n\nTHREE\nfour\n");
+    unstaged(&repo, "blank context lines", &repo.request(DiffKind::Worktree, "t.txt"), Expect::Match);
+    repo.run(&["add", "t.txt"]);
+    staged(&repo, "blank context lines", &repo.request(DiffKind::Index, "t.txt"), Expect::Match);
+}
+
+/// `-w` of an untracked file: every line is added, and Git prints them all.
+#[test]
+fn an_untracked_file_with_ignore_whitespace() {
+    let repo = Repo::new("untracked-w");
+    repo.keep_line_endings();
+    repo.write("seed.txt", b"seed\n");
+    repo.commit_all();
+    for (name, content) in [
+        ("plain.txt", b"one\ntwo\n".as_slice()),
+        ("blank-lines.txt", b"one\n\n   \ntwo\n"),
+        ("only-blank.txt", b"   \n\t\n"),
+        ("trailing.txt", b"one  \ntwo\t\n"),
+        ("empty.txt", b""),
+    ] {
+        repo.write(name, content);
+        let mut request = repo.request(DiffKind::Untracked, name);
+        request.ignore_whitespace = true;
+        untracked(&repo, &format!("ignore white space, {name}"), &request, Expect::Same);
+    }
+}
+
+/// `core.filemode=true` on Windows: Git has no execute bit there. Compared with Git whatever the system.
+#[test]
+fn core_filemode_true_on_every_system() {
+    let repo = Repo::new("filemode");
+    repo.keep_line_endings();
+    repo.config("core.filemode", "true");
+    repo.write("run.sh", BEFORE);
+    repo.write("tool.exe", BEFORE);
+    repo.write("plain.txt", BEFORE);
+    repo.commit_all();
+    repo.run(&["update-index", "--chmod=+x", "run.sh"]);
+    repo.run(&["commit", "--quiet", "-m", "mode"]);
+    for name in ["run.sh", "tool.exe", "plain.txt"] {
+        repo.write(name, AFTER);
+        unstaged(&repo, &format!("core.filemode=true, {name}"), &repo.request(DiffKind::Worktree, name), Expect::Same);
+    }
+}
+
+/// A multi-pack index lists the packs' objects: the index line's abbreviation is worked out from its object count.
+#[test]
+fn a_multi_pack_index_is_read() {
+    let repo = Repo::new("midx");
+    repo.keep_line_endings();
+    repo.write("t.txt", BEFORE);
+    repo.commit_all();
+    repo.run(&["repack", "-a", "-d", "--quiet"]);
+    repo.write("t.txt", AFTER);
+    repo.write("u.txt", b"u\n");
+    repo.commit_all();
+    repo.run(&["repack", "-d", "--quiet"]);
+    repo.run(&["multi-pack-index", "write"]);
+    assert!(repo.root.join(".git/objects/pack/multi-pack-index").exists(), "the fixture has a multi-pack index");
+    repo.write("t.txt", b"one\nTWO\nTHREE\nfour\nfive\n");
+    unstaged(&repo, "multi-pack index", &repo.request(DiffKind::Worktree, "t.txt"), Expect::Match);
+    repo.run(&["add", "t.txt"]);
+    staged(&repo, "multi-pack index", &repo.request(DiffKind::Index, "t.txt"), Expect::Match);
+}
+
+/// A shallow clone: a commit whose parent is present is compared as Git does, and so is the boundary commit.
+#[test]
+fn a_shallow_clone_when_the_commits_exist() {
+    let origin = Repo::new("shallow-origin");
+    origin.keep_line_endings();
+    origin.write("m.txt", BEFORE);
+    origin.commit_all();
+    origin.write("m.txt", AFTER);
+    origin.commit_all();
+    origin.write("m.txt", b"one\ntwo\nTHREE\nFOUR\nfive\n");
+    origin.commit_all();
+    let clone_root = origin.root.parent().expect("a parent").join("shallow");
+    let url = format!("file:///{}", origin.root.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+    origin.run(&["clone", "--quiet", "--depth", "2", &url, &clone_root.to_string_lossy()]);
+    let shallow = Repo { root: clone_root, git: common::git(), _sandbox: origin._sandbox };
+    shallow.config("core.autocrlf", "false");
+    assert!(shallow.root.join(".git/shallow").exists(), "the fixture is shallow");
+    let log = shallow.run(&["log", "--format=%H"]);
+    let commits: Vec<&str> = log.lines().collect();
+    assert_eq!(commits.len(), 2, "the clone has two commits");
+    let make = |commit: &str, parent: Option<&str>| {
+        let mut request = shallow.request(DiffKind::Commit, "m.txt");
+        request.commit = Some(commit.to_string());
+        request.parent = parent.map(str::to_string);
+        request
+    };
+    committed(&shallow, "tip against its parent", &make(commits[0], None), Expect::Match);
+    committed(&shallow, "tip with the parent named", &make(commits[0], Some(commits[1])), Expect::Match);
+    committed(&shallow, "the boundary commit, a root as far as Git knows", &make(commits[1], None), Expect::Match);
+}
+
+/// Settings that change one file's diff, or its abbreviations, are applied and not declined.
+#[test]
+fn per_file_and_per_diff_settings_are_applied() {
+    let repo = Repo::new("settings-applied");
+    repo.keep_line_endings();
+    let before = lines(30, "line");
+    let after = before.replace("line 5\n", "LINE 5\n").replace("line 13\n", "LINE 13\n");
+    repo.write("t.txt", before.as_bytes());
+    repo.commit_all();
+    repo.write("t.txt", after.as_bytes());
+    for (key, value) in [
+        ("diff.interHunkContext", "2"),
+        ("core.abbrev", "4"),
+        ("core.abbrev", "12"),
+        ("core.abbrev", "no"),
+        ("core.abbrev", "auto"),
+        ("core.bigFileThreshold", "1m"),
+    ] {
+        repo.config(key, value);
+        unstaged(&repo, &format!("{key}={value}"), &repo.request(DiffKind::Worktree, "t.txt"), Expect::Match);
+    }
+    repo.run(&["add", "t.txt"]);
+    repo.config("core.abbrev", "9");
+    staged(&repo, "core.abbrev=9, staged", &repo.request(DiffKind::Index, "t.txt"), Expect::Match);
+    // A file larger than core.bigFileThreshold is binary to Git: not reproduced, and said so.
+    repo.config("core.bigFileThreshold", "10");
+    staged(&repo, "core.bigFileThreshold below the file", &repo.request(DiffKind::Index, "t.txt"), Expect::NotHandled(true));
+}

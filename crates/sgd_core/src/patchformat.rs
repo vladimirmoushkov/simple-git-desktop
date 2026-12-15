@@ -5,7 +5,7 @@
 //! context (xemit.c: the line is cut to 80 bytes first, then trailing white space is removed; libgit2 trims first).
 //! Paths that Git would quote are left to Git.
 
-use crate::process::full_path;
+use crate::process::{Decline, full_path};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -204,7 +204,7 @@ pub(crate) fn rebuild(libgit2_patch: &str, header: &str, old_content: &[u8]) -> 
 const FALLBACK_LENGTH: usize = 7;
 
 /// What `Cached` returns: the minimum abbreviation length and the pack index files (None: ask Git).
-pub(crate) type AbbreviationInfo = Option<(usize, Arc<Vec<PathBuf>>)>;
+pub(crate) type AbbreviationInfo = Result<(usize, Arc<Vec<PathBuf>>), Decline>;
 
 #[derive(Default)]
 pub(crate) struct AbbreviationCache {
@@ -238,26 +238,41 @@ impl AbbreviationCache {
             return value.clone();
         }
         let value = inspect(common_directory);
+        // A read that failed in passing is tried again next time.
+        if value.as_ref().is_err_and(Decline::is_transient) {
+            return value;
+        }
         entries.insert(key, (current, value.clone()));
         value
     }
 }
 
-/// Supported only for a plain object directory: no alternates, no multi-pack index, SHA-1.
+/// Supported for an object directory without alternates or an incremental multi-pack index: SHA-1, pack indexes of
+/// version 1 or 2, and at most one multi-pack index (whose object count is read).
 fn inspect(common_directory: &Path) -> AbbreviationInfo {
     let objects = common_directory.join("objects");
     let pack = objects.join("pack");
-    if objects.join("info").join("alternates").exists()
-        || pack.join("multi-pack-index").exists()
-        || pack.join("multi-pack-index.d").exists()
-    {
-        return None;
+    if objects.join("info").join("alternates").exists() {
+        return Err(Decline::new(
+            "the repository borrows objects from another repository (alternates), whose objects the abbreviations would have to count",
+        ));
+    }
+    if pack.join("multi-pack-index.d").exists() {
+        return Err(Decline::new("the repository has an incremental multi-pack index, which is not read"));
     }
     let mut count: i64 = 0;
     let mut packs = Vec::new();
+    let mut in_multi_pack_index: Vec<String> = Vec::new();
+    let midx = pack.join("multi-pack-index");
+    if midx.exists() {
+        let (objects_in_index, names) = read_multi_pack_index(&midx)
+            .ok_or_else(|| Decline::new("the multi-pack index is in a form that is not read"))?;
+        count += objects_in_index;
+        in_multi_pack_index = names;
+    }
     if pack.is_dir() {
         let mut indexes: Vec<PathBuf> = std::fs::read_dir(&pack)
-            .ok()?
+            .map_err(|error| Decline::transient(format!("the pack folder could not be read ({error})")))?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| {
@@ -270,11 +285,60 @@ fn inspect(common_directory: &Path) -> AbbreviationInfo {
             if !index.with_extension("pack").exists() {
                 continue;
             }
-            count += read_count(&index)? as i64;
+            // A pack the multi-pack index lists is counted by it (Git: `approximate_object_count`).
+            let name = index.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if !in_multi_pack_index.contains(&name) {
+                count += read_count(&index)
+                    .ok_or_else(|| Decline::new(format!("the pack index {name} is in a form that is not read")))?
+                    as i64;
+            }
             packs.push(index);
         }
     }
-    Some((minimum_length(count), Arc::new(packs)))
+    Ok((minimum_length(count), Arc::new(packs)))
+}
+
+/// A multi-pack index: the number of objects it lists and the names of the pack indexes it covers (None: not the
+/// format this reads).
+fn read_multi_pack_index(path: &Path) -> Option<(i64, Vec<String>)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    // "MIDX", version 1, SHA-1, the number of chunks, no base files, the number of packs.
+    if &header[..4] != b"MIDX" || header[4] != 1 || header[5] != 1 || header[7] != 0 {
+        return None;
+    }
+    let chunks = header[6] as usize;
+    let mut table = vec![0u8; (chunks + 1) * 12];
+    file.read_exact(&mut table).ok()?;
+    let mut fanout_at = None;
+    let mut names = None;
+    for entry in 0..chunks {
+        let id = &table[entry * 12..entry * 12 + 4];
+        let start = u64::from_be_bytes(table[entry * 12 + 4..entry * 12 + 12].try_into().ok()?);
+        let end = u64::from_be_bytes(table[(entry + 1) * 12 + 4..(entry + 1) * 12 + 12].try_into().ok()?);
+        match id {
+            b"OIDF" => fanout_at = Some(start),
+            b"PNAM" => names = Some((start, end.checked_sub(start)?)),
+            _ => {}
+        }
+    }
+    file.seek(SeekFrom::Start(fanout_at? + 255 * 4)).ok()?;
+    let mut last = [0u8; 4];
+    file.read_exact(&mut last).ok()?;
+    let (names_at, names_length) = names?;
+    if names_length > 1 << 20 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(names_at)).ok()?;
+    let mut raw = vec![0u8; names_length as usize];
+    file.read_exact(&mut raw).ok()?;
+    let names = raw
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    Some((u32::from_be_bytes(last) as i64, names))
 }
 
 fn read_count(path: &Path) -> Option<i32> {

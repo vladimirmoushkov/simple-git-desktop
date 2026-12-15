@@ -971,7 +971,7 @@ fn existing_unstaged_path_with_autocrlf() {
 /// `diff.suppressBlankEmpty=true`: Git prints a blank context line as an empty line, libgit2 as a single space. Every
 /// native route must decline (the command route forces the option off, see `tests/patch_equivalence.rs`).
 #[test]
-fn suppress_blank_empty_is_declined() {
+fn suppress_blank_empty_does_not_change_the_preview() {
     let repo = Repo::new("blank-context");
     repo.config("diff.suppressBlankEmpty", "true");
     repo.write("m.txt", source_lines().as_bytes());
@@ -981,21 +981,21 @@ fn suppress_blank_empty_is_declined() {
         &repo,
         "blank context line, suppressBlankEmpty",
         &repo.request(DiffKind::Worktree, "m.txt"),
-        Expect::NotHandled(true),
+        Expect::Match,
     );
     repo.run(&["add", "m.txt"]);
     staged(
         &repo,
         "blank context line, suppressBlankEmpty",
         &repo.request(DiffKind::Index, "m.txt"),
-        Expect::NotHandled(true),
+        Expect::Match,
     );
     repo.run(&["commit", "--quiet", "-m", "second"]);
     let second = repo.run(&["rev-parse", "HEAD"]).trim().to_string();
     let mut request = repo.request(DiffKind::Commit, "m.txt");
     request.commit = Some(second);
     request.parent = Some(root);
-    committed(&repo, "blank context line, suppressBlankEmpty", &request, Expect::NotHandled(true));
+    committed(&repo, "blank context line, suppressBlankEmpty", &request, Expect::Match);
 }
 
 #[test]
@@ -1064,7 +1064,7 @@ fn untracked_full_context_and_ignore_whitespace() {
     untracked(&repo, "full context", &full, Expect::Match);
     let mut whitespace = repo.request(DiffKind::Untracked, "new.txt");
     whitespace.ignore_whitespace = true;
-    untracked(&repo, "ignore whitespace (not reproduced)", &whitespace, Expect::NotHandled(true));
+    untracked(&repo, "ignore whitespace", &whitespace, Expect::Same);
 }
 
 /// `attr.tree` names a tree-ish whose `.gitattributes` Git applies too; libgit2 ignores the setting. With a branch whose

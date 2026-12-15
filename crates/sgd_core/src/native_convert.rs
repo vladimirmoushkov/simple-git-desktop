@@ -4,7 +4,7 @@
 //!
 //! What is reproduced: `core.autocrlf` (`true`, `input`, `false`), the `text`, `-text`, `text=auto` and `eol=lf|crlf`
 //! attributes, the "does the file in the index already have a CR" rule (`has_crlf_in_index`), and Git's binary test for
-//! `auto` (`gather_stats`, `convert_is_binary`). What is not: `core.safecrlf=true` (Git dies there, the caller declines),
+//! `auto` (`gather_stats`, `convert_is_binary`). What does not matter: `core.safecrlf` (`git diff` warns and prints the patch). What is not:
 //! `ident`, `filter` and `working-tree-encoding` attributes (never "simple", declined by the attribute guard first).
 //!
 //! The functions here answer None where they cannot vouch for Git's result: the caller then declines, and never shows
@@ -53,18 +53,17 @@ pub(super) fn autocrlf(config: &git2::Config) -> Option<AutoCrlf> {
     }
 }
 
-/// True when `core.safecrlf` is `true`: Git then refuses (dies) where a round trip would change the file, which the
-/// in-process routes do not reproduce. `warn` (the default when unset) and `false` print the same patch. None for a
-/// value Git would reject.
-pub(super) fn safecrlf_dies(config: &git2::Config) -> Option<bool> {
-    let Ok(entry) = config.get_entry("core.safecrlf") else { return Some(false) };
+/// Whether `core.safecrlf` is a value Git accepts (`true`, `false`, `warn`, a bare name). `git diff` converts without
+/// dying whatever the value is: it only warns on stderr, so the setting does not change the patch.
+pub(super) fn safecrlf_is_valid(config: &git2::Config) -> bool {
+    let Ok(entry) = config.get_entry("core.safecrlf") else { return true };
     if !entry.has_value() {
-        return Some(true);
+        return true;
     }
     match std::str::from_utf8(entry.value_bytes()).ok() {
-        None => None,
-        Some(value) if value.eq_ignore_ascii_case("warn") => Some(false),
-        Some(_) => config.get_bool("core.safecrlf").ok(),
+        None => false,
+        Some(value) if value.eq_ignore_ascii_case("warn") => true,
+        Some(_) => config.get_bool("core.safecrlf").is_ok(),
     }
 }
 

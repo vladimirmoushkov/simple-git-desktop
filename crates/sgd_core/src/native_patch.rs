@@ -94,23 +94,29 @@ pub const NATIVE_PATCH_BYTE_LIMIT: u64 = 512 * 1024;
 const SYNTAX_SOURCE_LIMIT: u64 = 2 * 1024 * 1024;
 
 /// Why the configuration changes what `git diff` prints in a way the in-process patch does not reproduce (None: it
-/// does not).
-fn plain_config_problem(config: &git2::Config, export: bool) -> Option<&'static str> {
-    if config.get_i32("diff.interhunkcontext").map(|v| v > 0).unwrap_or(false) {
-        Some("the configuration sets diff.interHunkContext")
-    } else if config_has(config, "core.bigfilethreshold") {
-        Some("the configuration sets core.bigFileThreshold")
-    } else if config_has(config, "core.abbrev") {
-        Some("the configuration sets core.abbrev")
-    } else if config_has(config, "attr.tree") {
+/// does not). Settings that change one file's diff (`core.bigFileThreshold`) are checked against the file instead.
+fn plain_config_problem(config: &git2::Config) -> Option<&'static str> {
+    if config_has(config, "attr.tree") {
         // Attributes also come from this tree-ish in Git; libgit2 ignores the setting, so a conversion rule there is lost.
         Some("the configuration sets attr.tree")
-    } else if !export && config.get_bool("diff.suppressblankempty").unwrap_or(false) {
-        // Git prints a blank context line as an empty line (no leading space); libgit2 does not. An export applies the
-        // setting to the text afterwards (`apply_suppress_blank_empty`).
-        Some("the configuration sets diff.suppressBlankEmpty")
     } else {
         None
+    }
+}
+
+/// `core.abbrev`: the shortest abbreviation Git prints (the object ids are still lengthened until they are unique).
+/// Ok(None): automatic. Err: a value Git would reject.
+fn abbrev_setting(config: &git2::Config) -> Route<Option<usize>> {
+    let Ok(entry) = config.get_entry("core.abbrev") else { return Ok(None) };
+    let value = if entry.has_value() { std::str::from_utf8(entry.value_bytes()).ok() } else { None };
+    match value {
+        Some(value) if value.eq_ignore_ascii_case("auto") => Ok(None),
+        Some(value) if ["no", "false", "off", "0"].iter().any(|word| value.eq_ignore_ascii_case(word)) => Ok(Some(40)),
+        Some(value) => match config.get_i32("core.abbrev") {
+            Ok(length) if (4..=40).contains(&length) => Ok(Some(length as usize)),
+            _ => unsupported(format!("core.abbrev has a value ({value}) that the in-process read does not use")),
+        },
+        None => unsupported("core.abbrev has no value or a value that is not text"),
     }
 }
 
@@ -130,7 +136,7 @@ fn diff_options(path: &str, config: &git2::Config) -> DiffOptions {
         .pathspec(path)
         .disable_pathspec_match(true)
         .context_lines(3)
-        .interhunk_lines(0)
+        .interhunk_lines(config.get_i32("diff.interhunkcontext").ok().filter(|lines| *lines > 0).unwrap_or(0) as u32)
         .include_typechange(true)
         .indent_heuristic(config.get_bool("diff.indentheuristic").unwrap_or(true));
     options
@@ -334,6 +340,11 @@ fn render_pair(
     let empty: &[u8] = &[];
     let old_bytes = old.map_or(empty, |side| side.bytes.as_slice());
     let new_bytes = new.map_or(empty, |side| side.bytes.as_slice());
+    if let Some(threshold) = prepared.big_file_threshold
+        && (old_bytes.len() as u64 > threshold || new_bytes.len() as u64 > threshold)
+    {
+        return unsupported("a side is larger than core.bigFileThreshold, which Git prints as binary");
+    }
     let mut setting = prepared.diff_setting(path)?;
     if let Some((from, _)) = rename {
         // Git decides per side by its own path: two names with different settings are not reproduced.
@@ -466,6 +477,8 @@ struct Prepared<'a> {
     index_path: PathBuf,
     index_before: Option<(u64, std::time::SystemTime)>,
     export: bool,
+    /// `core.bigFileThreshold`: Git prints a side larger than this as binary.
+    big_file_threshold: Option<u64>,
     /// The attribute files the selected Git reads that libgit2 may not (`attributes::diff_setting`).
     foreign_attribute_files: Vec<PathBuf>,
     /// The comparison reads a side from the working folder: the conversion attributes matter too.
@@ -499,10 +512,10 @@ impl Prepared<'_> {
         if action == convert::Action::Verbatim {
             return Ok(bytes);
         }
-        if convert::safecrlf_dies(&self.config).or_stop("core.safecrlf has a value Git would reject")? {
-            return unsupported(
-                "the configuration sets core.safecrlf to true, which makes Git refuse some conversions",
-            );
+        // `core.safecrlf=true` makes `git add` die where a round trip would change the file, but `git diff` only warns
+        // (on stderr) and prints the patch: the value does not matter here unless Git would reject it.
+        if !convert::safecrlf_is_valid(&self.config) {
+            return unsupported("core.safecrlf has a value Git would reject");
         }
         let index_has_cr = if action == convert::Action::Auto && bytes.contains(&b'\r') {
             convert::index_blob_has_cr(&self.index, self.repo(), path, self.limit)
@@ -518,17 +531,13 @@ impl Prepared<'_> {
     }
 }
 
-/// Why the objects of a repository handle cannot be read as Git reads them: grafts, replacement refs, a shallow
-/// history, or a handle on another folder than the one the request is about. None: they can.
+/// Why the objects of a repository handle cannot be read as Git reads them: grafts, replacement refs, or a handle on another folder than the one the request is about. None: they can.
 fn objects_problem(repo: &Repository, location: &RepositoryLocation) -> Option<String> {
     let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
     let at_common = same_path(repo.path(), &location.common_directory)
         && !same_path(&location.common_directory, &location.git_directory);
     if !(at_git_directory || at_common) {
         return Some("the repository was opened at another folder than the one the request is about".into());
-    }
-    if repo.is_shallow() {
-        return Some("the repository is shallow".into());
     }
     if location.common_directory.join("info").join("grafts").exists() {
         return Some("the repository has a grafts file".into());
@@ -596,12 +605,20 @@ fn prepare<'a>(
     {
         return unsupported("the repository was opened at another folder than the one the request is about");
     }
-    if let Some(problem) = plain_config_problem(&config, purpose.export) {
+    if let Some(problem) = plain_config_problem(&config) {
         return unsupported(problem);
     }
-    let abbreviation = git.engine().abbreviations.cached(&location.common_directory).or_stop(
-        "the repository borrows objects from another (alternates), has an incremental multi-pack index, or has a pack index in a form that is not read",
-    )?;
+    let mut abbreviation = git.engine().abbreviations.cached(&location.common_directory)?;
+    if let Some(length) = abbrev_setting(&config)? {
+        abbreviation.0 = length;
+    }
+    let big_file_threshold = match config.get_entry("core.bigfilethreshold") {
+        Err(_) => None,
+        Ok(_) => match config.get_i64("core.bigfilethreshold") {
+            Ok(threshold) if threshold >= 0 => Some(threshold as u64),
+            _ => return unsupported("core.bigFileThreshold is not a number"),
+        },
+    };
     let working = matches!(request.kind, DiffKind::Worktree | DiffKind::Untracked | DiffKind::Conflict);
     Ok(Prepared {
         lease,
@@ -613,6 +630,7 @@ fn prepare<'a>(
         index_path,
         index_before,
         export: purpose.export,
+        big_file_threshold,
         foreign_attribute_files: system_files,
         working,
     })
@@ -907,11 +925,7 @@ pub(crate) fn try_untracked_patch(
     if request.kind != DiffKind::Untracked {
         return unsupported("this is not a request for an untracked file");
     }
-    // `full_context` changes nothing for an all-added file; `-w` is not reproduced (Git decides what a whitespace-only
-    // line is), so that request goes to Git.
-    if request.ignore_whitespace {
-        return unsupported("a patch of an untracked file that ignores white space is not made yet");
-    }
+    // `full_context` and `-w` change nothing for an all-added file.
     if is_rename_pair(request) {
         return unsupported(RENAMED_WORKING_FILE);
     }

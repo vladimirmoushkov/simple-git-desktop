@@ -73,31 +73,51 @@ struct Transaction<'a> {
 
 impl<'a> Transaction<'a> {
     fn prepare(hooks: &'a mut HookSet, line: Vec<u8>, cancel: &Cancel) -> Result<Transaction<'a>> {
-        if let Err(error) = hooks.run("reference-transaction", &["prepared".into()], Some(&line), &[], Strength::Aborts, cancel) {
-            let _ = hooks.run("reference-transaction", &["aborted".into()], Some(&line), &[], Strength::Reports, &Cancel::new());
+        if let Err(error) =
+            hooks.run("reference-transaction", &["prepared".into()], Some(&line), &[], Strength::Aborts, cancel)
+        {
+            let _ = hooks.run(
+                "reference-transaction",
+                &["aborted".into()],
+                Some(&line),
+                &[],
+                Strength::Reports,
+                &Cancel::new(),
+            );
             return Err(error);
         }
         Ok(Transaction { line, hooks })
     }
 
     fn aborted(self) {
-        let _ = self.hooks.run("reference-transaction", &["aborted".into()], Some(&self.line), &[], Strength::Reports, &Cancel::new());
+        let _ = self.hooks.run(
+            "reference-transaction",
+            &["aborted".into()],
+            Some(&self.line),
+            &[],
+            Strength::Reports,
+            &Cancel::new(),
+        );
     }
 
     fn committed(self) -> Option<HookRun> {
         self.hooks
-            .run("reference-transaction", &["committed".into()], Some(&self.line), &[], Strength::Reports, &Cancel::new())
+            .run(
+                "reference-transaction",
+                &["committed".into()],
+                Some(&self.line),
+                &[],
+                Strength::Reports,
+                &Cancel::new(),
+            )
             .ok()
             .flatten()
     }
 }
 
-fn symbolic_line(old: &HeadState, new_branch: &str) -> Vec<u8> {
-    let old = match old {
-        HeadState::Branch { name, .. } => format!("ref:refs/heads/{name}"),
-        HeadState::Detached(id) => id.to_string(),
-    };
-    format!("{old} ref:refs/heads/{new_branch} HEAD\n").into_bytes()
+/// Git shows the old value of a symbolic-ref update as zeros, whatever HEAD pointed at.
+fn symbolic_line(new_branch: &str) -> Vec<u8> {
+    format!("{} ref:refs/heads/{new_branch} HEAD\n", super::commit::zero()).into_bytes()
 }
 
 /// Points HEAD at `refs/heads/<branch>`, but only if it is still what `expected` says. The reflog entry carries
@@ -159,7 +179,7 @@ pub fn create_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     transaction.committed();
 
     let message = format!("checkout: moving from {} to {name}", head.reflog_name());
-    let line = symbolic_line(&head, name);
+    let line = symbolic_line(name);
     let moved = Transaction::prepare(&mut hooks, line, cancel).and_then(|transaction| {
         match move_head(&repo, &head, name, &message, &who) {
             Ok(()) => {
@@ -202,7 +222,13 @@ fn upstream_of(repo: &Repository, name: &str) -> Option<Oid> {
 
 /// `git branch --delete -- <name>` (`force`: `-D`). The checks are Git's: not in use by any worktree, and merged into
 /// its upstream, or into HEAD when it has none.
-pub fn delete_branch(git: &Git, location: &RepositoryLocation, name: &str, force: bool, cancel: &Cancel) -> Result<BranchDeleted> {
+pub fn delete_branch(
+    git: &Git,
+    location: &RepositoryLocation,
+    name: &str,
+    force: bool,
+    cancel: &Cancel,
+) -> Result<BranchDeleted> {
     cancel.check()?;
     let repo = super::open_for_write(git, location, "delete a branch")?;
     let mut reference = repo
@@ -233,7 +259,12 @@ pub fn delete_branch(git: &Git, location: &RepositoryLocation, name: &str, force
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable("delete a branch", &["reference-transaction"])?;
     let target = branch_ref(name);
-    let transaction = Transaction::prepare(&mut hooks, transaction_line(Some(tip), None, &target), cancel)?;
+    // Git shows a deletion with zeros for both values, and runs an `aborted` pass of that transaction before the real
+    // one (the oracle test compares the sequence).
+    let line = transaction_line(None, None, &target);
+    let _ =
+        hooks.run("reference-transaction", &["aborted".into()], Some(&line), &[], Strength::Reports, &Cancel::new());
+    let transaction = Transaction::prepare(&mut hooks, line, cancel)?;
     // deleting what is still at `tip`, under the ref's own lock
     let deleted = reference.delete();
     if let Err(error) = deleted {
@@ -270,10 +301,7 @@ fn branch_entries(config: &git2::Config, name: &str) -> Vec<(String, String)> {
         while let Some(Ok(entry)) = entries.next() {
             let (Some(key), Some(value)) = (entry.name(), entry.value()) else { continue };
             // the section name is case-sensitive between its dots, the variable is not
-            if key.len() > prefix.len()
-                && key.starts_with(&prefix)
-                && !key[prefix.len()..].contains('.')
-            {
+            if key.len() > prefix.len() && key.starts_with(&prefix) && !key[prefix.len()..].contains('.') {
                 found.push((key.to_string(), value.to_string()));
             }
         }
@@ -304,17 +332,31 @@ fn now_line(old: Oid, new: Oid, who: &Ident, message: &str) -> String {
 }
 
 fn admin_folder(repo: &Repository, place: &str) -> PathBuf {
-    if place == "main worktree" { repo.commondir().to_path_buf() } else { repo.commondir().join("worktrees").join(place) }
+    if place == "main worktree" {
+        repo.commondir().to_path_buf()
+    } else {
+        repo.commondir().join("worktrees").join(place)
+    }
 }
 
 /// Re-points one worktree's HEAD from the old branch to the new one, under `HEAD.lock`, and logs it.
-fn repoint_head(repo: &Repository, place: &str, old: &str, new: &str, tip: Oid, who: &Ident, message: &str) -> Result<()> {
+fn repoint_head(
+    repo: &Repository,
+    place: &str,
+    old: &str,
+    new: &str,
+    tip: Oid,
+    who: &Ident,
+    message: &str,
+) -> Result<()> {
     let admin = admin_folder(repo, place);
     let head = admin.join("HEAD");
     let lock = admin.join("HEAD.lock");
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
         Ok(file) => drop(file),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(super::lock_error("rename the branch", "HEAD.lock")),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(super::lock_error("rename the branch", "HEAD.lock"));
+        }
         Err(e) => return Err(git_error(format!("fatal: {e}"), 128)),
     }
     let finish = || -> Result<()> {
@@ -322,7 +364,8 @@ fn repoint_head(repo: &Repository, place: &str, old: &str, new: &str, tip: Oid, 
         if current.trim() != format!("ref: {}", branch_ref(old)) {
             return Err(super::refs::moved("HEAD"));
         }
-        std::fs::write(&lock, format!("ref: {}\n", branch_ref(new))).map_err(|e| git_error(format!("fatal: {e}"), 128))?;
+        std::fs::write(&lock, format!("ref: {}\n", branch_ref(new)))
+            .map_err(|e| git_error(format!("fatal: {e}"), 128))?;
         super::index_txn::rename_with_retry(&lock, &head, Duration::from_millis(300)).map_err(|e| super::fatal(&e))
     };
     let result = finish();
@@ -335,7 +378,14 @@ fn repoint_head(repo: &Repository, place: &str, old: &str, new: &str, tip: Oid, 
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&log) {
-        let _ = std::io::Write::write_all(&mut file, now_line(tip, tip, who, message).as_bytes());
+        // Git re-points each HEAD with a symbolic-ref update whose old value is unknown: zeros in every worktree's log
+        let old_value = Oid::zero();
+        // The worktree Git runs in also logs the removal of the old name on its HEAD, before the new one.
+        if admin.components().eq(repo.path().components()) {
+            let removal = now_line(tip, Oid::zero(), who, message);
+            let _ = std::io::Write::write_all(&mut file, removal.as_bytes());
+        }
+        let _ = std::io::Write::write_all(&mut file, now_line(old_value, tip, who, message).as_bytes());
     }
     Ok(())
 }
@@ -345,9 +395,8 @@ pub fn rename_branch(git: &Git, location: &RepositoryLocation, old: &str, new: &
     cancel.check()?;
     validate(new)?;
     let repo = super::open_for_write(git, location, "rename a branch")?;
-    let mut old_ref = repo
-        .find_reference(&branch_ref(old))
-        .map_err(|_| git_error(format!("fatal: no branch named '{old}'"), 128))?;
+    let mut old_ref =
+        repo.find_reference(&branch_ref(old)).map_err(|_| git_error(format!("fatal: no branch named '{old}'"), 128))?;
     let Some(tip) = old_ref.target() else {
         return Err(git_error(format!("fatal: no branch named '{old}'"), 128));
     };
@@ -442,14 +491,14 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let target = match repo.find_reference(&target_ref) {
         Ok(reference) => reference,
         Err(_) => {
-            let tracking = repo
-                .references_glob(&format!("refs/remotes/*/{name}"))
-                .map(|refs| refs.flatten().count())
-                .unwrap_or(0);
+            let tracking =
+                repo.references_glob(&format!("refs/remotes/*/{name}")).map(|refs| refs.flatten().count()).unwrap_or(0);
             return Err(if tracking > 0 {
                 unsupported_error(
                     "switch branches",
-                    format!("'{name}' exists only as a remote-tracking branch, and creating a local branch from it is not done yet"),
+                    format!(
+                        "'{name}' exists only as a remote-tracking branch, and creating a local branch from it is not done yet"
+                    ),
                 )
             } else {
                 git_error(format!("fatal: invalid reference: {name}"), 128)
@@ -499,10 +548,13 @@ pub fn switch_branch(git: &Git, location: &RepositoryLocation, name: &str, cance
     let _identity = ReflogIdentity::apply(&repo, &who)?;
     let message = format!("checkout: moving from {} to {name}", head.reflog_name());
     let mut reported: Vec<HookRun> = Vec::new();
-    if rewritten && let Ok(Some(run)) = hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new()) {
+    if rewritten
+        && let Ok(Some(run)) =
+            hooks.run("post-index-change", &["1".into(), "0".into()], None, &[], Strength::Reports, &Cancel::new())
+    {
         reported.push(run);
     }
-    let transaction = Transaction::prepare(&mut hooks, symbolic_line(&head, name), &Cancel::new())?;
+    let transaction = Transaction::prepare(&mut hooks, symbolic_line(name), &Cancel::new())?;
     match move_head(&repo, &head, name, &message, &who) {
         Ok(()) => {
             transaction.committed();

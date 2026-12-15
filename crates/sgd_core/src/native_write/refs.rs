@@ -11,7 +11,10 @@ use git2::{ErrorCode, Oid, Repository};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadState {
     /// On a branch (`refs/heads/<name>`); `target` is None while the branch is unborn.
-    Branch { name: String, target: Option<Oid> },
+    Branch {
+        name: String,
+        target: Option<Oid>,
+    },
     Detached(Oid),
 }
 
@@ -55,21 +58,14 @@ impl HeadState {
     }
 }
 
-/// Git's `%s`: the subject, the first paragraph with its line breaks turned into spaces and surrounding blanks cut.
+/// The text after `commit: ` in a reflog entry: the first line of the message (Git does not join the lines of the
+/// first paragraph here, unlike `%s`; runs of whitespace, tabs included, become one space; the oracle tests compare it).
 pub fn subject(message: &str) -> String {
-    let mut lines = Vec::new();
-    let mut started = false;
-    for line in message.lines() {
-        if line.trim().is_empty() {
-            if started {
-                break;
-            }
-            continue;
-        }
-        started = true;
-        lines.push(line.trim());
-    }
-    lines.join(" ")
+    message
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
 }
 
 /// A ref update lost to a competing writer, in Git's words.
@@ -84,7 +80,8 @@ mod tests {
     #[test]
     fn subjects_are_the_first_paragraph_on_one_line() {
         assert_eq!(subject("one\n\nbody"), "one");
-        assert_eq!(subject("one\ntwo\n\nbody"), "one two");
+        assert_eq!(subject("one\ntwo\n\nbody"), "one");
         assert_eq!(subject("\n  padded  \n"), "padded");
+        assert_eq!(subject("tab\tseparated  \t\n"), "tab separated");
     }
 }

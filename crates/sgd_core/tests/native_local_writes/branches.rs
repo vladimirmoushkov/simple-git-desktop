@@ -84,8 +84,14 @@ fn delete_matches_git() {
     assert_eq!(deleted.name, "merged");
     assert_same("delete", &pair);
     assert_eq!(
-        git_ok(&pair.git, &["config", "--local", "--list"]).lines().filter(|l| l.contains("branch.")).collect::<Vec<_>>(),
-        git_ok(&pair.native, &["config", "--local", "--list"]).lines().filter(|l| l.contains("branch.")).collect::<Vec<_>>()
+        git_ok(&pair.git, &["config", "--local", "--list"])
+            .lines()
+            .filter(|l| l.contains("branch."))
+            .collect::<Vec<_>>(),
+        git_ok(&pair.native, &["config", "--local", "--list"])
+            .lines()
+            .filter(|l| l.contains("branch."))
+            .collect::<Vec<_>>()
     );
     assert!(!git_dir(&pair.native).join("logs/refs/heads/merged").exists(), "the reflog goes with the branch");
     assert!(branch_id(&pair.native, "merged").is_none());
@@ -125,7 +131,8 @@ fn delete_refuses_a_branch_checked_out_in_another_worktree() {
     assert_eq!(snapshot(&pair.native), before);
     // even with the worktree folder gone, as long as Git's own record names it
     std::fs::remove_dir_all(&n).unwrap();
-    let error = delete_branch(&native(), &pair.location(), "wt-branch", true, &Cancel::new()).expect_err("still in use");
+    let error =
+        delete_branch(&native(), &pair.location(), "wt-branch", true, &Cancel::new()).expect_err("still in use");
     assert!(error.to_string().contains("wt-branch"), "{error}");
 }
 
@@ -157,11 +164,16 @@ fn renaming_the_current_branch_moves_head_and_every_worktrees_head() {
     let (g, n) = add_worktree(&pair, "wt", "shared");
     git_ok(&pair.git, &["branch", "-m", "shared", "shared-new"]);
     rename_branch(&native(), &pair.location(), "shared", "shared-new", &Cancel::new()).unwrap();
-    assert_eq!(read(&git_dir(&pair.git), "worktrees/wt-g/HEAD"), read(&git_dir(&pair.native), "worktrees/wt-n/HEAD").replace("wt-n", "wt-g"));
+    assert_eq!(
+        read(&git_dir(&pair.git), "worktrees/wt-g/HEAD"),
+        read(&git_dir(&pair.native), "worktrees/wt-n/HEAD").replace("wt-n", "wt-g")
+    );
     assert_eq!(git_ok(&n, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/shared-new");
     assert_eq!(git_ok(&g, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/shared-new");
     let (rg, rn) = (reflogs(&pair.git), reflogs(&pair.native));
-    let wt = |m: &std::collections::BTreeMap<String, Vec<String>>, w: &str| m.get(&format!("worktrees/{w}/logs/HEAD")).cloned();
+    let wt = |m: &std::collections::BTreeMap<String, Vec<String>>, w: &str| {
+        m.get(&format!("worktrees/{w}/logs/HEAD")).cloned()
+    };
     assert_eq!(wt(&rg, "wt-g"), wt(&rn, "wt-n"), "the worktree's HEAD reflog");
     assert_eq!(rg.get("logs/refs/heads/shared-new"), rn.get("logs/refs/heads/shared-new"));
     assert!(branch_id(&pair.native, "shared").is_none());
@@ -203,7 +215,8 @@ fn a_rename_that_fails_midway_never_loses_the_branch() {
     // another program holds config.lock: the configuration step fails after the new name exists
     let lock = git_dir(&pair.native).join("config.lock");
     std::fs::write(&lock, "").unwrap();
-    let error = rename_branch(&native(), &pair.location(), "other", "later", &Cancel::new()).expect_err("config is locked");
+    let error =
+        rename_branch(&native(), &pair.location(), "other", "later", &Cancel::new()).expect_err("config is locked");
     assert!(error.to_string().contains("Nothing was lost"), "{error}");
     assert_eq!(branch_id(&pair.native, "other").as_deref(), Some(tip.as_str()));
     assert_eq!(branch_id(&pair.native, "later").as_deref(), Some(tip.as_str()));

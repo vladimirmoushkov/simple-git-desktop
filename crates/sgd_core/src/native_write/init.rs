@@ -20,6 +20,9 @@ pub fn init(git: &Git, directory: &Path, initial_branch: &str) -> Result<Reposit
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error("create a repository", reason.reason().to_string()));
     }
+    if initial_branch.starts_with('-') || !git2::Branch::name_is_valid(initial_branch).unwrap_or(false) {
+        return Err(git_error(format!("fatal: invalid initial branch name: '{initial_branch}'"), 128));
+    }
     if path.is_file() {
         return Err(git_error(format!("fatal: cannot mkdir {}: File exists", path.display()), 128));
     }

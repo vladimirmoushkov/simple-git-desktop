@@ -97,11 +97,7 @@ pub(crate) fn git_path(repo: &Repository, name: &str) -> String {
     let workdir = repo.workdir();
     let relative = workdir.is_some_and(|w| w.join(".git").is_dir() && same(&w.join(".git"), dir));
     let full = dir.join(name);
-    if relative {
-        format!(".git/{name}")
-    } else {
-        full.to_string_lossy().replace('\\', "/")
-    }
+    if relative { format!(".git/{name}") } else { full.to_string_lossy().replace('\\', "/") }
 }
 
 fn same(a: &Path, b: &Path) -> bool {
@@ -129,7 +125,7 @@ pub(crate) fn ref_error(operation: &str, repo: &Repository, name: &str, error: g
     }
 }
 
-fn zero() -> String {
+pub(crate) fn zero() -> String {
     "0".repeat(40)
 }
 
@@ -138,7 +134,12 @@ pub(crate) fn transaction_line(old: Option<Oid>, new: Option<Oid>, name: &str) -
     format!("{} {} {}\n", show(old), show(new), name).into_bytes()
 }
 
-pub fn commit(git: &Git, location: &RepositoryLocation, request: &CommitRequest, cancel: &Cancel) -> Result<CommitOutcome> {
+pub fn commit(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &CommitRequest,
+    cancel: &Cancel,
+) -> Result<CommitOutcome> {
     if request.message.trim().is_empty() {
         anyhow::bail!("A commit message is required.");
     }
@@ -182,7 +183,10 @@ pub fn commit(git: &Git, location: &RepositoryLocation, request: &CommitRequest,
     };
     cancel.check()?;
     let repo = Repository::open(&workdir).map_err(|e| super::fatal(&e))?;
-    if rewritten && let Some(run) = hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)? {
+    if rewritten
+        && let Some(run) =
+            hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)?
+    {
         reported.push(run);
     }
 
@@ -217,9 +221,17 @@ pub fn commit(git: &Git, location: &RepositoryLocation, request: &CommitRequest,
     std::fs::write(&message_path, complete_line(&request.message))
         .map_err(|e| git_error(format!("fatal: could not write COMMIT_EDITMSG: {e}"), 128))?;
     let shown = git_path(&repo, "COMMIT_EDITMSG");
-    hooks.run("prepare-commit-msg", &[shown.clone(), "message".into()], None, &hook_environment, Strength::Aborts, cancel)?;
+    hooks.run(
+        "prepare-commit-msg",
+        &[shown.clone(), "message".into()],
+        None,
+        &hook_environment,
+        Strength::Aborts,
+        cancel,
+    )?;
     hooks.run("commit-msg", &[shown], None, &hook_environment, Strength::Aborts, cancel)?;
-    let raw = std::fs::read(&message_path).map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
+    let raw = std::fs::read(&message_path)
+        .map_err(|e| git_error(format!("fatal: could not read COMMIT_EDITMSG: {e}"), 128))?;
     let Ok(raw) = String::from_utf8(raw) else {
         return Err(crate::process::unsupported_error(
             "commit",
@@ -240,9 +252,7 @@ pub fn commit(git: &Git, location: &RepositoryLocation, request: &CommitRequest,
         parents.push(repo.find_commit(*id).map_err(|e| super::fatal(&e))?);
     }
     let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
-    let new_id = repo
-        .commit(None, &author, &committer, &message, &tree, &parent_refs)
-        .map_err(|e| super::fatal(&e))?;
+    let new_id = repo.commit(None, &author, &committer, &message, &tree, &parent_refs).map_err(|e| super::fatal(&e))?;
     let label = if parents.is_empty() {
         "commit (initial)"
     } else if parents.len() > 1 {
@@ -256,9 +266,26 @@ pub fn commit(git: &Git, location: &RepositoryLocation, request: &CommitRequest,
         HeadState::Detached(id) => ("HEAD".to_string(), Some(*id)),
     };
     let _identity = ReflogIdentity::apply(&repo, &committer_id)?;
-    let line = transaction_line(old, Some(new_id), &ref_name);
-    if let Err(error) = hooks.run("reference-transaction", &["prepared".into()], Some(&line), &[], Strength::Aborts, cancel) {
-        let _ = hooks.run("reference-transaction", &["aborted".into()], Some(&line), &[], Strength::Reports, &Cancel::new());
+    // Git lists HEAD first (its old value unknown, shown as zeros) when HEAD is on the branch being updated.
+    let line = match &head {
+        HeadState::Branch { .. } => {
+            let mut line = transaction_line(None, Some(new_id), "HEAD");
+            line.extend(transaction_line(old, Some(new_id), &ref_name));
+            line
+        }
+        HeadState::Detached(_) => transaction_line(old, Some(new_id), "HEAD"),
+    };
+    if let Err(error) =
+        hooks.run("reference-transaction", &["prepared".into()], Some(&line), &[], Strength::Aborts, cancel)
+    {
+        let _ = hooks.run(
+            "reference-transaction",
+            &["aborted".into()],
+            Some(&line),
+            &[],
+            Strength::Reports,
+            &Cancel::new(),
+        );
         return Err(error);
     }
     let updated = match old {
@@ -266,12 +293,21 @@ pub fn commit(git: &Git, location: &RepositoryLocation, request: &CommitRequest,
         None => repo.reference(&ref_name, new_id, false, &reflog).map(drop),
     };
     if let Err(error) = updated {
-        let _ = hooks.run("reference-transaction", &["aborted".into()], Some(&line), &[], Strength::Reports, &Cancel::new());
+        let _ = hooks.run(
+            "reference-transaction",
+            &["aborted".into()],
+            Some(&line),
+            &[],
+            Strength::Reports,
+            &Cancel::new(),
+        );
         return Err(ref_error("commit", &repo, &ref_name, error));
     }
     // From here the commit exists: nothing below fails the call.
     let uncancellable = Cancel::new();
-    if let Ok(Some(run)) = hooks.run("reference-transaction", &["committed".into()], Some(&line), &[], Strength::Reports, &uncancellable) {
+    if let Ok(Some(run)) =
+        hooks.run("reference-transaction", &["committed".into()], Some(&line), &[], Strength::Reports, &uncancellable)
+    {
         reported.push(run);
     }
 

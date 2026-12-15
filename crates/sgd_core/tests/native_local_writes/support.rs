@@ -287,7 +287,7 @@ pub fn reflogs(dir: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
     if let Ok(entries) = std::fs::read_dir(base.join("worktrees")) {
         for entry in entries.flatten() {
             let root = entry.path();
-            walk(&root, &root.join("logs"), &mut out);
+            walk(&base, &root.join("logs"), &mut out);
         }
     }
     out
@@ -332,6 +332,12 @@ pub fn git_files(dir: &Path) -> Vec<String> {
 
 pub fn lock_files(dir: &Path) -> Vec<String> {
     git_files(dir).into_iter().filter(|n| n.ends_with(".lock") || n.contains("index.sgd-")).collect()
+}
+
+/// What is staged, as Git lists it. Used where the index file's own bytes may legitimately change (Git also rewrites
+/// the index to store its cache tree before it runs `pre-commit`).
+pub fn staged(dir: &Path) -> String {
+    git_ok(dir, &["ls-files", "-s"])
 }
 
 pub fn index_bytes(dir: &Path) -> Vec<u8> {
@@ -382,18 +388,18 @@ pub fn scrub(text: &str) -> String {
 pub fn assert_same(what: &str, pair: &Pair) {
     let (g, n) = (snapshot(&pair.git), snapshot(&pair.native));
     if g != n {
-        let diff: Vec<String> = g
-            .lines()
-            .zip(n.lines())
-            .filter(|(a, b)| a != b)
-            .map(|(a, b)| format!("git: {a}\n  native: {b}"))
-            .collect();
+        let diff: Vec<String> =
+            g.lines().zip(n.lines()).filter(|(a, b)| a != b).map(|(a, b)| format!("git: {a}\n  native: {b}")).collect();
         panic!("{what}: native result differs from Git's:\n{}\n--- git\n{g}\n--- native\n{n}", diff.join("\n"));
     }
 }
 
 /// Runs the native commit and the oracle's `git commit -m` with the same message and dates.
-pub fn commit_pair(pair: &Pair, message: &str, time: i64) -> (Out, anyhow::Result<sgd_core::native_write::CommitOutcome>) {
+pub fn commit_pair(
+    pair: &Pair,
+    message: &str,
+    time: i64,
+) -> (Out, anyhow::Result<sgd_core::native_write::CommitOutcome>) {
     let oracle = git_dated_try(&pair.git, time, &["commit", "-q", "-m", message]);
     let git = native_dated(time);
     let location = pair.location();

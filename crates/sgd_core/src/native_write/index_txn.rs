@@ -148,7 +148,8 @@ impl IndexTxn {
     /// write in the errors ("commit"). A lock somebody else holds is `LockHeld`; nothing is changed then.
     pub fn begin(dir: &Path, operation: &str) -> Result<IndexTxn> {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let repo = Repository::open(dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
+        let repo =
+            Repository::open(dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
         let git_dir = repo.path().to_path_buf();
         let target = git_dir.join("index");
         let lock = git_dir.join("index.lock");
@@ -183,7 +184,8 @@ impl IndexTxn {
         // From here on the guard removes what we created on any failure.
         let guard = Guard { lock, work: work.clone(), done: false };
         if let Some(bytes) = &before {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&work).map_err(|e| io_anyhow(&e))?;
+            let mut file =
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&work).map_err(|e| io_anyhow(&e))?;
             std::io::Write::write_all(&mut file, bytes).map_err(|e| io_anyhow(&e))?;
             if let Ok(modified) = std::fs::metadata(&target).and_then(|m| m.modified()) {
                 file.set_modified(modified).map_err(|e| io_anyhow(&e))?;

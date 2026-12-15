@@ -91,7 +91,10 @@ pub fn set_config(
     let lock = PathBuf::from(format!("{}.lock", path.display()));
     let wrap = |e: git2::Error| {
         if super::is_locked(&e) || lock.exists() && e.class() == git2::ErrorClass::Os {
-            super::lock_error("change the settings", format!("{}.lock", path.file_name().unwrap_or_default().to_string_lossy()))
+            super::lock_error(
+                "change the settings",
+                format!("{}.lock", path.file_name().unwrap_or_default().to_string_lossy()),
+            )
         } else {
             super::fatal(&e)
         }

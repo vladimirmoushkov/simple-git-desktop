@@ -81,7 +81,9 @@ pub fn refuse_sparse_checkout(repo: &Repository, operation: &str) -> Result<()> 
         if flag(&config, key) {
             return Err(unsupported_error(
                 operation.to_string(),
-                format!("core.sparseCheckout is on in this repository, which is not supported yet; nothing was changed"),
+                format!(
+                    "core.sparseCheckout is on in this repository, which is not supported yet; nothing was changed"
+                ),
             ));
         }
     }
@@ -138,7 +140,8 @@ pub fn branch_uses(repo: &Repository, branch: &str, include_own: bool) -> Vec<Br
         let mut ids: Vec<_> = entries.flatten().filter(|e| e.path().is_dir()).collect();
         ids.sort_by_key(|e| e.file_name());
         for entry in ids {
-            let path = text(&entry.path().join("gitdir")).map(|g| PathBuf::from(g.trim_end_matches(".git").trim_end_matches(['/', '\\'])));
+            let path = text(&entry.path().join("gitdir"))
+                .map(|g| PathBuf::from(g.trim_end_matches(".git").trim_end_matches(['/', '\\'])));
             places.push((entry.file_name().to_string_lossy().into_owned(), entry.path(), path));
         }
     }
@@ -174,7 +177,9 @@ pub fn branch_in_use_error(uses: &[BranchUse], branch: &str, verb: BranchVerb) -
         .unwrap_or_else(|| "another worktree".to_string());
     match verb {
         BranchVerb::Switch => git_error(format!("fatal: '{branch}' is already used by worktree at '{at}'"), 128),
-        BranchVerb::Delete => git_error(format!("error: cannot delete branch '{branch}' used by worktree at '{at}'"), 1),
+        BranchVerb::Delete => {
+            git_error(format!("error: cannot delete branch '{branch}' used by worktree at '{at}'"), 1)
+        }
         BranchVerb::Rename => {
             git_error(format!("fatal: cannot force update the branch '{branch}' used by worktree at '{at}'"), 128)
         }
@@ -244,7 +249,9 @@ pub fn switch_paths(repo: &Repository, from: Option<&git2::Tree<'_>>, to: &git2:
         if named {
             return Err(unsupported_error(
                 "switch branches",
-                format!("{path} names a filter attribute (Git LFS or a clean/smudge filter), which is not run yet; nothing was changed"),
+                format!(
+                    "{path} names a filter attribute (Git LFS or a clean/smudge filter), which is not run yet; nothing was changed"
+                ),
             ));
         }
     }

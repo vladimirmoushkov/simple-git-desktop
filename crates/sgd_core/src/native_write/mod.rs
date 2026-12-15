@@ -39,7 +39,6 @@ pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::init;
 
-
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::process::{git_error, unsupported_error};

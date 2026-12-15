@@ -29,6 +29,7 @@ mod mutation;
 mod native;
 mod native_open;
 mod native_patch;
+pub mod native_write;
 mod network;
 pub mod operations;
 mod parse;
@@ -53,7 +54,6 @@ mod sync_commits;
 mod tracked;
 mod transport;
 mod unpushed;
-pub mod native_write;
 
 #[cfg(test)]
 mod index_tests;

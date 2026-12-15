@@ -118,7 +118,8 @@ fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
     // a lock held by another program is reported, not removed
     let lock = git_dir(&dir).join("config.lock");
     std::fs::write(&lock, "").unwrap();
-    let error = set_config(&native(), Some(&location), ConfigScope::Local, "test.locked", Some("x")).expect_err("locked");
+    let error =
+        set_config(&native(), Some(&location), ConfigScope::Local, "test.locked", Some("x")).expect_err("locked");
     assert!(sgd_core::native_write::lock_held(&error).is_some(), "{error}");
     assert!(lock.exists(), "somebody else's lock must stay");
 }

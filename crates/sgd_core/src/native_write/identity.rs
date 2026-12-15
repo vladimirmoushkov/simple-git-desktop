@@ -58,12 +58,7 @@ fn config_string(config: &Config, key: &str) -> Option<String> {
 }
 
 /// The identity for `role`, or Git's "Author identity unknown" error (exit 128).
-pub(crate) fn resolve(
-    git: &Git,
-    config: &Config,
-    default_identity: Option<&Identity>,
-    role: Role,
-) -> Result<Ident> {
+pub(crate) fn resolve(git: &Git, config: &Config, default_identity: Option<&Identity>, role: Role) -> Result<Ident> {
     let from_app = default_identity.filter(|i| i.is_complete());
     let pick = |env_part: &str, key_part: &str| -> Option<String> {
         if let Some(identity) = from_app {
@@ -111,7 +106,8 @@ pub struct Moment {
 }
 
 /// `GIT_AUTHOR_DATE` / `GIT_COMMITTER_DATE`: the raw form (`1700000000 +0100`, with an optional `@`) and ISO 8601
-/// (`2023-11-14T22:13:20+01:00`, `Z`, or no zone, meaning UTC here). Anything else is a decline, never a guess.
+/// (`2023-11-14T22:13:20+01:00` or `Z`). A date without a zone is a decline, never a guess: Git gives it the local
+/// zone's offset at that moment, which is not reproduced. Any other form declines as well.
 pub(crate) fn parse_date(text: &str) -> Option<Moment> {
     let text = text.trim();
     let raw = text.strip_prefix('@').unwrap_or(text);
@@ -119,10 +115,7 @@ pub(crate) fn parse_date(text: &str) -> Option<Moment> {
     if let (Some(seconds), zone, None) = (parts.next(), parts.next(), parts.next())
         && let Ok(seconds) = seconds.parse::<i64>()
     {
-        let offset = match zone {
-            None => Some(0),
-            Some(zone) => parse_zone(zone),
-        }?;
+        let offset = parse_zone(zone?)?;
         return Some(Moment { seconds, offset_minutes: offset });
     }
     parse_iso(text)
@@ -150,9 +143,10 @@ fn parse_iso(text: &str) -> Option<Moment> {
     let (clock, zone) = rest.split_at(split);
     let clock = clock.split('.').next()?;
     let mut c = clock.split(':');
-    let (h, mi, s): (i64, i64, i64) = (c.next()?.parse().ok()?, c.next()?.parse().ok()?, c.next().unwrap_or("0").parse().ok()?);
+    let (h, mi, s): (i64, i64, i64) =
+        (c.next()?.parse().ok()?, c.next()?.parse().ok()?, c.next().unwrap_or("0").parse().ok()?);
     let offset = match zone {
-        "" | "Z" => 0,
+        "Z" => 0,
         other => parse_zone(other)?,
     };
     if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 24 || mi > 59 || s > 60 {
@@ -230,8 +224,11 @@ impl ReflogIdentity {
         sweep(&folder);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = folder.join(format!("ident-{}-{n}.cfg", std::process::id()));
-        std::fs::write(&file, format!("[user]\n\tname = {}\n\temail = {}\n", quoted(&ident.name), quoted(&ident.email)))
-            .map_err(|e| git_error(format!("fatal: {e}"), 128))?;
+        std::fs::write(
+            &file,
+            format!("[user]\n\tname = {}\n\temail = {}\n", quoted(&ident.name), quoted(&ident.email)),
+        )
+        .map_err(|e| git_error(format!("fatal: {e}"), 128))?;
         let guard = ReflogIdentity { file: file.clone() };
         let mut config = repo.config().map_err(|e| super::fatal(&e))?;
         config.add_file(&file, git2::ConfigLevel::App, true).map_err(|e| super::fatal(&e))?;
@@ -263,7 +260,9 @@ mod tests {
     #[test]
     fn dates_are_read_in_the_raw_and_iso_forms() {
         assert_eq!(parse_date("1700000000 +0100"), Some(Moment { seconds: 1_700_000_000, offset_minutes: 60 }));
-        assert_eq!(parse_date("@1700000000"), Some(Moment { seconds: 1_700_000_000, offset_minutes: 0 }));
+        assert_eq!(parse_date("@1700000000"), None);
+        assert_eq!(parse_date("@1700000000 +0000"), Some(Moment { seconds: 1_700_000_000, offset_minutes: 0 }));
+        assert_eq!(parse_date("2023-11-14T22:13:20"), None);
         assert_eq!(
             parse_date("2023-11-14T22:13:20+01:00"),
             Some(Moment { seconds: 1_700_000_000 - 3600, offset_minutes: 60 })

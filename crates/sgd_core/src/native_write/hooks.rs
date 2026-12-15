@@ -224,6 +224,8 @@ impl HookSet {
         for (key, value) in &self.environment {
             command.env(key, value);
         }
+        // Git runs hooks from the top of the checkout and says so with an empty prefix.
+        command.env("GIT_PREFIX", "");
         for (key, value) in extra_environment {
             command.env(key, value);
         }
@@ -255,7 +257,6 @@ fn is_repository_variable(key: &str) -> bool {
             | "GIT_OBJECT_DIRECTORY"
             | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
             | "GIT_PREFIX"
-            | "GIT_EDITOR"
     )
 }
 
@@ -332,7 +333,8 @@ mod os {
             if tree.job != 0 {
                 TerminateJobObject(tree.job, 1);
             } else {
-                let _ = std::process::Command::new("taskkill").args(["/PID", &child_id.to_string(), "/T", "/F"]).output();
+                let _ =
+                    std::process::Command::new("taskkill").args(["/PID", &child_id.to_string(), "/T", "/F"]).output();
             }
         }
     }
@@ -370,10 +372,10 @@ mod os {
     pub fn release(_: &Tree) {}
 }
 
-#[cfg(unix)]
-use os::kill_tree as kill_it;
 #[cfg(windows)]
 use os::kill as kill_it;
+#[cfg(unix)]
+use os::kill_tree as kill_it;
 
 fn spawn_and_wait(mut command: Command, stdin: Option<&[u8]>, cancel: &Cancel, name: &str) -> Result<HookRun> {
     os::prepare(&mut command);

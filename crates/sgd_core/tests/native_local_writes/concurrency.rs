@@ -130,7 +130,8 @@ fn a_waiting_writer_gets_the_lock_when_it_is_released() {
         })
     };
     let started = Instant::now();
-    let txn = IndexTxn::begin_retry(&pair.native, "test", Duration::from_secs(5)).expect("the lock is released in time");
+    let txn =
+        IndexTxn::begin_retry(&pair.native, "test", Duration::from_secs(5)).expect("the lock is released in time");
     assert!(started.elapsed() >= Duration::from_millis(100));
     drop(txn);
     releaser.join().unwrap();
@@ -194,7 +195,8 @@ fn a_cancel_in_the_middle_of_a_switch_waiting_for_nothing_is_not_possible_after_
     staged(&pair);
     write(&git_dir(&pair.native), "hooks/post-commit", "#!/bin/sh\nexit 1\n");
     let request = CommitRequest { message: "durable".into(), default_identity: None };
-    let outcome = commit(&native_dated(T0 + 10), &pair.location(), &request, &Cancel::new()).expect("the commit stands");
+    let outcome =
+        commit(&native_dated(T0 + 10), &pair.location(), &request, &Cancel::new()).expect("the commit stands");
     assert_eq!(outcome.id, head_id(&pair.native));
     assert!(lock_files(&pair.native).is_empty());
 }

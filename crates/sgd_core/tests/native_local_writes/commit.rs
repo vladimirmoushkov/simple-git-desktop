@@ -144,7 +144,10 @@ fn author_and_committer_settings_follow_git() {
     stage_both(&pair, "i.txt", "i\n");
     let oracle = git_try_env(
         &pair.git,
-        &[("GIT_AUTHOR_DATE".into(), "1700000950 +0100".into()), ("GIT_COMMITTER_DATE".into(), "1700000950 +0100".into())],
+        &[
+            ("GIT_AUTHOR_DATE".into(), "1700000950 +0100".into()),
+            ("GIT_COMMITTER_DATE".into(), "1700000950 +0100".into()),
+        ],
         &["commit", "-q", "-m", "configured"],
     );
     assert!(oracle.ok(), "{}", oracle.text());
@@ -190,7 +193,8 @@ fn nothing_to_commit_and_a_blank_message_change_nothing() {
     stage_both(&pair, "x.txt", "x\n");
     let request = CommitRequest { message: "# only a comment\n".into(), default_identity: None };
     pair.both(|d| git_ok(d, &["config", "commit.cleanup", "strip"]));
-    let aborted = commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err("empty after cleanup");
+    let aborted =
+        commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err("empty after cleanup");
     assert!(aborted.to_string().contains("Aborting commit due to empty commit message"), "{aborted}");
     let oracle = git_dated_try(&pair.git, T0, &["commit", "-q", "-m", "# only a comment\n"]);
     assert_eq!(oracle.code, 1, "{}", oracle.text());
@@ -282,7 +286,20 @@ fn a_cancelled_commit_leaves_nothing() {
 
 #[test]
 fn dates_in_the_environment_are_read_in_git_forms() {
-    for (i, date) in ["1700001000 +0200", "@1700001100", "2023-11-14T22:30:00+01:00", "2023-11-14 22:31:00Z"].iter().enumerate() {
+    // a date without a zone gets the local zone's offset from Git: declined here, never guessed
+    let sb = Sandbox::new("commit_dates_no_zone");
+    let pair = Pair::new(&sb);
+    stage_both(&pair, "z.txt", "z\n");
+    let before = snapshot(&pair.native);
+    let git = native_with(&[("GIT_AUTHOR_DATE", "@1700001100"), ("GIT_COMMITTER_DATE", "@1700001100")]);
+    let request = CommitRequest { message: "zoneless".into(), default_identity: None };
+    let error = commit(&git, &pair.location(), &request, &Cancel::new()).expect_err("no zone");
+    assert!(sgd_core::unsupported(&error).is_some(), "{error}");
+    assert_eq!(snapshot(&pair.native), before);
+    for (i, date) in ["1700001000 +0200", "@1700001100 +0000", "2023-11-14T22:30:00+01:00", "2023-11-14 22:31:00Z"]
+        .iter()
+        .enumerate()
+    {
         let sb = Sandbox::new(&format!("commit_dates_{i}"));
         let pair = Pair::new(&sb);
         stage_both(&pair, "d.txt", "d\n");

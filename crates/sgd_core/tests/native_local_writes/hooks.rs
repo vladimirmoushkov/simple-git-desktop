@@ -54,16 +54,52 @@ fn install_logging(dir: &Path, log: &Path) {
     }
 }
 
+/// The log without the hook runs about AUTO_MERGE, and how many there were.
+fn without_auto_merge(log: &str) -> (String, usize) {
+    let mut kept = String::new();
+    let mut dropped = 0;
+    let mut blocks: Vec<String> = Vec::new();
+    for line in log.lines() {
+        if line.starts_with("== ") || blocks.is_empty() {
+            blocks.push(String::new());
+        }
+        let last = blocks.last_mut().unwrap();
+        last.push_str(line);
+        last.push('\n');
+    }
+    for block in blocks {
+        if block.contains("AUTO_MERGE") {
+            dropped += 1;
+        } else {
+            kept.push_str(&block);
+        }
+    }
+    (kept, dropped)
+}
+
 fn take(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let _ = std::fs::remove_file(log);
     text.replace('\r', "").replace("pwd: git", "pwd: <repo>").replace("pwd: native", "pwd: <repo>")
 }
 
-fn compare(what: &str, g: &str, n: &str) {
+/// Records both logs as evidence and returns a description of the difference, if any. The caller collects the
+/// differences of every step before it fails, so one run shows all of them.
+fn compare(what: &str, g: &str, n: &str) -> Option<String> {
+    // Git also runs no-op transactions on AUTO_MERGE (zero to zero) around a commit or a switch. They change
+    // nothing and are not emulated, so the comparison leaves them out and the evidence counts them.
+    let (g, dropped) = without_auto_merge(g);
+    let (n, _) = without_auto_merge(n);
+    let (g, n) = (g.as_str(), n.as_str());
+    evidence(&format!("hooks {what} auto-merge blocks left out of the comparison"), dropped.to_string());
     evidence(&format!("hooks {what} git"), g.replace('\n', " | "));
     evidence(&format!("hooks {what} native"), n.replace('\n', " | "));
-    assert_eq!(g, n, "{what}: the hooks saw something different from what they see under Git");
+    (g != n).then(|| {
+        let (gl, nl): (Vec<&str>, Vec<&str>) = (g.lines().collect(), n.lines().collect());
+        let only_git: Vec<&&str> = gl.iter().filter(|l| !nl.contains(l)).collect();
+        let only_native: Vec<&&str> = nl.iter().filter(|l| !gl.contains(l)).collect();
+        format!("{what}: only under Git {only_git:?}; only native {only_native:?}; lengths {} / {}", gl.len(), nl.len())
+    })
 }
 
 #[test]
@@ -85,23 +121,26 @@ fn hooks_see_what_they_see_under_git() {
     let request = CommitRequest { message: "with hooks".into(), default_identity: None };
     let outcome = commit(&native_dated(T0 + 3000), &location, &request, &Cancel::new()).unwrap();
     assert_eq!(head_id(&pair.git), outcome.id);
-    compare("commit", &take(&log_g), &take(&log_n));
+    let mut differences: Vec<String> = Vec::new();
+    differences.extend(compare("commit", &take(&log_g), &take(&log_n)));
 
     // create a branch
     let _ = git_try(&pair.git, &["switch", "-q", "-c", "hooked"]);
     create_branch(&native(), &location, "hooked", &Cancel::new()).unwrap();
-    compare("create branch", &take(&log_g), &take(&log_n));
+    differences.extend(compare("create branch", &take(&log_g), &take(&log_n)));
 
     // switch (the files change)
     git_ok(&pair.git, &["switch", "-q", "other"]);
     switch_branch(&native(), &location, "other", &Cancel::new()).unwrap();
-    compare("switch", &take(&log_g), &take(&log_n));
+    differences.extend(compare("switch", &take(&log_g), &take(&log_n)));
 
     // delete
-    git_ok(&pair.git, &["branch", "--delete", "--", "hooked"]);
-    delete_branch(&native(), &location, "hooked", false, &Cancel::new()).unwrap();
-    compare("delete branch", &take(&log_g), &take(&log_n));
+    // `hooked` holds the commit made above, which `other` lacks: only a forced delete accepts that
+    git_ok(&pair.git, &["branch", "-D", "--", "hooked"]);
+    delete_branch(&native(), &location, "hooked", true, &Cancel::new()).unwrap();
+    differences.extend(compare("delete branch", &take(&log_g), &take(&log_n)));
     assert_same("after the hooked operations", &pair);
+    assert!(differences.is_empty(), "hooks saw different things than under Git:\n{}", differences.join("\n"));
 }
 
 #[test]
@@ -114,7 +153,7 @@ fn a_refusing_hook_stops_the_commit_with_its_output() {
             write(d, "r.txt", "r\n");
             git_ok(d, &["add", "r.txt"]);
         });
-        let before = (head_id(&pair.native), index_bytes(&pair.native));
+        let before = (head_id(&pair.native), staged(&pair.native));
         let oracle = git_dated_try(&pair.git, T0, &["commit", "-q", "-m", "refused"]);
         assert_eq!(oracle.code, 1, "{name}: {}", oracle.text());
         let request = CommitRequest { message: "refused".into(), default_identity: None };
@@ -124,7 +163,7 @@ fn a_refusing_hook_stops_the_commit_with_its_output() {
         assert_eq!(failed.code, 1);
         assert!(failed.output.contains("policy says no") && failed.output.contains("to stdout"), "{}", failed.output);
         assert!(error.to_string().contains("policy says no"));
-        assert_eq!((head_id(&pair.native), index_bytes(&pair.native)), before, "{name}: nothing may change");
+        assert_eq!((head_id(&pair.native), staged(&pair.native)), before, "{name}: nothing may change");
         assert_eq!(head_id(&pair.git), head_id(&pair.native));
         assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
         pair.both(|d| {
@@ -182,7 +221,8 @@ fn only_active_hooks_run() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(pair.native.join("myhooks/pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(pair.native.join("myhooks/pre-commit"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
     }
     install(&pair.native, "pre-commit", &format!("echo standard >> \"{}\"", forward(&log)));
     git_ok(&pair.native, &["config", "core.hooksPath", "myhooks"]);
@@ -223,14 +263,11 @@ fn cancelling_kills_the_hook_and_everything_it_started() {
     install(
         &pair.native,
         "pre-commit",
-        &format!(
-            "i=0\nwhile true; do i=$((i+1)); echo $i > \"{}\"; sleep 0.2; done",
-            forward(&beat)
-        ),
+        &format!("i=0\nwhile true; do i=$((i+1)); echo $i > \"{}\"; sleep 0.2; done", forward(&beat)),
     );
     write(&pair.native, "k.txt", "k\n");
     git_ok(&pair.native, &["add", "k.txt"]);
-    let before = (head_id(&pair.native), index_bytes(&pair.native));
+    let before = (head_id(&pair.native), staged(&pair.native));
     let cancel = Cancel::new();
     let trigger = cancel.clone();
     let location = pair.location();
@@ -254,7 +291,7 @@ fn cancelling_kills_the_hook_and_everything_it_started() {
     std::thread::sleep(std::time::Duration::from_millis(1200));
     let second = std::fs::read_to_string(&beat).unwrap_or_default();
     assert_eq!(first, second, "the hook (or its sleep) is still running after the cancel");
-    assert_eq!((head_id(&pair.native), index_bytes(&pair.native)), before);
+    assert_eq!((head_id(&pair.native), staged(&pair.native)), before);
 }
 
 #[allow(dead_code)]

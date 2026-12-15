@@ -930,10 +930,72 @@ static void remove_service_suffix(
 	}
 }
 
+/*
+ * Simple Git Desktop: how a redirect is written in an error message. Never any user information; a location that is
+ * not an address (a path) stays as it is.
+ */
+static void redirect_display(git_str *out, const char *location)
+{
+	const char *authority = strstr(location, "://");
+	const char *end, *at = NULL, *scan;
+
+	if (!authority) {
+		git_str_puts(out, location);
+		return;
+	}
+
+	authority += 3;
+	end = authority + strcspn(authority, "/?#");
+
+	for (scan = authority; scan < end; scan++) {
+		if (*scan == '@')
+			at = scan;
+	}
+
+	if (at) {
+		git_str_put(out, location, authority - location);
+		git_str_puts(out, at + 1);
+	} else {
+		git_str_puts(out, location);
+	}
+}
+
+static void origin_display(git_str *out, const git_net_url *url)
+{
+	git_str_printf(out, "%s://%s%s%s", url->scheme, strchr(url->host, ':') ? "[" : "", url->host,
+		strchr(url->host, ':') ? "]" : "");
+
+	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
+		git_str_printf(out, ":%s", url->port);
+}
+
+static int redirect_refused(const git_net_url *url, const char *location)
+{
+	git_str from = GIT_STR_INIT, to = GIT_STR_INIT;
+
+	origin_display(&from, url);
+	redirect_display(&to, location);
+
+	if (!git_str_oom(&from) && !git_str_oom(&to))
+		git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'", from.ptr, to.ptr);
+
+	git_str_dispose(&from);
+	git_str_dispose(&to);
+	return -1;
+}
+
+/*
+ * Simple Git Desktop: a redirect stays on the server the person chose. It is followed only when the request may be
+ * redirected at all (the first one, `info/refs`), and then only to a path of the same server, to the same scheme, host
+ * and port, or from http to https on the same host with the default ports 80 and 443. Anything else is refused with
+ * "cannot redirect from '<origin>' to '<address>'", and user information in the target is dropped. Upstream followed
+ * any host on the first request, so a server could send the saved password or the Windows account of the first host to
+ * another one.
+ */
 int git_net_url_apply_redirect(
 	git_net_url *url,
 	const char *redirect_location,
-	bool allow_offsite,
+	bool allow_redirect,
 	const char *service_suffix)
 {
 	git_net_url tmp = GIT_NET_URL_INIT;
@@ -941,6 +1003,11 @@ int git_net_url_apply_redirect(
 
 	GIT_ASSERT(url);
 	GIT_ASSERT(redirect_location);
+
+	if (!allow_redirect) {
+		error = redirect_refused(url, redirect_location);
+		goto done;
+	}
 
 	if (redirect_location[0] == '/') {
 		git__free(url->path);
@@ -950,43 +1017,39 @@ int git_net_url_apply_redirect(
 			goto done;
 		}
 	} else {
-		git_net_url *original = url;
+		bool permitted = true;
 
 		if ((error = git_net_url_parse(&tmp, redirect_location)) < 0)
 			goto done;
 
-		/* Validate that this is a legal redirection */
+		if (url->scheme && url->host && url->port) {
+			bool same_host = (git__strcasecmp(url->host, tmp.host) == 0);
+			bool same_scheme = (strcmp(url->scheme, tmp.scheme) == 0);
+			bool same_port = (strcmp(url->port, tmp.port) == 0);
+			bool upgrade = (strcmp(url->scheme, "http") == 0 && strcmp(tmp.scheme, "https") == 0 &&
+				strcmp(url->port, "80") == 0 && strcmp(tmp.port, "443") == 0);
 
-		if (original->scheme &&
-		    strcmp(original->scheme, tmp.scheme) != 0 &&
-		    strcmp(tmp.scheme, "https") != 0) {
-			git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'",
-				original->scheme, tmp.scheme);
+			permitted = same_host && ((same_scheme && same_port) || upgrade);
+		}
 
-			error = -1;
+		if (!permitted) {
+			error = redirect_refused(url, redirect_location);
 			goto done;
 		}
 
-		if (original->host &&
-		    !allow_offsite &&
-		    git__strcasecmp(original->host, tmp.host) != 0) {
-			git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'",
-				original->host, tmp.host);
-
-			error = -1;
-			goto done;
-		}
-
-		/*
-		 * Simple Git Desktop: user information in a redirect target is never used. A server could hand out
-		 * `https://user:password@host/` (or `%00:%00@host`, which WinHTTP read as "use the Windows account").
-		 */
+		/* No user information from the server. The first address's own stays (same server). */
 		git__free(tmp.username);
 		tmp.username = NULL;
 		git__free(tmp.password);
 		tmp.password = NULL;
 
 		git_net_url_swap(url, &tmp);
+
+		/* `tmp` holds the previous address now */
+		url->username = tmp.username;
+		tmp.username = NULL;
+		url->password = tmp.password;
+		tmp.password = NULL;
 	}
 
 	/* Remove the service suffix if it was given to us */

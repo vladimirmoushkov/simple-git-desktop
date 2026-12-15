@@ -13,7 +13,7 @@ mod harness;
 use harness::{PASSWORD, Scratch, USER, commit, count_launches, init, run_git, serial};
 use sgd_core::{
     Cancel, CredentialStore, Git, SignInReason, StoredCredential, is_cancelled, needs_sign_in, network_refused,
-    untrusted_certificate,
+    redirect_refused, untrusted_certificate,
 };
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -108,4 +108,35 @@ fn a_server_that_asks_for_negotiate_gets_no_windows_account_before_it_is_approve
         seen.iter().any(|line| line.ends_with("auth=Negotiate") || line.ends_with("auth=NTLM")),
         "the approved host was not offered the Windows account: {seen:?}"
     );
+}
+
+// ---- 2: a redirect stays on the server the person chose --------------------------------------------------------------
+
+/// Finding 2. A server that redirects to another host or port got that other server the saved sign-in (and, on Windows,
+/// the account). Now the redirect is refused with a typed error naming the new address, and nothing is sent there.
+#[test]
+fn a_redirect_to_another_server_is_refused_and_nothing_is_sent_there() {
+    gated!();
+    let scratch = Scratch::new("g2_redirect");
+    let other = harness::fixture("redirect-target", &["--mode", "basic"]);
+    let target_address = format!("http://127.0.0.1:{}{{path}}", other.port);
+    let first = harness::fixture("redirect-source", &["--mode", "redirect", "--to", &target_address]);
+    let address = format!("http://127.0.0.1:{}/a.git", first.port);
+    let git = engine();
+    // a sign-in is saved for both servers: neither may be used for the second one
+    let store = FakeStore::with(&format!("http://127.0.0.1:{}", first.port), USER, PASSWORD);
+    store.entries.lock().unwrap().push((
+        format!("http://127.0.0.1:{}", other.port),
+        StoredCredential { username: USER.to_string(), secret: PASSWORD.to_string() },
+    ));
+    git.set_credential_store(store);
+
+    let target = scratch.path("clone");
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    let refused = redirect_refused(&error).unwrap_or_else(|| panic!("not a redirect error: {error:#}"));
+    assert!(refused.to.starts_with(&format!("http://127.0.0.1:{}", other.port)), "{refused:?}");
+    assert!(refused.from.contains(&first.port.to_string()), "{refused:?}");
+    assert!(!refused.to.contains('@') && !refused.to.contains(PASSWORD), "{refused:?}");
+    assert!(requests(&other).is_empty(), "the other server was contacted: {:?}", requests(&other));
+    assert!(!target.exists());
 }

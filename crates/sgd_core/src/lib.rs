@@ -83,8 +83,9 @@ pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use network_auth::{CredentialStore, StoredCredential, SystemCredentialStore};
 pub use network_error::{
-    HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, SignInReason, UnknownHostKey, UntrustedCertificate,
-    host_key_changed, needs_passphrase, needs_sign_in, network_refused, unknown_host_key, untrusted_certificate,
+    HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason, UnknownHostKey,
+    UntrustedCertificate, host_key_changed, needs_passphrase, needs_sign_in, network_refused, redirect_refused,
+    unknown_host_key, untrusted_certificate,
 };
 pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;

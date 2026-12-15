@@ -60,6 +60,14 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   for NTLM and Negotiate, and the account is sent only when the credentials callback returns `GIT_CREDENTIAL_DEFAULT`, which
   the app does for hosts the person approved. User information in a redirect target is dropped
   (`git_net_url_apply_redirect`).
+- **Redirects stay on the server** (`git_net_url_apply_redirect`, used by both transports). A redirect is followed only on
+  the first request (`info/refs`), and only to the same scheme, host and port, to a path on the same server, or from `http` to
+  `https` on the same host with the default ports 80 and 443. Anything else fails with `cannot redirect from '<old>' to
+  '<new>'`, which the app turns into a typed error naming the new address. `winhttp.c` also applied only `https://` locations
+  (a relative or `http://` redirect replayed the request until "too many redirects"); it now goes through
+  `git_net_url_apply_redirect` like `http.c`, passes the current address (not the first one) to the credentials callback, and
+  frees `server.cred` (and forgets the mechanisms and the "address credentials presented" flag) whenever the scheme, host or
+  port of the connection changes.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c
@@ -122,7 +130,40 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  static int certificate_check(winhttp_stream *s, int valid)
  {
-@@ -1032,13 +1056,10 @@
+@@ -995,6 +1019,32 @@
+ 	return error;
+ }
+ 
++/*
++ * Simple Git Desktop: what the credentials callback is told about the server: the address the connection has now
++ * (a redirect may have changed the scheme), without user information.
++ */
++static int current_address(git_str *out, const git_net_url *url)
++{
++	int ipv6 = (strchr(url->host, ':') != NULL);
++
++	git_str_printf(out, "%s://%s%s%s", url->scheme, ipv6 ? "[" : "", url->host, ipv6 ? "]" : "");
++
++	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
++		git_str_printf(out, ":%s", url->port);
++
++	git_str_puts(out, url->path ? url->path : "/");
++	return git_str_oom(out) ? -1 : 0;
++}
++
++/* Everything learned about a server's authentication belongs to that server and scheme only. */
++static void reset_server_auth(winhttp_server *server)
++{
++	git_credential_free(server->cred);
++	server->cred = NULL;
++	server->auth_mechanisms = 0;
++	server->url_cred_presented = 0;
++}
++
+ static int acquire_credentials(
+ 	HINTERNET request,
+ 	winhttp_server *server,
+@@ -1032,13 +1082,10 @@
  				return error;
  		}
  
@@ -140,24 +181,48 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1220,19 +1241,29 @@
+@@ -1220,19 +1267,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
 -			if (!git__prefixcmp_icase(location8, prefix_https)) {
-+			/*
-+			 * Simple Git Desktop: apply every kind of Location through git_net_url_apply_redirect, as http.c
-+			 * does (a path, https:// and http:// to the same or another host). Upstream applied only https://
-+			 * locations, so a relative or http:// redirect replayed the same request until "too many redirects".
-+			 * A location with a host reconnects; a path on the same host keeps the connection.
-+			 */
-+			{
- 				bool follow = (t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_NONE);
+-				bool follow = (t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_NONE);
 -
 -				/* Upgrade to secure connection; disconnect and start over */
-+				bool same_host = (location8[0] == '/');
+-				if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0) {
++			/*
++			 * Simple Git Desktop: apply every kind of Location through git_net_url_apply_redirect, as http.c
++			 * does. Upstream applied only https:// locations (a relative or http:// redirect replayed the same
++			 * request until "too many redirects") and any host, with the first host's credentials. Now a redirect
++			 * is followed only on the first request and only within the same server (see git_net_url_apply_redirect);
++			 * when the scheme or port changes the connection is made again and nothing learned about the
++			 * authentication of the old one is kept.
++			 */
++			{
++				bool follow =
++					(t->owner->connect_opts.follow_redirects == GIT_REMOTE_REDIRECT_ALL ||
++					 (t->owner->connect_opts.follow_redirects == GIT_REMOTE_REDIRECT_INITIAL &&
++					  s->verb == get_verb));
++				char *old_scheme = git__strdup(t->server.url.scheme);
++				char *old_host = git__strdup(t->server.url.host);
++				char *old_port = git__strdup(t->server.url.port);
++				bool moved = false;
++				int redirect_error = 0;
 +
- 				if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0) {
++				if (!old_scheme || !old_host || !old_port)
++					redirect_error = -1;
++				else if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0)
++					redirect_error = -1;
++				else
++					moved = (strcmp(old_scheme, t->server.url.scheme) != 0 ||
++						git__strcasecmp(old_host, t->server.url.host) != 0 ||
++						strcmp(old_port, t->server.url.port) != 0);
++
++				git__free(old_scheme);
++				git__free(old_host);
++				git__free(old_port);
++
++				if (redirect_error < 0) {
  					git__free(location8);
  					return -1;
  				}
@@ -166,7 +231,8 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 -
 -				if (winhttp_connect(t) < 0)
 -					return -1;
-+				if (!same_host) {
++				if (moved) {
++					reset_server_auth(&t->server);
 +					winhttp_close_connection(t);
 +
 +					if (winhttp_connect(t) < 0) {
@@ -177,27 +243,179 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
+@@ -1241,11 +1321,17 @@
+ 
+ 		/* Handle authentication failures */
+ 		if (status_code == HTTP_STATUS_DENIED) {
+-			int error = acquire_credentials(s->request,
+-				&t->server,
+-				t->owner->url,
+-				t->owner->connect_opts.callbacks.credentials,
+-				t->owner->connect_opts.callbacks.payload);
++			git_str address = GIT_STR_INIT;
++			int error = current_address(&address, &t->server.url);
++
++			if (!error)
++				error = acquire_credentials(s->request,
++					&t->server,
++					address.ptr,
++					t->owner->connect_opts.callbacks.credentials,
++					t->owner->connect_opts.callbacks.payload);
++
++			git_str_dispose(&address);
+ 
+ 			if (error < 0) {
+ 				return error;
 ```
 
 ```diff
 --- a/libgit2/src/util/net.c
 +++ b/libgit2/src/util/net.c
-@@ -977,6 +977,15 @@
+@@ -930,10 +930,72 @@
+ 	}
+ }
+ 
++/*
++ * Simple Git Desktop: how a redirect is written in an error message. Never any user information; a location that is
++ * not an address (a path) stays as it is.
++ */
++static void redirect_display(git_str *out, const char *location)
++{
++	const char *authority = strstr(location, "://");
++	const char *end, *at = NULL, *scan;
++
++	if (!authority) {
++		git_str_puts(out, location);
++		return;
++	}
++
++	authority += 3;
++	end = authority + strcspn(authority, "/?#");
++
++	for (scan = authority; scan < end; scan++) {
++		if (*scan == '@')
++			at = scan;
++	}
++
++	if (at) {
++		git_str_put(out, location, authority - location);
++		git_str_puts(out, at + 1);
++	} else {
++		git_str_puts(out, location);
++	}
++}
++
++static void origin_display(git_str *out, const git_net_url *url)
++{
++	git_str_printf(out, "%s://%s%s%s", url->scheme, strchr(url->host, ':') ? "[" : "", url->host,
++		strchr(url->host, ':') ? "]" : "");
++
++	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
++		git_str_printf(out, ":%s", url->port);
++}
++
++static int redirect_refused(const git_net_url *url, const char *location)
++{
++	git_str from = GIT_STR_INIT, to = GIT_STR_INIT;
++
++	origin_display(&from, url);
++	redirect_display(&to, location);
++
++	if (!git_str_oom(&from) && !git_str_oom(&to))
++		git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'", from.ptr, to.ptr);
++
++	git_str_dispose(&from);
++	git_str_dispose(&to);
++	return -1;
++}
++
++/*
++ * Simple Git Desktop: a redirect stays on the server the person chose. It is followed only when the request may be
++ * redirected at all (the first one, `info/refs`), and then only to a path of the same server, to the same scheme, host
++ * and port, or from http to https on the same host with the default ports 80 and 443. Anything else is refused with
++ * "cannot redirect from '<origin>' to '<address>'", and user information in the target is dropped. Upstream followed
++ * any host on the first request, so a server could send the saved password or the Windows account of the first host to
++ * another one.
++ */
+ int git_net_url_apply_redirect(
+ 	git_net_url *url,
+ 	const char *redirect_location,
+-	bool allow_offsite,
++	bool allow_redirect,
+ 	const char *service_suffix)
+ {
+ 	git_net_url tmp = GIT_NET_URL_INIT;
+@@ -941,6 +1003,11 @@
+ 
+ 	GIT_ASSERT(url);
+ 	GIT_ASSERT(redirect_location);
++
++	if (!allow_redirect) {
++		error = redirect_refused(url, redirect_location);
++		goto done;
++	}
+ 
+ 	if (redirect_location[0] == '/') {
+ 		git__free(url->path);
+@@ -950,34 +1017,39 @@
+ 			goto done;
+ 		}
+ 	} else {
+-		git_net_url *original = url;
++		bool permitted = true;
+ 
+ 		if ((error = git_net_url_parse(&tmp, redirect_location)) < 0)
+ 			goto done;
+ 
+-		/* Validate that this is a legal redirection */
+-
+-		if (original->scheme &&
+-		    strcmp(original->scheme, tmp.scheme) != 0 &&
+-		    strcmp(tmp.scheme, "https") != 0) {
+-			git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'",
+-				original->scheme, tmp.scheme);
+-
+-			error = -1;
++		if (url->scheme && url->host && url->port) {
++			bool same_host = (git__strcasecmp(url->host, tmp.host) == 0);
++			bool same_scheme = (strcmp(url->scheme, tmp.scheme) == 0);
++			bool same_port = (strcmp(url->port, tmp.port) == 0);
++			bool upgrade = (strcmp(url->scheme, "http") == 0 && strcmp(tmp.scheme, "https") == 0 &&
++				strcmp(url->port, "80") == 0 && strcmp(tmp.port, "443") == 0);
++
++			permitted = same_host && ((same_scheme && same_port) || upgrade);
++		}
++
++		if (!permitted) {
++			error = redirect_refused(url, redirect_location);
  			goto done;
  		}
  
-+		/*
-+		 * Simple Git Desktop: user information in a redirect target is never used. A server could hand out
-+		 * `https://user:password@host/` (or `%00:%00@host`, which WinHTTP read as "use the Windows account").
-+		 */
+-		if (original->host &&
+-		    !allow_offsite &&
+-		    git__strcasecmp(original->host, tmp.host) != 0) {
+-			git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'",
+-				original->host, tmp.host);
+-
+-			error = -1;
+-			goto done;
+-		}
++		/* No user information from the server. The first address's own stays (same server). */
 +		git__free(tmp.username);
 +		tmp.username = NULL;
 +		git__free(tmp.password);
 +		tmp.password = NULL;
-+
+ 
  		git_net_url_swap(url, &tmp);
++
++		/* `tmp` holds the previous address now */
++		url->username = tmp.username;
++		tmp.username = NULL;
++		url->password = tmp.password;
++		tmp.password = NULL;
  	}
  
+ 	/* Remove the service suffix if it was given to us */
 ```
 
 ## Licence

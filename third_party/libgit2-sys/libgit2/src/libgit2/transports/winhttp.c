@@ -1019,6 +1019,32 @@ static int send_request(winhttp_stream *s, size_t len, bool chunked)
 	return error;
 }
 
+/*
+ * Simple Git Desktop: what the credentials callback is told about the server: the address the connection has now
+ * (a redirect may have changed the scheme), without user information.
+ */
+static int current_address(git_str *out, const git_net_url *url)
+{
+	int ipv6 = (strchr(url->host, ':') != NULL);
+
+	git_str_printf(out, "%s://%s%s%s", url->scheme, ipv6 ? "[" : "", url->host, ipv6 ? "]" : "");
+
+	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
+		git_str_printf(out, ":%s", url->port);
+
+	git_str_puts(out, url->path ? url->path : "/");
+	return git_str_oom(out) ? -1 : 0;
+}
+
+/* Everything learned about a server's authentication belongs to that server and scheme only. */
+static void reset_server_auth(winhttp_server *server)
+{
+	git_credential_free(server->cred);
+	server->cred = NULL;
+	server->auth_mechanisms = 0;
+	server->url_cred_presented = 0;
+}
+
 static int acquire_credentials(
 	HINTERNET request,
 	winhttp_server *server,
@@ -1243,20 +1269,43 @@ replay:
 
 			/*
 			 * Simple Git Desktop: apply every kind of Location through git_net_url_apply_redirect, as http.c
-			 * does (a path, https:// and http:// to the same or another host). Upstream applied only https://
-			 * locations, so a relative or http:// redirect replayed the same request until "too many redirects".
-			 * A location with a host reconnects; a path on the same host keeps the connection.
+			 * does. Upstream applied only https:// locations (a relative or http:// redirect replayed the same
+			 * request until "too many redirects") and any host, with the first host's credentials. Now a redirect
+			 * is followed only on the first request and only within the same server (see git_net_url_apply_redirect);
+			 * when the scheme or port changes the connection is made again and nothing learned about the
+			 * authentication of the old one is kept.
 			 */
 			{
-				bool follow = (t->owner->connect_opts.follow_redirects != GIT_REMOTE_REDIRECT_NONE);
-				bool same_host = (location8[0] == '/');
+				bool follow =
+					(t->owner->connect_opts.follow_redirects == GIT_REMOTE_REDIRECT_ALL ||
+					 (t->owner->connect_opts.follow_redirects == GIT_REMOTE_REDIRECT_INITIAL &&
+					  s->verb == get_verb));
+				char *old_scheme = git__strdup(t->server.url.scheme);
+				char *old_host = git__strdup(t->server.url.host);
+				char *old_port = git__strdup(t->server.url.port);
+				bool moved = false;
+				int redirect_error = 0;
 
-				if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0) {
+				if (!old_scheme || !old_host || !old_port)
+					redirect_error = -1;
+				else if (git_net_url_apply_redirect(&t->server.url, location8, follow, s->service_url) < 0)
+					redirect_error = -1;
+				else
+					moved = (strcmp(old_scheme, t->server.url.scheme) != 0 ||
+						git__strcasecmp(old_host, t->server.url.host) != 0 ||
+						strcmp(old_port, t->server.url.port) != 0);
+
+				git__free(old_scheme);
+				git__free(old_host);
+				git__free(old_port);
+
+				if (redirect_error < 0) {
 					git__free(location8);
 					return -1;
 				}
 
-				if (!same_host) {
+				if (moved) {
+					reset_server_auth(&t->server);
 					winhttp_close_connection(t);
 
 					if (winhttp_connect(t) < 0) {
@@ -1272,11 +1321,17 @@ replay:
 
 		/* Handle authentication failures */
 		if (status_code == HTTP_STATUS_DENIED) {
-			int error = acquire_credentials(s->request,
-				&t->server,
-				t->owner->url,
-				t->owner->connect_opts.callbacks.credentials,
-				t->owner->connect_opts.callbacks.payload);
+			git_str address = GIT_STR_INIT;
+			int error = current_address(&address, &t->server.url);
+
+			if (!error)
+				error = acquire_credentials(s->request,
+					&t->server,
+					address.ptr,
+					t->owner->connect_opts.callbacks.credentials,
+					t->owner->connect_opts.callbacks.payload);
+
+			git_str_dispose(&address);
 
 			if (error < 0) {
 				return error;

@@ -161,6 +161,30 @@ impl std::fmt::Display for UntrustedCertificate {
 
 impl std::error::Error for UntrustedCertificate {}
 
+/// The server answered with a redirect to another server (another host or port, or a downgrade from https). The
+/// engine never follows it: the saved sign-in, the Windows account and any trusted certificate belong to the server the
+/// person chose. Nothing was sent to the new address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectRefused {
+    /// The server the remote's address names (`https://host[:port]`).
+    pub from: String,
+    /// Where it sent the engine (no user information).
+    pub to: String,
+}
+
+impl std::fmt::Display for RedirectRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} redirected the request to {}, which is another server. Simple Git Desktop does not follow that, and \
+             nothing was sent there. If you trust {}, change the remote's address to it.",
+            self.from, self.to, self.to
+        )
+    }
+}
+
+impl std::error::Error for RedirectRefused {}
+
 /// A setting or a situation the built-in engine refuses on purpose (not a gap that will close): the message names the
 /// setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +232,11 @@ pub fn host_key_changed(error: &anyhow::Error) -> Option<&HostKeyChanged> {
 
 /// The [`UntrustedCertificate`] inside `error`, if that is what it is.
 pub fn untrusted_certificate(error: &anyhow::Error) -> Option<&UntrustedCertificate> {
+    find(error)
+}
+
+/// The [`RedirectRefused`] inside `error`, if that is what it is.
+pub fn redirect_refused(error: &anyhow::Error) -> Option<&RedirectRefused> {
     find(error)
 }
 

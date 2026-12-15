@@ -7,7 +7,8 @@ use crate::Git;
 use crate::cancel::{Cancel, Cancelled};
 use crate::network_auth::{NetworkSettings, StoredCredential};
 use crate::network_error::{
-    HostKeyChanged, NeedsPassphrase, NeedsSignIn, SignInReason, UnknownHostKey, UntrustedCertificate, refused,
+    HostKeyChanged, NeedsPassphrase, NeedsSignIn, RedirectRefused, SignInReason, UnknownHostKey, UntrustedCertificate,
+    refused,
 };
 use crate::network_policy::{RemoteSettings, check_remote, is_http, is_ssh};
 use crate::network_ssh::{
@@ -502,6 +503,9 @@ impl<'a> Link<'a> {
         }
         let message = error.message().to_string();
         let lower = message.to_ascii_lowercase();
+        if let Some(redirect) = redirect_refused_in(&message) {
+            return redirect.into();
+        }
         if lower.contains("wrong passphrase") || lower.contains("unable to extract public key") {
             if let Some((path, true)) = self.state.last_key.borrow().clone() {
                 return NeedsPassphrase { key_path: path, rejected: true }.into();
@@ -567,6 +571,14 @@ impl<'a> Link<'a> {
     }
 }
 
+/// The `cannot redirect from '<from>' to '<to>'` of `git_net_url_apply_redirect` (libgit2, see third_party).
+fn redirect_refused_in(message: &str) -> Option<RedirectRefused> {
+    let rest = message.split("cannot redirect from '").nth(1)?;
+    let (from, rest) = rest.split_once("' to '")?;
+    let to = rest.split('\'').next()?;
+    Some(RedirectRefused { from: from.to_string(), to: to.to_string() })
+}
+
 fn local_user(git: &Git) -> Option<String> {
     ["USER", "USERNAME", "LOGNAME"].iter().find_map(|name| git.variable(name).filter(|value| !value.is_empty()))
 }
@@ -607,6 +619,17 @@ mod tests {
         assert_eq!(rewrite_ssh_url(&scp, &none), "alias:owner/repo.git");
         let url_port = parse_ssh_address("ssh://git@h:2200/x").unwrap();
         assert_eq!(rewrite_ssh_url(&url_port, &settings), "ssh://git@real.example.com:2200/x");
+    }
+
+    #[test]
+    fn a_refused_redirect_is_read_from_libgit2s_message() {
+        let found = redirect_refused_in(
+            "cannot redirect from 'http://127.0.0.1:8080' to 'https://other.example.com/a.git/info/refs'",
+        )
+        .unwrap();
+        assert_eq!(found.from, "http://127.0.0.1:8080");
+        assert_eq!(found.to, "https://other.example.com/a.git/info/refs");
+        assert!(redirect_refused_in("failed to receive response").is_none());
     }
 
     #[test]

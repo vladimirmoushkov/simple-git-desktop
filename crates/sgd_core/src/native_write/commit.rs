@@ -23,6 +23,7 @@
 //! amend, no `--only` paths and no `-a` here: the app stages first and commits what is staged.
 
 use super::guards::{self, comment_char};
+use super::head::HeadLock;
 use super::hooks::{HookRun, HookSet, Strength};
 use super::identity::{self, Ident, ReflogIdentity, Role};
 use super::index_txn::IndexTxn;
@@ -157,16 +158,17 @@ pub fn commit(
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable("commit", &ALL_HOOKS)?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
-    let mut hook_environment = commit_environment(&repo);
+    let hook_environment = commit_environment(&repo);
+    // Git exports the author (and, with an identity of the application, the committer) to every hook from
+    // `pre-commit` on, whatever the environment held: the first `post-index-change` does not see them.
+    let mut persistent: Vec<(String, String)> = vec![
+        ("GIT_AUTHOR_NAME".into(), author.name().unwrap_or_default().to_string()),
+        ("GIT_AUTHOR_EMAIL".into(), author.email().unwrap_or_default().to_string()),
+        ("GIT_AUTHOR_DATE".into(), git_date(&author.when())),
+    ];
     if let Some(identity) = request.default_identity.as_ref().filter(|i| i.is_complete()) {
-        for (key, value) in [
-            ("GIT_AUTHOR_NAME", &identity.name),
-            ("GIT_AUTHOR_EMAIL", &identity.email),
-            ("GIT_COMMITTER_NAME", &identity.name),
-            ("GIT_COMMITTER_EMAIL", &identity.email),
-        ] {
-            hook_environment.push((key.to_string(), value.clone()));
-        }
+        persistent.push(("GIT_COMMITTER_NAME".into(), identity.name.clone()));
+        persistent.push(("GIT_COMMITTER_EMAIL".into(), identity.email.clone()));
     }
     let mut reported: Vec<HookRun> = Vec::new();
     drop(config);
@@ -178,7 +180,10 @@ pub fn commit(
         if txn.index.has_conflicts() {
             return Err(unmerged());
         }
-        txn.index.write_tree().map_err(|e| super::fatal(&e))?;
+        // An intent-to-add path has no content yet: the cache tree Git stores must not hold it, so none is written.
+        if !has_intent_to_add(&txn.index) {
+            txn.index.write_tree().map_err(|e| super::fatal(&e))?;
+        }
         txn.commit_if_changed().map_err(|e| super::fatal(&e))?
     };
     cancel.check()?;
@@ -190,7 +195,17 @@ pub fn commit(
         reported.push(run);
     }
 
-    // 3. pre-commit, then the index as it is now
+    // 3. HEAD and the merge heads as they are now (Git has them before `pre-commit` runs; a hook that moves the
+    //    branch makes the update below fail instead of being built on), then pre-commit, then the index as it is now
+    let head = HeadState::read(&repo)?;
+    let head_commit = match head.commit() {
+        Some(id) => Some(repo.find_commit(id).map_err(|e| super::fatal(&e))?),
+        None => None,
+    };
+    let merge_heads = merge_heads(&repo);
+    for (key, value) in &persistent {
+        hooks.set_environment(key, value);
+    }
     hooks.run("pre-commit", &[], None, &hook_environment, Strength::Aborts, cancel)?;
     let tree_id = {
         let mut index = repo.index().map_err(|e| super::fatal(&e))?;
@@ -198,14 +213,8 @@ pub fn commit(
         if index.has_conflicts() {
             return Err(unmerged());
         }
-        index.write_tree().map_err(|e| super::fatal(&e))?
+        tree_without_intent_to_add(&repo, &mut index)?
     };
-    let head = HeadState::read(&repo)?;
-    let head_commit = match head.commit() {
-        Some(id) => Some(repo.find_commit(id).map_err(|e| super::fatal(&e))?),
-        None => None,
-    };
-    let merge_heads = merge_heads(&repo);
     let empty_tree = Oid::from_str("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
     let head_tree = head_commit.as_ref().map(|c| c.tree_id()).unwrap_or(empty_tree);
     if tree_id == head_tree && merge_heads.is_empty() {
@@ -288,9 +297,34 @@ pub fn commit(
         );
         return Err(error);
     }
-    let updated = match old {
-        Some(old) => repo.reference_matching(&ref_name, new_id, true, old, &reflog).map(drop),
-        None => repo.reference(&ref_name, new_id, false, &reflog).map(drop),
+    // On a branch, HEAD must still be what it was when the commit started: its lock is held for the update, so
+    // nobody can point it elsewhere between the check and the write.
+    let updated = match (&head, old) {
+        (HeadState::Branch { .. }, _) => HeadLock::take(&repo, "commit").and_then(|lock| {
+            lock.verify(&head)?;
+            Ok(match old {
+                Some(old) => repo.reference_matching(&ref_name, new_id, true, old, &reflog).map(drop),
+                None => repo.reference(&ref_name, new_id, false, &reflog).map(drop),
+            })
+        }),
+        (HeadState::Detached(_), Some(old)) => {
+            Ok(repo.reference_matching(&ref_name, new_id, true, old, &reflog).map(drop))
+        }
+        (HeadState::Detached(_), None) => Err(moved("HEAD")),
+    };
+    let updated = match updated {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = hooks.run(
+                "reference-transaction",
+                &["aborted".into()],
+                Some(&line),
+                &[],
+                Strength::Reports,
+                &Cancel::new(),
+            );
+            return Err(error);
+        }
     };
     if let Err(error) = updated {
         let _ = hooks.run(
@@ -326,6 +360,34 @@ pub fn commit(
         },
         hooks: reported,
     })
+}
+
+/// `@<seconds> <+|-><hhmm>`, how Git exports a date to a hook.
+fn git_date(time: &git2::Time) -> String {
+    let offset = time.offset_minutes();
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!("@{} {sign}{:02}{:02}", time.seconds(), offset.abs() / 60, offset.abs() % 60)
+}
+
+fn is_intent_to_add(entry: &git2::IndexEntry) -> bool {
+    entry.flags_extended & (1 << 13) != 0
+}
+
+fn has_intent_to_add(index: &git2::Index) -> bool {
+    index.iter().any(|entry| is_intent_to_add(&entry))
+}
+
+/// The tree of the index as `git commit` commits it: a path added with `git add -N` is not part of it (the index
+/// holds it as the empty blob, which `write_tree` would commit as an empty file).
+fn tree_without_intent_to_add(repo: &Repository, index: &mut git2::Index) -> Result<Oid> {
+    if !has_intent_to_add(index) {
+        return index.write_tree().map_err(|e| super::fatal(&e));
+    }
+    let mut clean = git2::Index::new().map_err(|e| super::fatal(&e))?;
+    for entry in index.iter().filter(|entry| !is_intent_to_add(entry)) {
+        clean.add(&entry).map_err(|e| super::fatal(&e))?;
+    }
+    clean.write_tree_to(repo).map_err(|e| super::fatal(&e))
 }
 
 fn unmerged() -> anyhow::Error {

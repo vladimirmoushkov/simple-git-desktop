@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 /// What Git removes at both ends of a name or email (`strbuf_addstr_without_crud`).
 fn crud(c: char) -> bool {
-    c.is_ascii() && (c as u8 <= 32 || matches!(c, '.' | ',' | ':' | ';' | '<' | '>' | '"' | '\\' | '\''))
+    c.is_ascii() && (c as u8 <= 32 || matches!(c, ',' | ':' | ';' | '<' | '>' | '"' | '\\' | '\''))
 }
 
 /// Git's `strbuf_addstr_without_crud` plus the removal of `<`, `>` and newlines inside.
@@ -181,11 +181,6 @@ pub(crate) fn signature(git: &Git, role: Role, ident: &Ident) -> Result<Signatur
     signature.map_err(|e| git_error(format!("fatal: {}", e.message()), 128))
 }
 
-/// The signature of `ident` at the current time (for ref updates made through a transaction).
-pub(crate) fn signature_now(ident: &Ident) -> Result<Signature<'static>> {
-    Signature::now(&ident.name, &ident.email).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))
-}
-
 /// Hands the resolved committer to libgit2 for one write, and takes it back. libgit2 reads `user.name` and
 /// `user.email` from its configuration for a reflog entry; this adds them at the application level of this handle
 /// only (a small file, written with every value quoted and escaped, in a folder of our own under the temporary
@@ -252,7 +247,10 @@ mod tests {
 
     #[test]
     fn crud_is_trimmed_like_git() {
-        assert_eq!(clean("  Ada Lovelace. "), "Ada Lovelace");
+        assert_eq!(clean("  Ada Lovelace, "), "Ada Lovelace");
+        // Git keeps a dot: "John Smith Jr." is a name
+        assert_eq!(clean("John Smith Jr."), "John Smith Jr.");
+        assert_eq!(clean(" .Ada. "), ".Ada.");
         assert_eq!(clean("<ada@example.com>"), "ada@example.com");
         assert_eq!(clean("A<d>a\nB"), "AdaB");
     }

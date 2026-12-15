@@ -4,6 +4,7 @@ use super::index_txn::IndexTxn;
 use super::*;
 use git2::{ErrorCode, Oid, Repository};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -50,6 +51,52 @@ fn git_style_index_lock_makes_libgit2_fail_cleanly() {
     assert_eq!(raw(&pair.git).logical(), raw(&pair.native).logical());
 }
 
+/// Resets the index to HEAD and adds `count` entries under `bulk/` (one blob, no files on disk), then returns how long
+/// libgit2 takes to write that index. Git builds the big index (`update-index --index-info`, seconds): adding a few
+/// million entries one by one through libgit2 took minutes.
+#[cfg(windows)]
+fn fill_index(dir: &Path, count: u32) -> std::time::Duration {
+    use std::io::Write as _;
+    let blob = Repository::open(dir).unwrap().blob(b"bulk\n").unwrap();
+    git_ok(dir, &["read-tree", "HEAD"]);
+    let list = dir.join("bulk-index-info.txt");
+    {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&list).unwrap());
+        for i in 0..count {
+            writeln!(out, "100644 {blob}\tbulk/f{i:07}.txt").unwrap();
+        }
+        out.flush().unwrap();
+    }
+    let status = Command::new(crate::common::git_executable())
+        .current_dir(dir)
+        .args(["update-index", "--index-info"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::from(std::fs::File::open(&list).unwrap()))
+        .creation_flags_hidden()
+        .status()
+        .expect("start git");
+    std::fs::remove_file(&list).unwrap();
+    assert!(status.success(), "update-index --index-info failed");
+    let repo = Repository::open(dir).unwrap();
+    let mut index = repo.index().unwrap();
+    let at = std::time::Instant::now();
+    index.write().unwrap();
+    at.elapsed()
+}
+
+#[cfg(windows)]
+trait HiddenWindow {
+    fn creation_flags_hidden(&mut self) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl HiddenWindow for Command {
+    fn creation_flags_hidden(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        self.creation_flags(0x0800_0000)
+    }
+}
+
 /// Reverse direction, Windows: while libgit2 holds the lock file of its own `Index::write` (its final rename is
 /// blocked by a handle without delete sharing on the target, so it keeps retrying), Git must refuse because of
 /// `index.lock`. The test proves that libgit2 held the lock for the whole time Git ran: the lock existed right
@@ -67,36 +114,43 @@ fn libgit2_index_lock_makes_git_fail_cleanly() {
     let index_path = git_dir(&pair.native).join("index");
     let lock = git_dir(&pair.native).join("index.lock");
     // libgit2 retries a blocked rename only 10 times with 5 ms sleeps, a window shorter than Git's start-up. What makes
-    // the lock live long enough for Git to run into it is the write itself: a large index (one blob, a million
-    // paths) takes libgit2 several hundred milliseconds to serialise, hash and flush while it holds index.lock.
-    {
-        let repo = Repository::open(&pair.native).unwrap();
-        let mut index = repo.index().unwrap();
-        let blob = repo.blob(b"bulk\n").unwrap();
-        for i in 0..1_000_000u32 {
-            let zero = git2::IndexTime::new(0, 0);
-            index
-                .add(&git2::IndexEntry {
-                    ctime: zero,
-                    mtime: zero,
-                    dev: 0,
-                    ino: 0,
-                    mode: 0o100644,
-                    uid: 0,
-                    gid: 0,
-                    file_size: 5,
-                    id: blob,
-                    flags: 0,
-                    flags_extended: 0,
-                    path: format!("bulk/f{i:07}.txt").into_bytes(),
-                })
-                .unwrap();
-        }
-        index.write().unwrap();
+    // the lock live long enough for Git to run into it is the write itself: a large index (one blob, many
+    // paths) takes libgit2 hundreds of milliseconds to serialise, hash and flush while it holds index.lock.
+    //
+    // How long that is compared with Git's start-up depends on the machine's load, so nothing here is a fixed size:
+    // Git's start-up is measured first (a dry run, which takes no lock), the index is sized so that libgit2's write is
+    // expected to last several start-ups, and every attempt that misses because Git was too slow makes the index
+    // bigger for the next one (up to a cap). What an attempt must prove is unchanged.
+    let test_began = std::time::Instant::now();
+    // the median of three: the first run of a fresh process family is often slow (virus scanners), a stall is not
+    // Git's usual start-up
+    let startup = {
+        let mut runs: Vec<_> = (0..3)
+            .map(|_| {
+                let at = std::time::Instant::now();
+                git_ok(&pair.native, &["add", "--dry-run", "other.txt"]);
+                at.elapsed()
+            })
+            .collect();
+        runs.sort();
+        runs[1]
+    };
+    const STEP: u32 = 250_000;
+    const MAX_ENTRIES: u32 = 3_000_000;
+    let mut entries = 250_000u32;
+    let mut write_time = fill_index(&pair.native, entries);
+    // the write should outlast several Git start-ups; scale the entry count by what the measurement says (a quiet
+    // machine needs a small index, a busy one a big one: that is why the size is measured, not fixed)
+    let wanted = startup * 4;
+    if write_time < wanted || write_time > wanted * 4 {
+        let scale = wanted.as_secs_f64() / write_time.as_secs_f64().max(0.001);
+        entries = (((entries as f64 * scale) as u32 / STEP + 1) * STEP).clamp(STEP, MAX_ENTRIES);
+        write_time = fill_index(&pair.native, entries);
     }
-    let mut attempts = Vec::new();
+    let calibrated = test_began.elapsed();
+    let mut attempts = vec![format!("git start-up {startup:?}; {entries} entries; libgit2 write {write_time:?}")];
     let mut proven = None;
-    for attempt in 0..12 {
+    for attempt in 0..10 {
         let blocker = std::fs::OpenOptions::new().read(true).share_mode(1).open(&index_path).unwrap();
         let native = pair.native.clone();
         let writer = std::thread::spawn(move || {
@@ -104,19 +158,21 @@ fn libgit2_index_lock_makes_git_fail_cleanly() {
             let result = super::index_ops::plain_stage(&native, "new.txt").map_err(|e| describe(&e));
             (result, started.elapsed())
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !lock.exists() && !writer.is_finished() {
             assert!(std::time::Instant::now() < deadline, "libgit2 never created index.lock");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let held_before = lock.exists();
+        let git_started = std::time::Instant::now();
         let git = git_try(&pair.native, &["add", "other.txt"]);
+        let git_took = git_started.elapsed();
         let writer_still_running = !writer.is_finished();
         let held_after = lock.exists();
         drop(blocker);
         let (result, elapsed) = writer.join().unwrap();
         attempts.push(format!(
-            "#{attempt}: lock before {held_before} after {held_after}, libgit2 still writing {writer_still_running}, git {}",
+            "#{attempt}: {entries} entries, lock before {held_before} after {held_after}, libgit2 still writing {writer_still_running} (git took {git_took:?}, libgit2 {elapsed:?}), git {}",
             git.text().replace('\n', " | ")
         ));
         if held_before && held_after && writer_still_running && !git.ok() && git.stderr.contains("index.lock") {
@@ -124,11 +180,25 @@ fn libgit2_index_lock_makes_git_fail_cleanly() {
             break;
         }
         assert!(lock_files(&pair.native).is_empty(), "residue between attempts: {:?}", lock_files(&pair.native));
+        // Git was slower than the write: a bigger index lengthens the window (the attempt's own write did not change
+        // the entry count: it staged one more file)
+        if !writer_still_running && entries < MAX_ENTRIES {
+            entries = (entries + entries / 2).min(MAX_ENTRIES);
+            fill_index(&pair.native, entries);
+        }
     }
     let (git_text, result, elapsed) = proven
         .unwrap_or_else(|| panic!("never caught libgit2 holding index.lock while Git ran; attempts: {attempts:#?}"));
     evidence("locks", format!("while libgit2 holds index.lock (rename blocked): git add -> {git_text}"));
-    evidence("locks", format!("libgit2 meanwhile: {result:?} after {elapsed:?}; attempts needed: {}", attempts.len()));
+    evidence(
+        "locks",
+        format!(
+            "libgit2 meanwhile: {result:?} after {elapsed:?}; attempts needed: {}; {}; calibration took {calibrated:?}, the test {:?}",
+            attempts.len() - 1,
+            attempts[0],
+            test_began.elapsed()
+        ),
+    );
     // Whatever libgit2 decided, the repository is consistent and Git reads the index (a full `git status` over a
     // million missing files is not the point here).
     git_ok(&pair.native, &["ls-files", "--stage", "--", "bulk/f0000000.txt", "new.txt"]);

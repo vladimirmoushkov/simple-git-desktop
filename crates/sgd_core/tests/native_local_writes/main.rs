@@ -1,0 +1,17 @@
+//! Wave 2 of the no-Git runtime (spec task 5b): the production local writes of `sgd_core::native_write` (initialise,
+//! configure, commit, branch create / delete / rename / switch, hooks) against real Git as the oracle.
+//!
+//! Isolation: every Git this file starts, and the engine under test, get the same private `HOME`, `XDG_CONFIG_HOME`,
+//! a `GIT_CONFIG_GLOBAL` file inside it and `GIT_CONFIG_NOSYSTEM=1`; nothing reads the user's configuration. The
+//! variables are handed to `Git::native` explicitly (libgit2's search paths are process-wide, and every test uses the
+//! same ones, as the engine's contract requires) and to each oracle process through its environment.
+//!
+//! Evidence lines (`EVIDENCE|topic|...`) go to stdout and to `NATIVE_WRITE_EVIDENCE` when set.
+
+mod support;
+
+mod branches;
+mod commit;
+mod concurrency;
+mod hooks;
+mod init;

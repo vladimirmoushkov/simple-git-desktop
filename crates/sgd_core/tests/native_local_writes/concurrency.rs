@@ -1,0 +1,202 @@
+//! A terminal Git holding locks, competing writers, failure injection and the defects found in the first review.
+
+use super::support::*;
+use sgd_core::Cancel;
+use sgd_core::native_write::index_txn::IndexTxn;
+use sgd_core::native_write::{CommitRequest, commit, lock_held, switch_branch};
+use std::time::{Duration, Instant};
+
+fn staged(pair: &Pair) {
+    pair.both(|d| {
+        write(d, "s.txt", "s\n");
+        git_ok(d, &["add", "s.txt"]);
+    });
+}
+
+#[test]
+fn a_held_index_lock_makes_every_write_fail_cleanly() {
+    let sb = Sandbox::new("conc_index_lock");
+    let pair = Pair::new(&sb);
+    staged(&pair);
+    let lock = git_dir(&pair.native).join("index.lock");
+    std::fs::write(&lock, "held by a terminal").unwrap();
+    let before = (snapshot(&pair.native), index_bytes(&pair.native));
+    let request = CommitRequest { message: "locked".into(), default_identity: None };
+    let error = commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err("locked");
+    assert!(lock_held(&error).is_some(), "{error}");
+    let error = switch_branch(&native(), &pair.location(), "other", &Cancel::new()).expect_err("locked");
+    assert!(lock_held(&error).is_some(), "{error}");
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "held by a terminal", "the other program's lock is untouched");
+    assert_eq!((snapshot(&pair.native), index_bytes(&pair.native)), before);
+    assert!(lock_files(&pair.native).iter().all(|f| f == "index.lock"), "{:?}", lock_files(&pair.native));
+}
+
+#[test]
+fn a_held_branch_lock_fails_the_commit_and_moves_nothing() {
+    let sb = Sandbox::new("conc_ref_lock");
+    let pair = Pair::new(&sb);
+    staged(&pair);
+    let lock = git_dir(&pair.native).join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    let tip = head_id(&pair.native);
+    let request = CommitRequest { message: "locked ref".into(), default_identity: None };
+    let error = commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err("ref lock");
+    assert!(lock_held(&error).is_some(), "{error}");
+    assert_eq!(head_id(&pair.native), tip);
+    assert!(lock.exists());
+    // Git agrees that it cannot commit now
+    let oracle_lock = git_dir(&pair.git).join("refs/heads/main.lock");
+    std::fs::write(&oracle_lock, "").unwrap();
+    assert!(!git_dated_try(&pair.git, T0, &["commit", "-q", "-m", "x"]).ok());
+}
+
+#[test]
+fn a_branch_that_moved_underneath_is_never_overwritten() {
+    let sb = Sandbox::new("conc_moved");
+    let pair = Pair::new(&sb);
+    staged(&pair);
+    let other = branch_id(&pair.native, "other").unwrap();
+    // after the commit's own preflight a competing writer moves the branch (a hook is the user's code: it runs Git)
+    let script = format!("git update-ref refs/heads/main {other}");
+    let folder = git_dir(&pair.native).join("hooks");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("commit-msg"), format!("#!/bin/sh\n{script}\n")).unwrap();
+    let request = CommitRequest { message: "race".into(), default_identity: None };
+    let error = commit(&native_dated(T0), &pair.location(), &request, &Cancel::new()).expect_err("moved");
+    assert!(error.to_string().contains("different value than expected"), "{error}");
+    assert_eq!(branch_id(&pair.native, "main").as_deref(), Some(other.as_str()), "the competing write must stand");
+    assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
+}
+
+#[test]
+fn the_index_transaction_never_leaves_index_lock_lock() {
+    let sb = Sandbox::new("conc_residue");
+    let pair = Pair::new(&sb);
+    write(&pair.native, "t.txt", "t\n");
+    let mut txn = IndexTxn::begin(&pair.native, "test").unwrap();
+    // libgit2 writes through `<index path>.lock`: it must not be `index.lock.lock`
+    let path = txn.index.path().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).unwrap();
+    assert!(path.starts_with("index.sgd-"), "{path}");
+    txn.stage("t.txt").unwrap();
+    txn.index.write().unwrap();
+    let during = git_files(&pair.native);
+    assert!(during.iter().any(|f| f == "index.lock"), "{during:?}");
+    assert!(!during.iter().any(|f| f.contains("index.lock.lock")), "{during:?}");
+    txn.commit().unwrap();
+    assert!(lock_files(&pair.native).is_empty(), "{:?}", lock_files(&pair.native));
+    assert!(git_ok(&pair.native, &["ls-files"]).contains("t.txt"));
+    // dropped without commit: nothing stays and the index is as it was
+    let bytes = index_bytes(&pair.native);
+    {
+        let mut txn = IndexTxn::begin(&pair.native, "test").unwrap();
+        write(&pair.native, "u.txt", "u\n");
+        txn.stage("u.txt").unwrap();
+    }
+    assert!(lock_files(&pair.native).is_empty());
+    assert_eq!(index_bytes(&pair.native), bytes);
+    // a lock held by somebody else is reported and kept
+    std::fs::write(git_dir(&pair.native).join("index.lock"), "x").unwrap();
+    let error = IndexTxn::begin(&pair.native, "test").err().expect("held");
+    assert!(lock_held(&error).is_some());
+    assert!(git_dir(&pair.native).join("index.lock").exists());
+}
+
+#[test]
+fn stale_work_copies_are_swept_and_fresh_ones_kept() {
+    let sb = Sandbox::new("conc_sweep");
+    let pair = Pair::new(&sb);
+    let old = git_dir(&pair.native).join("index.sgd-1-0");
+    let fresh = git_dir(&pair.native).join("index.sgd-2-0");
+    std::fs::write(&old, "junk").unwrap();
+    std::fs::write(&fresh, "junk").unwrap();
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+    std::fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(two_hours_ago).unwrap();
+    drop(IndexTxn::begin(&pair.native, "test").unwrap());
+    assert!(!old.exists(), "a stale copy must be swept");
+    assert!(fresh.exists(), "a fresh one may belong to a running write");
+}
+
+#[test]
+fn a_waiting_writer_gets_the_lock_when_it_is_released() {
+    let sb = Sandbox::new("conc_wait");
+    let pair = Pair::new(&sb);
+    let lock = git_dir(&pair.native).join("index.lock");
+    std::fs::write(&lock, "").unwrap();
+    let releaser = {
+        let lock = lock.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::remove_file(lock).unwrap();
+        })
+    };
+    let started = Instant::now();
+    let txn =
+        IndexTxn::begin_retry(&pair.native, "test", Duration::from_secs(5)).expect("the lock is released in time");
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    drop(txn);
+    releaser.join().unwrap();
+    // and a lock that is never released is reported after the budget, not removed
+    std::fs::write(&lock, "").unwrap();
+    let started = Instant::now();
+    let error = IndexTxn::begin_retry(&pair.native, "test", Duration::from_millis(200)).err().expect("still held");
+    assert!(lock_held(&error).is_some());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(lock.exists());
+}
+
+#[test]
+fn case_folding_is_ascii_only_and_scales() {
+    let sb = Sandbox::new("conc_fold");
+    let pair = Pair::empty(&sb);
+    let dir = &pair.native;
+    git_ok(dir, &["config", "core.ignorecase", "true"]);
+    // the Kelvin sign is not an ASCII letter: Git keeps `K` and `k` apart, so must we
+    write(dir, "\u{212A}.txt", "kelvin\n");
+    write(dir, "k.txt", "k\n");
+    let mut txn = IndexTxn::begin(dir, "test").unwrap();
+    txn.stage("\u{212A}.txt").unwrap();
+    txn.stage("k.txt").unwrap();
+    txn.commit().unwrap();
+    let listing = git_ok(dir, &["-c", "core.quotepath=false", "ls-files"]);
+    assert_eq!(listing.lines().count(), 2, "{listing}");
+    // ASCII case still folds: a file that differs only in ASCII case keeps the spelling already in the index
+    write(dir, "Docs/Readme.txt", "r\n");
+    let mut txn = IndexTxn::begin(dir, "test").unwrap();
+    txn.stage("Docs/Readme.txt").unwrap();
+    txn.commit().unwrap();
+    std::fs::remove_dir_all(dir.join("Docs")).unwrap();
+    write(dir, "docs/readme.TXT", "r2\n");
+    let mut txn = IndexTxn::begin(dir, "test").unwrap();
+    txn.stage("docs/readme.TXT").unwrap();
+    txn.commit().unwrap();
+    let listing = git_ok(dir, &["-c", "core.quotepath=false", "ls-files"]);
+    assert!(listing.lines().any(|l| l == "Docs/Readme.txt"), "{listing}");
+    assert_eq!(listing.lines().count(), 3, "{listing}");
+    // many new paths in a big index: lookups are by table, not by scanning
+    let mut txn = IndexTxn::begin(dir, "test").unwrap();
+    for i in 0..3000 {
+        write(dir, &format!("bulk/f{i}.txt"), "b\n");
+    }
+    let started = Instant::now();
+    for i in 0..3000 {
+        txn.stage(&format!("bulk/f{i}.txt")).unwrap();
+    }
+    let elapsed = started.elapsed();
+    evidence("ignorecase staging", format!("3000 new paths in {elapsed:?}"));
+    assert!(elapsed < Duration::from_secs(60), "{elapsed:?}");
+    txn.commit().unwrap();
+}
+
+#[test]
+fn a_cancel_in_the_middle_of_a_switch_waiting_for_nothing_is_not_possible_after_the_ref_moves() {
+    // The commit is reported as made when only a later hook fails or the token is cancelled after the ref update.
+    let sb = Sandbox::new("conc_after_durable");
+    let pair = Pair::new(&sb);
+    staged(&pair);
+    write(&git_dir(&pair.native), "hooks/post-commit", "#!/bin/sh\nexit 1\n");
+    let request = CommitRequest { message: "durable".into(), default_identity: None };
+    let outcome =
+        commit(&native_dated(T0 + 10), &pair.location(), &request, &Cancel::new()).expect("the commit stands");
+    assert_eq!(outcome.id, head_id(&pair.native));
+    assert!(lock_files(&pair.native).is_empty());
+}

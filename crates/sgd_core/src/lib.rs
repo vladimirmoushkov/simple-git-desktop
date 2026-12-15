@@ -29,6 +29,7 @@ mod mutation;
 mod native;
 mod native_open;
 mod native_patch;
+pub mod native_write;
 mod network;
 mod network_auth;
 mod network_conn;

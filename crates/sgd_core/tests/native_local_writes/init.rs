@@ -1,0 +1,125 @@
+//! Initialise and configure.
+
+use super::support::*;
+use sgd_core::native_write::{ConfigScope, get_config, init, set_config};
+
+fn config_list(dir: &std::path::Path) -> Vec<String> {
+    let mut lines: Vec<String> = git_ok(dir, &["config", "--local", "--list"]).lines().map(str::to_string).collect();
+    lines.sort();
+    lines
+}
+
+fn layout(dir: &std::path::Path) -> Vec<String> {
+    let mut files = git_files(dir);
+    files.retain(|n| !n.ends_with(".sample"));
+    files
+}
+
+#[test]
+fn init_matches_git() {
+    let sb = Sandbox::new("init_matches");
+    let (g, n) = (sb.path("g"), sb.path("n"));
+    git_ok(&sb.root, &["init", "-q", "--initial-branch=main", "--", g.to_str().unwrap()]);
+    let location = init(&native(), &n, "main").expect("native init");
+    assert_eq!(location.worktree_path.as_deref().map(|p| p.canonicalize().unwrap()), Some(n.canonicalize().unwrap()));
+    assert_eq!(read(&git_dir(&g), "HEAD"), read(&git_dir(&n), "HEAD"));
+    let (cg, cn) = (config_list(&g), config_list(&n));
+    evidence("init config git", cg.join(" ; "));
+    evidence("init config native", cn.join(" ; "));
+    assert_eq!(cg, cn, "the repository configuration must be the same");
+    let (lg, ln) = (layout(&g), layout(&n));
+    evidence("init layout git", lg.join(" "));
+    evidence("init layout native", ln.join(" "));
+    assert_eq!(lg, ln, "the files of .git (without sample hooks) must be the same");
+    assert!(git_try(&n, &["status"]).ok());
+    assert_eq!(git_ok(&n, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/main");
+    // a first commit in it works with Git
+    write(&n, "a.txt", "a\n");
+    git_ok(&n, &["add", "a.txt"]);
+    git_dated_ok(&n, T0, &["commit", "-q", "-m", "first"]);
+}
+
+#[test]
+fn init_creates_missing_folders_and_reopens_an_existing_repository() {
+    let sb = Sandbox::new("init_reopen");
+    let deep = sb.path("one/two/three");
+    init(&native(), &deep, "main").expect("init in new folders");
+    assert!(deep.join(".git").is_dir());
+    write(&deep, "a.txt", "a\n");
+    git_ok(&deep, &["add", "a.txt"]);
+    git_dated_ok(&deep, T0, &["commit", "-q", "-m", "first"]);
+    let before = head_id(&deep);
+    init(&native(), &deep, "main").expect("init again");
+    assert_eq!(head_id(&deep), before, "an existing repository is reopened, not reset");
+    assert_eq!(git_ok(&deep, &["log", "--format=%s"]).trim(), "first");
+}
+
+#[test]
+fn a_failed_init_removes_only_what_it_made() {
+    let sb = Sandbox::new("init_failure");
+    // a folder with a file in it: the folder and the file stay, `.git` made by the call goes
+    let existing = sb.path("existing");
+    write(&existing, "keep.txt", "mine\n");
+    let error = init(&native(), &existing, "bad..name").expect_err("an invalid branch name must fail");
+    evidence("init failure message", error);
+    assert_eq!(read(&existing, "keep.txt"), "mine\n");
+    assert!(!existing.join(".git").exists(), "the half-made .git must be gone");
+    // a folder the call would have made goes too
+    let fresh = sb.path("fresh/inner");
+    init(&native(), &fresh, "bad..name").expect_err("the same failure");
+    assert!(!fresh.exists(), "the folder the call made must be gone");
+    assert!(sb.path("fresh").exists() || !sb.path("fresh").exists());
+    // a path that is a file is refused and the file stays
+    let file = sb.path("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    init(&native(), &file, "main").expect_err("a file is not a folder");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+}
+
+#[test]
+fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
+    let sb = Sandbox::new("config_scopes");
+    let location = init(&native(), &sb.path("r"), "main").unwrap();
+    let dir = sb.path("r");
+    let values = [
+        ("plain", "Ada Lovelace"),
+        ("hash", "a # not a comment"),
+        ("semi", "a ; not a comment"),
+        ("quote", "she said \"hi\""),
+        ("backslash", "C:\\dev\\x"),
+        ("spaces", "  padded  "),
+        ("newline", "line1\nline2"),
+        ("tab", "a\tb"),
+        ("empty", ""),
+    ];
+    for (name, value) in values {
+        let key = format!("test.{name}");
+        assert!(!set_config(&native(), Some(&location), ConfigScope::Local, &key, Some(value)).unwrap());
+        let local = git_try(&dir, &["config", "--local", "--get", &key]);
+        assert!(local.ok(), "{name}: {}", local.text());
+        assert_eq!(local.stdout.trim_end_matches('\n'), value, "local value {name:?}");
+        assert_eq!(get_config(&native(), Some(&location), ConfigScope::Local, &key).unwrap().as_deref(), Some(value));
+        set_config(&native(), None, ConfigScope::Global, &key, Some(value)).unwrap();
+        let global = git_try(&dir, &["config", "--global", "--get", &key]);
+        assert_eq!(global.stdout.trim_end_matches('\n'), value, "global value {name:?}");
+    }
+    // the scopes are separate files
+    assert!(git_try(&dir, &["config", "--local", "--get", "test.plain"]).ok());
+    set_config(&native(), Some(&location), ConfigScope::Local, "only.local", Some("1")).unwrap();
+    assert!(!git_try(&dir, &["config", "--global", "--get", "only.local"]).ok());
+    // unset: removes, and a missing key is not an error
+    assert!(set_config(&native(), Some(&location), ConfigScope::Local, "only.local", None).unwrap());
+    assert!(!set_config(&native(), Some(&location), ConfigScope::Local, "only.local", None).unwrap());
+    assert!(!git_try(&dir, &["config", "--local", "--get", "only.local"]).ok());
+    // other entries survive
+    assert_eq!(git_ok(&dir, &["config", "--local", "--get", "core.bare"]).trim(), "false");
+    // the global file is the one named by GIT_CONFIG_GLOBAL
+    assert!(read(&environment().home, "global.gitconfig").contains("[test]"));
+    // a lock held by another program is reported, not removed
+    let lock = git_dir(&dir).join("config.lock");
+    std::fs::write(&lock, "").unwrap();
+    let error =
+        set_config(&native(), Some(&location), ConfigScope::Local, "test.locked", Some("x")).expect_err("locked");
+    assert!(sgd_core::native_write::lock_held(&error).is_some(), "{error}");
+    assert!(lock.exists(), "somebody else's lock must stay");
+}

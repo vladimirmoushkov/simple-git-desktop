@@ -4,7 +4,7 @@
 use crate::Git;
 use crate::cancel::invalid_argument;
 use crate::model::*;
-use crate::native::ReadRoute;
+use crate::native::{RangeExclude, ReadRoute};
 use anyhow::Result;
 use std::path::Path;
 use std::time::SystemTime;
@@ -52,7 +52,7 @@ impl Git {
     }
 
     /// C#: `TryReadSyncTips`. None where libgit2 cannot answer (the caller asks Git).
-    fn try_read_sync_tips(&self, location: &RepositoryLocation) -> Option<GitSyncTips> {
+    pub(crate) fn try_read_sync_tips(&self, location: &RepositoryLocation) -> Option<GitSyncTips> {
         let lease = self.engine().open(self, location.command_directory(), location)?;
         let repo = lease.repository();
         let head = match repo.head() {
@@ -83,7 +83,14 @@ impl Git {
         let (Some(head), Some(upstream)) = (tips.head.clone(), tips.upstream.clone()) else {
             return Ok(GitCommitRange { head: tips.head, upstream: tips.upstream, ..Default::default() });
         };
-        self.read_range(location, &head, Some(&upstream), &[format!("{head}..{upstream}")], limit)
+        self.read_range(
+            location,
+            &head,
+            Some(&upstream),
+            (&upstream, RangeExclude::Commit(&head)),
+            &[format!("{head}..{upstream}")],
+            limit,
+        )
     }
 
     /// What a push sends: commits on HEAD that its upstream does not contain (`git log @{upstream}..HEAD`, the set
@@ -94,7 +101,14 @@ impl Git {
         let (Some(head), Some(upstream)) = (tips.head.clone(), tips.upstream.clone()) else {
             return Ok(GitCommitRange { head: tips.head, upstream: tips.upstream, ..Default::default() });
         };
-        self.read_range(location, &head, Some(&upstream), &[format!("{upstream}..{head}")], limit)
+        self.read_range(
+            location,
+            &head,
+            Some(&upstream),
+            (&head, RangeExclude::Commit(&upstream)),
+            &[format!("{upstream}..{head}")],
+            limit,
+        )
     }
 
     /// What publishing a branch without an upstream sends that no remote has yet: commits on HEAD that no
@@ -104,7 +118,14 @@ impl Git {
         check_limit(limit)?;
         let tips = self.read_sync_tips(location)?;
         let Some(head) = tips.head else { return Ok(GitCommitRange::default()) };
-        self.read_range(location, &head, None, &[head.clone(), "--not".to_string(), "--remotes".to_string()], limit)
+        self.read_range(
+            location,
+            &head,
+            None,
+            (&head, RangeExclude::Remotes),
+            &[head.clone(), "--not".to_string(), "--remotes".to_string()],
+            limit,
+        )
     }
 
     /// One `git log` for up to `limit` commits of the range, and a `git rev-list --count` only when the range holds
@@ -114,11 +135,24 @@ impl Git {
         location: &RepositoryLocation,
         head: &str,
         upstream: Option<&str>,
+        (include, exclude): (&str, RangeExclude),
         range: &[String],
         limit: usize,
     ) -> Result<GitCommitRange> {
+        if self.read_options().sync_tips != ReadRoute::Command {
+            if let Some((commits, count)) = crate::native::try_read_range(self, location, include, exclude, limit) {
+                self.used("sync_range", true);
+                return Ok(GitCommitRange {
+                    head: Some(head.to_string()),
+                    upstream: upstream.map(str::to_string),
+                    commits,
+                    count,
+                });
+            }
+            self.used("sync_range", false);
+        }
         self.no_command_route("read the commits of a range", || {
-            "listing the commits between two points is not available yet".to_string()
+            "the commits could not be listed here (a replaced or grafted commit, a message in another encoding, or a setting that changes what Git shows)".to_string()
         })?;
         let directory = location.command_directory();
         let mut args: Vec<String> = vec![

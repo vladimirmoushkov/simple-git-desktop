@@ -132,7 +132,10 @@ impl Git {
         })?;
         while let Some(entry) = entries.next() {
             let Ok(entry) = entry else { continue };
-            let (Ok(name), Ok(value)) = (entry.name(), entry.value()) else { continue };
+            if !entry.has_value() {
+                continue; // `[user] name` with no value: nothing to read (and git2 panics on asking)
+            }
+            let (Ok(name), Ok(value)) = (entry.name(), std::str::from_utf8(entry.value_bytes())) else { continue };
             let level = entry.level();
             if location.is_none() && !matches!(level, ConfigLevel::Global | ConfigLevel::XDG) {
                 continue;

@@ -329,6 +329,16 @@ impl Git {
     /// Local and remote-tracking branches with their tips (`git for-each-ref`), locals first, each sorted by name
     /// (C#: `ListBranchTipsAsync`).
     pub fn list_branch_tips(&self, location: &RepositoryLocation) -> Result<Vec<BranchTip>> {
+        if self.is_native() {
+            if let Some(tips) = self.try_branch_tips(location) {
+                return Ok(tips);
+            }
+            self.no_command_route("read the branches", || {
+                "the repository's layout or configuration (an included configuration file, a symbolic branch or a \
+                 link in its path) is not one that is read exactly yet"
+                    .to_string()
+            })?;
+        }
         let result = self.run(
             location.command_directory(),
             &[

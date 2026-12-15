@@ -194,9 +194,9 @@ fn search_by_commit_id_matches_rev_parse_and_git_log_without_a_process() {
     }
     let page = git.history_search_page(&location, &tip, &shadowed, 0, 200).unwrap();
     assert_eq!(page.items[0].id, ids[9]);
-    // Not an object: no in-process answer, Git searches the messages.
+    // Not an object: the messages are searched (in-process too).
     let page = git.history_search_page(&location, &tip, "deadbeef00", 0, 200).unwrap();
-    assert_eq!(git.last_route("history"), Some("command"));
+    assert_eq!(git.last_route("history"), Some("native"));
     assert!(page.items.is_empty());
 }
 

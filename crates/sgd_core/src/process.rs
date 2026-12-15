@@ -270,8 +270,6 @@ pub mod observer {
 pub struct RunOptions {
     pub literal_paths: bool,
     pub output_limit: Option<usize>,
-    /// A long-lived helper: standard input is a pipe and diagnostics are dropped (C#: `StartHelper`).
-    pub helper: bool,
     /// Standard input (C#: `standardInput`). Written whole, then closed.
     pub input: Option<Vec<u8>>,
     /// A write (C#: `readOnly: false`): Git may take optional locks.
@@ -719,14 +717,9 @@ impl GitProcess {
         Ok(Some(GitResult { exit_code, output: stdout.unwrap_or_default(), error }))
     }
 
-    /// Starts a long-lived read-only helper (binary standard streams; never takes optional locks).
-    pub fn start_helper(&self, directory: &Path, args: &[String]) -> Result<std::process::Child> {
-        self.start(directory, args, &RunOptions { helper: true, ..Default::default() })
-    }
-
     /// C#: `Start`.
     fn start(&self, directory: &Path, args: &[String], options: &RunOptions) -> Result<std::process::Child> {
-        // The one place every Git program of this library starts (run, stream, tracked runs, helpers): without a Git
+        // The one place every Git program of this library starts (run, stream, tracked runs): without a Git
         // program it records the attempt and refuses, before anything on disk is looked at.
         let Some(executable) = &self.executable else {
             let operation = operation_name(args);
@@ -752,9 +745,9 @@ impl GitProcess {
         let mut command = Command::new(local.map(|l| &l.executable).unwrap_or(executable));
         command.current_dir(directory);
         command
-            .stdin(if options.helper || options.input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(if options.input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
-            .stderr(if options.helper { Stdio::null() } else { Stdio::piped() });
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

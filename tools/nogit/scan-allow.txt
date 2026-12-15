@@ -5,11 +5,6 @@
 # An empty list is the goal. Run with -AllowList <an empty file> to see every hit. The scan reports stale entries.
 # Regenerated after the scan stopped skipping production code that follows a test module: lib.rs, native.rs, platform/mod.rs, and the rest.
 ^sgd_app/examples/diff_demo\.rs$|^let\ git\ =\ Git::find\(\)\.expect\("git"\);$
-^sgd_core/examples/dump\.rs$|^eprintln!\("\#\ find:\ \{:\.1}\ ms\ \(\{}\)",\ ms\(started\),\ git\.executable\.display\(\)\);$
-^sgd_core/src/lib\.rs$|^"--no-ext-diff",$
-^sgd_core/src/lib\.rs$|^"--porcelain=v2",$
-^sgd_core/src/lib\.rs$|^&\["status",\ "--porcelain=v2",\ "--branch",\ "--untracked-files=all",\ "-z"]$
-^sgd_core/src/lib\.rs$|^let\ rest\ =\ text\.split\("git\ version\ "\)\.nth\(1\)\?;$
 ^sgd_core/src/locations\.rs$|^attributes_global:\ Some\(xdg\.join\("git"\)\.join\("attributes"\)\),$
 ^sgd_core/src/locations\.rs$|^config_global:\ vec!\[xdg\.join\("git"\)\.join\("config"\),\ home\.join\("\.gitconfig"\)],$
 ^sgd_core/src/locations\.rs$|^let\ rest\ =\ &search\[position\ \+\ "git\ version\ "\.len\(\)\.\.];$
@@ -52,3 +47,12 @@
 ^sgd_workspace/src/workflow/cherry_pick_dialog\.rs$|^let\ mut\ parts:\ Vec<String>\ =\ vec!\["git"\.into\(\),\ "cherry-pick"\.into\(\)];$
 ^sgd_workspace/src/workflow/history_actions\.rs$|^\["--no-pager",\ "show",\ "--no-ext-diff",\ "--stat",\ "--format=fuller",\ &item\.commit\.id,\ "--"]$
 ^sgd_workspace/src/workflow/history_actions\.rs$|^let\ \(directory,\ git\)\ =\ \(session\.checkout_path\(\),\ session\.git\.executable\.display\(\)\.to_string\(\)\);$
+
+^sgd_core/examples/dump\.rs$|^git\.executable\(\)\.map\(\|p\|\ p\.display\(\)\.to_string\(\)\)\.unwrap_or_default\(\)$
+^sgd_core/src/config_context\.rs$|^match\ xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\ \{$
+^sgd_core/src/config_context\.rs$|^paths\.xdg\ =\ Some\(xdg\.as_ref\(\)\.map\(\|x\|\ x\.join\("git"\)\)\.unwrap_or_else\(\|\|\ nothing\.clone\(\)\)\);$
+^sgd_core/src/config_context\.rs$|^config_global\.push\(xdg\.join\("git"\)\.join\("config"\)\);$
+^sgd_core/src/config_context\.rs$|^let\ attribute_global\ =\ xdg\.as_ref\(\)\.map\(\|xdg\|\ xdg\.join\("git"\)\.join\("attributes"\)\);$
+^sgd_core/src/reads\.rs$|^\&\["status",\ "\-\-porcelain=v2",\ "\-\-branch",\ "\-\-untracked\-files=all",\ "\-z"\]$
+^sgd_core/src/reads\.rs$|^"\-\-porcelain=v2",$
+^sgd_core/src/lib\.rs$|^let\ rest\ =\ text\.split\("git\ version\ "\)\.nth\(1\)\?;$

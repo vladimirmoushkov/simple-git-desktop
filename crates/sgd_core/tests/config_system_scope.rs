@@ -1,8 +1,8 @@
 //! The system scope, measured (nogit boundary, contract section 4).
 //!
 //! Git for Windows ships a system configuration (`etc/gitconfig` of the installation) that sets `core.autocrlf=true`
-//! and more; the built-in engine does not read a Git installation (there may be none), only `/etc/gitconfig` on Unix
-//! and `%PROGRAMDATA%\Git\config` on Windows. A checkout whose line endings depend on that system setting therefore
+//! and more; the built-in engine reads it only at the standard install places (`config_system_install_root.rs`), and
+//! otherwise `/etc/gitconfig` on Unix and `%PROGRAMDATA%\Git\config` on Windows. A checkout whose line endings depend on that system setting therefore
 //! reads differently. This binary measures it with `GIT_CONFIG_SYSTEM` standing for the installation's file in the
 //! oracle (the installed Git), and shows that the engine follows an explicit system file exactly.
 //!
@@ -50,7 +50,14 @@ pub fn oracle_status(system_file: Option<&Path>, repo: &Path, location: &Reposit
 fn without_a_system_file_crlf_files_differ_from_git_with_the_installations_autocrlf() {
     common::git_executable();
     let sandbox = Sandbox::new("system_scope_measured");
-    let native = Git::native(Vec::new()); // the app's context: no system file of a Git installation
+    // The app's context where no Git for Windows install is at the standard places (the machine running this test may
+    // have one, so its places are pointed at empty folders): no system file of a Git installation.
+    let empty = sandbox.path(&["no-install"]);
+    std::fs::create_dir_all(&empty).unwrap();
+    let native = Git::native(vec![
+        ("ProgramFiles".to_string(), empty.display().to_string()),
+        ("LOCALAPPDATA".to_string(), empty.display().to_string()),
+    ]);
     let (repo, location) = crlf_checkout(&sandbox, &native);
     let installation = sandbox.write(&sandbox.root, "installation-gitconfig", "[core]\n\tautocrlf = true\n");
 

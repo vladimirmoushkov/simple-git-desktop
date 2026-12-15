@@ -1,0 +1,480 @@
+//! Wave 2 of the built-in status: what it answers must equal `git status --porcelain=v2 --branch --untracked-files=all`
+//! (read through the command Git, the oracle, with every submodule looked into), and what it cannot answer exactly it
+//! declines with a reason. Git (the installed one) builds the fixtures and is the oracle; the built-in engine under test
+//! never starts a program (`cli_attempts` stays empty).
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::{Git, RepositoryStatus, unsupported};
+use std::path::{Path, PathBuf};
+
+fn native() -> Git {
+    common::git_executable(); // the shared test environment (HOME, XDG_CONFIG_HOME) is in place first
+    Git::native(Vec::new())
+}
+
+fn describe(status: &RepositoryStatus) -> String {
+    let mut text = format!(
+        "{:?}|{:?}|{:?}|{}|{}|{:?}",
+        status.head, status.branch, status.upstream, status.ahead, status.behind, status.operation
+    );
+    for change in &status.changes {
+        text.push_str(&format!("\n{change:?}"));
+    }
+    text
+}
+
+/// Git, with a failure allowed (a conflicting merge exits 1).
+fn attempt(directory: &Path, args: &[&str]) -> bool {
+    std::process::Command::new(common::git_executable())
+        .current_dir(directory)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("GIT_EDITOR", "true")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// The built-in status of `checkout` must equal Git's, with no program started.
+fn assert_same(checkout: &Path, what: &str) -> RepositoryStatus {
+    let oracle = common::git();
+    let location = oracle.open(checkout).expect("open (oracle)");
+    let want = oracle.status_recursive(&location).expect("git status");
+    let built_in = native();
+    let location = built_in.open(checkout).expect("open");
+    let got =
+        built_in.status(&location).unwrap_or_else(|error| panic!("{what}: the built-in status failed: {error:#}"));
+    assert_eq!(describe(&want), describe(&got), "{what}");
+    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
+    got
+}
+
+/// The built-in status declines with a reason that contains `part`.
+fn assert_declined(checkout: &Path, part: &str, what: &str) {
+    let built_in = native();
+    let location = built_in.open(checkout).expect("open");
+    let error = built_in.status(&location).expect_err(what);
+    let found = unsupported(&error).unwrap_or_else(|| panic!("{what}: not Unsupported: {error:#}"));
+    assert!(found.requirement.contains(part), "{what}: {found:?}");
+    assert!(built_in.cli_attempts().is_empty(), "{what}: {:?}", built_in.cli_attempts());
+}
+
+fn repo(sandbox: &Sandbox, files: &[(&str, &str)]) -> PathBuf {
+    let path = sandbox.init("repo");
+    for (name, text) in files {
+        sandbox.write(&path, name, text);
+    }
+    sandbox.commit(&path, "base");
+    path
+}
+
+const TEXT: &str = "line one of the file\nline two of the file\nline three of the file\nline four of the file\n";
+
+#[test]
+fn staged_renames_pair_the_way_git_pairs_them() {
+    let sandbox = Sandbox::new("w2_renames");
+    let path = repo(
+        &sandbox,
+        &[("old name.txt", TEXT), ("dir/keep.txt", "keep\n"), ("dir/inner.txt", &format!("{TEXT}five\nsix\n"))],
+    );
+    run(&path, &["mv", "old name.txt", "new name.txt"]);
+    assert_same(&path, "exact rename");
+    std::fs::create_dir_all(path.join("moved")).unwrap();
+    run(&path, &["mv", "dir/inner.txt", "moved/inner2.txt"]);
+    sandbox.write(&path, "moved/inner2.txt", &format!("{TEXT}five\nsix\nseven\n"));
+    run(&path, &["add", "-A"]);
+    assert_same(&path, "a second rename, one of them with a change");
+    sandbox.write(&path, "new name.txt", "changed after staging\n");
+    assert_same(&path, "a staged rename edited afterwards");
+    sandbox.write(&path, "unrelated.txt", "something entirely different\n");
+    run(&path, &["add", "unrelated.txt"]);
+    run(&path, &["rm", "--quiet", "-f", "dir/keep.txt"]);
+    assert_same(&path, "an unrelated add and delete stay apart");
+}
+
+#[test]
+fn rename_settings_are_followed() {
+    for (key, value) in [("status.renames", "false"), ("diff.renames", "false"), ("diff.renames", "true")] {
+        let sandbox = Sandbox::new("w2_rename_settings");
+        let path = repo(&sandbox, &[("a.txt", TEXT)]);
+        run(&path, &["config", key, value]);
+        run(&path, &["mv", "a.txt", "b.txt"]);
+        assert_same(&path, &format!("{key}={value}"));
+    }
+    let sandbox = Sandbox::new("w2_rename_copies");
+    let path = repo(&sandbox, &[("a.txt", TEXT)]);
+    run(&path, &["config", "status.renames", "copies"]);
+    run(&path, &["mv", "a.txt", "b.txt"]);
+    assert_declined(&path, "copies", "status.renames=copies");
+}
+
+fn conflict_repo(sandbox: &Sandbox) -> PathBuf {
+    let path = repo(
+        sandbox,
+        &[
+            ("both.txt", "base\n"),
+            ("ours-deleted.txt", "base\n"),
+            ("theirs-deleted.txt", "base\n"),
+            ("keep.txt", "k\n"),
+        ],
+    );
+    run(&path, &["checkout", "--quiet", "-b", "other"]);
+    sandbox.write(&path, "both.txt", "theirs\n");
+    sandbox.write(&path, "ours-deleted.txt", "theirs changed\n");
+    std::fs::remove_file(path.join("theirs-deleted.txt")).unwrap();
+    sandbox.write(&path, "added-both.txt", "theirs add\n");
+    sandbox.write(&path, "added-theirs.txt", "only theirs\n");
+    sandbox.commit(&path, "other");
+    run(&path, &["checkout", "--quiet", "main"]);
+    sandbox.write(&path, "both.txt", "ours\n");
+    std::fs::remove_file(path.join("ours-deleted.txt")).unwrap();
+    sandbox.write(&path, "theirs-deleted.txt", "ours changed\n");
+    sandbox.write(&path, "added-both.txt", "ours add\n");
+    sandbox.write(&path, "added-ours.txt", "only ours\n");
+    sandbox.commit(&path, "main");
+    path
+}
+
+#[test]
+fn a_merge_in_progress_lists_every_kind_of_conflict() {
+    let sandbox = Sandbox::new("w2_merge");
+    let path = conflict_repo(&sandbox);
+    assert!(!attempt(&path, &["merge", "other"]), "the merge should conflict");
+    let status = assert_same(&path, "a conflicted merge");
+    assert!(status.changes.iter().any(|c| c.is_unmerged), "{status:?}");
+    assert_eq!(status.operation.as_deref(), Some("Merge in progress"));
+    // A resolved path leaves the list, the others stay.
+    sandbox.write(&path, "both.txt", "resolved\n");
+    run(&path, &["add", "both.txt"]);
+    assert_same(&path, "one conflict resolved");
+}
+
+#[test]
+fn cherry_pick_revert_and_rebase_stops_open() {
+    let sandbox = Sandbox::new("w2_sequences");
+    let path = conflict_repo(&sandbox);
+    assert!(!attempt(&path, &["cherry-pick", "other"]), "the cherry-pick should conflict");
+    let status = assert_same(&path, "a conflicted cherry-pick");
+    assert_eq!(status.operation.as_deref(), Some("Cherry-pick in progress"));
+    run(&path, &["cherry-pick", "--abort"]);
+    assert!(!attempt(&path, &["rebase", "other"]), "the rebase should conflict");
+    let status = assert_same(&path, "a conflicted rebase");
+    assert!(status.operation.as_deref().is_some_and(|o| o.starts_with("Rebase")), "{status:?}");
+    run(&path, &["rebase", "--abort"]);
+    let sandbox = Sandbox::new("w2_revert");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    sandbox.write(&path, "a.txt", "two\n");
+    sandbox.commit(&path, "two");
+    sandbox.write(&path, "a.txt", "three\n");
+    sandbox.commit(&path, "three");
+    assert!(!attempt(&path, &["revert", "HEAD~1"]), "the revert should conflict");
+    let status = assert_same(&path, "a conflicted revert");
+    assert_eq!(status.operation.as_deref(), Some("Revert in progress"));
+}
+
+#[test]
+fn a_type_change_is_listed_as_git_lists_it() {
+    let sandbox = Sandbox::new("w2_typechange");
+    let path = repo(&sandbox, &[("a.txt", "one\n"), ("b.txt", "two\n")]);
+    // A symbolic link recorded in the index without a link on disk: the working file is then a "type change".
+    let id = common::run_input(&path, "a.txt", &["hash-object", "-w", "--stdin"]);
+    run(&path, &["update-index", "--cacheinfo", &format!("120000,{},b.txt", id.trim())]);
+    assert_same(&path, "a staged type change over a working file");
+    sandbox.commit(&path, "link");
+    assert_same(&path, "a regular file where the index has a link");
+    run(&path, &["update-index", "--cacheinfo", &format!("100644,{},b.txt", id.trim())]);
+    assert_same(&path, "a staged type change back to a file");
+}
+
+#[test]
+fn an_untracked_nested_repository_is_listed_with_its_slash() {
+    let sandbox = Sandbox::new("w2_nested");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    let nested = path.join("vendor").join("lib");
+    std::fs::create_dir_all(&nested).unwrap();
+    run(&nested, &["init", "--quiet", "--initial-branch=main"]);
+    sandbox.write(&nested, "x.txt", "x\n");
+    sandbox.write(&path, "plain/file.txt", "plain\n");
+    assert_same(&path, "an untracked nested repository");
+    sandbox.commit(&nested, "x");
+    assert_same(&path, "a nested repository with a commit");
+}
+
+fn submodule_fixture(sandbox: &Sandbox) -> (PathBuf, PathBuf) {
+    let origin = sandbox.init("origin");
+    sandbox.write(&origin, "lib.txt", "one\n");
+    sandbox.commit(&origin, "one");
+    sandbox.write(&origin, "lib.txt", "two\n");
+    sandbox.commit(&origin, "two");
+    let path = repo(sandbox, &[("a.txt", "one\n")]);
+    run(&path, &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", origin.to_str().unwrap(), "sub"]);
+    sandbox.commit(&path, "add the submodule");
+    (path, origin)
+}
+
+#[test]
+fn submodules_report_what_changed_inside_as_git_does() {
+    let sandbox = Sandbox::new("w2_submodules");
+    let (path, _origin) = submodule_fixture(&sandbox);
+    assert_same(&path, "a clean submodule");
+    let sub = path.join("sub");
+    sandbox.write(&sub, "untracked.txt", "u\n");
+    assert_same(&path, "an untracked file inside");
+    sandbox.write(&sub, "lib.txt", "modified inside\n");
+    assert_same(&path, "a modified file inside");
+    run(&sub, &["checkout", "--quiet", "--", "lib.txt"]);
+    std::fs::remove_file(sub.join("untracked.txt")).unwrap();
+    run(&sub, &["checkout", "--quiet", "HEAD~1"]);
+    assert_same(&path, "the checked-out commit moved");
+    sandbox.write(&sub, "lib.txt", "moved and modified\n");
+    assert_same(&path, "moved and modified");
+    run(&sub, &["checkout", "--quiet", "--", "lib.txt"]);
+    run(&path, &["add", "sub"]);
+    assert_same(&path, "the new pointer staged");
+    sandbox.commit(&path, "pointer");
+    assert_same(&path, "the pointer committed");
+}
+
+#[test]
+fn a_submodule_added_removed_or_not_checked_out_matches_git() {
+    let sandbox = Sandbox::new("w2_submodule_kinds");
+    let origin = sandbox.init("origin");
+    sandbox.write(&origin, "lib.txt", "one\n");
+    sandbox.commit(&origin, "one");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    run(&path, &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", origin.to_str().unwrap(), "added"]);
+    assert_same(&path, "a staged new submodule");
+    sandbox.commit(&path, "add");
+    // A clone without --recursive: the folder is empty.
+    let clone = sandbox.path(&["clone"]);
+    run(&sandbox.root, &["clone", "--quiet", path.to_str().unwrap(), clone.to_str().unwrap()]);
+    assert_same(&clone, "a submodule that is not checked out");
+    run(&path, &["rm", "--quiet", "-f", "added"]);
+    assert_same(&path, "a submodule removed from the index");
+}
+
+#[test]
+fn a_nested_submodule_changed_inside_matches_git() {
+    let sandbox = Sandbox::new("w2_nested_submodule");
+    let inner = sandbox.init("inner");
+    sandbox.write(&inner, "in.txt", "in\n");
+    sandbox.commit(&inner, "in");
+    let middle = sandbox.init("middle");
+    sandbox.write(&middle, "mid.txt", "mid\n");
+    sandbox.commit(&middle, "mid");
+    run(
+        &middle,
+        &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", inner.to_str().unwrap(), "inner"],
+    );
+    sandbox.commit(&middle, "inner");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    run(
+        &path,
+        &["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", middle.to_str().unwrap(), "middle"],
+    );
+    run(&path, &["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--quiet"]);
+    sandbox.commit(&path, "middle");
+    assert_same(&path, "clean nested submodules");
+    sandbox.write(&path.join("middle").join("inner"), "in.txt", "changed deep inside\n");
+    assert_same(&path, "a change two levels down");
+}
+
+#[test]
+fn submodule_ignore_rules_are_followed_or_declined() {
+    let sandbox = Sandbox::new("w2_submodule_ignore");
+    let (path, _origin) = submodule_fixture(&sandbox);
+    sandbox.write(&path.join("sub"), "lib.txt", "modified inside\n");
+    run(&path, &["config", "submodule.sub.ignore", "dirty"]);
+    assert_declined(&path, "ignore", "submodule.sub.ignore=dirty");
+    run(&path, &["config", "submodule.sub.ignore", "all"]);
+    assert_declined(&path, "ignore", "submodule.sub.ignore=all");
+    run(&path, &["config", "--unset", "submodule.sub.ignore"]);
+    run(&path, &["config", "diff.ignoreSubmodules", "all"]);
+    assert_same(&path, "diff.ignoreSubmodules=all");
+}
+
+#[test]
+fn big_and_version_4_indexes_match_git() {
+    let sandbox = Sandbox::new("w2_big_index");
+    let path = sandbox.init("repo");
+    for number in 0..13_500 {
+        sandbox.write(&path, &format!("d{}/f{number}.txt", number % 90), &format!("{number}\n"));
+    }
+    sandbox.commit(&path, "many");
+    sandbox.write(&path, "d3/f3.txt", "changed\n");
+    sandbox.write(&path, "d4/new.txt", "new\n");
+    assert_same(&path, "more than 12,000 entries");
+    run(&path, &["update-index", "--index-version", "4"]);
+    assert_same(&path, "an index of version 4");
+    run(&path, &["update-index", "--index-version", "3"]);
+    assert_same(&path, "an index of version 3");
+}
+
+#[test]
+fn flagged_index_entries_are_declined_with_their_reason() {
+    let sandbox = Sandbox::new("w2_flags");
+    let path = repo(&sandbox, &[("a.txt", "one\n"), ("b.txt", "two\n"), ("c.txt", "three\n")]);
+    run(&path, &["update-index", "--skip-worktree", "a.txt"]);
+    assert_declined(&path, "skip-worktree", "skip-worktree");
+    run(&path, &["update-index", "--no-skip-worktree", "a.txt"]);
+    run(&path, &["update-index", "--assume-unchanged", "b.txt"]);
+    assert_declined(&path, "assume-unchanged", "assume-unchanged");
+    run(&path, &["update-index", "--no-assume-unchanged", "b.txt"]);
+    sandbox.write(&path, "new.txt", "n\n");
+    run(&path, &["add", "--intent-to-add", "new.txt"]);
+    assert_declined(&path, "intent-to-add", "intent-to-add");
+}
+
+#[test]
+fn excludes_and_attributes_files_from_the_configuration_are_followed() {
+    let sandbox = Sandbox::new("w2_excludes");
+    let path = repo(&sandbox, &[("a.txt", "one\r\ntwo\r\n"), ("b.bin", "bin\n")]);
+    let excludes = sandbox.path(&["excludes"]);
+    std::fs::write(&excludes, "*.tmp\nscratch/\n").unwrap();
+    let attributes = sandbox.path(&["attributes"]);
+    std::fs::write(&attributes, "*.txt text eol=crlf\n*.bin binary -diff merge=custom linguist-generated\n").unwrap();
+    run(&path, &["config", "core.excludesFile", excludes.to_str().unwrap()]);
+    run(&path, &["config", "core.attributesFile", attributes.to_str().unwrap()]);
+    sandbox.write(&path, "x.tmp", "ignored\n");
+    sandbox.write(&path, "scratch/y.txt", "ignored\n");
+    sandbox.write(&path, "z.txt", "kept\n");
+    sandbox.write(&path, "a.txt", "one\r\ntwo changed\r\n");
+    assert_same(&path, "core.excludesFile and core.attributesFile");
+    // A filter in the attributes file is Git's to apply.
+    std::fs::write(&attributes, "*.txt filter=shout\n").unwrap();
+    assert_declined(&path, "filter", "a filter attribute in core.attributesFile");
+}
+
+#[test]
+fn binary_and_other_harmless_attributes_no_longer_decline() {
+    let sandbox = Sandbox::new("w2_harmless_attributes");
+    let path = repo(
+        &sandbox,
+        &[
+            (
+                ".gitattributes",
+                "*.png binary\n*.dat -diff -merge export-ignore\n* text=auto\n*.lock linguist-generated\n",
+            ),
+            ("a.png", "png\n"),
+            ("b.dat", "dat\n"),
+            ("c.txt", "text\n"),
+        ],
+    );
+    sandbox.write(&path, "a.png", "png changed\n");
+    sandbox.write(&path, "c.txt", "text\r\nchanged\r\n");
+    assert_same(&path, "binary, -diff and linguist attributes");
+    sandbox.write(&path, ".gitattributes", "*.txt filter=lfs diff=lfs merge=lfs -text\n");
+    assert_declined(&path, "filter", "a filter attribute");
+}
+
+#[test]
+fn a_configured_filter_matters_only_where_an_attribute_uses_it() {
+    let sandbox = Sandbox::new("w2_filter_config");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    run(&path, &["config", "filter.shout.clean", "tr a-z A-Z"]);
+    run(&path, &["config", "filter.shout.smudge", "cat"]);
+    sandbox.write(&path, "a.txt", "two\n");
+    assert_same(&path, "a filter that no attribute uses");
+}
+
+#[test]
+fn worktree_specific_configuration_is_read() {
+    let sandbox = Sandbox::new("w2_worktree_config");
+    let path = repo(&sandbox, &[("a.txt", TEXT)]);
+    run(&path, &["config", "extensions.worktreeConfig", "true"]);
+    run(&path, &["config", "--worktree", "status.renames", "false"]);
+    run(&path, &["mv", "a.txt", "b.txt"]);
+    assert_same(&path, "status.renames=false in config.worktree");
+}
+
+#[test]
+fn ahead_behind_a_gone_upstream_and_an_unborn_branch_with_upstream_match_git() {
+    let sandbox = Sandbox::new("w2_tracking");
+    let remote = sandbox.path(&["remote.git"]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+    let path = repo(&sandbox, &[("a.txt", "1\n")]);
+    run(&path, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    run(&path, &["push", "--quiet", "-u", "origin", "main"]);
+    // Diverged, with a merge commit on the way.
+    run(&path, &["checkout", "--quiet", "-b", "side"]);
+    sandbox.write(&path, "s.txt", "s\n");
+    sandbox.commit(&path, "side");
+    run(&path, &["checkout", "--quiet", "main"]);
+    for number in 0..15 {
+        sandbox.write(&path, "a.txt", &format!("local {number}\n"));
+        sandbox.commit(&path, "local");
+    }
+    run(&path, &["merge", "--quiet", "--no-ff", "-m", "merge", "side"]);
+    let other = sandbox.path(&["other"]);
+    run(&sandbox.root, &["clone", "--quiet", remote.to_str().unwrap(), other.to_str().unwrap()]);
+    sandbox.write(&other, "o.txt", "o\n");
+    sandbox.commit(&other, "elsewhere");
+    run(&other, &["push", "--quiet", "origin", "main"]);
+    run(&path, &["fetch", "--quiet", "origin"]);
+    let status = assert_same(&path, "diverged from the upstream");
+    assert!(status.ahead > 12 && status.behind == 1, "{status:?}");
+    // The tracking reference is gone.
+    run(&path, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_same(&path, "an upstream that is gone");
+    // An unborn branch that names an upstream.
+    let unborn = sandbox.path(&["unborn"]);
+    std::fs::create_dir_all(&unborn).unwrap();
+    run(&unborn, &["init", "--quiet", "--initial-branch=main"]);
+    run(&unborn, &["config", "branch.main.remote", "origin"]);
+    run(&unborn, &["config", "branch.main.merge", "refs/heads/main"]);
+    run(&unborn, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    assert_same(&unborn, "an unborn branch with an upstream");
+}
+
+#[test]
+fn a_held_index_lock_does_not_stop_the_read() {
+    let sandbox = Sandbox::new("w2_index_lock");
+    let path = repo(&sandbox, &[("a.txt", "one\n")]);
+    sandbox.write(&path, "a.txt", "two\n");
+    std::fs::write(path.join(".git").join("index.lock"), "").unwrap();
+    let built_in = native();
+    let location = built_in.open(&path).unwrap();
+    let status = built_in.status(&location).expect("a held lock is not a reason");
+    assert_eq!(status.changes.len(), 1);
+    assert!(path.join(".git").join("index.lock").exists(), "the read leaves the lock alone");
+}
+
+#[test]
+fn renames_that_could_pair_either_way_are_declined_and_unique_ones_match_git() {
+    let sandbox = Sandbox::new("w2_rename_ties");
+    // Two deleted files with the same content and one added file with it: Git picks by name, libgit2 may not.
+    let path = sandbox.init("tie");
+    sandbox.write(&path, "a.txt", "same content\nsecond line\nthird line\n");
+    sandbox.write(&path, "b.txt", "same content\nsecond line\nthird line\n");
+    sandbox.commit(&path, "two identical files");
+    run(&path, &["rm", "--quiet", "a.txt", "b.txt"]);
+    sandbox.write(&path, "c.txt", "same content\nsecond line\nthird line\n");
+    run(&path, &["add", "c.txt"]);
+    assert_declined(&path, "same content", "a tie");
+    // Distinct contents pair without doubt, whatever the order of the names.
+    let path = sandbox.init("untied");
+    sandbox.write(&path, "a.txt", "alpha alpha alpha\nalpha two\nalpha three\n");
+    sandbox.write(&path, "b.txt", "beta beta beta\nbeta two\nbeta three\n");
+    sandbox.commit(&path, "two files");
+    run(&path, &["mv", "a.txt", "z.txt"]);
+    run(&path, &["mv", "b.txt", "y.txt"]);
+    assert_same(&path, "two renames");
+}
+
+#[test]
+fn a_setting_without_a_value_is_a_boolean_true_and_does_not_panic() {
+    // `[status] renames` alone means true; git2's `value()` panics on an entry with no value.
+    for section in ["status", "diff"] {
+        let sandbox = Sandbox::new("w2_valueless");
+        let path = repo(&sandbox, &[("a.txt", TEXT)]);
+        let config = path.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("[{section}]\n\trenames\n"));
+        std::fs::write(&config, text).unwrap();
+        run(&path, &["mv", "a.txt", "b.txt"]);
+        assert_same(&path, &format!("[{section}] renames with no value"));
+    }
+}

@@ -97,10 +97,8 @@ fn file_lists_match_git_for_every_commit_and_parent() {
     let (repo, commits) = build_history(&sandbox);
     let command = with_route(ReadRoute::Command);
     let native = with_route(ReadRoute::Native);
-    let helper = with_route(ReadRoute::Helper);
     let auto = common::git();
     let location = command.open(&repo).unwrap();
-    let mut helper_answers = 0;
     for commit in &commits {
         let parents: Vec<Option<&str>> = if commit.parents.is_empty() {
             vec![None]
@@ -111,14 +109,10 @@ fn file_lists_match_git_for_every_commit_and_parent() {
             let expected = describe(&command, &location, &commit.id, parent);
             assert_eq!(command.last_route("commit_files"), Some("command"));
             assert_eq!(expected, describe(&native, &location, &commit.id, parent), "native, {} {parent:?}", commit.id);
-            assert_eq!(expected, describe(&helper, &location, &commit.id, parent), "helper, {} {parent:?}", commit.id);
-            if helper.last_route("commit_files") == Some("helper") {
-                helper_answers += 1;
-            }
+            assert_eq!(native.last_route("commit_files"), Some("native"), "native, {} {parent:?}", commit.id);
             assert_eq!(expected, describe(&auto, &location, &commit.id, parent), "auto, {} {parent:?}", commit.id);
         }
     }
-    assert!(helper_answers >= commits.len(), "the helper answered (not only the fallback): {helper_answers}");
     assert!(commits.iter().any(|commit| commit.parents.len() == 3));
 }
 
@@ -127,11 +121,11 @@ fn porcelain_only_settings_send_parent_comparisons_to_the_command_line() {
     let sandbox = Sandbox::new("porcelain_only_settings_send_parent_comparisons");
     let (repo, commits) = build_history(&sandbox);
     run(&repo, &["config", "diff.relative", "true"]);
-    let helper = with_route(ReadRoute::Helper);
-    let location = helper.open(&repo).unwrap();
+    let native = with_route(ReadRoute::Native);
+    let location = native.open(&repo).unwrap();
     let with_parent = commits.iter().find(|commit| commit.parents.len() == 1).unwrap();
-    helper.commit_files(&location, &with_parent.id, Some(&with_parent.parents[0])).unwrap();
-    assert_eq!(helper.last_route("commit_files"), Some("command"));
+    native.commit_files(&location, &with_parent.id, Some(&with_parent.parents[0])).unwrap();
+    assert_eq!(native.last_route("commit_files"), Some("command"));
 }
 
 fn request(

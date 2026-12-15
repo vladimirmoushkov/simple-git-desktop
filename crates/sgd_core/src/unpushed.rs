@@ -32,6 +32,19 @@ impl Git {
             return Ok(result.clone());
         }
 
+        if self.read_options().sync_tips != crate::native::ReadRoute::Command
+            && let Some(commits) = self.try_list_unpushed_native(location, limit)
+        {
+            self.used("unpushed", true);
+            let commits = Arc::new(commits);
+            self.inner.state.unpushed.lock().unwrap().insert(key, (stamp, limit, commits.clone()));
+            return Ok(commits);
+        }
+        self.used("unpushed", false);
+        self.no_command_route("list the commits that are not pushed", || {
+            "the commits could not be listed here (a replaced or grafted commit, or the repository could not be read)"
+                .to_string()
+        })?;
         let count = format!("--max-count={}", limit + 1);
         let result = self.run(worktree, &["rev-list", &count, "@{upstream}..HEAD", "--"])?;
         let commits = if result.exit_code == 128 && Git::is_missing_upstream(&result.error) {
@@ -49,6 +62,17 @@ impl Git {
         let commits = Arc::new(commits);
         self.inner.state.unpushed.lock().unwrap().insert(key, (stamp, limit, commits.clone()));
         Ok(commits)
+    }
+
+    /// `list_unpushed_commits` in-process: HEAD's upstream from the configuration (as `rev-parse @{upstream}`), then
+    /// the commits of HEAD the upstream does not contain, newest first. None where this read cannot answer.
+    fn try_list_unpushed_native(&self, location: &RepositoryLocation, limit: usize) -> Option<UnpushedCommits> {
+        let tips = self.try_read_sync_tips(location)?;
+        let (Some(head), Some(upstream)) = (tips.head, tips.upstream) else { return Some(UnpushedCommits::default()) };
+        let mut ids = crate::native::try_range_ids(self, location, &head, &upstream, limit)?;
+        let truncated = ids.len() > limit;
+        ids.truncate(limit);
+        Some(UnpushedCommits { ids, truncated })
     }
 
     /// Git's answers (`LC_ALL=C`) when there is nothing to compare against: older Git (2.39) gives them with exit

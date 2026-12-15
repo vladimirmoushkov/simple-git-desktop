@@ -28,22 +28,15 @@ impl Git {
         let mut commits: Option<Vec<Commit>> = None;
         if options.history != ReadRoute::Command
             && tip.len() == 40
-            && skip + wanted <= native::RECENT_HISTORY_LIMIT
-            && let Some(recent) = native::try_read_recent_history(self, location, &tip)
-            && (recent.commits.len() >= skip + wanted || recent.complete)
+            && let Some(page) = native::try_read_history(self, location, &tip, skip, wanted, None)
         {
-            commits = Some(recent.commits.into_iter().skip(skip).take(wanted).collect());
+            commits = Some(page);
         }
         self.used("history", commits.is_some());
         if commits.is_none() {
             self.no_command_route("read the history", || {
                 if options.history == ReadRoute::Command {
                     "the read is set to the command-line route, which is turned off".to_string()
-                } else if skip + wanted > native::RECENT_HISTORY_LIMIT {
-                    format!(
-                        "only the newest {} commits are read; older ones are not available yet",
-                        native::RECENT_HISTORY_LIMIT
-                    )
                 } else {
                     "this history cannot be read yet (a replaced or grafted commit, a commit message in another \
                      encoding, or a setting that changes what Git shows)"
@@ -90,9 +83,18 @@ impl Git {
         if is_object_id(tip) {
             return Ok(tip.to_ascii_lowercase());
         }
-        self.no_command_route("read the history", || {
-            format!("{tip} is not a commit ID, and branch names and revisions are not resolved yet")
-        })?;
+        if self.is_native() {
+            return match native::try_resolve_commit(self, location, tip) {
+                Some(Some(id)) => Ok(id),
+                Some(None) => Err(git_error(format!("{tip} is not a commit."), 1)),
+                None => Err(unsupported_error(
+                    "read the history",
+                    format!(
+                        "{tip} could not be resolved (a replaced or grafted commit, or the repository cannot be opened)"
+                    ),
+                )),
+            };
+        }
         let spec = format!("{tip}^{{commit}}");
         let result = self.run(location.command_directory(), &["rev-parse", "--verify", "--quiet", &spec])?;
         result.ensure_success(&[1])?;
@@ -115,87 +117,20 @@ impl Git {
             None => None,
         };
         let options = self.read_options();
-        // C#: CommitFilesRoute. A warm helper answers in milliseconds on any repository size; without one, small
-        // repositories are answered in-process and larger ones start the helper (one process start, like the
-        // command line, and the following selections are cheap).
-        let route = match options.commit_files {
-            ReadRoute::Auto => {
-                if self.inner.helpers.is_warm(location) {
-                    ReadRoute::Helper
-                } else if location.worktree_path.is_some()
-                    && native::read_index_header(&location.git_directory.join("index"))
-                        .is_some_and(|(_, count)| count <= options.native_status_entry_limit)
-                {
-                    ReadRoute::Native
-                } else {
-                    ReadRoute::Helper
-                }
-            }
-            route => route,
-        };
-        if route == ReadRoute::Native
+        if options.commit_files != ReadRoute::Command
             && commit.len() == 40
             && let Some(files) = native::try_list_commit_files(self, location, &commit, parent.as_deref())
         {
             self.used("commit_files", true);
             return Ok(files);
         }
-        // The helper is a Git process: the built-in engine never starts one.
-        if matches!(route, ReadRoute::Native | ReadRoute::Helper)
-            && !self.is_native()
-            && let Some(files) = self.commit_files_helper(location, &commit, parent.as_deref())
-        {
-            self.used_route("commit_files", "helper");
-            return Ok(files);
-        }
         self.used("commit_files", false);
         self.no_command_route("read the files of a commit", || {
-            if location.worktree_path.is_none() {
-                "the commit files of a bare repository are not read yet".to_string()
-            } else if native::read_index_header(&location.git_directory.join("index"))
-                .is_none_or(|(_, count)| count > options.native_status_entry_limit)
-            {
-                format!("the index has more than the {} entries that are read", options.native_status_entry_limit)
-            } else {
-                "the comparison needs rename pairing, a submodule or a setting that is not reproduced \
-                 yet"
+            "the comparison has renames that could pair either way, more candidates than the rename limit, or a setting \
+             (diff.orderFile, diff.relative, a submodule ignore rule) that is not reproduced yet"
                 .to_string()
-            }
         })?;
         self.commit_files_command(location, &commit, parent.as_deref())
-    }
-
-    /// C#: `TryListCommitFilesWithHelperAsync`. A parent that is not given is the first parent, read from the commit
-    /// object (the command route names it the same way); the helper compares like `git diff A B`, which differs from
-    /// plumbing only through some settings and submodule rules, so those cases are left to the command line.
-    fn commit_files_helper(
-        &self,
-        location: &RepositoryLocation,
-        commit: &str,
-        parent: Option<&str>,
-    ) -> Option<Vec<CommitFile>> {
-        if !is_object_id(commit) {
-            return None;
-        }
-        let first_parent;
-        let parent = match parent {
-            Some(parent) => Some(parent),
-            None => {
-                first_parent = native::first_parent(self, location, commit)?;
-                first_parent.as_deref()
-            }
-        };
-        if parent.is_some() && !native::porcelain_diff_matches_plumbing(self, location) {
-            return None;
-        }
-        let commit = commit.to_ascii_lowercase();
-        let parent = parent.map(str::to_ascii_lowercase);
-        let changes =
-            self.inner.helpers.try_use(self, location, |helper| helper.changes(&commit, parent.as_deref()))?;
-        if parent.is_some() && changes.iter().any(|c| c.source_mode == "160000" || c.target_mode == "160000") {
-            return None;
-        }
-        Some(changes.into_iter().map(|c| CommitFile { path: c.path, old_path: c.old_path, code: c.status }).collect())
     }
 
     /// C#: `ListCommitFilesWithProcessAsync`. Without a parent, a root commit is compared with the empty tree and any

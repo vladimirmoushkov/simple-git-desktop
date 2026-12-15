@@ -8,7 +8,8 @@
 - What the app cannot do yet fails with a message that names the operation and the reason, for example "Simple Git Desktop can't read the status yet: …". It is never shown as a clean checkout.
 - A commit's context menu has "Copy commit details" in place of "Show commit in terminal".
 - Copy diagnostics names the Git engine instead of the Git version and path.
-- Speed up Git is not available with the built-in engine yet: Repository settings says so under its box, and the one-time offer is not made. A repository that another Git program is writing to (a held `index.lock`) still opens; a read that raced with another program says to try again instead of "can't … yet". An open that meets such a race is read once more before it fails. The "dubious ownership" message names the top-level folder and no longer shows a command to run.
+- Speed up Git is not offered with the built-in engine: Repository settings and Clone show no box for it, Add existing applies nothing, and the one-time offer is not made. A repository's own settings are left as they are.
+- The built-in engine reads the status (renames, conflicts and operations in progress, type changes, submodules, nested repositories, large and version 3 or 4 indexes, `core.excludesFile` and `core.attributesFile`), History pages of any depth, message search, commit files, ranges, unpushed commits and submodule details itself; no Git program or helper process is started for them. On Windows it reads Git for Windows' system settings from `%ProgramFiles%\Git` or `%LOCALAPPDATA%\Programs\Git` (no PATH or registry search). A repository that another Git program is writing to (a held `index.lock`) still opens; a read that raced with another program says to try again instead of "can't … yet". An open that meets such a race is read once more before it fails. The "dubious ownership" message names the top-level folder and no longer shows a command to run.
 
 ## 1.0.0-rc.1.build.4 — 2026-12-14
 

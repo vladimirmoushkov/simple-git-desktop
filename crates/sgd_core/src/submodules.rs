@@ -118,6 +118,9 @@ impl Git {
     /// counts). Git stops as soon as the first entry arrives. Status and the index stay with Git.
     /// C#: `HasChangesInsideAsync`.
     pub fn has_changes_inside(&self, submodule: &SubmoduleCheckout, cancel: &Cancel) -> Result<bool> {
+        if self.is_native() {
+            return Ok(self.native_changes_inside(submodule, cancel)? > 0);
+        }
         let mut found = false;
         self.stream_submodule_status(submodule, cancel, &mut |_| {
             found = true;

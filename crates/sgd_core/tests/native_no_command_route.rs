@@ -71,43 +71,52 @@ fn worktree_request(fixture: &Fixture, kind: DiffKind) -> DiffRequest {
     }
 }
 
-#[test]
-fn history_older_than_the_newest_256_commits_is_unsupported_with_its_reason() {
-    let f = fixture("native_history_paging");
-    // Control: the first page is read in-process.
-    let page = f.git.history_page(&f.location, &f.tip, 0, 200).expect("the first page");
-    assert_eq!(page.items.len(), 2);
-    assert!(f.git.cli_attempts().is_empty());
-    // Page 2 starts at 200 and asks for 201: past what the engine reads.
-    let found = assert_declined(f.git.history_page(&f.location, &f.tip, 1, 200), &f.git, "page 2");
-    assert!(found.requirement.contains("256"), "{found:?}");
-    assert_eq!(found.operation, "read the history");
-    // A name that is not a commit ID is not resolved by a Git program either.
-    assert_declined(f.git.history_page(&f.location, "main", 0, 200), &f.git, "a branch name");
+/// A replaced commit (`git replace`) changes what Git shows for a commit, which these reads do not follow.
+fn replace_a_commit(f: &Fixture) {
+    run(&f.path, &["replace", "HEAD", "HEAD~1"]);
 }
 
 #[test]
-fn a_history_search_of_the_messages_is_unsupported_with_its_reason() {
+fn history_reads_every_page_and_names_but_declines_a_replaced_commit_with_its_reason() {
+    let f = fixture("native_history_paging");
+    // Controls: the first page, later pages (empty here) and a branch name are read in-process.
+    let page = f.git.history_page(&f.location, &f.tip, 0, 200).expect("the first page");
+    assert_eq!(page.items.len(), 2);
+    let page = f.git.history_page(&f.location, &f.tip, 1, 200).expect("page 2");
+    assert!(page.items.is_empty() && !page.has_next);
+    let page = f.git.history_page(&f.location, "main", 0, 200).expect("a branch name");
+    assert_eq!(page.items.len(), 2);
+    assert!(f.git.cli_attempts().is_empty());
+    // A name that is no commit fails as Git's `rev-parse` fails, not as unsupported.
+    let error = f.git.history_page(&f.location, "no-such-branch", 0, 200).unwrap_err();
+    assert!(unsupported(&error).is_none(), "{error:#}");
+    // A replaced commit.
+    replace_a_commit(&f);
+    let found = assert_declined(f.git.history_page(&f.location, &f.tip, 0, 200), &f.git, "a replaced commit");
+    assert_eq!(found.operation, "read the history");
+}
+
+#[test]
+fn a_history_search_of_the_messages_is_read_and_a_replaced_commit_is_declined_with_its_reason() {
     let f = fixture("native_history_search");
-    assert_declined(f.git.history_search_page(&f.location, &f.tip, "first", 0, 50), &f.git, "message search");
-    // Control: a commit ID that exists is found in-process.
+    let found = f.git.history_search_page(&f.location, &f.tip, "first", 0, 50).expect("message search");
+    assert_eq!(found.items.len(), 1);
+    // A commit ID that exists is found as well.
     let found = f.git.history_search_page(&f.location, &f.tip, &f.tip[..12], 0, 50).expect("by ID");
     assert_eq!(found.items.len(), 1);
     assert!(f.git.cli_attempts().is_empty());
+    replace_a_commit(&f);
+    assert_declined(f.git.history_search_page(&f.location, &f.tip, "first", 0, 50), &f.git, "message search");
 }
 
 #[test]
-fn the_files_of_a_commit_in_a_bare_repository_or_a_large_index_are_unsupported_with_their_reason() {
+fn the_files_of_a_commit_are_read_in_bare_repositories_and_large_indexes_and_a_replaced_commit_is_declined() {
     let f = fixture("native_commit_files");
-    // Control: a small checkout answers in-process.
     let files = f.git.commit_files(&f.location, &f.tip, None).expect("commit files");
     assert_eq!(files.len(), 1);
-    assert!(f.git.cli_attempts().is_empty());
-
-    // An index over the limit (the limit is lowered instead of writing 12,000 files).
+    // The size of the index no longer matters (a lowered limit changes nothing).
     f.git.set_read_options(ReadOptions { native_status_entry_limit: 1, ..Default::default() });
-    let found = assert_declined(f.git.commit_files(&f.location, &f.tip, None), &f.git, "a large index");
-    assert!(found.requirement.contains("index"), "{found:?}");
+    assert_eq!(f.git.commit_files(&f.location, &f.tip, None).expect("a large index").len(), 1);
 
     // A bare repository.
     let sandbox = Sandbox::new("native_commit_files_bare");
@@ -116,8 +125,12 @@ fn the_files_of_a_commit_in_a_bare_repository_or_a_large_index_are_unsupported_w
     let git = native();
     let location = git.open(&bare).expect("open bare");
     assert!(location.worktree_path.is_none());
-    let found = assert_declined(git.commit_files(&location, &f.tip, None), &git, "a bare repository");
-    assert!(found.requirement.contains("bare"), "{found:?}");
+    assert_eq!(git.commit_files(&location, &f.tip, None).expect("a bare repository").len(), 1);
+    assert!(git.cli_attempts().is_empty());
+    assert!(f.git.cli_attempts().is_empty());
+
+    replace_a_commit(&f);
+    assert_declined(f.git.commit_files(&f.location, &f.tip, None), &f.git, "a replaced commit");
 }
 
 #[test]
@@ -158,12 +171,20 @@ fn an_inventory_the_engine_cannot_read_is_unsupported_with_its_reason() {
     let inventory = f.git.read_inventory(&f.location, None).expect("control");
     assert_eq!(inventory.branches.len(), 1);
     assert!(f.git.cli_attempts().is_empty());
-    // An include in the repository's configuration is left to Git by the in-process read.
+    // An include (and an `includeIf "onbranch:"`) in the repository's configuration is followed.
     std::fs::write(f.path.join(".git").join("extra.cfg"), "[core]\n\tabbrev = 10\n").unwrap();
     run(&f.path, &["config", "include.path", "extra.cfg"]);
+    run(&f.path, &["config", "includeIf.onbranch:main.path", "extra.cfg"]);
     let git = native();
     let location = git.open(&f.path).expect("open");
-    assert_declined(git.read_inventory(&location, None), &git, "an included configuration file");
+    assert_eq!(git.read_inventory(&location, None).expect("with includes").branches.len(), 1);
+    assert!(git.cli_attempts().is_empty());
+    // A `hasconfig:` include is not followed by the library the engine reads with: the open declines, with its reason.
+    run(&f.path, &["config", "includeIf.hasconfig:remote.*.url:*.example.com/*.path", "extra.cfg"]);
+    let git = native();
+    let error = git.open(&f.path).expect_err("hasconfig include");
+    assert!(format!("{error:#}").contains("hasconfig"), "{error:#}");
+    assert!(git.cli_attempts().is_empty());
 }
 
 #[test]
@@ -189,9 +210,15 @@ fn sync_tips_and_ranges_the_engine_cannot_read_are_unsupported_with_their_reason
     assert_eq!(tips.head.as_deref(), Some(f.tip.as_str()));
     assert!(tips.upstream.is_none());
     assert!(f.git.cli_attempts().is_empty());
-    // A range is a `git log`, with no in-process route yet.
+    // A range and the newest unpublished commit are read in-process.
+    let range = f.git.list_unpublished_commits(&f.location, 6).expect("unpublished commits");
+    assert_eq!((range.commits.len(), range.count), (2, 2));
+    let pending = f.git.read_pending_tip(&f.location, &f.tip, true, &Cancel::new()).expect("pending tip");
+    assert_eq!(pending.map(|commit| commit.id), Some(f.tip.clone()));
+    assert!(f.git.cli_attempts().is_empty());
+    // A replaced commit is not followed: unsupported, with its reason.
+    run(&f.path, &["replace", "HEAD", "HEAD~1"]);
     assert_declined(f.git.list_unpublished_commits(&f.location, 6), &f.git, "unpublished commits");
-    // The sync card's newest unpublished commit is a `git log` too.
     assert_declined(f.git.read_pending_tip(&f.location, &f.tip, true, &Cancel::new()), &f.git, "pending tip");
     // HEAD at a commit that is not in the repository: the in-process read declines.
     std::fs::write(f.path.join(".git").join("HEAD"), format!("{}\n", "1".repeat(40))).unwrap();
@@ -205,8 +232,8 @@ fn the_startup_read_shares_the_apps_engine() {
     let f = fixture("native_startup_shared");
     let result = sgd_core::start_read(f.path.clone(), f.git.clone()).wait().expect("not taken yet").expect("read");
     // A refused read on the startup read's Git is recorded on the app's own instance: one engine, not two.
-    let _ = result.git.worktrees(&result.location);
-    assert_eq!(f.git.cli_attempts(), ["worktree"]);
+    let _ = result.git.get_remote_page_for(&result.location, "origin");
+    assert_eq!(f.git.cli_attempts(), ["remote"]);
 }
 
 #[test]

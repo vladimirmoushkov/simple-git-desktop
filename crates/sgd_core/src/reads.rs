@@ -160,18 +160,6 @@ impl Git {
             return Ok(RepositoryStatus { head, ..Default::default() });
         };
         let _ = worktree;
-        if let Some((_, count)) = native::read_index_header(&location.git_directory.join("index"))
-            && options.status == ReadRoute::Auto
-            && count > options.native_status_entry_limit
-        {
-            return Err(unsupported_error(
-                "read the status",
-                format!(
-                    "the index has {count} entries, more than the {} that are read",
-                    options.native_status_entry_limit
-                ),
-            ));
-        }
         // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
         // state is never "not supported", and the next refresh reads the repository again.
         match read_with_retries(|| native::read_status(self, location), std::time::Duration::from_millis(40)) {
@@ -189,7 +177,7 @@ impl Git {
         match options.status {
             ReadRoute::Native => true,
             ReadRoute::Command => false,
-            ReadRoute::Auto | ReadRoute::Helper => {
+            ReadRoute::Auto => {
                 native::read_index_header(&location.git_directory.join("index"))
                     .is_some_and(|(_, count)| count <= options.native_status_entry_limit)
                     && self.engine().routes.prefer_native(&location.git_directory.to_string_lossy())
@@ -255,6 +243,9 @@ impl Git {
 
     /// Worktrees for the worktree selector. C#: `ListWorktreesAsync` (`worktree list --porcelain`).
     pub fn worktrees(&self, location: &RepositoryLocation) -> Result<Vec<Worktree>> {
+        if self.is_native() {
+            return Ok(self.read_inventory(location, None)?.worktrees.as_ref().clone());
+        }
         let result = self.run(location.command_directory(), &["worktree", "list", "--porcelain", "-z"])?;
         result.ensure_success(&[])?;
         Ok(parse_worktrees(&result.output))
@@ -263,6 +254,9 @@ impl Git {
     /// Local branches for the branch selector, with the worktree that has each checked out.
     /// C#: `ListBranchesAsync` / `BranchReference`.
     pub fn branches(&self, location: &RepositoryLocation) -> Result<Vec<BranchReference>> {
+        if self.is_native() {
+            return Ok(self.read_inventory(location, None)?.branches.as_ref().clone());
+        }
         let result = self.run(
             location.command_directory(),
             &["for-each-ref", "--sort=refname", "--format=%(refname)%00%(worktreepath)", "refs/heads/"],

@@ -136,7 +136,18 @@ impl CloneDialog {
     }
 
     pub fn speed_up_checked(&self) -> bool {
-        self.form.is_checked(self.speed_up)
+        self.form.field(self.speed_up).visible && self.form.is_checked(self.speed_up)
+    }
+
+    /// Whether the dialog offers Speed up Git (not under the built-in engine).
+    pub fn speed_up_offered(&self) -> bool {
+        self.form.field(self.speed_up).visible
+    }
+
+    /// Takes the "Speed up Git for this repository" checkbox out of the dialog: the built-in engine has no Git program to
+    /// turn the speed-ups on in.
+    pub fn hide_speed_up(&mut self) {
+        self.form.field_mut(self.speed_up).visible = false;
     }
 
     /// The chosen authentication, `None` for Git's defaults.

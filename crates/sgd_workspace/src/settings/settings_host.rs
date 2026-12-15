@@ -179,6 +179,15 @@ impl SettingsHost {
         }))
     }
 
+    /// Whether the app's engine is the built-in one, which has no Git program to turn Git's file monitor and
+    /// untracked-files cache on in: Speed up Git is then not offered anywhere (owner decision 3).
+    pub fn engine_is_builtin(&self, cx: &App) -> bool {
+        match self.shell.session(cx) {
+            Some(session) => session.git.is_native(),
+            None => self.engine.is_native(),
+        }
+    }
+
     /// The global Git identity (3 s limit; `None` when unset or unreadable), read once per Git. C#:
     /// `GlobalIdentityAsync`.
     pub fn global_identity(&self, cx: &mut App) -> SharedFuture<Option<GitIdentity>> {

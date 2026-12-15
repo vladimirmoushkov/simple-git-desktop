@@ -6,6 +6,7 @@
 use crate::Git;
 use crate::cancel::Cancel;
 use crate::model::*;
+use crate::native::{self, RangeExclude};
 use crate::parse::{ensure_object_id, is_object_id, lines};
 use crate::process::{RunOptions, full_path};
 use crate::submodules::{read_trimmed, submodule_git_directory, submodule_stamp, trim_separator};
@@ -82,6 +83,13 @@ impl Git {
             return Ok(Vec::new());
         }
         cancel.check()?;
+        // `.gitmodules` is a configuration file: its `submodule.*` entries, as `git config --null --get-regexp` prints.
+        if let Some(text) = read_gitmodules_natively(&worktree.join(".gitmodules")) {
+            return Ok(parse_declarations(&text));
+        }
+        self.no_command_route("read .gitmodules", || {
+            ".gitmodules could not be read as a configuration file".to_string()
+        })?;
         let result = self.run_cancellable(
             worktree,
             &["config", "--file", ".gitmodules", "--null", "--get-regexp", r"^submodule\."],
@@ -97,12 +105,25 @@ impl Git {
     /// prints any of it, so counting costs what the yes-or-no answer costs; Git is stopped once `limit` entries
     /// arrived. C#: `CountChangesInsideAsync`.
     pub fn count_changes_inside(&self, submodule: &SubmoduleCheckout, limit: usize, cancel: &Cancel) -> Result<usize> {
+        if self.is_native() {
+            return Ok(self.native_changes_inside(submodule, cancel)?.min(limit));
+        }
         let mut count = 0;
         self.stream_submodule_status(submodule, cancel, &mut |_| {
             count += 1;
             count < limit
         })?;
         Ok(count)
+    }
+
+    /// The number of changes inside a submodule, read in-process.
+    pub(crate) fn native_changes_inside(&self, submodule: &SubmoduleCheckout, cancel: &Cancel) -> Result<usize> {
+        cancel.check()?;
+        let counted = native::count_changes_inside(self, &submodule.directory);
+        cancel.check()?;
+        counted.map_err(|decline| {
+            crate::process::unsupported_error("read the changes inside a submodule", decline.reason().to_string())
+        })
     }
 
     /// Compares two commits of the submodule at `directory`: their subjects, how many commits each has that the other
@@ -130,6 +151,13 @@ impl Git {
             to_missing,
             to_on_remote: None,
         };
+        if let Some(found) = self.try_compare_native(directory, from, to, limit, cancel) {
+            return found;
+        }
+        self.no_command_route("compare the commits of a submodule", || {
+            "the commits could not be read here (a replaced or grafted commit, or a message in another encoding)"
+                .to_string()
+        })?;
         if from.eq_ignore_ascii_case(to) {
             // At the recorded commit: its subject is all there is to read.
             let same = self.read_commits(directory, &["--no-walk", to], cancel)?;
@@ -218,6 +246,80 @@ impl Git {
         })
     }
 
+    /// `compare_submodule_commits` in-process. None where this read cannot answer.
+    fn try_compare_native(
+        &self,
+        directory: &Path,
+        from: &str,
+        to: &str,
+        limit: usize,
+        cancel: &Cancel,
+    ) -> Option<Result<SubmoduleCommits>> {
+        use git2::Oid;
+        let (lease, zulu) = native::reader_at(self, directory)?;
+        let repo = lease.repository();
+        let (from_id, to_id) = (Oid::from_str(from).ok()?, Oid::from_str(to).ok()?);
+        let present = |id: Oid| repo.find_commit(id).is_ok();
+        let record = |id: Oid| native::commit_record(repo, id, zulu);
+        let empty = |from: Option<Commit>, to: Option<Commit>, from_missing, to_missing| SubmoduleCommits {
+            from,
+            to,
+            ahead: 0,
+            behind: 0,
+            ahead_commits: Vec::new(),
+            behind_commits: Vec::new(),
+            from_missing,
+            to_missing,
+            to_on_remote: None,
+        };
+        if cancel.check().is_err() {
+            return Some(Err(anyhow::Error::new(cancel.check().unwrap_err())));
+        }
+        if from.eq_ignore_ascii_case(to) {
+            return Some(Ok(if present(to_id) {
+                let commit = record(to_id)?;
+                empty(Some(commit.clone()), Some(commit), false, false)
+            } else {
+                empty(None, None, true, true)
+            }));
+        }
+        let (has_from, has_to) = (present(from_id), present(to_id));
+        if !(has_from && has_to) {
+            let known = |id: Oid, has: bool| if has { record(id).map(Some) } else { Some(None) };
+            return Some(Ok(empty(known(from_id, has_from)?, known(to_id, has_to)?, !has_from, !has_to)));
+        }
+        // `rev-list --left-right --count from...to`: the commits only `from` has are behind, only `to` has ahead.
+        let (ahead, behind) = repo.graph_ahead_behind(to_id, from_id).ok()?;
+        let commits = |ids: Vec<Oid>| ids.into_iter().map(record).collect::<Option<Vec<Commit>>>();
+        let ahead_commits = if ahead > 0 {
+            commits(native::range_walk(repo, to_id, RangeExclude::Commit(from), limit)?)?
+        } else {
+            Vec::new()
+        };
+        let behind_commits = if behind > 0 {
+            commits(native::range_walk(repo, from_id, RangeExclude::Commit(to), limit)?)?
+        } else {
+            Vec::new()
+        };
+        // Asked only when `to` has commits of its own: no remote-tracking branch containing it is an empty range.
+        let to_on_remote =
+            if ahead > 0 { Some(native::range_walk(repo, to_id, RangeExclude::Remotes, 1)?.is_empty()) } else { None };
+        if cancel.check().is_err() {
+            return Some(Err(anyhow::Error::new(cancel.check().unwrap_err())));
+        }
+        Some(Ok(SubmoduleCommits {
+            from: Some(record(from_id)?),
+            to: Some(record(to_id)?),
+            ahead,
+            behind,
+            ahead_commits,
+            behind_commits,
+            from_missing: false,
+            to_missing: false,
+            to_on_remote,
+        }))
+    }
+
     /// How far apart two commits of the submodule at `directory` are: the commits only `to` has (ahead) and those only
     /// `from` has (behind), one `git rev-list --left-right --count`. `None` when the submodule lacks one of them.
     /// C#: `CountSubmoduleDistanceAsync`; returns `(ahead, behind)`.
@@ -231,6 +333,20 @@ impl Git {
         ensure_object_id(from)?;
         ensure_object_id(to)?;
         cancel.check()?;
+        if let Some((lease, _)) = native::reader_at(self, directory)
+            && let (Ok(from_id), Ok(to_id)) = (git2::Oid::from_str(from), git2::Oid::from_str(to))
+        {
+            let repo = lease.repository();
+            if repo.find_commit(from_id).is_err() || repo.find_commit(to_id).is_err() {
+                return Ok(None);
+            }
+            if let Ok((ahead, behind)) = repo.graph_ahead_behind(to_id, from_id) {
+                return Ok(Some((ahead, behind)));
+            }
+        }
+        self.no_command_route("compare the commits of a submodule", || {
+            "the commits could not be read here".to_string()
+        })?;
         let counted = self.run_cancellable(
             directory,
             &["rev-list", "--left-right", "--count", &format!("{from}...{to}"), "--"],
@@ -289,6 +405,13 @@ impl Git {
             return Ok(Some(0));
         }
         cancel.check()?;
+        if let Some((lease, _)) = native::reader_at(self, &submodule.directory) {
+            // An unborn or unreadable HEAD is "could not answer", never "none would be lost".
+            return Ok(native::count_unreferenced(lease.repository()));
+        }
+        self.no_command_route("count the commits a submodule would lose", || {
+            "the submodule could not be read here".to_string()
+        })?;
         let result = self.run_cancellable(
             &submodule.directory,
             &["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes", "--"],
@@ -431,4 +554,27 @@ pub fn parse_declarations(output: &str) -> Vec<SubmoduleDeclaration> {
             }
         })
         .collect()
+}
+
+/// The `submodule.*` entries of a `.gitmodules` file as `git config --file <it> --null --get-regexp ^submodule\.`
+/// prints them: `name\nvalue\0`, or `name\0` for a key with no value. None when libgit2 cannot read the file.
+fn read_gitmodules_natively(file: &Path) -> Option<String> {
+    let config = git2::Config::open(file).ok()?;
+    let mut text = String::new();
+    config
+        .entries(Some("^submodule\\."))
+        .ok()?
+        .for_each(|entry| {
+            let Ok(name) = entry.name() else { return };
+            text.push_str(name);
+            if entry.has_value()
+                && let Ok(value) = std::str::from_utf8(entry.value_bytes())
+            {
+                text.push('\n');
+                text.push_str(value);
+            }
+            text.push('\0');
+        })
+        .ok()?;
+    Some(text)
 }

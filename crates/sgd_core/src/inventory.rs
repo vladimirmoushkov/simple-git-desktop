@@ -82,7 +82,7 @@ impl Git {
         if !same_path(repo.path(), &location.common_directory)
             || config_has(&config, "core.worktree")
             || config_has(&config, "extensions.relativeworktrees")
-            || has_include(&config)?
+            || crate::native::unreadable_include(&config).is_some()
             || has_entries(&location.common_directory.join("remotes"))
             || has_entries(&location.common_directory.join("branches"))
             || has_link_in_path(&location.common_directory)
@@ -144,26 +144,73 @@ impl Git {
             stamp: *stamp,
         })
     }
+
+    /// Local and remote-tracking branches with their tips, as `for-each-ref --sort=refname refs/heads/ refs/remotes/`
+    /// lists them (symbolic references such as `origin/HEAD` left out), or None when a guard of the inventory read
+    /// fails.
+    pub(crate) fn try_branch_tips(&self, location: &RepositoryLocation) -> Option<Vec<BranchTip>> {
+        self.standard_attribute_files()?;
+        let common = RepositoryLocation { git_directory: location.common_directory.clone(), ..location.clone() };
+        let lease = self.engine().open(self, &location.common_directory, &common)?;
+        let repo = lease.repository();
+        let config = repo.config().ok()?;
+        if !same_path(repo.path(), &location.common_directory)
+            || config_has(&config, "core.worktree")
+            || config_has(&config, "extensions.relativeworktrees")
+            || crate::native::unreadable_include(&config).is_some()
+            || has_link_in_path(&location.common_directory)
+        {
+            return None;
+        }
+        let worktrees = read_worktrees(repo, location, &config)?;
+        let mut occupied: HashMap<&str, &Path> = HashMap::new();
+        for item in &worktrees {
+            if let Some(head) = &item.head_ref {
+                occupied.entry(head.as_str()).or_insert(&item.worktree.path);
+            }
+        }
+        let mut found: Vec<(Vec<u8>, BranchTip)> = Vec::new();
+        for reference in repo.references().ok()? {
+            let reference = reference.ok()?;
+            let name = reference.name().ok()?;
+            let (short, is_remote) = if let Some(short) = name.strip_prefix("refs/remotes/") {
+                (short, true)
+            } else if let Some(short) = name.strip_prefix("refs/heads/") {
+                (short, false)
+            } else {
+                continue;
+            };
+            if !Reference::is_valid_name(name) {
+                return None;
+            }
+            if reference.kind() != Some(ReferenceType::Direct) {
+                if is_remote {
+                    continue; // origin/HEAD and other symbolic references
+                }
+                return None;
+            }
+            let tip = reference.target()?;
+            found.push((
+                name.as_bytes().to_vec(),
+                BranchTip {
+                    name: short.to_string(),
+                    reference: name.to_string(),
+                    tip: tip.to_string(),
+                    is_remote,
+                    worktree_path: if is_remote { None } else { occupied.get(name).map(full_path) },
+                },
+            ));
+        }
+        found.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut branches: Vec<BranchTip> = found.into_iter().map(|item| item.1).collect();
+        branches.sort_by_key(|branch| branch.is_remote);
+        Some(branches)
+    }
 }
 
 /// The result of a read thread; a panic in it is an error of the read.
 fn joined<T>(result: std::thread::Result<Result<T>>) -> Result<T> {
     result.unwrap_or_else(|_| Err(anyhow::anyhow!("A read failed.")))
-}
-
-/// True when the configuration has an `include` or `includeIf` entry. None when it cannot be read.
-fn has_include(config: &Config) -> Option<bool> {
-    let mut found = false;
-    config
-        .entries(None)
-        .ok()?
-        .for_each(|entry| {
-            if entry.name().is_ok_and(|name| name.len() >= 7 && name[..7].eq_ignore_ascii_case("include")) {
-                found = true;
-            }
-        })
-        .ok()?;
-    Some(found)
 }
 
 struct NativeWorktree {

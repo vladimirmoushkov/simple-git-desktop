@@ -1,0 +1,605 @@
+//! The built-in network engine (`Git::native`) over real transports: libgit2's own HTTP, HTTPS (WinHTTP on Windows,
+//! SecureTransport on macOS, OpenSSL on Linux) and SSH (libssh2), against disposable servers on 127.0.0.1 and the
+//! installed Git as the oracle. Every operation of the engine runs inside `no_launch`: it must start no process (Windows
+//! job-object count) and try no command-line Git (`Git::cli_attempts_total`).
+//!
+//! The servers are the harness side (`native_transport/*.py`: Git's `http-backend` behind a small HTTP server with
+//! optional TLS and Basic authentication, a paramiko SSH server, a logging proxy). They listen on 127.0.0.1 only and end
+//! with this test binary. Nothing here touches the owner's Git configuration, credential stores, SSH keys, agent or
+//! known_hosts: HOME and libgit2's search paths point into a private temporary folder, `SSH_AUTH_SOCK` is removed, sign-ins
+//! come from a fake `CredentialStore`, and the test CAs are never added to any store (a test either trusts a certificate
+//! through `Git::trust_certificate` or shows that it is refused).
+//!
+//! Opt-in: set `SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS=1` (needs Python 3 with paramiko, OpenSSH's ssh-keygen, openssl and
+//! Git); without it every test prints a skip and returns. Run it on its own:
+//! `cargo test -p sgd_core --test native_transport`.
+//!
+//! Windows only for now: the launch counter is a Windows job object (a `/proc` based counter for Linux and macOS is a
+//! follow-up; the engine's code paths are the same there).
+#![cfg(windows)]
+
+#[path = "native_transport/harness.rs"]
+mod harness;
+
+use harness::{PASSPHRASE, PASSWORD, Scratch, USER, commit, commit_bulk, count_launches, init, run_git, serial};
+use sgd_core::{
+    Cancel, CredentialStore, Git, GitAuthentication, GitAuthenticationKind, Progress, RemoteRewrite, SignInReason,
+    StoredCredential, host_key_changed, is_cancelled, needs_passphrase, needs_sign_in, network_refused,
+    unknown_host_key, untrusted_certificate,
+};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+macro_rules! gated {
+    () => {
+        if !harness::enabled() {
+            println!("SKIPPED: set {} = 1 to run the transport tests", harness::GATE);
+            return;
+        }
+        let _serial = serial();
+    };
+}
+
+fn engine() -> Git {
+    init();
+    Git::native(Vec::new())
+}
+
+/// Runs the engine's `body`: no process may start and no command-line Git may be tried meanwhile.
+fn no_launch<T>(body: impl FnOnce() -> T) -> T {
+    let attempts = Git::cli_attempts_total();
+    let (value, launched) = count_launches(body);
+    assert_eq!(launched, 0, "the engine started a process");
+    assert_eq!(Git::cli_attempts_total(), attempts, "the engine tried the command line");
+    value
+}
+
+fn refs(dir: &Path) -> String {
+    run_git(dir, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
+fn rev(dir: &Path, name: &str) -> String {
+    run_git(dir, &["rev-parse", name])
+}
+
+fn packs(dir: &Path) -> Vec<String> {
+    let pack = if dir.join(".git").exists() {
+        dir.join(".git").join("objects").join("pack")
+    } else {
+        dir.join("objects").join("pack")
+    };
+    let mut names: Vec<String> = std::fs::read_dir(pack)
+        .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// A bare repository on `server` holding `main` with two commits and a tag; returns (bare path, seed checkout).
+fn seeded(server: &harness::Server, scratch: &Scratch, name: &str) -> (PathBuf, PathBuf) {
+    let bare = server.bare(name);
+    let seed = scratch.work(&format!("seed-{name}"));
+    commit(&seed, "b.txt", "b\n", "two");
+    run_git(&seed, &["tag", "-a", "-m", "release", "v1"]);
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main", "--tags"]);
+    (bare, seed)
+}
+
+fn url(server: &harness::Server, scheme: &str, host: &str, name: &str) -> String {
+    format!("{scheme}://{host}:{}/{name}.git", server.port)
+}
+
+#[derive(Debug, Default)]
+struct FakeStore {
+    entries: Mutex<Vec<(String, StoredCredential)>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl FakeStore {
+    fn with(service: &str, username: &str, secret: &str) -> Arc<FakeStore> {
+        let store = FakeStore::default();
+        store.entries.lock().unwrap().push((
+            service.to_string(),
+            StoredCredential { username: username.to_string(), secret: secret.to_string() },
+        ));
+        Arc::new(store)
+    }
+}
+
+impl CredentialStore for FakeStore {
+    fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+        self.asked.lock().unwrap().push(service.to_string());
+        Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+        Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+    }
+}
+
+fn authorised_requests(server: &harness::Server) -> usize {
+    server.log_lines().iter().filter(|line| line.ends_with(" 401 auth")).count()
+}
+
+// ---- HTTP ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn http_clone_fetch_and_push_start_no_process_and_match_git() {
+    gated!();
+    let scratch = Scratch::new("http_basics");
+    let servers = &init().servers;
+    let (bare, seed) = seeded(&servers.http, &scratch, "a");
+    let address = url(&servers.http, "http", "127.0.0.1", "a");
+    let git = engine();
+
+    let clone = scratch.path("clone");
+    let oracle = scratch.path("oracle");
+    run_git(&scratch.dir, &["clone", "--quiet", &address, oracle.to_str().unwrap()]);
+    let seen = Cell::new(false);
+    let progress = |report: Progress| {
+        if report.phase == "Receiving objects" {
+            seen.set(true);
+        }
+    };
+    let location =
+        no_launch(|| git.clone_repository_with_progress(&address, &clone, Some(&progress), &Cancel::new(), None))
+            .unwrap();
+    assert!(seen.get(), "no transfer progress");
+    assert_eq!(refs(&clone), refs(&oracle));
+    assert_eq!(run_git(&clone, &["remote", "get-url", "origin"]), address);
+
+    // the remote moves (tag, branch, commit); fetch gives what Git gives
+    commit(&seed, "c.txt", "c\n", "three");
+    run_git(&seed, &["tag", "-a", "-m", "next", "v2"]);
+    run_git(&seed, &["branch", "topic"]);
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main", "topic", "--tags"]);
+    run_git(&oracle, &["fetch", "--quiet", "--atomic"]);
+    no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+    assert_eq!(refs(&clone), refs(&oracle));
+
+    // push a fast-forward and a new branch, with the upstream set
+    run_git(&clone, &["switch", "--quiet", "-c", "feature"]);
+    commit(&clone, "d.txt", "d\n", "four");
+    no_launch(|| git.push(&location, "feature", Some("origin"), None)).unwrap();
+    assert_eq!(rev(&bare, "feature"), rev(&clone, "feature"));
+    assert_eq!(run_git(&clone, &["config", "branch.feature.remote"]), "origin");
+    assert_eq!(rev(&clone, "origin/feature"), rev(&clone, "feature"));
+
+    // a second push of a non-fast-forward is refused and changes nothing
+    run_git(&clone, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    commit(&clone, "e.txt", "e\n", "other four");
+    let before = refs(&bare);
+    let error = no_launch(|| git.push(&location, "feature", None, None)).unwrap_err();
+    assert!(error.to_string().contains("non-fast-forward"), "{error}");
+    assert_eq!(refs(&bare), before);
+}
+
+#[test]
+fn http_follows_a_relative_redirect_of_the_first_request() {
+    gated!();
+    let scratch = Scratch::new("http_redirect");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.http_redirect, &scratch, "a");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let address = format!("http://127.0.0.1:{}/moved/a.git", servers.http_redirect.port);
+    let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
+    assert!(clone.join("b.txt").is_file());
+    let log = servers.http_redirect.log_lines().join("\n");
+    assert!(log.contains("/moved/a.git/info/refs"), "{log}");
+    assert!(log.contains("301 -> /a.git/info/refs"), "the redirect was not relative: {log}");
+    no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+}
+
+#[test]
+fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
+    gated!();
+    let scratch = Scratch::new("http_auth");
+    let servers = &init().servers;
+    let (bare, _) = seeded(&servers.http_auth, &scratch, "a");
+    let address = url(&servers.http_auth, "http", "127.0.0.1", "a");
+    let service = format!("http://127.0.0.1:{}", servers.http_auth.port);
+
+    // nothing saved: a typed error that names the server, and nothing is created
+    let git = engine();
+    git.set_credential_store(Arc::new(FakeStore::default()));
+    let target = scratch.path("clone");
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
+    assert_eq!(needed.reason, SignInReason::NothingStored);
+    assert_eq!(needed.host, "127.0.0.1");
+    assert!(!target.exists());
+
+    // a wrong saved password: sent once or twice, then the typed error says it was rejected
+    let before = authorised_requests(&servers.http_auth);
+    let wrong = engine();
+    wrong.set_credential_store(FakeStore::with(&service, USER, "not-the-password"));
+    let error = no_launch(|| wrong.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|n| n.reason), Some(SignInReason::Rejected), "{error:#}");
+    let attempts = authorised_requests(&servers.http_auth) - before;
+    assert!((1..=2).contains(&attempts), "{attempts} rejected sign-ins were sent");
+    assert!(!target.exists());
+
+    // the right one works, for clone, fetch and push; nothing in the URL or the config carries the password
+    let right = engine();
+    right.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
+    let location = no_launch(|| right.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
+    assert!(!run_git(&target, &["config", "--local", "--list"]).contains(PASSWORD));
+    commit(&target, "p.txt", "p\n", "pushed");
+    no_launch(|| right.push(&location, "main", None, None)).unwrap();
+    assert_eq!(rev(&bare, "main"), rev(&target, "main"));
+    no_launch(|| right.fetch(&location, &Cancel::new(), None)).unwrap();
+
+    // a sign-in given for this session is tried first
+    let session = engine();
+    session.set_credential_store(Arc::new(FakeStore::default()));
+    session.set_session_credential(&service, USER, PASSWORD);
+    no_launch(|| session.fetch(&location, &Cancel::new(), None)).unwrap();
+}
+
+#[test]
+fn the_windows_account_is_only_offered_to_approved_hosts() {
+    gated!();
+    let git = engine();
+    assert!(git.approved_windows_sign_in_hosts().is_empty());
+    git.approve_windows_sign_in(" Intranet.Example.Test ");
+    assert_eq!(git.approved_windows_sign_in_hosts(), ["intranet.example.test"]);
+}
+
+#[test]
+fn http_through_a_proxy_uses_the_proxy() {
+    gated!();
+    let scratch = Scratch::new("http_proxy");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.http, &scratch, "a");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let direct = url(&servers.http, "http", "127.0.0.1", "a");
+    let location = no_launch(|| git.clone_repository(&direct, &clone, &Cancel::new(), None)).unwrap();
+    // `git.example.test` exists only in the proxy's map: reaching the server proves the proxy was used
+    let named = url(&servers.http, "http", "git.example.test", "a");
+    run_git(&clone, &["remote", "set-url", "origin", &named]);
+    run_git(&clone, &["config", "http.proxy", &format!("http://127.0.0.1:{}", servers.proxy.port)]);
+    let before = servers.proxy.log_lines().len();
+    no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+    let log = servers.proxy.log_lines();
+    assert!(log.len() > before && log.iter().skip(before).any(|l| l.contains("git.example.test")), "{log:?}");
+}
+
+#[test]
+fn a_force_with_lease_refuses_a_remote_a_second_actor_moved() {
+    gated!();
+    let scratch = Scratch::new("http_lease");
+    let servers = &init().servers;
+    let (bare, _) = seeded(&servers.http, &scratch, "a");
+    let address = url(&servers.http, "http", "127.0.0.1", "a");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
+    let expected = rev(&clone, "origin/main");
+    run_git(&clone, &["commit", "--quiet", "--amend", "-m", "two, amended"]);
+    let rewrite = RemoteRewrite {
+        branch: "main".into(),
+        local_commit: rev(&clone, "HEAD"),
+        remote: "origin".into(),
+        remote_ref: "refs/heads/main".into(),
+        expected_remote_commit: expected,
+        push_url: address.clone(),
+    };
+
+    // the second actor pushes first (to the same bare repository, by path)
+    let other = scratch.path("other");
+    run_git(&scratch.dir, &["clone", "--quiet", bare.to_str().unwrap(), other.to_str().unwrap()]);
+    let theirs = commit(&other, "theirs.txt", "t\n", "theirs");
+    run_git(&other, &["push", "--quiet", "origin", "main"]);
+    let error = no_launch(|| git.rewrite_remote(&location, &rewrite, None, &Cancel::new(), None)).unwrap_err();
+    assert!(error.to_string().contains("stale info"), "{error}");
+    assert_eq!(rev(&bare, "main"), theirs, "the remote was replaced");
+
+    // an up-to-date lease replaces the branch
+    no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+    let rewrite = RemoteRewrite { expected_remote_commit: theirs, ..rewrite };
+    no_launch(|| git.rewrite_remote(&location, &rewrite, None, &Cancel::new(), None)).unwrap();
+    assert_eq!(rev(&bare, "main"), rewrite.local_commit);
+    assert_eq!(rev(&clone, "origin/main"), rewrite.local_commit);
+}
+
+#[test]
+fn a_fetch_cancelled_during_the_pack_leaves_no_reference_and_no_pack() {
+    gated!();
+    let scratch = Scratch::new("http_cancel");
+    let servers = &init().servers;
+    let (bare, seed) = seeded(&servers.http, &scratch, "a");
+    let address = url(&servers.http, "http", "127.0.0.1", "a");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
+    let refs_before = refs(&clone);
+    let packs_before = packs(&clone);
+    commit_bulk(&seed, "bulk", 24, 400_000, "bulk");
+    run_git(&seed, &["push", "--quiet", bare.to_str().unwrap(), "main"]);
+
+    let cancel = Cancel::new();
+    let stop = cancel.clone();
+    let seen = Cell::new(false);
+    let progress = |report: Progress| {
+        if report.phase == "Receiving objects" {
+            seen.set(true);
+            stop.cancel();
+        }
+    };
+    let error = no_launch(|| git.fetch_with_progress(&location, Some(&progress), &cancel, None)).unwrap_err();
+    assert!(seen.get(), "no pack progress");
+    assert!(is_cancelled(&error), "{error:#}");
+    assert_eq!(refs(&clone), refs_before);
+    assert_eq!(packs(&clone), packs_before);
+    no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap();
+    assert_eq!(rev(&clone, "origin/main"), rev(&seed, "main"));
+}
+
+#[test]
+fn settings_that_cannot_be_honoured_are_refused_by_name_before_any_connection() {
+    gated!();
+    let scratch = Scratch::new("refusals");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.http, &scratch, "a");
+    let address = url(&servers.http, "http", "127.0.0.1", "a");
+    let git = engine();
+    let clone = scratch.path("clone");
+    let location = no_launch(|| git.clone_repository(&address, &clone, &Cancel::new(), None)).unwrap();
+    let requests = servers.http.header_log().len();
+    for (key, value) in [("http.sslVerify", "false"), ("http.sslCert", "client.pem"), ("http.sslCAInfo", "ca.pem")] {
+        run_git(&clone, &["config", key, value]);
+        let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+        let refusal = network_refused(&error).unwrap_or_else(|| panic!("{key}: not refused: {error:#}"));
+        assert!(refusal.setting.eq_ignore_ascii_case(key), "{key}: {}", refusal.setting);
+        run_git(&clone, &["config", "--unset", key]);
+    }
+    assert_eq!(servers.http.header_log().len(), requests, "a refused setting still connected");
+}
+
+// ---- HTTPS --------------------------------------------------------------------------------------------------------
+
+#[test]
+fn https_refuses_an_untrusted_certificate_and_accepts_one_the_person_trusted() {
+    gated!();
+    let scratch = Scratch::new("https");
+    let servers = &init().servers;
+    let (bare, _) = seeded(&servers.https_auth, &scratch, "a");
+    let address = url(&servers.https_auth, "https", "localhost", "a");
+    let service = format!("https://localhost:{}", servers.https_auth.port);
+    let target = scratch.path("clone");
+
+    let git = engine();
+    git.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    let untrusted = untrusted_certificate(&error).unwrap_or_else(|| panic!("not a certificate error: {error:#}"));
+    assert!(!untrusted.der.is_empty() && untrusted.fingerprint.starts_with("SHA256:"), "{untrusted:?}");
+    assert!(!target.exists());
+    let der = untrusted.der.clone();
+
+    // trusting another certificate changes nothing
+    let other = std::fs::read(&servers.other_ca_der).unwrap();
+    git.trust_certificate(&other);
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap_err();
+    assert!(untrusted_certificate(&error).is_some(), "{error:#}");
+
+    // the certificate the person decided to trust works, for this Git only
+    git.trust_certificate(&der);
+    let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), None)).unwrap();
+    assert!(target.join("b.txt").is_file());
+    commit(&target, "s.txt", "s\n", "secure");
+    no_launch(|| git.push(&location, "main", None, None)).unwrap();
+    assert_eq!(rev(&bare, "main"), rev(&target, "main"));
+    let fresh = engine();
+    fresh.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
+    let error = no_launch(|| fresh.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert!(untrusted_certificate(&error).is_some(), "{error:#}");
+}
+
+// ---- SSH ----------------------------------------------------------------------------------------------------------
+
+fn known_hosts() -> PathBuf {
+    let directory = init().root.join("home").join(".ssh");
+    std::fs::create_dir_all(&directory).unwrap();
+    directory.join("known_hosts")
+}
+
+fn ssh_config() -> PathBuf {
+    init().root.join("home").join(".ssh").join("config")
+}
+
+fn reset_ssh() {
+    let _ = std::fs::remove_file(known_hosts());
+    let _ = std::fs::remove_file(ssh_config());
+}
+
+fn key_profile(key: &Path) -> GitAuthentication {
+    GitAuthentication {
+        kind: GitAuthenticationKind::OpenSshKey,
+        client_path: None,
+        key_path: Some(key.to_string_lossy().into_owned()),
+    }
+}
+
+fn host_line(server: &harness::Server, other: bool) -> String {
+    let public = init().servers.host_public_key(other);
+    let mut fields = public.split_whitespace();
+    let (kind, key) = (fields.next().unwrap(), fields.next().unwrap());
+    format!("[127.0.0.1]:{} {kind} {key}", server.port)
+}
+
+fn ssh_address(server: &harness::Server, name: &str) -> String {
+    format!("ssh://git@127.0.0.1:{}/{name}.git", server.port)
+}
+
+fn profiles(key: &Path) -> std::collections::HashMap<String, GitAuthentication> {
+    std::collections::HashMap::from([("origin".to_string(), key_profile(key))])
+}
+
+fn auth_lines(server: &harness::Server) -> usize {
+    server.log_lines().iter().filter(|l| l.starts_with("auth ")).count()
+}
+
+#[test]
+fn ssh_asks_before_trusting_a_new_host_key_and_never_writes_known_hosts_by_itself() {
+    gated!();
+    reset_ssh();
+    let scratch = Scratch::new("ssh_unknown");
+    let servers = &init().servers;
+    let (bare, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let address = ssh_address(&servers.ssh_ed25519, "a");
+    let profile = key_profile(&servers.keys.ed25519);
+    let git = engine();
+    let target = scratch.path("clone");
+
+    let before = auth_lines(&servers.ssh_ed25519);
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap_err();
+    let unknown = unknown_host_key(&error).unwrap_or_else(|| panic!("not an unknown-host error: {error:#}")).clone();
+    assert_eq!((unknown.host.as_str(), unknown.port), ("127.0.0.1", servers.ssh_ed25519.port));
+    assert!(unknown.fingerprint.starts_with("SHA256:"), "{unknown:?}");
+    assert!(!known_hosts().exists(), "known_hosts was written without an explicit call");
+    assert!(!target.exists());
+    assert_eq!(auth_lines(&servers.ssh_ed25519), before, "credentials were offered to a host nobody trusted");
+
+    git.trust_host_key(&unknown).unwrap();
+    let location = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap();
+    assert!(target.join("b.txt").is_file());
+    assert!(auth_lines(&servers.ssh_ed25519) > before, "no sign-in was logged");
+    assert!(
+        std::fs::read_to_string(known_hosts()).unwrap().contains(&format!("[127.0.0.1]:{}", servers.ssh_ed25519.port))
+    );
+
+    commit(&target, "s.txt", "s\n", "over ssh");
+    let by_profile = profiles(&servers.keys.ed25519);
+    no_launch(|| git.push(&location, "main", None, Some(&by_profile))).unwrap();
+    assert_eq!(rev(&bare, "main"), rev(&target, "main"));
+    no_launch(|| git.fetch(&location, &Cancel::new(), Some(&by_profile))).unwrap();
+}
+
+#[test]
+fn ssh_refuses_a_changed_or_revoked_host_key() {
+    gated!();
+    reset_ssh();
+    let scratch = Scratch::new("ssh_changed");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let address = ssh_address(&servers.ssh_ed25519, "a");
+    let profile = key_profile(&servers.keys.ed25519);
+    let git = engine();
+    let target = scratch.path("clone");
+    let before = auth_lines(&servers.ssh_ed25519);
+
+    // known_hosts holds a different key for this host and port
+    std::fs::write(known_hosts(), format!("{}\n", host_line(&servers.ssh_ed25519, true))).unwrap();
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap_err();
+    let changed = host_key_changed(&error).unwrap_or_else(|| panic!("not a changed-key error: {error:#}"));
+    assert!(!changed.revoked);
+    assert!(!target.exists());
+
+    // the right key, marked revoked
+    std::fs::write(known_hosts(), format!("@revoked {}\n", host_line(&servers.ssh_ed25519, false))).unwrap();
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap_err();
+    assert!(host_key_changed(&error).is_some_and(|c| c.revoked), "{error:#}");
+    assert_eq!(auth_lines(&servers.ssh_ed25519), before, "a refused host still saw sign-in attempts");
+
+    // and with the right key trusted it works
+    std::fs::write(known_hosts(), format!("{}\n", host_line(&servers.ssh_ed25519, false))).unwrap();
+    no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap();
+}
+
+#[test]
+fn ssh_key_passphrases_are_asked_for_and_checked() {
+    gated!();
+    reset_ssh();
+    let scratch = Scratch::new("ssh_passphrase");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let address = ssh_address(&servers.ssh_ed25519, "a");
+    let key = servers.keys.encrypted.clone();
+    let profile = key_profile(&key);
+    std::fs::write(known_hosts(), format!("{}\n", host_line(&servers.ssh_ed25519, false))).unwrap();
+    let git = engine();
+    let target = scratch.path("clone");
+
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap_err();
+    let needed = needs_passphrase(&error).unwrap_or_else(|| panic!("not a passphrase error: {error:#}"));
+    assert_eq!((needed.key_path.as_path(), needed.rejected), (key.as_path(), false));
+
+    git.set_ssh_passphrase(&key, Some("not-the-passphrase"));
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap_err();
+    assert!(needs_passphrase(&error).is_some_and(|n| n.rejected), "{error:#}");
+    assert!(!target.exists());
+
+    git.set_ssh_passphrase(&key, Some(PASSPHRASE));
+    no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap();
+    assert!(target.join("b.txt").is_file());
+}
+
+#[test]
+fn ssh_with_a_key_the_server_does_not_know_fails_after_a_bounded_number_of_tries() {
+    gated!();
+    reset_ssh();
+    let scratch = Scratch::new("ssh_stranger");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let address = ssh_address(&servers.ssh_ed25519, "a");
+    std::fs::write(known_hosts(), format!("{}\n", host_line(&servers.ssh_ed25519, false))).unwrap();
+    let profile = key_profile(&servers.keys.stranger);
+    let git = engine();
+    let target = scratch.path("clone");
+    let before = auth_lines(&servers.ssh_ed25519);
+    let error = no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap_err();
+    assert!(needs_passphrase(&error).is_none() && unknown_host_key(&error).is_none(), "{error:#}");
+    assert!(!is_cancelled(&error));
+    let tries = auth_lines(&servers.ssh_ed25519) - before;
+    assert!((1..=3).contains(&tries), "{tries} sign-in attempts");
+    assert!(!target.exists());
+}
+
+#[test]
+fn ssh_config_settings_that_run_programs_are_refused_before_connecting() {
+    gated!();
+    reset_ssh();
+    let scratch = Scratch::new("ssh_config");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let address = ssh_address(&servers.ssh_ed25519, "a");
+    std::fs::write(known_hosts(), format!("{}\n", host_line(&servers.ssh_ed25519, false))).unwrap();
+    let profile = key_profile(&servers.keys.ed25519);
+    let git = engine();
+    let connections = servers.ssh_ed25519.log_lines().len();
+    for (text, name) in [
+        ("Host *\n  ProxyCommand nc %h %p\n", "ProxyCommand"),
+        ("Host *\n  ProxyJump bastion.example.test\n", "ProxyJump"),
+        ("Match exec \"true\"\n  User x\n", "Match exec"),
+    ] {
+        std::fs::write(ssh_config(), text).unwrap();
+        let error =
+            no_launch(|| git.clone_repository(&address, &scratch.path("clone"), &Cancel::new(), Some(&profile)))
+                .unwrap_err();
+        let refusal = network_refused(&error).unwrap_or_else(|| panic!("{name}: not refused: {error:#}"));
+        assert!(
+            refusal.setting.to_ascii_lowercase().contains(&name.to_ascii_lowercase()),
+            "{name}: {}",
+            refusal.setting
+        );
+    }
+    assert_eq!(servers.ssh_ed25519.log_lines().len(), connections, "a refused setting still connected");
+
+    // a Host block the engine does understand: a host alias, a port, a user and the key from the config
+    std::fs::write(
+        ssh_config(),
+        format!(
+            "Host work\n  HostName 127.0.0.1\n  Port {}\n  User git\n  IdentityFile {}\n  IdentitiesOnly yes\n",
+            servers.ssh_ed25519.port,
+            servers.keys.ed25519.display()
+        ),
+    )
+    .unwrap();
+    let target = scratch.path("through-config");
+    no_launch(|| git.clone_repository("ssh://work/a.git", &target, &Cancel::new(), None))
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(target.join("b.txt").is_file());
+}

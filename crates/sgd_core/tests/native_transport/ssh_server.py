@@ -115,9 +115,14 @@ def serve(client, host_key, authorized):
     transport.add_server_key(host_key)
     # RFC 4253 picks the client's first algorithm the server also knows; paramiko picks by its own order, which breaks
     # clients (libssh2) that list another algorithm first. One common algorithm leaves no choice.
-    transport.get_security_options().kex = ("diffie-hellman-group16-sha512",)
+    if ARGS.kex:
+        transport.get_security_options().kex = tuple(ARGS.kex.split(","))
     try:
         transport.start_server(server=Server(authorized))
+        try:
+            log(f"kex {type(getattr(transport, 'kex_engine', None)).__name__} hostkey {getattr(transport, 'host_key_type', '?')}")
+        except Exception:
+            pass
         transport.join()
     except Exception as error:
         log(f"transport error {error}")
@@ -142,6 +147,7 @@ def main():
     p.add_argument("--host-key", required=True)
     p.add_argument("--authorized", nargs="+", required=True)
     p.add_argument("--log")
+    p.add_argument("--kex", help="comma-separated kex list to pin (default: paramiko's own)")
     ARGS = p.parse_args()
     if ARGS.log:
         paramiko.util.log_to_file(ARGS.log + ".paramiko", level="DEBUG")

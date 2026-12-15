@@ -47,12 +47,36 @@ pub struct Servers {
     pub http: Server,
     pub http_auth: Server,
     pub https_auth: Server,
+    /// Redirects `/moved/<path>` to `/<path>` with a relative `Location`, and `/away/<path>` to its own absolute
+    /// `http://127.0.0.1:<port>/<path>`.
+    pub http_redirect: Server,
     pub ssh_ed25519: Server,
+    /// Serves the same repositories as `ssh_ed25519`, with another host key.
+    pub ssh_other: Server,
+    /// A logging HTTP proxy; `git.example.test` is forwarded to 127.0.0.1 (no DNS lookup).
+    pub proxy: Server,
     pub keys: Keys,
+    /// The test CA of the HTTPS server (DER), and the one no server uses.
+    pub ca_der: PathBuf,
+    pub other_ca_der: PathBuf,
 }
 
 pub struct Keys {
     pub ed25519: PathBuf,
+    /// Protected by `PASSPHRASE`.
+    pub encrypted: PathBuf,
+    /// Authorized by no server.
+    pub stranger: PathBuf,
+}
+
+pub const PASSPHRASE: &str = "pass-for-tests";
+
+impl Servers {
+    /// The public half (`ssh-ed25519 AAAA...`) of a server's host key.
+    pub fn host_public_key(&self, other: bool) -> String {
+        let name = if other { "host-other.pub" } else { "host-ed25519.pub" };
+        fs::read_to_string(init().root.join(name)).unwrap().trim().to_string()
+    }
 }
 
 /// A server process of the harness. Its stdin is the lifeline: the process exits when this test binary ends.
@@ -96,6 +120,8 @@ impl Server {
     /// A new bare repository `name.git` under the server root; returns its path.
     pub fn bare(&self, name: &str) -> PathBuf {
         let path = self.root.join(format!("{name}.git"));
+        // Tests share the servers: a repository of an earlier test with the same name starts over.
+        remove_all(&path);
         run_git(&self.root, &["init", "--quiet", "--bare", "--initial-branch=main", path.to_str().unwrap()]);
         path
     }
@@ -176,11 +202,13 @@ pub fn init() -> &'static Init {
         let (cert, key) = make_certificate(&root, "tls");
         // A second certificate, which no server uses: the "wrong pin" of the TLS tests.
         make_certificate(&root, "tls-other");
+        let ca_der = root.join("tls").join("ca.der");
+        let other_ca_der = root.join("tls-other").join("ca.der");
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport");
         let http_script = scripts.join("http_backend_server.py");
         let ssh_script = scripts.join("ssh_server.py");
         let git_text = git.to_str().unwrap().to_string();
-        let authorized = [format!("{}.pub", keys.ed25519.display())];
+        let authorized = [format!("{}.pub", keys.ed25519.display()), format!("{}.pub", keys.encrypted.display())];
 
         let http = start(&python, &http_script, &root.join("http"), &["--git", &git_text]);
         let http_auth = start(
@@ -206,9 +234,10 @@ pub fn init() -> &'static Init {
                 key.to_str().unwrap(),
             ],
         );
-        let ssh_server = |name: &str, host_key_type: &str| {
-            let host_key = root.join(format!("host-{host_key_type}"));
-            keygen(&ssh_keygen, host_key_type, &host_key);
+        let proxy_script = scripts.join("proxy_server.py");
+        let ssh_server = |name: &str, host_key_name: &str| {
+            let host_key = root.join(host_key_name);
+            keygen(&ssh_keygen, "ed25519", &host_key, "");
             let mut args = vec![
                 "--git".to_string(),
                 git_text.clone(),
@@ -220,9 +249,29 @@ pub fn init() -> &'static Init {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             start(&python, &ssh_script, &root.join(name), &args)
         };
-        let ssh_ed25519 = ssh_server("ssh-ed25519", "ed25519");
+        let ssh_ed25519 = ssh_server("ssh-ed25519", "host-ed25519");
+        let ssh_other = ssh_server("ssh-other", "host-other");
+        // `Location` relative to the server (`/x.git/...`) and absolute (`http://127.0.0.1:<port>/x.git/...`).
+        let http_redirect = start(
+            &python,
+            &http_script,
+            &root.join("http-redirect"),
+            &["--git", &git_text, "--redirect-from", "/moved/", "--redirect-to", "/"],
+        );
+        let proxy = start_proxy(&python, &proxy_script, &root.join("proxy"));
 
-        let servers = Servers { http, http_auth, https_auth, ssh_ed25519, keys };
+        let servers = Servers {
+            http,
+            http_auth,
+            https_auth,
+            http_redirect,
+            ssh_ed25519,
+            ssh_other,
+            proxy,
+            keys,
+            ca_der,
+            other_ca_der,
+        };
         #[cfg(windows)]
         let job = job::join();
         // Counter control: the job counts a start of a process. Without this a broken counter would let every
@@ -241,9 +290,15 @@ pub fn init() -> &'static Init {
         }
         extern "C" fn cleanup() {
             if let Some(init) = INIT.get() {
-                for server in
-                    [&init.servers.http, &init.servers.http_auth, &init.servers.https_auth, &init.servers.ssh_ed25519]
-                {
+                for server in [
+                    &init.servers.http,
+                    &init.servers.http_auth,
+                    &init.servers.https_auth,
+                    &init.servers.http_redirect,
+                    &init.servers.ssh_ed25519,
+                    &init.servers.ssh_other,
+                    &init.servers.proxy,
+                ] {
                     server.stop();
                 }
                 // Exactly this run's folder (named by its process ID), never a pattern.
@@ -265,9 +320,9 @@ pub fn init() -> &'static Init {
     })
 }
 
-fn keygen(ssh_keygen: &Path, kind: &str, path: &Path) {
+fn keygen(ssh_keygen: &Path, kind: &str, path: &Path, passphrase: &str) {
     let status = Command::new(ssh_keygen)
-        .args(["-q", "-t", kind, "-N", ""])
+        .args(["-q", "-t", kind, "-N", passphrase])
         .arg("-f")
         .arg(path)
         .stdout(Stdio::null())
@@ -280,8 +335,12 @@ fn make_keys(root: &Path, ssh_keygen: &Path) -> Keys {
     let dir = root.join("keys");
     fs::create_dir_all(&dir).unwrap();
     let ed25519 = dir.join("user-ed25519");
-    keygen(ssh_keygen, "ed25519", &ed25519);
-    Keys { ed25519 }
+    keygen(ssh_keygen, "ed25519", &ed25519, "");
+    let encrypted = dir.join("user-encrypted");
+    keygen(ssh_keygen, "ed25519", &encrypted, PASSPHRASE);
+    let stranger = dir.join("user-stranger");
+    keygen(ssh_keygen, "ed25519", &stranger, "");
+    Keys { ed25519, encrypted, stranger }
 }
 
 /// A test CA and a server certificate for localhost signed by it (made with the OpenSSL command line of the harness).
@@ -383,6 +442,28 @@ fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
     let port: u16 = line.strip_prefix("READY ").and_then(|rest| rest.trim().parse().ok()).unwrap_or_else(|| {
         panic!("{} did not start: {line:?} (needs Python 3 and, for SSH, paramiko)", script.display())
     });
+    Server { port, root: root.to_path_buf(), log, child: Mutex::new(child) }
+}
+
+/// The proxy script takes no `--root`: only `--log` and the names it maps to loopback.
+fn start_proxy(python: &str, script: &Path, root: &Path) -> Server {
+    fs::create_dir_all(root).unwrap();
+    let log = root.join("requests.log");
+    let mut command = Command::new(python);
+    command.arg("-I").arg(script).arg("--log").arg(&log).args(["--map-host", "git.example.test"]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().unwrap_or_else(|e| panic!("start {}: {e}", script.display()));
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port: u16 = line
+        .strip_prefix("READY ")
+        .and_then(|rest| rest.trim().parse().ok())
+        .unwrap_or_else(|| panic!("the proxy did not start: {line:?}"));
     Server { port, root: root.to_path_buf(), log, child: Mutex::new(child) }
 }
 

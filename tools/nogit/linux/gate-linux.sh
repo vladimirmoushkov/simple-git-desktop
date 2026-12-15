@@ -5,18 +5,23 @@
 # PATH logs its command line and parent PID, then exits 1).
 #
 #   gate-linux.sh --app <exe> [--fixture <dir>] [--scenario startup|version|selfcheck:<area>] [--out <dir>]
-#                 [--lane both|real|tripwire] [--wrapper "xvfb-run -a"] [--timeout <seconds>]
+#                 [--lane both|real|tripwire] [--wrapper "xvfb-run -a"] [--timeout <seconds>] [--allow-exec <name>]...
 #   gate-linux.sh --controls      the controls (positive, grandchild, failed launch, negative) with sh, no application
 #   gate-linux.sh --parse <log>   print the counts of an existing strace log (used by the self-test)
 #
-# Exit 0 for PASS, 1 for FAIL, 2 for a usage error or a missing tool. Needs: strace, sh, awk, and (for the application)
+# A lane FAILS on any exec of git (failed ones included), any tripwire line, any OTHER exec of the traced tree (the rule
+# of the Windows gate: a child that is not Git is a failure too; list names you accept with --allow-exec), a non-zero exit
+# of the program, and, for a traced start-up, a trace without window/usable/end or whose `end` event carries no exit value
+# or a non-zero one. A run of a single lane prints GATE PARTIAL, never GATE PASS.
+#
+# Exit 0 for PASS, 1 for FAIL, 2 for a usage error or a missing tool, 3 for PARTIAL (one lane only, all of it passed). Needs: strace, sh, awk, and (for the application)
 # a display (--wrapper "xvfb-run -a") or SIMPLE_GIT_DESKTOP_RENDER=software on a runner without a GPU.
 # Linux has no libgit2 system-folder probe for Git (libgit2 reads /etc/gitconfig directly), so there is no marker check.
 # The tracee's environment is changed for the launched program only; nothing outside the temporary folder is written.
 
 set -u
 
-mode=run; app=; fixture=; scenario=startup; out=; lane=both; wrapper=; timeout_s=120; parse_log=
+mode=run; app=; fixture=; scenario=startup; out=; lane=both; wrapper=; timeout_s=120; parse_log=; allow_exec=
 while [ $# -gt 0 ]; do
   case $1 in
     --app) app=$2; shift 2 ;;
@@ -26,6 +31,7 @@ while [ $# -gt 0 ]; do
     --lane) lane=$2; shift 2 ;;
     --wrapper) wrapper=$2; shift 2 ;;
     --timeout) timeout_s=$2; shift 2 ;;
+    --allow-exec) allow_exec="$allow_exec $2 "; shift 2 ;;
     --controls) mode=controls; shift ;;
     --parse) mode=parse; parse_log=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -48,9 +54,24 @@ count_log() {
       failed = (line ~ /= -1 E/)
       if (failed) fail++
       if (base == "git" || base ~ /^git-/) { git++; if (failed) gitfailed++; print "git-exec: " line }
+      else { print "other-exec: " base }
     }
     END { printf "execs=%d failed=%d git=%d gitfailed=%d\n", execs, fail, git, gitfailed }
   ' "$1"
+}
+
+# The exit value of the last `end` event of a trace ("" when there is no end event or it has no exit value).
+trace_end_exit() {
+  grep '"ev":"end"' "$1" 2>/dev/null | tail -n 1 | sed -n 's/.*"exit":\(-\{0,1\}[0-9][0-9]*\).*/\1/p'
+}
+
+# Number of non-Git execs in a strace log that are not in $allow_exec.
+count_others() {
+  n=0
+  for name in $(count_log "$1" | sed -n 's/^other-exec: //p'); do
+    case "$allow_exec" in *" $name "*) ;; *) n=$((n + 1)) ;; esac
+  done
+  echo $n
 }
 
 field() { echo "$1" | tr ' ' '\n' | sed -n "s/^$2=//p" | head -n 1; }
@@ -89,7 +110,13 @@ run_lane() {
     export PATH="$lane_path" HOME="$work/home" GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_TERMINAL_PROMPT=0
     export SGD_TRIPWIRE_LOG="$run/tripwire.log" SIMPLE_GIT_DESKTOP_SETTINGS_PATH="$work/settings.json"
     unset GIT_DIR GIT_WORK_TREE
-    printf '{"CheckForUpdates":false}' > "$work/settings.json"
+    # The tripwire is also seeded through a saved GitPath and SIMPLE_GIT_DESKTOP_GIT (the other ways the app finds a Git).
+    if [ "$lane_name" = tripwire ]; then
+      printf '{"CheckForUpdates":false,"GitPath":"%s"}' "$work/tripwire/git" > "$work/settings.json"
+      export SIMPLE_GIT_DESKTOP_GIT="$work/tripwire/git"
+    else
+      printf '{"CheckForUpdates":false}' > "$work/settings.json"
+    fi
     if [ -n "${trace:-}" ]; then
       export SIMPLE_GIT_DESKTOP_BENCH_TRACE="$run/trace.jsonl" SIMPLE_GIT_DESKTOP_BENCH_SCENARIO=cold-launch
     fi
@@ -99,6 +126,7 @@ run_lane() {
   last_exit=$?
   counts=$(count_log "$run/strace.log" | tail -n 1)
   count_log "$run/strace.log" | grep '^git-exec' > "$run/git-execs.txt"
+  last_others=$(count_others "$run/strace.log")
   last_execs=$(field "$counts" execs); last_git=$(field "$counts" git); last_gitfailed=$(field "$counts" gitfailed)
   last_tripwire=$(grep -c . "$run/tripwire.log" 2>/dev/null || echo 0)
 }
@@ -117,7 +145,18 @@ if [ "$mode" = controls ]; then
   run_lane tripwire "$out/D1" sh -c 'true'
   check D1 "negative control: starts nothing" "$([ "$last_git" -eq 0 ] && [ "$last_tripwire" -eq 0 ] && echo 1 || echo 0)" "git execs=$last_git tripwire lines=$last_tripwire"
   run_lane tripwire "$out/E1" sh -c '/bin/echo hello'
-  check E1 "non-Git child is counted as an exec but not as Git" "$([ "$last_execs" -ge 1 ] && [ "$last_git" -eq 0 ] && echo 1 || echo 0)" "execs=$last_execs git=$last_git"
+  check E1 "non-Git child is counted as an exec, not as Git, and as an OTHER child" "$([ "$last_execs" -ge 1 ] && [ "$last_git" -eq 0 ] && [ "$last_others" -ge 1 ] && echo 1 || echo 0)" "execs=$last_execs git=$last_git others=$last_others"
+  allow_exec=" echo "
+  run_lane tripwire "$out/E2" sh -c '/bin/echo hello'
+  check E2 "an --allow-exec name is not an OTHER child" "$([ "$last_others" -eq 0 ] && echo 1 || echo 0)" "others=$last_others (echo allowed)"
+  allow_exec=
+  # The end-event rule: a trace's exit value is read, a missing one is detected.
+  printf '%s\n' '{"ev":"usable"}' '{"ev":"end","scenario":"cold-launch","exit":1}' > "$work/t-fail.jsonl"
+  printf '%s\n' '{"ev":"end","scenario":"cold-launch"}' > "$work/t-noexit.jsonl"
+  printf '%s\n' '{"ev":"end","exit":0}' > "$work/t-ok.jsonl"
+  check F1 "end exit 1 is read as 1" "$([ "$(trace_end_exit "$work/t-fail.jsonl")" = 1 ] && echo 1 || echo 0)" "got '$(trace_end_exit "$work/t-fail.jsonl")'"
+  check F2 "end without an exit value reads as empty (the gate fails it)" "$([ -z "$(trace_end_exit "$work/t-noexit.jsonl")" ] && echo 1 || echo 0)" "got '$(trace_end_exit "$work/t-noexit.jsonl")'"
+  check F3 "end exit 0 is read as 0" "$([ "$(trace_end_exit "$work/t-ok.jsonl")" = 0 ] && echo 1 || echo 0)" "got '$(trace_end_exit "$work/t-ok.jsonl")'"
   if [ "$ok" = 1 ]; then echo "CONTROLS PASS"; exit 0; else echo "CONTROLS FAIL"; exit 1; fi
 fi
 
@@ -139,16 +178,24 @@ for l in $lanes; do
   reasons=
   [ "$last_git" -gt 0 ] && reasons="$reasons; $last_git exec(s) of git (including failed ones)"
   [ "$last_tripwire" -gt 0 ] && reasons="$reasons; the tripwire logged $last_tripwire launch(es)"
+  [ "$last_others" -gt 0 ] && reasons="$reasons; $last_others other exec(s) (a child that is not Git; accept names with --allow-exec)"
   [ "$last_exit" -ne 0 ] && reasons="$reasons; exit code $last_exit"
   if [ "${trace:-}" = 1 ]; then
     for ev in window usable end; do grep -q "\"ev\":\"$ev\"" "$out/$l/trace.jsonl" 2>/dev/null || reasons="$reasons; trace has no $ev event"; done
+    end_exit=$(trace_end_exit "$out/$l/trace.jsonl")
+    if grep -q '"ev":"end"' "$out/$l/trace.jsonl" 2>/dev/null; then
+      if [ -z "$end_exit" ]; then reasons="$reasons; the trace's end event has no exit value"
+      elif [ "$end_exit" != 0 ]; then reasons="$reasons; the trace's end event says exit $end_exit"; fi
+    fi
   fi
   if [ -z "$reasons" ]; then verdict=PASS; else verdict=FAIL; overall=0; fi
-  echo "[$l] $verdict  execs=$last_execs git=$last_git gitfailed=$last_gitfailed tripwire=$last_tripwire exit=$last_exit"
+  echo "[$l] $verdict  execs=$last_execs git=$last_git gitfailed=$last_gitfailed others=$last_others tripwire=$last_tripwire exit=$last_exit"
   [ -n "$reasons" ] && echo "           ${reasons#; }"
   cat "$out/$l/git-execs.txt" 2>/dev/null | sed 's/^/           /'
 done
 # Keep the logs: copy them out of the temporary folder.
 keep=${GATE_LOGS:-}
 if [ -n "$keep" ]; then mkdir -p "$keep" && cp -R "$out/." "$keep/"; echo "logs copied to $keep"; fi
-if [ "$overall" = 1 ]; then echo "GATE PASS"; exit 0; else echo "GATE FAIL"; exit 1; fi
+if [ "$overall" = 0 ]; then echo "GATE FAIL"; exit 1; fi
+if [ "$lane" != both ]; then echo "GATE PARTIAL (lane $lane only; this is not a pass: run --lane both for GATE PASS)"; exit 3; fi
+echo "GATE PASS"; exit 0

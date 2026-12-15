@@ -94,15 +94,29 @@ function New-GateEnvironment {
         [hashtable] $Overrides = @{},
         [string] $TracePath,
         [string] $Scenario = 'cold-launch',
-        [string] $TripwireLog
+        [string] $TripwireLog,
+        # {"repeat":"30"}-style scenario options (SIMPLE_GIT_DESKTOP_BENCH_OPTIONS; values are strings)
+        [hashtable] $TraceOptions = @{},
+        # The "seeded" lane: the tripwire is also reachable through a saved GitPath in the private settings.json, through
+        # SIMPLE_GIT_DESKTOP_GIT, and through a git-locations-v1.json beside the settings (see New-LocationsCache).
+        [string] $GitPath,
+        [string] $LocationsCache,
+        # A second launch of the same run (the reopen of the idle scenario): the home, settings and caches the first
+        # launch left are kept, nothing is seeded again.
+        [switch] $KeepState
     )
     $home_ = Join-Path $RunDir 'home'
-    New-Item -ItemType Directory -Force $home_ | Out-Null
     $globalConfig = Join-Path $RunDir 'gitconfig-global'
-    '' | Set-Content -LiteralPath $globalConfig -Encoding ascii
-    Copy-Item -LiteralPath $globalConfig -Destination (Join-Path $home_ '.gitconfig') -Force
     $settings = Join-Path $RunDir 'settings.json'
-    '{"CheckForUpdates":false}' | Set-Content -LiteralPath $settings -Encoding ascii -NoNewline
+    if (-not $KeepState) {
+        New-Item -ItemType Directory -Force $home_ | Out-Null
+        '' | Set-Content -LiteralPath $globalConfig -Encoding ascii
+        Copy-Item -LiteralPath $globalConfig -Destination (Join-Path $home_ '.gitconfig') -Force
+        $document = [ordered]@{ CheckForUpdates = $false }
+        if ($GitPath) { $document['GitPath'] = $GitPath }
+        ($document | ConvertTo-Json -Compress) | Set-Content -LiteralPath $settings -Encoding ascii -NoNewline
+        if ($LocationsCache) { Set-Content -LiteralPath (Join-Path $RunDir 'git-locations-v1.json') -Value $LocationsCache -Encoding ascii -NoNewline }
+    }
 
     $environment = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
@@ -120,6 +134,10 @@ function New-GateEnvironment {
         $environment['SIMPLE_GIT_DESKTOP_BENCH_TRACE'] = $TracePath
         $environment['SIMPLE_GIT_DESKTOP_BENCH_SCENARIO'] = $Scenario
     }
+    if ($TraceOptions.Count -gt 0) {
+        $environment['SIMPLE_GIT_DESKTOP_BENCH_OPTIONS'] = ($TraceOptions | ConvertTo-Json -Compress)
+    }
+    if ($GitPath) { $environment['SIMPLE_GIT_DESKTOP_GIT'] = $GitPath }
     if ($TripwireLog) { $environment['SGD_TRIPWIRE_LOG'] = $TripwireLog }
     foreach ($key in $Overrides.Keys) { $environment[$key] = [string]$Overrides[$key] }
     $environment
@@ -148,8 +166,32 @@ function New-TripwireLayout {
     $forward = $ignoreFile -replace '\\', '/'
     "[core]`n`texcludesFile = $forward`n[sgdgate]`n`tmarker = fake-system-config-was-read`n" |
         Set-Content -LiteralPath (Join-Path $fake 'etc\gitconfig') -Encoding ascii -NoNewline
+    # %ProgramData%\Git\config is a configuration scope of its own (libgit2 and Git read it; PROGRAMDATA can be overridden
+    # per process). The seeded lane points ProgramData here, with the same marker.
+    $programData = Join-Path $Root 'programdata'
+    New-Item -ItemType Directory -Force (Join-Path $programData 'Git') | Out-Null
+    "[core]`n`texcludesFile = $forward`n[sgdgate]`n`tmarker = fake-programdata-config-was-read`n" |
+        Set-Content -LiteralPath (Join-Path $programData 'Git\config') -Encoding ascii -NoNewline
     if (Test-Path $Log) { Remove-Item $Log -Force }
-    [pscustomobject]@{ Root = $fake; CmdFolder = (Join-Path $fake 'cmd'); SystemConfig = (Join-Path $fake 'etc\gitconfig'); Log = $Log }
+    [pscustomobject]@{
+        Root = $fake; CmdFolder = (Join-Path $fake 'cmd'); SystemConfig = (Join-Path $fake 'etc\gitconfig'); Log = $Log
+        GitExe = (Join-Path $fake 'cmd\git.exe'); ProgramData = $programData
+    }
+}
+
+function New-LocationsCache {
+    <#
+      The content of a git-locations-v1.json (crates/sgd_core/src/locations.rs): one entry, keyed like the app keys it
+      (executable path, its size, its write time in 100 ns ticks since 1970, HOME, XDG_CONFIG_HOME, PREFIX), whose value
+      is the `git var -l` text naming the fake system configuration (the marker). An entry the app does not match is
+      ignored; one it matches makes it read the fake files.
+    #>
+    param([Parameter(Mandatory)] [string] $Executable, [Parameter(Mandatory)] [string] $HomeFolder, [Parameter(Mandatory)] $Layout, [Parameter(Mandatory)] [string] $GlobalConfig)
+    $item = Get-Item -LiteralPath $Executable
+    $ticks = ($item.LastWriteTimeUtc - [datetime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).Ticks
+    $key = @($Executable, [string]$item.Length, [string]$ticks, $HomeFolder, '', '') -join "`n"
+    $text = "GIT_ATTR_SYSTEM=$($Layout.Root)\etc\gitattributes`nGIT_CONFIG_SYSTEM=$($Layout.SystemConfig)`nGIT_CONFIG_GLOBAL=$GlobalConfig`ngit version 2.46.2`n"
+    (@{ $key = $text } | ConvertTo-Json -Compress)
 }
 
 function Read-TripwireLog {
@@ -189,11 +231,12 @@ function Invoke-GatedLaunch {
         [int] $TimeoutSec = 120,
         [int] $SettleMs = 3000,
         [string[]] $AllowChild = @(),
-        [string] $TripwireLog
+        [string] $TripwireLog,
+        [string] $LogSuffix = ''
     )
     Initialize-JobGate
-    $stdout = Join-Path $RunDir 'stdout.txt'
-    $stderr = Join-Path $RunDir 'stderr.txt'
+    $stdout = Join-Path $RunDir "stdout$LogSuffix.txt"
+    $stderr = Join-Path $RunDir "stderr$LogSuffix.txt"
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $dict = [System.Collections.Generic.Dictionary[string, string]]$Environment
     $raw = [SgdNoGit.JobGate]::Run($Exe, $Arguments, $WorkingDirectory, $dict, $stdout, $stderr, [bool]$PrivateDesktop, $TimeoutSec * 1000, $SettleMs)
@@ -241,7 +284,7 @@ function Invoke-GatedLaunch {
         }
     }
     [pscustomobject]@{ summary = ($result | Select-Object * -ExcludeProperty Records, Tripwire); processes = $summary; tripwire = $tripwire } |
-        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $RunDir 'job-events.json') -Encoding utf8
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $RunDir "job-events$LogSuffix.json") -Encoding utf8
     $result
 }
 
@@ -264,31 +307,51 @@ function Invoke-GateLane {
         absent    PATH without any folder that holds git.exe/git.cmd/git.bat, and the install-location variables that the
                   baseline's own search reads pointed at an empty folder (launched process only).
         tripwire  the tripwire first on PATH, inside a fake Git-for-Windows layout whose etc\gitconfig carries the marker.
+        seeded    PATH without any Git (as in absent), and the tripwire reachable ONLY the other ways the app finds a Git: a
+                  saved GitPath in the private settings.json, SIMPLE_GIT_DESKTOP_GIT, a git-locations-v1.json beside the
+                  settings (naming the fake system configuration), and a ProgramData override whose Git\config carries
+                  the marker.
         real      the owner's PATH unchanged (used for the baseline positive control only).
+      -Phase 2 is the reopen launch of one run (same home, settings, caches and tripwire log; separate result files).
     #>
     param(
-        [Parameter(Mandatory)] [ValidateSet('absent', 'tripwire', 'real')] [string] $Lane,
+        [Parameter(Mandatory)] [ValidateSet('absent', 'tripwire', 'seeded', 'real')] [string] $Lane,
         [Parameter(Mandatory)] [string] $Exe,
         [string] $Arguments = '',
         [Parameter(Mandatory)] [string] $RunDir,
         [string] $ProbeTools,
         [switch] $Trace,
         [string] $Scenario = 'cold-launch',
+        [hashtable] $TraceOptions = @{},
         [string] $Repo = '',
         [switch] $PrivateDesktop,
         [int] $TimeoutSec = 120,
         [int] $SettleMs = 3000,
         [string[]] $AllowChild = @(),
         [string] $WorkingDirectory,
+        [int] $Phase = 1,
         # real lane only: also build the fake layout and hand its system configuration to Git through GIT_CONFIG_SYSTEM
         # (the marker's own positive control: Git applies it, so a clean report proves the marker detector works)
         [switch] $ApplyMarkerAsSystemConfig
     )
     New-Item -ItemType Directory -Force $RunDir | Out-Null
+    $suffix = if ($Phase -gt 1) { "-$Phase" } else { '' }
+    $keep = $Phase -gt 1
     $tripwireLog = Join-Path $RunDir 'tripwire.log'
+    # A second launch counts its own tripwire lines: the first launch's log is kept under another name.
+    if ($keep -and (Test-Path -LiteralPath $tripwireLog)) { Move-Item -LiteralPath $tripwireLog -Destination (Join-Path $RunDir 'tripwire-1.log') -Force }
     $overrides = @{}
     $removed = @()
     $layout = $null
+    $gitPath = $null
+    $cache = $null
+    $layoutFor = {
+        if ($keep) {
+            $fake = Join-Path $RunDir 'fakegit'
+            [pscustomobject]@{ Root = $fake; CmdFolder = (Join-Path $fake 'cmd'); SystemConfig = (Join-Path $fake 'etc\gitconfig'); Log = $tripwireLog
+                GitExe = (Join-Path $fake 'cmd\git.exe'); ProgramData = (Join-Path $fake 'programdata') }
+        } else { New-TripwireLayout -Root $RunDir -ProbeTools $ProbeTools -Log $tripwireLog }
+    }
     switch ($Lane) {
         'absent' {
             $stripped = Get-PathWithoutGit
@@ -297,28 +360,42 @@ function Invoke-GateLane {
             $overrides = Get-GitHidingOverrides -EmptyFolder (Join-Path $RunDir 'empty')
         }
         'tripwire' {
-            $layout = New-TripwireLayout -Root $RunDir -ProbeTools $ProbeTools -Log $tripwireLog
+            $layout = & $layoutFor
             $path = $layout.CmdFolder + ';' + $env:PATH
+        }
+        'seeded' {
+            # PATH holds no Git at all: the tripwire is reachable ONLY through the seeds below.
+            $layout = & $layoutFor
+            $stripped = Get-PathWithoutGit
+            $path = $stripped.Path
+            $removed = $stripped.Removed
+            $overrides = Get-GitHidingOverrides -EmptyFolder (Join-Path $RunDir 'empty')
+            $gitPath = $layout.GitExe
+            $overrides['ProgramData'] = $layout.ProgramData
+            if (-not $keep) {
+                $cache = New-LocationsCache -Executable $layout.GitExe -HomeFolder (Join-Path $RunDir 'home') -Layout $layout -GlobalConfig (Join-Path $RunDir 'gitconfig-global')
+            }
         }
         'real' {
             $path = $env:PATH
             if ($ApplyMarkerAsSystemConfig) {
-                $layout = New-TripwireLayout -Root $RunDir -ProbeTools $ProbeTools -Log $tripwireLog
+                $layout = & $layoutFor
                 $overrides['GIT_CONFIG_SYSTEM'] = $layout.SystemConfig
             }
         }
     }
-    $tracePath = if ($Trace) { Join-Path $RunDir 'trace.jsonl' } else { $null }
+    $tracePath = if ($Trace) { Join-Path $RunDir "trace$suffix.jsonl" } else { $null }
     if ($tracePath) {
         if (Test-Path $tracePath) { Remove-Item $tracePath -Force }
         $utc = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         (@{ utc = $utc; ev = 'launch'; scenario = $Scenario; run = 1; target = (Split-Path $Exe -Leaf); repo = $Repo } | ConvertTo-Json -Compress) |
             Set-Content -LiteralPath $tracePath -Encoding utf8
     }
-    $environment = New-GateEnvironment -RunDir $RunDir -Path $path -Overrides $overrides -TracePath $tracePath -Scenario $Scenario -TripwireLog $tripwireLog
+    $environment = New-GateEnvironment -RunDir $RunDir -Path $path -Overrides $overrides -TracePath $tracePath -Scenario $Scenario `
+        -TripwireLog $tripwireLog -TraceOptions $TraceOptions -GitPath $gitPath -LocationsCache $cache -KeepState:$keep
     if (-not $WorkingDirectory) { $WorkingDirectory = $RunDir }
     $result = Invoke-GatedLaunch -Exe $Exe -Arguments $Arguments -WorkingDirectory $WorkingDirectory -Environment $environment -RunDir $RunDir `
-        -PrivateDesktop:$PrivateDesktop -TimeoutSec $TimeoutSec -SettleMs $SettleMs -AllowChild $AllowChild -TripwireLog $tripwireLog
+        -PrivateDesktop:$PrivateDesktop -TimeoutSec $TimeoutSec -SettleMs $SettleMs -AllowChild $AllowChild -TripwireLog $tripwireLog -LogSuffix $suffix
     $result | Add-Member -NotePropertyName Lane -NotePropertyValue $Lane
     $result | Add-Member -NotePropertyName RunDir -NotePropertyValue $RunDir
     $result | Add-Member -NotePropertyName TracePath -NotePropertyValue $tracePath
@@ -332,16 +409,25 @@ function Read-FixtureExpectation {
     <# The marker file beside a fixture (new-fixture.ps1), or $null. #>
     param([string] $Fixture)
     $full = [IO.Path]::GetFullPath($Fixture).TrimEnd('\')
-    foreach ($candidate in "$full.sgd-fixture.json", ($full -replace '-linked$', '') + '.sgd-fixture.json') {
+    foreach ($candidate in "$full.sgd-fixture.json", (($full -replace '-linked$', '') + '.sgd-fixture.json')) {
         if (Test-Path -LiteralPath $candidate) { return (Get-Content -Raw -LiteralPath $candidate | ConvertFrom-Json) }
     }
     $null
 }
 
 function Test-StartupTrace {
-    <# What the startup trace must show for a launch that worked. Returns the facts and the reasons that fail it. #>
-    param($Events, $Expectation)
+    <#
+      What the startup trace must show for a launch that worked. Returns the facts and the reasons that fail it.
+      The marker check: a fixture whose expectation says countRequired is verified through the traced change count
+      (the trace event `changes` with a `count` field: unstaged + staged paths, written by the driver's cold launch); the
+      count is lower than expected when a system configuration with the marker's core.excludesFile was applied. A trace
+      without that event cannot verify such a fixture, which FAILS (never passes unchecked). Other fixtures fall back to
+      the "no changes" note. -MinIdleSec: the time between `usable` and `end` must be at least that long (the idle
+      scenario), so the 1.5 s warm-up and the 2 s tool discovery have run.
+    #>
+    param($Events, $Expectation, [double] $MinIdleSec = 0)
     $has = { param($name) @($Events | Where-Object { $_.ev -eq $name }).Count -gt 0 }
+    $last = { param($name) @($Events | Where-Object { $_.ev -eq $name } | Select-Object -Last 1) }
     $facts = [ordered]@{
         window  = (& $has 'window')
         usable  = (& $has 'usable')
@@ -351,20 +437,52 @@ function Test-StartupTrace {
         done    = @($Events | Where-Object { $_.ev -eq 'done' -and $_.id -eq 'startup' }).Count -gt 0
         noChangesNote = @($Events | Where-Object { $_.ev -eq 'note' -and "$($_.text)" -match 'no changes' }).Count -gt 0
     }
-    $endEvent = @($Events | Where-Object { $_.ev -eq 'end' } | Select-Object -Last 1)
+    $endEvent = @(& $last 'end')
     $facts['endExit'] = if ($endEvent.Count) { $endEvent[0].exit } else { $null }
+    $changes = @(& $last 'changes')
+    $facts['changeCount'] = if ($changes.Count -and $null -ne $changes[0].count) { [int]$changes[0].count } else { $null }
+    $usable = @(& $last 'usable')
+    $facts['idleSeconds'] = if ($usable.Count -and $endEvent.Count) { [math]::Round(([double]$endEvent[0].utc - [double]$usable[0].utc) / 1000, 1) } else { $null }
     $reasons = [System.Collections.Generic.List[string]]::new()
     if (-not $facts.window) { $reasons.Add('trace: no first frame (window)') }
     if (-not $facts.usable) { $reasons.Add('trace: the workspace never became usable') }
     if (-not $facts.end) { $reasons.Add('trace: no end event') } elseif ($facts.endExit -ne 0) { $reasons.Add("trace: scenario ended with exit $($facts.endExit)") }
     foreach ($e in $facts.errors) { $reasons.Add("trace error: $e") }
+    if ($MinIdleSec -gt 0) {
+        if ($null -eq $facts.idleSeconds) { $reasons.Add('idle: the trace has no usable/end pair to measure the idle time') }
+        elseif ($facts.idleSeconds -lt $MinIdleSec) { $reasons.Add("idle: the app was up $($facts.idleSeconds) s after usable, less than the required $MinIdleSec s (the warm-up and tool discovery may not have run)") }
+    }
     if ($Expectation) {
+        $required = $Expectation.PSObject.Properties['countRequired'] -and $Expectation.countRequired
+        $expected = if ($Expectation.PSObject.Properties['expectChangeCount']) { [int]$Expectation.expectChangeCount } else { $null }
         if ($Expectation.expectChanges) {
-            if ($facts.noChangesNote) { $reasons.Add('marker: the checkout was reported clean, but the fixture is dirty (a system configuration with the markers core.excludesFile was applied)') }
-            elseif (-not ($facts.first -and $facts.done)) { $reasons.Add('trace: the startup diff of the changed file never appeared') }
+            if ($null -ne $facts.changeCount -and $null -ne $expected) {
+                if ($facts.changeCount -ne $expected) { $reasons.Add("marker: the checkout reported $($facts.changeCount) change(s), the fixture has $expected (a system configuration whose core.excludesFile hides the marker file was applied, or a change was missed)") }
+            } elseif ($required) {
+                $reasons.Add('marker: this fixture is verified through the traced change count, and the trace has none (the driver must write a `changes` event with a count); the marker cannot be checked')
+            } elseif ($facts.noChangesNote) {
+                $reasons.Add('marker: the checkout was reported clean, but the fixture is dirty (a system configuration with the marker''s core.excludesFile was applied)')
+            }
+            if (-not ($facts.first -and $facts.done) -and -not $facts.noChangesNote) { $reasons.Add('trace: the startup diff of the changed file never appeared') }
+            if (-not ($facts.first -and $facts.done) -and $facts.noChangesNote -and $reasons.Count -eq 0) { $reasons.Add('trace: the checkout was reported clean, but the fixture is dirty') }
         } elseif (-not $facts.noChangesNote) {
             $reasons.Add('trace: a clean fixture was expected to report no changes')
         }
     }
     [pscustomobject]@{ Facts = [pscustomobject]$facts; Reasons = @($reasons) }
+}
+
+function Hide-UserFolders {
+    <#
+      Replaces the account name in a text: any <drive>:\Users\<name> (long or 8.3 name, with single or doubled
+      backslashes or slashes, and the /c/Users/<name> form) becomes %USERPROFILE%, and the user name itself
+      %USERNAME%. Evidence files keep no personal data.
+    #>
+    param([AllowEmptyString()] [string] $Text)
+    if (-not $Text) { return $Text }
+    $out = [regex]::Replace($Text, '(?i)(?:[a-z]:|(?<=/)[a-z](?=/Users/))?(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+[^\\/"\s''<>|]+', '%USERPROFILE%')
+    foreach ($name in @($env:USERNAME, (Split-Path $env:USERPROFILE -Leaf)) | Where-Object { $_ -and $_.Length -ge 4 } | Select-Object -Unique) {
+        $out = [regex]::Replace($out, [regex]::Escape($name), '%USERNAME%', 'IgnoreCase')
+    }
+    $out
 }

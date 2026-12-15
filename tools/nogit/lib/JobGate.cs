@@ -42,7 +42,8 @@ namespace SgdNoGit
         public bool Started;
         public string Error;
         public bool RootExited;
-        public int RootExitCode;
+        /// <summary>-1 until the root has exited: a run that timed out (or never started) has no exit code.</summary>
+        public int RootExitCode = -1;
         public bool TimedOut;
         public int NewMessages;
         public int ExitMessages;

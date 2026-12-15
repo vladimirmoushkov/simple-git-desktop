@@ -250,13 +250,22 @@ is answered: text up to 4 MiB per side for the preview and for an export (cold p
 about 180 ms, a complete rewrite 200 ms), binary files of any size (only their first 8000 bytes are read, a working
 file is hashed as a stream), a submodule's pointer in a commit or the staged changes, empty renamed files, and text that is
 not UTF-8 (a preview shows what the command route's parser showed, invalid bytes as U+FFFD; an export is Git's bytes).
-Attributes are read per path and per name: only `diff` (and, for a working file, `text`, `eol`, `crlf`, `filter`,
-`ident`, `working-tree-encoding`) can change a diff, from the repository's files, `info/attributes`,
-`core.attributesFile` and the selected Git's system file. What is declined, each with its reason: a text file over
+Attributes are read per path and per name by one matcher that follows Git's attr.c for every file (`native_attributes.rs`,
+checked against `git check-attr -a` on generated files, `native_patch_recheck_tests.rs`): quoted patterns, lines Git
+ignores (a leading `!`, an invalid attribute name), `**`, brackets, `core.ignorecase`, macros where Git accepts them,
+`!name` kept apart from "not mentioned", and Git's order of files (system, then `core.attributesFile` or else the XDG
+file, then the `.gitattributes` files from the top down, then `info/attributes` of the common folder). Only `diff` (and,
+for a working file, `text`, `eol`, `crlf`, `filter`, `ident`, `working-tree-encoding`) can change a diff, and `diff`
+applies to regular files only (a link and a submodule get none). The `.gitattributes` files are the request's own
+worktree's: a commit diff in a linked worktree reads that worktree's, with the index's copy used only where the Git
+command loads the index (an attributes file that exists only in the index is declined for a comparison of two trees).
+What is declined, each with its reason: a text file over
 4 MiB, a name Git writes in quotes, a lone carriage return, a type change, an intent-to-add file, a split or sparse index,
 alternates, an incremental multi-pack index, a filter (Git LFS) on a working file, a diff driver or `core.bigFileThreshold`
 that changes what Git prints (an export of a file with a function-name driver; the preview shows the default function
-text), and `attr.tree`, `diff.submodule` and a submodule `ignore` setting.
+text), `attr.tree`, `diff.ignoreSubmodules` and a submodule `ignore` setting (`diff.submodule` is overridden by the
+`--submodule=short` of every request), and an export from a repository whose multi-pack index would make Git count packed
+objects twice and print one more digit of an abbreviation (a preview may answer; `core.abbrev` settles it).
 
 Set `SIMPLE_GIT_DESKTOP_COMPARISON_TIMINGS` to a file name to record one JSON line per comparison event (`read`,
 `rows`, `colour`; see `sgd_workspace::comparison::timings`): kind, a size bucket, cache status, the worker's onset, the

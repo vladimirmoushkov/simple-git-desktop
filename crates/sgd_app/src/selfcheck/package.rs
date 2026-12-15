@@ -24,10 +24,11 @@ fn the_version_line_names_the_product_and_this_version(_cx: &mut TestAppContext)
     assert!(line.contains(env!("CARGO_PKG_VERSION")), "{line}");
 }
 
-fn the_apps_own_git_discovery_finds_git(_cx: &mut TestAppContext) {
-    use sgd_workspace::platform::GitDiscovery as _;
-    let found = crate::platform::SystemGitDiscovery::current().find_git();
-    assert!(found.is_some(), "the discovery the app uses at start-up found no Git on this machine");
+fn the_apps_own_git_engine_needs_no_git_program(_cx: &mut TestAppContext) {
+    let git = sgd_core::Git::native(Vec::new());
+    assert!(git.is_native());
+    assert!(git.executable().is_none());
+    assert_eq!(git.cli_attempts().len(), 0, "{:?}", git.cli_attempts());
 }
 
 macro_rules! register {
@@ -41,5 +42,5 @@ macro_rules! register {
 register!(
     the_embedded_icons_and_the_app_icon_are_in_the_executable,
     the_version_line_names_the_product_and_this_version,
-    the_apps_own_git_discovery_finds_git,
+    the_apps_own_git_engine_needs_no_git_program,
 );

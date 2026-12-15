@@ -28,8 +28,8 @@ use super::{
     AuthenticationRules, CommitIdentities, DiagnosticsFacts, DiagnosticsReport, GitAuthentication,
     GitHubAccountsDialog, IdentitiesDialog, IdentityEditor, OpenCheckout, PathKeys, RecentRepository,
     RemoteAuthenticationStore, RepositoryDiagnostics, RepositoryPreferences, RepositorySettingsDialog,
-    SavedGitDiscovery, SettingsAuthenticationChoice, SettingsDialog, SettingsHost, SettingsShell, SettingsStore,
-    SpeedUpFeature, UpdateCheck,
+    SettingsAuthenticationChoice, SettingsDialog, SettingsHost, SettingsShell, SettingsStore, SpeedUpFeature,
+    UpdateCheck,
 };
 use crate::commands::{CommandRegistry, repository_commands, settings_commands};
 use crate::dialogs::{Completion, DialogModel, DialogService};
@@ -61,7 +61,8 @@ pub struct SettingsParts {
     pub platform: PlatformServices,
     pub discovery: Arc<ToolDiscovery>,
     pub clock: Arc<dyn Clock>,
-    pub saved_git: Arc<SavedGitDiscovery>,
+    /// The built-in Git engine (`Git::native`): what Settings uses when no checkout is open.
+    pub git: Git,
 }
 
 /// The shell's side of the settings dialogs (`SettingsShell`) over the workspace controller.
@@ -80,10 +81,6 @@ impl SettingsShell for ShellSide {
             main_path: session.main_path.clone(),
             checkout_path: session.checkout_path(),
         })
-    }
-
-    fn use_git(&self, path: Option<String>, cx: &mut App) {
-        self.workspace.update(cx, |workspace, cx| workspace.use_git(path, cx));
     }
 
     /// The title bar re-reads the remotes (the sync verb follows an added or removed remote) and the open checkout
@@ -138,7 +135,7 @@ impl SettingsFeature {
             platform,
             discovery,
             clock,
-            saved_git,
+            git,
         } = parts;
         let speed_up = {
             let (workspace, settings, operations, os) =
@@ -151,8 +148,7 @@ impl SettingsFeature {
             title: title.clone(),
             speed_up: speed_up.clone(),
         });
-        let host =
-            SettingsHost::new(settings, dialogs, operations, updates, platform, discovery, clock, saved_git, side, cx);
+        let host = SettingsHost::new(settings, dialogs, operations, updates, platform, discovery, clock, git, side, cx);
         Rc::new(Self {
             host,
             speed_up,
@@ -240,7 +236,7 @@ impl SettingsFeature {
         })
     }
 
-    /// The text Copy diagnostics copies (`DiagnosticsReport`): versions, edition, OS, runtime, Git and its path,
+    /// The text Copy diagnostics copies (`DiagnosticsReport`): versions, edition, OS, runtime, the Git engine,
     /// scale and theme, and for an open repository only counts and switches. Reads only what is loaded or cheap,
     /// each on a worker with a 3-second limit; what could not be read says "unknown".
     pub fn collect_diagnostics(&self, cx: &mut App) -> Task<String> {
@@ -248,12 +244,6 @@ impl SettingsFeature {
         let session = self.workspace.read(cx).session().cloned();
         let cache = self.title.upgrade().map(|title| title.read(cx).cache().clone());
         let (packaged, running) = (!host.updates.read(cx).is_offered(), host.updates.read(cx).running().cloned());
-        let git = host.git(cx);
-        let git_path = session
-            .as_ref()
-            .and_then(|session| session.git.executable().map(|path| path.to_string_lossy().into_owned()))
-            .or_else(|| host.git_path(cx));
-        let chosen = host.settings.read(cx).current().git_path.as_deref().is_some_and(|path| !path.trim().is_empty());
         let (theme, is_dark) = {
             let theme = host.platform.theme.read(cx);
             (theme.preference(), theme.is_dark())
@@ -267,13 +257,6 @@ impl SettingsFeature {
                     DiagnosticsReport::process(packaged, running.as_ref(), &DiagnosticsReport::read_os_version())
                 })
                 .await;
-            let mut git_path = git_path;
-            let mut git_version = None;
-            if let Some(found) = git.await {
-                git_path.get_or_insert_with(|| found.executable().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default());
-                let job = cx.background_spawn(async move { found.read_version().ok() });
-                git_version = limited(cx, job).await.flatten();
-            }
             let repository = match session {
                 Some(session) => {
                     let (git, location) = (session.git.clone(), session.location.clone());
@@ -292,7 +275,9 @@ impl SettingsFeature {
                         limited(cx, job).await.flatten()
                     };
                     let (mut file_monitor, mut untracked_cache) = (None, None);
-                    if !location.is_bare {
+                    // The Speed up Git state is read with Git's own commands: the built-in engine has no reading of it
+                    // yet, so the report leaves both lines out instead of asking for a Git program (wave 2).
+                    if !location.is_bare && !git.is_native() {
                         let cancel = Cancel::new();
                         let (git, location, read, cancel_read) =
                             (git.clone(), location.clone(), speed_up_read.clone(), cancel.clone());
@@ -333,9 +318,7 @@ impl SettingsFeature {
                 runtime: process.runtime,
                 process_architecture: process.process,
                 os_architecture: process.os_architecture,
-                git_version,
-                git_path,
-                git_chosen_in_settings: chosen,
+                git_engine: sgd_core::engine_description(),
                 ui_scale,
                 theme,
                 is_dark,
@@ -534,7 +517,7 @@ impl SettingsFeature {
         self.workspace.read(cx).has_session() && !self.repository_dialog_open(cx)
     }
 
-    /// After the first checkout is usable, discover tools in the background (once).
+    /// After the first checkout is usable, discover editors in the background (once). (There is no Git to discover.)
     fn prewarm_after_open(self: &Rc<Self>, cx: &mut App) {
         // The first open is the only one that prewarms.
         if self.prewarmed.replace(true) {
@@ -545,7 +528,7 @@ impl SettingsFeature {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let tools = cx.update(|cx| host.tools(cx));
             let catalog = tools.await;
-            if catalog.git.len() > 1 || catalog.editors.len() > 1 {
+            if catalog.editors.len() > 1 {
                 cx.update(|cx| {
                     commands.update(cx, |commands, cx| {
                         commands.set_description(settings_commands::OPEN_SETTINGS, SETTINGS_WITH_TOOLS_DESCRIPTION, cx)
@@ -575,8 +558,8 @@ impl HeaderHooks for SettingsFeature {
         SettingsFeature::forget_repository(self, common_directory, cx);
     }
 
-    fn authentication_choice(&self, cx: &App) -> Option<Box<dyn AuthenticationChoice>> {
-        Some(Box::new(SettingsAuthenticationChoice::new(self.host.discovery.clone(), self.host.git_path(cx))))
+    fn authentication_choice(&self, _cx: &App) -> Option<Box<dyn AuthenticationChoice>> {
+        Some(Box::new(SettingsAuthenticationChoice::new(self.host.discovery.clone())))
     }
 
     fn configure_remote(&self, cx: &mut App) -> bool {

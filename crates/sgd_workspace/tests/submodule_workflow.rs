@@ -29,7 +29,7 @@ use sgd_workspace::workflow::{
     WorkspaceController,
 };
 
-use common::{Sandbox, TestDiscovery, drain, pump, run};
+use common::{Sandbox, drain, pump, run};
 
 // ---------------------------------------------------------------------------------------------- the harness
 
@@ -67,7 +67,7 @@ impl Header {
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {
-                    discovery: Arc::new(TestDiscovery),
+                    git: common::git(),
                     watcher: None,
                     settings,
                     comparisons: None,

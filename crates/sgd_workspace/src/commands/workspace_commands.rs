@@ -14,8 +14,6 @@ pub const OPEN_TERMINAL: &str = "workspace.openTerminal";
 pub const CANCEL_OPERATION: &str = "workspace.cancelOperation";
 pub const SHOW_ERROR_DETAILS: &str = "workspace.showErrorDetails";
 pub const DISMISS_ERROR: &str = "workspace.dismissError";
-pub const GET_GIT: &str = "workspace.getGit";
-pub const CHECK_GIT: &str = "workspace.checkGit";
 pub const OPEN_PROJECT_PAGE: &str = "workspace.openProjectPage";
 
 pub fn register(registry: &mut CommandRegistry) -> Result<()> {
@@ -61,12 +59,6 @@ pub fn register(registry: &mut CommandRegistry) -> Result<()> {
             .access_scope("status"),
     )?;
     registry.register(CommandSpec::new(DISMISS_ERROR, "Dismiss").description("Dismiss the error").icon("IconClose"))?;
-    registry.register(
-        CommandSpec::new(GET_GIT, "Get Git…").description("Open the Git download page at git-scm.com in the browser"),
-    )?;
-    registry.register(
-        CommandSpec::new(CHECK_GIT, "Check again").description("Look for Git again, for example after installing it"),
-    )?;
     registry.register(
         CommandSpec::new(OPEN_PROJECT_PAGE, "Simple Git Desktop on GitHub")
             .description("Open the Simple Git Desktop page on GitHub in the browser"),

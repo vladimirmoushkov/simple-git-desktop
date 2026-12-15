@@ -19,7 +19,6 @@ use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task};
 use sgd_core::{Cancel, Git, GitSpeedUpResult, RepositoryLocation};
 
 use super::{PathKeys, RecentRepository, SettingsStore};
-use crate::header::GIT_NOT_FOUND;
 use crate::operations::{NoticeAction, OperationError, OperationId, OperationOptions, OperationTracker};
 use crate::platform::OsFamily;
 use crate::workflow::{WorkspaceController, WorkspaceSession};
@@ -313,14 +312,9 @@ impl SpeedUpFeature {
         });
         let Ok(handle) = started else { return };
         let id = handle.id();
-        let shared = self.workspace.update(cx, |workspace, cx| workspace.git(cx));
+        let shared = self.workspace.read(cx).git();
         let (workspace, operations, calls) = (self.workspace.clone(), self.operations.clone(), self.git.clone());
         cx.spawn(async move |_, cx| {
-            let Some(shared) = shared.await else {
-                operations
-                    .update(cx, |tracker, cx| tracker.fail(id, OperationError::from_text(GIT_NOT_FOUND, None), cx));
-                return;
-            };
             let (mut done, mut missing, mut bare) = (0usize, 0usize, 0usize);
             let mut failures: Vec<(String, String)> = Vec::new();
             for (index, entry) in entries.iter().enumerate() {

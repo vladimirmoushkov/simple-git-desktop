@@ -21,13 +21,13 @@
 //! ```
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext as _, Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, Window, point};
 use sgd_workspace::commands::CommandRegistry;
 use sgd_workspace::platform::fake_probe::FakeProbe;
-use sgd_workspace::platform::{GitDiscovery, OsFamily, OsInfo, ThemePreference, ToolDiscovery};
+use sgd_workspace::platform::{OsFamily, OsInfo, ThemePreference, ToolDiscovery};
 use sgd_workspace::settings::{ReleaseVersion, SettingsLocation, SettingsStore};
 use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel};
 use sgd_workspace::threading::ManualClock;
@@ -41,26 +41,6 @@ use crate::workspace::Workspace;
 pub mod common;
 
 pub use common::Sandbox;
-
-/// Git discovery that finds nothing until `set` gives it a path (the Welcome view's "no Git" state, and Check again).
-#[derive(Default)]
-pub struct SwitchableGit(Mutex<Option<String>>);
-
-impl SwitchableGit {
-    pub fn set(&self, path: Option<String>) {
-        *self.0.lock().unwrap() = path;
-    }
-}
-
-impl GitDiscovery for SwitchableGit {
-    fn find_git(&self) -> Option<String> {
-        self.0.lock().unwrap().clone()
-    }
-
-    fn candidates(&self) -> Vec<String> {
-        self.0.lock().unwrap().iter().cloned().collect()
-    }
-}
 
 /// The window over a disposable checkout.
 pub struct ViewHarness {
@@ -76,7 +56,7 @@ impl ViewHarness {
     /// Opens `checkout` in a new window (1270 × 810, light) and waits until it is open, its reads have settled and
     /// the window has drawn them.
     pub fn open(cx: &mut TestAppContext, checkout: &Path) -> ViewHarness {
-        let mut harness = Self::build(cx, Some(checkout), Arc::new(common::TestDiscovery));
+        let mut harness = Self::build(cx, Some(checkout), common::git());
         let opened = harness.wait_until(|workspace, cx| {
             let controller = workspace.shell().read(cx).workspace().read(cx);
             controller.has_session() && !controller.is_opening()
@@ -86,15 +66,14 @@ impl ViewHarness {
         harness
     }
 
-    /// The window with nothing to open: the welcome view. `git` is what the app's Git discovery finds
-    /// (`SwitchableGit` for a machine without Git).
-    pub fn open_welcome(cx: &mut TestAppContext, git: Arc<dyn GitDiscovery>) -> ViewHarness {
-        let mut harness = Self::build(cx, None, git);
+    /// The window with nothing to open: the welcome view, over the app's own built-in Git engine.
+    pub fn open_welcome(cx: &mut TestAppContext) -> ViewHarness {
+        let mut harness = Self::build(cx, None, sgd_core::Git::native(Vec::new()));
         harness.settle();
         harness
     }
 
-    fn build(cx: &mut TestAppContext, checkout: Option<&Path>, git: Arc<dyn GitDiscovery>) -> ViewHarness {
+    fn build(cx: &mut TestAppContext, checkout: Option<&Path>, git: sgd_core::Git) -> ViewHarness {
         let settings_folder = Sandbox::new("view-settings");
         let settings_path = settings_folder.path(&["settings.json"]);
         std::fs::write(&settings_path, r#"{"CheckForUpdates":false}"#).expect("write the test settings");
@@ -110,19 +89,12 @@ impl ViewHarness {
         });
         let clock = ManualClock::new();
         let shell = cx.update(|cx| {
-            let services = crate::platform::create_platform_services(ThemePreference::System, Some(git), cx);
+            let services = crate::platform::create_platform_services(ThemePreference::System, cx);
             cx.set_global(crate::dialogs::DialogPlatform { files: services.files.clone() });
             let clock = clock.clone();
             cx.new(|cx| {
                 let mut shell = ShellViewModel::new(
-                    ShellOptions {
-                        discovery: services.git.clone(),
-                        watcher: None,
-                        settings,
-                        comparisons: None,
-                        os: OsInfo::current(),
-                        clock,
-                    },
+                    ShellOptions { git, watcher: None, settings, comparisons: None, os: OsInfo::current(), clock },
                     cx,
                 );
                 shell.attach_settings(

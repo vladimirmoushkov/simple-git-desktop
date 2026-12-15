@@ -34,9 +34,7 @@ fn facts(repository: Option<RepositoryDiagnostics>, open: bool) -> DiagnosticsFa
         runtime: "Rust 1.100".into(),
         process_architecture: "x64".into(),
         os_architecture: "x64".into(),
-        git_version: Some("git version 2.47.1.windows.1".into()),
-        git_path: Some(under(HOME, &["scoop", "apps", "git", "current", "cmd", "git.exe"])),
-        git_chosen_in_settings: true,
+        git_engine: "built-in (libgit2 1.9.7)".into(),
         ui_scale: 1.5,
         theme: ThemePreference::System,
         is_dark: true,
@@ -56,15 +54,13 @@ fn facts(repository: Option<RepositoryDiagnostics>, open: bool) -> DiagnosticsFa
 #[test]
 fn the_text_has_one_fact_per_line_and_the_home_folder_as_a_tilde() {
     let text = DiagnosticsReport::format(&facts(None, true), Some(HOME), Some("mira"));
-    let s = MAIN_SEPARATOR;
     let expected = [
         "Simple Git Desktop 0.34.0".to_string(),
         "Edition: Windows MSI or zip".into(),
         "OS: Windows 11 (10.0.26100)".into(),
         "Runtime: Rust 1.100".into(),
         "Architecture: x64".into(),
-        "Git: git version 2.47.1.windows.1".into(),
-        format!("Git path: ~{s}scoop{s}apps{s}git{s}current{s}cmd{s}git.exe (chosen in Settings)"),
+        "Git engine: built-in (libgit2 1.9.7)".into(),
         "UI scale: 150 %".into(),
         "Theme: dark (follows the system)".into(),
         "Repository: open".into(),
@@ -91,27 +87,22 @@ fn unknown_facts_say_so_and_a_bare_repository_has_no_speed_up_lines() {
         operation: Some("merge".into()),
     };
     let mut open = facts(Some(bare), true);
-    open.git_version = None;
     open.process_architecture = "arm64".into();
     open.theme = ThemePreference::Light;
     open.is_dark = false;
-    open.git_chosen_in_settings = false;
     let text = DiagnosticsReport::format(&open, Some(HOME), Some("mira"));
     assert!(text.contains("\nArchitecture: arm64 (OS x64)\n"));
-    assert!(text.contains("\nGit: unknown\n"));
-    assert!(text.contains("(found automatically)\n"));
+    assert!(text.contains("\nGit engine: built-in (libgit2 1.9.7)\n"));
+    assert!(!text.contains("Git path"));
     assert!(text.contains("\nTheme: light (Light chosen)\n"));
     assert!(text.contains(
         "\nRepository: open (bare)\n  Worktrees: unknown\n  Submodules (initialized): unknown\n  Remotes: 2\n  In progress: merge\n"
     ));
     assert!(!text.contains("core."));
 
-    let mut closed = facts(None, false);
-    closed.git_version = None;
-    closed.git_path = None;
+    let closed = facts(None, false);
     let none = DiagnosticsReport::format(&closed, Some(HOME), Some("mira"));
-    assert!(none.contains("\nGit: not found\n"));
-    assert!(!none.contains("Git path"));
+    assert!(!none.contains("not found"));
     assert!(none.ends_with("\nRepository: none open\n"));
 }
 

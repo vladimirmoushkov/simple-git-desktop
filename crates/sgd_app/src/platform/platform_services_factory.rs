@@ -8,21 +8,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::App;
-use sgd_workspace::platform::{FileWatcher, GitDiscovery, PlatformServices, ThemePreference};
+use sgd_workspace::platform::{FileWatcher, PlatformServices, ThemePreference};
 
 use super::clipboard::GpuiClipboard;
 use super::file_picker::GpuiFilePicker;
 use super::file_watcher::PlatformFileWatcher;
 use super::shell::PlannedShellLauncher;
-use super::system_git_discovery::SystemGitDiscovery;
 use super::theme_service::new_theme_service;
 
-/// `theme` is the saved theme choice; `git` is the Git discovery (the system's when `None`: the headless checks pass
-/// their own). The clipboard and the pickers need no window with GPUI.
-pub fn create(theme: ThemePreference, git: Option<Arc<dyn GitDiscovery>>, cx: &mut App) -> PlatformServices {
+/// `theme` is the saved theme choice. The clipboard and the pickers need no window with GPUI. There is no Git
+/// discovery: the app uses its built-in Git engine.
+pub fn create(theme: ThemePreference, cx: &mut App) -> PlatformServices {
     let launcher = Arc::new(PlannedShellLauncher::current());
     PlatformServices {
-        git: git.unwrap_or_else(|| Arc::new(SystemGitDiscovery::current())),
         shell: launcher.clone(),
         editor: launcher,
         clipboard: Rc::new(GpuiClipboard),
@@ -38,21 +36,9 @@ mod tests {
 
     use super::*;
 
-    struct NoGit;
-
-    impl GitDiscovery for NoGit {
-        fn find_git(&self) -> Option<String> {
-            None
-        }
-        fn candidates(&self) -> Vec<String> {
-            Vec::new()
-        }
-    }
-
     #[gpui::test]
-    fn the_services_carry_the_given_git_and_the_saved_theme(cx: &mut TestAppContext) {
-        let services = cx.update(|cx| create(ThemePreference::Dark, Some(Arc::new(NoGit)), cx));
-        assert_eq!(services.git.find_git(), None);
+    fn the_services_carry_the_saved_theme(cx: &mut TestAppContext) {
+        let services = cx.update(|cx| create(ThemePreference::Dark, cx));
         assert!(services.theme.read_with(cx, |theme, _| theme.is_dark()));
         assert_eq!(services.theme.read_with(cx, |theme, _| theme.preference()), ThemePreference::Dark);
         assert!(services.shell.can_run_in_terminal());

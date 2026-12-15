@@ -5,7 +5,6 @@
 //! Everything here is simulated or local: no sign-in, key, agent or network host is touched. Tests that need Git skip
 //! themselves when it is not installed.
 
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Entity, TestAppContext};
@@ -26,7 +25,7 @@ const WIN_KEY: &str = r"C:\Users\alex\.ssh\id_ed25519";
 fn fields_with(probe: FakeProbe, host: &TestHost, cx: &mut TestAppContext) -> Entity<AuthenticationFields> {
     let discovery = Arc::new(ToolDiscovery::new(Arc::new(probe)));
     let picker = host.picker.clone();
-    cx.new(|_| AuthenticationFields::new(discovery, Rc::new(|_| None), Some(picker)))
+    cx.new(|_| AuthenticationFields::new(discovery, Some(picker)))
 }
 
 fn windows_probe() -> FakeProbe {

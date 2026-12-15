@@ -1,6 +1,6 @@
 //! Port of `Workflow/HistoryActions.cs`.
 //!
-//! The History and comparison commands: copy IDs and messages (history order), show a commit in a terminal, paging,
+//! The History and comparison commands: copy IDs, messages and details (history order), paging,
 //! search, undo and squash, and the comparison's file actions (reveal, terminal, editor, export). One entity, attached by
 //! the shell.
 //!
@@ -127,7 +127,7 @@ const SELECTION_COMMANDS: [&str; 9] = [
     ids::COPY_COMMIT_ID,
     ids::COPY_SHOWN_COMMIT_ID,
     ids::COPY_COMMIT_MESSAGE,
-    ids::SHOW_IN_TERMINAL,
+    ids::COPY_COMMIT_DETAILS,
     ids::UNDO_COMMIT,
     ids::SQUASH_COMMITS,
     ids::NEWER_COMMITS,
@@ -238,7 +238,7 @@ impl HistoryActions {
             // Another branch's history: undo and squash edit the checked-out branch, so they leave the menu.
             commands.set_visible(ids::UNDO_COMMIT, count <= 1 && !other, cx);
             commands.set_visible(ids::SQUASH_COMMITS, count > 1 && !other, cx);
-            commands.set_visible(ids::SHOW_IN_TERMINAL, count <= 1, cx);
+            commands.set_visible(ids::COPY_COMMIT_DETAILS, count <= 1, cx);
             commands.set_description(
                 ids::UNDO_COMMIT,
                 if undo.allowed { &undo.reason } else { HistoryRules::UNDO_DESCRIPTION },
@@ -370,29 +370,28 @@ impl HistoryActions {
         })
     }
 
-    /// Why "Show commit in terminal" is off, or `None` (C#: `TerminalBlocked`).
-    fn terminal_blocked(history: &HistoryWorkflow, shared: &Shared) -> Option<String> {
+    /// Why "Copy commit details" is off, or `None`. (It replaces "Show commit in terminal": the app runs no Git
+    /// program, so it has nothing to run in a terminal; the details are what the History list already holds.)
+    fn details_blocked(history: &HistoryWorkflow) -> Option<String> {
         let [item] = history.selected_commits() else { return Some("Select one commit".into()) };
         if !HistoryRules::is_full_object_id(&item.commit.id) {
             return Some("This commit has no full object ID".into());
         }
-        let can_run = shared.platform.borrow().shell.as_ref().is_some_and(|shell| shell.can_run_in_terminal());
-        if !can_run {
-            return Some("Running a command in a terminal is not supported on this system".into());
-        }
         None
     }
 
-    fn show_in_terminal(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.workspace.read(cx).session().cloned() else { return };
+    /// The ID, author, date and subject of the selected commit, as `git log` shows them.
+    fn copy_commit_details(&mut self, cx: &mut Context<Self>) {
         let Some(item) = self.history.read(cx).selected_commits().first().cloned() else { return };
-        let Some(shell) = self.shared.platform.borrow().shell.clone() else { return };
-        let (directory, git) = (session.checkout_path(), session.git.executable().map(|path| path.display().to_string()).unwrap_or_default());
-        let arguments: Vec<String> =
-            ["--no-pager", "show", "--no-ext-diff", "--stat", "--format=fuller", &item.commit.id, "--"]
-                .map(String::from)
-                .into();
-        self.launch("Show commit in terminal", move || shell.run_in_terminal(&directory, &git, &arguments), cx);
+        let commit = &item.commit;
+        let mut text = format!("commit {}\n", commit.id);
+        for parent in &commit.parents {
+            text.push_str(&format!("parent {parent}\n"));
+        }
+        text.push_str(&format!("Author: {}\nDate:   {}\n\n    {}\n", commit.author, commit.date, item.subject));
+        if self.set_clipboard(&text, "Copy commit details", cx) {
+            self.show_notice(format!("Copied the details of {}", commit.short_id()), cx);
+        }
     }
 
     // ------------------------------------------------------------------ undo
@@ -791,12 +790,11 @@ impl HistoryActions {
         }
         {
             let (when, reason) = (history.clone(), history.clone());
-            let (when_shared, reason_shared) = (shared.clone(), shared.clone());
             handlers.push((
-                ids::SHOW_IN_TERMINAL,
-                run(&actions, Self::show_in_terminal)
-                    .when(move |cx| Self::terminal_blocked(when.read(cx), &when_shared).is_none())
-                    .disabled_reason(move |cx| Self::terminal_blocked(reason.read(cx), &reason_shared)),
+                ids::COPY_COMMIT_DETAILS,
+                run(&actions, Self::copy_commit_details)
+                    .when(move |cx| Self::details_blocked(when.read(cx)).is_none())
+                    .disabled_reason(move |cx| Self::details_blocked(reason.read(cx))),
             ));
         }
         {

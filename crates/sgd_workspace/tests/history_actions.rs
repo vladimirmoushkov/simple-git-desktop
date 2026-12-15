@@ -490,60 +490,52 @@ fn no_selection_disables_the_selection_commands_with_a_reason(cx: &mut TestAppCo
         assert!(!can_execute(&h, cx, id), "{id}");
         assert!(blocked(&h, cx, id).is_some(), "{id} says nothing about why it is off");
     }
-    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    assert!(!can_execute(&h, cx, history_commands::COPY_COMMIT_DETAILS));
     assert!(!can_execute(&h, cx, history_commands::SQUASH_COMMITS));
 }
 
-// ---------------------------------------------------------------------------------------------- terminal
+// ---------------------------------------------------------------------------------------------- commit details
 
 #[gpui::test]
-fn show_in_terminal_runs_git_show_for_the_commit_and_names_why_it_cannot(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("terminal");
+fn copy_commit_details_copies_the_commit_and_names_why_it_cannot(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("details");
     let (repo, ids) = linear(&sandbox, "repo", 2);
     let h = Harness::open(cx, &repo);
     h.enter_history(cx);
     select(&h, cx, &["commit 2"]);
 
-    // No launcher yet.
-    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
     let fakes = install(&h, cx, false, None);
-    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
-    drop(fakes);
-    let fakes = install(&h, cx, true, None);
-    assert!(can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    assert!(can_execute(&h, cx, history_commands::COPY_COMMIT_DETAILS));
     select(&h, cx, &["commit 2", "commit 1"]);
-    assert!(!can_execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
-    assert_eq!(blocked(&h, cx, history_commands::SHOW_IN_TERMINAL).as_deref(), Some("Select one commit"));
+    assert!(!can_execute(&h, cx, history_commands::COPY_COMMIT_DETAILS));
+    assert_eq!(blocked(&h, cx, history_commands::COPY_COMMIT_DETAILS).as_deref(), Some("Select one commit"));
     select(&h, cx, &["commit 2"]);
 
-    assert!(execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
-    assert!(pump(cx, |_| !fakes.shell.calls.lock().unwrap().is_empty()));
-    let calls = fakes.shell.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0].starts_with("run_in_terminal "), "{}", calls[0]);
-    assert!(
-        calls[0].ends_with(&format!("--no-pager show --no-ext-diff --stat --format=fuller {} --", ids[1])),
-        "{}",
-        calls[0]
-    );
+    assert!(execute(&h, cx, history_commands::COPY_COMMIT_DETAILS));
+    let texts = fakes.clipboard.texts.borrow().clone();
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].starts_with(&format!("commit {}\n", ids[1])), "{}", texts[0]);
+    assert!(texts[0].contains("\nAuthor: "), "{}", texts[0]);
+    assert!(texts[0].contains("\nDate:   "), "{}", texts[0]);
+    assert!(texts[0].trim_end().ends_with("commit 2"), "{}", texts[0]);
+    // Nothing was launched: there is no terminal command any more.
+    assert!(fakes.shell.calls.lock().unwrap().is_empty());
 }
 
 #[gpui::test]
-fn a_launcher_that_fails_reports_under_the_commands_label(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("terminal_fails");
+fn a_clipboard_that_fails_reports_under_the_commands_label(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("details_fails");
     let (repo, _) = linear(&sandbox, "repo", 1);
     let h = Harness::open(cx, &repo);
-    let shell = Arc::new(FakeShell { terminal: true, fail: true, ..FakeShell::default() });
-    let platform =
-        HistoryPlatform { clipboard: Rc::new(FakeClipboard::default()), shell: Some(shell), editor: None, files: None };
-    actions(&h, cx).update(cx, |actions, cx| actions.set_platform(platform, cx));
+    let fakes = install(&h, cx, false, None);
+    *fakes.clipboard.fail.borrow_mut() = true;
     h.enter_history(cx);
     select(&h, cx, &["commit 1"]);
-    assert!(execute(&h, cx, history_commands::SHOW_IN_TERMINAL));
+    assert!(execute(&h, cx, history_commands::COPY_COMMIT_DETAILS));
     assert!(pump(cx, |cx| error_summary(&h, cx).is_some()));
-    assert_eq!(error_summary(&h, cx).as_deref(), Some("The launcher refused."));
+    assert_eq!(error_summary(&h, cx).as_deref(), Some("The clipboard is locked."));
     let operation = h.operations.read_with(cx, |operations, _| operations.error().unwrap().operation.clone());
-    assert_eq!(operation.as_deref(), Some("Show commit in terminal"));
+    assert_eq!(operation.as_deref(), Some("Copy commit details"));
 }
 
 // ---------------------------------------------------------------------------------------------- the comparison's files

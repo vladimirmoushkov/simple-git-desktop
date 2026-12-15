@@ -29,8 +29,8 @@ use sgd_workspace::header::{CloneDialog, RowTarget};
 use sgd_workspace::operations::{OperationError, OperationOptions, OperationTracker};
 use sgd_workspace::platform::fake_probe::FakeProbe;
 use sgd_workspace::platform::{
-    ClipboardService, EditorLauncher, FileFilter, FilePicker, GitDiscovery, OsFamily, OsInfo, PlatformServices,
-    ShellLaunchError, ShellLauncher, ThemePreference, ThemeService, ToolDiscovery,
+    ClipboardService, EditorLauncher, FileFilter, FilePicker, OsFamily, OsInfo, PlatformServices, ShellLaunchError,
+    ShellLauncher, ThemePreference, ThemeService, ToolDiscovery,
 };
 use sgd_workspace::selectors::RepositoryItem;
 use sgd_workspace::settings::{
@@ -42,7 +42,7 @@ use sgd_workspace::shell::{SettingsOptions, ShellOptions, ShellViewModel, TitleB
 use sgd_workspace::threading::ManualClock;
 use sgd_workspace::workflow::WorkspaceController;
 
-use common::{Sandbox, TestDiscovery, drain, git_executable, pump, run};
+use common::{Sandbox, drain, git_executable, pump, run};
 
 // ---------------------------------------------------------------------------------------------- fakes
 
@@ -131,17 +131,6 @@ impl FilePicker for Files {
     }
 }
 
-struct NoGit;
-
-impl GitDiscovery for NoGit {
-    fn find_git(&self) -> Option<String> {
-        None
-    }
-    fn candidates(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
-
 /// Records the speed-up calls instead of running Git. C#: `RecordingSpeedUpGit` (without the gate: a test's
 /// background work cannot wait for the test thread).
 #[derive(Default)]
@@ -210,10 +199,10 @@ impl Rig {
     /// A shell that has not started: `configure` edits the settings first (the offer, the list). Git speed-ups are
     /// recorded.
     fn new(cx: &mut TestAppContext, configure: impl FnOnce(&mut AppSettings)) -> Rig {
-        Self::with_git(cx, Arc::new(TestDiscovery), configure)
+        Self::with_git(cx, common::git(), configure)
     }
 
-    fn with_git(cx: &mut TestAppContext, git: Arc<dyn GitDiscovery>, configure: impl FnOnce(&mut AppSettings)) -> Rig {
+    fn with_git(cx: &mut TestAppContext, git: Git, configure: impl FnOnce(&mut AppSettings)) -> Rig {
         let folder = Sandbox::new("settings-shell");
         let mut settings = SettingsStore::new(SettingsLocation::new(folder.path(&["settings.json"])));
         settings.load();
@@ -227,7 +216,6 @@ impl Rig {
         let files = Rc::new(Files::default());
         let theme = cx.new(|_| ThemeService::new(ThemePreference::System, false));
         let platform = PlatformServices {
-            git: git.clone(),
             shell: launcher.clone(),
             editor: launcher.clone(),
             clipboard: clipboard.clone(),
@@ -238,7 +226,7 @@ impl Rig {
         let shell = cx.new(|cx| {
             ShellViewModel::new(
                 ShellOptions {
-                    discovery: git,
+                    git: git.clone(),
                     watcher: None,
                     settings,
                     comparisons: None,
@@ -761,32 +749,71 @@ fn the_editor_chosen_in_settings_opens_files_else_the_default(cx: &mut TestAppCo
     assert_eq!(rig.launcher.calls(), ["editor (default) a.txt", "editor /opt/ed/edit b.txt"]);
 }
 
+/// A folder whose Git is a tripwire: running it leaves `ran.txt` behind. Returns the saved path (an old `GitPath`) and
+/// the marker.
+fn tripwire(sandbox: &Sandbox) -> (String, PathBuf) {
+    let folder = sandbox.path(&["old-git", "cmd"]);
+    std::fs::create_dir_all(&folder).unwrap();
+    let marker = sandbox.path(&["old-git", "ran.txt"]);
+    let (name, text) = if cfg!(windows) {
+        ("git.cmd", format!("@echo ran> \"{}\"\r\n@echo git version 9.9.9\r\n", marker.display()))
+    } else {
+        ("git", format!("#!/bin/sh\necho ran > '{}'\necho git version 9.9.9\n", marker.display()))
+    };
+    let script = folder.join(name);
+    std::fs::write(&script, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (script.display().to_string(), marker)
+}
+
 #[gpui::test]
-fn choosing_another_git_reopens_the_open_checkout_with_it(cx: &mut TestAppContext) {
-    let sandbox = Sandbox::new("use-git");
-    let repo = repository(&sandbox, "reopened");
-    let rig = Rig::new(cx, |_| {});
+fn a_git_path_saved_by_an_earlier_version_is_never_run_and_is_written_back_unchanged(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("old-git-path");
+    let (saved, marker) = tripwire(&sandbox);
+    let repo = repository(&sandbox, "orchard");
+    let git = Git::native(Vec::new());
+    let rig = Rig::with_git(cx, git.clone(), |settings| settings.git_path = Some(saved.clone()));
     rig.start(cx, None);
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "starting with an old saved Git path asks for nothing");
     rig.open(cx, &repo);
-    let generation = rig.controller.read_with(cx, |c, _| c.generation());
-    // The same executable by another spelling is still "another choice": the checkout is read again.
-    let chosen = git_executable().display().to_string();
-    cx.update(|cx| rig.feature.host().use_git(Some(chosen.clone()), cx));
-    assert!(pump(cx, |cx| rig.controller.read_with(cx, |c, _| c.generation() > generation && !c.is_opening())));
-    let used = rig.controller.read_with(cx, |c, _| c.session().unwrap().git.executable().expect("a command Git").display().to_string());
-    assert_eq!(used, chosen);
-    assert_eq!(rig.feature.host().saved_git.current().as_deref(), Some(chosen.as_str()));
+    drain(cx, 100);
+    let attempts_after_open = git.cli_attempts();
+    // Settings opens, Copy diagnostics copies, and the old path is still there, unrun and unchanged.
+    assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
+    let settings = rig.dialog::<SettingsDialog>(cx);
+    assert!(rig.execute(cx, settings_commands::COPY_DIAGNOSTICS));
+    assert!(pump(cx, |_| rig.clipboard.copied.borrow().is_some()));
+    rig.accept(cx, &settings);
+    // An edit that is saved leaves the old GitPath in the file exactly as it was (it is not dropped).
+    assert_eq!(rig.current_settings(cx).git_path.as_deref(), Some(saved.as_str()));
+    assert!(!marker.exists(), "the saved Git was started");
+    // With a checkout open, Copy diagnostics reads the inventory (worktrees, remotes, branches: command-only reads that
+    // are refused until wave 2) and nothing else: no version, no discovery, no `rev-parse`.
+    let later = git.cli_attempts();
+    let added: Vec<&String> = later[attempts_after_open.len()..].iter().collect();
+    assert!(
+        added.iter().all(|name| ["worktree", "remote", "for-each-ref"].contains(&name.as_str())),
+        "Settings and Copy diagnostics asked for {added:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------- Copy diagnostics
 
 #[gpui::test]
 fn copy_diagnostics_without_a_repository_says_none_is_open_and_says_so_in_the_status_row(cx: &mut TestAppContext) {
-    let rig = Rig::with_git(cx, Arc::new(NoGit), |_| {});
+    let git = Git::native(Vec::new());
+    let rig = Rig::with_git(cx, git.clone(), |_| {});
     rig.start(cx, None);
     let text = pump_task(cx, |cx| rig.feature.collect_diagnostics(cx));
     assert!(text.starts_with("Simple Git Desktop "), "{text}");
-    assert!(text.contains("\nGit: not found\n"), "{text}");
+    assert!(text.contains(&format!("\nGit engine: {}\n", sgd_core::engine_description())), "{text}");
+    assert!(text.contains("\nGit engine: built-in (libgit2 "), "{text}");
+    assert!(!text.contains("Git path"), "{text}");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
     assert!(text.ends_with("\nRepository: none open\n"), "{text}");
 
     assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
@@ -795,6 +822,7 @@ fn copy_diagnostics_without_a_repository_says_none_is_open_and_says_so_in_the_st
     assert!(rig.execute(cx, settings_commands::COPY_DIAGNOSTICS));
     assert!(pump(cx, |_| rig.clipboard.copied.borrow().is_some()));
     rig.wait_notice(cx, "Diagnostics copied. Paste them into your bug report.");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "Settings and Copy diagnostics ask for no Git program");
     assert!(!rig.operations.read_with(cx, |o, _| o.has_error()));
     assert_eq!(
         settings.read_with(cx, |dialog, _| dialog.diagnostics_hint().to_string()),
@@ -822,7 +850,7 @@ fn copy_diagnostics_reports_counts_and_never_names_the_user_or_the_repository(cx
     let text = rig.clipboard.copied.borrow().clone().unwrap();
 
     assert!(text.starts_with("Simple Git Desktop "), "{text}");
-    assert!(text.contains("\nGit: git version "), "{text}");
+    assert!(text.contains("\nGit engine: built-in (libgit2 "), "{text}");
     assert!(
         text.contains("\nRepository: open\n  Worktrees: 2\n  Submodules (initialized): 0\n  Remotes: 1\n"),
         "{text}"
@@ -1132,9 +1160,9 @@ fn the_shell_never_checks_by_itself(cx: &mut TestAppContext) {
 // ---------------------------------------------------------------------------------------------- the status row's commands
 
 // C#: the `Platform.Shell` handlers of `ShellViewModel.AttachHandlers` (the status row's folder and terminal, the
-// Welcome view's Get Git, the app icon) and the Details command.
+// app icon) and the Details command.
 #[gpui::test]
-fn the_folder_terminal_project_page_and_get_git_commands_launch_through_the_platform(cx: &mut TestAppContext) {
+fn the_folder_terminal_and_project_page_commands_launch_through_the_platform(cx: &mut TestAppContext) {
     let sandbox = Sandbox::new("status-commands");
     let checkout = repository(&sandbox, "orchard");
     let rig = Rig::new(cx, |_| {});
@@ -1142,38 +1170,30 @@ fn the_folder_terminal_project_page_and_get_git_commands_launch_through_the_plat
     rig.start(cx, None);
     assert!(!rig.can_execute(cx, workspace_commands::OPEN_FOLDER));
     assert!(!rig.can_execute(cx, workspace_commands::OPEN_TERMINAL));
-    assert!(rig.execute(cx, workspace_commands::GET_GIT));
     assert!(rig.execute(cx, workspace_commands::OPEN_PROJECT_PAGE));
-    assert!(pump(cx, |_| rig.launcher.calls().len() == 2), "{:?}", rig.launcher.calls());
-    let download = match OsInfo::current() {
-        OsFamily::Windows => "https://git-scm.com/downloads/win",
-        OsFamily::MacOs => "https://git-scm.com/downloads/mac",
-        OsFamily::Linux => "https://git-scm.com/downloads/linux",
-    };
-    assert_eq!(
-        rig.launcher.calls(),
-        [format!("uri {download}"), "uri https://github.com/vladimirmoushkov/simple-git-desktop".to_string()]
-    );
+    assert!(pump(cx, |_| rig.launcher.calls().len() == 1), "{:?}", rig.launcher.calls());
+    assert_eq!(rig.launcher.calls(), ["uri https://github.com/vladimirmoushkov/simple-git-desktop".to_string()]);
 
     rig.open(cx, &checkout);
     let path = rig.controller.read_with(cx, |c, _| c.session().unwrap().checkout_path());
     assert!(rig.execute(cx, workspace_commands::OPEN_FOLDER));
     assert!(rig.execute(cx, workspace_commands::OPEN_TERMINAL));
-    assert!(pump(cx, |_| rig.launcher.calls().len() == 4), "{:?}", rig.launcher.calls());
-    assert_eq!(rig.launcher.calls()[2..], [format!("folder {path}"), format!("terminal {path}")]);
+    assert!(pump(cx, |_| rig.launcher.calls().len() == 3), "{:?}", rig.launcher.calls());
+    assert_eq!(rig.launcher.calls()[1..], [format!("folder {path}"), format!("terminal {path}")]);
     assert!(!rig.operations.read_with(cx, |o, _| o.has_error()));
 }
 
 #[gpui::test]
-fn the_welcome_notice_names_the_git_to_install(cx: &mut TestAppContext) {
-    let rig = Rig::with_git(cx, Arc::new(NoGit), |_| {});
+fn there_is_no_get_git_or_check_again_command_and_nothing_looks_for_git(cx: &mut TestAppContext) {
+    let git = Git::native(Vec::new());
+    let rig = Rig::with_git(cx, git.clone(), |_| {});
     rig.start(cx, None);
-    let notice = rig.shell.read_with(cx, |shell, _| shell.git_missing_notice());
-    assert!(notice.contains("Check again"), "{notice}");
-    assert!(notice.contains(sgd_workspace::platform::GitRequirement::git_name(OsInfo::current())), "{notice}");
-    assert!(pump(cx, |cx| rig.controller.read_with(cx, |c, _| c.git_missing())));
-    // Check again looks once more (the registered handler).
-    assert!(rig.can_execute(cx, workspace_commands::CHECK_GIT));
+    rig.commands.read_with(cx, |registry, _| {
+        assert!(registry.get("workspace.getGit").is_none());
+        assert!(registry.get("workspace.checkGit").is_none());
+    });
+    assert!(rig.controller.read_with(cx, |c, _| !c.has_session() && !c.is_opening()));
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
 }
 
 #[gpui::test]
@@ -1199,14 +1219,14 @@ fn a_command_that_fails_is_reported_in_the_status_row_under_its_label(cx: &mut T
     rig.start(cx, None);
     rig.commands.update(cx, |commands, cx| {
         commands.set_handler(
-            workspace_commands::GET_GIT,
+            workspace_commands::OPEN_PROJECT_PAGE,
             CommandHandler::fallible(|_, _| anyhow::bail!("The browser could not be started.")),
             cx,
         );
     });
-    assert!(!rig.execute(cx, workspace_commands::GET_GIT));
+    assert!(!rig.execute(cx, workspace_commands::OPEN_PROJECT_PAGE));
     cx.run_until_parked();
     let error = rig.operations.read_with(cx, |o, _| o.error().cloned()).expect("the failure is shown");
     assert_eq!(error.summary, "The browser could not be started.");
-    assert_eq!(error.operation.as_deref(), Some("Get Git…"));
+    assert_eq!(error.operation.as_deref(), Some("Simple Git Desktop on GitHub"));
 }

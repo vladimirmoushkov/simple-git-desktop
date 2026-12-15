@@ -8,7 +8,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use sgd_workspace::commands::{CommandRegistry, settings_commands};
 use sgd_workspace::dialogs::{AnyDialog, DialogModel as _, DialogService};
 use sgd_workspace::platform::fake_probe::FakeProbe;
-use sgd_workspace::platform::{GitDiscovery, OsFamily, OsInfo, ThemePreference, ToolDiscovery};
+use sgd_workspace::platform::{OsFamily, OsInfo, ThemePreference, ToolDiscovery};
 use sgd_workspace::settings::{
     IdentitiesDialog, IdentityFormDialog, ReleaseVersion, SettingsDialog, SettingsLocation, SettingsStore,
 };
@@ -17,17 +17,6 @@ use sgd_workspace::threading::ManualClock;
 
 use super::host::DialogHost;
 use crate::palette::Palette;
-
-struct NoGit;
-
-impl GitDiscovery for NoGit {
-    fn find_git(&self) -> Option<String> {
-        None
-    }
-    fn candidates(&self) -> Vec<String> {
-        Vec::new()
-    }
-}
 
 struct Fixture {
     shell: Entity<ShellViewModel>,
@@ -68,11 +57,11 @@ fn fixture(cx: &mut TestAppContext, profiles: usize) -> Fixture {
         crate::dialogs::bind_keys(cx);
     });
     let shell = cx.update(|cx| {
-        let services = crate::platform::create_platform_services(ThemePreference::System, Some(Arc::new(NoGit)), cx);
+        let services = crate::platform::create_platform_services(ThemePreference::System, cx);
         cx.new(|cx| {
             let mut shell = ShellViewModel::new(
                 ShellOptions {
-                    discovery: services.git.clone(),
+                    git: sgd_core::Git::native(Vec::new()),
                     watcher: None,
                     settings,
                     comparisons: None,
@@ -116,7 +105,7 @@ fn is_closed<D: sgd_workspace::dialogs::DialogModel>(f: &mut Fixture, dialog: &E
 }
 
 #[sgd_selfcheck_macros::view_test]
-fn settings_is_in_the_window_in_the_frame_of_its_command_and_typing_edits_the_git_path(cx: &mut TestAppContext) {
+fn settings_is_in_the_window_in_the_frame_of_its_command_and_typing_edits_the_editor_path(cx: &mut TestAppContext) {
     let mut f = fixture(cx, 0);
     assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
     // No frame and no executor turn in between: the host has the dialog and its body.
@@ -126,9 +115,10 @@ fn settings_is_in_the_window_in_the_frame_of_its_command_and_typing_edits_the_gi
     });
     f.cx.run_until_parked();
     let dialog = current::<SettingsDialog>(&mut f).expect("the settings dialog is shown");
-    // Focus starts in the Git executable box.
-    f.cx.simulate_input(r"C:\Tools\git.exe");
-    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.git_path().to_string()), r"C:\Tools\git.exe");
+    // Focus starts in the editor box (there is no Git executable to choose: the Git engine is a text row).
+    f.cx.simulate_input(r"C:\Tools\edit.exe");
+    assert_eq!(dialog.read_with(f.cx, |dialog, _| dialog.editor_path().to_string()), r"C:\Tools\edit.exe");
+    assert!(dialog.read_with(f.cx, |dialog, _| dialog.git_engine_text()).starts_with("Built-in"));
     // Esc cancels; the typed path is not kept.
     f.cx.simulate_keystrokes("escape");
     f.cx.run_until_parked();
@@ -145,8 +135,8 @@ fn the_about_group_carries_the_licence_and_the_theme_follows_the_keyboard(cx: &m
     assert!(notices.starts_with("Copyright \u{a9} 2026 "));
     assert!(notices.contains("GNU General Public License, version 3 or later"));
     assert!(notices.contains("no warranty"));
-    // From the Git box: Browse, Editor box, Browse, identity, Edit identities, then the three theme segments.
-    for _ in 0..6 {
+    // From the editor box: Browse, identity, Edit identities, then the three theme segments.
+    for _ in 0..4 {
         f.cx.simulate_keystrokes("tab");
     }
     f.cx.simulate_keystrokes("space");
@@ -219,11 +209,11 @@ fn a_screen_reader_hears_the_settings_names_of_the_csharp_app(cx: &mut TestAppCo
     f.cx.run_until_parked();
     let tree = A11yTree::of(f.cx);
     tree.expect(Role::Dialog, "Settings");
-    // The Git box is an editable combo box; its text field has the focus and the same name.
-    tree.expect(Role::ComboBox, "Git executable");
+    // The Git engine is a read-only row (no Git program to choose); the editor box has the focus.
+    tree.expect(Role::Label, "Git engine");
     let focused = tree.focused().unwrap();
-    assert!(focused.is(Role::TextInput) && focused.name() == "Git executable", "{}", tree.outline());
-    tree.expect(Role::Button, "Choose the Git executable");
+    assert!(focused.is(Role::TextInput) && focused.name() == "Editor", "{}", tree.outline());
+    assert!(tree.nodes().iter().all(|node| node.name() != "Git executable"), "{}", tree.outline());
     tree.expect(Role::ComboBox, "Default commit identity");
     tree.expect(Role::RadioGroup, "Theme");
     let system = tree.expect(Role::RadioButton, "System theme");
@@ -266,7 +256,7 @@ fn field_access_keys_focus_the_labelled_control_in_the_open_dialog(cx: &mut Test
     use crate::views::test_support::ViewHarness;
     use gpui::Role;
 
-    let mut view = ViewHarness::open_welcome(cx, Arc::new(NoGit));
+    let mut view = ViewHarness::open_welcome(cx);
     assert!(view.command(settings_commands::OPEN_SETTINGS));
     view.settle();
     let tree = A11yTree::of(&mut view.cx);
@@ -276,12 +266,7 @@ fn field_access_keys_focus_the_labelled_control_in_the_open_dialog(cx: &mut Test
         return;
     }
     assert_eq!(editor.shortcut.as_deref(), Some("Alt+E"));
-    for (key, name) in [
-        ("alt-e", "Editor"),
-        ("alt-i", "Default commit identity"),
-        ("alt-h", "System theme"),
-        ("alt-g", "Git executable"),
-    ] {
+    for (key, name) in [("alt-e", "Editor"), ("alt-i", "Default commit identity"), ("alt-h", "System theme")] {
         view.press(key);
         let tree = A11yTree::of(&mut view.cx);
         assert_eq!(tree.focused().map(|n| n.name()), Some(name), "{key} in {}", tree.outline());
@@ -295,7 +280,7 @@ fn add_submodule_shows_its_fields_and_labels_focus_them(cx: &mut TestAppContext)
     use gpui::Role;
     use sgd_workspace::workflow::AddSubmoduleDialog;
 
-    let mut view = ViewHarness::open_welcome(cx, Arc::new(NoGit));
+    let mut view = ViewHarness::open_welcome(cx);
     let service = view.shell.read_with(&view.cx, |shell, _| shell.dialogs().clone());
     let dialog = view.cx.new(|_| AddSubmoduleDialog::new("orchard", "orchard", Default::default()));
     view.cx.update(|_, cx| {
@@ -362,7 +347,7 @@ fn minimum_window_keeps_about_actions_reachable_and_reports_copying(cx: &mut Tes
     f.cx.run_until_parked();
     let dialog = current::<SettingsDialog>(&mut f).unwrap();
     // Tab through the controls above About, then activate the command in the test window.
-    for _ in 0..9 {
+    for _ in 0..7 {
         f.cx.simulate_keystrokes("tab");
     }
     f.cx.run_until_parked();

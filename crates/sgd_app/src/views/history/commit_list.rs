@@ -29,7 +29,7 @@ const COMMIT_MENU: &[MenuEntry] = &[
     MenuEntry::Separator,
     MenuEntry::Command(history_commands::COPY_COMMIT_ID),
     MenuEntry::Command(history_commands::COPY_COMMIT_MESSAGE),
-    MenuEntry::Command(history_commands::SHOW_IN_TERMINAL),
+    MenuEntry::Command(history_commands::COPY_COMMIT_DETAILS),
     MenuEntry::Separator,
     MenuEntry::Command(history_commands::UNDO_COMMIT),
     MenuEntry::Command(history_commands::SQUASH_COMMITS),

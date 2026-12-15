@@ -1,4 +1,4 @@
-//! The body of the Settings dialog: Git executable, Editor, default commit identity, Theme and the About group. Port of
+//! The body of the Settings dialog: the Git engine (a read-only row: the app has its own), Editor, default commit identity, Theme and the About group. Port of
 //! `Views/Dialogs/SettingsDialogView.axaml`.
 
 use gpui::{
@@ -13,18 +13,16 @@ use sgd_workspace::settings::SettingsDialog;
 use super::command_button;
 use crate::controls::a11y::{self, A11y, AccessibleExt as _};
 use crate::controls::{
-    Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, Segment, group_heading, hint_line,
-    icon_button, live_hint_line, segments, target_label,
+    Button, CheckBox, ComboText, ComboTextEvent, DropItem, Dropdown, DropdownEvent, Segment, field_label,
+    group_heading, hint_line, icon_button, live_hint_line, segments, target_label,
 };
 use crate::kit::ic;
 use crate::palette::Palette;
 
 pub struct SettingsView {
     dialog: Entity<SettingsDialog>,
-    git: Entity<ComboText>,
     editor: Entity<ComboText>,
     identity: Entity<Dropdown>,
-    browse_git: FocusHandle,
     browse_editor: FocusHandle,
     edit_identities: FocusHandle,
     themes: [FocusHandle; 3],
@@ -37,23 +35,13 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(dialog: Entity<SettingsDialog>, scroll: &gpui::ScrollHandle, cx: &mut Context<Self>) -> Self {
-        let (git_placeholder, editor_placeholder) = {
-            let dialog = dialog.read(cx);
-            (dialog.git_placeholder(), dialog.editor_placeholder())
-        };
-        let git = cx.new(|cx| ComboText::new("settings-git", "Git executable", git_placeholder, true, cx));
+        let editor_placeholder = dialog.read(cx).editor_placeholder();
         let editor = cx.new(|cx| ComboText::new("settings-editor", "Editor", editor_placeholder, true, cx));
         let identity = cx.new(|cx| Dropdown::new("settings-identity", "Default commit identity", cx));
         let mut subscriptions = vec![cx.observe(&dialog, |_, _, cx| cx.notify())];
         if let Some(commands) = cx.try_global::<super::DialogCommands>().map(|commands| commands.0.clone()) {
             subscriptions.push(cx.observe(&commands, |_, _, cx| cx.notify()));
         }
-        subscriptions.push(cx.subscribe(&git, |this, _, event: &ComboTextEvent, cx| match event {
-            ComboTextEvent::Changed(text) => this.dialog.update(cx, |dialog, cx| dialog.set_git_path(text, cx)),
-            ComboTextEvent::Confirm => this.dialog.activate_default(cx),
-            ComboTextEvent::Cancel => this.dialog.cancel(cx),
-            ComboTextEvent::Opened => {}
-        }));
         subscriptions.push(cx.subscribe(&editor, |this, _, event: &ComboTextEvent, cx| match event {
             ComboTextEvent::Changed(text) => this.dialog.update(cx, |dialog, cx| dialog.set_editor_path(text, cx)),
             ComboTextEvent::Confirm => this.dialog.activate_default(cx),
@@ -73,10 +61,8 @@ impl SettingsView {
         let updates = cx.focus_handle().tab_stop(true);
         Self {
             dialog,
-            git,
             editor,
             identity,
-            browse_git: cx.focus_handle().tab_stop(true),
             browse_editor: cx.focus_handle().tab_stop(true),
             edit_identities: cx.focus_handle().tab_stop(true),
             themes: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
@@ -88,9 +74,9 @@ impl SettingsView {
         }
     }
 
-    /// The Git executable box (the dialog opens on it).
+    /// The editor box (the dialog opens on it; the Git engine row is text).
     pub fn first_focus(&self, cx: &gpui::App) -> Option<FocusHandle> {
-        Some(self.git.read(cx).focus_handle(cx))
+        Some(self.editor.read(cx).focus_handle(cx))
     }
 }
 
@@ -104,20 +90,15 @@ impl Render for SettingsView {
             self.last_focus = focus;
             if self.copy_diagnostics.is_focused(window) || self.updates.is_focused(window) {
                 self.scroll.scroll_to_bottom();
-            } else if self.git.read(cx).focus_handle(cx).is_focused(window)
-                || self.editor.read(cx).focus_handle(cx).is_focused(window)
-                || self.browse_git.is_focused(window)
-                || self.browse_editor.is_focused(window)
+            } else if self.editor.read(cx).focus_handle(cx).is_focused(window) || self.browse_editor.is_focused(window)
             {
                 self.scroll.set_offset(Default::default());
             }
         }
         let palette = *Palette::get(cx);
         let (
-            git_path,
-            git_candidates,
-            git_error,
-            git_hint,
+            git_engine,
+            git_engine_hint,
             editor_path,
             editor_candidates,
             editor_error,
@@ -130,10 +111,8 @@ impl Render for SettingsView {
             let choices = dialog.identity_choices().to_vec();
             let chosen = choices.iter().position(|choice| choice == dialog.default_identity());
             (
-                dialog.git_path().to_string(),
-                dialog.git_candidates().to_vec(),
-                dialog.git_error().map(str::to_string),
-                dialog.git_hint().map(str::to_string),
+                dialog.git_engine_text(),
+                dialog.git_engine_hint(),
                 dialog.editor_path().to_string(),
                 dialog.editor_candidates().to_vec(),
                 dialog.editor_error().map(str::to_string),
@@ -143,7 +122,6 @@ impl Render for SettingsView {
                 dialog.theme(),
             )
         };
-        self.git.update(cx, |combo, cx| combo.sync(&git_path, &git_candidates, true, cx));
         self.editor.update(cx, |combo, cx| combo.sync(&editor_path, &editor_candidates, true, cx));
         let items: Vec<DropItem> = choices
             .iter()
@@ -202,18 +180,11 @@ impl Render for SettingsView {
             _ => None,
         };
 
+        // The app reads and writes repositories itself: there is no Git program to choose, only this fact.
         let git_box = div()
-            .child(target_label("_Git executable", self.git.read(cx).focus_handle(cx), true))
-            .child(path_row(
-                &self.git,
-                "browse-git",
-                "Choose the Git executable",
-                &self.browse_git,
-                SettingsDialog::browse_git,
-                window,
-                cx,
-            ))
-            .children(message(git_error, git_hint));
+            .child(field_label("Git engine", &palette))
+            .child(div().text_size(px(13.)).child(a11y::text("git-engine", git_engine)))
+            .child(hint_line(git_engine_hint, false, false, &palette));
         let editor_box = div()
             .child(target_label("_Editor", self.editor.read(cx).focus_handle(cx), true))
             .child(path_row(

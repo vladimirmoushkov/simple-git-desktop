@@ -1116,3 +1116,6 @@ mod g2;
 
 #[path = "native_patch_part2_tests.rs"]
 mod part2;
+
+#[path = "native_patch_recheck_tests.rs"]
+mod recheck;

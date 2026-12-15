@@ -206,6 +206,27 @@ impl Git {
         self.command_attribute_files()
     }
 
+    /// Where this Git reads attributes from outside the repository: the system file and `<xdg>/git/attributes` (which
+    /// Git reads only when `core.attributesFile` is not set). Declines what `standard_attribute_files_reason` declines,
+    /// and a legacy file next to the client that would make a third source.
+    pub(crate) fn standard_attribute_locations(&self) -> Result<AttributeLocations, Decline> {
+        let files = self.standard_attribute_files_reason()?;
+        let locations = if self.is_native() {
+            self.config_context().locations()
+        } else {
+            self.locations().current().or_decline("where this Git reads its configuration is not known yet")?
+        };
+        let found = AttributeLocations { system: locations.attributes_system, xdg: locations.attributes_global };
+        for file in &files {
+            let known = found.system.as_deref().is_some_and(|system| same_path(system, file))
+                || found.xdg.as_deref().is_some_and(|xdg| same_path(xdg, file));
+            if !known && file.is_file() {
+                return Err(Decline::new(format!("{} is an attributes file this Git may read", file.display())));
+            }
+        }
+        Ok(found)
+    }
+
     /// The built-in engine's: its configuration context names the files, or the variable that blocks the read.
     fn native_attribute_files(&self) -> Result<Vec<PathBuf>, Decline> {
         let context = self.config_context();
@@ -285,6 +306,12 @@ impl Git {
             None => vec![],
         }
     }
+}
+
+/// The attribute files outside the repository (see `Git::standard_attribute_locations`).
+pub(crate) struct AttributeLocations {
+    pub system: Option<PathBuf>,
+    pub xdg: Option<PathBuf>,
 }
 
 /// Keeps libgit2's process-wide configuration search paths equal to the selected Git's (C#: `LibGit2Search.TryAlign`):

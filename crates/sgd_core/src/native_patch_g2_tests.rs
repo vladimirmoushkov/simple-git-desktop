@@ -210,8 +210,8 @@ fn nested_and_info_attributes_apply_to_their_own_paths() {
     }
 }
 
-/// `core.attributesFile`: a rule that cannot change the diff is read past, one that makes it binary is followed, one that
-/// changes the conversion of a working file is declined (and only there).
+/// `core.attributesFile`: a rule that cannot change the diff is read past, one that makes it binary is followed, and one
+/// that changes the conversion of a working file is applied as Git applies it (the file is read like a repository's).
 #[test]
 fn core_attributes_file() {
     let repo = Repo::new("attributes-core-file");
@@ -224,7 +224,7 @@ fn core_attributes_file() {
     repo.write("c.crlf", BEFORE);
     repo.commit_all();
     repo.write("c.crlf", AFTER);
-    unstaged(&repo, "a text eol rule, unstaged", &repo.request(DiffKind::Worktree, "c.crlf"), Expect::NotHandled(true));
+    unstaged(&repo, "a text eol rule, unstaged", &repo.request(DiffKind::Worktree, "c.crlf"), Expect::Match);
     repo.run(&["add", "c.crlf"]);
     staged(&repo, "a text eol rule, staged", &repo.request(DiffKind::Index, "c.crlf"), Expect::Match);
 }

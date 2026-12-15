@@ -218,7 +218,7 @@ on the fixture:
 - the backend: `cargo run --profile dev-opt -p sgd_core --example patch_timing -- <checkout> <kind> <path> --samples 30`
   (kinds `staged`, `unstaged`, `untracked`, `conflict`, `commit`; `--commit` and `--parent` for a commit) reads the same
   request by the built-in engine and by Git, interleaved, cold and warm, and prints the sample count, median, p95 and
-  minimum. Run it with `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1` and `HOME` away from a real profile;
+  minimum; `--limit-kib N` sets the largest side the built-in engine reads (the default is the app's, 4 MiB). Run it with `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM=1` and `HOME` away from a real profile;
 - the window: `simplegit-bench run --target <candidate> --target-b <BUILD004> --abba --scenario select-file --repo
   <checkout> --runs 10` (the bench's private desktop; see `tools/README.md`), the `changes.selectFile.first` milestone.
 

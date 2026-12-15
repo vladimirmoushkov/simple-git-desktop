@@ -900,7 +900,7 @@ fn collect_changes(
             changes.push(untracked);
             continue;
         }
-        let mut change = match workspace_change(path, state) {
+        let change = match workspace_change(path, state) {
             Some(change) => change,
             None => return Err(Decline::new("a change is a kind that is not described yet")),
         };
@@ -954,7 +954,7 @@ fn collect_changes(
         let mut read = blob_reader(repo);
         for pair in pair_renames(&from, &to, limit, &mut read)? {
             let (source_row, source) = &sources[pair.source];
-            let (target_row, target) = &targets[pair.target];
+            let (target_row, _) = &targets[pair.target];
             gone[*source_row] = true;
             changes[*target_row].index_code = 'R';
             changes[*target_row].old_path = Some(source.path.clone());
@@ -1360,12 +1360,55 @@ fn git_subject(message: &str) -> String {
     subject
 }
 
-fn is_utf8_encoding(commit: &git2::Commit) -> bool {
+/// The character sets a commit's `encoding` header can name that History converts, as `git log --encoding=UTF-8` does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Charset {
+    Utf8,
+    Latin1,
+    Windows1252,
+}
+
+fn charset_of(commit: &git2::Commit) -> Option<Charset> {
     match commit.message_encoding() {
-        Ok(None) | Ok(Some("")) => true,
-        Ok(Some(encoding)) => encoding.eq_ignore_ascii_case("UTF-8"),
-        Err(_) => false,
+        Ok(None) | Ok(Some("")) => Some(Charset::Utf8),
+        Ok(Some(name)) => match name.to_ascii_lowercase().as_str() {
+            "utf-8" | "utf8" => Some(Charset::Utf8),
+            "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" | "latin-1" | "l1" => Some(Charset::Latin1),
+            "windows-1252" | "cp1252" => Some(Charset::Windows1252),
+            _ => None,
+        },
+        Err(_) => None,
     }
+}
+
+/// Windows-1252 for the bytes 0x80 to 0x9F (the rest is Latin-1); 0 where the character set has none.
+const WINDOWS_1252_HIGH: [u16; 32] = [
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0, 0,
+    0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+];
+
+/// `bytes` as UTF-8 text. A message with no header, or one that says UTF-8, is shown as it is (invalid bytes as
+/// U+FFFD, which is how Git's output reaches the app); None where Git's conversion would fail (a byte the character
+/// set does not define: Git then shows the text unconverted, which this does not guess).
+fn decode_text(charset: Charset, bytes: &[u8]) -> Option<String> {
+    match charset {
+        Charset::Utf8 => Some(String::from_utf8_lossy(bytes).into_owned()),
+        Charset::Latin1 => Some(bytes.iter().map(|&byte| char::from(byte)).collect()),
+        Charset::Windows1252 => bytes
+            .iter()
+            .map(|&byte| match byte {
+                0x80..=0x9F => char::from_u32(u32::from(WINDOWS_1252_HIGH[usize::from(byte - 0x80)])).filter(|c| *c != '\0'),
+                _ => Some(char::from(byte)),
+            })
+            .collect(),
+    }
+}
+
+/// The author's name and the message of a commit, as UTF-8 (`git log --encoding=UTF-8`). None for a character set
+/// this does not convert.
+fn commit_texts(commit: &git2::Commit) -> Option<(String, String)> {
+    let charset = charset_of(commit)?;
+    Some((decode_text(charset, commit.author().name_bytes())?, decode_text(charset, commit.message_bytes())?))
 }
 
 /// The commit IDs of History in Git's default order (revision.c, no limiting options): pop the newest commit from a
@@ -1397,7 +1440,7 @@ fn walk_order(
     while let Some((_, _, id)) = queue.pop() {
         let current = repo.find_commit(id).ok()?;
         let accepted = match keep {
-            Some(keep) => keep(current.message().ok()?),
+            Some(keep) => keep(&commit_texts(&current)?.1),
             None => true,
         };
         if accepted {
@@ -1428,15 +1471,16 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
     let current = repo.find_commit(id).ok()?;
     let author = current.author();
     let when = author.when();
-    if !is_utf8_encoding(&current) || (zulu.is_none() && when.offset_minutes() == 0) {
+    if zulu.is_none() && when.offset_minutes() == 0 {
         return None;
     }
+    let (name, message) = commit_texts(&current)?;
     Some(Commit {
         id: id.to_string(),
         parents: current.parent_ids().map(|p| p.to_string()).collect(),
-        author: author.name().ok()?.to_string(),
+        author: name,
         date: iso_date(when.seconds(), when.offset_minutes(), zulu == Some(true)),
-        subject: git_subject(current.message().ok()?),
+        subject: git_subject(&message),
     })
 }
 
@@ -1486,8 +1530,14 @@ fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<
         RangeExclude::Commit(id) => walk.hide(Oid::from_str(id).ok()?).ok()?,
         RangeExclude::Remotes => {
             for reference in repo.references_glob("refs/remotes/*").ok()? {
-                let id = reference.ok()?.resolve().ok()?.peel_to_commit().ok()?.id();
-                walk.hide(id).ok()?;
+                // Git's `--remotes` skips a reference that does not lead to an object: a symbolic `origin/HEAD` whose
+                // branch is gone, a reference to a missing object.
+                let Ok(resolved) = reference.ok()?.resolve() else { continue };
+                let Some(target) = resolved.target() else { continue };
+                if repo.find_object(target, None).is_err() {
+                    continue;
+                }
+                walk.hide(resolved.peel_to_commit().ok()?.id()).ok()?;
             }
         }
     }
@@ -1592,15 +1642,16 @@ pub(crate) fn try_read_commit_by_id(git: &Git, location: &RepositoryLocation, se
     let commit = repo.revparse_single(&format!("{search}^{{commit}}")).ok()?.peel_to_commit().ok()?;
     let author = commit.author();
     let when = author.when();
-    if !is_utf8_encoding(&commit) || (zulu.is_none() && when.offset_minutes() == 0) {
+    if zulu.is_none() && when.offset_minutes() == 0 {
         return None;
     }
+    let (name, message) = commit_texts(&commit)?;
     Some(Commit {
         id: commit.id().to_string(),
         parents: commit.parent_ids().map(|id| id.to_string()).collect(),
-        author: author.name().ok()?.to_string(),
+        author: name,
         date: iso_date(when.seconds(), when.offset_minutes(), zulu == Some(true)),
-        subject: git_subject(commit.message().ok()?),
+        subject: git_subject(&message),
     })
 }
 

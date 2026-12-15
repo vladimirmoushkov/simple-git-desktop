@@ -25,10 +25,11 @@ pub struct StartupRead {
 }
 
 impl StartupRead {
-    /// Starts the read on a thread of its own. `path` is the checkout given on the command line.
-    pub fn start(path: &Path) -> StartupRead {
+    /// Starts the read on a thread of its own, on the app's Git (the one the controller keeps, so the session adopts
+    /// the same instance). `path` is the checkout given on the command line.
+    pub fn start(path: &Path, git: sgd_core::Git) -> StartupRead {
         let target = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        StartupRead { read: sgd_core::start_read(target.clone()), target, taken: AtomicBool::new(false) }
+        StartupRead { read: sgd_core::start_read(target.clone(), git), target, taken: AtomicBool::new(false) }
     }
 
     /// The full path of the checkout read at startup.

@@ -417,6 +417,9 @@ impl Git {
     ) -> Result<Option<Commit>> {
         ensure_object_id(tip)?;
         cancel.check()?;
+        self.no_command_route("the newest commit not yet published", || {
+            "finding the newest commit that no remote branch contains is not read in-process yet".to_string()
+        })?;
         let mut args = strings(&[
             "log",
             "--max-count=1",

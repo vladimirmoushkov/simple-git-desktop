@@ -315,12 +315,15 @@ fn align_search_paths(locations: &crate::locations::GitLocations) -> bool {
         return false;
     }
     let (Some(system), Some(home), Some(xdg)) = (system.parent(), home.parent(), xdg.parent()) else { return false };
-    crate::config_context::set_search_paths(crate::config_context::SearchPaths {
-        system: Some(system.to_path_buf()),
-        global: Some(home.to_path_buf()),
-        xdg: Some(xdg.to_path_buf()),
-        programdata: None,
-    })
+    crate::config_context::set_search_paths(
+        crate::config_context::SearchPaths {
+            system: Some(system.to_path_buf()),
+            global: Some(home.to_path_buf()),
+            xdg: Some(xdg.to_path_buf()),
+            programdata: None,
+        },
+        crate::config_context::Owner::Command,
+    )
     .is_ok()
 }
 
@@ -521,6 +524,18 @@ pub(crate) fn shared_attribute_files(location: &RepositoryLocation, system_files
 
 pub(crate) fn config_has(config: &git2::Config, key: &str) -> bool {
     config.get_entry(key).is_ok()
+}
+
+/// Why a configuration cannot be trusted: libgit2 1.9.7 knows `includeIf` conditions `gitdir:`, `gitdir/i:` and
+/// `onbranch:` only. A `hasconfig:` include is silently not followed, where Git follows it, so a value it brings (a work
+/// e-mail address, a filter) would silently differ. Any scope counts: the scan reads the merged configuration.
+pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
+    let mut entries = config.entries(Some("^includeif\\.hasconfig:")).ok()?;
+    entries.next().is_some().then(|| {
+        Decline::new(
+            "a configuration file has includeIf \"hasconfig:\", which the built-in Git engine does not follow yet",
+        )
+    })
 }
 
 fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
@@ -724,8 +739,11 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
     let stamp =
         if index_missing { None } else { Some(index_stamp(&index_path).or_decline("the index cannot be read")?) };
     let lock = PathBuf::from(format!("{}.lock", index_path.display()));
-    if lock.exists() {
-        return Err(Decline::new("the index is locked by another Git command"));
+    // Git's own status reads the index whatever holds `index.lock` (it takes the lock only to refresh the file, and
+    // goes on without it), so the built-in engine reads on too: a lock another program holds, or one a crashed program
+    // left, must not keep a checkout from opening. The command route keeps its answer from Git.
+    if !git.is_native() && lock.exists() {
+        return Err(Decline::transient("the index is locked by another Git command"));
     }
     let index = if index_missing {
         None
@@ -738,7 +756,7 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
             return Err(Decline::new("the index is a split or sparse index"));
         }
         if Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp {
-            return Err(Decline::new("the index changed while it was read"));
+            return Err(Decline::transient("the index changed while it was read"));
         }
         Some(index)
     };
@@ -752,6 +770,9 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
         return Err(Decline::new("the repository is bare, shallow or opened somewhere else than it was found"));
     }
     let config = repo.config().or_decline("the configuration cannot be read")?;
+    if let Some(decline) = unreadable_include(&config) {
+        return Err(decline);
+    }
     if !supports_workspace_status(&config) {
         return Err(Decline::new(
             "a setting changes what Git's status shows (such as core.fsmonitor or an ignore rule)",
@@ -836,10 +857,10 @@ pub(crate) fn read_status(git: &Git, location: &RepositoryLocation) -> Result<Re
         return Err(Decline::new("added and deleted files together could be a rename, which Git pairs itself"));
     }
     if !index_missing && Some(index_stamp(&index_path).or_decline("the index cannot be read")?) != stamp
-        || lock.exists()
+        || (!git.is_native() && lock.exists())
         || operation(git_directory).is_some()
     {
-        return Err(Decline::new("the checkout changed while it was read"));
+        return Err(Decline::transient("the checkout changed while it was read"));
     }
     changes.sort_by(|a, b| a.is_untracked.cmp(&b.is_untracked).then_with(|| a.path.as_bytes().cmp(b.path.as_bytes())));
     Ok(RepositoryStatus {

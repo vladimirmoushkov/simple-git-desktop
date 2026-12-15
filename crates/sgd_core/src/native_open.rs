@@ -17,6 +17,31 @@ use git2::{ErrorCode, Repository, RepositoryOpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+/// The folder whose `.git` the search from `directory` reaches first (stopping at a ceiling folder), or `directory`
+/// itself when there is none. The ownership error names it: that is the folder the user trusts or not, not the
+/// subfolder they happened to open.
+pub(crate) fn top_level_of(directory: &Path, ceilings: &[&Path]) -> PathBuf {
+    for folder in directory.ancestors() {
+        if folder != directory && ceilings.iter().any(|ceiling| same_path(ceiling, folder)) {
+            break;
+        }
+        if folder.join(".git").exists() {
+            return trimmed(folder);
+        }
+    }
+    trimmed(directory)
+}
+
+/// What the person sees when the folder belongs to another user. Not a command to run: the setting is theirs to
+/// change in their own Git configuration.
+pub(crate) fn ownership_message(top_level: &Path) -> String {
+    format!(
+        "The folder {} belongs to another user, so Git does not trust it. Add it to the safe.directory list in your \
+         Git configuration, or open it while signed in as its owner.",
+        top_level.display()
+    )
+}
+
 fn trimmed(path: &Path) -> PathBuf {
     PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']))
 }
@@ -36,13 +61,22 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
     let ceilings: Vec<&Path> = context.ceilings().iter().map(PathBuf::as_path).collect();
     let repository = match Repository::open_ext(&directory, RepositoryOpenFlags::empty(), ceilings) {
         Ok(repository) => repository,
-        Err(error) => return Err(open_error(&directory, &error)),
+        Err(error) => {
+            return Err(open_error(
+                &directory,
+                &context.ceilings().iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+                &error,
+            ));
+        }
     };
     let git_directory = trimmed(repository.path());
     let common_directory = trimmed(repository.commondir());
     let config = repository.config().map_err(|error| {
         unsupported_error("open", format!("the repository's configuration cannot be read ({})", error.message()))
     })?;
+    if let Some(decline) = crate::native::unreadable_include(&config) {
+        return Err(unsupported_error("open", decline.reason().to_string()));
+    }
     if config_has(&config, "core.worktree") {
         return Err(unsupported_error("open", "core.worktree is set"));
     }
@@ -60,17 +94,10 @@ pub(crate) fn open(git: &Git, path: &Path) -> Result<RepositoryLocation> {
 }
 
 /// Git's message and exit code for what libgit2 reports (`fatal: ...`, 128), or `Unsupported`.
-fn open_error(directory: &Path, error: &git2::Error) -> anyhow::Error {
+fn open_error(directory: &Path, ceilings: &[&Path], error: &git2::Error) -> anyhow::Error {
     match error.code() {
         ErrorCode::NotFound => git_error("fatal: not a git repository (or any of the parent directories): .git", 128),
-        ErrorCode::Owner => git_error(
-            format!(
-                "fatal: detected dubious ownership in repository at '{}'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory {}",
-                directory.display(),
-                directory.display()
-            ),
-            128,
-        ),
+        ErrorCode::Owner => git_error(ownership_message(&top_level_of(directory, ceilings)), 128),
         _ if ["extension", "repositoryformatversion", "object format"]
             .iter()
             .any(|word| error.message().contains(word)) =>

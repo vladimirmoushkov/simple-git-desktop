@@ -123,6 +123,9 @@ impl Git {
         .map_err(|error| {
             unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))
         })?;
+        if let Some(decline) = crate::native::unreadable_include(&config) {
+            return Err(unsupported_error("read the author", decline.reason().to_string()));
+        }
         let mut found: [Option<(i32, String, &'static str)>; 2] = [None, None];
         let mut entries = config.entries(Some("^user\\.(name|email)$")).map_err(|error| {
             unsupported_error("read the author", format!("the configuration cannot be read ({})", error.message()))

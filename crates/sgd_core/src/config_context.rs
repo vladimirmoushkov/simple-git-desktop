@@ -92,11 +92,27 @@ impl ConfigContext {
         let mut paths = SearchPaths::default();
         let mut blocked: Option<Decline> = None;
         let mut failed: Option<Decline> = None;
+        let mut xdg_conflict: Option<Decline> = None;
 
         // Global: GIT_CONFIG_GLOBAL replaces ~/.gitconfig and the XDG file; /dev/null and NUL mean none.
         match variable("GIT_CONFIG_GLOBAL") {
             Some(file) => {
-                paths.xdg = Some(nothing.clone());
+                // Only the global configuration file is redirected. Git still reads `$XDG/git/ignore` and
+                // `$XDG/git/attributes`, and libgit2 finds those through the same folder as the XDG configuration, so
+                // the folder stays. The one file that must not be read there, `$XDG/git/config` (Git ignores it while
+                // GIT_CONFIG_GLOBAL is set), cannot be told apart by libgit2: when it exists the context says so
+                // instead of reading a configuration Git does not.
+                match xdg.as_ref().map(|x| x.join("git")) {
+                    Some(folder) if folder.join("config").exists() => {
+                        xdg_conflict = Some(Decline::new(format!(
+                            "{} exists, Git ignores it while GIT_CONFIG_GLOBAL is set, and the built-in Git engine cannot skip it",
+                            folder.join("config").display()
+                        )));
+                        paths.xdg = Some(nothing.clone());
+                    }
+                    Some(folder) => paths.xdg = Some(folder),
+                    None => paths.xdg = Some(nothing.clone()),
+                }
                 if file.is_empty() || is_null_device(&file) {
                     paths.global = Some(nothing.clone());
                 } else {
@@ -199,6 +215,10 @@ impl ConfigContext {
             };
         }
 
+        if blocked.is_none() {
+            blocked = xdg_conflict;
+        }
+
         let ceilings = non_empty(variable("GIT_CEILING_DIRECTORIES"))
             .map(|list| std::env::split_paths(&list).filter(|p| p.is_absolute()).collect::<Vec<_>>())
             .unwrap_or_default();
@@ -252,25 +272,56 @@ impl ConfigContext {
             return Err(blocked.clone());
         }
         let wanted = self.search.clone()?;
-        set_search_paths(wanted)
+        set_search_paths(wanted, Owner::Native)
     }
 }
 
-static ACTIVE: Mutex<Option<SearchPaths>> = Mutex::new(None);
+/// Who set libgit2's process-wide search paths. The built-in engine owns them: its context is built from the
+/// environment, not from a Git installation. A command Git's alignment (tests and tooling only) sets them only
+/// while no built-in engine has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Native,
+    Command,
+}
 
-/// Sets the paths once for the process; true-ish (Ok) when they are in place (now or before), refused when another
-/// set is already in use. The command route's alignment (`native::align_search_paths`) goes through here too.
-pub(crate) fn set_search_paths(wanted: SearchPaths) -> Result<(), Decline> {
+static ACTIVE: Mutex<Option<(SearchPaths, Owner)>> = Mutex::new(None);
+
+/// What to do with `wanted` from `owner` when `active` is in place.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    /// Already in place.
+    Keep,
+    /// Set them (first use, or the built-in engine taking them over).
+    Set,
+    Refuse(&'static str),
+}
+
+fn plan(active: Option<&(SearchPaths, Owner)>, wanted: &SearchPaths, owner: Owner) -> Plan {
+    match active {
+        None => Plan::Set,
+        Some((current, _)) if current == wanted => Plan::Keep,
+        // The built-in engine's configuration is the app's: it replaces what a command Git's alignment set, so it never
+        // fails because a command Git ran first in the same process.
+        Some((_, Owner::Command)) if owner == Owner::Native => Plan::Set,
+        // And a command Git's alignment never replaces it: the command route asks Git itself instead.
+        Some((_, Owner::Native)) if owner == Owner::Command => {
+            Plan::Refuse("the built-in engine owns libgit2's search paths in this process")
+        }
+        Some(_) => Plan::Refuse(
+            "libgit2 was already set up for another configuration in this process (search paths are process-wide)",
+        ),
+    }
+}
+
+/// Sets the paths for the process; Ok when they are in place (now or before), refused when they cannot be (see
+/// [`plan`]). The command route's alignment (`native::align_search_paths`) goes through here too, as `Owner::Command`.
+pub(crate) fn set_search_paths(wanted: SearchPaths, owner: Owner) -> Result<(), Decline> {
     let mut active = ACTIVE.lock().unwrap();
-    if let Some(current) = active.as_ref() {
-        return if *current == wanted {
-            Ok(())
-        } else {
-            Err(Decline::new(
-                "libgit2 was already set up for another configuration in this process (search paths are process-wide)"
-                    .to_string(),
-            ))
-        };
+    match plan(active.as_ref(), &wanted, owner) {
+        Plan::Keep => return Ok(()),
+        Plan::Refuse(reason) => return Err(Decline::new(reason)),
+        Plan::Set => {}
     }
     // SAFETY: libgit2's search paths are process-wide; this runs under the lock, once, before this process's first
     // handle reads configuration through them.
@@ -292,7 +343,7 @@ pub(crate) fn set_search_paths(wanted: SearchPaths) -> Result<(), Decline> {
     if !set {
         return Err(Decline::new("libgit2 refused the configuration search paths".to_string()));
     }
-    *active = Some(wanted);
+    *active = Some((wanted, owner));
     Ok(())
 }
 
@@ -365,6 +416,46 @@ mod tests {
         let paths = c.search.unwrap();
         assert!(paths.system.unwrap().ends_with("none"));
         assert!(paths.programdata.unwrap().ends_with("none"));
+    }
+
+    #[test]
+    fn git_config_global_keeps_the_xdg_folder_for_ignore_and_attributes() {
+        let folder = std::env::temp_dir().join(format!("simplegit-xdg-unit-{}", std::process::id()));
+        let git = folder.join("git");
+        std::fs::create_dir_all(&git).unwrap();
+        let xdg = folder.display().to_string();
+        let global = folder.join("global.cfg").display().to_string();
+        let pairs = [("HOME", "/h"), ("XDG_CONFIG_HOME", xdg.as_str()), ("GIT_CONFIG_GLOBAL", global.as_str())];
+        // No XDG configuration file: the folder stays, so `$XDG/git/ignore` and `attributes` are still found.
+        let c = context(&pairs);
+        assert_eq!(c.search.clone().unwrap().xdg, Some(git.clone()));
+        assert!(c.blocked().is_none());
+        assert_eq!(c.attribute_global, Some(git.join("attributes")));
+        // An XDG configuration file Git ignores under GIT_CONFIG_GLOBAL but libgit2 would read: said, not read.
+        std::fs::write(git.join("config"), "[user]\n\tname = Ignored\n").unwrap();
+        let c = context(&pairs);
+        let reason = c.blocked().expect("a reason").to_string();
+        assert!(reason.contains("GIT_CONFIG_GLOBAL") && reason.contains("exists"), "{reason}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn paths(tag: &str) -> SearchPaths {
+        SearchPaths { global: Some(PathBuf::from(tag)), ..Default::default() }
+    }
+
+    #[test]
+    fn the_built_in_engine_owns_the_search_paths_and_a_command_gits_alignment_never_displaces_it() {
+        let (first, second) = (paths("one"), paths("two"));
+        // First use sets them; the same again is already in place.
+        assert_eq!(plan(None, &first, Owner::Command), Plan::Set);
+        assert_eq!(plan(Some(&(first.clone(), Owner::Command)), &first, Owner::Native), Plan::Keep);
+        // The built-in engine replaces what a command Git's alignment set, whichever ran first.
+        assert_eq!(plan(Some(&(first.clone(), Owner::Command)), &second, Owner::Native), Plan::Set);
+        // The alignment never replaces the built-in engine's: the command route asks Git itself.
+        assert!(matches!(plan(Some(&(first.clone(), Owner::Native)), &second, Owner::Command), Plan::Refuse(_)));
+        // Two different contexts of one kind are refused, as before.
+        assert!(matches!(plan(Some(&(first.clone(), Owner::Native)), &second, Owner::Native), Plan::Refuse(_)));
+        assert!(matches!(plan(Some(&(first, Owner::Command)), &second, Owner::Command), Plan::Refuse(_)));
     }
 
     #[test]

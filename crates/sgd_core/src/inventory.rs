@@ -38,6 +38,11 @@ impl Git {
             return Ok(native);
         }
 
+        self.no_command_route("the branches, worktrees and remotes", || {
+            "the repository's layout or configuration (an included configuration file, a remotes folder, a symbolic \
+             branch or a link in its path) is not one the built-in reads reproduce exactly yet"
+                .to_string()
+        })?;
         let (branches, worktrees, remotes) = std::thread::scope(|scope| {
             let branches = scope.spawn(|| self.branches(location));
             let worktrees = scope.spawn(|| self.worktrees(location));

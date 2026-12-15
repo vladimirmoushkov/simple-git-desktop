@@ -114,9 +114,18 @@ impl Git {
         self.inner.state.speed_up.platform.read().unwrap().clone()
     }
 
+    /// "Speed up Git" turns on Git's own file monitor and untracked cache, which only a Git program can run: the
+    /// built-in engine refuses before it asks for one.
+    fn no_speed_up_in_native(&self) -> Result<()> {
+        self.no_command_route("Speed up Git", || {
+            "it sets up Git's file monitor and untracked cache, which need a Git program".to_string()
+        })
+    }
+
     /// Reads whether the speed-ups can run for `checkout` and whether its local configuration has them on. A read:
     /// nothing is written and no test runs in the working tree. C#: `ReadSpeedUpAsync`.
     pub fn read_speed_up(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<GitSpeedUpState> {
+        self.no_speed_up_in_native()?;
         let worktree = self.require_top_level(checkout, cancel)?;
         let unavailable = self.file_monitor_unavailable(&worktree, cancel)?;
         let values = self.read_speed_up_values(&worktree, cancel)?;
@@ -135,6 +144,7 @@ impl Git {
     /// locks allowed writes the caches into the index (and starts the file monitor). The global and system
     /// configuration are never touched. Runs under the repository's write lock. C#: `ApplySpeedUpAsync`.
     pub fn apply_speed_up(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<GitSpeedUpResult> {
+        self.no_speed_up_in_native()?;
         self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let worktree = self.require_top_level(checkout, cancel)?;
@@ -167,6 +177,7 @@ impl Git {
     /// there), and stops the file monitor daemons of the repository's worktrees and those submodules.
     /// C#: `RemoveSpeedUpAsync`.
     pub fn remove_speed_up(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<()> {
+        self.no_speed_up_in_native()?;
         self.in_write_lock(checkout, cancel, Some(SPEED_UP_WRITE), || {
             cancel.check()?;
             let worktree = self.require_top_level(checkout, cancel)?;
@@ -224,6 +235,7 @@ impl Git {
     /// The working tree's top folder, or a `GitError`: a bare repository, or a path Git does not see as a checkout's
     /// top. C#: `RequireTopLevelAsync`.
     fn require_top_level(&self, checkout: &RepositoryLocation, cancel: &Cancel) -> Result<PathBuf> {
+        self.no_speed_up_in_native()?;
         let Some(worktree) = &checkout.worktree_path else {
             return Err(git_error("A bare repository has no working files to speed up.", -1));
         };

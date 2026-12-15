@@ -71,7 +71,7 @@ pub(crate) use comparison::patch_arguments;
 pub use line_staging::{LinePick, PickedLine};
 pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
-pub use process::{GitError, GitResult, RunOptions, Unsupported, observer, unsupported};
+pub use process::{Busy, GitError, GitResult, RunOptions, Unsupported, busy, observer, unsupported};
 pub use progress::Progress;
 pub use reads::status_arguments;
 pub use revisions::{MAXIMUM_REWRITE_DIVERGENCE, is_small_remote_rewrite};
@@ -235,6 +235,13 @@ impl Git {
     /// `"command"`. For the dump example and the benchmarks.
     pub fn last_route(&self, read: &str) -> Option<&'static str> {
         self.inner.routes_used.lock().unwrap().get(read).copied()
+    }
+
+    /// Where a read that has two routes would turn to its command route: the built-in engine has none, so the read is
+    /// `Unsupported` with the reason the in-process answer declined, and no Git program is asked (no attempt is
+    /// recorded). A command Git goes on to its command route.
+    pub(crate) fn no_command_route(&self, operation: &str, reason: impl FnOnce() -> String) -> Result<()> {
+        if self.is_native() { Err(process::unsupported_error(operation, reason())) } else { Ok(()) }
     }
 
     pub(crate) fn used(&self, read: &'static str, native: bool) {

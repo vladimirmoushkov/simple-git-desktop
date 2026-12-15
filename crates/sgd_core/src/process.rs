@@ -61,23 +61,67 @@ pub(crate) fn unsupported_error(operation: impl Into<String>, requirement: impl 
     anyhow::Error::new(Unsupported { operation: operation.into(), requirement: requirement.into() })
 }
 
-/// Why an in-process read declined (the reason `Unsupported` carries in native mode; the command route ignores it).
+/// A read that could not finish because the repository changed under it or another Git program was writing to it
+/// ("try again"), as opposed to a read the built-in engine cannot do ([`Unsupported`]). The next refresh recovers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Decline(String);
+pub struct Busy {
+    /// What was asked, in words a person reads ("status").
+    pub operation: String,
+    /// What was seen ("the index changed while it was read").
+    pub reason: String,
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Another Git program is using this repository, so {} could not be read ({}). Try again in a moment.",
+            self.operation, self.reason
+        )
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// The `Busy` inside `error`, if that is what it is.
+pub fn busy(error: &anyhow::Error) -> Option<&Busy> {
+    error.chain().find_map(|cause| cause.downcast_ref::<Busy>())
+}
+
+pub(crate) fn busy_error(operation: impl Into<String>, reason: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Busy { operation: operation.into(), reason: reason.into() })
+}
+
+/// Why an in-process read declined (the reason `Unsupported` carries in native mode; the command route ignores it).
+/// A transient decline (a race with another writer) is `Busy` in native mode, never `Unsupported`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Decline {
+    reason: String,
+    transient: bool,
+}
 
 impl Decline {
     pub(crate) fn new(reason: impl Into<String>) -> Self {
-        Decline(reason.into())
+        Decline { reason: reason.into(), transient: false }
+    }
+
+    /// The repository changed during the read, or another Git program held it: a retry can succeed.
+    pub(crate) fn transient(reason: impl Into<String>) -> Self {
+        Decline { reason: reason.into(), transient: true }
     }
 
     pub(crate) fn reason(&self) -> &str {
-        &self.0
+        &self.reason
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        self.transient
     }
 }
 
 impl std::fmt::Display for Decline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.reason)
     }
 }
 

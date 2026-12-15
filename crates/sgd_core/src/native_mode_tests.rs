@@ -89,6 +89,75 @@ fn unsupported_is_not_a_git_error_a_cancellation_or_an_io_error() {
 }
 
 #[test]
+fn busy_is_its_own_error_never_unsupported() {
+    let error = busy_error("status", "the index changed while it was read");
+    assert!(unsupported(&error).is_none());
+    assert!(!is_cancelled(&error));
+    let found = busy(&error).expect("busy");
+    assert_eq!(found.operation, "status");
+    let text = found.to_string();
+    assert!(text.contains("Try again") && !text.contains("isn't supported"), "{text}");
+    assert!(busy(&unsupported_error("status", "x")).is_none());
+    assert!(busy(&git_error("fatal", 128)).is_none());
+}
+
+#[test]
+fn a_transient_decline_is_retried_then_returned_and_others_are_not() {
+    use crate::process::Decline;
+    let pause = std::time::Duration::from_millis(1);
+    // Two races, then a read: three calls, the answer.
+    let mut calls = 0;
+    let result = crate::reads::read_with_retries(
+        || {
+            calls += 1;
+            if calls < 3 { Err(Decline::transient("changed")) } else { Ok(calls) }
+        },
+        pause,
+    );
+    assert_eq!(result.unwrap(), 3);
+    // Always racing: the first call and three retries, then the transient decline.
+    let mut calls = 0;
+    let result: Result<(), Decline> = crate::reads::read_with_retries(
+        || {
+            calls += 1;
+            Err(Decline::transient("changed"))
+        },
+        pause,
+    );
+    assert_eq!(calls, 4);
+    assert!(result.unwrap_err().is_transient());
+    // A decline that is not a race is returned at once.
+    let mut calls = 0;
+    let result: Result<(), Decline> = crate::reads::read_with_retries(
+        || {
+            calls += 1;
+            Err(Decline::new("a merge is in progress"))
+        },
+        pause,
+    );
+    assert_eq!(calls, 1);
+    assert!(!result.unwrap_err().is_transient());
+}
+
+#[test]
+fn the_ownership_message_names_the_top_folder_and_is_no_command() {
+    let top = folder().join(format!("simplegit-owner-{}", std::process::id()));
+    let deep = top.join("a").join("b");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(top.join(".git")).unwrap();
+    let found = crate::native_open::top_level_of(&deep, &[]);
+    assert!(crate::native::same_path(&found, &top), "{found:?}");
+    // A ceiling folder stops the search before it.
+    let above = crate::native_open::top_level_of(&deep, &[top.as_path()]);
+    assert!(crate::native::same_path(&above, &deep), "{above:?}");
+    let text = crate::native_open::ownership_message(&found);
+    assert!(text.contains(&top.display().to_string()), "{text}");
+    assert!(!text.contains("git config") && !text.contains("call:") && !text.contains("--global"), "{text}");
+    assert!(!text.contains("fatal"), "{text}");
+    let _ = std::fs::remove_dir_all(&top);
+}
+
+#[test]
 fn the_engine_is_described_for_settings_and_diagnostics() {
     assert!(engine_description().starts_with("built-in (libgit2 1."), "{}", engine_description());
 }

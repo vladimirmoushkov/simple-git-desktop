@@ -34,6 +34,25 @@ pub fn status_arguments(submodule_content: bool) -> &'static [&'static str] {
     }
 }
 
+/// Runs `read` again, after a growing pause, while it declines for a transient reason (another writer changed the
+/// repository under it): at most three more times. A decline that is not transient, and the last transient one, are
+/// returned.
+pub(crate) fn read_with_retries<T>(
+    mut read: impl FnMut() -> Result<T, Decline>,
+    pause: std::time::Duration,
+) -> Result<T, Decline> {
+    let mut retries = 0;
+    loop {
+        match read() {
+            Err(decline) if decline.is_transient() && retries < 3 => {
+                retries += 1;
+                std::thread::sleep(pause * retries);
+            }
+            other => return other,
+        }
+    }
+}
+
 impl Git {
     /// C#: `GitRepository.OpenAsync` (rev-parse) gives the checkout's location.
     /// The checkout's own folder with a `.git` directory is answered in-process (no `rev-parse` process), under the
@@ -153,11 +172,14 @@ impl Git {
                 ),
             ));
         }
-        match native::read_status(self, location) {
+        // A race with another writer is retried a few times, then reported as `Busy` (try again): a transient
+        // state is never "not supported", and the next refresh reads the repository again.
+        match read_with_retries(|| native::read_status(self, location), std::time::Duration::from_millis(40)) {
             Ok(status) => {
                 self.used("status", true);
                 Ok(status)
             }
+            Err(decline) if decline.is_transient() => Err(busy_error("status", decline.reason().to_string())),
             Err(decline) => Err(unsupported_error("status", decline.reason().to_string())),
         }
     }

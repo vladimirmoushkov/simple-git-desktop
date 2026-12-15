@@ -166,9 +166,10 @@ pub fn init_globals(cx: &mut App) {
 pub fn build_shell(
     settings: SettingsStore,
     startup: Option<Arc<StartupRead>>,
+    git: sgd_core::Git,
     cx: &mut App,
 ) -> (gpui::Entity<ShellViewModel>, gpui::Entity<ThemeService>) {
-    build_shell_with_git(settings, startup, sgd_core::Git::native(Vec::new()), cx)
+    build_shell_with_git(settings, startup, git, cx)
 }
 
 /// The shell over `git`: the app's own (`Git::native`), or, for the renders of scenes that need a command Git for their
@@ -238,7 +239,9 @@ pub fn run() {
         }
     };
     // The first status read starts before GPUI and the window (C#: `StartupRead`).
-    let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path)));
+    // One built-in engine for the whole app: the startup read, the controller and the session share it.
+    let git = sgd_core::Git::native(Vec::new());
+    let startup = repository.as_deref().map(|path| Arc::new(StartupRead::start(path, git.clone())));
     // The settings load meanwhile (C#: on a thread of its own; the store is not `Send` here, and the file is small).
     let mut settings = SettingsStore::new(location);
     settings.load();
@@ -270,7 +273,7 @@ pub fn run() {
             if let Some(owner) = instance {
                 owner.attach(window, cx);
             }
-            let (shell, theme) = build_shell(settings, startup, cx);
+            let (shell, theme) = build_shell(settings, startup, git, cx);
             // The OS appearance feeds the theme service (which the settings' choice may override), and the palette
             // follows the service: a change redraws every window.
             crate::platform::theme_service::follow_os_appearance(&theme, window, cx).detach();

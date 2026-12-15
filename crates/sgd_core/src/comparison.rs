@@ -33,6 +33,23 @@ impl Git {
         if let Some(text) = preview {
             return Ok(parse_patch(&split_patch_lines(&text, 1024 * 1024)));
         }
+        self.no_command_route("the patch of a file", || {
+            if self.read_options().patch == native::ReadRoute::Command {
+                "the read was forced onto the command route".to_string()
+            } else if request.old_path.is_some() {
+                "the file was renamed, and the built-in comparison does not pair renames yet".to_string()
+            } else if request.full_context || request.ignore_whitespace {
+                "the built-in comparison does not make a patch with full context or without whitespace yet".to_string()
+            } else if request.kind == DiffKind::Untracked {
+                "the patch of an untracked file is not made in-process yet".to_string()
+            } else if !matches!(request.kind, DiffKind::Worktree | DiffKind::Commit) {
+                "the built-in comparison makes the patch of a working file or a commit only".to_string()
+            } else {
+                "the file is large or binary, or a setting (an attribute, a filter, a rename or whitespace rule) changes \
+                 how Git shows it"
+                    .to_string()
+            }
+        })?;
         let args = patch_arguments(request)?;
         let options = RunOptions { literal_paths: true, ..Default::default() };
         let result = self.run_with(&request.directory, &args, &options)?;
@@ -91,6 +108,10 @@ impl Git {
         {
             return Ok(text);
         }
+        self.no_command_route("the text of a file for syntax colouring", || {
+            "the file's text could not be read in-process (it is large or binary, or a setting changes how Git reads it)"
+                .to_string()
+        })?;
         let spec = format!("{revision}:{path}");
         let size = self.run(&request.directory, &["cat-file", "-s", &spec])?;
         let Ok(bytes) = size.output.trim().parse::<u64>() else { return Ok(None) };

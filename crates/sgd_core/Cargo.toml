@@ -10,13 +10,26 @@ anyhow.workspace = true
 git2.workspace = true
 log.workspace = true
 serde_json.workspace = true
+# known_hosts (hashed host names) and host key fingerprints of the SSH side of the network engine.
+base64 = "0.23"
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+# OpenSSL 3 is what libssh2 (every OS) and libgit2's HTTPS (Linux) use. It is named here so that build.rs can refuse an
+# older one (DEP_OPENSSL_VERSION_NUMBER) and so that the next two tables can choose where it comes from.
+openssl-sys = "0.9"
+libssh2-sys = "0.3"
 
-# Only the transport spike in tests/native_transport (an HTTP(S) subtransport for libgit2 over ureq and rustls with the
-# platform verifier). The same versions and features as sgd_app's update check (crates/sgd_app/Cargo.toml), so
-# Cargo.lock gains no package. ring, not aws-lc-rs: no cmake or NASM.
-[dev-dependencies]
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Windows and macOS build OpenSSL 3 into the app (openssl-src needs a Perl at build time: see docs/RUST.md). Linux links
+# the distribution's libssl3, which is why the packages depend on it.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+openssl-sys = { version = "0.9", features = ["vendored"] }
+
+# libssh2 on Windows would use CNG by default; OpenSSL gives the same key types and host key algorithms everywhere.
+[target.'cfg(windows)'.dependencies]
+libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
+# Windows Credential Manager (reading sign-ins that Git Credential Manager saved).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 # Slows a Git transport stream for the fetch and push tests (port of tests/SimpleGit.Core.Tests.Throttle).
 [[bin]]

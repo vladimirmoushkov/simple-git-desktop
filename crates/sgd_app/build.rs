@@ -14,6 +14,12 @@ fn main() {
     let commit = std::env::var("SGD_COMMIT").unwrap_or_default();
     println!("cargo:rustc-env=SGD_COMMIT={commit}");
 
+    // The OpenSSL objects inside libssh2-sys point at a debug-information file (`ossl_static.pdb`) that does not ship, and
+    // MSVC's linker prints LNK4099 for each of them (hundreds of lines). The objects link correctly without it.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/IGNORE:4099");
+    }
+
     // `embed-resource` is a build dependency on Windows hosts only (Cargo.toml), and the app is never cross-compiled,
     // so the host's cfg decides; the target check stays for clarity.
     #[cfg(windows)]

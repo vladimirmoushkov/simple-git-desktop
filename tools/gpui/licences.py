@@ -67,6 +67,9 @@ INCOMPATIBLE = {"OpenSSL": "the OpenSSL licence's advertising clause is not comp
 # (all versions); the value is (expression, why). Keep it short and explain every entry.
 OVERRIDES: dict[str, tuple[str, str]] = {}
 
+# Crates whose build script compiles another crate's bundled source into the program: {crate: [build dependencies]}.
+COMPILED_BY_BUILD_SCRIPT = {"openssl-sys": ["openssl-src"]}
+
 # Components that are not crates. (title, licence, why it is in the build, [(file relative to the repository, label)]).
 EXTRA_COMPONENTS = [
     ("Inter 3.019 (fonts embedded in the app)", "OFL-1.1", "interface font, crates/sgd_app/assets/fonts",
@@ -86,6 +89,8 @@ VENDORED_NOTES = {
     "freetype-sys": "includes FreeType (FreeType License)",
     "ring": "includes BoringSSL code (Apache-2.0, ISC) and fiat-crypto (MIT)",
     "tree-sitter": "includes the tree-sitter runtime in C (MIT)",
+    "openssl-src": "includes the OpenSSL 3 sources, built into the app on Windows and macOS (Apache-2.0)",
+    "libssh2-sys": "includes libssh2 (BSD-3-Clause)",
 }
 
 # Vendored licence files that belong to code the build does not compile (test data, build scripts, other toolchains):
@@ -94,27 +99,60 @@ NOT_COMPILED = [
     ("libgit2-sys", "libgit2/deps/winhttp/"),  # an import library for MinGW builds; not used with MSVC or on Unix
     ("libz-sys", "src/zlib/contrib/"),
     ("harfrust", "scripts/"),
+    # build-time Perl of the OpenSSL build (Text::Template's licence; copyright.pm matches the file name pattern)
+    ("openssl-src", "openssl/external/perl/"),
+    ("openssl-src", "openssl/util/perl/"),
 ]
 PROJECT_PAGE = "https://github.com/vladimirmoushkov/simple-git-desktop"  # UpdateCheck.ProjectSlug / update_check.rs
 
-# Crates that must not be linked: libgit2's OpenSSL backend would bring in the OpenSSL licence's advertising clause
-# (libgit2's COPYING carries it for streams/openssl_dynamic.h), which cannot be combined with the GPL. The git2 crate
-# is built with `default-features = false` (no `https`, no `ssh`), so none of these is in the build; this list makes
-# the audit fail if a change adds one.
-FORBIDDEN_CRATES = {"openssl-sys", "openssl-src", "openssl", "libssh2-sys", "native-tls"}
+# Crates that must not be linked, by name. `openssl` (the Rust wrapper) and `native-tls` are not needed anywhere: libgit2
+# and libssh2 call OpenSSL through `openssl-sys`. `banned_reason` has the rules that depend on a version.
+FORBIDDEN_CRATES = {"openssl", "native-tls"}
+
+
+def banned_reason(pkg) -> str | None:
+    """Why `pkg` must not be linked, or None.
+
+    The licence that conflicts with the GPL is the one of OpenSSL 1.x and older (the OpenSSL and SSLeay licences with
+    their advertising clause). OpenSSL 3 is Apache-2.0, which this project accepts. So `openssl-src` (the crate that
+    builds OpenSSL from source; its version is `<OpenSSL major>00.<minor>.<patch>+<OpenSSL version>`) is allowed from
+    300 on. `openssl-sys` is allowed because crates/sgd_core/build.rs fails the build when the OpenSSL it links is older
+    than 3. `libssh2-sys` is allowed: libssh2 is BSD-3-Clause."""
+    name, version = pkg["name"], pkg["version"]
+    if name in FORBIDDEN_CRATES:
+        return "this crate must not be linked (see FORBIDDEN_CRATES)"
+    if name == "openssl-src":
+        try:
+            major = int(version.split(".")[0])
+        except ValueError:
+            major = 0
+        if major < 300:
+            return f"openssl-src {version} builds OpenSSL before 3, whose licence cannot be combined with the GPL"
+    return None
+
 
 REVIEWED = [
     "libgit2/COPYING also carries the OpenSSL and SSLeay licence for 'portions of the OpenSSL headers' "
-    "(src/libgit2/streams/openssl_dynamic.h). That file is compiled only by libgit2's OpenSSL TLS backend; "
-    "the build has no `https` or `ssh` feature and no openssl crate (FORBIDDEN_CRATES), so it is not in the app. "
-    "The text still ships in the bundle, because it is part of libgit2's licence file.",
+    "(src/libgit2/streams/openssl_dynamic.h). The conflict with the GPL is the licence of OpenSSL 1.x and older "
+    "(advertising clause), and that is what this audit refuses: openssl-src before 300 is banned (banned_reason), and "
+    "crates/sgd_core/build.rs fails the build when the OpenSSL that openssl-sys links is older than 3. OpenSSL 3 is "
+    "Apache-2.0. The body of openssl_dynamic.h (the header is included, the code is not) and all of openssl_dynamic.c are "
+    "guarded by GIT_OPENSSL_DYNAMIC, which libgit2-sys's build.rs never defines (it defines GIT_OPENSSL for the OpenSSL "
+    "backend on Linux, GIT_WINHTTP on Windows and GIT_SECURE_TRANSPORT on macOS), so nothing of the code under that "
+    "licence is compiled. The text still ships in the bundle, because it is part of libgit2's licence file.",
+    "OpenSSL 3 (openssl-src 300+ on Windows and macOS, built into the app; the distribution's libssl3 on Linux, which "
+    "the packages depend on) is Apache-2.0 and has no NOTICE file, so Apache-2.0 section 4(d) asks for nothing beyond "
+    "the licence text, which the bundle has (openssl-src's openssl/LICENSE.txt). libssh2 (libssh2-sys, built from its "
+    "bundled source) is BSD-3-Clause; its COPYING is in the bundle. The Perl files of openssl-src (openssl/external/perl "
+    "and openssl/util/perl) only run during the build and are listed in NOT_COMPILED.",
     "libgit2 is GPL-2.0 (not 'or later') with a linking exception that allows linking into a program under "
     "other terms; the app (GPL-3.0-or-later) links it, which the exception permits. Changes to libgit2 itself "
     "stay GPL-2.0 with the same exception.",
-    "The app changes libgit2 in one place: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
+    "The app changes libgit2 in two places: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
     "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
     "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
-    "Windows' registry key. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
+    "Windows' registry key, and a patch to src/libgit2/transports/winhttp.c, so that WinHTTP follows relative and "
+    "http:// redirects as the other transports do. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
     "the crate's LICENSE files and libgit2/COPYING are unchanged, and the README next to it has the diff.",
     "self_cell: 'Apache-2.0 OR GPL-2.0-only': used under Apache-2.0 (GPL-2.0-only cannot be combined with GPL-3.0).",
     "ring: Apache-2.0 AND ISC; its LICENSE files (ISC, Apache-2.0 from BoringSSL, MIT for fiat) are in the bundle; "
@@ -254,7 +292,25 @@ def linked_packages(target: str):
         m = re.match(r"(\S+) v(\S+)", line)
         if m:
             in_tree.add((m.group(1), m.group(2)))
-    return [packages[p] for p in seen if (packages[p]["name"], packages[p]["version"]) in in_tree]
+    linked = [packages[p] for p in seen if (packages[p]["name"], packages[p]["version"]) in in_tree]
+    # Build dependencies whose code the build script compiles into the program (they are not "linked" crates, but their
+    # source is in the binary): openssl-src is OpenSSL 3, built by openssl-sys where its `vendored` feature is on.
+    # `cargo metadata` resolves features for every platform; `cargo tree` knows that Linux does not build openssl-src.
+    built = set()
+    for line in run(["cargo", "tree", "-p", ROOT_PACKAGE, "-e", "normal,build", "--target", target, "--prefix", "none",
+                     "-f", "{p}"] + cargo_flags()).splitlines():
+        m = re.match(r"(\S+) v(\S+)", line)
+        if m:
+            built.add((m.group(1), m.group(2)))
+    names = {p["name"] for p in linked}
+    for pkg in list(linked):
+        for wanted in COMPILED_BY_BUILD_SCRIPT.get(pkg["name"], ()):
+            for dep in nodes[pkg["id"]]["deps"]:
+                if packages[dep["pkg"]]["name"] == wanted and any(k["kind"] == "build" for k in dep["dep_kinds"]):
+                    if wanted not in names and (wanted, packages[dep["pkg"]]["version"]) in built:
+                        linked.append(packages[dep["pkg"]])
+                        names.add(wanted)
+    return linked
 
 
 def collect():
@@ -356,8 +412,9 @@ def analyse(entries):
             except (ValueError, IndexError) as error:
                 e["rank"], e["elected"], e["problems"] = 99, [], [f"cannot read the expression: {error}"]
         e["files"], e["vendored"], e["template"], e["from_root"] = [], [], None, False
-        if name in FORBIDDEN_CRATES:
-            e["problems"] = e["problems"] + ["this crate must not be linked (see FORBIDDEN_CRATES)"]
+        banned = banned_reason(pkg)
+        if banned:
+            e["problems"] = e["problems"] + [banned]
         if e["ours"]:
             continue
         folder = crate_folder(pkg)

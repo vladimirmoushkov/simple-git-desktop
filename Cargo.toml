@@ -122,8 +122,10 @@ log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-# libgit2 for the in-process reads of sgd_core: no network, no SSH (the C# app uses LibGit2Sharp the same way).
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+# libgit2 for the built-in Git engine of sgd_core: reads, writes and the network (clone, fetch, push over HTTPS and SSH).
+# HTTPS is WinHTTP on Windows, SecureTransport on macOS and OpenSSL 3 on Linux; SSH is libssh2 on OpenSSL 3 everywhere
+# (crates/sgd_core/Cargo.toml says where OpenSSL comes from; tools/gpui/licences.py says why that is allowed).
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2", "https", "ssh"] }
 
 [patch.crates-io]
 # libgit2-sys 0.18.8+1.9.7 as published, with one change: libgit2 no longer looks for git.exe on PATH or in the registry to guess a

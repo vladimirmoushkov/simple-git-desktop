@@ -964,6 +964,19 @@ fn collect_changes(
                 .as_ref()
                 .and_then(|tree| tree.get_path(Path::new(path)).ok())
                 .is_some_and(|entry| entry.filemode() == 0o160000);
+        if state.contains(git2::Status::INDEX_DELETED) && state.contains(git2::Status::WT_NEW) {
+            // `git rm --cached` of a file that is still there: Git lists the staged deletion and the untracked file
+            // as two records, libgit2 as one entry with both flags.
+            let mut deleted = plain_change(path);
+            deleted.index_code = 'D';
+            changes.push(deleted);
+            let mut untracked = plain_change(path);
+            untracked.index_code = '?';
+            untracked.worktree_code = '?';
+            untracked.is_untracked = true;
+            changes.push(untracked);
+            continue;
+        }
         let mut change = match workspace_change(path, state) {
             Some(change) => change,
             None => return Err(Decline::new("a change is a kind that is not described yet")),

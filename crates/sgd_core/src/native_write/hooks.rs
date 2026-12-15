@@ -4,13 +4,14 @@
 //! **Finding.** `core.hooksPath` when set (`~/` expanded; a relative path is relative to the folder the hooks run in,
 //! the checkout's root), otherwise `<common dir>/hooks`. A hook is active when a file of its exact name exists there
 //! (so `pre-commit.sample` never is); on Unix it must also be executable (Git ignores a hook that is not, with a
-//! hint), on Windows any such file is (Git's `access(X_OK)` is an existence check there).
+//! hint), on Windows any such file is (Git's `access(X_OK)` is an existence check there), and so is `<name>.exe`
+//! (Git strips the extension when it looks for a hook there).
 //!
 //! **Running.** Through `sh -c 'exec "$0" "$@"' <hook> <arguments>`: the shell finds the interpreter from the hook's
 //! `#!` line exactly like Git's own spawn does, so a Python hook runs under Python, not under `sh`. `sh` is
-//! `/bin/sh` on Unix and `bin\sh.exe` (then `usr\bin\sh.exe`) under the two fixed Git for Windows install folders
-//! (`%ProgramFiles%\Git` and `%LOCALAPPDATA%\Programs\Git`) on Windows, looked up only when an active hook exists, with
-//! no PATH or registry search. With an active hook and no `sh`, [`HookSet::ensure_runnable`] refuses *before* the
+//! `/bin/sh` on Unix and `bin\sh.exe` (then `usr\bin\sh.exe`) under the Git for Windows install roots the engine's
+//! configuration context finds (`git_for_windows_roots`: `%ProgramFiles%\Git` and `%LOCALAPPDATA%\Programs\Git`) on
+//! Windows, looked up only when an active hook exists, with no PATH or registry search. With an active hook and no `sh`, [`HookSet::ensure_runnable`] refuses *before* the
 //! caller writes anything.
 //!
 //! Working folder, standard input, arguments and environment follow githooks(5) and what a real hook sees (the oracle
@@ -87,6 +88,8 @@ pub struct HookSet {
     git_dir: PathBuf,
     common_dir: PathBuf,
     environment: Vec<(String, String)>,
+    /// Variables Git has set in its own environment by now, handed to every hook run from here on.
+    added: Vec<(String, String)>,
     shell: Option<PathBuf>,
     shell_roots: Vec<PathBuf>,
 }
@@ -114,11 +117,7 @@ impl HookSet {
             }
             None => Some(repo.commondir().join("hooks")),
         };
-        // The two fixed install folders of Git for Windows (owner decision 2), nothing else.
-        let roots: Vec<PathBuf> = [("ProgramFiles", Path::new("Git")), ("LOCALAPPDATA", Path::new("Programs/Git"))]
-            .iter()
-            .filter_map(|(variable, suffix)| git.variable(variable).map(|base| PathBuf::from(base).join(suffix)))
-            .collect();
+        let roots: Vec<PathBuf> = crate::config_context::git_for_windows_roots_in(&|name| git.variable(name));
         let mut environment: Vec<(String, String)> = git.process().environment().to_vec();
         environment.retain(|(key, _)| !is_repository_variable(key));
         HookSet {
@@ -127,26 +126,40 @@ impl HookSet {
             git_dir: repo.path().to_path_buf(),
             common_dir: repo.commondir().to_path_buf(),
             environment,
+            added: Vec::new(),
             shell: None,
             shell_roots: roots,
         }
     }
 
-    /// The hook `name`, when it is active.
+    /// The hook `name`, when it is active (on Windows also `name.exe`).
     pub fn find(&self, name: &str) -> Option<PathBuf> {
-        let path = self.directory.as_ref()?.join(name);
-        let metadata = std::fs::metadata(&path).ok()?;
-        if !metadata.is_file() {
-            return None;
+        let directory = self.directory.as_ref()?;
+        let mut candidates = vec![directory.join(name)];
+        if cfg!(windows) {
+            candidates.push(directory.join(format!("{name}.exe")));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return None;
+        for path in candidates {
+            let Ok(metadata) = std::fs::metadata(&path) else { continue };
+            if !metadata.is_file() {
+                continue;
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Some(path);
         }
-        Some(path)
+        None
+    }
+
+    /// Sets a variable for every hook run from now on, as Git does when it exports the author of a commit.
+    pub fn set_environment(&mut self, key: &str, value: &str) {
+        self.added.retain(|(existing, _)| existing != key);
+        self.added.push((key.to_string(), value.to_string()));
     }
 
     pub fn is_active(&self, name: &str) -> bool {
@@ -226,6 +239,14 @@ impl HookSet {
         }
         // Git runs hooks from the top of the checkout and says so with an empty prefix.
         command.env("GIT_PREFIX", "");
+        // In a linked worktree Git names the worktree's own Git folder.
+        if self.git_dir != self.common_dir {
+            let folder = self.git_dir.to_string_lossy().replace('\\', "/");
+            command.env("GIT_DIR", folder.trim_end_matches('/'));
+        }
+        for (key, value) in &self.added {
+            command.env(key, value);
+        }
         for (key, value) in extra_environment {
             command.env(key, value);
         }

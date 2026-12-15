@@ -90,6 +90,27 @@ fn compare(what: &str, g: &str, n: &str) -> Option<String> {
     // nothing and are not emulated, so the comparison leaves them out and the evidence counts them.
     let (g, dropped) = without_auto_merge(g);
     let (n, _) = without_auto_merge(n);
+    // DELIBERATE DEVIATION (G2 finding 8): a switch announces its ref updates (`reference-transaction prepared`)
+    // before the files change, where Git announces them after the checkout, so that a refusing hook or a cancel
+    // leaves the repository as it was. The same hook runs happen with the same arguments, input and environment;
+    // only the order of the blocks differs, so the switch is compared as a sorted set of blocks.
+    let canonical = |text: &str| -> String {
+        if what != "switch" {
+            return text.to_string();
+        }
+        let mut blocks: Vec<String> = Vec::new();
+        for line in text.lines() {
+            if line.starts_with("== ") || blocks.is_empty() {
+                blocks.push(String::new());
+            }
+            let last = blocks.last_mut().unwrap();
+            last.push_str(line);
+            last.push('\n');
+        }
+        blocks.sort();
+        blocks.concat()
+    };
+    let (g, n) = (canonical(&g), canonical(&n));
     let (g, n) = (g.as_str(), n.as_str());
     evidence(&format!("hooks {what} auto-merge blocks left out of the comparison"), dropped.to_string());
     evidence(&format!("hooks {what} git"), g.replace('\n', " | "));

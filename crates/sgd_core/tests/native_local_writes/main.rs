@@ -20,6 +20,7 @@ mod g2_f03_staged;
 mod g2_f04_lock_order;
 mod g2_f05_rename;
 mod g2_f08_head;
+mod g2_f09_hooks;
 mod g2_f10_config;
 mod g2_f11_state;
 mod g2_gaps;

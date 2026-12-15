@@ -16,8 +16,17 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Plain calls that look for or start Git, or build a command Git.
-const FORBIDDEN: [&str; 5] =
-    ["Git::find(", "Git::with_executable(", "Git::with_environment(", "GitProcess::new(", "existing_executables("];
+const FORBIDDEN: [&str; 8] = [
+    "Git::find(",
+    "Git::with_executable(",
+    "Git::with_environment(",
+    // Inside `impl Git`.
+    "Self::find(",
+    "Self::with_executable(",
+    "Self::with_environment(",
+    "GitProcess::new(",
+    "existing_executables(",
+];
 
 /// The attribute of a module that is test-only, or part of the headless self-checks only.
 const SELFCHECK_CFG: &str = "#[cfg(any(test, feature = \"selfcheck\"))]";
@@ -52,7 +61,15 @@ fn sources(directory: &Path, into: &mut Vec<PathBuf>) {
 /// The text with every `#[cfg(test)] mod name { ... }` block blanked (line breaks kept, so line numbers hold), and
 /// the names of the files that `#[cfg(test)] mod name;` declares. Braces inside strings, characters and comments do
 /// not count.
-fn without_test_modules(text: &str) -> (String, Vec<String>) {
+/// A `mod name;` that a test-only attribute declares, with the `#[path = "..."]` it names (relative to the folder of
+/// the declaring file, as rustc reads it for an outline module).
+#[derive(Debug, PartialEq, Eq)]
+struct Declared {
+    name: String,
+    path: Option<String>,
+}
+
+fn without_test_modules(text: &str) -> (String, Vec<Declared>) {
     let chars: Vec<char> = text.chars().collect();
     let mut output: Vec<char> = chars.clone();
     let mut declared = Vec::new();
@@ -65,17 +82,27 @@ fn without_test_modules(text: &str) -> (String, Vec<String>) {
             index += 1;
             continue;
         }
-        // The attribute, then more attributes, then the item.
+        // The attribute, then more attributes (a `#[path = "..."]` among them), then the item.
         let mut cursor = index;
+        let mut path: Option<String> = None;
         loop {
             while cursor < chars.len() && chars[cursor].is_whitespace() {
                 cursor += 1;
             }
             if chars.get(cursor) == Some(&'#') && chars.get(cursor + 1) == Some(&'[') {
+                let start = cursor;
                 while cursor < chars.len() && chars[cursor] != ']' {
                     cursor += 1;
                 }
                 cursor += 1;
+                let attribute: String = chars[start..cursor.min(chars.len())].iter().collect();
+                if let Some(rest) = attribute.strip_prefix("#[path") {
+                    let quoted: String =
+                        rest.chars().skip_while(|c| *c != '"').skip(1).take_while(|c| *c != '"').collect();
+                    if !quoted.is_empty() {
+                        path = Some(quoted);
+                    }
+                }
             } else {
                 break;
             }
@@ -89,7 +116,7 @@ fn without_test_modules(text: &str) -> (String, Vec<String>) {
         };
         let name: String = after_mod.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
         if after_mod[name.len()..].trim_start().starts_with(';') {
-            declared.push(name);
+            declared.push(Declared { name, path });
             index += 1;
             continue;
         }
@@ -229,17 +256,37 @@ fn calls(text: &str) -> Vec<(usize, String)> {
         if line.contains("Git>::find") || line.contains("Git>::with_") {
             found.push((number + 1, "<Git>::find".to_string()));
         }
-        // `Command::new(<something that names Git or an executable>)`.
-        let mut from = 0;
-        while let Some(at) = line[from..].find("Command::new(") {
-            let start = from + at + "Command::new(".len();
-            let argument = line[start..].split(')').next().unwrap_or("").to_ascii_lowercase();
-            if argument.contains("git") || argument.contains("executable") {
-                found.push((number + 1, "Command::new(<git path>)".to_string()));
+    }
+    // `Command::new(<something that names Git or an executable>)`, the argument possibly on the next lines.
+    let mut from = 0;
+    while let Some(at) = text[from..].find("Command::new(") {
+        let position = from + at;
+        let start = position + "Command::new(".len();
+        from = start;
+        let line_start = text[..position].rfind('\n').map_or(0, |n| n + 1);
+        if text[line_start..position].trim_start().starts_with("//") {
+            continue;
+        }
+        let mut depth = 1;
+        let mut end = start;
+        for (offset, c) in text[start..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
             }
-            from = start;
+            if depth == 0 {
+                end = start + offset;
+                break;
+            }
+        }
+        let argument = text[start..end].to_ascii_lowercase();
+        if argument.contains("git") || argument.contains("executable") {
+            let number = text[..position].matches('\n').count() + 1;
+            found.push((number, "Command::new(<git path>)".to_string()));
         }
     }
+    found.sort();
     found
 }
 
@@ -247,13 +294,38 @@ fn is_tooling(relative: &str) -> bool {
     TOOLING.iter().any(|folder| relative.starts_with(folder))
 }
 
-/// The files `#[cfg(test)] mod name;` declares in the file `relative` (and the folders of their own modules).
-fn declared_files(relative: &str, names: &[String]) -> Vec<String> {
+/// The files `#[cfg(test)] mod name;` declares in the file `relative` (and the folders of their own modules). With
+/// `#[path = "x.rs"]` the file is `x.rs` in the declaring file's own folder, whatever the module's name.
+fn declared_files(relative: &str, declared: &[Declared]) -> Vec<String> {
     let path = Path::new(relative);
     let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
     let folder = path.parent().unwrap().to_string_lossy().into_owned();
-    let base = if ["lib", "main", "mod"].contains(&stem.as_str()) { folder } else { format!("{folder}/{stem}") };
-    names.iter().flat_map(|name| [format!("{base}/{name}.rs"), format!("{base}/{name}/")]).collect()
+    let base =
+        if ["lib", "main", "mod"].contains(&stem.as_str()) { folder.clone() } else { format!("{folder}/{stem}") };
+    let mut files = Vec::new();
+    for item in declared {
+        match &item.path {
+            Some(explicit) => {
+                let mut parts: Vec<&str> = folder.split('/').collect();
+                let explicit = explicit.replace('\\', "/");
+                for part in explicit.split('/') {
+                    match part {
+                        "." | "" => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        other => parts.push(other),
+                    }
+                }
+                files.push(parts.join("/"));
+            }
+            None => {
+                files.push(format!("{base}/{}.rs", item.name));
+                files.push(format!("{base}/{}/", item.name));
+            }
+        }
+    }
+    files
 }
 
 /// The problems in `files` (path relative to `crates` with `/`, and the text).
@@ -347,6 +419,55 @@ fn a_planted_call_is_caught() {
     let extra = "fn more() {\n    Git::with_executable(p);\n    Git::with_executable(q);\n}\n";
     let problems = scan(&[("sgd_core/src/lib.rs".to_string(), extra.to_string())]);
     assert!(problems.iter().any(|p| p.contains("2 lines with Git::with_executable(")), "{problems:?}");
+}
+
+#[test]
+fn a_path_attribute_names_the_exempt_file_relative_to_the_declaring_folder() {
+    let call = "fn x() {\n    Git::find();\n}\n";
+    let declaring = "#[cfg(test)]\n#[path = \"native_patch_parity_tests.rs\"]\nmod parity_tests;\n";
+    // Positive: the file `#[path]` names is exempt, in the declaring file's folder.
+    let files = vec![
+        ("sgd_core/src/native_patch.rs".to_string(), declaring.to_string()),
+        ("sgd_core/src/native_patch_parity_tests.rs".to_string(), call.to_string()),
+    ];
+    assert_eq!(scan(&files), Vec::<String>::new());
+    // Negative: the file the module's name alone would suggest is not exempt when `#[path]` points elsewhere, and a
+    // file of that name elsewhere is read.
+    let files = vec![
+        ("sgd_core/src/native_patch.rs".to_string(), declaring.to_string()),
+        ("sgd_core/src/native_patch/parity_tests.rs".to_string(), call.to_string()),
+        ("sgd_core/src/other/native_patch_parity_tests.rs".to_string(), call.to_string()),
+    ];
+    assert_eq!(
+        scan(&files),
+        [
+            "sgd_core/src/native_patch/parity_tests.rs:2: Git::find(",
+            "sgd_core/src/other/native_patch_parity_tests.rs:2: Git::find("
+        ]
+    );
+    // `..` climbs out of the folder, as rustc reads it.
+    let up = "#[cfg(test)]\n#[path = \"../shared/tests.rs\"]\nmod shared;\n";
+    let files = vec![
+        ("sgd_core/src/a/b.rs".to_string(), up.to_string()),
+        ("sgd_core/src/shared/tests.rs".to_string(), call.to_string()),
+    ];
+    assert_eq!(scan(&files), Vec::<String>::new());
+}
+
+#[test]
+fn self_calls_and_a_command_across_lines_are_caught() {
+    for (code, what) in [
+        ("let _ = Self::find();", "Self::find"),
+        ("let _ = Self::with_executable(p);", "Self::with_executable"),
+        ("let _ = Self::with_environment(p, []);", "Self::with_environment"),
+        ("let _ = std::process::Command::new(\n        git_path,\n    );", "a command across lines"),
+        ("let _ = Command::new(\n        common::git_executable(),\n    );", "a command with a call across lines"),
+    ] {
+        let source = format!("fn production() {{\n    {code}\n}}\n");
+        let problems = scan(&[("sgd_workspace/src/planted.rs".to_string(), source)]);
+        assert_eq!(problems.len(), 1, "{what}: {problems:?}");
+        assert!(problems[0].starts_with("sgd_workspace/src/planted.rs:2:"), "{what}: {problems:?}");
+    }
 }
 
 #[test]

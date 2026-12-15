@@ -68,7 +68,7 @@ fn a_failed_init_removes_only_what_it_made() {
     let fresh = sb.path("fresh/inner");
     init(&native(), &fresh, "bad..name").expect_err("the same failure");
     assert!(!fresh.exists(), "the folder the call made must be gone");
-    assert!(sb.path("fresh").exists() || !sb.path("fresh").exists());
+    assert!(!sb.path("fresh").exists(), "no folder the call made may stay");
     // a path that is a file is refused and the file stays
     let file = sb.path("file.txt");
     std::fs::write(&file, "x").unwrap();

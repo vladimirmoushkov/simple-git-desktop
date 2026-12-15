@@ -13,48 +13,13 @@ use std::sync::{Arc, Mutex};
 
 const FUNCTION_LINE_BYTES: usize = 80;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Modified,
-    Added,
-    Deleted,
-}
-
 /// C#: `GitPatchFormat.NeedsQuoting`.
 pub(crate) fn needs_quoting(path: &str) -> bool {
     path.chars().any(|c| (c as u32) < 0x20 || c == '"' || c == '\\' || c == '\u{7f}')
 }
 
-/// diff.c builtin_diff/fill_metainfo for a regular non-executable file without a mode change.
-pub(crate) fn header(path: &str, kind: Kind, old_abbreviation: &str, new_abbreviation: &str) -> String {
-    let tab = if path.contains(' ') { "\t" } else { "" };
-    let mut text = String::new();
-    text.push_str(&format!("diff --git a/{path} b/{path}\n"));
-    match kind {
-        Kind::Added => {
-            text.push_str("new file mode 100644\n");
-            text.push_str(&format!("index {old_abbreviation}..{new_abbreviation}\n"));
-            text.push_str("--- /dev/null\n");
-            text.push_str(&format!("+++ b/{path}{tab}\n"));
-        }
-        Kind::Deleted => {
-            text.push_str("deleted file mode 100644\n");
-            text.push_str(&format!("index {old_abbreviation}..{new_abbreviation}\n"));
-            text.push_str(&format!("--- a/{path}{tab}\n"));
-            text.push_str("+++ /dev/null\n");
-        }
-        Kind::Modified => {
-            text.push_str(&format!("index {old_abbreviation}..{new_abbreviation} 100644\n"));
-            text.push_str(&format!("--- a/{path}{tab}\n"));
-            text.push_str(&format!("+++ b/{path}{tab}\n"));
-        }
-    }
-    text
-}
-
 /// What follows the extended header lines of a file pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // not yet used outside `native_patch`
 pub(crate) enum Body {
     /// `--- a/..` and `+++ b/..` lines; the hunks follow (added by `rebuild`).
     Hunks,
@@ -68,9 +33,11 @@ pub(crate) enum Body {
 /// `builtin_diff`): `new file mode` / `deleted file mode` / `old mode` + `new mode`, an `index` line when the objects
 /// differ (with the mode only when it did not change), then the file lines. `old_mode` or `new_mode` None: that side
 /// does not exist. The abbreviations are those of `abbreviate` (the absent side's is the zero id's).
-#[allow(dead_code)] // not yet constructed outside `native_patch`
 pub(crate) struct PairHeader<'a> {
+    /// The new path (the only path unless this is a rename).
     pub path: &'a str,
+    /// The old path and the similarity percentage of a rename (`rename from`, `rename to`).
+    pub rename: Option<(&'a str, u64)>,
     pub old_mode: Option<u32>,
     pub new_mode: Option<u32>,
     pub old_abbreviation: &'a str,
@@ -79,16 +46,20 @@ pub(crate) struct PairHeader<'a> {
     pub body: Body,
 }
 
-#[allow(dead_code)] // not yet called: used by the native patch inputs in `native_patch`
 pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
     let path = pair.path;
+    let from_path = pair.rename.map_or(path, |(from, _)| from);
     let tab = if path.contains(' ') { "\t" } else { "" };
-    let mut text = format!("diff --git a/{path} b/{path}\n");
+    let from_tab = if from_path.contains(' ') { "\t" } else { "" };
+    let mut text = format!("diff --git a/{from_path} b/{path}\n");
     match (pair.old_mode, pair.new_mode) {
         (None, Some(mode)) => text.push_str(&format!("new file mode {mode:06o}\n")),
         (Some(mode), None) => text.push_str(&format!("deleted file mode {mode:06o}\n")),
         (Some(old), Some(new)) if old != new => text.push_str(&format!("old mode {old:06o}\nnew mode {new:06o}\n")),
         _ => {}
+    }
+    if let Some((from, percent)) = pair.rename {
+        text.push_str(&format!("similarity index {percent}%\nrename from {from}\nrename to {path}\n"));
     }
     if !pair.same_object {
         let mode = match (pair.old_mode, pair.new_mode) {
@@ -97,11 +68,11 @@ pub(crate) fn pair_header(pair: &PairHeader<'_>) -> String {
         };
         text.push_str(&format!("index {}..{}{mode}\n", pair.old_abbreviation, pair.new_abbreviation));
     }
-    let from = if pair.old_mode.is_some() { format!("a/{path}") } else { "/dev/null".to_string() };
+    let from = if pair.old_mode.is_some() { format!("a/{from_path}") } else { "/dev/null".to_string() };
     let to = if pair.new_mode.is_some() { format!("b/{path}") } else { "/dev/null".to_string() };
     match pair.body {
         Body::Hunks => {
-            let from_tab = if pair.old_mode.is_some() { tab } else { "" };
+            let from_tab = if pair.old_mode.is_some() { from_tab } else { "" };
             let to_tab = if pair.new_mode.is_some() { tab } else { "" };
             text.push_str(&format!("--- {from}{from_tab}\n+++ {to}{to_tab}\n"));
         }

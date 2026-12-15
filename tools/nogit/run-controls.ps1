@@ -15,8 +15,8 @@
   Controls (the baseline app is the positive control: it launches Git at start-up):
     A1  baseline app, real PATH            expect: job sees Git processes
     A2  baseline app, tripwire first       expect: job sees Git, tripwire logs the same number of launches
-    A4  baseline app, real Git, fake system config  expect: trace says clean (proves the marker detector; needs -MarkerFixture,
-        a marker-untracked fixture)
+    A4  baseline app, real Git, fake system config  expect: the traced change count is one lower than the fixture has (proves
+        the marker detector; needs -MarkerFixture, a -Kind marker fixture; a marker-untracked fixture works through the note)
     A5  baseline app, real Git, NO fake config      expect: trace reports the dirty checkout and the marker rules raise nothing
         (the negative control of A4: a run that passes the marker check; needs -MarkerFixture)
     A6  baseline app, seeded lane (no Git on PATH) expect: nothing launched (the baseline's start-up uses PATH only) and the
@@ -39,6 +39,8 @@ param(
     [Parameter(Mandatory)] [string] $App,
     [Parameter(Mandatory)] [string] $Fixture,
     [string] $MarkerFixture,
+    # The built example crates/sgd_core/examples/config_probe.exe (libgit2 only): enables control A7.
+    [string] $ConfigProbe,
     [string] $ProbeTools = (Join-Path $PSScriptRoot '..\..\artifacts\nogit\proof\probe-tools'),
     [string] $OutDir = (Join-Path $PSScriptRoot '..\..\artifacts\nogit\proof\gate'),
     [int] $TimeoutSec = 45
@@ -129,10 +131,12 @@ $null = Invoke-Control -Id A3 -Title 'baseline app, Git absent (failed launches)
 if ($MarkerFixture) {
     $marker = (Resolve-Path -LiteralPath $MarkerFixture).Path
     $null = Invoke-Control -Id A4 -Title 'marker: baseline applies the fake system config' -Lane real -Exe $App -Arguments ('"' + $marker + '"') -App `
-        -Repo $marker -ApplyMarker -Expect 'trace reports "no changes" (the marker fired); the control proves the detector' `
-        -WhatCatchesIt 'trace note (marker check in run-gate.ps1)' -Check {
-            param($r, $out, $facts)
-            [pscustomobject]@{ Ok = [bool]$facts.noChangesNote; Why = "clean reported = $($facts.noChangesNote) (system config applied through GIT_CONFIG_SYSTEM)" }
+        -Repo $marker -ApplyMarker -MarkerExpectation -Expect 'the marker fired: the traced change count is one lower than the fixture has (count fixture) or the trace says "no changes" (marker-untracked fixture)' `
+        -WhatCatchesIt 'traced change count or trace note (marker check in run-gate.ps1)' -Check {
+            param($r, $out, $facts, $analysis)
+            $fired = @($analysis.Reasons | Where-Object { $_ -like 'marker:*' -and $_ -like '*change(s)*' }).Count -gt 0
+            $ok = $fired -or ($null -eq $facts.changeCount -and [bool]$facts.noChangesNote)
+            [pscustomobject]@{ Ok = $ok; Why = "count = $($facts.changeCount), marker reason raised = $fired, clean reported = $($facts.noChangesNote) (system config applied through GIT_CONFIG_SYSTEM)" }
         }
     # A5: the negative control. The same fixture and Git, no fake configuration: the checkout is dirty, the trace
     # says so, and the marker rules of the gate raise nothing (the run passes the marker check; it still launches Git).
@@ -141,10 +145,34 @@ if ($MarkerFixture) {
         -WhatCatchesIt 'nothing: this is the passing run that makes A4 meaningful' -Check {
             param($r, $out, $facts, $analysis)
             $markerReasons = @($analysis.Reasons | Where-Object { $_ -like 'marker*' -or $_ -like 'trace: the checkout was reported clean*' })
-            [pscustomobject]@{ Ok = (-not $facts.noChangesNote) -and ($markerReasons.Count -eq 0) -and $facts.first; Why = "clean reported = $($facts.noChangesNote), first diff = $($facts.first), marker reasons = $($markerReasons.Count)" }
+            [pscustomobject]@{ Ok = (-not $facts.noChangesNote) -and ($markerReasons.Count -eq 0) -and $facts.first; Why = "count = $($facts.changeCount), clean reported = $($facts.noChangesNote), first diff = $($facts.first), marker reasons = $($markerReasons.Count)" }
         }
 } else {
-    Write-Host 'A4/A5 (marker detector controls) skipped: pass -MarkerFixture <dir made by new-fixture.ps1 -Kind marker-untracked>.'
+    Write-Host 'A4/A5 (marker detector controls) skipped: pass -MarkerFixture <dir made by new-fixture.ps1 -Kind marker (or marker-untracked)>.'
+}
+
+# A7: libgit2's own guess of the system folder. config_probe (libgit2 only, starts no process) reads the marker key of the
+# marker fixture's configuration: with the fake Git first on PATH, libgit2 finds git.exe there, trims \cmd, reads the fake
+# <root>\etc\gitconfig, and returns the marker value; with Git absent from PATH it does not. This proves the marker
+# detector sees that route (the one the baseline and a candidate share), not only the Git command line (A4).
+if ($ConfigProbe) {
+    $probe = (Resolve-Path -LiteralPath $ConfigProbe).Path
+    Copy-Item $probe (Join-Path $toolsCopy 'config_probe.exe') -Force
+    $probe = Join-Path $toolsCopy 'config_probe.exe'
+    $probeRepo = if ($MarkerFixture) { $marker } else { $Fixture }
+    $null = Invoke-Control -Id A7 -Title 'libgit2 PATH guess: fake Git first on PATH' -Lane tripwire -Exe $probe -Arguments ('"' + $probeRepo + '" sgdgate.marker') `
+        -Expect 'prints the marker value: libgit2 read the fake system configuration through git.exe on PATH; no process started' -WhatCatchesIt 'the marker (config value, and in the gate the change count)' -Check {
+            param($r, $out, $facts)
+            $ok = ($out -match 'fake-system-config-was-read') -and (($r.Children - $r.AllowedChildren) -eq 0) -and ($r.TripwireHits -eq 0)
+            [pscustomobject]@{ Ok = $ok; Why = "libgit2 answered '$out'; children=$($r.Children - $r.AllowedChildren) tripwire=$($r.TripwireHits)" }
+        }
+    $null = Invoke-Control -Id A8 -Title 'libgit2 PATH guess: Git absent from PATH' -Lane absent -Exe $probe -Arguments ('"' + $probeRepo + '" sgdgate.marker') `
+        -Expect 'prints none: without a git.exe on PATH libgit2 finds no fake system configuration (the machine''s real Git has no marker key)' -WhatCatchesIt 'nothing to catch (negative control of A7)' -Check {
+            param($r, $out, $facts)
+            [pscustomobject]@{ Ok = ($out -eq 'none'); Why = "libgit2 answered '$out'" }
+        }
+} else {
+    Write-Host 'A7/A8 (libgit2 PATH-guess controls) skipped: pass -ConfigProbe <config_probe.exe built from crates/sgd_core/examples>.'
 }
 
 # A6: the seeded lane. The seeds (GitPath in settings.json, SIMPLE_GIT_DESKTOP_GIT, locations cache, ProgramData) are only

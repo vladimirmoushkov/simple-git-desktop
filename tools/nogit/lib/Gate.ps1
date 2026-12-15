@@ -166,11 +166,14 @@ function New-TripwireLayout {
     $forward = $ignoreFile -replace '\\', '/'
     "[core]`n`texcludesFile = $forward`n[sgdgate]`n`tmarker = fake-system-config-was-read`n" |
         Set-Content -LiteralPath (Join-Path $fake 'etc\gitconfig') -Encoding ascii -NoNewline
-    # %ProgramData%\Git\config is a configuration scope of its own (libgit2 and Git read it; PROGRAMDATA can be overridden
-    # per process). The seeded lane points ProgramData here, with the same marker.
+    # %ProgramData%\Git\config is the legitimate Windows system scope: a correct candidate reads and applies it (contract
+    # section 4). The seeded lane therefore points ProgramData at a HARMLESS file (no excludesFile, no marker): the lane
+    # proves the override is honoured without failing a candidate that does the right thing. The marker stays only where a
+    # correct candidate must never read: the PATH git's etc\gitconfig, a saved GitPath, git-locations-v1.json,
+    # SIMPLE_GIT_DESKTOP_GIT.
     $programData = Join-Path $Root 'programdata'
     New-Item -ItemType Directory -Force (Join-Path $programData 'Git') | Out-Null
-    "[core]`n`texcludesFile = $forward`n[sgdgate]`n`tmarker = fake-programdata-config-was-read`n" |
+    "[sgdgate]`n`tprogramdata = harmless`n" |
         Set-Content -LiteralPath (Join-Path $programData 'Git\config') -Encoding ascii -NoNewline
     if (Test-Path $Log) { Remove-Item $Log -Force }
     [pscustomobject]@{
@@ -309,8 +312,8 @@ function Invoke-GateLane {
         tripwire  the tripwire first on PATH, inside a fake Git-for-Windows layout whose etc\gitconfig carries the marker.
         seeded    PATH without any Git (as in absent), and the tripwire reachable ONLY the other ways the app finds a Git: a
                   saved GitPath in the private settings.json, SIMPLE_GIT_DESKTOP_GIT, a git-locations-v1.json beside the
-                  settings (naming the fake system configuration), and a ProgramData override whose Git\config carries
-                  the marker.
+                  settings (naming the fake system configuration), and a ProgramData override whose Git\config is
+                  HARMLESS (no marker: that file is the legitimate Windows system scope, a correct candidate applies it).
         real      the owner's PATH unchanged (used for the baseline positive control only).
       -Phase 2 is the reopen launch of one run (same home, settings, caches and tripwire log; separate result files).
     #>

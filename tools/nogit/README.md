@@ -10,7 +10,7 @@ real Git as the oracle to prepare fixtures before a measured run.
 | `run-gate.ps1` | The gate. One command, prints `PASS` or `FAIL` with counts, keeps logs. Windows. |
 | `run-controls.ps1` | The positive, grandchild, failed-launch and negative controls, and the table of what each detector sees. Windows. |
 | `new-fixture.ps1` | Prepares disposable fixture repositories (`marker`, `marker-untracked`, `plain`, `linked`, `unborn`) with an expectation file. |
-| `scan-launch-plans.ps1`, `scan-allow.txt` | The source scan: fails when a launch plan or argument list in `crates/` names Git. Cross-platform (`pwsh`). |
+| `scan-launch-plans.ps1`, `scan-allow.txt`, `scan-fixture/` | The source scan: fails when a launch plan or argument list in `crates/` names Git. Cross-platform (`pwsh`). `-SelfTest` scans the planted launches of `scan-fixture/` (the positive control). |
 | `scrub-logs.ps1` | Replaces the account name in evidence files with `%USERPROFILE%`. |
 | `build-probe-tools.ps1` | Builds the control programs in `probe-tools/` (its own Cargo workspace, no dependencies). |
 | `probe-tools/` | `git.exe` (the tripwire), `spawn-chain.exe` (starts `cmd.exe`/git/failing launches), `noop.exe`. |
@@ -62,7 +62,7 @@ Each run has three lanes and all must pass.
 * **seeded** (Git only through the seeds): `PATH` has no Git (as in `absent`), and the tripwire is reachable only the
   other ways the app finds a Git: a saved `GitPath` in the private `settings.json`, `SIMPLE_GIT_DESKTOP_GIT`, a
   `git-locations-v1.json` beside the settings (an entry keyed like `locations.rs` keys it, naming the fake system
-  configuration with the marker) and a `ProgramData` override whose `Git\config` carries the marker. Control A6 records what the
+  configuration with the marker) and a `ProgramData` override whose `Git\config` is **harmless**: `%ProgramData%\Git\config` is the legitimate Windows system scope (contract section 4), a correct candidate reads and applies it, so a marker there would fail the right behaviour. The marker sits only where a correct candidate must never read: the PATH git's `etc\gitconfig`, the saved `GitPath`, `git-locations-v1.json` and `SIMPLE_GIT_DESKTOP_GIT`. Control A6 records what the
   baseline does with them: its start-up finds Git through `PATH` only (`Git::find`), so with no Git on `PATH` it starts nothing and
   the seeds are inert there (the saved `GitPath` is read and kept; it serves credential and SSH tool lookups). The lane
   exists for the candidate: a build that starts to follow a seed reaches the tripwire here. (The registry stays untouched: a launch of the real
@@ -101,7 +101,10 @@ cannot be checked is a failure, never a silent pass. The older `marker-untracked
 file) works with today's driver through the "no changes" note.
 `run-controls.ps1` proves the detector: A4 hands the baseline the same fake file as `GIT_CONFIG_SYSTEM`; it applies it and the
 trace reports a clean checkout. A5 is the negative control, the same run without the fake file: the trace reports the dirty
-checkout and the marker rules raise nothing (a run that passes the marker check). T1 to T5 run the trace analysis on
+checkout and the marker rules raise nothing (a run that passes the marker check). A7 and A8 (`-ConfigProbe`, the example
+`crates/sgd_core/examples/config_probe.rs`, libgit2 only) prove the route the gate cannot see as a launch: with the fake Git
+first on `PATH`, libgit2's own guess of the Windows system folder reads the fake `etc\gitconfig` and returns the marker value;
+with no Git on `PATH` it does not. T1 to T5 run the trace analysis on
 synthetic traces (count right, count too low, no count, idle too short, idle long enough).
 (An earlier design used a CRLF file and `core.autocrlf`; it cannot work, because Git decides "modified" from the file
 size recorded in the index before it converts line endings.)
@@ -135,13 +138,13 @@ or `existing_executables`) and by the in-app counter. The gate's verdict is ther
 
 ## Trace contract the gate needs (for lane A's driver)
 
-`crates/sgd_app/src/bench.rs` has no idle scenario and writes no change count. The gate expects two additions; until the
-driver has them the checks below FAIL on purpose (they never pass unchecked):
+The gate relies on two things the bench driver (`crates/sgd_app/src/bench.rs`) writes; a build without them FAILS the marker
+and idle checks on purpose (they never pass unchecked):
 
-* `{"ev":"changes","count":<n>}` after `usable`: the number of changed paths the workspace shows (unstaged plus staged, as
-  `cold_first_diff` counts them for `has_changes`). The `marker` fixture expects 2.
-* The option `idleSeconds` (`SIMPLE_GIT_DESKTOP_BENCH_OPTIONS`, a JSON object of strings, read with `sgd_trace::option`):
-  after the first diff the driver waits that many seconds before it writes `end`.
+* `{"ev":"changes","count":<n>,"unstaged":<u>,"staged":<s>}` after `usable` (in `cold_first_diff`): the number of changed
+  paths the workspace shows. The `marker` fixture expects 2.
+* The trace option `idleSeconds` (`SIMPLE_GIT_DESKTOP_BENCH_OPTIONS`, a JSON object of strings, read with
+  `sgd_trace::option`): `Driver::run` waits that many seconds after the scenario, before `end`.
 
 ### The idle scenario
 
@@ -161,7 +164,9 @@ sees it. The README of the first version said such a child "would show as other 
 * services, WMI and Task Scheduler;
 * MSIX activation (the package runs under the Store's own host).
 
-The mitigation is `scan-launch-plans.ps1`: no launch plan or argument list in `crates/` may name Git. The scan is a tripwire
+The mitigation is `scan-launch-plans.ps1`: no launch plan or argument list in `crates/` may name Git. The scan reads every production file, skipping only the item that follows `#[cfg(test)]` or `#[test]` (brace-matched, aware of
+strings and comments), and finds names in one literal (`"cmd /c git status"`, `"git --no-pager show"`) and launches whose argument is a
+variable named for git. `-SelfTest` proves it on planted launches. It is a tripwire
 for the code review, not a proof (a command built from pieces escapes it); `scan-allow.txt` is the inventory of what still
 names Git and must be empty when the migration is complete. Run the scan together with the gate.
 

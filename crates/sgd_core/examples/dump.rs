@@ -69,7 +69,8 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let started = Instant::now();
-    let git = Git::find()?;
+    // `--route native` uses the built-in engine (no Git program at all); the others use the installed Git.
+    let git = if route == ReadRoute::Native { Git::native(Vec::new()) } else { Git::find()? };
     eprintln!(
         "# find: {:.1} ms ({})",
         ms(started),

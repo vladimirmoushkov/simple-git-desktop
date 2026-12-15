@@ -127,6 +127,42 @@ impl Server {
     }
 }
 
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts a one-purpose server of `fixture_server.py` (`--mode negotiate|basic|redirect|silent|certswap|hang`), which
+/// ends with the returned value or with this test binary.
+pub fn fixture(name: &str, args: &[&str]) -> Server {
+    let init = init();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("fixture_server.py");
+    let root = init.root.join("fixtures").join(name);
+    remove_all(&root);
+    start(&init.python, &script, &root, args)
+}
+
+/// A new test CA and a server certificate signed by it, in a folder of this run: (certificate, key, the certificate in
+/// DER form).
+pub fn certificate(folder: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let root = init().root.clone();
+    let (cert, key) = make_certificate(&root, folder);
+    let openssl = find_program(&["openssl.exe", "openssl"]).expect("openssl");
+    let der = root.join(folder).join("leaf.der");
+    let status = Command::new(openssl)
+        .args(["x509", "-outform", "der", "-in"])
+        .arg(&cert)
+        .arg("-out")
+        .arg(&der)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("run openssl");
+    assert!(status.success(), "openssl x509 (leaf der)");
+    (cert, key, der)
+}
+
 fn find_program(names: &[&str]) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for directory in std::env::split_paths(&path) {

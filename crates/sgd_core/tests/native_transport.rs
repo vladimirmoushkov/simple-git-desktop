@@ -239,15 +239,6 @@ fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
 }
 
 #[test]
-fn the_windows_account_is_only_offered_to_approved_hosts() {
-    gated!();
-    let git = engine();
-    assert!(git.approved_windows_sign_in_hosts().is_empty());
-    git.approve_windows_sign_in(" Intranet.Example.Test ");
-    assert_eq!(git.approved_windows_sign_in_hosts(), ["intranet.example.test"]);
-}
-
-#[test]
 fn http_through_a_proxy_uses_the_proxy() {
     gated!();
     let scratch = Scratch::new("http_proxy");

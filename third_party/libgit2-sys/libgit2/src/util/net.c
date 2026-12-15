@@ -977,6 +977,15 @@ int git_net_url_apply_redirect(
 			goto done;
 		}
 
+		/*
+		 * Simple Git Desktop: user information in a redirect target is never used. A server could hand out
+		 * `https://user:password@host/` (or `%00:%00@host`, which WinHTTP read as "use the Windows account").
+		 */
+		git__free(tmp.username);
+		tmp.username = NULL;
+		git__free(tmp.password);
+		tmp.password = NULL;
+
 		git_net_url_swap(url, &tmp);
 	}
 

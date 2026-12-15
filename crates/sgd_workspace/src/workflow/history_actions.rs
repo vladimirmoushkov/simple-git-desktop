@@ -1161,4 +1161,117 @@ mod tests {
         assert!(!is_inside(Path::new(&root), Path::new(&sibling)));
         assert!(is_inside(Path::new(&root), Path::new(&root)));
     }
+
+    // -------------------------------------------------------------------------------------------- write_patch
+
+    /// A disposable checkout with one tracked file edited in the working folder, made with the system Git under a
+    /// private configuration (the environment is passed to the child process, never set for this one).
+    struct Checkout {
+        root: PathBuf,
+    }
+
+    impl Checkout {
+        fn new(name: &str, content_before: &str, content_after: &str) -> Checkout {
+            let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("sgd-write-patch-{name}-{}-{unique}", std::process::id()));
+            std::fs::create_dir_all(root.join("repo")).unwrap();
+            std::fs::write(root.join("gitconfig"), "").unwrap();
+            let checkout = Checkout { root };
+            checkout.git(&["init", "--quiet", "--initial-branch=main"]);
+            for (key, value) in
+                [("user.name", "Fixture Author"), ("user.email", "fixture@example.com"), ("core.autocrlf", "false")]
+            {
+                checkout.git(&["config", key, value]);
+            }
+            std::fs::write(checkout.repo().join("a.txt"), content_before).unwrap();
+            checkout.git(&["add", "-A"]);
+            checkout.git(&["commit", "--quiet", "-m", "base"]);
+            std::fs::write(checkout.repo().join("a.txt"), content_after).unwrap();
+            checkout
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.root.join("repo")
+        }
+
+        fn git(&self, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .current_dir(self.repo())
+                .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+
+        fn folder(&self) -> PathBuf {
+            let folder = self.root.join("out");
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.folder())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Checkout {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn export(checkout: &Checkout, target: &Path, cancel: &Cancel) -> anyhow::Result<()> {
+        let git = sgd_core::Git::native(Vec::new());
+        let location = git.open(&checkout.repo())?;
+        write_patch(&git, &location, &request(&checkout.repo().display().to_string(), "a.txt"), target, cancel)
+    }
+
+    #[test]
+    fn write_patch_replaces_an_existing_target_and_leaves_no_temporary_file() {
+        let checkout = Checkout::new("replace", "one\n", "one\ntwo\n");
+        let target = checkout.folder().join("a.patch");
+        std::fs::write(&target, "old patch\n").unwrap();
+        export(&checkout, &target, &Cancel::new()).expect("exported");
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.starts_with("diff --git a/a.txt b/a.txt"), "{written}");
+        assert!(written.contains("+two"));
+        assert_eq!(checkout.names(), ["a.patch"], "only the target is left");
+    }
+
+    #[test]
+    fn a_cancelled_write_patch_keeps_the_existing_target_and_removes_the_temporary_file() {
+        let checkout = Checkout::new("cancelled", "one\n", "one\ntwo\n");
+        let target = checkout.folder().join("a.patch");
+        std::fs::write(&target, "old patch\n").unwrap();
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let error = export(&checkout, &target, &cancel).expect_err("cancelled");
+        assert!(sgd_core::is_cancelled(&error), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old patch\n", "the existing patch is kept");
+        assert_eq!(checkout.names(), ["a.patch"], "the temporary file is removed");
+    }
+
+    #[test]
+    fn a_failed_write_patch_keeps_the_existing_target_and_removes_the_temporary_file() {
+        // Over the export limit for the built-in engine: the export fails before the first byte is written.
+        let big = "a line of text that is long enough\n".repeat(150_000);
+        let checkout = Checkout::new("failed", &big, &format!("{big}one more\n"));
+        let target = checkout.folder().join("a.patch");
+        std::fs::write(&target, "old patch\n").unwrap();
+        export(&checkout, &target, &Cancel::new()).expect_err("over the export limit");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old patch\n", "the existing patch is kept");
+        assert_eq!(checkout.names(), ["a.patch"], "the temporary file is removed");
+        // And where no target exists, none appears.
+        let fresh = checkout.folder().join("fresh.patch");
+        export(&checkout, &fresh, &Cancel::new()).expect_err("over the export limit");
+        assert_eq!(checkout.names(), ["a.patch"]);
+    }
 }

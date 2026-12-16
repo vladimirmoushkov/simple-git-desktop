@@ -50,40 +50,6 @@ impl Drop for HeadLock {
     }
 }
 
-/// Creates the lock file exclusively with `create`. "Already exists" is believed only when the file is there: some systems
-/// answer so for a new file made through a junction or a folder link (Windows: 0x80070050), which is not a lock held.
-/// Then the file is made once more through the resolved path, and if that is refused the same way, the error says what
-/// happened instead of naming a lock nobody holds.
-pub(crate) fn create_lock_with(
-    lock: &Path,
-    create: impl Fn(&Path) -> std::io::Result<std::fs::File>,
-) -> std::io::Result<std::fs::File> {
-    match create(lock) {
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::symlink_metadata(lock).is_ok() {
-                return Err(error);
-            }
-            let resolved = lock.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
-            let Some(name) = lock.file_name() else { return Err(error) };
-            if let Some(resolved) = resolved {
-                match create(&resolved.join(name)) {
-                    Err(second) if second.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if std::fs::symlink_metadata(resolved.join(name)).is_ok() {
-                            return Err(second);
-                        }
-                    }
-                    other => return other,
-                }
-            }
-            Err(std::io::Error::other(format!(
-                "the system says {} exists, but it is not there ({error})",
-                lock.display()
-            )))
-        }
-        other => other,
-    }
-}
-
 impl HeadLock {
     /// Locks the HEAD of `repo`'s own worktree. A lock somebody else holds is `LockHeld`, left alone.
     pub fn take(repo: &Repository, operation: &str) -> Result<HeadLock> {
@@ -95,7 +61,7 @@ impl HeadLock {
     pub fn take_in(admin: &Path, operation: &str, log_all: bool) -> Result<HeadLock> {
         let head = admin.join("HEAD");
         let lock = admin.join("HEAD.lock");
-        match create_lock_with(&lock, |path| std::fs::OpenOptions::new().write(true).create_new(true).open(path)) {
+        match super::lock_file::create_exclusive(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(super::lock_error(operation, "HEAD.lock"));
@@ -168,54 +134,5 @@ impl HeadLock {
     /// Appends a reflog line without changing HEAD (the worktree Git runs in also logs the removal of a renamed branch).
     pub fn append_log(&self, entry: &LogEntry<'_>) {
         self.log(entry);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// N5: "exists" for a file that is not there is not a lock held; made through the resolved path it works.
-    #[test]
-    fn a_phantom_exists_through_a_link_is_not_a_held_lock() {
-        let top = std::env::temp_dir().join(format!("sgd-n5-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&top);
-        std::fs::create_dir_all(top.join("real")).unwrap();
-        #[cfg(windows)]
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(top.join("jn"))
-            .arg(top.join("real"))
-            .stdout(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(top.join("real"), top.join("jn")).is_ok();
-        assert!(made, "a link for the test");
-        let phantom = |path: &Path| {
-            let through_link = path.components().any(|c| c.as_os_str() == "jn");
-            if through_link {
-                Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
-            } else {
-                std::fs::OpenOptions::new().write(true).create_new(true).open(path)
-            }
-        };
-        // the system's answer is wrong: the file is made through the resolved path
-        let file =
-            create_lock_with(&top.join("jn").join("HEAD.lock"), phantom).expect("made through the resolved path");
-        drop(file);
-        assert!(top.join("real").join("HEAD.lock").exists());
-        // now it is there: the same answer is believed
-        let held = create_lock_with(&top.join("jn").join("HEAD.lock"), phantom).expect_err("held");
-        assert_eq!(held.kind(), std::io::ErrorKind::AlreadyExists);
-        // and when even the resolved path says so for a file that is not there, it is no lock held
-        let never = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-        let odd = create_lock_with(&top.join("jn").join("other.lock"), never).expect_err("refused");
-        assert_ne!(odd.kind(), std::io::ErrorKind::AlreadyExists, "{odd}");
-        #[cfg(windows)]
-        let _ = std::fs::remove_dir(top.join("jn"));
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(top.join("jn"));
-        let _ = std::fs::remove_dir_all(&top);
     }
 }

@@ -257,7 +257,7 @@ impl SwitchOwner {
             index_lock: None,
         };
         for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            match super::lock_file::create_exclusive(&path) {
                 Ok(mut file) => {
                     let wrote =
                         std::io::Write::write_all(&mut file, mine.text().as_bytes()).and_then(|()| file.sync_all());

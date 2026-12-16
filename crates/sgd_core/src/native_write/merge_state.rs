@@ -362,7 +362,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let lock = path.with_extension("lock");
     let io = |e: std::io::Error| git_error(format!("fatal: cannot write {}: {e}", path.display()), 128);
     {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock).map_err(|e| {
+        let mut file = super::lock_file::create_exclusive(&lock).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 super::lock_error("merge", format!("{}.lock", path.file_name().unwrap_or_default().to_string_lossy()))
             } else {

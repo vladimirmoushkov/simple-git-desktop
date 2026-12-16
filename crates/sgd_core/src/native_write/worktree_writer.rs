@@ -756,7 +756,7 @@ impl Worker<'_> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
         }
-        let mut file = options.open(temporary)?;
+        let mut file = super::lock_file::create_exclusive_with(temporary, |path| options.open(path))?;
         std::io::Write::write_all(&mut file, &content)?;
         drop(file);
         std::fs::symlink_metadata(temporary)

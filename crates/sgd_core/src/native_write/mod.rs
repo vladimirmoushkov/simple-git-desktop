@@ -34,6 +34,7 @@ pub mod hooks;
 pub mod identity;
 pub mod index_txn;
 pub mod init;
+pub mod lock_file;
 pub mod lock_owner;
 pub mod merge_compute;
 pub mod merge_state;

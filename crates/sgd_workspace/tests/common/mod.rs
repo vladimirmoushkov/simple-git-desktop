@@ -377,6 +377,22 @@ impl Harness {
         Self::open_in(cx, checkout, None, Rc::new(Sandbox::new("settings")), configure)
     }
 
+    /// As `open`, over the built-in Git engine: no Git program is ever started (`git.cli_attempts()` lists what the
+    /// engine could not do and refused). The harness's own checks read the checkout with the Git CLI as the oracle.
+    pub fn open_native(cx: &mut TestAppContext, checkout: &Path) -> (Harness, Git) {
+        let folder = Rc::new(Sandbox::new("settings"));
+        let git = Git::native(Vec::<(String, String)>::new());
+        let harness = Self::start(cx, git.clone(), Some(checkout), None, folder, |_| {});
+        let opened = pump(cx, |cx| {
+            harness.controller.read_with(cx, |c, _| !c.is_opening())
+                || harness.operations.read_with(cx, |o, _| o.has_error())
+        });
+        assert!(opened, "the checkout did not open");
+        assert!(harness.controller.read_with(cx, |c, _| c.has_session()), "the checkout did not open");
+        harness.when_idle(cx);
+        (harness, git)
+    }
+
     /// A new shell over the settings folder of an earlier one: a restart (drafts and choices are read from it).
     pub fn restart(&self, cx: &mut TestAppContext, checkout: &Path) -> Harness {
         self.composer.read_with(cx, |composer, _| composer.drafts().flush());

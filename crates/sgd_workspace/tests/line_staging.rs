@@ -343,3 +343,64 @@ fn a_refresh_that_reads_the_same_file_keeps_the_picked_lines(cx: &mut TestAppCon
     assert!(pump(cx, |cx| lines.read_with(cx, |lines, _| !lines.is_for(&doc))));
     assert_eq!(lines.read_with(cx, |lines, _| lines.count()), 1);
 }
+
+// ---------------------------------------------------------------------------------- the built-in engine (T2.6)
+
+/// The same gutter over the built-in Git engine: lines are picked in the comparison, staged and unstaged in process,
+/// with the file's own bytes, and no Git program is started.
+#[gpui::test]
+fn lines_are_staged_and_unstaged_by_the_built_in_engine(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_native");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", FIVE_CHANGED);
+    let (app, git) = Harness::open_native(cx, &repo);
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    let lines = lines(&app, cx);
+    assert_eq!(lines.read_with(cx, |lines, _| lines.action().map_err(str::to_string)), Ok(LineAction::Stage));
+    let replaced = row_with(&doc, Layout::Split, 1, "TWO");
+    assert_eq!(toggle(&app, cx, Layout::Split, 0, replaced), Some(true));
+    assert_eq!(toggle(&app, cx, Layout::Split, 1, replaced), Some(true));
+    let alone = row_with(&doc, Layout::Split, 1, "four-b");
+    assert_eq!(toggle(&app, cx, Layout::Split, 1, alone), Some(true));
+    assert!(command(&app, cx, changes_commands::STAGE_LINES).0);
+    assert!(apply(&app, cx, None));
+    assert_eq!(index_text(&repo, "f.txt"), "one\nTWO\nthree\nfour\nfour-b\nfive\n");
+    assert_eq!(status(&repo), [("MM".to_string(), "f.txt".to_string())]);
+    assert_eq!(selection(&app, cx), (ChangeSection::Unstaged, Some("f.txt".to_string())));
+    assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), FIVE_CHANGED, "the file itself is untouched");
+
+    // The gutter marks the staged lines of the file's comparison, and unstaging takes them back.
+    let after = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    assert_eq!((after.additions, after.removals), (1, 1));
+    let staged = app.staged(cx, "f.txt");
+    app.changes.update(cx, |changes, cx| changes.select(Some(&staged), cx));
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Index);
+    assert_eq!(lines.read_with(cx, |lines, _| lines.action().map_err(str::to_string)), Ok(LineAction::Unstage));
+    toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
+    assert!(apply(&app, cx, None));
+    assert_eq!(index_text(&repo, "f.txt"), "one\nTWO\nthree\nfour\nfive\n");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+}
+
+/// A request is what the person saw: when the file changed since, the write is refused with Git's sentence and
+/// neither the index nor the file changes.
+#[gpui::test]
+fn a_stale_request_is_refused_by_the_built_in_engine_and_changes_nothing(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("lines_native_stale");
+    let repo = sandbox.repository("repo", &[("f.txt", FIVE)]);
+    sandbox.write(&repo, "f.txt", FIVE_CHANGED);
+    let (app, git) = Harness::open_native(cx, &repo);
+    let doc = wait_shown(&app, cx, "f.txt", DiffKind::Worktree);
+    toggle(&app, cx, Layout::Split, 1, row_with(&doc, Layout::Split, 1, "four-b"));
+    let before = index_text(&repo, "f.txt");
+    // The file changes on disk after the comparison was read and before the write runs.
+    let edited = FIVE_CHANGED.replace("four-b", "four-c");
+    sandbox.write(&repo, "f.txt", &edited);
+    assert!(!apply(&app, cx, None));
+    assert_eq!(index_text(&repo, "f.txt"), before, "the index is as it was");
+    assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), edited, "the file is as it was");
+    let error = app.operations.read_with(cx, |o, _| o.error().map(|e| format!("{} {}", e.summary, e.details)));
+    let error = error.expect("the refusal is shown");
+    assert!(error.contains("changed since it was shown"), "{error}");
+    assert_eq!(git.cli_attempts(), Vec::<String>::new());
+}

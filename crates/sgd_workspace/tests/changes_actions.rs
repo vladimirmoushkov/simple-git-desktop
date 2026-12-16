@@ -657,3 +657,40 @@ fn a_detached_head_and_an_unborn_branch(cx: &mut TestAppContext) {
         assert_eq!(composer.commit_accessible_name(cx), "Commit 1 file to main");
     });
 }
+
+// ---------------------------------------------------------------------------------- the built-in engine (T5a)
+
+/// Stage, Stage all, Unstage and Unstage all run in process: the result is what Git's own commands leave, a rename
+/// is staged under both names, and no Git program is asked for.
+#[gpui::test]
+fn files_are_staged_and_unstaged_by_the_built_in_engine(cx: &mut TestAppContext) {
+    let sandbox = Sandbox::new("stage_native");
+    let repo = sandbox.repository(
+        "repo",
+        &[("a.txt", "one\n"), ("b.txt", "two\n"), ("old name.txt", "content that stays\nline two\nline three\n")],
+    );
+    sandbox.write(&repo, "a.txt", "one changed\n");
+    run(&repo, &["mv", "old name.txt", "new name.txt"]);
+    run(&repo, &["reset", "-q"]);
+    std::fs::remove_file(repo.join("b.txt")).unwrap();
+    sandbox.write(&repo, "c.txt", "new\n");
+    let (app, git) = Harness::open_native(cx, &repo);
+
+    let a = app.unstaged(cx, "a.txt");
+    assert!(stage(&app, cx, &[a]));
+    assert_eq!(app.staged_paths(cx), ["a.txt"]);
+    assert_eq!(run(&repo, &["diff", "--cached", "--name-status"]).trim(), "M\ta.txt");
+
+    assert!(stage_all(&app, cx));
+    assert_eq!(
+        sorted_by_path(status(&repo)),
+        pairs(&[("M ", "a.txt"), ("D ", "b.txt"), ("A ", "c.txt"), ("R ", "new name.txt")])
+    );
+    let staged = app.changes.read_with(cx, |changes, _| changes.staged().to_vec());
+    assert!(unstage(&app, cx, &staged));
+    assert_eq!(
+        sorted_by_path(status(&repo)),
+        pairs(&[(" M", "a.txt"), (" D", "b.txt"), ("??", "c.txt"), ("??", "new name.txt"), (" D", "old name.txt"),])
+    );
+    assert_eq!(git.cli_attempts(), Vec::<String>::new(), "a Git program was asked for");
+}

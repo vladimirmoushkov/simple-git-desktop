@@ -1,0 +1,1093 @@
+//! Stage, unstage and stage lines without a Git program: `git add -A`, `git restore --staged` (`git rm --cached` before
+//! the first commit) and `git apply --cached` for the picked lines of one file's patch.
+//!
+//! Everything goes through [`IndexTxn`] (the owned `index.lock`, a private copy of the index, one rename at the end), so
+//! a competing Git or libgit2 writer fails cleanly and a cancelled or failed call leaves the repository as it was (the
+//! blobs written meanwhile stay as unreferenced objects, as after an interrupted `git add`). The caller holds the
+//! repository's write lock (`Git::stage` and the others do).
+//!
+//! What is the same as Git's, and what is refused:
+//! - **Which paths.** Each path of the request is a literal pathspec, as `git add -A --pathspec-from-file` takes it
+//!   with `GIT_LITERAL_PATHSPECS`: a file or a link is staged, a missing path that the index has is staged as a
+//!   deletion (with everything under it), a folder stages what is new, changed or gone below it (the ignore rules
+//!   decide what is new), a folder that is another repository becomes a submodule pointer at its HEAD (an unborn one
+//!   is Git's "does not have a commit checked out"), and a path that is nothing at all is Git's "pathspec did not
+//!   match any files" (exit 128, nothing staged). A file that the ignore rules hide and the index does not know is not
+//!   staged: the rest is, and the call ends with Git's "The following paths are ignored ..." (exit 1), as `git add`.
+//! - **Modes and names.** `core.fileMode`, `core.symlinks` and `core.ignoreCase` follow Git's rules in `IndexTxn::stage`.
+//!   An assume-unchanged entry is not looked at; a conflicted path is resolved by staging it (the stages move to the
+//!   resolve-undo extension).
+//! - **Conversions.** The content of a file on its way into the index is converted by the shared converter
+//!   (`native_convert`: `core.autocrlf`, `core.eol`, the `text`, `crlf`, `eol` and `ident` attributes, in the order
+//!   Git reads them), never by libgit2; `core.safecrlf=true` stops with Git's sentence. A file with a `filter` or a
+//!   `working-tree-encoding` is refused by the name of the attribute before anything is written: a clean filter such
+//!   as Git LFS's must run, and it does not here. A file over 256 MiB is streamed as it is when Git does not convert
+//!   it, and refused when it does. Only links and files that vanished are given to libgit2's `add_path`.
+//! - **Speed.** The per-file work of libgit2 (attributes, ignore rules, a handle per call) costs about 4 ms a file on
+//!   Windows; reading, converting and hashing a file takes a tenth of that. So a bulk stage reads the files and stores
+//!   their blobs on a few threads, then enters them in the index with their own stat data ([`IndexTxn::stage_stored`]).
+//!   More than a few files are stored without a flush of each object (`core.fsync` of Git's default does not flush
+//!   loose objects either, [`super::ObjectsWithoutFlush`]); the index itself is flushed. Cancelling stops between
+//!   files; nothing is staged then.
+//! - **Unstaging** puts HEAD's entry back (the mode and the object), or removes the entry when HEAD has none; a conflicted
+//!   path becomes HEAD's version with the stages moved to resolve-undo, which is Git's answer.
+//! - **Lines.** The request carries what the person saw. The patch of the file is read again under the lock, the picked
+//!   lines are matched with it by number and text ("changed since it was shown" when they do not match), and the new
+//!   index blob is built from the index's own bytes and the patch's bytes, which are the file's own: never from the text
+//!   of the preview.
+//! - `post-index-change` runs when the index file changed, as after `git add`.
+
+use super::guards::IndexView;
+use super::hooks::{HookSet, Strength};
+use super::index_txn::IndexTxn;
+use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
+use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
+use crate::native_patch::attributes::{Attributes, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
+use crate::IgnoreAnswer;
+use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
+use crate::native_patch::{Stop, try_export_patch};
+use crate::process::{busy_error, git_error, unsupported_error};
+use crate::{Cancel, Git};
+use anyhow::Result;
+use git2::{Index, IndexEntry, IndexTime, ObjectType, Repository, Status, StatusOptions, TreeWalkMode, TreeWalkResult};
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const STAGE: &str = "stage";
+const UNSTAGE: &str = "unstage";
+const LINES: &str = "stage lines";
+
+const MODE_GITLINK: u32 = 0o160000;
+const ASSUME_VALID: u16 = 0x8000;
+const INTENT_TO_ADD: u16 = 0x2000;
+const SKIP_WORKTREE: u16 = 0x4000;
+const STAGE_MASK: u16 = 0x3000;
+
+/// How often a long loop looks at the cancellation token.
+/// More files than this are staged without a flush of each object (see `ObjectsWithoutFlush`).
+const BULK: usize = 16;
+/// Threads that store the objects of a bulk stage.
+const WORKERS: usize = 4;
+const CANCEL_EVERY: usize = 64;
+
+// ------------------------------------------------------------------------------------------------ small helpers
+
+fn entry_stage(entry: &IndexEntry) -> u16 {
+    (entry.flags & STAGE_MASK) >> 12
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn zero_entry(path: &str, mode: u32, id: git2::Oid) -> IndexEntry {
+    IndexEntry {
+        ctime: IndexTime::new(0, 0),
+        mtime: IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id,
+        flags: 0,
+        flags_extended: 0,
+        path: path.as_bytes().to_vec(),
+    }
+}
+
+/// First position whose path is not before `key` (entries are sorted by path, then stage).
+fn lower_bound(index: &Index, key: &[u8]) -> usize {
+    let (mut low, mut high) = (0, index.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        if index.get(middle).is_some_and(|entry| entry.path.as_slice() < key) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// Every entry (all stages) of exactly `path`.
+fn entries_named(index: &Index, path: &str) -> Vec<IndexEntry> {
+    let mut found = Vec::new();
+    let mut at = lower_bound(index, path.as_bytes());
+    while let Some(entry) = index.get(at) {
+        if entry.path != path.as_bytes() {
+            break;
+        }
+        found.push(entry);
+        at += 1;
+    }
+    found
+}
+
+/// The paths of the entries below the folder `path` (not `path` itself), each once, in index order.
+fn paths_under(index: &Index, path: &str) -> Vec<String> {
+    let prefix = format!("{path}/");
+    let mut found: Vec<String> = Vec::new();
+    let mut at = lower_bound(index, prefix.as_bytes());
+    while let Some(entry) = index.get(at) {
+        if !entry.path.starts_with(prefix.as_bytes()) {
+            break;
+        }
+        let name = text(&entry.path);
+        if found.last() != Some(&name) {
+            found.push(name);
+        }
+        at += 1;
+    }
+    found
+}
+
+/// A request path as Git takes it with literal pathspecs: relative to the top of the checkout; a trailing slash is
+/// the folder's own name.
+fn clean_path(raw: &str) -> Result<String> {
+    let path = raw.trim_end_matches('/');
+    let outside = path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|part| part == ".." || part == "." || part.is_empty());
+    if outside || (cfg!(windows) && (path.contains('\\') || path.as_bytes().get(1) == Some(&b':'))) {
+        return Err(git_error(format!("fatal: {raw}: '{raw}' is outside repository"), 128));
+    }
+    Ok(path.to_string())
+}
+
+fn request_paths(files: &[Change], indexed: bool) -> Result<Vec<String>> {
+    let selection = crate::repository::file_pathspec(files, indexed)?;
+    let mut paths: Vec<String> = Vec::new();
+    for raw in selection.split('\0').filter(|raw| !raw.is_empty()) {
+        let path = clean_path(raw)?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// What every write here checks before it takes the lock: the settings libgit2 would misread, a sparse checkout, a hook
+/// that needs `sh`. Returns the working folder and the hooks.
+fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<(PathBuf, HookSet)> {
+    let repo = super::open_for_write(git, location, operation)?;
+    super::guards::refuse_sparse_checkout(&repo, operation)?;
+    super::guards::refuse_valueless(
+        &repo.config()?,
+        operation,
+        &["core.autocrlf", "core.safecrlf", "core.filemode", "core.symlinks", "core.ignorecase", "core.eol"],
+    )?;
+    let mut hooks = HookSet::locate(git, &repo);
+    hooks.ensure_runnable(operation, &["post-index-change"])?;
+    let workdir = location.worktree_path.clone().expect("checked by open_for_write");
+    Ok((workdir, hooks))
+}
+
+/// Commits the transaction and, when the index file changed, runs `post-index-change` as `git add` does.
+fn finish(txn: IndexTxn, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+    let rewritten = txn.commit_if_changed().map_err(|e| super::fatal(&e))?;
+    if rewritten {
+        hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)?;
+    }
+    Ok(())
+}
+
+fn head_tree(repo: &Repository) -> Result<Option<git2::Tree<'_>>> {
+    match repo.head() {
+        Ok(head) => Ok(Some(head.peel_to_tree().map_err(|e| super::fatal(&e))?)),
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch || e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(super::fatal(&e)),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ conversions
+
+/// What the attributes of a path say about conversions this engine does not apply, and the settings that decide the
+/// conversions of a file (`native_convert`).
+pub(crate) struct ConversionNames {
+    attributes: Attributes,
+    converter: Result<Converter, String>,
+}
+
+impl ConversionNames {
+    pub(crate) fn new(git: &Git, repo: &Repository, operation: &str) -> Result<ConversionNames> {
+        let locations = git.standard_attribute_locations().map_err(|decline| undecided(operation, decline.reason()))?;
+        let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
+        let workdir = repo.workdir().ok_or_else(|| {
+            unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
+        })?;
+        let info = Some(repo.commondir().join("info").join("attributes"));
+        let sources =
+            Sources::new(&config, locations.system, locations.xdg, info, workdir.to_path_buf(), IndexFallback::Use)
+                .map_err(|decline| undecided(operation, decline.reason()))?;
+        Ok(ConversionNames { attributes: Attributes::new(sources), converter: Converter::from_config(&config) })
+    }
+
+    /// All attributes of `path`, read the way `git add` reads them.
+    pub(crate) fn resolved(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<Resolved> {
+        self.attributes.resolve(path, index).map_err(|decline| undecided(operation, decline.reason()))
+    }
+
+    /// The settings that decide the conversions (a value Git would reject, or one not read here, is a refusal).
+    pub(crate) fn converter(&self, operation: &str) -> Result<Converter> {
+        self.converter.clone().map_err(|reason| undecided(operation, &reason))
+    }
+
+    /// What Git does to the content of `path` on its way into the index; a `filter` or a `working-tree-encoding`
+    /// that applies is refused by name.
+    pub(crate) fn plan(&self, operation: &str, path: &str, index: &dyn IndexBlobs) -> Result<Plan> {
+        let resolved = self.resolved(operation, path, index)?;
+        self.converter(operation)?
+            .plan(&resolved)
+            .map_err(|unconverted| refuse_converted(operation, path, unconverted.attribute, &unconverted.value))
+    }
+}
+
+fn undecided(operation: &str, reason: &str) -> anyhow::Error {
+    unsupported_error(
+        operation.to_string(),
+        format!("the attributes of a file could not be read the way Git reads them ({reason}); nothing was changed"),
+    )
+}
+
+/// The refusal of a file that a conversion changes: it names the file and the filter.
+fn refuse_converted(operation: &str, path: &str, attribute: &str, value: &str) -> anyhow::Error {
+    let name = file_name(path);
+    let what = if attribute == "filter" {
+        format!("Git runs the “{value}” filter on {name} (Git LFS or another clean filter)")
+    } else {
+        format!("Git converts {name} from the “{value}” text encoding")
+    };
+    unsupported_error(operation.to_string(), format!("{what}, which this engine does not do yet; nothing was changed"))
+}
+
+// ------------------------------------------------------------------------------------------------ stage
+
+/// What staging the request's paths will do, decided before the first entry changes.
+#[derive(Default)]
+struct StagePlan {
+    adds: Vec<String>,
+    deletes: Vec<String>,
+    embedded: Vec<String>,
+    ignored: Vec<String>,
+}
+
+/// `advice.addIgnoredFile` (and `advice.*` as a whole is not a setting): on unless it is a false boolean.
+fn advice_enabled(repo: &Repository) -> bool {
+    repo.config().and_then(|config| config.get_bool("advice.addignoredfile")).unwrap_or(true)
+}
+
+fn no_match(path: &str) -> anyhow::Error {
+    git_error(format!("fatal: pathspec '{path}' did not match any files"), 128)
+}
+
+fn is_embedded_repository(workdir: &Path, path: &str) -> bool {
+    let inner = workdir.join(path);
+    inner.join(".git").exists() && Repository::open(&inner).is_ok()
+}
+
+/// With `core.ignorecase`: whether the index tracks `path` under a spelling that differs only in ASCII case.
+fn folded_tracked(txn: &IndexTxn, path: &str, folded: &mut Option<HashSet<Vec<u8>>>) -> bool {
+    if !txn.settings.ignorecase {
+        return false;
+    }
+    let set = folded.get_or_insert_with(|| {
+        txn.index.iter().filter(|e| entry_stage(e) == 0).map(|e| e.path.to_ascii_lowercase()).collect()
+    });
+    set.contains(&path.as_bytes().to_ascii_lowercase())
+}
+
+/// Whether Git's rules ignore each of `paths`, by lane A's reader (never libgit2's, which mishandles `!` rules): one
+/// call reads the rule files once. The index it reads is the one on disk, which is the one `txn` holds locked and has
+/// not changed yet. A path it cannot decide is refused by name.
+fn ignored_by_git(git: &Git, location: &RepositoryLocation, operation: &str, paths: &[&str]) -> Result<Vec<bool>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    git.paths_ignored(location, paths)
+        .into_iter()
+        .zip(paths)
+        .map(|(answer, path)| match answer {
+            IgnoreAnswer::Ignored => Ok(true),
+            IgnoreAnswer::NotIgnored => Ok(false),
+            IgnoreAnswer::CannotTell(reason) => Err(unsupported_error(
+                operation.to_string(),
+                format!("whether Git ignores {path} cannot be decided here ({reason}); nothing was changed"),
+            )),
+        })
+        .collect()
+}
+
+fn plan_stage(
+    git: &Git,
+    location: &RepositoryLocation,
+    txn: &IndexTxn,
+    workdir: &Path,
+    paths: &[String],
+    cancel: &Cancel,
+) -> Result<StagePlan> {
+    let mut plan = StagePlan::default();
+    let mut folded: Option<HashSet<Vec<u8>>> = None;
+    // Files that the index does not know, asked together.
+    let mut untracked: Vec<&str> = Vec::new();
+    for (position, path) in paths.iter().enumerate() {
+        if position % CANCEL_EVERY == 0 {
+            cancel.check()?;
+        }
+        if entries_named(&txn.index, path).is_empty()
+            && std::fs::symlink_metadata(workdir.join(path)).is_ok_and(|meta| !meta.is_dir())
+            && !folded_tracked(txn, path, &mut folded)
+        {
+            untracked.push(path);
+        }
+    }
+    let answers: std::collections::HashMap<&str, bool> =
+        untracked.iter().copied().zip(ignored_by_git(git, location, STAGE, &untracked)?).collect();
+    for (position, path) in paths.iter().enumerate() {
+        if position % CANCEL_EVERY == 0 {
+            cancel.check()?;
+        }
+        let named = entries_named(&txn.index, path);
+        if named.iter().any(|entry| entry.flags_extended & SKIP_WORKTREE != 0) {
+            return Err(unsupported_error(
+                STAGE,
+                format!("{path} is outside the sparse checkout (skip-worktree); nothing was changed"),
+            ));
+        }
+        match std::fs::symlink_metadata(workdir.join(path)) {
+            Ok(meta) if meta.is_dir() => plan_folder(git, location, txn, workdir, path, &named, &mut plan, cancel)?,
+            Ok(_) => {
+                // Git matches the path as it was spelled, so a tracked file asked for in another case is left alone.
+                if named.is_empty() && folded_tracked(txn, path, &mut folded) {
+                    continue;
+                }
+                if named.is_empty() && answers.get(path.as_str()).copied().unwrap_or(false) {
+                    plan.ignored.push(path.clone());
+                } else {
+                    plan.adds.push(path.clone());
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                let below = paths_under(&txn.index, path);
+                if named.is_empty() && below.is_empty() {
+                    return Err(no_match(path));
+                }
+                if !named.is_empty() {
+                    plan.deletes.push(path.clone());
+                }
+                plan.deletes.extend(below);
+            }
+            Err(e) => return Err(git_error(format!("fatal: unable to stat '{path}': {e}"), 128)),
+        }
+    }
+    Ok(plan)
+}
+
+/// A folder given by name: its own repository becomes a pointer; otherwise what changed below it.
+fn plan_folder(
+    git: &Git,
+    location: &RepositoryLocation,
+    txn: &IndexTxn,
+    workdir: &Path,
+    path: &str,
+    named: &[IndexEntry],
+    plan: &mut StagePlan,
+    cancel: &Cancel,
+) -> Result<()> {
+    let below = paths_under(&txn.index, path);
+    if is_embedded_repository(workdir, path) {
+        if !named.iter().all(|entry| entry.mode == MODE_GITLINK) || !below.is_empty() {
+            return Err(unsupported_error(
+                STAGE,
+                format!("{path} is a repository and the index also has files of the same name; nothing was changed"),
+            ));
+        }
+        plan.embedded.push(path.to_string());
+        return Ok(());
+    }
+    // libgit2 lists what it sees; whether a file is ignored is Git's to say (libgit2 mishandles `!` rules and some
+    // forms of folder rules), so every untracked file, and every folder libgit2 takes for ignored, is asked again.
+    let mut options = StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(true)
+        .include_unmodified(false)
+        .renames_head_to_index(false)
+        .renames_index_to_workdir(false)
+        .disable_pathspec_match(true)
+        .pathspec(path);
+    let statuses = txn.repo.statuses(Some(&mut options)).map_err(|e| super::fatal(&e))?;
+    // (path, whether Git's rules must still be asked)
+    let mut found_adds: Vec<(String, bool)> = Vec::new();
+    let mut ignored_folders: Vec<String> = Vec::new();
+    for (position, entry) in statuses.iter().enumerate() {
+        if position % CANCEL_EVERY == 0 {
+            cancel.check()?;
+        }
+        let Ok(found) = entry.path() else { continue };
+        let status = entry.status();
+        if let Some(folder) = found.strip_suffix('/') {
+            // An untracked folder libgit2 does not enter: another repository, or one it takes for ignored.
+            if is_embedded_repository(workdir, folder) {
+                plan.embedded.push(folder.to_string());
+            } else if status.contains(Status::IGNORED) {
+                ignored_folders.push(found.to_string());
+            }
+            continue;
+        }
+        if status.contains(Status::IGNORED) {
+            found_adds.push((found.to_string(), true));
+            continue;
+        }
+        let gone = status.contains(Status::WT_DELETED);
+        let new = status.contains(Status::WT_NEW);
+        let touched = status.intersects(Status::WT_NEW | Status::WT_MODIFIED | Status::WT_TYPECHANGE)
+            || status.contains(Status::CONFLICTED);
+        if gone || (status.contains(Status::CONFLICTED) && !workdir.join(found).exists()) {
+            plan.deletes.push(found.to_string());
+        } else if touched {
+            found_adds.push((found.to_string(), new));
+        }
+    }
+    let mut asked: Vec<&str> = ignored_folders.iter().map(String::as_str).collect();
+    asked.extend(found_adds.iter().filter(|(_, ask)| *ask).map(|(found, _)| found.as_str()));
+    let answers = ignored_by_git(git, location, STAGE, &asked)?;
+    for (folder, ignored) in ignored_folders.iter().zip(&answers) {
+        if !ignored {
+            return Err(unsupported_error(
+                STAGE.to_string(),
+                format!(
+                    "the folder {folder} is listed as ignored by libgit2 but Git's rules do not ignore it, and its files \
+                     cannot be listed here; nothing was changed"
+                ),
+            ));
+        }
+    }
+    let mut ignored_files = answers[ignored_folders.len()..].iter();
+    for (found, ask) in found_adds {
+        if ask && *ignored_files.next().unwrap_or(&false) {
+            continue;
+        }
+        plan.adds.push(found);
+    }
+    Ok(())
+}
+
+/// Git's `add_to_index` of a folder that is a repository: a pointer at its HEAD commit.
+fn stage_pointer(txn: &mut IndexTxn, workdir: &Path, path: &str) -> Result<()> {
+    let inner = Repository::open(workdir.join(path)).map_err(|e| super::fatal(&e))?;
+    let head = inner.head().and_then(|head| head.peel_to_commit()).map_err(|_| {
+        git_error(format!("error: '{path}/' does not have a commit checked out\nfatal: adding files failed"), 128)
+    })?;
+    let mut entry = zero_entry(path, MODE_GITLINK, head.id());
+    // Git records the folder's own stat data for a pointer (it changes nothing about what is staged).
+    if let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) {
+        entry.file_size = meta.len() as u32;
+        if let Ok(modified) =
+            meta.modified().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
+        {
+            entry.mtime = IndexTime::new(modified.as_secs() as i32, modified.subsec_nanos());
+        }
+        if let Ok(created) =
+            meta.created().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
+        {
+            entry.ctime = IndexTime::new(created.as_secs() as i32, created.subsec_nanos());
+        }
+    }
+    txn.index.add(&entry).map_err(|e| super::fatal(&e))
+}
+
+/// A file bigger than this is not held in memory for a conversion; one that Git does not convert is streamed whatever
+/// its size.
+const READ_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// Fewer files than this are read on the calling thread.
+const PARALLEL_FROM: usize = 64;
+
+/// What a worker made of one file: its object is stored, or the file is left to libgit2's `add_path` (a link, a
+/// file that vanished, an assume-unchanged file: `stage` does nothing with that one).
+enum Added {
+    Stored(git2::Oid, std::fs::Metadata),
+    LeftToLibgit2,
+}
+
+/// What the converter asks about the index's copy of a file: the content of the entry that `git add` would replace
+/// (None when there is no regular file entry).
+fn index_copy<'a>(
+    repo: &'a Repository,
+    existing: Option<&'a IndexEntry>,
+) -> impl FnMut() -> std::result::Result<Option<Vec<u8>>, String> + 'a {
+    move || match existing.filter(|entry| entry.mode & 0o170000 == 0o100000) {
+        None => Ok(None),
+        Some(entry) => repo
+            .find_blob(entry.id)
+            .map(|blob| Some(blob.content().to_vec()))
+            .map_err(|e| format!("the index's copy could not be read ({})", e.message())),
+    }
+}
+
+/// A stop of the converter as the error of the operation: Git's sentence for `core.safecrlf=true`.
+fn stopped_error(stopped: Stopped) -> anyhow::Error {
+    match stopped {
+        Stopped::Safecrlf(sentence) => git_error(format!("fatal: {sentence}"), 128),
+        Stopped::Cannot(reason) => anyhow::anyhow!(reason),
+    }
+}
+
+/// Reads `path`, converts it as Git does and stores the blob (unless it is there). A file that Git does not convert
+/// is streamed into the object store without being held.
+fn store_file(
+    repo: &Repository,
+    workdir: &Path,
+    path: &str,
+    plan: Plan,
+    existing: Option<&IndexEntry>,
+    left: bool,
+    converter: &Converter,
+) -> Result<Added> {
+    if left {
+        return Ok(Added::LeftToLibgit2);
+    }
+    let full = workdir.join(path);
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(Added::LeftToLibgit2) };
+    if !meta.is_file() {
+        return Ok(Added::LeftToLibgit2);
+    }
+    let odb = repo.odb().map_err(|e| super::fatal(&e))?;
+    if meta.len() > READ_LIMIT {
+        if !plan.is_identity() {
+            return Err(unsupported_error(
+                STAGE.to_string(),
+                format!(
+                    "{} is larger than {} MiB and Git converts its content (line ends or $Id$), which this engine does not do \
+                     for a file that large yet; nothing was changed",
+                    file_name(path),
+                    READ_LIMIT / (1024 * 1024)
+                ),
+            ));
+        }
+        let id = stream_blob(&odb, &full, meta.len())?;
+        return Ok(Added::Stored(id, meta));
+    }
+    let Ok(bytes) = std::fs::read(&full) else { return Ok(Added::LeftToLibgit2) };
+    let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, existing)).map_err(stopped_error)?;
+    let id = git2::Oid::hash_object(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
+    if !odb.exists(id) {
+        odb.write(ObjectType::Blob, &content).map_err(|e| super::fatal(&e))?;
+    }
+    Ok(Added::Stored(id, meta))
+}
+
+/// The blob of a large file that is stored as it is: copied in pieces, never held.
+fn stream_blob(odb: &git2::Odb<'_>, file: &Path, len: u64) -> Result<git2::Oid> {
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(file)?;
+    let mut writer = odb.writer(len as usize, ObjectType::Blob).map_err(|e| super::fatal(&e))?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..count])?;
+    }
+    writer.finalize().map_err(|e| super::fatal(&e))
+}
+
+/// Adds the files of `paths`: each is read, converted as Git does and its blob stored by a few worker threads (what
+/// takes the time is the file system: each object is a new file); then the entries are made one after the other, with
+/// the file's own stat data. What a worker does not do itself (a link, a vanished file) is left to libgit2's
+/// `add_path`. An error is the first one in the order of `paths`, as the one Git stops at; nothing is staged then (the
+/// index is only written by `finish`).
+fn add_files(
+    txn: &mut IndexTxn,
+    workdir: &Path,
+    paths: &[String],
+    plans: &[Plan],
+    converter: &Converter,
+    cancel: &Cancel,
+) -> Result<()> {
+    let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
+    let started = std::time::Instant::now();
+    // The safecrlf check is made beforehand for the files Git would look at, so the workers only convert.
+    let converter = converter.without_safecrlf();
+    let jobs: Vec<(Option<IndexEntry>, bool)> = paths
+        .iter()
+        .map(|path| {
+            let named = entries_named(&txn.index, path);
+            // An assume-unchanged file is not even looked at. A conflicted path is read like any other, and the entry
+            // that Git compares with is stage 2 ("ours") when there is no stage 0.
+            let assumed = named.iter().any(|entry| entry.flags & ASSUME_VALID != 0);
+            let chosen = named
+                .iter()
+                .position(|entry| entry_stage(entry) == 0)
+                .or_else(|| named.iter().position(|entry| entry_stage(entry) >= 2));
+            let existing = chosen.and_then(|at| named.into_iter().nth(at));
+            (existing, assumed)
+        })
+        .collect();
+    let workers = if paths.len() < PARALLEL_FROM {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, WORKERS)
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<Added>>>> =
+        paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let work = |repo: Repository| {
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if at >= paths.len() {
+                return;
+            }
+            let outcome = cancel.check().map_err(anyhow::Error::from).and_then(|()| {
+                store_file(&repo, workdir, &paths[at], plans[at], jobs[at].0.as_ref(), jobs[at].1, &converter)
+            });
+            let failed = outcome.is_err();
+            *results[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            if failed {
+                // the first error in the order of the paths decides: later files need not be read
+                next.store(paths.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    };
+    let opened: Vec<Repository> =
+        (0..workers).map(|_| Repository::open(workdir).map_err(|e| super::fatal(&e))).collect::<Result<_>>()?;
+    std::thread::scope(|scope| {
+        let work = &work;
+        for repo in opened {
+            scope.spawn(move || work(repo));
+        }
+    });
+    if trace {
+        eprintln!("stage: objects stored by {workers} workers at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+    for (position, (path, slot)) in paths.iter().zip(&results).enumerate() {
+        if position % CANCEL_EVERY == 0 {
+            cancel.check()?;
+        }
+        match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(Err(error)) => return Err(error),
+            Some(Ok(Added::Stored(id, meta))) => {
+                txn.stage_stored(path, id, &meta).map_err(|e| super::fatal(&e))?;
+            }
+            Some(Ok(Added::LeftToLibgit2)) | None => {
+                txn.stage(path).map_err(|e| super::fatal(&e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The adds that `core.safecrlf=true` makes Git refuse (the first, in the order Git adds them), as Git's own error. Git
+/// does not look at a file whose stat data match the index: only what would really be staged is checked.
+fn refuse_irreversible(
+    txn: &IndexTxn,
+    workdir: &Path,
+    paths: &[String],
+    plans: &[Plan],
+    converter: &Converter,
+    cancel: &Cancel,
+) -> Result<()> {
+    if converter.safecrlf != SafeCrlf::Die {
+        return Ok(());
+    }
+    for (position, path) in paths.iter().enumerate() {
+        if position % CANCEL_EVERY == 0 {
+            cancel.check()?;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(workdir.join(path)) else { continue };
+        if !meta.is_file() || meta.len() > READ_LIMIT || plans[position].is_identity() {
+            continue;
+        }
+        let existing = txn.index.get_path(Path::new(path), 0);
+        if existing.is_some()
+            && txn.repo.status_file(Path::new(path)).is_ok_and(|status| {
+                !status.intersects(git2::Status::WT_MODIFIED | git2::Status::WT_NEW | git2::Status::WT_TYPECHANGE)
+            })
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(workdir.join(path)) else { continue };
+        converter
+            .to_git(plans[position], path, bytes, &mut index_copy(&txn.repo, existing.as_ref()))
+            .map_err(stopped_error)?;
+    }
+    Ok(())
+}
+
+/// `git add -A -- <paths>` for the files of the request (a renamed file's old path too).
+pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+    let paths = request_paths(files, false)?;
+    cancel.check()?;
+    let started = std::time::Instant::now();
+    let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
+    let phase = |name: &str| {
+        if trace {
+            eprintln!("stage: {name} at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
+    let (workdir, mut hooks) = prepare(git, location, STAGE)?;
+    let mut txn = IndexTxn::begin_retry(&workdir, STAGE, Duration::from_millis(0))?;
+    phase("lock taken");
+    let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
+    phase("planned");
+    let (converter, plans) = {
+        let names = ConversionNames::new(git, &txn.repo, STAGE)?;
+        let view = IndexView::new(&txn.repo, &txn.index);
+        let converter = names.converter(STAGE)?;
+        let mut plans = Vec::with_capacity(plan.adds.len());
+        for (position, path) in plan.adds.iter().chain(&plan.embedded).enumerate() {
+            if position % CANCEL_EVERY == 0 {
+                cancel.check()?;
+            }
+            let conversion = names.plan(STAGE, path, &view)?;
+            if position < plan.adds.len() {
+                plans.push(conversion);
+            }
+        }
+        (converter, plans)
+    };
+    phase("attributes read");
+    refuse_irreversible(&txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
+    phase("safecrlf checked");
+    {
+        // A few files keep every flush; a bulk stage writes its objects as Git's default does and flushes the index.
+        let _relaxed = (plan.adds.len() > BULK).then(super::ObjectsWithoutFlush::begin);
+        add_files(&mut txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
+    }
+    phase("files added");
+    for path in &plan.embedded {
+        stage_pointer(&mut txn, &workdir, path)?;
+    }
+    for (position, path) in plan.deletes.iter().enumerate() {
+        if position % CANCEL_EVERY == 0 {
+            cancel.check()?;
+        }
+        let assumed = entries_named(&txn.index, path).iter().any(|entry| entry.flags & ASSUME_VALID != 0);
+        if !assumed {
+            txn.stage_delete(path).map_err(|e| super::fatal(&e))?;
+        }
+    }
+    cancel.check()?;
+    let txn_advice = advice_enabled(&txn.repo);
+    phase("deletions done");
+    finish(txn, &mut hooks, cancel)?;
+    phase("index written");
+    if !plan.ignored.is_empty() {
+        let advice = txn_advice;
+        let mut message =
+            format!("The following paths are ignored by one of your .gitignore files:\n{}", plan.ignored.join("\n"));
+        if advice {
+            message.push_str(
+                "\nhint: Use -f if you really want to add them.\nhint: Disable this message with \"git config advice.addIgnoredFile false\"",
+            );
+        }
+        return Err(git_error(message, 1));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------ unstage
+
+/// The blobs and pointers of HEAD's tree at `path` (a file, or everything below a folder): `(path, mode, id)`.
+fn tree_entries_at(repo: &Repository, tree: &git2::Tree<'_>, path: &str) -> Result<Vec<(String, u32, git2::Oid)>> {
+    let found = match tree.get_path(Path::new(path)) {
+        Ok(found) => found,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(super::fatal(&e)),
+    };
+    if found.kind() != Some(ObjectType::Tree) {
+        return Ok(vec![(path.to_string(), found.filemode() as u32, found.id())]);
+    }
+    let subtree = repo.find_tree(found.id()).map_err(|e| super::fatal(&e))?;
+    let mut entries = Vec::new();
+    subtree
+        .walk(TreeWalkMode::PreOrder, |root, entry| {
+            if entry.kind() != Some(ObjectType::Tree) {
+                entries.push((
+                    format!("{path}/{root}{}", text(entry.name_bytes())),
+                    entry.filemode() as u32,
+                    entry.id(),
+                ));
+            }
+            TreeWalkResult::Ok
+        })
+        .map_err(|e| super::fatal(&e))?;
+    Ok(entries)
+}
+
+/// `git restore --staged -- <paths>` (or `git rm --cached -f` while HEAD is unborn).
+pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+    let paths = request_paths(files, true)?;
+    cancel.check()?;
+    let (workdir, mut hooks) = prepare(git, location, UNSTAGE)?;
+    let mut txn = IndexTxn::begin_retry(&workdir, UNSTAGE, Duration::from_millis(0))?;
+    // First what each path means, then the changes: a path that matches nothing stops the call with nothing done.
+    let mut restore: Vec<(String, u32, git2::Oid)> = Vec::new();
+    let mut remove: BTreeSet<String> = BTreeSet::new();
+    let tree = head_tree(&txn.repo)?;
+    let mut planned: Vec<(String, Vec<String>, bool)> = Vec::new();
+    for (position, path) in paths.iter().enumerate() {
+        if position % CANCEL_EVERY == 0 {
+            cancel.check()?;
+        }
+        let named = !entries_named(&txn.index, path).is_empty();
+        let mut names: Vec<String> = if named { vec![path.clone()] } else { Vec::new() };
+        names.extend(paths_under(&txn.index, path));
+        match &tree {
+            None => {
+                if names.is_empty() {
+                    return Err(no_match(path));
+                }
+                if !named {
+                    return Err(git_error(format!("fatal: not removing '{path}' recursively without -r"), 128));
+                }
+                remove.extend(names);
+            }
+            Some(tree) => {
+                let from_head = tree_entries_at(&txn.repo, tree, path)?;
+                planned.push((path.clone(), names, from_head.is_empty()));
+                restore.extend(from_head);
+            }
+        }
+    }
+    if tree.is_some() {
+        // Git first puts HEAD's entries into the index (replacing what stands in their way: a file where the index
+        // has a folder, or the reverse) and only then looks for paths nothing matched.
+        let restored: BTreeSet<&str> = restore.iter().map(|(name, _, _)| name.as_str()).collect();
+        let displaced = |name: &str| {
+            restored
+                .iter()
+                .any(|r| *r != name && (name.starts_with(&format!("{r}/")) || r.starts_with(&format!("{name}/"))))
+        };
+        for (path, names, head_empty) in &planned {
+            if *head_empty && names.iter().all(|name| displaced(name)) {
+                return Err(git_error(format!("error: pathspec '{path}' did not match any file(s) known to git"), 1));
+            }
+            for name in names {
+                if !restored.contains(name.as_str()) {
+                    remove.insert(name.clone());
+                }
+            }
+        }
+    }
+    drop(tree);
+    // A conflicted path: its stages go (into resolve-undo), then HEAD's entry comes back.
+    for (name, _, _) in &restore {
+        if entries_named(&txn.index, name).iter().any(|entry| entry_stage(entry) != 0) {
+            txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
+        }
+    }
+    for (name, mode, id) in &restore {
+        remove.remove(name);
+        txn.index.add(&zero_entry(name, *mode, *id)).map_err(|e| super::fatal(&e))?;
+    }
+    for name in &remove {
+        txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
+    }
+    cancel.check()?;
+    finish(txn, &mut hooks, cancel)
+}
+
+// ------------------------------------------------------------------------------------------------ lines
+
+/// Why the lines of `path` cannot be staged one by one, or None: Git runs a clean or smudge filter on it (LFS), converts
+/// its encoding, or converts it with a diff driver's `textconv` for comparison.
+pub fn line_staging_blocker(git: &Git, location: &RepositoryLocation, path: &str) -> Result<Option<String>> {
+    if let Err(reason) = git.config_context().activate() {
+        return Err(unsupported_error(LINES.to_string(), reason.reason().to_string()));
+    }
+    let Some(workdir) = location.worktree_path.as_ref() else {
+        return Err(unsupported_error(LINES.to_string(), "the repository has no working folder (it is bare)"));
+    };
+    let repo = Repository::open(workdir).map_err(|e| super::fatal(&e))?;
+    let index = repo.index().map_err(|e| super::fatal(&e))?;
+    blocker_in(git, &repo, &index, path)
+}
+
+fn blocker_in(git: &Git, repo: &Repository, index: &Index, path: &str) -> Result<Option<String>> {
+    let names = ConversionNames::new(git, repo, LINES)?;
+    let resolved = names.resolved(LINES, path, &IndexView::new(repo, index))?;
+    let name = file_name(path);
+    if entries_named(index, path).iter().any(|entry| entry.flags_extended & INTENT_TO_ADD != 0) {
+        return Ok(Some(format!(
+            "Lines of {name} can't be staged one by one yet: it is marked intent-to-add. Stage the whole file."
+        )));
+    }
+    if let Setting::Value(value) = resolved.get("filter") {
+        return Ok(Some(format!(
+            "Lines of {name} can't be staged one by one: Git runs the “{value}” filter on it. Stage the whole file."
+        )));
+    }
+    if let Setting::Value(value) = resolved.get("working-tree-encoding") {
+        return Ok(Some(format!(
+            "Lines of {name} can't be staged one by one: Git converts it from the “{value}” text encoding. Stage the \
+             whole file."
+        )));
+    }
+    if let Setting::Value(driver) = resolved.get("diff") {
+        let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
+        let key = format!("diff.{driver}.textconv");
+        if config.get_string(&key).is_ok_and(|value| !value.trim().is_empty()) {
+            return Ok(Some(format!(
+                "Lines of {name} can't be staged one by one: Git converts it with the “{driver}” diff driver. Stage \
+                 the whole file."
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// A mode in a patch header line ("new file mode 100755").
+fn header_mode(line: Option<&[u8]>) -> Option<u32> {
+    let line = without_line_feed(line?);
+    let at = line.iter().rposition(|byte| *byte == b' ')?;
+    u32::from_str_radix(std::str::from_utf8(&line[at + 1..]).ok()?, 8).ok()
+}
+
+/// Applies the hunks of `patch` to `base` in memory, the way `git apply` (`--reverse` when `reverse`) applies a patch
+/// whose line numbers are exact: the lines each hunk expects (context, and the lines it removes) must be at its place
+/// byte for byte, a line feed included, or the request is stale. The other side's lines are the patch's own bytes.
+fn apply_cut(base: &[u8], patch: &FilePatch<'_>, reverse: bool, name: &str) -> Result<Vec<u8>> {
+    let base_lines = split_lines(base);
+    let mut out: Vec<u8> = Vec::with_capacity(base.len() + 256);
+    let mut cursor = 0usize;
+    for hunk in &patch.hunks {
+        let (start, count) = if reverse { (hunk.new_start, hunk.new_count) } else { (hunk.old_start, hunk.old_count) };
+        let at = (if count > 0 { start.saturating_sub(1) } else { start }) as usize;
+        if at < cursor || at > base_lines.len() {
+            return Err(changed(name));
+        }
+        for line in &base_lines[cursor..at] {
+            out.extend_from_slice(line);
+        }
+        let mut position = at;
+        for line in &hunk.lines {
+            let (from, to) = match (line.kind, reverse) {
+                (Kind::Context, _) => (true, true),
+                (Kind::Removed, false) | (Kind::Added, true) => (true, false),
+                (Kind::Added, false) | (Kind::Removed, true) => (false, true),
+            };
+            let mut bytes = without_line_feed(line.body).to_vec();
+            if line.no_newline.is_none() {
+                bytes.push(b'\n');
+            }
+            if from {
+                if base_lines.get(position).copied() != Some(bytes.as_slice()) {
+                    return Err(changed(name));
+                }
+                position += 1;
+            }
+            if to {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        cursor = position;
+    }
+    for line in &base_lines[cursor..] {
+        out.extend_from_slice(line);
+    }
+    Ok(out)
+}
+
+fn stop_error(stop: Stop) -> anyhow::Error {
+    match stop {
+        Stop::Unsupported(reason) => unsupported_error(LINES.to_string(), reason),
+        Stop::Busy(reason) => busy_error(LINES, reason),
+        Stop::Failed(reason) => git_error(format!("fatal: {reason}"), 128),
+    }
+}
+
+/// `git apply --cached [--reverse]` of the picked lines (see the module's description and `line_staging`'s).
+/// `request.kind`: `Worktree` and `Untracked` stage, `Index` unstages; `Git::apply_lines` has checked that.
+pub fn apply_lines(
+    git: &Git,
+    location: &RepositoryLocation,
+    request: &DiffRequest,
+    pick: &LinePick,
+    cancel: &Cancel,
+) -> Result<()> {
+    let reverse = request.kind == DiffKind::Index;
+    let untracked = request.kind == DiffKind::Untracked;
+    let path = clean_path(&request.path)?;
+    let name = file_name(&path);
+    cancel.check()?;
+    let (workdir, mut hooks) = prepare(git, location, LINES)?;
+    let mut txn = IndexTxn::begin_retry(&workdir, LINES, Duration::from_millis(0))?;
+    if let Some(reason) = blocker_in(git, &txn.repo, &txn.index, &path)? {
+        return Err(git_error(reason, -1));
+    }
+    let entries = entries_named(&txn.index, &path);
+    if entries.iter().any(|entry| entry_stage(entry) != 0) {
+        return Err(git_error("Resolve the conflict first: a conflicted file is staged whole.", -1));
+    }
+    if entries.iter().any(|entry| entry.flags_extended & SKIP_WORKTREE != 0) {
+        return Err(unsupported_error(
+            LINES,
+            format!("{path} is outside the sparse checkout (skip-worktree); nothing was changed"),
+        ));
+    }
+    if untracked
+        && (!entries.is_empty()
+            || !paths_under(&txn.index, &path).is_empty()
+            || ignored_by_git(git, location, LINES, &[path.as_str()])?[0])
+    {
+        return Err(changed(name));
+    }
+    // The same patch as the comparison, without its display options, read while the lock is ours.
+    let read = DiffRequest { full_context: false, ignore_whitespace: false, ..request.clone() };
+    let bytes = try_export_patch(git, location, &read).map_err(stop_error)?;
+    let patch = parse(&bytes)?;
+    if patch.binary {
+        return Err(git_error(format!("{name} is a binary file: it is staged whole."), -1));
+    }
+    if patch.submodule {
+        return Err(git_error(format!("{name} is a submodule: it is staged whole."), -1));
+    }
+    if patch.symlink {
+        return Err(git_error(format!("{name} is a symbolic link: it is staged whole."), -1));
+    }
+    let cut_bytes = cut(&patch, pick, reverse, name)?.ok_or_else(|| changed(name))?;
+    let cut_patch = parse(&cut_bytes)?;
+
+    // What the cut patch does to the index: creates the entry, removes it, or edits it in place.
+    let creation = cut_patch.new_file_mode.is_some();
+    let deletion = cut_patch.deleted_file_mode.is_some();
+    let existing = entries.into_iter().next();
+    let present = existing.as_ref().is_some_and(|entry| entry.flags_extended & INTENT_TO_ADD == 0);
+    let creates = (creation && !reverse) || (deletion && reverse);
+    let removes = (deletion && !reverse) || (creation && reverse);
+    if creates && present {
+        return Err(changed(name));
+    }
+    if !creates && existing.is_none() {
+        return Err(changed(name));
+    }
+    let base: Vec<u8> = match (&existing, creates) {
+        (Some(entry), false) => txn.repo.find_blob(entry.id).map_err(|e| super::fatal(&e))?.content().to_vec(),
+        _ => Vec::new(),
+    };
+    let applied = apply_cut(&base, &cut_patch, reverse, name)?;
+    cancel.check()?;
+    if removes {
+        if !applied.is_empty() {
+            return Err(changed(name));
+        }
+        txn.index.remove_path(Path::new(&path)).map_err(|e| super::fatal(&e))?;
+    } else {
+        let mode = if creates {
+            header_mode(if reverse { cut_patch.deleted_file_mode } else { cut_patch.new_file_mode })
+                .filter(|mode| *mode == 0o100644 || *mode == 0o100755)
+                .ok_or_else(|| git_error("Git's patch names no file mode.", -1))?
+        } else {
+            existing.as_ref().map(|entry| entry.mode).expect("an edit has an entry")
+        };
+        let id = txn.repo.blob(&applied).map_err(|e| super::fatal(&e))?;
+        txn.index.add(&zero_entry(&path, mode, id)).map_err(|e| super::fatal(&e))?;
+    }
+    finish(txn, &mut hooks, cancel)
+}

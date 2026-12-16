@@ -289,11 +289,18 @@ impl ChangesActions {
         let select: AfterWrite = Box::new(move |unstaged, staged| {
             ChangeSelection::after_move(from, &before, &moved, primary.as_deref(), unstaged, staged)
         });
-        let write = self.write(
+        // The built-in engine stops a large selection between two files; a Git program cannot be stopped half-way.
+        let cancellable = session.git.is_native();
+        let write = self.write_with(
             &session,
             text,
-            move |git, location| {
-                if staging { git.stage(&location, &changes) } else { git.unstage(&location, &changes) }
+            cancellable,
+            move |git, location, cancel| {
+                if staging {
+                    git.stage_cancellable(&location, &changes, &cancel)
+                } else {
+                    git.unstage_cancellable(&location, &changes, &cancel)
+                }
             },
             Some(select),
             cx,
@@ -490,20 +497,31 @@ impl ChangesActions {
         select_after: Option<AfterWrite>,
         cx: &mut Context<Self>,
     ) -> Task<Option<T>> {
+        // Local writes are atomic: no Cancel once started (the tracker shows the text after 150 ms).
+        self.write_with(session, text, false, move |git, location, _| work(git, location), select_after, cx)
+    }
+
+    /// `write`, where `cancellable` offers Cancel for as long as the work runs and hands the work its token: staging
+    /// many files in process stops between two files and leaves nothing staged.
+    fn write_with<T: Send + 'static>(
+        &mut self,
+        session: &Rc<WorkspaceSession>,
+        text: String,
+        cancellable: bool,
+        work: impl FnOnce(Git, RepositoryLocation, sgd_core::Cancel) -> anyhow::Result<T> + Send + 'static,
+        select_after: Option<AfterWrite>,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<T>> {
         let (git, location) = (session.git.clone(), session.location.clone());
         let key = location.git_directory.to_string_lossy().into_owned();
-        let run = OperationTracker::run(
-            &self.operations,
-            text,
-            OperationOptions::UNCANCELLABLE_WRITE,
-            None,
-            cx,
-            move |handle| {
-                // Local writes are atomic: no Cancel once started (the tracker shows the text after 150 ms).
+        let options = if cancellable { OperationOptions::WRITE } else { OperationOptions::UNCANCELLABLE_WRITE };
+        let run = OperationTracker::run(&self.operations, text, options, None, cx, move |handle| {
+            if !cancellable {
                 handle.enter_finishing(None);
-                async move { work(git, location) }
-            },
-        );
+            }
+            let cancel = handle.cancel().clone();
+            async move { work(git, location, cancel) }
+        });
         cx.spawn(async move |this, cx| {
             let result = run.await;
             this.update(cx, |this, cx| {

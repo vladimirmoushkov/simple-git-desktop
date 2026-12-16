@@ -35,6 +35,7 @@ pub mod identity;
 pub mod index_txn;
 pub mod init;
 pub mod refs;
+pub mod staging;
 
 pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, switch_branch};
 pub use commit::{CommitOutcome, CommitRequest, commit};
@@ -63,6 +64,42 @@ pub fn enable_flush_to_disk(enabled: bool) {
     // SAFETY: a plain call of a variadic C function with the one `int` argument this option takes.
     unsafe {
         git_libgit2_opts(GIT_OPT_ENABLE_FSYNC_GITDIR, std::ffi::c_int::from(enabled));
+    }
+}
+
+/// While alive, the objects libgit2 writes are not flushed one by one (the setting `enable_flush_to_disk` makes is
+/// switched off, and back on when the last guard goes). Git's own default does not flush loose objects either
+/// (`core.fsync` is `committed,-loose-object`), and a flush per object costs about 10 ms: staging 5,000 files took
+/// 50 s with it. Used only for a bulk `stage`, before the index itself is written with the setting back on; a
+/// concurrent write in another thread of the process has the same relaxed rule meanwhile.
+pub(crate) struct ObjectsWithoutFlush;
+
+#[doc(hidden)]
+pub fn relaxed_for_tests() -> impl Drop {
+    ObjectsWithoutFlush::begin()
+}
+
+static RELAXED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+impl ObjectsWithoutFlush {
+    pub fn begin() -> Self {
+        flush_to_disk_once();
+        let mut count = RELAXED.lock().unwrap_or_else(|e| e.into_inner());
+        if *count == 0 {
+            enable_flush_to_disk(false);
+        }
+        *count += 1;
+        Self
+    }
+}
+
+impl Drop for ObjectsWithoutFlush {
+    fn drop(&mut self) {
+        let mut count = RELAXED.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            enable_flush_to_disk(true);
+        }
     }
 }
 

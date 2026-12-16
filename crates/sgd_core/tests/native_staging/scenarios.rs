@@ -1,0 +1,533 @@
+//! One scenario per kind of path or setting the lead's list names, each against Git's command route.
+
+use crate::compare::*;
+use crate::support::*;
+use std::path::Path;
+
+fn rm(dir: &Path, name: &str) {
+    std::fs::remove_file(dir.join(name)).unwrap();
+}
+
+fn mv(dir: &Path, from: &str, to: &str) {
+    if let Some(parent) = dir.join(to).parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::rename(dir.join(from), dir.join(to)).unwrap();
+}
+
+/// `blob` of `text` written to both copies' object stores; its id.
+fn blob(dir: &Path, text: &str) -> String {
+    let path = dir.join("blob.tmp");
+    std::fs::write(&path, text).unwrap();
+    let id = git_ok(dir, &["hash-object", "-w", "--", "blob.tmp"]).trim().to_string();
+    std::fs::remove_file(path).unwrap();
+    id
+}
+
+fn done(outcome: Outcome) {
+    assert_eq!(outcome, Outcome::Done);
+}
+
+#[test]
+fn modified_added_deleted_and_nested_files() {
+    let rig = Rig::based("sc_basic");
+    rig.both(|d| {
+        write(d, "a.txt", "a changed\n");
+        write(d, "new.txt", "new\n");
+        write(d, "dir/deep/n.txt", "nested\n");
+        rm(d, "b.txt");
+    });
+    done(rig.stage("stage four kinds", &["a.txt", "new.txt", "dir/deep/n.txt", "b.txt"]));
+    done(rig.unstage("unstage them again", &["a.txt", "new.txt", "dir/deep/n.txt", "b.txt"]));
+    done(rig.stage("stage one", &["dir/deep/n.txt"]));
+    done(rig.stage("stage the same again", &["dir/deep/n.txt"]));
+    done(rig.unstage("unstage an unchanged path", &["a.txt"]));
+}
+
+#[test]
+fn renames_stage_and_unstage_both_paths() {
+    let rig = Rig::based("sc_rename");
+    rig.both(|d| mv(d, "a.txt", "moved/a2.txt"));
+    done(rig.stage("stage a rename", &["a.txt", "moved/a2.txt"]));
+    done(rig.unstage("unstage the rename", &["moved/a2.txt"]));
+    done(rig.stage("stage it again", &["a.txt", "moved/a2.txt"]));
+    // renamed and edited
+    rig.both(|d| write(d, "moved/a2.txt", "a\nmore\n"));
+    done(rig.stage("stage the edit", &["moved/a2.txt"]));
+    done(rig.unstage("unstage rename and edit", &["moved/a2.txt"]));
+}
+
+#[test]
+fn a_file_becomes_a_folder_and_back() {
+    let rig = Rig::based("sc_dirfile");
+    rig.both(|d| {
+        rm(d, "a.txt");
+        write(d, "a.txt/inner.txt", "inside\n");
+    });
+    done(rig.stage("file to folder", &["a.txt", "a.txt/inner.txt"]));
+    // Git puts HEAD's file where the folder is before it looks for matches: the folder's file matches nothing then
+    let outcome = rig.unstage("folder to file, unstaged together", &["a.txt/inner.txt", "a.txt"]);
+    assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
+    done(rig.unstage("the folder's file alone", &["a.txt/inner.txt"]));
+    done(rig.unstage("the deleted file", &["a.txt"]));
+    rig.both(|d| {
+        std::fs::remove_dir_all(d.join("a.txt")).unwrap();
+        write(d, "a.txt", "a again\n");
+    });
+    done(rig.stage("restored as a file", &["a.txt"]));
+    rig.both(|d| {
+        write(d, "sub/x.txt", "x\n");
+    });
+    rig.commit_all("sub", T0 + 300);
+    rig.both(|d| {
+        std::fs::remove_dir_all(d.join("sub")).unwrap();
+        write(d, "sub", "now a file\n");
+    });
+    done(rig.stage("folder to file", &["sub", "sub/x.txt"]));
+}
+
+#[test]
+fn a_folder_named_whole() {
+    let rig = Rig::based("sc_folder");
+    rig.both(|d| {
+        write(d, "d/one.txt", "1\n");
+        write(d, "d/two/three.txt", "3\n");
+        write(d, "d/.gitignore", "skip.txt\n");
+        write(d, "d/skip.txt", "ignored\n");
+    });
+    done(rig.stage("a folder", &["d"]));
+    rig.both(|d| {
+        rm(d, "d/one.txt");
+        write(d, "d/two/three.txt", "3 edited\n");
+        write(d, "d/four.txt", "4\n");
+    });
+    done(rig.stage("a folder with changes, deletions and additions", &["d"]));
+    done(rig.unstage("a folder, unstaged", &["d"]));
+}
+
+#[test]
+fn mode_changes_and_core_filemode() {
+    for filemode in ["true", "false"] {
+        let rig = Rig::based(&format!("sc_mode_{filemode}"));
+        rig.config("core.filemode", filemode);
+        rig.both(|d| {
+            git_ok(d, &["update-index", "--chmod=+x", "a.txt"]);
+        });
+        done(rig.unstage(&format!("filemode {filemode}: an executable bit staged, then unstaged"), &["a.txt"]));
+        rig.both(|d| {
+            git_ok(d, &["update-index", "--chmod=+x", "a.txt"]);
+            write(d, "a.txt", "a edited\n");
+        });
+        rig.commit_all("exec", T0 + 400);
+        rig.both(|d| write(d, "a.txt", "a edited again\n"));
+        done(rig.stage(&format!("filemode {filemode}: an edit of an executable file"), &["a.txt"]));
+        rig.both(|d| write(d, "b.txt", "b edited\n"));
+        done(rig.stage(&format!("filemode {filemode}: an edit of a normal file"), &["b.txt"]));
+        done(rig.unstage(&format!("filemode {filemode}: unstage the edit of the executable"), &["a.txt"]));
+    }
+}
+
+#[test]
+fn links_with_and_without_symlink_support() {
+    let rig = Rig::based("sc_links");
+    rig.config("core.symlinks", "false");
+    rig.both(|d| {
+        let id = blob(d, "a.txt");
+        git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("120000,{id},link")]);
+        git_dated_ok(d, T0 + 500, &["commit", "-q", "-m", "link"]);
+        // with core.symlinks=false a link is checked out as a file that holds its target
+        write(d, "link", "b.txt");
+    });
+    done(rig.stage("an edited link file keeps the link mode", &["link"]));
+    done(rig.unstage("and unstaged", &["link"]));
+    // a real link, where this machine can make one
+    let made = {
+        let rig = Rig::based("sc_links_real");
+        let all = std::cell::Cell::new(true);
+        rig.both(|d| {
+            let _ = std::fs::remove_file(d.join("real"));
+            #[cfg(windows)]
+            let result = std::os::windows::fs::symlink_file("a.txt", d.join("real"));
+            #[cfg(not(windows))]
+            let result = std::os::unix::fs::symlink("a.txt", d.join("real"));
+            if result.is_err() {
+                all.set(false);
+            }
+        });
+        let all = all.get();
+        if all {
+            rig.config("core.symlinks", "true");
+            done(rig.stage("a new link", &["real"]));
+            rig.commit_all("real link", T0 + 600);
+            rig.both(|d| {
+                let _ = std::fs::remove_file(d.join("real"));
+                #[cfg(windows)]
+                let _ = std::os::windows::fs::symlink_file("b.txt", d.join("real"));
+                #[cfg(not(windows))]
+                let _ = std::os::unix::fs::symlink("b.txt", d.join("real"));
+            });
+            done(rig.stage("a changed link", &["real"]));
+        }
+        all
+    };
+    evidence("staging", format!("real symbolic links on this machine: {made}"));
+}
+
+#[test]
+fn unborn_branch() {
+    let rig = Rig::empty("sc_unborn");
+    rig.both(|d| {
+        write(d, "one.txt", "1\n");
+        write(d, "dir/two.txt", "2\n");
+        write(d, "dir/three.txt", "3\n");
+    });
+    done(rig.stage("first files", &["one.txt", "dir/two.txt", "dir/three.txt"]));
+    done(rig.unstage("rm --cached one file", &["one.txt"]));
+    assert!(matches!(rig.unstage("a path the index lacks", &["nothing.txt"]), Outcome::Git { .. }));
+    assert!(matches!(rig.unstage("a folder without -r", &["dir"]), Outcome::Git { .. }));
+    done(rig.unstage("the rest", &["dir/two.txt", "dir/three.txt"]));
+    done(rig.stage("again", &["dir/two.txt"]));
+}
+
+#[test]
+fn intent_to_add() {
+    let rig = Rig::based("sc_ita");
+    rig.both(|d| {
+        write(d, "n.txt", "planned\n");
+        git_ok(d, &["add", "-N", "n.txt"]);
+        write(d, "n.txt", "planned and written\n");
+    });
+    done(rig.stage("intent-to-add becomes a real entry", &["n.txt"]));
+    let rig = Rig::based("sc_ita_un");
+    rig.both(|d| {
+        write(d, "n.txt", "planned\n");
+        git_ok(d, &["add", "-N", "n.txt"]);
+    });
+    done(rig.unstage("intent-to-add unstaged", &["n.txt"]));
+}
+
+fn conflict(rig: &Rig) {
+    rig.both(|d| {
+        write(d, "f.txt", "base\n");
+        git_ok(d, &["add", "f.txt"]);
+        git_dated_ok(d, T0 + 700, &["commit", "-q", "-m", "f"]);
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        write(d, "f.txt", "side\n");
+        git_dated_ok(d, T0 + 800, &["commit", "-qam", "side"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        write(d, "f.txt", "main\n");
+        git_dated_ok(d, T0 + 900, &["commit", "-qam", "main"]);
+        let merge = git_try_env(d, &dated(T0 + 1000), &["merge", "side"]);
+        assert_eq!(merge.code, 1, "{}", merge.text());
+    });
+}
+
+#[test]
+fn conflicts_are_resolved_by_staging_and_unstage_has_gits_answer() {
+    let rig = Rig::based("sc_conflict_stage");
+    conflict(&rig);
+    rig.both(|d| write(d, "f.txt", "resolved\n"));
+    done(rig.stage("stage resolves a conflict", &["f.txt"]));
+    let rig = Rig::based("sc_conflict_unstage");
+    conflict(&rig);
+    done(rig.unstage("unstage a conflicted path", &["f.txt"]));
+    let rig = Rig::based("sc_conflict_deleted");
+    conflict(&rig);
+    rig.both(|d| rm(d, "f.txt"));
+    done(rig.stage("a conflicted file deleted", &["f.txt"]));
+}
+
+fn nested_repository(dir: &Path, name: &str, commits: bool) {
+    std::fs::create_dir_all(dir.join(name)).unwrap();
+    let inner = dir.join(name);
+    git_ok(&inner, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&inner, &["config", "user.name", COMMITTER.0]);
+    git_ok(&inner, &["config", "user.email", COMMITTER.1]);
+    if commits {
+        write(&inner, "in.txt", "inside\n");
+        git_ok(&inner, &["add", "in.txt"]);
+        git_dated_ok(&inner, T0 + 1100, &["commit", "-q", "-m", "inner"]);
+    }
+}
+
+#[test]
+fn an_embedded_repository_becomes_a_pointer() {
+    let rig = Rig::based("sc_embedded");
+    rig.both(|d| nested_repository(d, "inner", true));
+    done(rig.stage("an embedded repository", &["inner"]));
+    let rig = Rig::based("sc_embedded_unborn");
+    rig.both(|d| nested_repository(d, "empty", false));
+    let outcome = rig.stage("an embedded repository without a commit", &["empty"]);
+    assert!(matches!(outcome, Outcome::Git { code: 128, .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_submodule_pointer_moves_and_is_unstaged() {
+    let rig = Rig::based("sc_pointer");
+    rig.both(|d| nested_repository(d, "sub", true));
+    done(rig.stage("add the pointer", &["sub"]));
+    rig.commit_all("pointer", T0 + 1200);
+    rig.both(|d| {
+        let inner = d.join("sub");
+        write(&inner, "in.txt", "inside, edited\n");
+        git_dated_ok(&inner, T0 + 1300, &["commit", "-qam", "inner 2"]);
+    });
+    done(rig.stage("move the pointer", &["sub"]));
+    done(rig.unstage("unstage the pointer", &["sub"]));
+}
+
+#[test]
+fn ignored_files_named_explicitly() {
+    let rig = Rig::based("sc_ignored");
+    rig.both(|d| {
+        write(d, ".gitignore", "*.log\n");
+        write(d, "x.log", "log\n");
+        write(d, "c.txt", "c\n");
+    });
+    let outcome = rig.stage("an ignored and a normal file", &["x.log", "c.txt"]);
+    assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
+    let outcome = rig.stage("only the ignored one", &["x.log"]);
+    assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_tracked_file_that_is_now_ignored_is_still_staged() {
+    let rig = Rig::based("sc_ignored_tracked");
+    rig.both(|d| {
+        write(d, ".gitignore", "a.txt\n");
+        write(d, "a.txt", "a edited\n");
+    });
+    done(rig.stage("tracked and ignored", &["a.txt"]));
+}
+
+#[test]
+fn autocrlf_and_line_end_attributes() {
+    let files: [(&str, &[u8]); 6] = [
+        ("lf.txt", b"one\ntwo\n"),
+        ("crlf.txt", b"one\r\ntwo\r\n"),
+        ("mixed.txt", b"one\r\ntwo\nthree\r\n"),
+        ("cr.txt", b"one\rtwo\r"),
+        ("bin.dat", b"\x00\x01\x02\r\n\x03"),
+        ("none.txt", b"no newline at all"),
+    ];
+    let settings: [(&str, &str, &str); 7] = [
+        ("true", "", ""),
+        ("input", "", ""),
+        ("false", "", ""),
+        ("false", "*.txt text\n", ""),
+        ("false", "*.txt text eol=crlf\n", ""),
+        ("false", "* text=auto\n", ""),
+        ("true", "*.txt -text\n", ""),
+    ];
+    for (number, (autocrlf, attributes, _)) in settings.iter().enumerate() {
+        let rig = Rig::based(&format!("sc_crlf_{number}"));
+        rig.config("core.autocrlf", autocrlf);
+        rig.both(|d| {
+            if !attributes.is_empty() {
+                write(d, ".gitattributes", attributes);
+            }
+            for (name, bytes) in files {
+                std::fs::write(d.join(name), bytes).unwrap();
+            }
+        });
+        let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+        done(rig.stage(&format!("autocrlf={autocrlf} attributes={attributes:?}"), &names));
+        // edit each so the second staging replaces entries that exist
+        rig.commit_all("crlf", T0 + 1400);
+        rig.both(|d| {
+            for (name, bytes) in files {
+                let mut edited = bytes.to_vec();
+                edited.extend_from_slice(b"x\r\ny\n");
+                std::fs::write(d.join(name), edited).unwrap();
+            }
+        });
+        done(rig.stage(&format!("autocrlf={autocrlf} attributes={attributes:?}, files that exist"), &names));
+    }
+}
+
+#[test]
+fn safecrlf_stops_where_git_stops() {
+    let files: [(&str, &[u8]); 6] = [
+        ("lf.txt", b"one\ntwo\n"),
+        ("crlf.txt", b"one\r\ntwo\r\n"),
+        ("mixed.txt", b"one\r\ntwo\nthree\r\n"),
+        ("cr.txt", b"one\rtwo\r"),
+        ("bin.dat", b"\x00\x01\x02\r\n\x03"),
+        ("none.txt", b"no newline at all"),
+    ];
+    let settings = [
+        ("true", ""),
+        ("input", ""),
+        ("false", ""),
+        ("false", "*.txt text\n"),
+        ("false", "*.txt text eol=crlf\n"),
+        ("input", "* text=auto\n"),
+        ("true", "* text=auto\n"),
+    ];
+    let mut stopped = 0;
+    for (number, (autocrlf, attributes)) in settings.iter().enumerate() {
+        for (name, bytes) in files {
+            let rig = Rig::based(&format!("sc_safe_{number}"));
+            rig.config("core.autocrlf", autocrlf);
+            rig.config("core.safecrlf", "true");
+            rig.both(|d| {
+                if !attributes.is_empty() {
+                    write(d, ".gitattributes", attributes);
+                }
+                std::fs::write(d.join(name), bytes).unwrap();
+            });
+            let outcome =
+                rig.stage(&format!("safecrlf autocrlf={autocrlf} attributes={attributes:?} file={name}"), &[name]);
+            if outcome != Outcome::Done {
+                stopped += 1;
+            }
+        }
+    }
+    evidence(
+        "staging",
+        format!(
+            "safecrlf=true: {stopped} of {} cases ended with Git's own error, all equal",
+            settings.len() * files.len()
+        ),
+    );
+    assert!(stopped > 0);
+}
+
+#[test]
+fn unusual_names() {
+    let names = [
+        "sp ace.txt",
+        "é.txt",
+        "日本語.txt",
+        "-dash.txt",
+        "#hash.txt",
+        "it's.txt",
+        "semi;colon.txt",
+        "100%.txt",
+        "[bracket].txt",
+        "{brace}.txt",
+        "~tilde.txt",
+        "$dollar.txt",
+        "a&b (c).txt",
+        "dir with space/é/x y.txt",
+        "emoji-😀.txt",
+        "trailing.dots.txt",
+        ".hidden",
+    ];
+    let rig = Rig::based("sc_names");
+    rig.both(|d| {
+        for name in names {
+            write(d, name, &format!("{name}\n"));
+        }
+    });
+    done(rig.stage("unusual names", &names));
+    rig.commit_all("names", T0 + 1500);
+    rig.both(|d| {
+        for name in names {
+            write(d, name, &format!("{name} edited\n"));
+        }
+    });
+    done(rig.stage("unusual names edited", &names));
+    done(rig.unstage("unusual names unstaged", &names));
+    rig.both(|d| {
+        for name in names {
+            rm(d, name);
+        }
+    });
+    done(rig.stage("unusual names deleted", &names));
+}
+
+#[test]
+fn names_that_differ_in_capitals() {
+    let rig = Rig::based("sc_case");
+    rig.config("core.ignorecase", "true");
+    rig.both(|d| {
+        write(d, "Readme.md", "r\n");
+        write(d, "Dir/Inner.txt", "i\n");
+    });
+    rig.commit_all("case", T0 + 1600);
+    rig.both(|d| {
+        mv(d, "Readme.md", "README.md");
+        mv(d, "Dir", "DIR");
+        write(d, "DIR/Inner.txt", "i edited\n");
+        write(d, "DIR/New.txt", "n\n");
+    });
+    done(rig.stage("a rename that only changes capitals", &["README.md", "DIR/Inner.txt", "DIR/New.txt"]));
+    let outcome = rig.unstage("unstaged with the spelling of the file", &["README.md"]);
+    assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
+    done(rig.unstage("unstaged with the index's spelling", &["Dir/New.txt"]));
+}
+
+#[test]
+fn assume_unchanged_and_skip_worktree() {
+    let rig = Rig::based("sc_assume");
+    rig.both(|d| {
+        git_ok(d, &["update-index", "--assume-unchanged", "a.txt"]);
+        write(d, "a.txt", "a edited\n");
+        write(d, "b.txt", "b edited\n");
+    });
+    done(rig.stage("assume-unchanged is not looked at", &["a.txt", "b.txt"]));
+    rig.both(|d| rm(d, "a.txt"));
+    done(rig.stage("assume-unchanged deleted", &["a.txt"]));
+    let rig = Rig::based("sc_skip");
+    rig.both(|d| {
+        git_ok(d, &["update-index", "--skip-worktree", "a.txt"]);
+        write(d, "a.txt", "a edited\n");
+    });
+    rig.refused("skip-worktree", true, &["a.txt"], "skip-worktree");
+}
+
+#[test]
+fn files_with_a_filter_or_an_encoding_are_refused_by_name() {
+    let rig = Rig::based("sc_filter");
+    rig.both(|d| {
+        write(d, ".gitattributes", "*.big filter=lfs\n*.enc working-tree-encoding=utf-16\n");
+        write(d, "x.big", "pointer\n");
+        write(d, "y.enc", "text\n");
+        write(d, "plain.txt", "plain\n");
+    });
+    rig.refused("an lfs filter", true, &["x.big"], "“lfs” filter on x.big");
+    rig.refused("an encoding", true, &["y.enc"], "“utf-16” text encoding");
+    // one filtered file among others: nothing at all is staged
+    rig.refused("filtered among others", true, &["plain.txt", "x.big"], "x.big");
+    done(rig.stage("a plain file beside them", &["plain.txt"]));
+}
+
+#[test]
+fn paths_that_match_nothing() {
+    let rig = Rig::based("sc_nothing");
+    rig.both(|d| write(d, "new.txt", "n\n"));
+    let outcome = rig.stage("nothing at all", &["missing.txt"]);
+    assert!(matches!(outcome, Outcome::Git { code: 128, .. }), "{outcome:?}");
+    let outcome = rig.stage("a good path after a bad one", &["new.txt", "missing.txt"]);
+    assert!(matches!(outcome, Outcome::Git { code: 128, .. }), "{outcome:?}");
+    let outcome = rig.unstage("unstage nothing", &["missing.txt"]);
+    assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
+    done(rig.stage("then a good one", &["new.txt"]));
+}
+
+#[test]
+fn the_post_index_change_hook_runs_as_after_git_add() {
+    let rig = Rig::based("sc_hook");
+    rig.both(|d| {
+        let hooks = git_dir(d).join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("post-index-change"), "#!/bin/sh\necho \"$1 $2\" >> .git/hook-ran\n").unwrap();
+        write(d, "a.txt", "a edited\n");
+    });
+    let ran = |d: &Path| std::fs::read_to_string(git_dir(d).join("hook-ran")).unwrap_or_default();
+    let (changes, before) = (rig.changes(&["a.txt"]), ran(&rig.pair.native));
+    assert!(before.is_empty());
+    let (_, native) = rig.run_stage(&changes);
+    assert_eq!(native, Outcome::Done);
+    evidence(
+        "staging-hook",
+        format!("after the call: git {:?} native {:?}", ran(&rig.pair.git), ran(&rig.pair.native)),
+    );
+    done(rig.stage("nothing to do the second time", &["a.txt"]));
+    evidence(
+        "staging-hook",
+        format!("after the second: git {:?} native {:?}", ran(&rig.pair.git), ran(&rig.pair.native)),
+    );
+    assert_eq!(ran(&rig.pair.git), ran(&rig.pair.native), "the hook ran differently");
+}

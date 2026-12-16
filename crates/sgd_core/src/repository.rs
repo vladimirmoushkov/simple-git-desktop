@@ -41,7 +41,7 @@ fn linked_path(worktree: &Worktree) -> Result<String> {
 }
 
 /// C#: `FilePathspec`: the NUL-separated paths of `files` (a renamed file's old path too), without duplicates.
-fn file_pathspec(files: &[Change], indexed: bool) -> Result<String> {
+pub(crate) fn file_pathspec(files: &[Change], indexed: bool) -> Result<String> {
     if files.is_empty() {
         anyhow::bail!("Choose at least one file.");
     }
@@ -141,11 +141,25 @@ impl Git {
         self.open(&path)
     }
 
-    /// `git add -A` for the files (a renamed file's old path too). C#: `StageAsync`.
+    /// `git add -A` for the files (a renamed file's old path too). C#: `StageAsync`. The built-in engine stages in
+    /// process (`native_write::staging`).
     pub fn stage(&self, location: &RepositoryLocation, files: &[Change]) -> Result<()> {
+        self.stage_cancellable(location, files, &Cancel::new())
+    }
+
+    /// `stage`, which the built-in engine stops (nothing staged, no lock left) when `cancel` is cancelled, also while
+    /// it works through a large selection. A Git program cannot be stopped half-way: with one, `cancel` only ends the
+    /// wait for another write.
+    pub fn stage_cancellable(&self, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+        if self.is_native() {
+            return self.in_write_lock(location, cancel, None, || {
+                crate::native_write::staging::stage(self, location, files, cancel)
+            });
+        }
         let selection = file_pathspec(files, false)?;
-        self.mutate(
+        self.mutate_cancellable(
             location,
+            cancel,
             &strings(&["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]),
             true,
             true,
@@ -155,8 +169,18 @@ impl Git {
 
     /// `git restore --staged` for the files, or `git rm --cached` before the first commit. C#: `UnstageAsync`.
     pub fn unstage(&self, location: &RepositoryLocation, files: &[Change]) -> Result<()> {
+        self.unstage_cancellable(location, files, &Cancel::new())
+    }
+
+    /// `unstage`, with `cancel` as in [`Git::stage_cancellable`].
+    pub fn unstage_cancellable(&self, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
+        if self.is_native() {
+            return self.in_write_lock(location, cancel, None, || {
+                crate::native_write::staging::unstage(self, location, files, cancel)
+            });
+        }
         let selection = file_pathspec(files, true)?;
-        self.in_write_lock(location, &Cancel::new(), None, || {
+        self.in_write_lock(location, cancel, None, || {
             let tip = self.resolve_tip(location)?;
             let args = if tip.is_none() {
                 strings(&["rm", "--cached", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])

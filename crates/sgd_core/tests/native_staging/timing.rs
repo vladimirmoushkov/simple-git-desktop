@@ -1,0 +1,190 @@
+//! Stage all with 5,000 and 50,000 files: both routes timed, equal results, and a cancelled call that leaves nothing.
+//! The big ones are `#[ignore]` (run them with `--ignored`; the evidence run does).
+
+use crate::compare::*;
+use crate::support::*;
+use sgd_core::{Cancel, Change};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn files(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("dir{:03}/sub{}/file{n}.txt", n % 400, n % 7)).collect()
+}
+
+fn fill(dir: &Path, names: &[String]) {
+    for (n, name) in names.iter().enumerate() {
+        let path = dir.join(name);
+        if n < 400 * 7 {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(path, format!("file number {n}\nsecond line {}\n", n * 7)).unwrap();
+    }
+}
+
+fn untracked(names: &[String]) -> Vec<Change> {
+    names
+        .iter()
+        .map(|n| {
+            let mut c = plain(n);
+            c.is_untracked = true;
+            c.worktree_code = '?';
+            c
+        })
+        .collect()
+}
+
+fn measure(count: usize) {
+    let rig = Rig::empty(&format!("timing_{count}"));
+    let names = files(count);
+    rig.both(|d| fill(d, &names));
+    let changes = untracked(&names);
+    let git_location = location(&rig.pair.git);
+    let native_location = location(&rig.pair.native);
+    let mut rows: Vec<String> = Vec::new();
+    for pass in ["cold", "warm"] {
+        // Git first on the first pass, the engine first on the second: the load drifts.
+        let (mut git_time, mut native_time) = (Duration::ZERO, Duration::ZERO);
+        let run_git = |t: &mut Duration| {
+            let started = Instant::now();
+            rig.oracle.stage(&git_location, &changes).unwrap();
+            *t = started.elapsed();
+        };
+        let run_native = |t: &mut Duration| {
+            let started = Instant::now();
+            rig.native.stage_cancellable(&native_location, &changes, &Cancel::new()).unwrap();
+            *t = started.elapsed();
+        };
+        if pass == "cold" {
+            run_git(&mut git_time);
+            run_native(&mut native_time);
+        } else {
+            run_native(&mut native_time);
+            run_git(&mut git_time);
+        }
+        rows.push(format!(
+            "{count} files, {pass}: git add {:.2}s, engine {:.2}s ({:.2}x)",
+            git_time.as_secs_f64(),
+            native_time.as_secs_f64(),
+            native_time.as_secs_f64() / git_time.as_secs_f64()
+        ));
+        assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
+        assert_eq!(git_ok(&rig.pair.git, &["write-tree"]), git_ok(&rig.pair.native, &["write-tree"]));
+        if pass == "cold" {
+            rig.both(|d| {
+                git_ok(d, &["rm", "-r", "-q", "--cached", "."]);
+            });
+        }
+    }
+    for row in rows {
+        evidence("staging-timing", row);
+    }
+}
+
+#[test]
+fn stage_all_with_5000_files() {
+    measure(5_000);
+}
+
+#[test]
+#[ignore = "the 50,000-file timing is part of the evidence run"]
+fn stage_all_with_50000_files() {
+    measure(50_000);
+}
+
+#[test]
+fn a_cancelled_stage_leaves_nothing_behind() {
+    let rig = Rig::empty("timing_cancel");
+    let names = files(5_000);
+    rig.both(|d| fill(d, &names));
+    let changes = untracked(&names);
+    let location = location(&rig.pair.native);
+    let before = state(&rig.pair.native);
+    let cancel = Cancel::new();
+    let stopper = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.cancel();
+        })
+    };
+    let started = Instant::now();
+    let result = rig.native.stage_cancellable(&location, &changes, &cancel);
+    stopper.join().unwrap();
+    let took = started.elapsed();
+    match result {
+        Err(error) => {
+            assert!(sgd_core::is_cancelled(&error), "{error:#}");
+            assert_eq!(before, state(&rig.pair.native), "a cancelled call changed the repository");
+            assert!(!git_dir(&rig.pair.native).join("index.lock").exists());
+            evidence(
+                "staging-timing",
+                format!("cancelled after 150 ms, returned {:.0} ms after the start", took.as_millis()),
+            );
+        }
+        Ok(()) => evidence(
+            "staging-timing",
+            format!("5,000 files were staged in {:.0} ms, before the cancellation", took.as_millis()),
+        ),
+    }
+}
+
+/// Where the time of a bulk stage goes (run by hand: `--ignored profile_parts --nocapture`).
+#[test]
+#[ignore]
+fn profile_parts() {
+    let rig = Rig::empty("profile_parts");
+    let names = files(3000);
+    rig.both(|d| fill(d, &names));
+    let time = |label: &str, f: &mut dyn FnMut()| {
+        let started = Instant::now();
+        f();
+        evidence("staging-profile", format!("{label}: {:.2}s", started.elapsed().as_secs_f64()));
+    };
+    let entry_of = |n: &String, id: git2::Oid| git2::IndexEntry {
+        ctime: git2::IndexTime::new(0, 0),
+        mtime: git2::IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode: 0o100644,
+        uid: 0,
+        gid: 0,
+        file_size: 0,
+        id,
+        flags: 0,
+        flags_extended: 0,
+        path: n.as_bytes().to_vec(),
+    };
+    // A: write each object, then index.add (cold objects)
+    {
+        let dir = rig.pair.native.clone();
+        let repo = git2::Repository::open(&dir).unwrap();
+        let odb = repo.odb().unwrap();
+        let mut ids = Vec::new();
+        time("A odb.write, cold, relaxed flush", &mut || {
+            let _relaxed = sgd_core::native_write::relaxed_for_tests();
+            for n in &names {
+                let bytes = std::fs::read(dir.join(n)).unwrap();
+                ids.push(odb.write(git2::ObjectType::Blob, &bytes).unwrap());
+            }
+        });
+        let mut index = repo.index().unwrap();
+        time("A index.add of the written objects", &mut || {
+            for (n, id) in names.iter().zip(&ids) {
+                index.add(&entry_of(n, *id)).unwrap();
+            }
+        });
+    }
+    // B: add_frombuffer (cold objects)
+    {
+        let dir = rig.pair.git.clone();
+        let repo = git2::Repository::open(&dir).unwrap();
+        let mut index = repo.index().unwrap();
+        time("B index.add_frombuffer, cold, relaxed flush", &mut || {
+            let _relaxed = sgd_core::native_write::relaxed_for_tests();
+            for n in &names {
+                let bytes = std::fs::read(dir.join(n)).unwrap();
+                index.add_frombuffer(&entry_of(n, git2::Oid::ZERO_SHA1), &bytes).unwrap();
+            }
+        });
+    }
+}

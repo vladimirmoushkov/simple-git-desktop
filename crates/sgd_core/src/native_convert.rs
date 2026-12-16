@@ -262,6 +262,13 @@ pub(crate) struct Plan {
     pub ident: bool,
 }
 
+impl Plan {
+    /// Content passes through untouched in both directions.
+    pub(crate) fn is_identity(&self) -> bool {
+        self.crlf == Crlf::Binary && !self.ident
+    }
+}
+
 /// A `filter` or a `working-tree-encoding` that applies: something this converter does not do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unconverted {
@@ -356,6 +363,11 @@ impl Converter {
             }
         };
         Ok(Converter { autocrlf, eol_is_crlf, safecrlf })
+    }
+
+    /// The same settings with `core.safecrlf` off: for a caller that has checked the round trip itself.
+    pub(crate) fn without_safecrlf(self) -> Converter {
+        Converter { safecrlf: SafeCrlf::Off, ..self }
     }
 
     /// convert.c `convert_attrs`, for attributes already resolved. Err when a `filter` or a

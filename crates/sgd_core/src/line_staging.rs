@@ -5,7 +5,9 @@
 //! new one) and the text it showed for them. The write reads the file's patch again from Git as bytes, so CRLF line
 //! ends, tabs, a missing final newline and any encoding pass through untouched; checks that every picked line is still
 //! there with the same text (the file may have changed since it was shown); cuts the patch down to the picked lines;
-//! and applies it to the index with `git apply --cached` (`--reverse` to unstage). Nothing writes the index but Git.
+//! and applies it to the index with `git apply --cached` (`--reverse` to unstage). With the Git program that is the only
+//! writer of the index; the built-in engine does the same cut and applies it itself
+//! ([`crate::native_write::staging`]).
 //!
 //! Cutting the patch down, for staging (the unstaged comparison: index → working file):
 //! - a picked `+` line stays and an unpicked one is dropped; a picked `-` line stays and an unpicked one becomes
@@ -70,7 +72,7 @@ impl LinePick {
 const TAB_SIZE: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Context,
     Removed,
     Added,
@@ -78,40 +80,40 @@ enum Kind {
 
 /// One line of a hunk: its text after the marker (with the patch's own line feed), the "\ No newline at end of
 /// file" line that follows it, and its numbers.
-struct Line<'a> {
-    kind: Kind,
-    body: &'a [u8],
-    no_newline: Option<&'a [u8]>,
-    old: u32,
-    new: u32,
+pub(crate) struct Line<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) body: &'a [u8],
+    pub(crate) no_newline: Option<&'a [u8]>,
+    pub(crate) old: u32,
+    pub(crate) new: u32,
 }
 
-struct Hunk<'a> {
-    old_start: u32,
-    old_count: u32,
-    new_start: u32,
-    new_count: u32,
+pub(crate) struct Hunk<'a> {
+    pub(crate) old_start: u32,
+    pub(crate) old_count: u32,
+    pub(crate) new_start: u32,
+    pub(crate) new_count: u32,
     /// What follows the second "@@" (the function context), without the line feed.
     section: &'a [u8],
-    lines: Vec<Line<'a>>,
+    pub(crate) lines: Vec<Line<'a>>,
 }
 
 /// One file's patch as Git printed it.
-struct FilePatch<'a> {
+pub(crate) struct FilePatch<'a> {
     diff_line: &'a [u8],
-    new_file_mode: Option<&'a [u8]>,
-    deleted_file_mode: Option<&'a [u8]>,
+    pub(crate) new_file_mode: Option<&'a [u8]>,
+    pub(crate) deleted_file_mode: Option<&'a [u8]>,
     /// The names after "--- " and "+++ " (quoted as Git quotes them, with any trailing tab), None for /dev/null.
     old_name: Option<&'a [u8]>,
     new_name: Option<&'a [u8]>,
-    binary: bool,
-    submodule: bool,
-    symlink: bool,
-    hunks: Vec<Hunk<'a>>,
+    pub(crate) binary: bool,
+    pub(crate) submodule: bool,
+    pub(crate) symlink: bool,
+    pub(crate) hunks: Vec<Hunk<'a>>,
 }
 
 /// Lines with their line feeds (the last one may have none).
-fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     let mut lines = Vec::new();
     let mut start = 0;
     for (index, byte) in bytes.iter().enumerate() {
@@ -126,7 +128,7 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     lines
 }
 
-fn without_line_feed(line: &[u8]) -> &[u8] {
+pub(crate) fn without_line_feed(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n").unwrap_or(line)
 }
 
@@ -140,7 +142,7 @@ fn mode_is(line: &[u8], mode: &[u8]) -> bool {
 }
 
 /// Parses the patch of one file. Errors when it is not a patch of exactly one file.
-fn parse(bytes: &[u8]) -> Result<FilePatch<'_>> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<FilePatch<'_>> {
     let lines = split_lines(bytes);
     let Some(first) = lines.first().filter(|line| line.starts_with(b"diff --git ")) else {
         return Err(git_error("The file has no changes to stage.", -1));
@@ -272,14 +274,14 @@ fn shown_text(body: &[u8]) -> String {
     out
 }
 
-fn changed(name: &str) -> anyhow::Error {
+pub(crate) fn changed(name: &str) -> anyhow::Error {
     git_error(format!("{name} changed since it was shown. Select the lines again."), -1)
 }
 
 /// The patch cut down to the picked lines (see the module's description), or None when no picked line is a change
 /// of `patch`. `reverse`: unstaging (the patch is applied with `--reverse`). Errors when a picked line is not in the
 /// patch or shows another text: the file changed since the comparison was read.
-fn cut(patch: &FilePatch<'_>, pick: &LinePick, reverse: bool, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn cut(patch: &FilePatch<'_>, pick: &LinePick, reverse: bool, name: &str) -> Result<Option<Vec<u8>>> {
     let mut removed: HashMap<u32, &str> = HashMap::with_capacity(pick.removed.len());
     for line in &pick.removed {
         removed.insert(line.number, &line.text);
@@ -442,7 +444,7 @@ fn swap_prefix(name: &[u8], from: u8, to: u8) -> Vec<u8> {
     name
 }
 
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     &path[path.rfind('/').map_or(0, |slash| slash + 1)..]
 }
 
@@ -450,6 +452,9 @@ impl Git {
     /// Why the lines of `path` cannot be staged one by one, or None: Git runs a clean or smudge filter on it (LFS), or
     /// converts it with a diff driver's `textconv` for comparison.
     pub fn line_staging_blocker(&self, location: &RepositoryLocation, path: &str) -> Result<Option<String>> {
+        if self.is_native() {
+            return crate::native_write::staging::line_staging_blocker(self, location, path);
+        }
         let worktree = require_worktree(location)?;
         self.line_staging_blocker_in(&worktree, path)
     }
@@ -501,6 +506,12 @@ impl Git {
         }
         let worktree = require_worktree(location)?;
         let name = file_name(&request.path);
+        if self.is_native() {
+            let cancel = Cancel::new();
+            return self.in_write_lock(location, &cancel, None, || {
+                crate::native_write::staging::apply_lines(self, location, request, pick, &cancel)
+            });
+        }
         self.in_write_lock(location, &Cancel::new(), None, || {
             if let Some(reason) = self.line_staging_blocker_in(&worktree, &request.path)? {
                 return Err(git_error(reason, -1));

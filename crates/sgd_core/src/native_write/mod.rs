@@ -46,7 +46,7 @@ pub mod worktree_writer;
 
 pub use branches::{
     BranchDeleted, InterruptedRename, create_branch, delete_branch, finish_interrupted_rename, interrupted_rename,
-    rename_branch, switch_branch, switch_branch_with_notices,
+    rename_branch, switch_branch, switch_branch_with_notices, switch_branch_with_progress,
 };
 pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
@@ -96,6 +96,35 @@ pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let normal = |path: &std::path::Path| {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.trim_end_matches('/').to_string();
+        if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text }
+    };
+    normal(a) == normal(b)
+}
+
+/// A linked worktree's `.git` file may name its Git folder (and that folder its common folder) through a junction or a
+/// folder link; the handle then holds paths that pass through it. The same checkout is opened again by the resolved Git
+/// folder, when that gives the same working folder and the same common folder.
+fn reopened_through_resolved_folders(repo: Repository, workdir: &std::path::Path) -> Repository {
+    let (admin, common) = (repo.path().to_path_buf(), repo.commondir().to_path_buf());
+    let (resolved_admin, resolved_common) = (resolved_folder(&admin), resolved_folder(&common));
+    if same_folder(&resolved_admin, &admin) && same_folder(&resolved_common, &common) {
+        return repo;
+    }
+    match Repository::open(&resolved_admin) {
+        Ok(again)
+            if again.workdir().is_some_and(|w| same_folder(&resolved_folder(w), workdir))
+                && same_folder(again.commondir(), &resolved_common) =>
+        {
+            again
+        }
+        _ => repo,
+    }
+}
+
 /// A fresh libgit2 handle for one write: the search paths come from the engine's configuration context (never from
 /// anything of our own), the checkout is opened at its working folder so that HEAD and the index are the
 /// worktree's own, and nothing is cached between writes.
@@ -112,6 +141,7 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     // everything below is derived from what the handle says.
     let workdir = resolved_folder(workdir);
     let repo = Repository::open(&workdir).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
+    let repo = reopened_through_resolved_folders(repo, &workdir);
     let config = repo
         .config()
         .map_err(|e| unsupported_error(operation.to_string(), format!("the configuration cannot be read ({e})")))?;

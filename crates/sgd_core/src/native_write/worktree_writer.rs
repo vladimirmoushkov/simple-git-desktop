@@ -529,6 +529,8 @@ struct Worker<'a> {
     repo: Option<Repository>,
     /// Paths of the move that another path of the move equals but for ASCII capitals.
     twins: &'a HashSet<String>,
+    /// How many jobs of the move are finished (a removal or a write, whatever came of it).
+    finished: &'a AtomicUsize,
 }
 
 /// The write paths that share their spelling, but for ASCII capitals, with another write path of the same move.
@@ -595,6 +597,18 @@ impl Worker<'_> {
     }
 
     fn remove(&mut self, job: &Job) -> Outcome {
+        let outcome = self.remove_job(job);
+        self.finished.fetch_add(1, Ordering::Relaxed);
+        outcome
+    }
+
+    fn write(&mut self, job: &Job) -> Outcome {
+        let outcome = self.write_job(job);
+        self.finished.fetch_add(1, Ordering::Relaxed);
+        outcome
+    }
+
+    fn remove_job(&mut self, job: &Job) -> Outcome {
         let path = self.target(job);
         // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
         match self.walk_parents(&job.path, false) {
@@ -633,7 +647,7 @@ impl Worker<'_> {
         }
     }
 
-    fn write(&mut self, job: &Job) -> Outcome {
+    fn write_job(&mut self, job: &Job) -> Outcome {
         let (id, mode) = job.new.expect("a write has a target");
         let path = self.target(job);
         if job.already {
@@ -945,6 +959,19 @@ pub(super) fn parallel_with<T: Sync, R: Send, S>(
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, &T) -> R + Sync,
 ) -> Vec<Option<R>> {
+    parallel_ticking(items, stop, init, work, &|| {})
+}
+
+/// The same; the calling thread runs `tick` while the workers are busy (when one of them finishes a job, at the latest
+/// 50 ms after it) and once more when they are done. With a single worker the work is the calling thread's, and `tick`
+/// runs after each item.
+pub(super) fn parallel_ticking<T: Sync, R: Send, S>(
+    items: &[T],
+    stop: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+    tick: &dyn Fn(),
+) -> Vec<Option<R>> {
     let workers = worker_count(items.len());
     let next = AtomicUsize::new(0);
     let mut out: Vec<Option<R>> = Vec::with_capacity(items.len());
@@ -965,13 +992,34 @@ pub(super) fn parallel_with<T: Sync, R: Send, S>(
         done
     };
     if workers <= 1 {
-        for (at, answer) in run(&next) {
-            out[at] = Some(answer);
+        let mut state = init();
+        for (at, item) in items.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            out[at] = Some(work(&mut state, item));
+            tick();
         }
         return out;
     }
+    let caller = std::thread::current();
+    let busy = AtomicUsize::new(workers);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(|| run(&next))).collect();
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&next)));
+                    busy.fetch_sub(1, Ordering::SeqCst);
+                    caller.unpark();
+                    done.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+            })
+            .collect();
+        while busy.load(Ordering::SeqCst) > 0 {
+            std::thread::park_timeout(std::time::Duration::from_millis(50));
+            tick();
+        }
+        tick();
         for handle in handles {
             for (at, answer) in handle.join().expect("a worker does not panic") {
                 out[at] = Some(answer);
@@ -1038,7 +1086,31 @@ fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job>
 
 /// Carries out the move of `token` in the working folder and in `index` (the locked copy), without saving the index.
 /// Removals come first (then the folders they leave empty), then the writes.
-pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
+///
+/// With `progress` the counts `(finished, total)` of the jobs are reported from the calling thread each time more of
+/// them are finished, and once at the start; nothing waits for a timer longer than 50 ms.
+pub fn apply(token: Token, index: &mut Index, progress: Option<&dyn Fn(usize, usize)>) -> Result<Applied, Stopped> {
+    let finished = AtomicUsize::new(0);
+    let total = token.0.jobs.len();
+    let last = AtomicUsize::new(usize::MAX);
+    let tick = || {
+        if let Some(report) = progress {
+            let now = finished.load(Ordering::Relaxed).min(total);
+            if last.swap(now, Ordering::Relaxed) != now {
+                report(now, total);
+            }
+        }
+    };
+    tick();
+    apply_counting(token, index, &finished, &tick)
+}
+
+fn apply_counting(
+    token: Token,
+    index: &mut Index,
+    finished: &AtomicUsize,
+    tick: &dyn Fn(),
+) -> Result<Applied, Stopped> {
     let prepared = token.0;
     let stop = AtomicBool::new(false);
     let mut notices: Vec<String> = Vec::new();
@@ -1071,20 +1143,26 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
         });
     }
     let twins = fold_twins(&writes);
-    let make_worker = || Worker { prepared: &prepared, repo: None, twins: &twins };
+    let make_worker = || Worker { prepared: &prepared, repo: None, twins: &twins, finished };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
         super::failpoint(name).map_err(|error| Stopped { notices, cause: error.to_string(), changed })
     };
 
     // 1. removals
     injected("worktree:removals", changed, notices.clone())?;
-    let answers = parallel_with(&removals, &stop, make_worker, |worker, job| {
-        let outcome = worker.remove(job);
-        if matches!(outcome, Outcome::Full(_)) {
-            stop.store(true, Ordering::Relaxed);
-        }
-        outcome
-    });
+    let answers = parallel_ticking(
+        &removals,
+        &stop,
+        make_worker,
+        |worker, job| {
+            let outcome = worker.remove(job);
+            if matches!(outcome, Outcome::Full(_)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            outcome
+        },
+        tick,
+    );
     let mut removed_paths: Vec<&str> = Vec::new();
     let mut dropped: Vec<&str> = Vec::new();
     let mut full: Option<String> = None;
@@ -1133,13 +1211,19 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
         writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
     let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
     let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
-        let answers = parallel_with(group, &stop, make_worker, |worker, job| {
-            let outcome = worker.write(job);
-            if matches!(outcome, Outcome::Full(_)) {
-                stop.store(true, Ordering::Relaxed);
-            }
-            outcome
-        });
+        let answers = parallel_ticking(
+            group,
+            &stop,
+            make_worker,
+            |worker, job| {
+                let outcome = worker.write(job);
+                if matches!(outcome, Outcome::Full(_)) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                outcome
+            },
+            tick,
+        );
         answers.into_iter().enumerate().collect()
     };
     let mut done: Vec<(&Job, Option<Outcome>)> = Vec::new();
@@ -1158,6 +1242,7 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
                 stop.store(true, Ordering::Relaxed);
             }
             done.push((job, Some(outcome)));
+            tick();
         }
     }
     if !stop.load(Ordering::Relaxed) {
@@ -1174,6 +1259,7 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
                     stop.store(true, Ordering::Relaxed);
                 }
                 done.push((job, Some(outcome)));
+                tick();
             }
         } else {
             for (job, (_, answer)) in ordered.iter().zip(run(&ordered)) {

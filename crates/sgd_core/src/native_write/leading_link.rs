@@ -28,6 +28,12 @@ pub fn leading_link(workdir: &Path, relative: &str) -> Option<String> {
     None
 }
 
+/// Whether `meta` (from `symlink_metadata` of `full`) describes a folder as Git for Windows sees it: a real folder, or a
+/// junction (`std` calls a junction a link; Git does not: it lists and stages the files inside).
+pub fn is_folder(full: &Path, meta: &std::fs::Metadata) -> bool {
+    meta.is_dir() || (meta.file_type().is_symlink() && !is_symbolic_link(full) && full.is_dir())
+}
+
 /// Whether a path that `std` calls a link is a symbolic link (on Windows `std` also says so of a junction).
 #[cfg(not(windows))]
 fn is_symbolic_link(_: &Path) -> bool {

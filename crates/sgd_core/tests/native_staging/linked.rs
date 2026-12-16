@@ -130,3 +130,23 @@ fn commit_and_branch(rig: &Rig) {
 fn a_commit_and_a_new_branch_through_a_link_match_git() {
     each_link("link_commit", commit_and_branch);
 }
+
+/// A junction named as a folder is a folder to Git for Windows: the files inside are staged, not a link of mode 120000.
+#[cfg(windows)]
+#[test]
+fn a_junction_named_as_a_folder_has_its_files_staged_like_git_does() {
+    let rig = Rig::based("junction_folder");
+    let made = std::cell::Cell::new(true);
+    rig.both(|d| {
+        let target = d.parent().unwrap().join(format!("outside-{}", d.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        write(&target, "x.txt", "inside the junction\n");
+        write(&target, "sub/y.txt", "deeper\n");
+        made.set(made.get() & make_link(Link::Junction, &d.join("jn"), &target));
+    });
+    assert!(made.get(), "this machine cannot make a junction");
+    assert_eq!(rig.stage("stage the junction by name", &["jn"]), Outcome::Done);
+    let listing = git_ok(&rig.pair.native, &["ls-files", "-s", "--", "jn"]);
+    assert!(listing.contains("jn/x.txt") && listing.contains("jn/sub/y.txt"), "{listing}");
+    assert!(!listing.contains("120000"), "{listing}");
+}

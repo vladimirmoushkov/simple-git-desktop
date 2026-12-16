@@ -445,7 +445,7 @@ fn plan_stage(
             }
             continue;
         };
-        if meta.is_dir() {
+        if super::leading_link::is_folder(&workdir.join(path), &meta) {
             asked.insert(format!("{path}/"));
         } else if entries_named(&txn.index, path).is_empty() && !folded_tracked(txn, path, &mut folded) {
             asked.insert(path.clone());
@@ -492,12 +492,16 @@ fn plan_stage(
             ));
         }
         match std::fs::symlink_metadata(workdir.join(path)) {
-            Ok(meta) if meta.is_dir() && entered.contains(path.as_str()) && is_embedded_repository(workdir, path) => {
+            Ok(meta)
+                if super::leading_link::is_folder(&workdir.join(path), &meta)
+                    && entered.contains(path.as_str())
+                    && is_embedded_repository(workdir, path) =>
+            {
                 // (its files are not staged either: see `inside_untracked_repository`; an ignore rule that matches the
                 // folder is still reported)
                 plan.ignored.extend(reported(path, true));
             }
-            Ok(meta) if meta.is_dir() => {
+            Ok(meta) if super::leading_link::is_folder(&workdir.join(path), &meta) => {
                 // An ignored folder is named in Git's hint, and what is tracked in it is still staged.
                 plan.ignored.extend(reported(path, true));
                 plan_folder(&rules, txn, workdir, path, &named, &mut plan, cancel)?
@@ -619,6 +623,17 @@ fn plan_folder(
             found_adds.push((found.to_string(), true));
             continue;
         }
+        // libgit2 lists a junction as a link; Git for Windows treats it as the folder it is and stages what is inside
+        if status.contains(Status::WT_NEW)
+            && let Ok(meta) = std::fs::symlink_metadata(workdir.join(found))
+            && meta.file_type().is_symlink()
+            && super::leading_link::is_folder(&workdir.join(found), &meta)
+        {
+            let mut inside = Vec::new();
+            junction_files(workdir, found, 0, &mut inside, plan);
+            found_adds.extend(inside.into_iter().map(|name| (name, true)));
+            continue;
+        }
         let gone = status.contains(Status::WT_DELETED);
         let new = status.contains(Status::WT_NEW);
         let touched = status.intersects(Status::WT_NEW | Status::WT_MODIFIED | Status::WT_TYPECHANGE)
@@ -664,6 +679,33 @@ fn plan_folder(
         ));
     }
     Ok(())
+}
+
+/// The files below the junction `folder`, in order, as paths from the top of `workdir`: what Git for Windows lists when it
+/// walks a junction like any folder. A folder with a `.git` in it is a repository of its own (`plan.embedded`). A walk
+/// stops 32 folders down, so a junction that leads back to a folder above it cannot run forever.
+fn junction_files(workdir: &Path, folder: &str, depth: usize, found: &mut Vec<String>, plan: &mut StagePlan) {
+    if depth > 32 {
+        return;
+    }
+    let Ok(listing) = std::fs::read_dir(workdir.join(folder)) else { return };
+    let mut names: Vec<String> = listing.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect();
+    names.sort();
+    if names.iter().any(|name| name == ".git") {
+        plan.embedded.push(folder.to_string());
+        return;
+    }
+    for name in names {
+        let path = format!("{folder}/{name}");
+        let full = workdir.join(&path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_dir() || super::leading_link::is_folder(&full, &meta) => {
+                junction_files(workdir, &path, depth + 1, found, plan)
+            }
+            Ok(_) => found.push(path),
+            Err(_) => {}
+        }
+    }
 }
 
 /// Git's `add_to_index` of a folder that is a repository: a pointer at its HEAD commit.

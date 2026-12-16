@@ -207,3 +207,131 @@ fn initialize_matches_git_for_a_submodule_with_a_submodule_of_its_own() {
     assert_twins(&oracle, &ours);
     assert!(ours.join("libs/lib/deep/inner/inner.txt").is_file(), "the nested submodule is checked out");
 }
+
+// ---- sync: the same bytes as Git ------------------------------------------------------------------------------------
+
+/// Replaces the address in the working `.gitmodules` of `copy` (the file `sync` reads).
+fn point_gitmodules_at(copy: &Path, address: &str) {
+    let file = copy.join(".gitmodules");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let rewritten: Vec<String> = text
+        .lines()
+        .map(
+            |line| {
+                if line.trim_start().starts_with("url = ") { format!("\turl = {address}") } else { line.to_string() }
+            },
+        )
+        .collect();
+    std::fs::write(&file, rewritten.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn sync_matches_git_after_the_address_in_gitmodules_changed() {
+    let fixture = fixture("sm_sync");
+    let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+    let initialized = |copy: &Path| {
+        run_with(
+            &NO_SYSTEM,
+            copy,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+                "--quiet",
+                "--",
+                "libs/lib",
+            ],
+        );
+    };
+    initialized(&oracle);
+    initialized(&ours);
+    let moved = text(&fixture.sandbox.path(&["lib-moved"]));
+    for copy in [&oracle, &ours] {
+        point_gitmodules_at(copy, &moved);
+    }
+    run_with(&NO_SYSTEM, &oracle, &["submodule", "sync", "--recursive", "--quiet", "--", "libs/lib"]);
+    let git = native();
+    git.sync_submodule_url(&location(&git, &ours), "libs/lib").expect("the engine syncs");
+    assert_eq!(git.processes_started(), 0, "the engine started a Git program");
+    assert_twins(&oracle, &ours);
+    let configured = run(&ours, &["config", "--local", "submodule.libs/lib.url"]);
+    assert_eq!(configured.trim(), moved);
+    let nested = run(&ours.join("libs/lib"), &["config", "--local", "remote.origin.url"]);
+    assert_eq!(nested.trim(), moved);
+}
+
+// ---- what a stranger's .gitmodules cannot make the engine do ---------------------------------------------------------
+
+/// Writes `.gitmodules` of `copy` as `section` (one `[submodule ...]` block for `libs/lib`).
+fn write_gitmodules(copy: &Path, name: &str, url: &str, update: Option<&str>) {
+    let mut text = format!("[submodule \"{name}\"]\n\tpath = libs/lib\n\turl = {url}\n");
+    if let Some(update) = update {
+        text.push_str(&format!("\tupdate = {update}\n"));
+    }
+    std::fs::write(copy.join(".gitmodules"), text).unwrap();
+}
+
+/// A `.gitmodules` the engine must refuse. With `git_refuses` Git refuses it too, and what each leaves behind has to be the
+/// same (Git registers the submodule before its clone is refused: that stays, as in Git): the configuration byte for byte,
+/// no repository below `.git/modules`, no file in the folder. Without it (Git would run the command of `update`) the
+/// engine refuses before it writes anything. No Git program is started by the engine either way.
+fn refused(name: &str, module_name: &str, url: &str, update: Option<&str>, git_refuses: bool) {
+    let fixture = fixture(name);
+    let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+    write_gitmodules(&ours, module_name, url, update);
+    let before = std::fs::read(ours.join(".git").join("config")).unwrap();
+    if git_refuses {
+        write_gitmodules(&oracle, module_name, url, update);
+        let status = std::process::Command::new(common::git_executable())
+            .current_dir(&oracle)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--quiet", "--", "libs/lib"])
+            .output()
+            .unwrap()
+            .status;
+        assert!(!status.success(), "{name}: Git did not refuse");
+    }
+    let git = native();
+    let outcome = git.initialize_submodules(&location(&git, &ours), &["libs/lib".to_string()], None, &Cancel::new());
+    let error = outcome.expect_err(&format!("{name}: the engine went on"));
+    assert_eq!(git.processes_started(), 0, "{name}: a Git program was started");
+    let after = std::fs::read(ours.join(".git").join("config")).unwrap();
+    if git_refuses {
+        assert_eq!(
+            String::from_utf8_lossy(&std::fs::read(oracle.join(".git").join("config")).unwrap()),
+            String::from_utf8_lossy(&after),
+            "{name}: the configuration differs from Git's: {error:#}"
+        );
+    } else {
+        assert_eq!(before, after, "{name}: the configuration changed: {error:#}");
+    }
+    assert!(!ours.join(".git").join("modules").exists(), "{name}: a repository was made: {error:#}");
+    let folder = ours.join("libs").join("lib");
+    assert!(
+        std::fs::read_dir(&folder).map(|mut entries| entries.next().is_none()).unwrap_or(true),
+        "{name}: files were written: {error:#}"
+    );
+}
+
+#[test]
+fn a_submodule_name_with_dot_dot_is_refused_before_anything_is_written() {
+    refused("sm_ref_name", "../evil", "../lib", None, true);
+}
+
+#[test]
+fn an_address_that_looks_like_an_option_is_refused_before_anything_is_written() {
+    refused("sm_ref_option", "libs/lib", "--upload-pack=touch-pwned", None, true);
+}
+
+#[test]
+fn an_address_of_a_remote_helper_is_refused_before_anything_is_written() {
+    refused("sm_ref_helper", "libs/lib", "ext::sh -c touch% pwned", None, true);
+}
+
+#[test]
+fn an_update_that_runs_a_command_is_refused_before_anything_is_written() {
+    refused("sm_ref_command", "libs/lib", "../lib", Some("!touch pwned"), false);
+}

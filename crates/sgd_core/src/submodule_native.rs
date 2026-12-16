@@ -20,9 +20,7 @@ use crate::native_write::config::{ConfigScope, set_config};
 use crate::process::git_error;
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place};
-use crate::submodule_config::{
-    Entry, Modules, Strategy, is_relative_url, relative_url, unsupported, up_path,
-};
+use crate::submodule_config::{Entry, Modules, Strategy, is_relative_url, relative_url, unsupported, up_path};
 use crate::submodules::submodule_path;
 use anyhow::Result;
 use git2::{Config, Oid, Repository};
@@ -109,7 +107,8 @@ impl Git {
             if normal.starts_with(':') || normal.contains(['*', '?', '[']) {
                 return Err(unsupported("update submodules", format!("the path '{path}' uses pattern matching")));
             }
-            let matches = |entry: &str| entry == normal || entry.strip_prefix(&normal).is_some_and(|r| r.starts_with('/'));
+            let matches =
+                |entry: &str| entry == normal || entry.strip_prefix(&normal).is_some_and(|r| r.starts_with('/'));
             if !all.iter().any(|entry| matches(entry)) {
                 return Err(git_error(format!("error: pathspec '{path}' did not match any file(s) known to git"), 1));
             }
@@ -118,7 +117,9 @@ impl Git {
         Ok(links
             .into_iter()
             .filter(|link| {
-                wanted.iter().any(|w| link.path == *w || link.path.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('/')))
+                wanted
+                    .iter()
+                    .any(|w| link.path == *w || link.path.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('/')))
             })
             .collect())
     }
@@ -281,7 +282,8 @@ impl Git {
             if !Self::is_active(&config, &entry.name) {
                 continue;
             }
-            let Some(url) = config.get_string(&format!("submodule.{}.url", entry.name)).ok().or_else(|| entry.url.clone())
+            let Some(url) =
+                config.get_string(&format!("submodule.{}.url", entry.name)).ok().or_else(|| entry.url.clone())
             else {
                 continue;
             };
@@ -317,7 +319,8 @@ impl Git {
     fn init_one(&self, location: &RepositoryLocation, repo: &Repository, modules: &Modules, link: &Link) -> Result<()> {
         let missing = |modules: &Modules| {
             git_error(
-                modules.with_warnings(&format!("fatal: No url found for submodule path '{}' in .gitmodules", link.path)),
+                modules
+                    .with_warnings(&format!("fatal: No url found for submodule path '{}' in .gitmodules", link.path)),
                 128,
             )
         };
@@ -325,7 +328,8 @@ impl Git {
         let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
         Self::refuse_active_pathspecs(&config)?;
         let key = |suffix: &str| format!("submodule.{}.{suffix}", entry.name);
-        let write = |name: &str, value: &str| set_config(self, Some(location), ConfigScope::Local, &key(name), Some(value));
+        let write =
+            |name: &str, value: &str| set_config(self, Some(location), ConfigScope::Local, &key(name), Some(value));
         if !Self::is_active(&config, &entry.name) {
             write("active", "true")?;
         }
@@ -370,7 +374,13 @@ impl Git {
             } else {
                 (declared.clone(), declared.clone())
             };
-            set_config(self, Some(location), ConfigScope::Local, &format!("submodule.{}.url", entry.name), Some(&super_url))?;
+            set_config(
+                self,
+                Some(location),
+                ConfigScope::Local,
+                &format!("submodule.{}.url", entry.name),
+                Some(&super_url),
+            )?;
             let folder = worktree.join(&link.path);
             if !Self::is_populated(&folder) {
                 continue;
@@ -386,11 +396,3 @@ impl Git {
         Ok(())
     }
 }
-
-/// `invalid_argument` re-exported for the callers that check a list of paths.
-pub(crate) fn require_paths(paths: &[String]) -> Result<()> {
-    if paths.is_empty() { Err(invalid_argument("Choose a submodule to initialize.")) } else { Ok(()) }
-}
-
-#[allow(dead_code)]
-fn unused(_: PathBuf) {}

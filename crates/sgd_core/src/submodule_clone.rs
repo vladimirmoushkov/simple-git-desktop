@@ -91,7 +91,28 @@ impl Created {
     /// still there (a file that is not ours, or a folder that something else was put into).
     pub(crate) fn undo(self) -> Vec<String> {
         let mut left = BTreeSet::new();
+        // A path this call recorded can have a link above it by now (a file system that folds capitals lets a link replace
+        // a folder): nothing is removed through one, it is named instead.
+        let made: BTreeSet<PathBuf> = self.dirs.iter().cloned().collect();
+        let through_a_link = |path: &Path| {
+            let mut at = path.parent();
+            while let Some(parent) = at {
+                if is_link(parent) {
+                    return true;
+                }
+                if !made.contains(parent) {
+                    // the first folder this call did not make: what is above it is not this call's to judge
+                    return false;
+                }
+                at = parent.parent();
+            }
+            false
+        };
         for file in self.files.iter().rev() {
+            if through_a_link(file) {
+                left.insert(file.display().to_string());
+                continue;
+            }
             if let Err(error) = remove_file_anyway(file)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -102,6 +123,10 @@ impl Created {
         dirs.sort();
         dirs.dedup();
         for dir in dirs.iter().rev() {
+            if through_a_link(dir) {
+                left.insert(dir.display().to_string());
+                continue;
+            }
             if let Err(error) = std::fs::remove_dir(dir)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -117,7 +142,10 @@ impl Created {
         if left.is_empty() || crate::cancel::is_cancelled(&error) {
             return error;
         }
-        git_error(format!("{error}\n\nThese paths were left in place. Review them before retrying.\n\n{}", left.join("\n")), -1)
+        git_error(
+            format!("{error}\n\nThese paths were left in place. Review them before retrying.\n\n{}", left.join("\n")),
+            -1,
+        )
     }
 }
 
@@ -145,7 +173,8 @@ pub(crate) fn relative_path(target: &Path, base: &Path) -> String {
 }
 
 fn is_link(path: &Path) -> bool {
-    path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink()) || crate::native::is_reparse_point(path)
+    path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink())
+        || crate::native::is_reparse_point(path)
 }
 
 /// The refusal for a link (symbolic link, junction, reparse point) in the path of a submodule: Git 2.45.1 and later
@@ -157,9 +186,8 @@ fn linked(path: &str) -> anyhow::Error {
 /// A path component Git never lets a checkout create: `.git` in any spelling the system treats alike.
 pub(crate) fn is_dot_git_variant(component: &str) -> bool {
     // HFS+ ignores some code points in names: `.g\u{200c}it` is `.git` there
-    let ignorable = |c: char| {
-        matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
-    };
+    let ignorable =
+        |c: char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
     let stripped: String = component.chars().filter(|c| !ignorable(*c)).collect();
     let folded = stripped.to_ascii_lowercase();
     let trimmed = folded.trim_end_matches(['.', ' ']);
@@ -201,7 +229,9 @@ pub(crate) fn checked_folder(worktree: &Path, path: &str) -> Result<PathBuf> {
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(git_error(format!("fatal: cannot look at '{}': {error}", current.display()), 128)),
+            Err(error) => {
+                return Err(git_error(format!("fatal: cannot look at '{}': {error}", current.display()), 128));
+            }
         }
     }
     Ok(full_path(worktree.join(path)))
@@ -292,7 +322,9 @@ impl Git {
                 self.refuse_staged_changes(&gitdir)?;
             } else {
                 let parent = gitdir.parent().expect("a folder below modules").to_path_buf();
-                created.create_dirs(&parent).map_err(|error| io("could not create the folder for the repository", error))?;
+                created
+                    .create_dirs(&parent)
+                    .map_err(|error| io("could not create the folder for the repository", error))?;
                 let stage = parent.join(format!(".sgd-{}", crate::revisions::unique_name()));
                 std::fs::create_dir(&stage).map_err(|error| io("could not prepare a clone", error))?;
                 stage_dir = Some(stage.clone());
@@ -311,7 +343,8 @@ impl Git {
                 if gitdir.symlink_metadata().is_ok() {
                     return Err(git_error(format!("fatal: '{}' was created meanwhile", gitdir.display()), 128));
                 }
-                std::fs::rename(stage.join(".git"), &gitdir).map_err(|error| io("could not move the repository into place", error))?;
+                std::fs::rename(stage.join(".git"), &gitdir)
+                    .map_err(|error| io("could not move the repository into place", error))?;
                 created.adopt_tree(&gitdir);
                 let _ = std::fs::remove_dir(&stage);
                 stage_dir = None;
@@ -325,7 +358,8 @@ impl Git {
                 .open(&pointer)
                 .map_err(|error| io("could not write the .git file", error))?;
             created.file(pointer);
-            std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|error| io("could not write the .git file", error))?;
+            std::io::Write::write_all(&mut file, text.as_bytes())
+                .map_err(|error| io("could not write the .git file", error))?;
             drop(file);
             let mut config = git2::Config::open(&gitdir.join("config"))
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
@@ -333,7 +367,8 @@ impl Git {
                 .set_str("core.worktree", &relative_path(&folder, &gitdir))
                 .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             cancel.check()?;
-            let repo = Repository::open(&folder).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            let repo =
+                Repository::open(&folder).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
             if let Some(recorded) = place.recorded {
                 if repo.find_commit(recorded).is_err() {
                     self.fetch_into_submodule(&folder, progress, cancel)?;
@@ -437,12 +472,7 @@ impl Git {
         Ok(())
     }
 
-    fn fetch_into_submodule(
-        &self,
-        folder: &Path,
-        progress: Option<&dyn Fn(Progress)>,
-        cancel: &Cancel,
-    ) -> Result<()> {
+    fn fetch_into_submodule(&self, folder: &Path, progress: Option<&dyn Fn(Progress)>, cancel: &Cancel) -> Result<()> {
         let location = self.open(folder)?;
         self.native_fetch(&location, cancel, progress, None)
     }
@@ -465,9 +495,41 @@ mod tests {
     #[test]
     fn relative_paths_walk_up_and_down() {
         let base = Path::new("C:/work/super/libs/web");
-        assert_eq!(relative_path(Path::new("C:/work/super/.git/modules/libs/web"), base), "../../.git/modules/libs/web");
+        assert_eq!(
+            relative_path(Path::new("C:/work/super/.git/modules/libs/web"), base),
+            "../../.git/modules/libs/web"
+        );
         assert_eq!(relative_path(base, Path::new("C:/work/super/.git/modules/libs/web")), "../../../../libs/web");
         assert_eq!(relative_path(base, base), "");
+    }
+
+    /// R1 reviewed on the submodule code: the undo of a failed call must not delete through a link that replaced a folder
+    /// it recorded.
+    #[cfg(windows)]
+    #[test]
+    fn the_undo_removes_nothing_through_a_link() {
+        let base = std::env::temp_dir().join(format!("simplegit-undo-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim.txt"), "keep").unwrap();
+        // the call made `root/a` and recorded `root/a/victim.txt`; a junction then took the place of `a`
+        let mut created = Created::default();
+        created.dir(root.join("a"));
+        created.file(root.join("a").join("victim.txt"));
+        let junction = root.join("a");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(junction.display().to_string().replace('/', "\\"))
+            .arg(outside.display().to_string().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let left = created.undo();
+        assert!(outside.join("victim.txt").is_file(), "a file outside was removed through the link");
+        assert!(!left.is_empty(), "the path left alone is named");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

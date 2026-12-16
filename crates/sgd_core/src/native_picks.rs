@@ -344,6 +344,61 @@ pub(crate) fn push_urls(git: &Git, directory: &Path, remote: &str) -> Result<Vec
     values(format!("remote.{remote}.url"))
 }
 
+/// The values of `branch.<name>.merge` in the order Git reads them: the system and global files before the local one,
+/// each in file order (libgit2 answers with the last value of the highest level, or lists the levels the other way
+/// round).
+pub(crate) fn merge_values(config: &git2::Config, branch: &str) -> Vec<String> {
+    let mut found: Vec<(i32, String)> = Vec::new();
+    if let Ok(mut entries) = config.multivar(&format!("branch.{branch}.merge"), None) {
+        while let Some(Ok(entry)) = entries.next() {
+            if !entry.has_value() {
+                continue;
+            }
+            let Ok(value) = entry.value() else { continue };
+            let level = entry.level();
+            // `Highest` (-1) is the strongest, after the worktree and application files.
+            let rank = if (level as i32) < 0 { i32::MAX } else { level as i32 };
+            found.push((rank, value.to_string()));
+        }
+    }
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().map(|(_, value)| value).collect()
+}
+
+/// The branch `branch.<name>.merge` names, as Git uses it for tracking: the first value it reads.
+pub(crate) fn first_merge(config: &git2::Config, branch: &str) -> Option<String> {
+    merge_values(config, branch).into_iter().next()
+}
+
+/// The tracking reference of the local branch `head_ref` (`refs/heads/<name>`), as `git rev-parse @{upstream}` says:
+/// libgit2's answer, unless `branch.<name>.merge` has several values, of which Git uses the first.
+pub(crate) fn tracking_reference(
+    repo: &Repository,
+    config: &git2::Config,
+    head_ref: &str,
+) -> Result<String, git2::Error> {
+    let branch = head_ref.strip_prefix("refs/heads/");
+    let merges = branch.map(|branch| merge_values(config, branch)).unwrap_or_default();
+    if merges.len() < 2 {
+        let name = repo.branch_upstream_name(head_ref)?;
+        return Ok(name.as_str().unwrap_or_default().to_string());
+    }
+    let branch = branch.unwrap_or_default();
+    let merge = merges[0].clone();
+    let remote = config.get_string(&format!("branch.{branch}.remote"))?;
+    if remote == "." {
+        return Ok(merge);
+    }
+    let remote = repo.find_remote(&remote)?;
+    for spec in remote.refspecs() {
+        if spec.direction() == git2::Direction::Fetch && spec.src_matches(&merge) {
+            let name = spec.transform(&merge)?;
+            return Ok(name.as_str().unwrap_or_default().to_string());
+        }
+    }
+    Err(git2::Error::from_str("the remote has no fetch refspec for the branch"))
+}
+
 /// The upstream of `branch` as `for-each-ref` names it: `None` without one; the tracking reference is empty when no
 /// fetch refspec of the remote maps the branch it follows.
 pub(crate) fn upstream(
@@ -354,8 +409,7 @@ pub(crate) fn upstream(
     let (_, repo) = config_handle(git, directory)?;
     let config = repo.config().or_decline("the configuration cannot be read")?;
     let text = |key: String| config.get_string(&key).ok();
-    let (Some(remote), Some(merge)) = (text(format!("branch.{branch}.remote")), text(format!("branch.{branch}.merge")))
-    else {
+    let (Some(remote), Some(merge)) = (text(format!("branch.{branch}.remote")), first_merge(&config, branch)) else {
         return Ok(None);
     };
     if remote.is_empty() || !merge.starts_with("refs/heads/") {
@@ -365,10 +419,7 @@ pub(crate) fn upstream(
         return Ok(Some(crate::revisions::Upstream { tracking_ref: merge.clone(), remote, remote_ref: merge }));
     }
     let reference = format!("refs/heads/{branch}");
-    let tracking_ref = match repo.branch_upstream_name(&reference) {
-        Ok(name) => name.as_str().unwrap_or_default().to_string(),
-        Err(_) => String::new(),
-    };
+    let tracking_ref = tracking_reference(&repo, &config, &reference).unwrap_or_default();
     Ok(Some(crate::revisions::Upstream { tracking_ref, remote, remote_ref: merge }))
 }
 

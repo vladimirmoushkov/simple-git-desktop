@@ -904,8 +904,9 @@ fn branch_state(repo: &Repository, config: &git2::Config, unborn_ok: bool) -> Re
         && config_has(config, &format!("branch.{branch_name}.merge"))
     {
         // `# branch.upstream` names the tracking branch even when it is gone (and then there is no `# branch.ab`).
-        let full = repo.branch_upstream_name(head_name).or_decline("the upstream branch name cannot be read")?;
-        let full = full.as_str().or_decline("the upstream branch name is not text")?;
+        let full = crate::native_picks::tracking_reference(repo, config, head_name)
+            .or_decline("the upstream branch name cannot be read")?;
+        let full = full.as_str();
         match repo.find_reference(full) {
             Ok(tracking) => {
                 let upstream_tip =

@@ -374,3 +374,41 @@ fn n2_two_changes_of_one_binary_file_are_not_the_same_change() {
     }
     assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
 }
+
+/// G2 recheck N5: with several `branch.<name>.merge` values Git tracks the first it reads, libgit2 answers with the
+/// last. The status's upstream and its counts equal Git's, for values in one file and in two.
+#[test]
+fn n5_the_first_merge_value_names_the_upstream() {
+    let sandbox = Sandbox::new("picks_merge_values");
+    let path = sandbox.init("repo");
+    sandbox.write(&path, "a.txt", "a\n");
+    sandbox.commit(&path, "one");
+    run(&path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    sandbox.write(&path, "b.txt", "b\n");
+    sandbox.commit(&path, "two");
+    run(&path, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+    sandbox.write(&path, "c.txt", "c\n");
+    sandbox.commit(&path, "three");
+    run(&path, &["config", "remote.origin.url", "https://example.com/none.git"]);
+    run(&path, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    run(&path, &["config", "branch.main.remote", "origin"]);
+    run(&path, &["config", "branch.main.merge", "refs/heads/main"]);
+    run(&path, &["config", "--add", "branch.main.merge", "refs/heads/dev"]);
+    let describe = |status: &sgd_core::RepositoryStatus| {
+        format!("{:?} {} {}", status.upstream, status.ahead, status.behind)
+    };
+    let oracle = common::git();
+    let want = describe(&oracle.status_recursive(&oracle.open(&path).unwrap()).unwrap());
+    assert!(want.contains("origin/main"), "Git tracks the first value: {want}");
+    let built_in = native();
+    let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
+    assert_eq!(want, got);
+    assert!(built_in.cli_attempts().is_empty(), "{:?}", built_in.cli_attempts());
+    // The value of the global file comes before the local one (Git reads the global file first).
+    let global = sandbox.path(&["global-config"]);
+    std::fs::write(&global, "[branch \"main\"]\n\tmerge = refs/heads/dev\n").unwrap();
+    run(&path, &["config", "include.path", global.to_str().unwrap()]);
+    let want = describe(&oracle.status_recursive(&oracle.open(&path).unwrap()).unwrap());
+    let got = describe(&built_in.status(&built_in.open(&path).unwrap()).unwrap());
+    assert_eq!(want, got, "a value from an included file");
+}

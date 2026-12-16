@@ -387,13 +387,18 @@ struct Journal {
     config_section_of: Option<String>,
     /// The config file as it was before the branch's settings were set.
     config_before: Option<String>,
+    /// The config file right after our settings were set: when an undo finds the file still so, nobody else touched it.
+    config_after: Option<String>,
     /// The settings this call wrote (`remote`, `merge`, and their values): all that an undo may take out of a file
     /// somebody else has changed since.
     config_set: Vec<(String, String)>,
 }
 
 impl Journal {
-    fn undo(&mut self, ctx: &Context, common_config: &Path) {
+    /// Takes back what this call made. Returns what it could not take back because somebody else changed it since
+    /// (named for the error that is shown).
+    fn undo(&mut self, ctx: &Context, common_config: &Path) -> Vec<String> {
+        let mut notes = Vec::new();
         if let Some(root) = self.emptied.take()
             && let Ok(entries) = std::fs::read_dir(&root)
         {
@@ -419,15 +424,18 @@ impl Journal {
         }
         if let Some(name) = self.config_section_of.take() {
             let before = self.config_before.take();
+            let after = self.config_after.take();
+            let ours: Vec<(&str, &str)> =
+                self.config_set.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
             let _ = crate::native_write::config_text::edit_config(
                 common_config.parent().unwrap_or(common_config),
                 ADD,
-                |text| {
-                    let ours: Vec<(&str, &str)> =
-                        self.config_set.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-                    crate::native_write::config_text::restore_branch_sections(text, &before, &name, &ours)
-                },
+                |text| crate::native_write::config_text::restore_branch_sections(text, &before, &after, &name, &ours),
             );
+            // a value of ours that somebody else changed was kept: say so
+            if let Ok(now) = std::fs::read_to_string(common_config) {
+                notes.extend(crate::native_write::config_text::changed_by_others(&now, &name, &ours));
+            }
         }
         if let Some((full, id)) = self.branch.take() {
             if ctx.repo.find_reference(&full).ok().and_then(|r| r.target()) == Some(id) {
@@ -444,6 +452,15 @@ impl Journal {
                 at = folder.parent().map(Path::to_path_buf);
             }
         }
+        notes
+    }
+}
+
+/// `error` with a sentence added to what is shown (a Git-worded error keeps its exit code).
+fn with_note(error: anyhow::Error, note: &str) -> anyhow::Error {
+    match error.downcast_ref::<crate::GitError>() {
+        Some(git) => git_error(format!("{}\n\n{note}", git.message), git.exit_code),
+        None => error.context(note.to_string()),
     }
 }
 
@@ -708,8 +725,15 @@ pub(crate) fn add(
     let (admin, work) = match outcome {
         Ok(done) => done,
         Err(error) => {
-            journal.undo(&ctx, &common_config);
-            return Err(error);
+            let notes = journal.undo(&ctx, &common_config);
+            return Err(if notes.is_empty() {
+                error
+            } else {
+                with_note(
+                    error,
+                    &format!("Left in the configuration, because another program changed it: {}.", notes.join("; ")),
+                )
+            });
         }
     };
     // post-checkout, in the new folder, as Git runs it
@@ -770,7 +794,8 @@ fn refuse_filtered_add(git: &Git, repo: &Repository, index: &git2::Index, change
     let after = IndexView::after_switch(repo, index, changes);
     let mut found = Vec::new();
     for change in changes.iter().filter(|change| regular(change.new)) {
-        let resolved = written.resolve(&change.path, &after).map_err(|d| crate::native_write::guards::undecided(ADD, &d))?;
+        let resolved =
+            written.resolve(&change.path, &after).map_err(|d| crate::native_write::guards::undecided(ADD, &d))?;
         if ["filter", "working-tree-encoding"]
             .iter()
             .any(|name| matches!(resolved.get(name), crate::native_patch::attributes::Setting::Value(_)))
@@ -948,6 +973,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
             journal.config_set = vec![("remote".into(), remote.to_string()), ("merge".into(), merge.to_string())];
             config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
             config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
+            journal.config_after = std::fs::read_to_string(ctx.common.join("config")).ok();
         }
     }
     cancel.check()?;

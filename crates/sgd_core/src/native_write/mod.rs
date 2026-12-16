@@ -36,15 +36,25 @@ pub mod index_txn;
 pub mod init;
 pub mod leading_link;
 pub mod lock_file;
+pub mod lock_owner;
+pub mod merge_compute;
+pub mod merge_state;
+pub mod path_rules;
 pub mod refs;
+pub mod rewrite;
 pub mod staging;
 pub mod worktree_guard;
+pub mod worktree_writer;
 
-pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, switch_branch};
+pub use branches::{
+    BranchDeleted, InterruptedRename, create_branch, delete_branch, finish_interrupted_rename, interrupted_rename,
+    rename_branch, switch_branch, switch_branch_with_notices,
+};
 pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
 pub use init::{init, init_with_step};
+pub use rewrite::{squash_commits, undo_commit};
 
 use crate::Git;
 use crate::model::RepositoryLocation;
@@ -111,6 +121,19 @@ fn flush_to_disk_once() {
     ONCE.call_once(|| enable_flush_to_disk(true));
 }
 
+/// `folder` with every junction and link in it resolved, in the plain form (no `\\?\`), or as given when it cannot be.
+pub(crate) fn resolved_folder(folder: &std::path::Path) -> std::path::PathBuf {
+    let Ok(canonical) = std::fs::canonicalize(folder) else { return folder.to_path_buf() };
+    let text = canonical.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => std::path::PathBuf::from(rest),
+        _ => canonical,
+    }
+}
+
 /// A fresh libgit2 handle for one write: the search paths come from the engine's configuration context (never from
 /// anything of our own), the checkout is opened at its working folder so that HEAD and the index are the
 /// worktree's own, and nothing is cached between writes.
@@ -122,7 +145,11 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     let Some(workdir) = location.worktree_path.as_ref() else {
         return Err(unsupported_error(operation.to_string(), "the repository has no working folder (it is bare)"));
     };
-    let repo = Repository::open(workdir).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
+    // The checkout is opened by its resolved path: libgit2 (like every program that asks the system for an exclusive new
+    // file) is refused "exists" for a file it makes through a junction or a folder link in some environments, and
+    // everything below is derived from what the handle says.
+    let workdir = resolved_folder(workdir);
+    let repo = Repository::open(&workdir).map_err(|e| git_error(format!("fatal: {}", e.message()), 128))?;
     let config = repo
         .config()
         .map_err(|e| unsupported_error(operation.to_string(), format!("the configuration cannot be read ({e})")))?;
@@ -155,10 +182,12 @@ pub struct LockHeld {
 
 impl std::fmt::Display for LockHeld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // two locks are named together ("HEAD.lock and index.lock")
+        let (verb, what) = if self.lock.contains(" and ") { ("exist", "those files") } else { ("exists", "that file") };
         write!(
             f,
-            "Another program is using this repository, so the {} was not done and nothing was changed ({} exists). \
-             Try again in a moment. If no Git program is running, remove that file.",
+            "Another program is using this repository, so the {} was not done and nothing was changed ({} {verb}). \
+             Try again in a moment. If no Git program is running, remove {what}.",
             self.operation, self.lock
         )
     }

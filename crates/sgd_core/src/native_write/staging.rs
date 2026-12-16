@@ -39,8 +39,9 @@
 
 use super::guards::IndexView;
 use super::hooks::{HookSet, Strength};
-use super::index_txn::{IndexTxn, resolved_folder};
+use super::index_txn::IndexTxn;
 use super::leading_link::leading_link;
+use super::resolved_folder;
 use crate::IgnoreAnswer;
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
 use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};

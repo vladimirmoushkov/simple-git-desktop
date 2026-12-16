@@ -257,6 +257,9 @@ impl FormModel for CloneDialog {
 
 fn validate_url(text: &str) -> Option<String> {
     let url = text.trim();
+    if sgd_core::address_has_no_host(url) {
+        return Some("Add the host name, such as https://example.com/team/project.git.".into());
+    }
     if let Ok(uri) = url::Url::parse(url)
         && matches!(uri.scheme(), "http" | "https")
         && (uri.password().is_some() || uri.query().is_some_and(|query| !query.is_empty()))
@@ -1078,5 +1081,21 @@ impl DialogModel for SwitchWithChangesDialog {
 
     fn dialog_mut(&mut self) -> &mut DialogState {
         &mut self.state
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::validate_url;
+
+    #[test]
+    fn an_address_without_a_host_is_said_so_while_it_is_typed() {
+        for bare in ["https://", "http://", "https:///x.git", "https://ann@/x.git", "ssh:///x"] {
+            let message = validate_url(bare).unwrap_or_default();
+            assert!(message.contains("host name"), "{bare}: {message}");
+        }
+        assert!(validate_url("https://example.com/team/project.git").is_none());
+        assert!(validate_url("git@example.com:team/project.git").is_none());
+        assert!(validate_url("C:/repos/project").is_none());
     }
 }

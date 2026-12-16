@@ -3547,6 +3547,12 @@ extern "C" {
         payload: *mut c_void,
     ) -> c_int;
     pub fn git_cred_ssh_key_from_agent(out: *mut *mut git_cred, username: *const c_char) -> c_int;
+    /// Simple Git Desktop: the agent, offering only the key whose public half is `publickey` (base64).
+    pub fn git_credential_ssh_key_from_agent_matching(
+        out: *mut *mut git_cred,
+        username: *const c_char,
+        publickey: *const c_char,
+    ) -> c_int;
     pub fn git_cred_ssh_key_new(
         out: *mut *mut git_cred,
         username: *const c_char,

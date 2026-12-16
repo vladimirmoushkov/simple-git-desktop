@@ -604,14 +604,22 @@ impl RepositorySettingsDialog {
             };
             // A question of the network engine (an unknown server, a passphrase, a sign-in) opens its dialog over this
             // one and the check runs again with the answer.
-            flow.run(&token.clone(), &still_valid, cx, async |cx| {
-                let (git, repository, name, token, authentication) =
-                    (git.clone(), repository.clone(), name.clone(), token.clone(), core_authentication.clone());
-                cx.background_executor()
-                    .spawn(async move { git.check_remote(&repository, &name, &token, authentication.as_ref()) })
-                    .await
-            })
-            .await?;
+            let checked = flow
+                .run(&token.clone(), &still_valid, cx, async |cx| {
+                    let (git, repository, name, token, authentication) =
+                        (git.clone(), repository.clone(), name.clone(), token.clone(), core_authentication.clone());
+                    cx.background_executor()
+                        .spawn(async move { git.check_remote(&repository, &name, &token, authentication.as_ref()) })
+                        .await
+                })
+                .await;
+            if let Err(error) = checked {
+                // a sign-in that was not saved is told beside the failure
+                return Err(match flow.take_warnings().into_iter().next() {
+                    Some(warning) => anyhow::anyhow!("{error:#} {warning}"),
+                    None => error,
+                });
+            }
             // A sign-in the person asked to save that could not be saved is told here, beside the success.
             let notice = flow.take_warnings().into_iter().next();
             this.update(cx, |dialog, cx| {

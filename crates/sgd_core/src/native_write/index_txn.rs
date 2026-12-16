@@ -186,24 +186,6 @@ fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// `dir` with every link in it followed (a junction, a folder link), as a path libgit2 and Windows programs take: the
-/// verbatim `\\?\` prefix of `canonicalize` is dropped when the path is a plain drive path. `dir` itself when it cannot be
-/// resolved (the open then says why).
-pub(crate) fn resolved_folder(dir: &Path) -> std::path::PathBuf {
-    let Ok(resolved) = std::fs::canonicalize(dir) else { return dir.to_path_buf() };
-    #[cfg(windows)]
-    {
-        let text = resolved.to_string_lossy();
-        if let Some(plain) = text.strip_prefix(r"\\?\") {
-            let drive = plain.as_bytes();
-            if drive.len() >= 3 && drive[0].is_ascii_alphabetic() && drive[1] == b':' && drive[2] == b'\\' {
-                return std::path::PathBuf::from(plain);
-            }
-        }
-    }
-    resolved
-}
-
 impl IndexTxn {
     /// Takes `index.lock` of the checkout at `dir` and opens its index from a private copy. `operation` names the
     /// write in the errors ("commit"). A lock somebody else holds is `LockHeld`; nothing is changed then.
@@ -212,7 +194,7 @@ impl IndexTxn {
         // The checkout is opened by the folder it really is in: a junction or a folder link in its path would make
         // every file made below (`index.lock`, the private copy) fail as "exists" on systems that answer so, and
         // libgit2's own lock files the same.
-        let dir = resolved_folder(dir);
+        let dir = super::resolved_folder(dir);
         let repo =
             Repository::open(&dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
         let git_dir = repo.path().to_path_buf();

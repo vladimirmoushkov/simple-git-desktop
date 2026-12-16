@@ -196,9 +196,9 @@ fn a_second_certificate_in_one_operation_is_refused_and_gets_no_credentials() {
     let service = format!("https://localhost:{}", server.port);
     let git = engine();
     git.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
-    // both certificates are trusted for this server: the rule is about the second one anyway
+    // only one certificate is trusted per server (trusting another replaces it): the first one the server shows. The rule
+    // about the second certificate is the engine's own, not the trust list's.
     git.trust_certificate("localhost", server.port, &std::fs::read(&a.2).unwrap());
-    git.trust_certificate("localhost", server.port, &std::fs::read(&b.2).unwrap());
 
     let target = scratch.path("clone");
     let error = no_launch(|| {

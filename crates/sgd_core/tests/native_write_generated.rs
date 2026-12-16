@@ -23,7 +23,7 @@ mod common;
 mod support;
 
 use sgd_core::Cancel;
-use sgd_core::native_write::{partial_write, switch_branch};
+use sgd_core::native_write::{partial_write, set_failpoint, switch_branch_with_notices};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -148,16 +148,46 @@ impl Counter {
     }
 }
 
+/// File content with the line ends and keywords that conversion rules act on.
+fn body(rng: &mut Rng, counter: &mut Counter, path: &str) -> String {
+    let mut text = counter.text(path);
+    match rng.below(9) {
+        0 => text.push_str("second\r\nthird\r\n"),
+        1 => text.push_str("$Id$\n"),
+        2 => text.push_str("mixed\r\nlf only\n"),
+        3 => text = text.replace('\n', "\r\n"),
+        _ => {}
+    }
+    text
+}
+
 fn new_node(rng: &mut Rng, counter: &mut Counter, path: &str, gitlink: &str) -> Node {
     if path == "sm" {
         return Node::Gitlink(gitlink.to_string());
     }
     match rng.below(10) {
+        // a link whose target has folders in it (it is read back with the other separator on Windows)
+        0 if rng.percent(50) => {
+            Node::Link(format!("s/x{}/{}", rng.below(3), counter.text("l").trim().replace('#', "-")))
+        }
         0 => Node::Link(format!("target-{}", counter.text("l").trim())),
-        1 => Node::Blob { text: counter.text(path), exec: true },
-        _ => Node::Blob { text: counter.text(path), exec: false },
+        1 => Node::Blob { text: body(rng, counter, path), exec: true },
+        _ => Node::Blob { text: body(rng, counter, path), exec: false },
     }
 }
+
+/// Rules for `.gitattributes` that change how a checkout writes files.
+const RULES: &[&str] = &[
+    "*.txt text eol=crlf\n",
+    "*.txt text eol=lf\n",
+    "*.txt -text\n",
+    "*.txt text\n*.log -text\n",
+    "d/** text eol=crlf\n",
+    "* text=auto\n",
+    "*.txt ident\n",
+    "*.txt text=auto eol=crlf\n",
+    "# nothing\n",
+];
 
 fn random_tree(rng: &mut Rng, counter: &mut Counter, gitlink: &str) -> Tree {
     let mut tree = Tree::new();
@@ -171,6 +201,9 @@ fn random_tree(rng: &mut Rng, counter: &mut Counter, gitlink: &str) -> Tree {
             tree.insert(name.to_string(), node);
         }
     }
+    if rng.percent(30) {
+        tree.insert(".gitattributes".into(), Node::Blob { text: rng.pick(RULES).to_string(), exec: false });
+    }
     tree
 }
 
@@ -178,11 +211,22 @@ fn mutate(tree: &Tree, rng: &mut Rng, counter: &mut Counter, gitlink: &str, allo
     let mut tree = tree.clone();
     for _ in 0..1 + rng.below(4) {
         let keys: Vec<String> = tree.keys().filter(|k| *k != ".gitignore").cloned().collect();
+        if rng.percent(12) {
+            // the rules change between the branches (or arrive, or go)
+            if rng.percent(25) {
+                tree.remove(".gitattributes");
+            } else {
+                tree.insert(".gitattributes".into(), Node::Blob { text: rng.pick(RULES).to_string(), exec: false });
+            }
+        }
         match rng.below(7) {
             0 if !keys.is_empty() => {
                 let key = rng.pick(&keys).clone();
-                if let Some(Node::Blob { text, .. }) = tree.get_mut(&key) {
-                    *text = counter.text(&key);
+                let fresh = body(rng, counter, &key);
+                if let Some(Node::Blob { text, .. }) = tree.get_mut(&key)
+                    && key != ".gitattributes"
+                {
+                    *text = fresh;
                 }
             }
             1 if !keys.is_empty() => {
@@ -225,7 +269,8 @@ fn mutate(tree: &Tree, rng: &mut Rng, counter: &mut Counter, gitlink: &str, allo
                 let at = rng.below(parts.len());
                 parts[at] = flip(&parts[at]);
                 let renamed = parts.join("/");
-                let node = tree.remove(&key).unwrap();
+                // an earlier change of this round may have taken the key away (the rules file)
+                let Some(node) = tree.remove(&key) else { continue };
                 if fits(&tree, &renamed) && renamed != key {
                     tree.insert(renamed, node);
                 } else {
@@ -234,7 +279,7 @@ fn mutate(tree: &Tree, rng: &mut Rng, counter: &mut Counter, gitlink: &str, allo
             }
             _ if !keys.is_empty() => {
                 let key = rng.pick(&keys).clone();
-                let node = tree.get(&key).cloned().unwrap();
+                let Some(node) = tree.get(&key).cloned() else { continue };
                 let swapped = match node {
                     Node::Blob { .. } => Node::Link(format!("to-{}", counter.text("s").trim())),
                     Node::Link(_) => Node::Blob { text: counter.text(&key), exec: false },
@@ -501,6 +546,76 @@ struct Round {
     ignorecase: bool,
     autocrlf: bool,
     notes: Vec<String>,
+    hold: Option<String>,
+    unreadable: Option<String>,
+    late_edit: Option<String>,
+}
+
+/// A folder made unreadable for a while (restored when dropped).
+struct Unreadable {
+    path: std::path::PathBuf,
+    #[cfg(windows)]
+    user: String,
+}
+
+impl Unreadable {
+    fn make(path: &Path) -> Option<Unreadable> {
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").ok()?;
+            let status = Command::new("icacls")
+                .arg(path)
+                .arg("/deny")
+                .arg(format!("{user}:(RX)"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()?;
+            let guard = Unreadable { path: path.to_path_buf(), user };
+            (status.success() && std::fs::read_dir(path).is_err()).then_some(guard)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).ok()?;
+            let guard = Unreadable { path: path.to_path_buf() };
+            std::fs::read_dir(path).is_err().then_some(guard)
+        }
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("icacls")
+                .arg(&self.path)
+                .arg("/remove:d")
+                .arg(&self.user)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// A file held open without sharing delete (Windows only; nothing elsewhere).
+fn hold_open(path: &Path) -> Option<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(path).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn write_file(dir: &Path, path: &str, text: &str) -> bool {
@@ -552,7 +667,86 @@ fn disturb(
     let on_disk: Vec<String> =
         tracked.iter().filter(|p| std::fs::symlink_metadata(dir.join(p)).is_ok_and(|m| m.is_file())).cloned().collect();
     for _ in 0..2 + rng.below(5) {
-        match rng.below(11) {
+        match rng.below(20) {
+            11 if !on_disk.is_empty() => {
+                // a second name for a tracked file (a hard link)
+                let path = rng.pick(&on_disk).clone();
+                let alias = format!("hl-{}.alias", counter.0);
+                counter.0 += 1;
+                if std::fs::hard_link(dir.join(&path), dir.join(&alias)).is_ok() {
+                    round.notes.push(format!("hard link {alias} of {path}"));
+                }
+            }
+            12 if !on_disk.is_empty() => {
+                let path = rng.pick(&on_disk).clone();
+                if let Ok(meta) = std::fs::metadata(dir.join(&path)) {
+                    let mut permissions = meta.permissions();
+                    permissions.set_readonly(true);
+                    if std::fs::set_permissions(dir.join(&path), permissions).is_ok() {
+                        round.notes.push(format!("read-only {path}"));
+                    }
+                }
+            }
+            13 if !on_disk.is_empty() => {
+                let path = rng.pick(&on_disk).clone();
+                if git_try(dir, &["update-index", "--assume-unchanged", "--", &path]).ok() {
+                    if rng.percent(50) {
+                        write_file(dir, &path, &counter.text(&path));
+                    }
+                    round.notes.push(format!("assume-unchanged {path}"));
+                }
+            }
+            14 if !on_disk.is_empty() => {
+                let path = rng.pick(&on_disk).clone();
+                if git_try(dir, &["update-index", "--skip-worktree", "--", &path]).ok() {
+                    match rng.below(3) {
+                        0 => {
+                            let _ = std::fs::remove_file(dir.join(&path));
+                            round.notes.push(format!("skip-worktree and missing {path}"));
+                        }
+                        1 => {
+                            write_file(dir, &path, &counter.text(&path));
+                            round.notes.push(format!("skip-worktree and edited {path}"));
+                        }
+                        _ => round.notes.push(format!("skip-worktree {path}")),
+                    }
+                }
+            }
+            15 | 16 => {
+                // a new file, staged (or only intended to be)
+                let names: Vec<&&str> = FILES.iter().filter(|n| !tracked.contains(&n.to_string())).collect();
+                if !names.is_empty() {
+                    let name = (**rng.pick(&names)).to_string();
+                    if !dir.join(&name).exists() && write_file(dir, &name, &counter.text(&name)) {
+                        let flags: &[&str] = if rng.percent(50) { &["add", "-N", "--"] } else { &["add", "--"] };
+                        let mut args = flags.to_vec();
+                        args.push(&name);
+                        if git_try(dir, &args).ok() {
+                            round.notes.push(format!(
+                                "{} {name}",
+                                if flags.len() == 3 { "intent-to-add" } else { "staged new" }
+                            ));
+                        }
+                    }
+                }
+            }
+            17 if !on_disk.is_empty() && rng.percent(70) => {
+                // a file that another program holds open (Windows) during the switch
+                round.hold = Some(rng.pick(&on_disk).clone());
+                round.notes.push(format!("held open {}", round.hold.as_ref().unwrap()));
+            }
+            18 if tracked.iter().any(|t| t.starts_with("d/")) => {
+                // a folder that cannot be read inside a tracked folder
+                if write_file(dir, "d/secret/x.txt", "mine\n") {
+                    round.unreadable = Some("d/secret".to_string());
+                    round.notes.push("unreadable d/secret".to_string());
+                }
+            }
+            19 if !on_disk.is_empty() && rng.percent(60) => {
+                // a save between the proof and the write
+                round.late_edit = Some(rng.pick(&on_disk).clone());
+                round.notes.push(format!("late edit {}", round.late_edit.as_ref().unwrap()));
+            }
             10 => {
                 // an untracked file that has exactly the content the target brings
                 let brought: Vec<(&String, &String)> = topic
@@ -723,7 +917,14 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
     let sb = Sandbox::new("gen");
     let base = sb.path("base");
     std::fs::create_dir_all(&base).unwrap();
-    let mut round = Round { ignorecase: rng.percent(60), autocrlf: rng.percent(30), notes: Vec::new() };
+    let mut round = Round {
+        ignorecase: rng.percent(60),
+        autocrlf: rng.percent(30),
+        notes: Vec::new(),
+        hold: None,
+        unreadable: None,
+        late_edit: None,
+    };
 
     // an optional submodule source (a repository of its own, and the commit the gitlinks name)
     let gitlink_repo = sb.path("subsrc");
@@ -764,17 +965,48 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
         ));
     }
     disturb(&base, &mut rng, &mut counter, has_sub_repo.then_some(gitlink_repo.as_path()), &topic, &mut round);
+    if rng.percent(6) {
+        let target = if rng.percent(50) { "t" } else { "base" };
+        let place = sb.path("linked");
+        let _ = git_try(&base, &["worktree", "add", "-q", "--force", place.to_str().unwrap(), target]);
+        round.notes.push(format!("linked worktree on {target}"));
+    }
 
     let (g, n) = (sb.path("git"), sb.path("ours"));
     copy_tree(&base, &g);
     copy_tree(&base, &n);
     let before = state(&n);
     let kept_by_commits = committed(&n);
+    // what is held open or unreadable is so in both copies while both run
+    let held: Vec<std::fs::File> =
+        round.hold.iter().flat_map(|path| [hold_open(&g.join(path)), hold_open(&n.join(path))]).flatten().collect();
+    let unreadable: Vec<Unreadable> = round
+        .unreadable
+        .iter()
+        .flat_map(|path| [Unreadable::make(&g.join(path)), Unreadable::make(&n.join(path))])
+        .flatten()
+        .collect();
 
     let oracle = git_try(&g, &["switch", "-q", "t"]);
     let location = location_of(&n);
-    let result = switch_branch(&native(), &location, "t", &Cancel::new());
-    let ours = classify(result);
+    // a save between the proof and the write, as a program that watches the files could make it
+    let late = std::rc::Rc::new(std::cell::Cell::new(false));
+    // the content the late save replaced: Git's run never saw the save, so its folder still holds it
+    let replaced = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
+    if let Some(path) = round.late_edit.clone() {
+        let (target, seen, replaced) = (n.join(&path), late.clone(), replaced.clone());
+        set_failpoint(Some(Box::new(move |name| {
+            if name == "worktree:writes" && std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
+                replaced.set(std::fs::read(&target).ok().map(|old| hash_bytes(&old)));
+                seen.set(std::fs::write(&target, "LATE EDIT\n").is_ok());
+            }
+            None
+        })));
+    }
+    let result = switch_branch_with_notices(&native(), &location, "t", &Cancel::new());
+    set_failpoint(None);
+    drop((held, unreadable));
+    let ours = classify(result.map(|_| ()));
     let git_after = state(&g);
     let ours_after = state(&n);
 
@@ -783,7 +1015,12 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
     let lost: Vec<&u64> = before
         .bag
         .iter()
-        .filter(|c| !kept_by_commits.contains(c) && git_after.bag.contains(c) && !ours_after.bag.contains(c))
+        .filter(|c| {
+            !kept_by_commits.contains(c)
+                && git_after.bag.contains(c)
+                && !ours_after.bag.contains(c)
+                && !(late.get() && replaced.get() == Some(**c))
+        })
         .collect();
     if !lost.is_empty() {
         let paths: Vec<&String> =
@@ -805,6 +1042,21 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
         problems.push(format!("(a) {} contents are gone{hint}, paths changed: {:?}", lost.len(), paths));
     }
     match &ours {
+        Outcome::Done if late.get() => {
+            // a file saved between the proof and the write stays as it was saved, whatever the switch brings
+            let path = round.late_edit.clone().unwrap();
+            let saved = format!("file {} {:016x}", "LATE EDIT\n".len(), hash_bytes(b"LATE EDIT\n"));
+            // the save went to whichever spelling the disk has (a case-insensitive disk finds the file by either)
+            let found = ours_after.files.get(&path).or_else(|| {
+                ours_after.files.iter().find(|(k, _)| fold(k.as_str()) == fold(path.as_str())).map(|(_, v)| v)
+            });
+            if found != Some(&saved) {
+                problems.push(format!("(a) the late edit of {path} was lost: {:?}", found));
+            }
+            if !oracle.ok() {
+                problems.push(format!("(b) ours succeeded where Git refused: {}", oracle.text().trim()));
+            }
+        }
         Outcome::Done => {
             // (b) equal to Git's
             if !oracle.ok() {
@@ -955,7 +1207,15 @@ fn a_generated_switch_loses_nothing_and_matches_git() {
                 git_only += 1;
                 let key = match other {
                     Outcome::Unsupported(reason) => format!("refused: {reason}"),
-                    Outcome::Conflict(_) => "refused: Git-style conflict where Git succeeds".to_string(),
+                    Outcome::Conflict(text) => {
+                        if std::env::var("SGD_GEN_SHOW_CONFLICTS").is_ok() {
+                            println!(
+                                "CONFLICT seed {seed} round {index}: {}\n    {description}",
+                                text.lines().take(3).collect::<Vec<_>>().join(" | ")
+                            );
+                        }
+                        "refused: Git-style conflict where Git succeeds".to_string()
+                    }
                     Outcome::Partial(_) => "partial write".to_string(),
                     _ => "other error".to_string(),
                 };

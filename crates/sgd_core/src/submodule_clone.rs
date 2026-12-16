@@ -1,0 +1,563 @@
+//! The files of a submodule that is not there yet: its repository below `.git/modules/<name>`, the `.git` file that
+//! points to it, `core.worktree`, the checkout of the recorded commit into an empty folder, and the exact undo of what
+//! one call created. Nothing here overwrites or removes a file that was there before the call: a folder that is not
+//! empty is refused, a link in the path is refused, and the undo removes only what the call itself made (a file that
+//! appeared meanwhile keeps its folder alive, and is named).
+
+use crate::Git;
+use crate::cancel::Cancel;
+use crate::model::RepositoryLocation;
+use crate::process::{full_path, git_error, unsupported_error};
+use crate::progress::Progress;
+use crate::transport::GitAuthentication;
+use anyhow::Result;
+use git2::build::CheckoutBuilder;
+use git2::{CheckoutNotificationType, Oid, Repository};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// What one call created, to be taken back in reverse order if a later step fails.
+#[derive(Default)]
+pub(crate) struct Created {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+fn remove_file_anyway(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Ok(metadata) = std::fs::symlink_metadata(path) {
+                let mut permissions = metadata.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(path, permissions);
+            }
+            std::fs::remove_file(path)
+        }
+        other => other,
+    }
+}
+
+impl Created {
+    pub(crate) fn file(&mut self, path: PathBuf) {
+        self.files.push(path);
+    }
+
+    pub(crate) fn dir(&mut self, path: PathBuf) {
+        self.dirs.push(path);
+    }
+
+    /// Creates `path` and every missing folder above it, one `create_dir` at a time, and keeps the list of those it
+    /// really made (a folder that another writer made first is not ours).
+    pub(crate) fn create_dirs(&mut self, path: &Path) -> std::io::Result<()> {
+        let mut missing = Vec::new();
+        let mut at = Some(path);
+        while let Some(current) = at {
+            if current.symlink_metadata().is_ok() {
+                break;
+            }
+            missing.push(current.to_path_buf());
+            at = current.parent();
+        }
+        for folder in missing.into_iter().rev() {
+            match std::fs::create_dir(&folder) {
+                Ok(()) => self.dirs.push(folder),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything below `root` as it is now (the files and folders of a repository that was just moved into place).
+    pub(crate) fn adopt_tree(&mut self, root: &Path) {
+        fn walk(path: &Path, created: &mut Created) {
+            let Ok(entries) = std::fs::read_dir(path) else { return };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() && !kind.is_symlink() {
+                    created.dirs.push(entry.path());
+                    walk(&entry.path(), created);
+                } else {
+                    created.files.push(entry.path());
+                }
+            }
+        }
+        self.dirs.push(root.to_path_buf());
+        walk(root, self);
+    }
+
+    /// Removes, newest first, the files this call wrote and then the folders it made that are empty. Returns what is
+    /// still there (a file that is not ours, or a folder that something else was put into).
+    pub(crate) fn undo(self) -> Vec<String> {
+        let mut left = BTreeSet::new();
+        // A path this call recorded can have a link above it by now (a file system that folds capitals lets a link replace
+        // a folder): nothing is removed through one, it is named instead.
+        let made: BTreeSet<PathBuf> = self.dirs.iter().cloned().collect();
+        let through_a_link = |path: &Path| {
+            let mut at = path.parent();
+            while let Some(parent) = at {
+                if is_link(parent) {
+                    return true;
+                }
+                if !made.contains(parent) {
+                    // the first folder this call did not make: what is above it is not this call's to judge
+                    return false;
+                }
+                at = parent.parent();
+            }
+            false
+        };
+        for file in self.files.iter().rev() {
+            if through_a_link(file) {
+                left.insert(file.display().to_string());
+                continue;
+            }
+            if let Err(error) = remove_file_anyway(file)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                left.insert(file.display().to_string());
+            }
+        }
+        let mut dirs = self.dirs;
+        dirs.sort();
+        dirs.dedup();
+        for dir in dirs.iter().rev() {
+            if through_a_link(dir) {
+                left.insert(dir.display().to_string());
+                continue;
+            }
+            if let Err(error) = std::fs::remove_dir(dir)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                left.insert(dir.display().to_string());
+            }
+        }
+        left.into_iter().collect()
+    }
+
+    /// `undo`, with the leftovers added to `error` (they are the person's to look at).
+    pub(crate) fn undo_after(self, error: anyhow::Error) -> anyhow::Error {
+        let left = self.undo();
+        if left.is_empty() || crate::cancel::is_cancelled(&error) {
+            return error;
+        }
+        git_error(
+            format!("{error}\n\nThese paths were left in place. Review them before retrying.\n\n{}", left.join("\n")),
+            -1,
+        )
+    }
+}
+
+/// `target` as seen from the folder `base`, with `/`: Git's `relative_path`. Another drive keeps the absolute path.
+pub(crate) fn relative_path(target: &Path, base: &Path) -> String {
+    let normal = |path: &Path| -> Vec<String> {
+        full_path(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches("//?/")
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    let (target_parts, base_parts) = (normal(target), normal(base));
+    let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    let common = target_parts.iter().zip(&base_parts).take_while(|(a, b)| same(a, b)).count();
+    if common == 0 {
+        return target_parts.join("/");
+    }
+    let mut parts = vec!["..".to_string(); base_parts.len() - common];
+    parts.extend(target_parts[common..].iter().cloned());
+    parts.join("/")
+}
+
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink())
+        || crate::native::is_reparse_point(path)
+}
+
+/// The refusal for a link (symbolic link, junction, reparse point) in the path of a submodule: Git 2.45.1 and later
+/// refuse to clone through one (CVE-2024-32002).
+fn linked(path: &str) -> anyhow::Error {
+    git_error(format!("fatal: expected submodule path '{path}' not to be a symbolic link"), 128)
+}
+
+/// A path component Git never lets a checkout create: `.git` in any spelling the system treats alike.
+pub(crate) fn is_dot_git_variant(component: &str) -> bool {
+    // HFS+ ignores some code points in names: `.g\u{200c}it` is `.git` there
+    let ignorable =
+        |c: char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
+    let stripped: String = component.chars().filter(|c| !ignorable(*c)).collect();
+    let folded = stripped.to_ascii_lowercase();
+    let trimmed = folded.trim_end_matches(['.', ' ']);
+    trimmed == ".git" || trimmed == "git~1" || trimmed.starts_with(".git:") || trimmed.starts_with("git~1:")
+}
+
+/// Checks a submodule path from the index before it becomes a folder: no `.git` component, no `..`, nothing rooted,
+/// nothing a link in the way, and the folder itself new or empty. Returns the folder.
+pub(crate) fn checked_folder(worktree: &Path, path: &str) -> Result<PathBuf> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains(['\\', ':', '\0'])
+        || path.split('/').any(|part| matches!(part, "" | "." | "..") || is_dot_git_variant(part))
+    {
+        return Err(git_error(format!("fatal: refusing to use the submodule path '{path}'"), 128));
+    }
+    let mut current = worktree.to_path_buf();
+    let parts: Vec<&str> = path.split('/').collect();
+    for (at, part) in parts.iter().enumerate() {
+        current.push(part);
+        let last = at + 1 == parts.len();
+        match current.symlink_metadata() {
+            Ok(_) if is_link(&current) => return Err(linked(path)),
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(git_error(
+                    format!(
+                        "fatal: destination path '{}' already exists and is not an empty directory.",
+                        full_path(&current).display().to_string().replace('\\', "/")
+                    ),
+                    128,
+                ));
+            }
+            Ok(_) if last => {
+                let mut entries = std::fs::read_dir(&current)
+                    .map_err(|error| git_error(format!("fatal: cannot read '{}': {error}", current.display()), 128))?;
+                if entries.next().is_some() {
+                    return Err(not_empty(&current));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(git_error(format!("fatal: cannot look at '{}': {error}", current.display()), 128));
+            }
+        }
+    }
+    Ok(full_path(worktree.join(path)))
+}
+
+fn not_empty(folder: &Path) -> anyhow::Error {
+    git_error(
+        format!(
+            "fatal: destination path '{}' already exists and is not an empty directory.",
+            full_path(folder).display().to_string().replace('\\', "/")
+        ),
+        1,
+    )
+}
+
+/// Git's `validate_submodule_git_dir`: the repository of a submodule must not be inside the repository of another one
+/// (CVE-2024-32002, the name `a/modules/b` while `a` exists), and nothing on the way may be a link.
+pub(crate) fn checked_git_dir(common: &Path, name: &str) -> Result<PathBuf> {
+    if !crate::submodule_config::name_is_a_safe_folder(name) || name.split(['/', '\\']).any(is_dot_git_variant) {
+        return Err(git_error(format!("fatal: refusing to use the submodule name '{name}'"), 128));
+    }
+    let modules = common.join("modules");
+    let mut current = modules.clone();
+    let parts: Vec<&str> = name.split(['/', '\\']).collect();
+    for (at, part) in parts.iter().enumerate() {
+        current.push(part);
+        if current.symlink_metadata().is_ok() && is_link(&current) {
+            return Err(git_error(
+                format!("fatal: refusing to create/use '{}' in another submodule's git dir", current.display()),
+                128,
+            ));
+        }
+        let last = at + 1 == parts.len();
+        if !last && (current.join("HEAD").is_file() || current.join("config").is_file()) {
+            return Err(git_error(
+                format!(
+                    "fatal: refusing to create/use '{}' in another submodule's git dir",
+                    modules.join(parts.join("/")).display().to_string().replace('\\', "/")
+                ),
+                128,
+            ));
+        }
+    }
+    Ok(modules.join(parts.join("/")))
+}
+
+/// What the call needs to put a submodule in place.
+pub(crate) struct Place<'a> {
+    pub name: &'a str,
+    pub path: &'a str,
+    /// The address to clone from, resolved.
+    pub url: &'a str,
+    /// The commit to detach at; `None` leaves HEAD on the branch the clone made (a new submodule).
+    pub recorded: Option<Oid>,
+    /// With `recorded` unset: the branch of `origin` to check out instead of the one the clone chose (`add -b`).
+    pub branch: Option<&'a str>,
+}
+
+impl Git {
+    /// Puts the submodule `place` in the superproject at `location`: clones into `.git/modules/<name>` (or reuses the
+    /// folder that is there, which `submodule deinit` leaves behind), connects the folder, and checks out the recorded
+    /// commit. A folder that is not empty is refused. Everything the call makes goes into `created`; on an error it
+    /// is the caller's to take back (`Created::undo_after`).
+    pub(crate) fn place_submodule(
+        &self,
+        location: &RepositoryLocation,
+        place: &Place<'_>,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        profile: Option<&GitAuthentication>,
+        created: &mut Created,
+    ) -> Result<(PathBuf, PathBuf)> {
+        let worktree = location
+            .worktree_path
+            .as_ref()
+            .ok_or_else(|| git_error("fatal: this operation must be run in a work tree", 128))?;
+        let folder = checked_folder(worktree, place.path)?;
+        let gitdir = checked_git_dir(&location.common_directory, place.name)?;
+        let reuse = match gitdir.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() && gitdir.join("HEAD").is_file() => true,
+            Ok(_) => {
+                return Err(git_error(format!("fatal: '{}' exists but is not a Git folder", gitdir.display()), 128));
+            }
+            Err(_) => false,
+        };
+        let io = |what: &str, error: std::io::Error| git_error(format!("fatal: {what}: {error}"), 128);
+        let mut stage_dir: Option<PathBuf> = None;
+        let outcome = (|| -> Result<()> {
+            if reuse {
+                self.refuse_staged_changes(&gitdir)?;
+            } else {
+                let parent = gitdir.parent().expect("a folder below modules").to_path_buf();
+                created
+                    .create_dirs(&parent)
+                    .map_err(|error| io("could not create the folder for the repository", error))?;
+                let stage = parent.join(format!(".sgd-{}", crate::revisions::unique_name()));
+                std::fs::create_dir(&stage).map_err(|error| io("could not prepare a clone", error))?;
+                stage_dir = Some(stage.clone());
+                self.clone_to_stage(place.url, worktree, &stage, progress, cancel, profile, Some(false))?;
+                if let Some(recorded) = place.recorded {
+                    let repo = Repository::open(&stage)
+                        .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    if repo.find_commit(recorded).is_err() {
+                        return Err(missing_commit(place.path, recorded));
+                    }
+                }
+                cancel.check()?;
+                if let Some(report) = progress {
+                    report(Progress::phase(Progress::FINISHING, false));
+                }
+                if gitdir.symlink_metadata().is_ok() {
+                    return Err(git_error(format!("fatal: '{}' was created meanwhile", gitdir.display()), 128));
+                }
+                std::fs::rename(stage.join(".git"), &gitdir)
+                    .map_err(|error| io("could not move the repository into place", error))?;
+                created.adopt_tree(&gitdir);
+                let _ = std::fs::remove_dir(&stage);
+                stage_dir = None;
+            }
+            created.create_dirs(&folder).map_err(|error| io("could not create the submodule folder", error))?;
+            let pointer = folder.join(".git");
+            let text = format!("gitdir: {}\n", relative_path(&gitdir, &folder));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pointer)
+                .map_err(|error| io("could not write the .git file", error))?;
+            created.file(pointer);
+            std::io::Write::write_all(&mut file, text.as_bytes())
+                .map_err(|error| io("could not write the .git file", error))?;
+            drop(file);
+            let mut config = git2::Config::open(&gitdir.join("config"))
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            config
+                .set_str("core.worktree", &relative_path(&folder, &gitdir))
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            cancel.check()?;
+            let repo =
+                Repository::open(&folder).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            if let Some(recorded) = place.recorded {
+                if repo.find_commit(recorded).is_err() {
+                    self.fetch_into_submodule(&folder, progress, cancel)?;
+                    if repo.find_commit(recorded).is_err() {
+                        return Err(missing_commit(place.path, recorded));
+                    }
+                }
+                repo.set_head_detached(recorded)
+                    .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            } else if let Some(branch) = place.branch {
+                // `git checkout -B <branch> origin/<branch>`: the branch starts where the remote's does and follows it
+                let fatal = |error: git2::Error| git_error(format!("fatal: {}", error.message()), 128);
+                let Ok(tip) = repo.refname_to_id(&format!("refs/remotes/origin/{branch}")) else {
+                    return Err(git_error(
+                        format!(
+                            "fatal: 'origin/{branch}' is not a commit and a branch '{branch}' cannot be created from it"
+                        ),
+                        128,
+                    ));
+                };
+                let commit = repo.find_commit(tip).map_err(fatal)?;
+                repo.branch(branch, &commit, true).map_err(fatal)?;
+                let mut config = repo.config().map_err(fatal)?;
+                config.set_str(&format!("branch.{branch}.remote"), "origin").map_err(fatal)?;
+                config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")).map_err(fatal)?;
+                repo.set_head(&format!("refs/heads/{branch}")).map_err(fatal)?;
+            }
+            self.check_out_new_files(&repo, progress, created)
+        })();
+        if let Some(stage) = stage_dir {
+            crate::network::remove_clone(&stage.join(".git"));
+            let _ = std::fs::remove_dir(&stage);
+        }
+        outcome.map(|()| (folder, gitdir))
+    }
+
+    /// The files of HEAD into the folder, which is empty: new files only (`safe`), none overwritten, and the ones the
+    /// attributes change are written as Git writes them.
+    pub(crate) fn check_out_new_files(
+        &self,
+        repo: &Repository,
+        progress: Option<&dyn Fn(Progress)>,
+        created: &mut Created,
+    ) -> Result<()> {
+        if repo.head().is_err() {
+            return Ok(());
+        }
+        let workdir = repo.workdir().map(Path::to_path_buf).unwrap_or_default();
+        let written = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let mut options = CheckoutBuilder::new();
+        options.safe().recreate_missing(true);
+        options.notify_on(CheckoutNotificationType::UPDATED);
+        options.notify(|_, path, _, _, _| {
+            if let Some(path) = path {
+                written.borrow_mut().push(workdir.join(path));
+            }
+            true
+        });
+        options.progress(|_, current, total| {
+            if let Some(report) = progress {
+                report(Progress {
+                    phase: "Updating files".to_string(),
+                    percent: (total > 0).then(|| (current * 100 / total) as i32),
+                    completed: Some(current as i64),
+                    total: Some(total as i64),
+                    can_cancel: false,
+                    is_remote: false,
+                    detail: None,
+                });
+            }
+        });
+        let result = repo.checkout_head(Some(&mut options));
+        drop(options);
+        for path in written.into_inner() {
+            // the folders above a file are in `created` through `created_parents`, as they are made
+            let mut at = path.parent();
+            while let Some(parent) = at {
+                if parent == workdir || created.dirs.iter().any(|d| d == parent) {
+                    break;
+                }
+                created.dirs.push(parent.to_path_buf());
+                at = parent.parent();
+            }
+            created.files.push(path);
+        }
+        result.map_err(|error| git_error(format!("error: {}", error.message()), 1))?;
+        crate::network_clone_files::after_checkout(self, repo);
+        Ok(())
+    }
+
+    /// A submodule repository that was left behind by `deinit` may have a staged change in its index; checking out
+    /// the recorded commit would carry it away, so it is refused.
+    fn refuse_staged_changes(&self, gitdir: &Path) -> Result<()> {
+        let index = gitdir.join("index");
+        if !index.is_file() {
+            return Ok(());
+        }
+        let repo = Repository::open(gitdir).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let staged = (|| -> std::result::Result<bool, git2::Error> {
+            let tree = match repo.head() {
+                Ok(head) => Some(head.peel_to_tree()?),
+                Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+                Err(error) => return Err(error),
+            };
+            let diff = repo.diff_tree_to_index(tree.as_ref(), None, None)?;
+            Ok(diff.deltas().len() > 0)
+        })();
+        if staged.unwrap_or(true) {
+            return Err(unsupported_error(
+                "check out the recorded commit".to_string(),
+                format!(
+                    "the repository of this submodule ({}) holds staged changes from before it was removed; resolve \
+                     them with Git first",
+                    gitdir.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fetch_into_submodule(&self, folder: &Path, progress: Option<&dyn Fn(Progress)>, cancel: &Cancel) -> Result<()> {
+        let location = self.open_submodule(folder)?;
+        self.native_fetch(&location, cancel, progress, None).map(|_| ())
+    }
+}
+
+pub(crate) fn missing_commit(path: &str, commit: Oid) -> anyhow::Error {
+    git_error(
+        format!(
+            "fatal: Fetched in submodule path '{path}', but it did not contain {commit}. Direct fetching of that \
+             commit failed."
+        ),
+        128,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths_walk_up_and_down() {
+        let base = Path::new("C:/work/super/libs/web");
+        assert_eq!(
+            relative_path(Path::new("C:/work/super/.git/modules/libs/web"), base),
+            "../../.git/modules/libs/web"
+        );
+        assert_eq!(relative_path(base, Path::new("C:/work/super/.git/modules/libs/web")), "../../../../libs/web");
+        assert_eq!(relative_path(base, base), "");
+    }
+
+    /// R1 reviewed on the submodule code: the undo of a failed call must not delete through a link that replaced a folder
+    /// it recorded.
+    #[cfg(windows)]
+    #[test]
+    fn the_undo_removes_nothing_through_a_link() {
+        let base = std::env::temp_dir().join(format!("simplegit-undo-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim.txt"), "keep").unwrap();
+        // the call made `root/a` and recorded `root/a/victim.txt`; a junction then took the place of `a`
+        let mut created = Created::default();
+        created.dir(root.join("a"));
+        created.file(root.join("a").join("victim.txt"));
+        let junction = root.join("a");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(junction.display().to_string().replace('/', "\\"))
+            .arg(outside.display().to_string().replace('/', "\\"))
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        let left = created.undo();
+        assert!(outside.join("victim.txt").is_file(), "a file outside was removed through the link");
+        assert!(!left.is_empty(), "the path left alone is named");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dot_git_in_any_spelling_is_refused() {
+        for refused in [".git", ".GIT", ".git.", ".git ", "git~1", "GIT~1", ".git::$INDEX_ALLOCATION"] {
+            assert!(is_dot_git_variant(refused), "{refused}");
+        }
+        for fine in [".gitignore", ".github", "git", "gitx", "a.git"] {
+            assert!(!is_dot_git_variant(fine), "{fine}");
+        }
+    }
+}

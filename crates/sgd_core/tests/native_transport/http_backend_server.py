@@ -5,7 +5,7 @@ Serves bare repositories under --root through `git http-backend` (CGI), on 127.0
 so the Git processes it starts are not counted against the code under test.
 
   python -I http_backend_server.py --git <git> --root <dir> [--user U --password P] [--tls-cert C --tls-key K]
-                                   [--log FILE]
+                                   [--log FILE] [--rewrite-hex FROMHEX:TOHEX ...]
 
 Prints `READY <port>` on standard output once it listens. Basic authentication is required for every request when
 --user is given (a 401 with `WWW-Authenticate: Basic` otherwise). With --tls-cert it speaks TLS (the tests use a
@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 ARGS = None
+REWRITES = []
 LOG_LOCK = threading.Lock()
 
 
@@ -144,6 +145,9 @@ class Handler(BaseHTTPRequestHandler):
                 status = int(value.strip().split()[0])
             elif name:
                 headers.append((name, value.strip()))
+        for before, after in REWRITES:
+            # same length, so no length field of the Git protocol changes (R3: text from a server that is not UTF-8)
+            payload = payload.replace(before, after)
         self.send_response(status)
         for name, value in headers:
             self.send_header(name, value)
@@ -180,7 +184,14 @@ def main():
     p.add_argument("--redirect-from")
     p.add_argument("--redirect-to")
     p.add_argument("--redirect-host", help="absolute origin for the Location header, e.g. http://127.0.0.1:1234")
+    p.add_argument("--rewrite-hex", action="append", default=[],
+                   help="FROMHEX:TOHEX, the same number of bytes; replaces them in every response body")
     ARGS = p.parse_args()
+    for pair in ARGS.rewrite_hex:
+        before, _, after = pair.partition(":")
+        before, after = bytes.fromhex(before), bytes.fromhex(after)
+        assert len(before) == len(after), "--rewrite-hex needs the same length"
+        REWRITES.append((before, after))
     watch_parent()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True

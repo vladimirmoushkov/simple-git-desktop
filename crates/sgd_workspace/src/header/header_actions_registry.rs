@@ -360,7 +360,12 @@ impl HeaderActions {
                 }
                 Err(error) => {
                     operations.update(cx, |tracker, cx| tracker.fail_with(id, &error, cx));
-                    Err(anyhow!(OperationError::from_error(&error, None).summary))
+                    // a sign-in the person asked to save that was not saved is told beside the failure
+                    let summary = OperationError::from_error(&error, None).summary;
+                    match flow.take_warnings().into_iter().next() {
+                        Some(warning) => Err(anyhow!(format!("{summary} {warning}"))),
+                        None => Err(anyhow!(summary)),
+                    }
                 }
             }
         })

@@ -139,17 +139,31 @@ impl HeaderActions {
     /// Fetch: cancellable while data moves, with the saved authentication per remote and Git's progress.
     pub fn fetch(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session(cx) else { return };
-        self.run_transport(
+        // What the fetch left out (references whose names are not text) is said beside the result, as a clone's is.
+        let notes: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sink = notes.clone();
+        let task = self.run_transport(
             &session,
             None,
             "Fetching…".into(),
             "Fetching".into(),
-            Arc::new(|git, location, transport, progress, cancel| {
-                git.fetch_with_progress(location, Some(progress), cancel, Some(&transport.profiles))
+            Arc::new(move |git, location, transport, progress, cancel| {
+                *sink.lock().expect("the notes are not poisoned") =
+                    git.fetch_noticing(location, Some(progress), cancel, Some(&transport.profiles))?;
+                Ok(())
             }),
             "Fetch completed".into(),
             cx,
-        )
+        );
+        cx.spawn(async move |this, cx| {
+            if task.await {
+                let notes = std::mem::take(&mut *notes.lock().expect("the notes are not poisoned"));
+                if !notes.is_empty() {
+                    this.update(cx, |this, cx| this.show_notice(&format!("Fetch completed. {}", notes.join(" ")), cx))
+                        .ok();
+                }
+            }
+        })
         .detach();
     }
 

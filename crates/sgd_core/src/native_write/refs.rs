@@ -89,7 +89,7 @@ fn create_lock(path: &Path, operation: &str, shown: &str) -> Result<RemoveOnDrop
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+    match super::lock_file::create_exclusive(path) {
         Ok(file) => {
             drop(file);
             Ok(RemoveOnDrop(path.to_path_buf()))

@@ -18,7 +18,6 @@
 //! the generator finds a known defect.
 
 #[path = "common/mod.rs"]
-#[allow(dead_code)]
 mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;

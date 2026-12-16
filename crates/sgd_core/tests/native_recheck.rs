@@ -9,7 +9,7 @@
 mod harness;
 
 use harness::{PASSWORD, Scratch, USER, count_launches, init, run_git, serial};
-use sgd_core::{Cancel, CredentialStore, Git, StoredCredential, certificate_changed, redirect_refused, timed_out};
+use sgd_core::{Cancel, CredentialStore, Git, SignInReason, StoredCredential, certificate_changed, needs_sign_in, redirect_refused, timed_out};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -221,4 +221,41 @@ fn a_timeout_after_the_pack_was_sent_says_the_push_may_have_reached_the_server()
     let text = format!("{error:#}");
     assert!(text.contains("may or may not have reached the remote") && text.contains("Fetch"), "{text}");
     assert!(timed_out(&error).is_none(), "a typed timeout says nothing was changed: {text}");
+}
+
+// ---- the Windows account -----------------------------------------------------------------------------------------
+
+/// Before the person approved the server, WinHTTP itself sent the first NTLM or Negotiate message. With
+/// WinHTTP's own authentication off while no credential is set, the server's own `WWW-Authenticate` header is read, and no
+/// `Authorization` header leaves before the approval.
+#[test]
+fn no_negotiate_message_leaves_before_the_server_is_approved_and_the_approval_names_scheme_and_port() {
+    gated!();
+    let scratch = Scratch::new("recheck_negotiate");
+    let server = harness::fixture("recheck-negotiate", &["--mode", "negotiate"]);
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let address = format!("{origin}/a.git");
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &address]);
+    let git = engine();
+    git.set_credential_store(Arc::new(FakeStore::default()));
+    let location = git.open(&work).unwrap();
+
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
+    assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved, "{needed:?}");
+    let seen = requests(&server);
+    assert!(!seen.is_empty() && seen.iter().all(|line| line.ends_with("auth=none")), "a message left: {seen:?}");
+
+    // the same host on another port, and a bare host name, approve nothing here
+    assert!(!git.approve_windows_sign_in("127.0.0.1"), "a bare host name is not an origin");
+    assert!(git.approve_windows_sign_in(&format!("http://127.0.0.1:{}", server.port + 1)));
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|needed| needed.reason), Some(SignInReason::WindowsAccountNotApproved));
+    assert!(requests(&server).iter().all(|line| line.ends_with("auth=none")));
+
+    // the server's own origin: the account is offered now
+    assert!(git.approve_windows_sign_in(&origin));
+    let _ = no_launch(|| git.fetch(&location, &Cancel::new(), None));
+    assert!(requests(&server).iter().any(|line| line.ends_with("auth=Negotiate")), "{:?}", requests(&server));
 }

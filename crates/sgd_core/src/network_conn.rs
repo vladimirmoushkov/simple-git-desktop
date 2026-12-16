@@ -414,7 +414,7 @@ impl<'a> Link<'a> {
             }
         }
         if allowed.contains(CredentialType::DEFAULT) {
-            if self.network().is_approved(&self.host) {
+            if self.network().is_approved(url) {
                 return Cred::default();
             }
             return Err(refusal(SignInReason::WindowsAccountNotApproved));

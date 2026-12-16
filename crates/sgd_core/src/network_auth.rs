@@ -306,6 +306,37 @@ impl std::fmt::Debug for NetworkSettings {
     }
 }
 
+/// `https://host` or `https://host:8443` in one form (lower case, the default port left out), or None when `text` is
+/// anything else: no scheme but http and https, no user information, no path, no empty or odd host, no wrong port.
+pub fn normalize_origin(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (scheme, rest) = text.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    if rest.is_empty() || rest.contains(|c: char| c.is_whitespace() || c.is_control() || "/@?#\\%".contains(c)) {
+        return None;
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) if !host.ends_with(':') && !port.contains(']') => {
+            (host, port.parse::<u16>().ok().filter(|port| *port != 0)?)
+        }
+        _ => (rest, default_port),
+    };
+    let host = host.to_ascii_lowercase();
+    let bare = host.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(&host);
+    if bare.is_empty() || bare.starts_with('.') || bare.ends_with("..") || bare.contains("..") {
+        return None;
+    }
+    if !bare.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':')) {
+        return None;
+    }
+    Some(if port == default_port { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") })
+}
+
 /// The scheme-and-host part of an address, in Git Credential Manager's form, and the user name the address carries.
 pub(crate) fn service_of(url: &str) -> Option<(String, Option<String>)> {
     let parsed = crate::transport::Url::parse(url)?;
@@ -321,8 +352,11 @@ pub(crate) fn service_of(url: &str) -> Option<(String, Option<String>)> {
 }
 
 impl NetworkSettings {
-    pub(crate) fn is_approved(&self, host: &str) -> bool {
-        self.approved_hosts.lock().unwrap().contains(&host.to_ascii_lowercase())
+    /// Whether the Windows account was approved for the server `url` names (scheme, host and port).
+    pub(crate) fn is_approved(&self, url: &str) -> bool {
+        service_of(url)
+            .and_then(|(service, _)| normalize_origin(&service))
+            .is_some_and(|origin| self.approved_hosts.lock().unwrap().contains(&origin))
     }
 
     pub(crate) fn passphrase(&self, key: &Path) -> Option<String> {
@@ -412,7 +446,7 @@ impl NetworkSettings {
             for (saved, credential) in all {
                 if saved
                     .split_once("://")
-                    .and_then(|(_, tail)| tail.split_once('@'))
+                    .and_then(|(_, tail)| tail.rsplit_once('@'))
                     .is_some_and(|(_, host)| host == rest)
                 {
                     add(credential);
@@ -501,7 +535,15 @@ impl Git {
         let Some((service, _)) = service_of(url) else { return };
         let mut session = self.network().session.lock().unwrap();
         session.retain(|(known, credential)| !(*known == service && credential.username == username));
-        session.push((service, StoredCredential { username: username.to_string(), secret: secret.to_string() }));
+        let given = StoredCredential { username: username.to_string(), secret: secret.to_string() };
+        // A password the person types again is theirs to send once more, even if it was refused before; the other
+        // refused sign-ins stay refused.
+        self.network()
+            .rejected
+            .lock()
+            .unwrap()
+            .retain(|(known, credential)| !(*known == service && *credential == given));
+        session.push((service, given));
     }
 
     /// Forgets every sign-in given with `set_session_credential`.
@@ -510,20 +552,50 @@ impl Git {
     }
 
     /// Lets the built-in engine answer a server's NTLM or Negotiate request with the signed-in Windows account, for
-    /// this host only. Without it the request fails with a `NeedsSignIn` of reason `WindowsAccountNotApproved`.
-    pub fn approve_windows_sign_in(&self, host: &str) {
-        self.network().approved_hosts.lock().unwrap().insert(host.trim().to_ascii_lowercase());
+    /// this origin only: `https://host` or `https://host:8443` (scheme, host and port; the default port is not
+    /// written). Without it the request fails with a `NeedsSignIn` of reason `WindowsAccountNotApproved`. Returns false
+    /// and approves nothing when `origin` is not of that form.
+    pub fn approve_windows_sign_in(&self, origin: &str) -> bool {
+        let Some(origin) = normalize_origin(origin) else { return false };
+        self.network().approved_hosts.lock().unwrap().insert(origin);
+        true
     }
 
-    /// The hosts approved for the Windows account, sorted.
-    pub fn approved_windows_sign_in_hosts(&self) -> Vec<String> {
+    /// Takes the approval of `origin` back at once (the person removed it in Settings).
+    pub fn forget_windows_sign_in(&self, origin: &str) {
+        if let Some(origin) = normalize_origin(origin) {
+            self.network().approved_hosts.lock().unwrap().remove(&origin);
+        }
+    }
+
+    /// The origins approved for the Windows account, sorted.
+    pub fn approved_windows_sign_ins(&self) -> Vec<String> {
         self.network().approved_hosts.lock().unwrap().iter().cloned().collect()
     }
 
-    /// Replaces the whole list of hosts approved for the Windows account (the person's saved choices).
-    pub fn set_approved_windows_sign_in_hosts(&self, hosts: impl IntoIterator<Item = String>) {
+    /// Replaces the whole list of approved origins (the person's saved choices). An entry that is not an origin (a bare
+    /// host name from a hand-edited file, a path, anything else) is ignored.
+    pub fn set_approved_windows_sign_ins(&self, origins: impl IntoIterator<Item = String>) {
         *self.network().approved_hosts.lock().unwrap() =
-            hosts.into_iter().map(|host| host.trim().to_ascii_lowercase()).collect();
+            origins.into_iter().filter_map(|origin| normalize_origin(&origin)).collect();
+    }
+
+    /// Takes back the trust in the certificate of `host`:`port` (given with `trust_certificate` or restored from the
+    /// settings), at once.
+    pub fn forget_trusted_certificate(&self, host: &str, port: u16) {
+        let host = host.trim().to_ascii_lowercase();
+        self.network().trusted_certificates.lock().unwrap().retain(|(h, p, _)| !(*h == host && *p == port));
+        self.network().trusted_fingerprints.lock().unwrap().retain(|(h, p, _)| !(*h == host && *p == port));
+    }
+
+    /// Replaces every restored trust (`trust_certificate_fingerprint`) with exactly these (host, port, fingerprint):
+    /// what the person kept in Settings. A row that is not well formed is ignored. Certificates trusted in this run
+    /// (`trust_certificate`) stay.
+    pub fn set_trusted_certificate_fingerprints(&self, rows: impl IntoIterator<Item = (String, u16, String)>) {
+        self.network().trusted_fingerprints.lock().unwrap().clear();
+        for (host, port, fingerprint) in rows {
+            self.trust_certificate_fingerprint(&host, port, &fingerprint);
+        }
     }
 
     /// The passphrase of a private key file, for this `Git` only (`None` forgets it).
@@ -620,7 +692,8 @@ impl Git {
     pub fn trust_certificate_fingerprint(&self, host: &str, port: u16, fingerprint: &str) -> bool {
         let host = host.trim().to_ascii_lowercase();
         let digest = fingerprint.strip_prefix("SHA256:").unwrap_or("");
-        let well_formed = digest.len() == 43 && digest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+        let well_formed =
+            digest.len() == 43 && digest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
         if host.is_empty() || port == 0 || !well_formed {
             return false;
         }
@@ -679,6 +752,10 @@ mod tests {
     }
 
     impl CredentialStore for Memory {
+        fn writable(&self) -> bool {
+            true
+        }
+
         fn find(&self, service: &str) -> std::result::Result<Option<StoredCredential>, String> {
             Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
         }
@@ -754,6 +831,124 @@ mod tests {
         git.network().mark_rejected("https://example.com/r.git", &old);
         git.forget_rejection("https://example.com/r.git", "ann");
         assert!(git.rejected_sign_ins().is_empty());
+    }
+
+    #[test]
+    fn origins_are_written_in_one_form_and_a_bare_host_is_none() {
+        for (text, expected) in [
+            ("https://Git.Example.com", Some("https://git.example.com")),
+            ("https://git.example.com:443", Some("https://git.example.com")),
+            ("http://git.example.com:80", Some("http://git.example.com")),
+            ("https://git.example.com:8443", Some("https://git.example.com:8443")),
+            ("http://[::1]:8080", Some("http://[::1]:8080")),
+            ("git.example.com", None),
+            ("https://", None),
+            ("https://host/path", None),
+            ("https://user@host", None),
+            ("ssh://host", None),
+            ("https://host:0", None),
+            ("https://host:99999", None),
+            ("https://ho st", None),
+            ("https://host..example", None),
+            ("", None),
+        ] {
+            assert_eq!(normalize_origin(text).as_deref(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_windows_account_is_approved_for_one_scheme_host_and_port() {
+        let git = engine(Arc::new(Memory::default()));
+        assert!(git.approve_windows_sign_in("https://tfs.example.com"));
+        assert!(!git.approve_windows_sign_in("tfs.example.com"), "a bare host name approves nothing");
+        let network = git.network();
+        assert!(network.is_approved("https://tfs.example.com/team/repo.git"));
+        assert!(network.is_approved("https://TFS.example.com:443/other.git"));
+        assert!(!network.is_approved("http://tfs.example.com/team/repo.git"), "another scheme");
+        assert!(!network.is_approved("https://tfs.example.com:8443/team/repo.git"), "another port");
+        assert!(!network.is_approved("https://other.example.com/team/repo.git"), "another host");
+        // what is restored from the settings: only origins count
+        git.set_approved_windows_sign_ins(["tfs.example.com".to_string(), "https://git.example.com:8443".to_string()]);
+        assert_eq!(git.approved_windows_sign_ins(), vec!["https://git.example.com:8443".to_string()]);
+        git.forget_windows_sign_in("https://git.example.com:8443");
+        assert!(git.approved_windows_sign_ins().is_empty());
+    }
+
+    #[test]
+    fn a_trusted_certificate_comes_back_by_exact_host_port_and_full_fingerprint() {
+        let git = engine(Arc::new(Memory::default()));
+        let der = b"a certificate".to_vec();
+        let fingerprint = crate::network_ssh::fingerprint(&der);
+        assert!(git.trust_certificate_fingerprint("Git.Example.com", 8443, &fingerprint));
+        let network = git.network();
+        assert!(network.is_certificate_trusted("git.example.com", 8443, &der));
+        assert!(!network.is_certificate_trusted("git.example.com", 443, &der), "another port");
+        assert!(!network.is_certificate_trusted("other.example.com", 8443, &der), "another host");
+        assert!(!network.is_certificate_trusted("git.example.com", 8443, b"another certificate"), "another one");
+        // rows that are not well formed trust nothing
+        for bad in ["", "SHA256:", "SHA256:abc", "sha256:abc", &fingerprint[..fingerprint.len() - 1], "MD5:aa:bb"] {
+            assert!(!git.trust_certificate_fingerprint("bad.example.com", 443, bad), "{bad}");
+        }
+        assert!(!git.trust_certificate_fingerprint("", 443, &fingerprint));
+        assert!(!git.trust_certificate_fingerprint("git.example.com", 0, &fingerprint));
+        assert!(!network.is_certificate_trusted("bad.example.com", 443, &der));
+        // the settings replace what was restored, and Settings can take it back at once
+        git.set_trusted_certificate_fingerprints([
+            ("git.example.com".to_string(), 8443, "garbage".to_string()),
+            ("two.example.com".to_string(), 443, fingerprint.clone()),
+        ]);
+        assert!(!network.is_certificate_trusted("git.example.com", 8443, &der));
+        assert!(network.is_certificate_trusted("two.example.com", 443, &der));
+        git.forget_trusted_certificate("two.example.com", 443);
+        assert!(!network.is_certificate_trusted("two.example.com", 443, &der));
+        git.trust_certificate("run.example.com", 443, &der);
+        git.forget_trusted_certificate("RUN.example.com", 443);
+        assert!(!network.is_certificate_trusted("run.example.com", 443, &der));
+    }
+
+    #[test]
+    fn a_password_typed_again_is_sent_once_and_the_other_refused_ones_stay_refused() {
+        let git = engine(Arc::new(Memory::default()));
+        let url = "https://example.com/r.git";
+        let ann = StoredCredential { username: "ann".into(), secret: "pw".into() };
+        let bob = StoredCredential { username: "bob".into(), secret: "pw2".into() };
+        git.network().mark_rejected(url, &ann);
+        git.network().mark_rejected(url, &bob);
+        git.set_session_credential(url, "ann", "pw");
+        assert_eq!(git.network().candidates(url, None).unwrap(), vec![ann.clone()], "the retyped one only");
+        assert_eq!(git.rejected_sign_ins(), vec![("https://example.com".to_string(), "bob".to_string())]);
+    }
+
+    #[test]
+    fn a_session_sign_in_is_saved_after_the_fact_and_where_there_is_no_store_it_is_kept_for_the_session() {
+        let store = Arc::new(Memory::default());
+        let git = engine(store.clone());
+        git.set_session_credential("https://example.com/r.git", "ann", "pw");
+        assert!(store.entries.lock().unwrap().is_empty(), "nothing is saved before the caller says so");
+        assert_eq!(git.save_session_sign_in("https://example.com/r.git", "ann").unwrap(), SaveOutcome::Saved);
+        assert_eq!(store.entries.lock().unwrap()[0].1.secret, "pw");
+        assert!(git.save_session_sign_in("https://example.com/r.git", "bob").is_err(), "no such sign-in");
+        // an account saved under the plain name is replaced where it is, not saved twice
+        store.entries.lock().unwrap().clear();
+        store
+            .entries
+            .lock()
+            .unwrap()
+            .push(("https://example.com".into(), StoredCredential { username: "ann".into(), secret: "old".into() }));
+        git.save_sign_in("https://example.com/r.git", "ann", "new").unwrap();
+        let entries = store.entries.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!((entries[0].0.as_str(), entries[0].1.secret.as_str()), ("https://example.com", "new"));
+    }
+
+    #[test]
+    fn saved_names_that_contain_an_at_sign_are_found() {
+        let store = Arc::new(Memory::default());
+        let git = engine(store.clone());
+        git.save_sign_in("https://example.com/r.git", "ann@example.org", "pw").unwrap();
+        let found = git.network().candidates("https://example.com/r.git", None).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].username, "ann@example.org");
     }
 
     #[test]

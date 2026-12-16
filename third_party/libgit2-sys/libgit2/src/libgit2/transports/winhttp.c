@@ -554,6 +554,16 @@ static int winhttp_stream_connect(winhttp_stream *s)
 	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
 	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
 	 */
+	/*
+	 * Simple Git Desktop: while no credential for the server (and none for a proxy) is set, WinHTTP's own
+	 * authentication is off too. With it on, WinHTTP answers a Negotiate or NTLM challenge by itself and sends the first
+	 * message of the Windows account before the person approved it. The challenge is read from the response headers
+	 * instead (parse_unauthorized_response), and the credential that is set afterwards (a password, or the Windows
+	 * account once approved) turns it back on for the replay.
+	 */
+	if (!t->server.cred && !t->proxy.cred)
+		disable_redirects |= WINHTTP_DISABLE_AUTHENTICATION;
+
 	if (!WinHttpSetOption(s->request,
 		WINHTTP_OPTION_DISABLE_FEATURE,
 		&disable_redirects,
@@ -652,41 +662,113 @@ on_error:
 	return error;
 }
 
+/* Whether `token` (of `length` characters) is the authentication scheme `name`, in any case. */
+static int auth_scheme_is(const wchar_t *token, size_t length, const wchar_t *name)
+{
+	size_t name_length = wcslen(name);
+
+	return length == name_length && _wcsnicmp(token, name, length) == 0;
+}
+
+/*
+ * Simple Git Desktop: reads the schemes of the server's (or the proxy's) challenge from the response headers
+ * (WWW-Authenticate, Proxy-Authenticate). WinHttpQueryAuthSchemes does not answer while WinHTTP's own authentication is
+ * off (see winhttp_stream_connect), and the schemes are all that is needed here.
+ */
 static int parse_unauthorized_response(
 	int *allowed_types,
 	int *allowed_mechanisms,
-	HINTERNET request)
+	HINTERNET request,
+	int proxy)
 {
-	DWORD supported, first, target;
+	DWORD query = proxy ? WINHTTP_QUERY_PROXY_AUTHENTICATE : WINHTTP_QUERY_WWW_AUTHENTICATE;
+	DWORD index = 0;
+	int supported = 0;
+	int header;
 
 	*allowed_types = 0;
 	*allowed_mechanisms = 0;
 
-	/* WinHttpQueryHeaders() must be called before WinHttpQueryAuthSchemes().
-	 * We can assume this was already done, since we know we are unauthorized.
-	 */
-	if (!WinHttpQueryAuthSchemes(request, &supported, &first, &target)) {
-		git_error_set(GIT_ERROR_OS, "failed to parse supported auth schemes");
-		return GIT_EAUTH;
+	for (header = 0; header < 16; header++) {
+		wchar_t value[1024];
+		DWORD size = sizeof(value) - sizeof(wchar_t);
+		const wchar_t *p, *token = NULL;
+		int quoted = 0, at_start = 1;
+
+		if (!WinHttpQueryHeaders(request, query, WINHTTP_HEADER_NAME_BY_INDEX, value, &size, &index))
+			break;
+
+		value[size / sizeof(wchar_t)] = L'\0';
+
+		/* words that are not inside quotes and start a challenge: after the start or a comma */
+		for (p = value;; p++) {
+			wchar_t c = *p;
+
+			if (quoted) {
+				if (c == L'"')
+					quoted = 0;
+				else if (c == L'\\' && p[1])
+					p++;
+				if (!c)
+					break;
+				continue;
+			}
+
+			if (c == L'"') {
+				quoted = 1;
+				token = NULL;
+				continue;
+			}
+
+			if (c == L' ' || c == L'\t' || c == L',' || c == L'\0') {
+				if (token && at_start) {
+					size_t length = (size_t)(p - token);
+
+					if (auth_scheme_is(token, length, L"NTLM"))
+						supported |= GIT_WINHTTP_AUTH_NTLM;
+					else if (auth_scheme_is(token, length, L"Negotiate"))
+						supported |= GIT_WINHTTP_AUTH_NEGOTIATE;
+					else if (auth_scheme_is(token, length, L"Basic"))
+						supported |= GIT_WINHTTP_AUTH_BASIC;
+					else if (auth_scheme_is(token, length, L"Digest"))
+						supported |= GIT_WINHTTP_AUTH_DIGEST;
+				}
+
+				if (token)
+					at_start = 0;
+
+				if (c == L',')
+					at_start = 1;
+
+				token = NULL;
+
+				if (!c)
+					break;
+				continue;
+			}
+
+			if (!token)
+				token = p;
+		}
 	}
 
-	if (WINHTTP_AUTH_SCHEME_NTLM & supported) {
+	if (supported & GIT_WINHTTP_AUTH_NTLM) {
 		*allowed_types |= GIT_CREDENTIAL_USERPASS_PLAINTEXT;
 		*allowed_types |= GIT_CREDENTIAL_DEFAULT;
 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_NTLM;
 	}
 
-	if (WINHTTP_AUTH_SCHEME_NEGOTIATE & supported) {
+	if (supported & GIT_WINHTTP_AUTH_NEGOTIATE) {
 		*allowed_types |= GIT_CREDENTIAL_DEFAULT;
 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_NEGOTIATE;
 	}
 
-	if (WINHTTP_AUTH_SCHEME_BASIC & supported) {
+	if (supported & GIT_WINHTTP_AUTH_BASIC) {
 		*allowed_types |= GIT_CREDENTIAL_USERPASS_PLAINTEXT;
 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_BASIC;
 	}
 
-	if (WINHTTP_AUTH_SCHEME_DIGEST & supported) {
+	if (supported & GIT_WINHTTP_AUTH_DIGEST) {
 		*allowed_types |= GIT_CREDENTIAL_USERPASS_PLAINTEXT;
 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_DIGEST;
 	}
@@ -1148,6 +1230,7 @@ static void reset_server_auth(winhttp_server *server)
 
 static int acquire_credentials(
 	HINTERNET request,
+	int proxy,
 	winhttp_server *server,
 	const char *url_str,
 	git_credential_acquire_cb cred_cb,
@@ -1156,7 +1239,7 @@ static int acquire_credentials(
 	int allowed_types;
 	int error = 1;
 
-	if (parse_unauthorized_response(&allowed_types, &server->auth_mechanisms, request) < 0)
+	if (parse_unauthorized_response(&allowed_types, &server->auth_mechanisms, request, proxy) < 0)
 		return -1;
 
 	if (allowed_types) {
@@ -1424,6 +1507,7 @@ replay:
 
 			if (!error)
 				error = acquire_credentials(s->request,
+					0,
 					&t->server,
 					address.ptr,
 					t->owner->connect_opts.callbacks.credentials,
@@ -1440,6 +1524,7 @@ replay:
 			}
 		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
 			int error = acquire_credentials(s->request,
+				1,
 				&t->proxy,
 				t->owner->connect_opts.proxy_opts.url,
 				t->owner->connect_opts.proxy_opts.credentials,

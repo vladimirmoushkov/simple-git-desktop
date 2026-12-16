@@ -83,7 +83,7 @@ pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use network_auth::{
     CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
-    SystemCredentialStore,
+    SystemCredentialStore, normalize_origin,
 };
 pub use network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,

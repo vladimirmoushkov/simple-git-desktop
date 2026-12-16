@@ -1,5 +1,5 @@
 //! Signing in to remotes: the questions the network engine asks (an unknown SSH server, a passphrase, a user name and
-//! password or token, the Windows account, an untrusted certificate), the dialogs that ask them, and the one flow that
+//! password or token, the Windows account, an untrusted certificate, a server that moved the app elsewhere), the dialogs that ask them, and the one flow that
 //! runs every remote operation around them.
 //!
 //! | File | What it is |
@@ -22,8 +22,8 @@ pub mod request;
 mod tests;
 
 pub use dialogs::{
-    CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog, UnknownHostDialog,
-    WindowsAccountDialog,
+    CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog,
+    RedirectRefusedDialog, UnknownHostDialog, WindowsAccountDialog,
 };
 pub use engine::SignInEngine;
 #[cfg(any(test, feature = "test-support"))]
@@ -34,5 +34,5 @@ pub use flow::{CheckoutChanged, MAX_PROMPTS, SignInFlow};
 pub type SignInEngines = std::rc::Rc<dyn Fn(&sgd_core::Git) -> std::sync::Arc<dyn SignInEngine>>;
 pub use request::{
     CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
-    SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
+    RedirectPrompt, SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
 };

@@ -150,6 +150,8 @@ impl GitHubAccountsDialog {
             host: "github.com".into(),
             username: None,
             reason: CredentialsReason::NothingStored,
+            saved_refused: false,
+            username_locked: false,
         };
         let os = host.os();
         let dialog = cx.new(|_| CredentialsDialog::new(prompt, can_save, os));

@@ -11,8 +11,8 @@ use sgd_workspace::settings::{
     GitHubAccountsDialog, IdentitiesDialog, IdentityFormDialog, RepositorySettingsDialog, SettingsDialog,
 };
 use sgd_workspace::signin::{
-    CertificateDialog, CredentialsDialog, HostKeyChangedDialog, PassphraseDialog, UnknownHostDialog,
-    WindowsAccountDialog,
+    CertificateDialog, CredentialsDialog, HostKeyChangedDialog, PassphraseDialog, RedirectRefusedDialog,
+    UnknownHostDialog, WindowsAccountDialog,
 };
 use sgd_workspace::workflow::{
     AddSubmoduleDialog, CherryPickDialog, CommitEditorDialog, SquashDialog, StashDialog, UndoCommitDialog,
@@ -132,6 +132,7 @@ pub fn build_body(dialog: &AnyDialog, scroll: &gpui::ScrollHandle, cx: &mut Cont
         HostKeyChangedDialog => |dialog, window, cx| signin_views::host_key_changed(dialog, window, cx),
         WindowsAccountDialog => |dialog, _window, cx| signin_views::windows_account(dialog, cx),
         CertificateDialog => |dialog, window, cx| signin_views::certificate(dialog, window, cx),
+        RedirectRefusedDialog => |dialog, window, cx| signin_views::redirect_refused(dialog, window, cx),
     );
     if let Some(model) = dialog.downcast::<PassphraseDialog>() {
         let view = cx.new(|cx| PassphraseView::new(model, cx));

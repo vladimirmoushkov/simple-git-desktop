@@ -16,8 +16,8 @@ use gpui::{
 };
 use sgd_workspace::dialogs::{DialogActions, DialogModel as _};
 use sgd_workspace::signin::{
-    CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog, UnknownHostDialog,
-    WindowsAccountDialog,
+    CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog,
+    RedirectRefusedDialog, UnknownHostDialog, WindowsAccountDialog,
 };
 
 use super::standard_views::target_box;
@@ -82,7 +82,23 @@ pub fn unknown_host(dialog: &UnknownHostDialog, window: &Window, cx: &App) -> An
         .gap(px(10.))
         .child(paragraph("headline", dialog.headline(), &palette))
         .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), window, cx))
+        .children(dialog.alias_note().map(|note| muted("alias", note, &palette)))
         .child(paragraph("advice", dialog.advice(), &palette))
+        .into_any_element()
+}
+
+/// "Server moved": the address in use, where the server sent the app, what was and was not sent, and what to change.
+pub fn redirect_refused(dialog: &RedirectRefusedDialog, window: &Window, cx: &App) -> AnyElement {
+    let palette = *Palette::get(cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(paragraph("headline", dialog.headline(), &palette))
+        .child(fingerprint_row("from", Some(dialog.from_label().into()), dialog.from(), window, cx))
+        .child(fingerprint_row("to", Some(dialog.to_label().into()), dialog.to(), window, cx))
+        .child(paragraph("consequence", dialog.consequence(), &palette))
+        .child(muted("what", dialog.what_to_change(), &palette))
         .into_any_element()
 }
 
@@ -125,6 +141,9 @@ pub fn certificate(dialog: &CertificateDialog, window: &Window, cx: &App) -> Any
         .gap(px(10.))
         .child(paragraph("headline", dialog.headline(), &palette))
         .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), window, cx))
+        .children(dialog.replaces_note().map(|note| {
+            div().text_size(px(13.)).text_color(palette.danger).child(a11y::text("replaces", note)).into_any_element()
+        }))
         .child(paragraph("advice", dialog.advice(), &palette))
         .into_any_element()
 }
@@ -207,8 +226,15 @@ pub struct CredentialsView {
 impl CredentialsView {
     pub fn new(dialog: Entity<CredentialsDialog>, cx: &mut Context<Self>) -> Self {
         let user = cx.new(|cx| TextInput::new("User name", cx).label("User name").tab_stop(true));
-        let name = dialog.read(cx).username().to_string();
-        user.update(cx, |input, cx| input.sync_text(&name, cx));
+        let (name, locked) = {
+            let model = dialog.read(cx);
+            (model.username().to_string(), model.username_locked())
+        };
+        user.update(cx, |input, cx| {
+            input.sync_text(&name, cx);
+            // The address names the user: no other name can sign in, so the field only shows it.
+            input.set_disabled(locked, cx);
+        });
         let secret = secret_input("Password or token", "Password or token", cx);
         let subscriptions = vec![
             cx.subscribe(&user, |this, input, event: &TextInputEvent, cx| match event {
@@ -261,7 +287,7 @@ impl CredentialsView {
 impl Render for CredentialsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let (message, refusal, github_note, can_save, save, save_label) = {
+        let (message, refusal, github_note, can_save, save, save_label, warning) = {
             let dialog = self.dialog.read(cx);
             (
                 dialog.message(),
@@ -270,6 +296,7 @@ impl Render for CredentialsView {
                 dialog.can_save(),
                 dialog.save(),
                 dialog.save_label(),
+                dialog.unencrypted_warning(),
             )
         };
         let (user_focus, secret_focus) = (self.user.read(cx).focus_handle(cx), self.secret.read(cx).focus_handle(cx));
@@ -284,6 +311,13 @@ impl Render for CredentialsView {
                     .text_color(if refusal { palette.danger } else { palette.text })
                     .child(a11y::text("message", message)),
             )
+            .children(warning.map(|text| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(palette.danger)
+                    .child(a11y::text("unencrypted", text))
+                    .into_any_element()
+            }))
             .children(github_note.map(|note| {
                 div().flex().flex_col().items_start().gap(px(4.)).child(muted("github", note, &palette)).child(
                     Button::new("signin-token-page", "Open GitHub's token page")

@@ -46,6 +46,11 @@ pub struct UnknownHostPrompt {
     /// Key types known_hosts already holds for this host (a different type is a reason to look closer).
     pub known_key_types: Vec<String>,
     pub known_hosts_file: PathBuf,
+    /// The name the key is written under (`HostKeyAlias`), when it is not the host.
+    pub alias: Option<String>,
+    /// The SSH settings do not let this app add a server to known_hosts (`StrictHostKeyChecking yes`): there is nothing to
+    /// trust here, the person adds the key to the file themselves or changes the setting.
+    pub strict: bool,
     pub token: EngineToken,
 }
 
@@ -83,12 +88,27 @@ pub struct CredentialsPrompt {
     pub host: String,
     pub username: Option<String>,
     pub reason: CredentialsReason,
+    /// The refused sign-in is one saved in the system's store: the dialog offers to replace it.
+    pub saved_refused: bool,
+    /// The address names the user, so no other name can sign in: the user name is shown and cannot be changed.
+    pub username_locked: bool,
 }
 
 /// A server that asks for the Windows account (NTLM, Negotiate).
 #[derive(Debug, Clone)]
 pub struct WindowsAccountPrompt {
     pub host: String,
+    /// What the approval is for and kept by: `https://host[:port]` (scheme, host and port).
+    pub origin: String,
+}
+
+/// A server sent the app to another server; the app does not follow, and nothing was sent there.
+#[derive(Debug, Clone)]
+pub struct RedirectPrompt {
+    /// The server the remote's address names.
+    pub from: String,
+    /// The address it sent the app to.
+    pub to: String,
 }
 
 /// A TLS certificate the system does not trust.
@@ -97,6 +117,9 @@ pub struct CertificatePrompt {
     pub host: String,
     pub port: Option<u16>,
     pub fingerprint: String,
+    /// The fingerprint of the certificate the person trusted for this server earlier, when there is one (the flow fills
+    /// it in from the settings): trusting this one replaces it.
+    pub replaces: Option<String>,
     pub token: EngineToken,
 }
 
@@ -105,6 +128,8 @@ pub struct CertificatePrompt {
 pub enum SignInRequest {
     UnknownHostKey(UnknownHostPrompt),
     HostKeyChanged(HostKeyChangedPrompt),
+    /// Nothing to answer: the server moved the app elsewhere (shown as a notice with what to change).
+    RedirectRefused(RedirectPrompt),
     Passphrase(PassphrasePrompt),
     Credentials(CredentialsPrompt),
     WindowsAccount(WindowsAccountPrompt),
@@ -117,6 +142,7 @@ impl SignInRequest {
         match self {
             SignInRequest::UnknownHostKey(p) => Some(&p.host),
             SignInRequest::HostKeyChanged(p) => Some(&p.host),
+            SignInRequest::RedirectRefused(_) => None,
             SignInRequest::Credentials(p) => Some(&p.host),
             SignInRequest::WindowsAccount(p) => Some(&p.host),
             SignInRequest::Certificate(p) => Some(&p.host),

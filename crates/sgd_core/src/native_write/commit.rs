@@ -187,7 +187,7 @@ pub fn commit(
         txn.commit_if_changed().map_err(|e| super::fatal(&e))?
     };
     cancel.check()?;
-    let repo = Repository::open(&workdir).map_err(|e| super::fatal(&e))?;
+    let repo = Repository::open(super::index_txn::resolved_folder(&workdir)).map_err(|e| super::fatal(&e))?;
     if rewritten
         && let Some(run) =
             hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)?

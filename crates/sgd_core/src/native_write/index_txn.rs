@@ -176,13 +176,45 @@ fn sweep(git_dir: &Path) {
     }
 }
 
+/// The exclusive create of the lock and of the private copy. In the unit tests a path with a given folder name in it
+/// answers "already exists" for a file that is not there, as some systems do behind a link.
+fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(test)]
+    if phantom::applies(path) {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// `dir` with every link in it followed (a junction, a folder link), as a path libgit2 and Windows programs take: the
+/// verbatim `\\?\` prefix of `canonicalize` is dropped when the path is a plain drive path. `dir` itself when it cannot be
+/// resolved (the open then says why).
+pub(crate) fn resolved_folder(dir: &Path) -> std::path::PathBuf {
+    let Ok(resolved) = std::fs::canonicalize(dir) else { return dir.to_path_buf() };
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        if let Some(plain) = text.strip_prefix(r"\\?\") {
+            let drive = plain.as_bytes();
+            if drive.len() >= 3 && drive[0].is_ascii_alphabetic() && drive[1] == b':' && drive[2] == b'\\' {
+                return std::path::PathBuf::from(plain);
+            }
+        }
+    }
+    resolved
+}
+
 impl IndexTxn {
     /// Takes `index.lock` of the checkout at `dir` and opens its index from a private copy. `operation` names the
     /// write in the errors ("commit"). A lock somebody else holds is `LockHeld`; nothing is changed then.
     pub fn begin(dir: &Path, operation: &str) -> Result<IndexTxn> {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        // The checkout is opened by the folder it really is in: a junction or a folder link in its path would make
+        // every file made below (`index.lock`, the private copy) fail as "exists" on systems that answer so, and
+        // libgit2's own lock files the same.
+        let dir = resolved_folder(dir);
         let repo =
-            Repository::open(dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
+            Repository::open(&dir).map_err(|e| crate::process::git_error(format!("fatal: {}", e.message()), 128))?;
         let git_dir = repo.path().to_path_buf();
         let target = git_dir.join("index");
         let lock = git_dir.join("index.lock");
@@ -206,7 +238,7 @@ impl IndexTxn {
         read_index()?;
         sweep(&git_dir);
         run_before_lock_hook();
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+        match super::lock_file::create_exclusive_with(&lock, create_new) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(super::lock_error(operation, "index.lock"));
@@ -224,8 +256,7 @@ impl IndexTxn {
         // of what we edit, and nobody can change the file until we are done.
         let before = read_index()?;
         if let Some(bytes) = &before {
-            let mut file =
-                std::fs::OpenOptions::new().write(true).create_new(true).open(&work).map_err(|e| io_anyhow(&e))?;
+            let mut file = super::lock_file::create_exclusive_with(&work, create_new).map_err(|e| io_anyhow(&e))?;
             std::io::Write::write_all(&mut file, bytes).map_err(|e| io_anyhow(&e))?;
             if let Ok(modified) = std::fs::metadata(&target).and_then(|m| m.modified()) {
                 file.set_modified(modified).map_err(|e| io_anyhow(&e))?;
@@ -649,5 +680,100 @@ fn stat_entry(stat: &std::fs::Metadata) -> IndexEntry {
         flags: 0,
         flags_extended: 0,
         path: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod phantom {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    thread_local! {
+        static NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub fn applies(path: &Path) -> bool {
+        NAME.with(|name| {
+            name.borrow().as_ref().is_some_and(|name| path.components().any(|c| c.as_os_str() == name.as_str()))
+        })
+    }
+
+    pub fn set(name: Option<&str>) {
+        NAME.with(|slot| *slot.borrow_mut() = name.map(str::to_string));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn link_folder(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    fn unlink_folder(link: &Path) {
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(link);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(link);
+    }
+
+    /// A repository at `top/real` and a link `top/jn` to it. None where the machine cannot make the link.
+    fn linked(name: &str) -> Option<(PathBuf, PathBuf)> {
+        let top = std::env::temp_dir().join(format!("simplegit-core-tests-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let real = top.join("real");
+        Repository::init(&real).unwrap();
+        let link = top.join("jn");
+        link_folder(&link, &real).then_some((top, link))
+    }
+
+    /// The checkout is opened by the folder the link leads to: libgit2 and every file made in the repository's folder
+    /// see no link.
+    #[test]
+    fn begin_opens_the_checkout_by_the_folder_a_link_leads_to() {
+        let Some((top, link)) = linked("begin-link") else { return };
+        let txn = IndexTxn::begin(&link, "test").expect("begin through the link");
+        let repo_path = txn.repo.path().to_path_buf();
+        assert!(!repo_path.components().any(|c| c.as_os_str() == "jn"), "{}", repo_path.display());
+        assert!(!txn.lock_path().components().any(|c| c.as_os_str() == "jn"), "{}", txn.lock_path().display());
+        assert!(top.join("real").join(".git").join("index.lock").exists());
+        drop(txn);
+        assert!(!top.join("real").join(".git").join("index.lock").exists());
+        unlink_folder(&link);
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A system that says "exists" for a new file behind a link: the lock is taken all the same, and a lock that is
+    /// really held is still reported as held.
+    #[test]
+    fn a_phantom_exists_behind_a_link_is_not_a_held_lock() {
+        let Some((top, link)) = linked("phantom") else { return };
+        phantom::set(Some("jn"));
+        let txn = IndexTxn::begin(&link, "test");
+        phantom::set(None);
+        let txn = txn.expect("the phantom answer was believed");
+        assert!(top.join("real").join(".git").join("index.lock").exists());
+        drop(txn);
+        std::fs::write(top.join("real").join(".git").join("index.lock"), "x").unwrap();
+        let error = IndexTxn::begin(&link, "test").err().expect("held");
+        assert!(super::super::lock_held(&error).is_some(), "{error}");
+        assert!(top.join("real").join(".git").join("index.lock").exists(), "a held lock is never removed");
+        unlink_folder(&link);
+        let _ = std::fs::remove_dir_all(&top);
     }
 }

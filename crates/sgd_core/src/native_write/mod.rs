@@ -35,6 +35,7 @@ pub mod identity;
 pub mod index_txn;
 pub mod init;
 pub mod leading_link;
+pub mod lock_file;
 pub mod refs;
 pub mod staging;
 pub mod worktree_guard;

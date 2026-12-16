@@ -39,7 +39,7 @@
 
 use super::guards::IndexView;
 use super::hooks::{HookSet, Strength};
-use super::index_txn::IndexTxn;
+use super::index_txn::{IndexTxn, resolved_folder};
 use super::leading_link::leading_link;
 use crate::IgnoreAnswer;
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
@@ -838,8 +838,9 @@ fn add_files(
             }
         }
     };
-    let opened: Vec<Repository> =
-        (0..workers).map(|_| Repository::open(workdir).map_err(|e| super::fatal(&e))).collect::<Result<_>>()?;
+    let opened: Vec<Repository> = (0..workers)
+        .map(|_| Repository::open(resolved_folder(workdir)).map_err(|e| super::fatal(&e)))
+        .collect::<Result<_>>()?;
     std::thread::scope(|scope| {
         let work = &work;
         for repo in opened {
@@ -1157,7 +1158,7 @@ pub fn line_staging_blocker(git: &Git, location: &RepositoryLocation, path: &str
     let Some(workdir) = location.worktree_path.as_ref() else {
         return Err(unsupported_error(LINES.to_string(), "the repository has no working folder (it is bare)"));
     };
-    let repo = Repository::open(workdir).map_err(|e| super::fatal(&e))?;
+    let repo = Repository::open(resolved_folder(workdir)).map_err(|e| super::fatal(&e))?;
     let index = repo.index().map_err(|e| super::fatal(&e))?;
     blocker_in(git, &repo, &index, path)
 }

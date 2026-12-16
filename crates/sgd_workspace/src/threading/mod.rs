@@ -8,8 +8,10 @@
 
 mod cancellation;
 mod clock;
+mod guarded;
 mod signal;
 
 pub use cancellation::{cancelled, unless_cancelled};
 pub use clock::{Clock, ManualClock, SystemClock, TimerHandle};
+pub use guarded::{InternalError, guarded};
 pub use signal::Signal;

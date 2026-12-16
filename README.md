@@ -254,7 +254,7 @@ The difference is easiest to see when you switch between a terminal and a graphi
 **RC1+BUILD004** extends the Windows drag and double-click area to both rows of the dark header,
 including the checkout path. Buttons keep their own actions. [See all fixes](CHANGELOG.md).
 
-1. Install [Git 2.36 or later](https://git-scm.com/downloads). The Rust packages include the app and require no .NET runtime.
+1. Nothing else to install: the app reads and writes repositories itself, so it needs no Git installation, and the Rust packages require no .NET runtime.
 2. Choose a package below for **[1.0 RC1+BUILD004](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.4)**. Prefer a stable release? Get [0.34.3](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest) or the [Microsoft Store edition](https://apps.microsoft.com/detail/9P031ZHR6D4R).
 3. [Verify the checksum](docs/INSTALL.md#verify-a-download), close the old app and install or extract the package. Settings, repositories, identities and drafts carry over from 0.34.3.
 

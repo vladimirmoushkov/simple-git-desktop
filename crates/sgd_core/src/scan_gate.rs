@@ -73,6 +73,35 @@ pub(crate) struct ScanGate {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
 }
 
+/// Marks the slot as not running when the scan that holds it unwinds (a panic in the scan): without it the slot stayed
+/// "running" for good and every later refresh of the checkout waited for a scan that no longer existed.
+struct RunningGuard<'a> {
+    slot: &'a Slot,
+    armed: bool,
+}
+
+impl<'a> RunningGuard<'a> {
+    fn new(slot: &'a Slot) -> RunningGuard<'a> {
+        RunningGuard { slot, armed: true }
+    }
+
+    /// The scan came back: the caller clears the state itself, under the lock it takes anyway.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.slot.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.running = false;
+            drop(state);
+            self.slot.changed.notify_all();
+        }
+    }
+}
+
 impl std::fmt::Debug for ScanGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ScanGate")
@@ -108,7 +137,9 @@ impl ScanGate {
         state.newer = false;
         drop(state);
         // The scan this request started.
+        let mut guard = RunningGuard::new(&slot);
         let result = scan(&|| slot.state.lock().unwrap().newer);
+        guard.disarm();
         let stopped = matches!(&result, Err(decline) if decline.reason() == SUPERSEDED);
         let mut state = slot.state.lock().unwrap();
         state.running = false;
@@ -150,7 +181,9 @@ where
             state.running = true;
             state.newer = false;
             drop(state);
+            let mut guard = RunningGuard::new(slot);
             let result = scan(&|| slot.state.lock().unwrap().newer);
+            guard.disarm();
             let stopped = matches!(&result, Err(decline) if decline.reason() == SUPERSEDED);
             let mut state = slot.state.lock().unwrap();
             state.running = false;
@@ -226,6 +259,27 @@ mod tests {
         // The first scan was superseded and stopped; its caller and the three others got the second scan.
         assert_eq!(heads, ["scan2", "scan2", "scan2", "scan2"]);
         assert_eq!(scans.load(Ordering::SeqCst), 2, "one scan for the first, one shared by everyone who waited");
+    }
+
+    /// G2 recheck N9: a scan that panics must not leave the checkout marked as running.
+    #[test]
+    fn a_scan_that_panics_does_not_block_the_next_refresh() {
+        let gate = Arc::new(ScanGate::default());
+        let first = {
+            let gate = gate.clone();
+            std::thread::spawn(move || gate.run("checkout", |_| panic!("a scan that fails")))
+        };
+        assert!(first.join().is_err(), "the panic reaches the caller");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let second = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let _ = sender.send(gate.run("checkout", |_| Ok(status("after"))));
+            })
+        };
+        let answered = receiver.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(answered.expect("the next refresh was never served").unwrap().head.unwrap(), "after");
+        second.join().unwrap();
     }
 
     #[test]

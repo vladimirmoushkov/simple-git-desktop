@@ -72,7 +72,9 @@ fn scene(name: &'static str, steps: Vec<Step>) -> Scene {
 
 /// A scene that opens one sample dialog over the window.
 fn dialog(name: &'static str) -> Scene {
-    scene(name, vec![Step::Sample(name), Step::Shot("")])
+    // The accounts dialogs read their list on a worker first.
+    let wait = if name.starts_with("github-accounts") { 400 } else { 0 };
+    scene(name, vec![Step::Sample(name), Step::Wait(wait), Step::Shot("")])
 }
 
 /// A scene that runs one command and shoots what it shows.
@@ -147,6 +149,9 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "signin-host-key-changed",
                 "signin-windows-account",
                 "signin-certificate",
+                "github-accounts-two",
+                "github-accounts-empty",
+                "github-accounts-error",
             ] {
                 scenes.push(dialog(name));
             }

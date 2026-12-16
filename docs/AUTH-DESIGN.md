@@ -25,7 +25,7 @@ The built-in engine runs no SSH client program, no Plink and no Git Credential M
 
 Persist the mode and the key path per repository and remote. Keys, passphrases and tokens are never persisted by the app: a token goes only to the system's credential store, and only when the person ticks Save. Keep normal host-key verification: an unknown server asks first (Trust and continue, Cancel focused by default), a changed key has no way on, and a trusted certificate is remembered by host, port and fingerprint. The decisions that outlive a session (Windows account approvals, trusted certificates) are kept in the settings file and can be removed in Settings. Every question is a dialog over the operation that asked it (`docs/DESIGN.md`, Dialogs, "Sign-in dialogs"); Cancel ends the operation as cancelled and nothing is retried on its own.
 
-What this build cannot do yet, and says: save a sign-in where the engine cannot write the credential store (the Sign in button is off, with its reason), forget a saved sign-in (waits for the store's writer), and restore a trusted certificate to the engine after a restart (the engine takes it again from the settings once it has a way to name host and port).
+What is not done yet, and said so: save a sign-in where the engine cannot write the credential store (the Sign in button is off, with its reason), forget a saved sign-in (waits for the store's writer), and restore a trusted certificate to the engine after a restart (the engine takes it again from the settings once it has a way to name host and port).
 
 ## Initial comparison and verification
 

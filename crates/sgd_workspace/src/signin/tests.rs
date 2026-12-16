@@ -102,7 +102,10 @@ async fn an_unknown_host_asks_trusts_and_runs_again(cx: &mut TestAppContext) {
         assert!(dialog.dialog().initial_focus_cancel, "Cancel has the initial focus");
         assert_eq!(dialog.dialog().default_button(), crate::dialogs::DialogDefault::Cancel);
         assert_eq!(dialog.fingerprint(), "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG");
-        assert!(dialog.other_key_types().unwrap().contains("ssh-rsa"), "another key type is said");
+        let headline = dialog.headline();
+        assert!(headline.contains("an ssh-rsa key") && headline.contains("another type"), "{headline}");
+        assert!(!headline.contains("not been seen"), "{headline}");
+        assert_eq!(dialog.dialog().width, 560.0, "as wide as the changed-key dialog: the fingerprint stays on a line");
         assert_eq!(dialog.dialog().primary_text.as_ref(), "Trust and continue");
     });
     cx.update(|cx| dialog.accept(cx));

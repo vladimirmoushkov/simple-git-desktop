@@ -84,6 +84,12 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   (`malformed URL: the address has no host`; `file:///path` has none by design), `winhttp_connect` refuses a missing host
   or port, and the two helpers that read the host accept NULL. The app refuses such an address before it connects, with a
   sentence (`address_has_no_host`); `crates/sgd_core/tests/native_hostless.rs` covers both layers.
+- **A redirect to a location with no query** (`remove_service_suffix`). `Location: /r.git/info/refs` makes the new address
+  end in `/info/refs` with no query, and libgit2 compared `url->query` (NULL) with the service's query: an access violation
+  in clone, fetch, push and Test connection, over http and https. The query is checked first, and a NULL path (a location
+  that parsed to none) returns before `strlen`. `git_net_url_apply_redirect`'s own reads were checked: its `url->scheme`,
+  `host` and `port` reads are guarded, and a path-only location replaces `url->path` with a copy.
+  `crates/sgd_core/tests/native_redirect_crash.rs` runs the four operations over both schemes in a child process.
 - **The accepted certificate lasts as long as the request** (`send_request`, `winhttp_stream_free`). The certificate the
   check accepted first was kept in a buffer of one `send_request` call and the callback's pointer was cleared when it
   returned, so the later legs of an NTLM or Digest exchange, which WinHTTP sends from inside `WinHttpReceiveResponse`,

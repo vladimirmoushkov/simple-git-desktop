@@ -10,7 +10,7 @@ Modes
   negotiate   every request gets `401` with `WWW-Authenticate: Negotiate`; an NTLM negotiate message (type 1) gets
               the challenge (type 2) with it. The log shows `msg=<type>` for an NTLM message in the request.
   basic       every request gets `401` with `WWW-Authenticate: Basic`, then the connection is closed.
-  redirect    every request gets a `301` to --to (an absolute address; `{path}` is replaced by the request's path and
+  redirect    (with --cert/--key: over TLS) every request gets a `301` to --to (an absolute address; `{path}` is replaced by the request's path and
               query), or to the bytes of --to-hex (any text, sent as it is).
   silent      accepts connections and never answers.
   certswap    TLS; a connection is served with the first --cert/--key pair until a request was answered, and
@@ -212,6 +212,11 @@ def main():
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(cert, key)
             server.contexts.append(context)
+    if ARGS.mode == "redirect" and ARGS.cert:
+        # HTTPS: the handshake happens on the first read, in the handler's thread, so a failing client never blocks accept
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(ARGS.cert[0], ARGS.key[0])
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     print(f"READY {server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

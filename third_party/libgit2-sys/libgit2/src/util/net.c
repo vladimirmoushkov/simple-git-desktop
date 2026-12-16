@@ -905,8 +905,14 @@ static void remove_service_suffix(
 	size_t full_suffix_len = strlen(service_suffix);
 	size_t suffix_len = service_query ?
 		(size_t)(service_query - service_suffix) : full_suffix_len;
-	size_t path_len = strlen(url->path);
+	size_t path_len;
 	ssize_t truncate = -1;
+
+	/* Simple Git Desktop: a redirect has no query, or no path, as often as it has them */
+	if (!url->path)
+		return;
+
+	path_len = strlen(url->path);
 
 	/*
 	 * Check for a redirect without query parameters,
@@ -916,7 +922,7 @@ static void remove_service_suffix(
 		size_t suffix_offset = path_len - suffix_len;
 
 		if (git__strncmp(url->path + suffix_offset, service_suffix, suffix_len) == 0 &&
-		    (!service_query || git__strcmp(url->query, service_query + 1) == 0)) {
+		    (!service_query || (url->query && git__strcmp(url->query, service_query + 1) == 0))) {
 			truncate = suffix_offset;
 		}
 	}

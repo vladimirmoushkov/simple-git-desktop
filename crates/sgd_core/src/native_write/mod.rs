@@ -24,9 +24,12 @@
 //! The functions are synchronous and block: call them from a worker, inside the repository's write lock.
 
 pub mod branches;
+pub mod checkout_guards;
 pub mod commit;
 pub mod config;
+pub mod config_text;
 pub mod guards;
+pub mod head;
 pub mod hooks;
 pub mod identity;
 pub mod index_txn;
@@ -37,13 +40,36 @@ pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, s
 pub use commit::{CommitOutcome, CommitRequest, commit};
 pub use config::{ConfigScope, get_config, set_config};
 pub use hooks::{HookFailed, HookRun, hook_failed};
-pub use init::init;
+pub use init::{init, init_with_step};
 
 use crate::Git;
 use crate::model::RepositoryLocation;
 use crate::process::{git_error, unsupported_error};
 use anyhow::Result;
 use git2::Repository;
+
+/// libgit2 does not flush what it writes to disk unless asked; Git does (objects, refs and the index). Asked once, for
+/// the process: `GIT_OPT_ENABLE_FSYNC_GITDIR` (option 19 of `git_libgit2_opt_t`; `git2` offers no wrapper). It makes
+/// every libgit2 write in this process wait for the disk, so a power loss cannot leave a ref that names an object
+/// that never reached it. The cost per commit is measured by `fsync_costs_what_the_evidence_says` in the tests.
+#[doc(hidden)]
+pub fn enable_flush_to_disk(enabled: bool) {
+    unsafe extern "C" {
+        fn git_libgit2_opts(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    const GIT_OPT_ENABLE_FSYNC_GITDIR: std::ffi::c_int = 19;
+    // make sure libgit2 is initialised before its settings are touched
+    let _ = git2::Config::new();
+    // SAFETY: a plain call of a variadic C function with the one `int` argument this option takes.
+    unsafe {
+        git_libgit2_opts(GIT_OPT_ENABLE_FSYNC_GITDIR, std::ffi::c_int::from(enabled));
+    }
+}
+
+fn flush_to_disk_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| enable_flush_to_disk(true));
+}
 
 /// A fresh libgit2 handle for one write: the search paths come from the engine's configuration context (never from
 /// anything of our own), the checkout is opened at its working folder so that HEAD and the index are the
@@ -52,6 +78,7 @@ pub(crate) fn open_for_write(git: &Git, location: &RepositoryLocation, operation
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error(operation.to_string(), reason.reason().to_string()));
     }
+    flush_to_disk_once();
     let Some(workdir) = location.worktree_path.as_ref() else {
         return Err(unsupported_error(operation.to_string(), "the repository has no working folder (it is bare)"));
     };
@@ -101,6 +128,33 @@ impl std::error::Error for LockHeld {}
 
 pub fn lock_held(error: &anyhow::Error) -> Option<&LockHeld> {
     error.chain().find_map(|cause| cause.downcast_ref::<LockHeld>())
+}
+
+/// A write that stopped after it had changed files: what is done, what is not, and what to do. The caller must refresh
+/// everything it shows, and offer to try again (a second attempt finishes what the first started). [`partial_write`]
+/// finds it in an `anyhow::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialWrite {
+    /// What was asked ("switch branches").
+    pub operation: String,
+    /// What happened and what state the repository is in, in words for the user.
+    pub detail: String,
+}
+
+impl std::fmt::Display for PartialWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The {} stopped halfway. {}", self.operation, self.detail)
+    }
+}
+
+impl std::error::Error for PartialWrite {}
+
+pub fn partial_write(error: &anyhow::Error) -> Option<&PartialWrite> {
+    error.chain().find_map(|cause| cause.downcast_ref::<PartialWrite>())
+}
+
+pub(crate) fn partial_error(operation: &str, detail: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(PartialWrite { operation: operation.to_string(), detail: detail.into() })
 }
 
 pub(crate) fn lock_error(operation: &str, lock: impl Into<String>) -> anyhow::Error {

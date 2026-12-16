@@ -1,7 +1,8 @@
 //! The owned index lock ("index transaction"): the only way these writes change the index.
 //!
 //! What it does, and why (every point has a test in `tests/native_local_writes/` or in the wave-1 prototype tests):
-//! - It takes `index.lock` with an exclusive create, the protocol Git uses, *before* it reads the index, and holds it
+//! - It takes `index.lock` with an exclusive create, the protocol Git uses, and only then reads the index (the one look
+//!   before the lock only declines an index this engine cannot read, without creating a file), and holds the lock
 //!   until the final rename. A competing Git or libgit2 writer fails cleanly meanwhile, and no update is lost. A lock
 //!   somebody else holds is never removed, and a stale one is never deleted: the error names `index.lock`.
 //! - The edits happen in a private copy of the index next to it (`index.sgd-<pid>-<n>`), not in the lock file itself:
@@ -125,6 +126,31 @@ pub struct IndexTxn {
     before: Option<Vec<u8>>,
 }
 
+thread_local! {
+    static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test support: runs `hook` on this thread at the moment between the first look at the index and the creation of
+/// `index.lock` of every [`IndexTxn::begin`] (a competing writer's chance to finish in between). `None` removes it.
+#[doc(hidden)]
+pub fn set_before_lock_hook(hook: Option<Box<dyn FnMut()>>) {
+    BEFORE_LOCK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+fn run_before_lock_hook() {
+    // taken out while it runs, so a hook that starts another transaction cannot recurse into itself
+    let taken = BEFORE_LOCK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = taken {
+        hook();
+        BEFORE_LOCK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
+
 fn is_sweepable(name: &str) -> bool {
     name.starts_with("index.sgd-")
 }
@@ -159,16 +185,20 @@ impl IndexTxn {
                 format!("the index cannot be read by this engine ({}); nothing was changed", e.message()),
             )
         };
-        // Declined before any file is created.
-        let before = match std::fs::read(&target) {
-            Ok(bytes) => {
-                Index::open(&target).map_err(|e| unreadable(&e))?;
-                Some(bytes)
+        let read_index = || -> Result<Option<Vec<u8>>> {
+            match std::fs::read(&target) {
+                Ok(bytes) => {
+                    Index::open(&target).map_err(|e| unreadable(&e))?;
+                    Ok(Some(bytes))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(crate::process::git_error(format!("fatal: {e}"), 128)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(crate::process::git_error(format!("fatal: {e}"), 128)),
         };
+        // A first look, before any file is created: an index this engine cannot read is declined without a trace.
+        read_index()?;
         sweep(&git_dir);
+        run_before_lock_hook();
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
             Ok(file) => drop(file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -183,6 +213,9 @@ impl IndexTxn {
         ));
         // From here on the guard removes what we created on any failure.
         let guard = Guard { lock, work: work.clone(), done: false };
+        // The index is read now that the lock is ours: a `git add` or `git pull` that finished before this point is part
+        // of what we edit, and nobody can change the file until we are done.
+        let before = read_index()?;
         if let Some(bytes) = &before {
             let mut file =
                 std::fs::OpenOptions::new().write(true).create_new(true).open(&work).map_err(|e| io_anyhow(&e))?;
@@ -231,6 +264,18 @@ impl IndexTxn {
             self.fold = Some(Fold::build(&self.index));
         }
         self.fold.as_mut().unwrap()
+    }
+
+    /// Stage `paths` of the working tree the way `git add` does, after refusing (by name, with nothing staged) any
+    /// path that has a `filter` or a `working-tree-encoding`: a clean filter such as Git LFS's must run, and it does
+    /// not here. This is the entry point for a caller that stages files from the working folder; [`IndexTxn::stage`]
+    /// itself does not look at attributes.
+    pub fn stage_paths(&mut self, git: &crate::Git, operation: &str, paths: &[&str]) -> anyhow::Result<()> {
+        super::guards::refuse_filtered_staging(git, &self.repo, &self.index, operation, paths)?;
+        for path in paths {
+            self.stage(path).map_err(|error| super::fatal(&error))?;
+        }
+        Ok(())
     }
 
     /// Stage a path of the working tree the way `git add` does.

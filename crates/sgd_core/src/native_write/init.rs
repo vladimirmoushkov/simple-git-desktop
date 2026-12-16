@@ -16,6 +16,45 @@ use std::path::Path;
 
 /// Creates (or reopens) the repository at `directory` with `initial_branch` as its first branch.
 pub fn init(git: &Git, directory: &Path, initial_branch: &str) -> Result<RepositoryLocation> {
+    init_with(git, directory, initial_branch, &mut |_| Ok(()))
+}
+
+/// `init` with a step run once the repository exists and before it is opened. For tests only: a step that fails
+/// proves that everything the call made is removed (the tests live in `tests/native_local_writes/init.rs`, a process
+/// of their own: the engine's configuration paths are process-wide, and a unit test that sets them would change what
+/// the other unit tests of this crate see).
+#[doc(hidden)]
+pub fn init_with_step(
+    git: &Git,
+    directory: &Path,
+    initial_branch: &str,
+    after_create: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<RepositoryLocation> {
+    init_with(git, directory, initial_branch, after_create)
+}
+
+/// The folders of `path` (the deepest first) that do not exist yet, so a failure removes exactly those and no more.
+fn missing_folders(path: &Path) -> Vec<std::path::PathBuf> {
+    let mut missing = Vec::new();
+    let mut at = Some(path);
+    while let Some(folder) = at {
+        if folder.exists() || folder.as_os_str().is_empty() {
+            break;
+        }
+        missing.push(folder.to_path_buf());
+        at = folder.parent();
+    }
+    missing
+}
+
+/// `init`, with `after_create` run once the repository exists and before it is opened: a step that can fail, so the
+/// cleanup of everything the call made is exercised by a test (any error after the creation takes the same road).
+fn init_with(
+    git: &Git,
+    directory: &Path,
+    initial_branch: &str,
+    after_create: &mut dyn FnMut(&Path) -> Result<()>,
+) -> Result<RepositoryLocation> {
     let path = full_path(directory);
     if let Err(reason) = git.config_context().activate() {
         return Err(unsupported_error("create a repository", reason.reason().to_string()));
@@ -27,29 +66,29 @@ pub fn init(git: &Git, directory: &Path, initial_branch: &str) -> Result<Reposit
         return Err(git_error(format!("fatal: cannot mkdir {}: File exists", path.display()), 128));
     }
     let existing = path.join(".git").exists();
-    let made_folder = !path.exists();
-    let created = (|| -> Result<()> {
+    let made_folders = missing_folders(&path);
+    let result = (|| -> Result<RepositoryLocation> {
         std::fs::create_dir_all(&path)
             .map_err(|e| git_error(format!("fatal: cannot mkdir {}: {e}", path.display()), 128))?;
-        if existing {
-            return Ok(());
-        }
-        let mut options = RepositoryInitOptions::new();
-        options.initial_head(initial_branch).no_reinit(false).mkdir(false).mkpath(false);
-        Repository::init_opts(&path, &options).map(drop).map_err(|e| super::fatal(&e))
-    })();
-    if let Err(error) = created {
         if !existing {
-            // Only what this call may have made, and only when it is exactly that.
-            let git_folder = path.join(".git");
-            if git_folder.is_dir() {
-                let _ = std::fs::remove_dir_all(&git_folder);
-            }
-            if made_folder {
-                let _ = std::fs::remove_dir(&path);
+            let mut options = RepositoryInitOptions::new();
+            options.initial_head(initial_branch).no_reinit(false).mkdir(false).mkpath(false);
+            Repository::init_opts(&path, &options).map(drop).map_err(|e| super::fatal(&e))?;
+        }
+        after_create(&path)?;
+        git.open(&path)
+    })();
+    if result.is_err() && !existing {
+        // Only what this call made, and only while it is still empty (`remove_dir` refuses anything else).
+        let git_folder = path.join(".git");
+        if git_folder.is_dir() {
+            let _ = std::fs::remove_dir_all(&git_folder);
+        }
+        for folder in &made_folders {
+            if std::fs::remove_dir(folder).is_err() {
+                break;
             }
         }
-        return Err(error);
     }
-    git.open(&path)
+    result
 }

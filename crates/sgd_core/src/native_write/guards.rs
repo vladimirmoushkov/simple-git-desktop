@@ -2,9 +2,14 @@
 //! situation. Each refusal is an [`Unsupported`](crate::Unsupported) error, except the ones Git itself raises (a branch
 //! in use elsewhere, a conflict), which carry Git's own words and exit code.
 
-use crate::process::{git_error, unsupported_error};
+use super::checkout_guards::Change;
+use crate::Git;
+use crate::native::SMALL_WORKING_FILE_LIMIT;
+use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, ReadOrder, Setting, Sources};
+use crate::process::{Decline, git_error, unsupported_error};
 use anyhow::Result;
-use git2::{AttrCheckFlags, AttrValue, Config, ObjectType, Repository, RepositoryState};
+use git2::{Config, ErrorCode, Index, ObjectType, Oid, Repository, RepositoryState};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 fn flag(config: &Config, key: &str) -> bool {
@@ -12,14 +17,30 @@ fn flag(config: &Config, key: &str) -> bool {
 }
 
 /// The first setting that makes a commit differ from Git's, with the reason, or None. Owner decision 6: signing,
-/// a commit encoding other than UTF-8, `commit.cleanup=scissors`, a comment character that is `auto` or longer than
-/// one ASCII character. A signing error must never produce an unsigned commit, so signing is refused, not skipped.
+/// a commit encoding other than UTF-8, `commit.cleanup=scissors`, and (with `commit.cleanup=strip`, the only mode in
+/// which the comment character matters for a message given on the command line) a comment character that is `auto`
+/// or longer than one ASCII character. A signing setting that is on, or that cannot be read as a boolean (Git stops
+/// the commit for it), is refused: it must never produce an unsigned commit.
 pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
-    if flag(config, "commit.gpgsign") {
-        return Some((
-            "commit.gpgSign".into(),
-            "commit.gpgSign is on, and signed commits are not available yet (the commit would be unsigned)".into(),
-        ));
+    match config.get_bool("commit.gpgsign") {
+        Ok(true) => {
+            return Some((
+                "commit.gpgSign".into(),
+                "commit.gpgSign is on, and signed commits are not available yet (the commit would be unsigned)".into(),
+            ));
+        }
+        Ok(false) => {}
+        Err(error) if error.code() == ErrorCode::NotFound => {}
+        Err(error) => {
+            return Some((
+                "commit.gpgSign".into(),
+                format!(
+                    "commit.gpgSign cannot be read as a yes or no value ({}); Git stops the commit for that, and so does \
+                     this engine (it would otherwise make an unsigned commit)",
+                    error.message()
+                ),
+            ));
+        }
     }
     if let Ok(encoding) = config.get_string("i18n.commitencoding")
         && !encoding.eq_ignore_ascii_case("utf-8")
@@ -30,22 +51,26 @@ pub fn unsupported_commit_setting(config: &Config) -> Option<(String, String)> {
             format!("i18n.commitEncoding is {encoding}, and only UTF-8 commits can be made here"),
         ));
     }
-    if let Ok(cleanup) = config.get_string("commit.cleanup")
-        && cleanup.eq_ignore_ascii_case("scissors")
-    {
+    let cleanup = config.get_string("commit.cleanup").ok();
+    if cleanup.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("scissors")) {
         return Some(("commit.cleanup".into(), "commit.cleanup is scissors, which is not available yet".into()));
     }
-    let setting = config
-        .get_string("core.commentstring")
-        .map(|v| ("core.commentString", v))
-        .or_else(|_| config.get_string("core.commentchar").map(|v| ("core.commentChar", v)));
-    if let Ok((key, value)) = setting
-        && comment_char_of(&value).is_none()
-    {
-        return Some((
-            key.into(),
-            format!("{key} is {value:?}; only a single ASCII character can be used for the commit message"),
-        ));
+    if cleanup.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("strip")) {
+        let setting = config
+            .get_string("core.commentstring")
+            .map(|v| ("core.commentString", v))
+            .or_else(|_| config.get_string("core.commentchar").map(|v| ("core.commentChar", v)));
+        if let Ok((key, value)) = setting
+            && comment_char_of(&value).is_none()
+        {
+            return Some((
+                key.into(),
+                format!(
+                    "{key} is {value:?}; with commit.cleanup=strip only a single ASCII character can be used for the \
+                     commit message"
+                ),
+            ));
+        }
     }
     None
 }
@@ -66,8 +91,36 @@ pub(crate) fn comment_char(config: &Config) -> Option<u8> {
     }
 }
 
+/// A setting that is present without a value (`[core]` then `commentChar` on a line of its own) is a Git error for a
+/// string variable, and libgit2 hands the value over as an empty string or, for its regular-expression calls
+/// (`remove_multivar`, `set_multivar`), dereferences the missing value and crashes the process. The engine never
+/// calls those, and refuses by name when one of the settings it reads is in that state.
+pub fn refuse_valueless(config: &Config, operation: &str, keys: &[&str]) -> Result<()> {
+    let Ok(mut entries) = config.entries(None) else { return Ok(()) };
+    while let Some(Ok(entry)) = entries.next() {
+        if entry.has_value() {
+            continue;
+        }
+        let Ok(name) = entry.name() else { continue };
+        if keys.iter().any(|key| key.eq_ignore_ascii_case(name)) {
+            return Err(unsupported_error(
+                operation.to_string(),
+                format!(
+                    "{name} is set without a value; Git stops for that, and this engine does not guess what was meant"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The settings a commit reads as strings.
+pub const COMMIT_STRING_SETTINGS: [&str; 6] =
+    ["commit.cleanup", "core.commentchar", "core.commentstring", "i18n.commitencoding", "user.name", "user.email"];
+
 pub fn refuse_commit_settings(repo: &Repository, operation: &str) -> Result<()> {
     let config = repo.config()?;
+    refuse_valueless(&config, operation, &COMMIT_STRING_SETTINGS)?;
     match unsupported_commit_setting(&config) {
         Some((_, reason)) => Err(unsupported_error(operation.to_string(), reason)),
         None => Ok(()),
@@ -101,6 +154,27 @@ pub fn refuse_state_for_commit(repo: &Repository) -> Result<()> {
         RepositoryState::ApplyMailbox | RepositoryState::ApplyMailboxOrRebase => "a mailbox apply is in progress",
     };
     Err(unsupported_error("commit", format!("{what}; finish or abort it first")))
+}
+
+/// Git refuses to switch branches (or to create one with `switch -c`) while a merge, rebase, cherry-pick, revert or
+/// mailbox apply is in progress. A bisect does not stop it.
+pub fn refuse_state_for_switch(repo: &Repository) -> Result<()> {
+    let (doing, quit) = match repo.state() {
+        RepositoryState::Clean | RepositoryState::Bisect => return Ok(()),
+        RepositoryState::Merge => ("merging", "git merge --quit"),
+        RepositoryState::Revert | RepositoryState::RevertSequence => ("reverting", "git revert --quit"),
+        RepositoryState::CherryPick | RepositoryState::CherryPickSequence => {
+            ("cherry-picking", "git cherry-pick --quit")
+        }
+        RepositoryState::Rebase | RepositoryState::RebaseInteractive | RepositoryState::RebaseMerge => {
+            ("rebasing", "git rebase --quit")
+        }
+        RepositoryState::ApplyMailbox | RepositoryState::ApplyMailboxOrRebase => ("applying a patch", "git am --quit"),
+    };
+    Err(git_error(
+        format!("fatal: cannot switch branch while {doing}\nConsider \"{quit}\" or \"git worktree add\"."),
+        128,
+    ))
 }
 
 /// Where a branch is in use. `place` is "main worktree" or the worktree's folder name under `worktrees/`.
@@ -191,21 +265,132 @@ pub enum BranchVerb {
     Rename,
 }
 
-/// Paths (of `paths`) that a `filter` attribute applies to: staging, checkout and switch refuse these (owner decision
-/// 5; LFS is the common case). The attributes are read the way Git reads them for the working tree and the index.
-pub fn filtered_paths<'a>(repo: &Repository, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut found = Vec::new();
-    for path in paths {
-        let value = repo.get_attr(Path::new(path), "filter", AttrCheckFlags::INDEX_THEN_FILE).ok().flatten();
-        if matches!(AttrValue::from_string(value), AttrValue::String(_)) {
-            found.push(path.to_string());
-        }
-    }
-    found
+/// The attribute names whose value Git turns into a conversion this engine does not apply: a `filter` driver (Git LFS
+/// is the common case) and a `working-tree-encoding`. libgit2 writes such a file as it is in the repository, where Git
+/// converts it.
+const CONVERSION_ATTRIBUTES: [&str; 2] = ["filter", "working-tree-encoding"];
+
+/// Turns what the attribute reader could not answer into the refusal of the operation (never into "no filter").
+fn undecided(operation: &str, decline: &Decline) -> anyhow::Error {
+    unsupported_error(
+        operation.to_string(),
+        format!(
+            "the attributes of a file could not be read the way Git reads them ({}); nothing was changed",
+            decline.reason()
+        ),
+    )
 }
 
-pub fn refuse_filtered(repo: &Repository, operation: &str, paths: &[String]) -> Result<()> {
-    let found = filtered_paths(repo, paths.iter().map(String::as_str));
+/// One attribute reader for one operation, with the selected Git's system file and the XDG file, in the direction of
+/// the operation (see [`ReadOrder`]).
+pub(crate) struct FilterCheck {
+    attributes: Attributes,
+}
+
+impl FilterCheck {
+    pub(crate) fn new(git: &Git, repo: &Repository, operation: &str, order: ReadOrder) -> Result<FilterCheck> {
+        let locations = git.standard_attribute_locations().map_err(|decline| undecided(operation, &decline))?;
+        FilterCheck::with_files(repo, operation, locations.system, locations.xdg, order)
+    }
+
+    /// The same with the files outside the repository named (the tests, and callers that have them).
+    pub(crate) fn with_files(
+        repo: &Repository,
+        operation: &str,
+        system: Option<PathBuf>,
+        xdg: Option<PathBuf>,
+        order: ReadOrder,
+    ) -> Result<FilterCheck> {
+        let config = repo.config().and_then(|mut config| config.snapshot()).map_err(|e| super::fatal(&e))?;
+        let workdir = repo.workdir().ok_or_else(|| {
+            unsupported_error(operation.to_string(), "the repository has no working folder".to_string())
+        })?;
+        let info = Some(repo.commondir().join("info").join("attributes"));
+        let sources = Sources::new(&config, system, xdg, info, workdir.to_path_buf(), IndexFallback::Use)
+            .map_err(|decline| undecided(operation, &decline))?
+            .with_order(order);
+        Ok(FilterCheck { attributes: Attributes::new(sources) })
+    }
+
+    /// Whether Git would convert `path` (a `filter` or a `working-tree-encoding` with a value).
+    fn names_conversion(&self, path: &str, index: &dyn IndexBlobs) -> Result<bool, Decline> {
+        let resolved = self.attributes.resolve(path, index)?;
+        Ok(CONVERSION_ATTRIBUTES.iter().any(|name| matches!(resolved.get(name), Setting::Value(_))))
+    }
+
+    fn named<'a>(
+        &self,
+        operation: &str,
+        paths: impl IntoIterator<Item = &'a str>,
+        index: &dyn IndexBlobs,
+    ) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for path in paths {
+            if self.names_conversion(path, index).map_err(|decline| undecided(operation, &decline))? {
+                found.push(path.to_string());
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// An index, as the attribute reader asks about it: stage 0 of a path, else the "ours" stage of a conflict, with the
+/// result of a move laid over it (`after`: a path that a switch writes has its new entry, one it removes has none).
+pub(crate) struct IndexView<'a> {
+    repo: &'a Repository,
+    index: &'a Index,
+    after: HashMap<String, Option<(Oid, u32)>>,
+}
+
+impl<'a> IndexView<'a> {
+    pub(crate) fn new(repo: &'a Repository, index: &'a Index) -> IndexView<'a> {
+        IndexView { repo, index, after: HashMap::new() }
+    }
+
+    /// The index a switch to the target of `changes` will have: the `.gitattributes` files of the move are the
+    /// target's, every other one is what the index holds now (a staged change of it is carried over).
+    pub(crate) fn after_switch(repo: &'a Repository, index: &'a Index, changes: &[Change]) -> IndexView<'a> {
+        let after = changes
+            .iter()
+            .filter(|change| change.path == ".gitattributes" || change.path.ends_with("/.gitattributes"))
+            .map(|change| (change.path.clone(), change.new))
+            .collect();
+        IndexView { repo, index, after }
+    }
+}
+
+impl IndexBlobs for IndexView<'_> {
+    fn attribute_blob(&self, path: &str) -> Result<IndexBlob, Decline> {
+        let found = match self.after.get(path) {
+            Some(None) => return Ok(IndexBlob::Removed),
+            Some(Some(entry)) => Some(*entry),
+            None => self
+                .index
+                .get_path(Path::new(path), 0)
+                .or_else(|| self.index.get_path(Path::new(path), 2))
+                .map(|entry| (entry.id, entry.mode)),
+        };
+        let Some((id, mode)) = found else { return Ok(IndexBlob::Absent) };
+        if mode & 0o170000 != 0o100000 {
+            return Ok(IndexBlob::Other);
+        }
+        let (size, kind) = self
+            .repo
+            .odb()
+            .and_then(|odb| odb.read_header(id))
+            .map_err(|error| Decline::new(format!("the index's {path} could not be read ({error})")))?;
+        if kind != ObjectType::Blob || size as u64 > SMALL_WORKING_FILE_LIMIT {
+            return Err(Decline::new(format!("the index's {path} is not a small file")));
+        }
+        let blob = self
+            .repo
+            .find_blob(id)
+            .map_err(|error| Decline::new(format!("the index's {path} could not be read ({error})")))?;
+        Ok(IndexBlob::Regular(blob.content().to_vec()))
+    }
+}
+
+fn refuse_named(operation: &str, found: &[String]) -> Result<()> {
     if found.is_empty() {
         return Ok(());
     }
@@ -213,7 +398,8 @@ pub fn refuse_filtered(repo: &Repository, operation: &str, paths: &[String]) -> 
     Err(unsupported_error(
         operation.to_string(),
         format!(
-            "{} {} a filter attribute (Git LFS or a clean/smudge filter), which is not run yet: {}{}; nothing was changed",
+            "{} {} a filter or working-tree-encoding attribute (Git LFS, a clean/smudge filter or a text encoding), \
+             which is not applied yet: {}{}; nothing was changed",
             found.len(),
             if found.len() == 1 { "path has" } else { "paths have" },
             shown.join(", "),
@@ -222,45 +408,112 @@ pub fn refuse_filtered(repo: &Repository, operation: &str, paths: &[String]) -> 
     ))
 }
 
-/// For a switch: the paths the move from `from` to `to` changes, plus the `.gitattributes` files among them whose old
-/// or new text names a `filter`, which can change the meaning of paths this scan did not look at.
-pub fn switch_paths(repo: &Repository, from: Option<&git2::Tree<'_>>, to: &git2::Tree<'_>) -> Result<Vec<String>> {
-    let diff = repo.diff_tree_to_tree(from, Some(to), None)?;
-    let mut paths = Vec::new();
-    let mut attribute_files = Vec::new();
-    for delta in diff.deltas() {
-        for file in [delta.old_file(), delta.new_file()] {
-            if let Some(path) = file.path().and_then(Path::to_str) {
-                if path.ends_with(".gitattributes") {
-                    attribute_files.push((path.to_string(), file.id()));
-                }
-                paths.push(path.to_string());
+/// Staging: refuses when one of `paths` has a `filter` or a `working-tree-encoding`, read the way `git add` reads
+/// attributes (the working file first, then the index, here the one under the lock).
+pub(crate) fn refuse_filtered_staging(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    operation: &str,
+    paths: &[&str],
+) -> Result<()> {
+    let check = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
+    refuse_named(operation, &check.named(operation, paths.iter().copied(), &IndexView::new(repo, index))?)
+}
+
+/// A switch: the files it writes are converted by the rules of the target (read the way checkout reads them: the index
+/// the switch is building first, then the working file), and the files it replaces or removes are compared with the
+/// rules the index has now. Any of them naming a conversion, or any attribute that cannot be read, refuses the switch.
+pub(crate) fn refuse_filtered_switch(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    operation: &str,
+    changes: &[Change],
+) -> Result<()> {
+    let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
+    let written = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    let mut found = written.named(
+        operation,
+        changes.iter().filter(|change| regular(change.new)).map(|change| change.path.as_str()),
+        &IndexView::after_switch(repo, index, changes),
+    )?;
+    let replaced = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
+    for path in replaced.named(
+        operation,
+        changes.iter().filter(|change| regular(change.old)).map(|change| change.path.as_str()),
+        &IndexView::new(repo, index),
+    )? {
+        if !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    refuse_named(operation, &found)
+}
+
+/// For a switch: a `.gitattributes` the move changes whose old or new text names a `filter` or a
+/// `working-tree-encoding` is refused, because it can change the meaning of paths the move does not write.
+pub fn refuse_attribute_files_naming_filters(repo: &Repository, changes: &[Change]) -> Result<()> {
+    for change in changes.iter().filter(|change| change.path.ends_with(".gitattributes")) {
+        for (id, _) in [change.old, change.new].into_iter().flatten() {
+            let named = repo.find_object(id, Some(ObjectType::Blob)).ok().and_then(|o| o.into_blob().ok()).is_some_and(
+                |blob| {
+                    let text = String::from_utf8_lossy(blob.content());
+                    text.contains("filter") || text.contains("working-tree-encoding")
+                },
+            );
+            if named {
+                return Err(unsupported_error(
+                    "switch branches",
+                    format!(
+                        "{} names a filter or working-tree-encoding attribute (Git LFS, a clean/smudge filter or a \
+                         text encoding), which is not applied yet; nothing was changed",
+                        change.path
+                    ),
+                ));
             }
         }
     }
-    for (path, id) in attribute_files {
-        let named = repo
-            .find_object(id, Some(ObjectType::Blob))
-            .ok()
-            .and_then(|o| o.into_blob().ok())
-            .is_some_and(|blob| String::from_utf8_lossy(blob.content()).contains("filter"));
-        if named {
-            return Err(unsupported_error(
-                "switch branches",
-                format!(
-                    "{path} names a filter attribute (Git LFS or a clean/smudge filter), which is not run yet; nothing was changed"
-                ),
-            ));
-        }
-    }
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A filter named only in the selected Git's system file, or only in the XDG file, counts like one in the
+    /// repository, in both directions; a global file that is unreadable refuses instead of saying "no filter".
+    #[test]
+    fn a_filter_in_a_file_outside_the_repository_is_found() {
+        let folder = std::env::temp_dir().join(format!("simplegit-guards-attrs-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let repo = Repository::init(folder.join("repo")).unwrap();
+        let system = folder.join("system-attributes");
+        let xdg = folder.join("xdg-attributes");
+        std::fs::write(&system, "*.big filter=lfs\n\"my file.txt\" working-tree-encoding=utf-16\n").unwrap();
+        std::fs::write(&xdg, "*.xdg filter=other\n").unwrap();
+        let index = repo.index().unwrap();
+        for order in [ReadOrder::FileThenIndex, ReadOrder::IndexThenFile] {
+            let check = FilterCheck::with_files(&repo, "test", Some(system.clone()), Some(xdg.clone()), order)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            let view = IndexView::new(&repo, &index);
+            let found = check
+                .named("test", ["a.big", "b.txt", "my file.txt", "c.xdg", "d.big.txt"], &view)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            assert_eq!(found, ["a.big", "my file.txt", "c.xdg"], "{order:?}");
+        }
+        // A system file that is not a readable file (a folder) is "not there", as for Git; one with a NUL is refused.
+        std::fs::write(&system, b"*.big filter=lfs\0\n").unwrap();
+        let check = FilterCheck::with_files(&repo, "test", Some(system.clone()), None, ReadOrder::FileThenIndex)
+            .map_err(|e| e.to_string())
+            .unwrap();
+        let error = check.named("test", ["a.big"], &IndexView::new(&repo, &index)).expect_err("unreadable");
+        assert!(error.to_string().contains("could not be read the way Git reads them"), "{error}");
+        drop((check, index, repo));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn comment_characters() {

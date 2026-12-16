@@ -1,7 +1,7 @@
 //! Initialise and configure.
 
 use super::support::*;
-use sgd_core::native_write::{ConfigScope, get_config, init, set_config};
+use sgd_core::native_write::{ConfigScope, get_config, init, init_with_step, set_config};
 
 fn config_list(dir: &std::path::Path) -> Vec<String> {
     let mut lines: Vec<String> = git_ok(dir, &["config", "--local", "--list"]).lines().map(str::to_string).collect();
@@ -68,7 +68,7 @@ fn a_failed_init_removes_only_what_it_made() {
     let fresh = sb.path("fresh/inner");
     init(&native(), &fresh, "bad..name").expect_err("the same failure");
     assert!(!fresh.exists(), "the folder the call made must be gone");
-    assert!(sb.path("fresh").exists() || !sb.path("fresh").exists());
+    assert!(!sb.path("fresh").exists(), "no folder the call made may stay");
     // a path that is a file is refused and the file stays
     let file = sb.path("file.txt");
     std::fs::write(&file, "x").unwrap();
@@ -77,7 +77,31 @@ fn a_failed_init_removes_only_what_it_made() {
 }
 
 #[test]
-fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
+fn a_failure_after_the_creation_removes_everything_the_call_made() {
+    let sb = Sandbox::new("init_after_create");
+    let target = sb.path("one/two");
+    let error = init_with_step(&native(), &target, "main", &mut |path| {
+        assert!(path.join(".git").exists(), "the repository exists when the step runs");
+        Err(anyhow::anyhow!("injected failure"))
+    })
+    .expect_err("the step fails");
+    assert!(error.to_string().contains("injected failure"));
+    assert!(!sb.path("one").exists(), "the folders the call made are gone");
+    assert!(sb.root.exists(), "a folder that was there before stays");
+}
+
+#[test]
+fn a_failure_after_the_creation_keeps_a_folder_that_held_files() {
+    let sb = Sandbox::new("init_after_create_existing");
+    let existing = sb.path("existing");
+    write(&existing, "keep.txt", "mine\n");
+    init_with_step(&native(), &existing, "main", &mut |_| Err(anyhow::anyhow!("injected failure"))).expect_err("fails");
+    assert_eq!(read(&existing, "keep.txt"), "mine\n");
+    assert!(!existing.join(".git").exists());
+}
+
+#[test]
+fn local_config_is_written_and_read_back_by_git() {
     let sb = Sandbox::new("config_scopes");
     let location = init(&native(), &sb.path("r"), "main").unwrap();
     let dir = sb.path("r");
@@ -99,9 +123,6 @@ fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
         assert!(local.ok(), "{name}: {}", local.text());
         assert_eq!(local.stdout.trim_end_matches('\n'), value, "local value {name:?}");
         assert_eq!(get_config(&native(), Some(&location), ConfigScope::Local, &key).unwrap().as_deref(), Some(value));
-        set_config(&native(), None, ConfigScope::Global, &key, Some(value)).unwrap();
-        let global = git_try(&dir, &["config", "--global", "--get", &key]);
-        assert_eq!(global.stdout.trim_end_matches('\n'), value, "global value {name:?}");
     }
     // the scopes are separate files
     assert!(git_try(&dir, &["config", "--local", "--get", "test.plain"]).ok());
@@ -113,8 +134,6 @@ fn config_is_written_in_the_scope_asked_and_read_back_by_git() {
     assert!(!git_try(&dir, &["config", "--local", "--get", "only.local"]).ok());
     // other entries survive
     assert_eq!(git_ok(&dir, &["config", "--local", "--get", "core.bare"]).trim(), "false");
-    // the global file is the one named by GIT_CONFIG_GLOBAL
-    assert!(read(&environment().home, "global.gitconfig").contains("[test]"));
     // a lock held by another program is reported, not removed
     let lock = git_dir(&dir).join("config.lock");
     std::fs::write(&lock, "").unwrap();

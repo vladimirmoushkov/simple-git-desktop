@@ -87,7 +87,7 @@ fn busy_is_its_own_error_never_unsupported() {
     let found = busy(&error).expect("busy");
     assert_eq!(found.operation, "status");
     let text = found.to_string();
-    assert!(text.contains("Try again") && !text.contains("can't"), "{text}");
+    assert!(text.contains("F5") && !text.contains("Git program") && !text.contains("can't"), "{text}");
     assert!(busy(&unsupported_error("status", "x")).is_none());
     assert!(busy(&git_error("fatal", 128)).is_none());
 }

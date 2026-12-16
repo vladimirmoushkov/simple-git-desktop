@@ -47,7 +47,7 @@ fn fatal(error: &git2::Error) -> anyhow::Error {
 }
 
 impl Git {
-    fn open_for_submodules(&self, location: &RepositoryLocation) -> Result<Repository> {
+    pub(crate) fn open_for_submodules(&self, location: &RepositoryLocation) -> Result<Repository> {
         self.config_context()
             .activate()
             .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
@@ -161,7 +161,7 @@ impl Git {
         }
     }
 
-    fn refuse_active_pathspecs(config: &Config) -> Result<()> {
+    pub(crate) fn refuse_active_pathspecs(config: &Config) -> Result<()> {
         if config.multivar("submodule.active", None).is_ok_and(|mut entries| entries.next().is_some()) {
             return Err(unsupported(
                 "update submodules",
@@ -172,7 +172,7 @@ impl Git {
     }
 
     /// Git's `is_submodule_active`: `submodule.<name>.active` when set, else whether the address is configured.
-    fn is_active(config: &Config, name: &str) -> bool {
+    pub(crate) fn is_active(config: &Config, name: &str) -> bool {
         match config.get_bool(&format!("submodule.{name}.active")) {
             Ok(value) => value,
             Err(_) => config.get_string(&format!("submodule.{name}.url")).is_ok(),
@@ -192,7 +192,7 @@ impl Git {
 
     /// Git's `resolve_relative_url(rel, up_path)`: against the address of the default remote, or, without one, against
     /// this folder (and Git says so).
-    fn resolve_relative(
+    pub(crate) fn resolve_relative(
         location: &RepositoryLocation,
         repo: &Repository,
         config: &Config,
@@ -333,7 +333,13 @@ impl Git {
                 } else {
                     url.clone()
                 };
-                let place = Place { name: &entry.name, path: &link.path, url: &address, recorded: Some(link.recorded) };
+                let place = Place {
+                    name: &entry.name,
+                    path: &link.path,
+                    url: &address,
+                    recorded: Some(link.recorded),
+                    branch: None,
+                };
                 let mut created = Created::default();
                 match self.place_submodule(location, &place, call.progress, call.cancel, None, &mut created) {
                     Ok((folder, _)) => self.open_submodule(&folder)?,

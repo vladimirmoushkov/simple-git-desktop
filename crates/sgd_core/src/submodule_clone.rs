@@ -286,6 +286,8 @@ pub(crate) struct Place<'a> {
     pub url: &'a str,
     /// The commit to detach at; `None` leaves HEAD on the branch the clone made (a new submodule).
     pub recorded: Option<Oid>,
+    /// With `recorded` unset: the branch of `origin` to check out instead of the one the clone chose (`add -b`).
+    pub branch: Option<&'a str>,
 }
 
 impl Git {
@@ -378,6 +380,23 @@ impl Git {
                 }
                 repo.set_head_detached(recorded)
                     .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+            } else if let Some(branch) = place.branch {
+                // `git checkout -B <branch> origin/<branch>`: the branch starts where the remote's does and follows it
+                let fatal = |error: git2::Error| git_error(format!("fatal: {}", error.message()), 128);
+                let Ok(tip) = repo.refname_to_id(&format!("refs/remotes/origin/{branch}")) else {
+                    return Err(git_error(
+                        format!(
+                            "fatal: 'origin/{branch}' is not a commit and a branch '{branch}' cannot be created from it"
+                        ),
+                        128,
+                    ));
+                };
+                let commit = repo.find_commit(tip).map_err(fatal)?;
+                repo.branch(branch, &commit, true).map_err(fatal)?;
+                let mut config = repo.config().map_err(fatal)?;
+                config.set_str(&format!("branch.{branch}.remote"), "origin").map_err(fatal)?;
+                config.set_str(&format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")).map_err(fatal)?;
+                repo.set_head(&format!("refs/heads/{branch}")).map_err(fatal)?;
             }
             self.check_out_new_files(&repo, progress, created)
         })();

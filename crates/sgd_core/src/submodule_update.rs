@@ -107,6 +107,13 @@ impl Git {
         }
         let relative = submodule_path(path)?;
         self.in_write_lock_with_progress(checkout, cancel, progress, None, || {
+            if self.is_native() {
+                if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
+                    ensure_branch_name(branch)?;
+                }
+                let branch = branch.filter(|branch| !branch.is_empty());
+                return self.native_add_submodule(checkout, url, &relative, branch, progress, cancel);
+            }
             let worktree = require_worktree(checkout)?;
             let folder = full_path(worktree.join(&relative));
             let git_path = format!("modules/{relative}");

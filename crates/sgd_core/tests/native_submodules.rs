@@ -335,3 +335,139 @@ fn an_address_of_a_remote_helper_is_refused_before_anything_is_written() {
 fn an_update_that_runs_a_command_is_refused_before_anything_is_written() {
     refused("sm_ref_command", "libs/lib", "../lib", Some("!touch pwned"), false);
 }
+
+// ---- add -------------------------------------------------------------------------------------------------------------
+
+/// Adds `libs/extra` (the repository `inner`, which also has a branch `feat`) to both copies, Git to one and the engine to
+/// the other, and compares what they leave: the superproject's configuration and `.gitmodules` byte for byte, the index,
+/// the files, the `.git` file, and the submodule's repository.
+fn add_matches_git(name: &str, branch: Option<&str>) {
+    let fixture = fixture(name);
+    let inner = fixture.sandbox.path(&["inner"]);
+    run(&inner, &["checkout", "--quiet", "-b", "feat"]);
+    fixture.sandbox.write(&inner, "feature.txt", "feature\n");
+    fixture.sandbox.commit(&inner, "inner feature");
+    run(&inner, &["checkout", "--quiet", "main"]);
+    let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
+    let address = text(&inner);
+    let mut args = vec!["-c", "protocol.file.allow=always", "submodule", "add", "--quiet"];
+    if let Some(branch) = branch {
+        args.extend(["-b", branch]);
+    }
+    args.extend(["--", &address, "libs/extra"]);
+    run_with(&NO_SYSTEM, &oracle, &args);
+    let git = native();
+    git.add_submodule(&location(&git, &ours), &address, "libs/extra", branch, None, &Cancel::new())
+        .expect("the engine adds the submodule");
+    assert_eq!(git.processes_started(), 0, "the engine started a Git program");
+    for file in [".git/config", ".gitmodules"] {
+        assert_eq!(
+            String::from_utf8_lossy(&std::fs::read(oracle.join(file)).unwrap()),
+            String::from_utf8_lossy(&std::fs::read(ours.join(file)).unwrap()),
+            "{file}"
+        );
+    }
+    assert_eq!(run(&oracle, &["ls-files", "--stage"]), run(&ours, &["ls-files", "--stage"]), "the index");
+    assert_eq!(run(&oracle, &["status", "--porcelain"]), run(&ours, &["status", "--porcelain"]), "status");
+    assert_eq!(files_of(&oracle), files_of(&ours), "the working files");
+    let (a, b) = (oracle.join("libs/extra"), ours.join("libs/extra"));
+    assert_eq!(std::fs::read(a.join(".git")).unwrap(), std::fs::read(b.join(".git")).unwrap(), ".git file");
+    let (a_dir, b_dir) = (
+        PathBuf::from(run(&a, &["rev-parse", "--absolute-git-dir"]).trim()),
+        PathBuf::from(run(&b, &["rev-parse", "--absolute-git-dir"]).trim()),
+    );
+    assert_same(&dump(&a_dir), &dump(&b_dir), "libs/extra");
+    assert_eq!(run(&a, &["symbolic-ref", "HEAD"]), run(&b, &["symbolic-ref", "HEAD"]), "HEAD");
+    assert_eq!(run(&a, &["status", "--porcelain", "-b"]), run(&b, &["status", "--porcelain", "-b"]), "tracking");
+}
+
+#[test]
+fn add_matches_git_for_the_default_branch() {
+    add_matches_git("sm_add", None);
+}
+
+#[test]
+fn add_matches_git_for_another_branch() {
+    add_matches_git("sm_add_branch", Some("feat"));
+}
+
+/// What a refused add must leave alone: both configuration files, the index, the folders.
+fn snapshot(copy: &Path) -> (Vec<u8>, Vec<u8>, String, bool, bool) {
+    (
+        std::fs::read(copy.join(".git").join("config")).unwrap(),
+        std::fs::read(copy.join(".gitmodules")).unwrap(),
+        run(copy, &["ls-files", "--stage"]),
+        copy.join("libs").join("extra").exists(),
+        copy.join(".git").join("modules").join("libs").join("extra").exists(),
+    )
+}
+
+fn refused_add(name: &str, address: &str, path: &str, prepare: impl Fn(&Path), words: &str) {
+    let fixture = fixture(name);
+    let ours = fixture.copy("ours");
+    prepare(&ours);
+    let before = snapshot(&ours);
+    let git = native();
+    let error = git
+        .add_submodule(&location(&git, &ours), address, path, None, None, &Cancel::new())
+        .expect_err(&format!("{name}: the engine went on"));
+    let text = format!("{error:#}");
+    assert!(text.contains(words), "{name}: {text}");
+    assert_eq!(git.processes_started(), 0, "{name}");
+    assert_eq!(snapshot(&ours), before, "{name}: something changed: {text}");
+}
+
+#[test]
+fn add_refuses_an_address_that_is_neither_absolute_nor_relative() {
+    refused_add("sm_add_r1", "somewhere", "libs/extra", |_| {}, "must be absolute or begin with ./|../");
+}
+
+#[test]
+fn add_refuses_a_path_that_is_in_the_index_already() {
+    let fixture_address = "../inner";
+    refused_add("sm_add_r2", fixture_address, "libs/lib", |_| {}, "'libs/lib' already exists in the index");
+}
+
+#[test]
+fn add_refuses_an_ignored_path_and_a_folder_that_is_not_empty() {
+    refused_add(
+        "sm_add_r3",
+        "../inner",
+        "libs/extra",
+        |copy| std::fs::write(copy.join(".gitignore"), "libs/extra/\n").unwrap(),
+        "ignored by one of your .gitignore files",
+    );
+    refused_add(
+        "sm_add_r4",
+        "../inner",
+        "libs/extra",
+        |copy| {
+            std::fs::create_dir_all(copy.join("libs/extra")).unwrap();
+            std::fs::write(copy.join("libs/extra/mine.txt"), "mine\n").unwrap();
+        },
+        "'libs/extra' already exists and is not a valid git repo",
+    );
+}
+
+/// The index is locked by somebody else when the clone is done: the engine takes back the repository, the folder, the
+/// `.gitmodules` as it was and both settings, and leaves the other writer's lock.
+#[test]
+fn a_failed_add_takes_back_exactly_what_it_made() {
+    let fixture = fixture("sm_add_undo");
+    let ours = fixture.copy("ours");
+    let inner = text(&fixture.sandbox.path(&["inner"]));
+    let before = snapshot(&ours);
+    std::fs::write(ours.join(".git").join("index.lock"), "").unwrap();
+    let git = native();
+    let error = git
+        .add_submodule(&location(&git, &ours), &inner, "libs/extra", None, None, &Cancel::new())
+        .expect_err("the index is locked");
+    assert!(format!("{error:#}").contains("index.lock"), "{error:#}");
+    assert!(ours.join(".git").join("index.lock").exists(), "the other writer's lock was removed");
+    std::fs::remove_file(ours.join(".git").join("index.lock")).unwrap();
+    assert_eq!(snapshot(&ours), before, "the failed add left something");
+    assert!(!ours.join("libs").join("extra").exists());
+    // and the add works once the lock is gone
+    git.add_submodule(&location(&git, &ours), &inner, "libs/extra", None, None, &Cancel::new()).unwrap();
+    assert!(ours.join("libs/extra/inner.txt").is_file());
+}

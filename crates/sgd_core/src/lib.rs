@@ -60,6 +60,7 @@ mod stamp;
 mod startup;
 mod stash;
 mod state;
+mod submodule_add;
 mod submodule_clone;
 mod submodule_config;
 mod submodule_details;

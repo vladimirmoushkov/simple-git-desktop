@@ -168,3 +168,92 @@ fn a_switch_that_changes_the_line_ending_rules_of_a_file_it_writes_is_refused() 
     assert!(is_unsupported(&error), "{error:#}");
     assert_eq!(snapshot(&pair.native), before);
 }
+
+// ----- libgit2 and Git read conversion rules differently (second recheck, findings 1 and 2) -----
+
+/// `main` has `main_rules` as its `.gitattributes` (none when empty); `t` has `topic_rules` and adds `files`. With
+/// `autocrlf` set, the working files are made after the commits. Either the switch is refused with nothing changed, or
+/// it leaves exactly what Git leaves.
+fn rules_case(what: &str, main_rules: &str, topic_rules: &str, files: &[(&str, &str)], autocrlf: bool, unstaged: &str) {
+    let sb = Sandbox::new(&format!("g2fix2_rules_{}", what.replace([' ', '"', '!', '*', '.'], "_")));
+    let pair = Pair::new(&sb);
+    pair.both(|d| {
+        if !main_rules.is_empty() {
+            write(d, ".gitattributes", main_rules);
+            commit_all(d, T0 + 500, "rules");
+        }
+        git_ok(d, &["switch", "-q", "-c", "t"]);
+        if !topic_rules.is_empty() {
+            write(d, ".gitattributes", topic_rules);
+        }
+        for (name, text) in files {
+            write(d, name, text);
+        }
+        commit_all(d, T0 + 560, "topic");
+        git_ok(d, &["switch", "-q", "main"]);
+        if autocrlf {
+            git_ok(d, &["config", "core.autocrlf", "true"]);
+        }
+        if !unstaged.is_empty() {
+            write(d, ".gitattributes", unstaged);
+        }
+    });
+    let (git_went, ours_went) = switch_both(&format!("rules {what}"), &pair, "t");
+    assert!(git_went, "{what}: Git is expected to switch ({})", "oracle");
+    if !ours_went {
+        evidence(&format!("g2fix2 worktree rules {what}"), "refused");
+    }
+}
+
+#[test]
+fn a_switch_never_writes_files_by_other_line_ending_rules_than_gits() {
+    let crlf = "one\r\ntwo\r\n";
+    let lf = "one\ntwo\n";
+    // finding 1: the rules change between the branches
+    rules_case("crlf to lf", "* text eol=crlf\n", "* text eol=lf\n", &[("w.txt", lf)], false, "");
+    rules_case("text off with autocrlf", "", "*.txt -text\n", &[("w.txt", crlf)], true, "");
+    rules_case(
+        "rule arrives with the target",
+        "",
+        "* text eol=crlf\n",
+        &[(".editorconfig", lf), ("w.txt", lf)],
+        false,
+        "",
+    );
+    // finding 1: an unstaged rule in the working .gitattributes (Git ignores it, libgit2 applies it)
+    rules_case(
+        "unstaged working rule",
+        "*.md text\n",
+        "*.md text\n",
+        &[("w.txt", lf)],
+        false,
+        "*.md text\n*.txt eol=crlf\n",
+    );
+    // finding 2: quoted patterns and a negated line, unchanged between the branches
+    rules_case(
+        "quoted eol",
+        "\"toggle.txt\" text eol=crlf\n",
+        "\"toggle.txt\" text eol=crlf\n",
+        &[("toggle.txt", lf)],
+        false,
+        "",
+    );
+    rules_case(
+        "quoted ident",
+        "\"toggle.txt\" ident\n",
+        "\"toggle.txt\" ident\n",
+        &[("toggle.txt", "$Id$\n")],
+        false,
+        "",
+    );
+    rules_case(
+        "quoted text with autocrlf",
+        "\"toggle.txt\" -text\n",
+        "\"toggle.txt\" -text\n",
+        &[("toggle.txt", lf)],
+        true,
+        "",
+    );
+    rules_case("negated line", "* text\n!*.md -text\n", "* text\n!*.md -text\n", &[("r.md", lf)], true, "");
+    rules_case("comment line", "# note\n*.txt eol=crlf\n", "# note\n*.txt eol=crlf\n", &[("w.txt", lf)], false, "");
+}

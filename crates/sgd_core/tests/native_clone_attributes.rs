@@ -48,7 +48,12 @@ fn remote_with_attributes(sandbox: &Sandbox) -> PathBuf {
         "*.crlf text eol=crlf\n\"quoted name.txt\" text eol=crlf\nid.txt ident\n*.lfs filter=lfs diff=lfs merge=lfs -text\n\
          *.enc working-tree-encoding=UTF-16\n*.dat filter=mine\n",
     );
-    sandbox.commit(&seed, "attributes");
+    // Only the attributes file is added: `git add -A` would read every file whose stat data no longer matches the index
+    // again (a file written in the same clock tick as the index, or touched by a scanner) and, with the encoding now set,
+    // stop with "BOM is required in 'note.enc'". This rewrite, with the same bytes, makes that certain instead of rare.
+    sandbox.write(&seed, "note.enc", "hello\n");
+    run(&seed, &["add", ".gitattributes"]);
+    run(&seed, &["commit", "--quiet", "-m", "attributes"]);
     run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
     run(&seed, &["push", "--quiet", "origin", "main"]);
     remote

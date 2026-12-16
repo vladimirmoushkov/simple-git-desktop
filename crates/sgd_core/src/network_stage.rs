@@ -384,7 +384,9 @@ mod tests {
         let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
         let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
         repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
-        // as every other library test: libgit2's search paths are process-wide, and the first test to set them decides
+        // as every other library test: libgit2's search paths are process-wide, and the first test to use them decides, so
+        // the private test environment (HOME and the others of `tests/common`) is set up before the engine reads them
+        crate::index_tests::common::git_executable();
         let git = crate::Git::native(Vec::new());
         let target = parent.join("clone");
         git.clone_repository(&source.to_string_lossy(), &target, &crate::Cancel::new(), None).unwrap();
@@ -415,6 +417,7 @@ mod tests {
         let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
         let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
         repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
+        crate::index_tests::common::git_executable();
         let git = crate::Git::native(Vec::new());
         let target = parent.join("clone");
         let (_, notes) = git

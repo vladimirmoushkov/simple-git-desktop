@@ -570,7 +570,9 @@ mod safety_tests {
     }
 
     fn engine() -> Git {
-        // as every other library test: libgit2's search paths are process-wide, and the first test to set them decides
+        // as every other library test: libgit2's search paths are process-wide, and the first test to use them decides, so
+        // the private test environment (HOME and the others of `tests/common`) is set up before the engine reads them
+        crate::index_tests::common::git_executable();
         Git::native(Vec::new())
     }
 

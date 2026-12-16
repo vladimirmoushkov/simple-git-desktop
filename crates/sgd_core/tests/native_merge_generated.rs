@@ -520,6 +520,26 @@ fn round(seed: u64, number: usize, verbose: bool) -> (Vec<String>, Vec<String>) 
     let (ours, theirs) = (ids[ours].clone(), ids[theirs].clone());
     if verbose {
         println!("round {number}: {}", description.join(" | "));
+        for (label, at) in [
+            ("base", 0usize),
+            ("ours", if ours == ids[side_tip[0]] { side_tip[0] } else { side_tip[1] }),
+            ("theirs", if theirs == ids[side_tip[0]] { side_tip[0] } else { side_tip[1] }),
+        ] {
+            println!("  {label}:");
+            for (path, node) in &specs[at].tree {
+                match node {
+                    Node::Blob { bytes, exec } => {
+                        println!(
+                            "    {path}{} {:?}",
+                            if *exec { " (exec)" } else { "" },
+                            String::from_utf8_lossy(bytes)
+                        )
+                    }
+                    Node::Link(target) => println!("    {path} -> {target}"),
+                    Node::Gitlink(id) => println!("    {path} submodule {id}"),
+                }
+            }
+        }
     }
 
     let oracle = run_oracle(&dir, &ours, &theirs);

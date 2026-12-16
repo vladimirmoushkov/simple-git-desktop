@@ -233,7 +233,8 @@ fn refuse_merge_attributes(repo: &Repository, trees: &[&Tree<'_>]) -> std::resul
 }
 
 /// (old path, new path) pairs.
-type RenamePairs = Vec<(Vec<u8>, Vec<u8>)>;
+/// (source, destination, the other side deleted the source)
+type RenamePairs = Vec<(Vec<u8>, Vec<u8>, bool)>;
 
 /// What one side did to the paths of the base, and the renames it may have made.
 struct Side {
@@ -577,7 +578,7 @@ fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::r
                 {
                     // one side edited (or deleted) the file the other moved: the edit follows the file; a deletion is
                     // a conflict, laid out at the new name
-                    lifted.push((src.clone(), dst.clone()));
+                    lifted.push((src.clone(), dst.clone(), reason == SOURCE_DELETED));
                     continue;
                 }
                 gate!(
@@ -722,9 +723,9 @@ fn refuse_case_collisions(repo: &Repository, trees: &[&Tree<'_>]) -> std::result
 /// libgit2 lists a conflict of a moved and edited file at both names (the base and the edit that stayed at the old name,
 /// the moved file at the new one); Git lists all three versions at the new name. Moves the entries. Answers `false`
 /// when the conflict does not have the plain shape (then nothing is trusted).
-fn relocate_conflicts(index: &mut Index, lifted: &[(Vec<u8>, Vec<u8>)]) -> bool {
+fn relocate_conflicts(index: &mut Index, lifted: &[(Vec<u8>, Vec<u8>, bool)]) -> bool {
     use std::path::Path;
-    for (src, dst) in lifted {
+    for (src, dst, deleted) in lifted {
         let (Ok(src_text), Ok(dst_text)) = (std::str::from_utf8(src), std::str::from_utf8(dst)) else {
             return false;
         };
@@ -732,6 +733,11 @@ fn relocate_conflicts(index: &mut Index, lifted: &[(Vec<u8>, Vec<u8>)]) -> bool 
         let at_src: Vec<Option<git2::IndexEntry>> = (0..4).map(|stage| index.get_path(src_path, stage)).collect();
         let at_dst: Vec<Option<git2::IndexEntry>> = (0..4).map(|stage| index.get_path(dst_path, stage)).collect();
         if at_src.iter().all(Option::is_none) && at_dst[1].is_none() && at_dst[2].is_none() && at_dst[3].is_none() {
+            // a move edited on the other side merges cleanly; a move met by a deletion is always a conflict (when
+            // libgit2 did not see it as a move, the answer is not Git's)
+            if *deleted {
+                return false;
+            }
             continue;
         }
         // the conflicted file: the base (and the edit of the side that did not move it, if it edited) are at the old name,
@@ -909,7 +915,10 @@ pub fn compute_without(
     let mut options = MergeOptions::new();
     options.find_renames(settings.renames).rename_threshold(50);
     let mut index = repo.merge_commits(&our_commit, &their_commit, Some(&options))?;
-    if !lifted.is_empty() && index.has_conflicts() && !relocate_conflicts(&mut index, &lifted) {
+    if !lifted.is_empty()
+        && (index.has_conflicts() || lifted.iter().any(|l| l.2))
+        && !relocate_conflicts(&mut index, &lifted)
+    {
         return Ok(refuse(
             "rename meets change: source edited, conflicting",
             "a file was moved on one side and edited on the other, and the result is laid out in a way that is not reproduced",

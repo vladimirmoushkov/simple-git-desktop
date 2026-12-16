@@ -253,6 +253,54 @@ fn a_moved_file_deleted_on_the_other_side_is_laid_out_like_gits() {
     }
 }
 
+/// A folder moved on one side with a file in it edited, a file in it deleted on the other: a conflict, laid out at the
+/// new name; also with `merge.directoryRenames` on, where Git may carry the other side's additions along.
+#[test]
+fn a_moved_folder_with_a_file_deleted_on_the_other_side_is_never_answered_wrongly() {
+    let edited = LINES.replace("zeta six", "zeta SIX");
+    let sibling = lines_of("sibling");
+    for directory_renames in ["true", "false"] {
+        for (case, base, moved_edit, theirs) in [
+            (
+                "only file",
+                vec![("x/y/z.txt", LINES), ("run.sh", "run\n")],
+                vec![("x/y/z.txt", None), ("d2/y/z.txt", Some(edited.as_str()))],
+                vec![("x/y/z.txt", None), ("run.sh", Some("run 2\n"))],
+            ),
+            (
+                // the generator's round 367 of seed 8412: libgit2 does not see this small file as moved, Git does
+                "small file",
+                vec![("x/y/z.txt", "beta 0\niota\ntheta 2\nzeta 3\n"), ("run.sh", "run\n")],
+                vec![("x/y/z.txt", None), ("d2/y/z.txt", Some("beta 0\niota\nzeta 3\n"))],
+                vec![("x/y/z.txt", None), ("run.sh", Some("run 2\n"))],
+            ),
+            (
+                "with a sibling",
+                vec![("x/y/z.txt", LINES), ("x/y/w.txt", sibling.as_str()), ("run.sh", "run\n")],
+                vec![
+                    ("x/y/z.txt", None),
+                    ("x/y/w.txt", None),
+                    ("d2/y/z.txt", Some(edited.as_str())),
+                    ("d2/y/w.txt", Some(sibling.as_str())),
+                ],
+                vec![("x/y/z.txt", None), ("run.sh", Some("run 2\n"))],
+            ),
+        ] {
+            for flip in [false, true] {
+                let (o, t) = if flip { (&theirs, &moved_edit) } else { (&moved_edit, &theirs) };
+                let (_s, dir, o_id, t_id) = history(&format!("movedir_{case}_{flip}"), &base, o, t);
+                set_config(&dir, "merge.directoryRenames", directory_renames);
+                // the answer is Git's, or a refusal: never a different merge
+                let outcome = answer(&dir, &o_id, &t_id);
+                eprintln!("{case} (flipped {flip}, directoryRenames={directory_renames}): {outcome:?}");
+                if case == "small file" {
+                    assert!(outcome.is_err(), "libgit2 merged this cleanly; Git reports a conflict");
+                }
+            }
+        }
+    }
+}
+
 /// A rename that is close to the threshold, an edit on the other side, is refused (the two measures may differ there).
 #[test]
 fn a_rename_near_the_similarity_threshold_is_refused() {

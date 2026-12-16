@@ -200,7 +200,14 @@ impl Ignore {
                         };
                         let mut local = Walked::default();
                         let mut below = Vec::new();
-                        let outcome = self.list(&directory, only_tracked, tracked, &mut local, &mut below);
+                        // A panic in one folder must not leave `busy` raised: the other workers would wait for it for
+                        // ever (and `thread::scope` with them). It ends the walk as a refusal, like any other failure.
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.list(&directory, only_tracked, tracked, &mut local, &mut below)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(Decline::new("a folder of the working tree could not be listed (an internal error)"))
+                        });
                         let mut state = work.lock().expect("the walk state is not poisoned");
                         state.busy -= 1;
                         match outcome {
@@ -238,6 +245,10 @@ impl Ignore {
         found: &mut Walked,
         below: &mut Vec<(String, bool)>,
     ) -> Result<(), Decline> {
+        #[cfg(test)]
+        if tests::PANIC_IN_FOLDER.lock().unwrap().as_deref() == Some(directory) {
+            panic!("a test makes the listing of {directory} fail");
+        }
         let folder = if directory.is_empty() { self.worktree.clone() } else { self.worktree.join(directory) };
         let entries = std::fs::read_dir(&folder)
             .map_err(|error| Decline::transient(format!("{} could not be read ({error})", folder.display())))?;
@@ -583,5 +594,44 @@ impl IgnoreSetup {
             Ok(false) => IgnoreAnswer::NotIgnored,
             Err(decline) => IgnoreAnswer::CannotTell(decline.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A folder (of the walk) whose listing panics, for the test below only (the product has no such switch).
+    pub(super) static PANIC_IN_FOLDER: Mutex<Option<String>> = Mutex::new(None);
+
+    /// H1 of the review of the guards: a panic in one folder left `busy` raised, so the other workers waited for it for
+    /// ever and every later status read of the checkout with them. It ends the walk with a refusal now.
+    #[test]
+    fn a_panic_in_a_folder_ends_the_walk_with_a_refusal_and_does_not_hang() {
+        let root = std::env::temp_dir().join(format!("sgd-walk-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["one", "two", "sgd-panic-here", "three/inside"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("f.txt"), "x").unwrap();
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let walked_root = root.clone();
+        std::thread::spawn(move || {
+            let config = git2::Config::new().unwrap();
+            let ignore = Ignore::new(&config, None, &walked_root.join(".git"), &walked_root).unwrap();
+            let tracked = Tracked::new(None, false);
+            *PANIC_IN_FOLDER.lock().unwrap() = Some("sgd-panic-here".to_string());
+            let first = ignore.walk(&tracked, 4).map(|walked| walked.files.len());
+            *PANIC_IN_FOLDER.lock().unwrap() = None;
+            let second = ignore.walk(&tracked, 4).map(|walked| walked.files.len());
+            let _ = sender.send((first, second));
+        });
+        let (first, second) = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the walk must end, not wait for the panicked worker");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(first.is_err(), "a panic in a folder is a refusal, never a list of files");
+        assert_eq!(second.unwrap(), 4, "the next walk works");
     }
 }

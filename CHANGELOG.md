@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- SSH with `IdentitiesOnly yes` and an `IdentityFile` that names a public key (`key.pub`) whose private half only the agent holds no longer offers every key of the agent (another key could sign in as another account): the connection is refused by name, and says to name the private key file or drop `IdentitiesOnly`.
 - A sign-in you ask to save is saved only if the server accepted it: a password the server refused is no longer saved over the old one because another saved account got in, and the tick is honoured (or its failure said) when the operation then fails for another reason, such as a refused push.
 - A half-typed address (`https://`, `https:///x.git`) is refused with a sentence, and the Clone dialog says so while you type, instead of ending the app.
 - The clone's attribute rewrite no longer follows a link: a repository with a link and a folder whose names differ only in capitals could overwrite a file outside the clone or `.git/config`. Files it cannot rewrite safely stay as checked out and are named in the notice.

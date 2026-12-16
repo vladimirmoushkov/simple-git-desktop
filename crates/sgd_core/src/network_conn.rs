@@ -44,12 +44,22 @@ pub(crate) fn home_directory(git: &Git) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SshMethod {
     Agent,
-    Key { private: PathBuf, public: Option<PathBuf> },
+    /// `IdentitiesOnly yes` with `IdentityFile key.pub` and no private key file: OpenSSH offers just the agent key that
+    /// matches `key.pub`. libgit2 can only offer every key of the agent, so this is refused by name (another key of the
+    /// agent could sign in as another account).
+    AgentKeyOnly {
+        public: PathBuf,
+    },
+    Key {
+        private: PathBuf,
+        public: Option<PathBuf>,
+    },
 }
 
 /// The agent and the key files to try when the person chose nothing: the configured `IdentityFile`s that exist, and, only
 /// when no `IdentityFile` is configured at all, the default keys (OpenSSH tries no default key once one is configured).
-/// A configured key comes before the agent's keys, the default ones after them; `IdentitiesOnly` leaves the agent out.
+/// A configured key comes before the agent's keys, the default ones after them; `IdentitiesOnly` leaves the agent out
+/// (a `.pub` file whose private half only the agent holds is then refused by name: `SshMethod::AgentKeyOnly`).
 fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<SshMethod> {
     let key_of = |path: &Path| {
         let mut public = path.as_os_str().to_os_string();
@@ -61,15 +71,19 @@ fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<Ss
     let configured = ssh.is_some_and(|ssh| ssh.identity_configured);
     // `IdentityFile key.pub` names a public key: the private half is in the agent (or in the file next to it, which is
     // used when it exists). It is no private key file itself.
-    let mut via_agent = false;
+    let mut agent_key_only: Option<PathBuf> = None;
     let mut files: Vec<PathBuf> = Vec::new();
     for path in ssh.iter().flat_map(|ssh| ssh.identity_files.iter()) {
         let is_public = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pub"));
         if is_public {
-            via_agent = true;
             let private = path.with_extension("");
-            if private.is_file() && !files.contains(&private) {
-                files.push(private);
+            if private.is_file() {
+                if !files.contains(&private) {
+                    files.push(private);
+                }
+            } else {
+                // only the agent can hold the private half
+                agent_key_only.get_or_insert_with(|| path.clone());
             }
         } else if path.is_file() && !files.contains(path) {
             files.push(path.clone());
@@ -84,13 +98,18 @@ fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<Ss
         }
     }
     let mut methods = Vec::new();
-    let agent = !only || via_agent;
+    // With `IdentitiesOnly yes` OpenSSH offers only the keys named by IdentityFile: the agent's key that matches a `.pub`
+    // file. The agent is not offered whole then (its other keys could be another account's); that case is refused by name.
+    let agent = !only;
     if !configured && agent {
         methods.push(SshMethod::Agent);
     }
     methods.extend(files.iter().map(|path| key_of(path)));
     if configured && agent {
         methods.push(SshMethod::Agent);
+    }
+    if only && let Some(public) = agent_key_only {
+        methods.push(SshMethod::AgentKeyOnly { public });
     }
     methods.truncate(MAXIMUM_SSH_TRIES);
     methods
@@ -477,6 +496,21 @@ impl<'a> Link<'a> {
                 SshMethod::Agent => {
                     *self.state.last_key.borrow_mut() = None;
                     return Cred::ssh_key_from_agent(&user);
+                }
+                SshMethod::AgentKeyOnly { public } => {
+                    return Err(self.fail(
+                        refused(
+                            "IdentitiesOnly",
+                            format!(
+                                "IdentitiesOnly yes with IdentityFile {} offers only the agent key that matches that \
+                                 file. Simple Git Desktop can only offer every key of the agent, and another key could \
+                                 sign in as another account. Name the private key file in IdentityFile, or remove \
+                                 IdentitiesOnly for this host.",
+                                public.display()
+                            ),
+                        ),
+                        "only one key of the agent may be offered",
+                    ));
                 }
                 SshMethod::Key { private, public } => {
                     if is_security_key(&private) {
@@ -872,7 +906,7 @@ mod tests {
     fn private_of(method: &SshMethod) -> Option<&Path> {
         match method {
             SshMethod::Key { private, .. } => Some(private),
-            SshMethod::Agent => None,
+            SshMethod::Agent | SshMethod::AgentKeyOnly { .. } => None,
         }
     }
 
@@ -903,6 +937,32 @@ mod tests {
         // IdentitiesOnly: no agent
         let only = SshSettings { identities_only: true, ..configured.clone() };
         assert_eq!(default_ssh_methods(Some(&only), Some(&home)).len(), 1);
+        // R5 of the second recheck: IdentitiesOnly with a public key file whose private half is in the agent only offered
+        // every key of the agent; it is refused by name. With the private file beside it, that file is the key.
+        let public = home.join(".ssh").join("work-agent.pub");
+        let only_public = SshSettings {
+            identity_files: vec![public.clone()],
+            identity_configured: true,
+            identities_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_ssh_methods(Some(&only_public), Some(&home)),
+            vec![SshMethod::AgentKeyOnly { public: public.clone() }],
+            "no agent, no default key"
+        );
+        let beside = SshSettings {
+            identity_files: vec![home.join(".ssh").join("work.pub")],
+            identity_configured: true,
+            identities_only: true,
+            ..Default::default()
+        };
+        let methods = default_ssh_methods(Some(&beside), Some(&home));
+        assert_eq!(methods.len(), 1, "{methods:?}");
+        assert_eq!(private_of(&methods[0]), Some(home.join(".ssh").join("work").as_path()));
+        // without IdentitiesOnly the agent is offered, as OpenSSH does
+        let loose = SshSettings { identities_only: false, ..only_public };
+        assert_eq!(default_ssh_methods(Some(&loose), Some(&home)), vec![SshMethod::Agent]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1116,20 +1176,25 @@ mod tests {
     }
 
     /// `IdentityFile key.pub` names a public key whose private half is in the agent: it is not a private key file.
+    /// R5 of the second recheck: with `IdentitiesOnly yes` OpenSSH offers only the agent key that matches the file; offering
+    /// every key of the agent could sign in as another account, so that case is refused by name.
     #[test]
     fn an_identity_file_that_is_a_public_key_means_the_agent() {
         let home = key_home("public", &["agent_key.pub", "with_private", "with_private.pub"]);
+        let public_file = home.join(".ssh").join("agent_key.pub");
         let public = SshSettings {
-            identity_files: vec![home.join(".ssh").join("agent_key.pub")],
+            identity_files: vec![public_file.clone()],
             identity_configured: true,
             identities_only: true,
             ..Default::default()
         };
         assert_eq!(
             default_ssh_methods(Some(&public), Some(&home)),
-            vec![SshMethod::Agent],
-            "no key file, only the agent"
+            vec![SshMethod::AgentKeyOnly { public: public_file.clone() }],
+            "no key file, and not the whole agent"
         );
+        let loose = SshSettings { identities_only: false, ..public.clone() };
+        assert_eq!(default_ssh_methods(Some(&loose), Some(&home)), vec![SshMethod::Agent], "without IdentitiesOnly");
         let both = SshSettings {
             identity_files: vec![home.join(".ssh").join("with_private.pub")],
             identity_configured: true,
@@ -1138,6 +1203,22 @@ mod tests {
         let methods = default_ssh_methods(Some(&both), Some(&home));
         assert_eq!(private_of(&methods[0]), Some(home.join(".ssh").join("with_private").as_path()));
         assert_eq!(methods[1], SshMethod::Agent);
+        // IdentitiesOnly with the private file beside the public one: that file, never the agent
+        let only_both = SshSettings { identities_only: true, ..both };
+        let methods = default_ssh_methods(Some(&only_both), Some(&home));
+        assert_eq!(methods.len(), 1, "{methods:?}");
+        assert_eq!(private_of(&methods[0]), Some(home.join(".ssh").join("with_private").as_path()));
+        // the connection refuses by name and never asks the agent
+        let git = engine();
+        let cancel = Cancel::new();
+        let config = git2::Config::new().unwrap();
+        let link = Link::new(&git, &config, "ssh://git@example.test/r.git", None, &cancel).unwrap();
+        *link.state.methods.borrow_mut() = Some(default_ssh_methods(Some(&public), Some(&home)));
+        assert!(link.ssh_credentials(Some("git"), CredentialType::SSH_KEY).is_err());
+        let error = link.state.error.borrow_mut().take().unwrap();
+        let refusal = crate::network_refused(&error).expect("refused by name");
+        assert_eq!(refusal.setting, "IdentitiesOnly");
+        assert!(refusal.message.contains("agent_key.pub"), "{}", refusal.message);
         let _ = std::fs::remove_dir_all(&home);
     }
 

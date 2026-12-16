@@ -137,6 +137,10 @@ impl Git {
             if !file.starts_with(&directory) || file == directory {
                 return Ok(None);
             }
+            // not through a symbolic link above the file: Git shows such a file as deleted
+            if crate::native_write::leading_link::leading_link(&request.directory, &path).is_some() {
+                return Ok(None);
+            }
             return Ok(read_working_file(&file, SYNTAX_SOURCE_LIMIT));
         }
         let revision: Option<&str> = match request.kind {

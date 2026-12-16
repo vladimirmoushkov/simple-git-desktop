@@ -70,7 +70,9 @@ fn io_stop(path: &Path, error: &std::io::Error) -> Stop {
     let held = matches!(error.raw_os_error(), Some(32) | Some(33)) && cfg!(windows)
         || matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy);
     if held {
-        Stop::Busy(format!("{} is in use by another program ({error})", path.display()))
+        let name =
+            path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        Stop::Busy(format!("{name} is in use by another program ({error})"))
     } else {
         Stop::Failed(format!("{} could not be read ({error})", path.display()))
     }
@@ -860,6 +862,15 @@ enum Working {
     Large { prefix: Vec<u8>, size: u64, modified: Option<std::time::SystemTime>, executable: bool },
 }
 
+/// The working file of `request` as Git reads it: a file below a symbolic link is not read through it (Git's
+/// `has_symlink_leading_path`: `git diff` shows such a tracked file as deleted), so it is missing here too.
+fn read_working_of(prepared: &Prepared<'_>, request: &DiffRequest) -> Route<Working> {
+    if crate::native_write::leading_link::leading_link(&request.directory, &request.path).is_some() {
+        return Ok(Working::Missing);
+    }
+    read_working(&prepared.file, prepared.limit)
+}
+
 fn read_working(file: &Path, limit: u64) -> Route<Working> {
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
@@ -973,7 +984,7 @@ pub(crate) fn try_small_working_patch(
     let entry_mode = entry.mode;
     let old = index_side(repo, &prepared.index, &request.path, prepared.limit, false)?
         .or_stop("the file is not in the index")?;
-    let working = read_working(&prepared.file, prepared.limit)?;
+    let working = read_working_of(&prepared, request)?;
     let new = prepared.working_side(&request.path, working, |executable| {
         working_mode(&prepared.config, Some(entry_mode), executable)
     })?;
@@ -1121,7 +1132,7 @@ pub(crate) fn try_conflict_patch(
         .find(|entry| entry.path == request.path)
         .map(|entry| entry.mode)
         .filter(|mode| is_file_mode(*mode));
-    let working = read_working(&prepared.file, prepared.limit)?;
+    let working = read_working_of(&prepared, request)?;
     let new = prepared
         .working_side(&request.path, working, |executable| working_mode(&prepared.config, staged_mode, executable))?;
     prepared.index_unchanged()?;
@@ -1154,7 +1165,7 @@ pub(crate) fn try_untracked_patch(
     if has_unmerged_entry(&prepared.index, &request.path) {
         return unsupported("the file has a merge conflict that is not resolved");
     }
-    let working = read_working(&prepared.file, prepared.limit)?;
+    let working = read_working_of(&prepared, request)?;
     let new = prepared
         .working_side(&request.path, working, |executable| if executable { 0o100755 } else { 0o100644 })?
         .or_stop("the file is gone")?;

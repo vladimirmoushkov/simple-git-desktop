@@ -704,3 +704,34 @@ fn a_small_multi_pack_index_does_not() {
     assert_eq!(info.expect("readable").0, 7);
     assert!(!doubling);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. A file below a symbolic link above it is not read through it
+
+/// A folder `s` with a tracked file replaced by a link to a folder outside the checkout that holds a file of the same name:
+/// `git diff` reads nothing through the link and shows the tracked file as deleted, in every route that reads the working
+/// file (the unstaged diff, the conflict route, an untracked file below a link).
+#[test]
+fn a_file_below_a_symbolic_link_is_shown_as_deleted_like_git_does() {
+    let repo = Repo::new("link-above");
+    repo.write("s/x.txt", b"tracked\n");
+    repo.commit_all();
+    let outside = repo.root.parent().unwrap().join("outside-link-above");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("x.txt"), b"outside content that must not be shown\n").unwrap();
+    std::fs::remove_dir_all(repo.root.join("s")).unwrap();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(&outside, repo.root.join("s")).is_ok();
+    #[cfg(not(windows))]
+    let made = std::os::unix::fs::symlink(&outside, repo.root.join("s")).is_ok();
+    if !made {
+        println!("this machine cannot make a symbolic link; the case was not run");
+        return;
+    }
+    let request = repo.request(DiffKind::Worktree, "s/x.txt");
+    unstaged(&repo, "a file below a symbolic link", &request, Expect::Match);
+    let git_text = String::from_utf8_lossy(&repo.command_route(&request)).into_owned();
+    assert!(git_text.contains("deleted file") && !git_text.contains("outside content"), "{git_text}");
+    // the text of the new side for syntax colouring reads nothing through the link either
+    assert!(repo.git.side_text(&repo.location(), &request, true).unwrap().is_none());
+}

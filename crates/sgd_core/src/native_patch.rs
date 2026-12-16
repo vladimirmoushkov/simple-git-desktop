@@ -654,9 +654,7 @@ impl Prepared<'_> {
 
     /// The conversion Git applies to `path` on its way in (`native_convert`).
     fn conversion(&self, path: &str) -> Route<convert::Action> {
-        convert::action_for(&self.attributes, &self.index_access(), &self.config, path).or_stop(
-            "an attribute or a setting applies to the file that changes how Git converts it (a filter, ident, crlf or working-tree-encoding attribute, or an unreadable core.autocrlf)",
-        )
+        Ok(convert::action_for(&self.attributes, &self.index_access(), &self.config, path)?)
     }
 
     /// The index changed since `prepare` read it: the answer would mix two states.

@@ -11,6 +11,7 @@
 //! an unconverted side as if it were the converted one.
 
 use crate::index::IndexFile;
+use crate::process::Decline;
 use git2::{Oid, Repository};
 use std::borrow::Cow;
 
@@ -67,26 +68,31 @@ pub(super) fn safecrlf_is_valid(config: &git2::Config) -> bool {
     }
 }
 
-/// The conversion Git applies to `path` (convert.c `convert_attrs`, to-repository direction). None for an attribute
-/// value or a configuration the in-process routes do not reproduce, and for attributes that could not be read.
+/// The conversion Git applies to `path` (convert.c `convert_attrs`, to-repository direction). A `Decline` says why not,
+/// for an attribute value or a configuration the in-process routes do not reproduce, and for attributes that could not
+/// be read (an attribute file that is a folder, a link in the index or larger than the limit is named by the reader).
 pub(super) fn action_for(
     attributes: &super::attributes::Attributes,
     index: &dyn super::attributes::IndexBlobs,
     config: &git2::Config,
     path: &str,
-) -> Option<Action> {
+) -> Result<Action, Decline> {
     use super::attributes::Setting;
-    let resolved = attributes.resolve(path, index).ok()?;
+    let resolved = attributes.resolve(path, index)?;
     // `ident` and `filter` (and `working-tree-encoding`) change the content when they are set to something; unset
     // (`-ident`, which the `binary` macro does not set) is the same as absent.
     for name in ["ident", "filter", "working-tree-encoding"] {
         if !matches!(resolved.get(name), Setting::Unspecified | Setting::Unset) {
-            return None;
+            return Err(Decline::new(format!(
+                "the `{name}` attribute applies to {path}: Git converts the file with it, which this reading does not"
+            )));
         }
     }
     // The historical `crlf` attribute counts only where `text` says nothing (convert.c `convert_attrs`).
     if matches!(resolved.get("text"), Setting::Unspecified) && !matches!(resolved.get("crlf"), Setting::Unspecified) {
-        return None;
+        return Err(Decline::new(format!(
+            "the `crlf` attribute applies to {path} and this reading does not follow it"
+        )));
     }
     let mut action = match resolved.get("text") {
         Setting::Set => Some(Action::Text),
@@ -94,7 +100,11 @@ pub(super) fn action_for(
         Setting::Unspecified => None,
         Setting::Value(value) if value == "auto" => Some(Action::Auto),
         Setting::Value(value) if value == "input" => Some(Action::Text),
-        Setting::Value(_) => return None,
+        Setting::Value(value) => {
+            return Err(Decline::new(format!(
+                "the `text` attribute of {path} has a value Git does not read ({value})"
+            )));
+        }
     };
     if action != Some(Action::Verbatim)
         && let Setting::Value(eol) = resolved.get("eol")
@@ -102,9 +112,9 @@ pub(super) fn action_for(
     {
         action = Some(if action == Some(Action::Auto) { Action::Auto } else { Action::Text });
     }
-    Some(match action {
+    Ok(match action {
         Some(action) => action,
-        None => match autocrlf(config)? {
+        None => match autocrlf(config).ok_or_else(|| Decline::new("core.autocrlf has a value Git would reject"))? {
             AutoCrlf::False => Action::Verbatim,
             AutoCrlf::True | AutoCrlf::Input => Action::Auto,
         },

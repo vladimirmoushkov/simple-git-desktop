@@ -32,12 +32,12 @@ param(
     [int] $ThrottleLimit = 3
 )
 $ErrorActionPreference = 'Stop'
-# Refuse: a dependency the distribution cannot satisfy, so the install must be refused (Ubuntu 22.04 has Git 2.34.1;
-# the packages need 2.36, see linux.ps1 -MinimumGitVersion).
+# Refuse: a dependency the distribution cannot satisfy, so the install must be refused. The Rust packages depend on no
+# Git (Ubuntu 22.04's Git 2.34 refused the earlier ones); none is refused until a distribution lacks libssl3 or a glibc.
 $known = [ordered]@{
     'ubuntu-24.04' = @{ Image = 'ubuntu:24.04'; Format = 'deb' }
     'debian-12' = @{ Image = 'debian:12'; Format = 'deb' }
-    'ubuntu-22.04' = @{ Image = 'ubuntu:22.04'; Format = 'deb'; Refuse = 'git' }
+    'ubuntu-22.04' = @{ Image = 'ubuntu:22.04'; Format = 'deb' }
     'ubuntu-26.04' = @{ Image = 'ubuntu:26.04'; Format = 'deb' }
     'debian-13' = @{ Image = 'debian:13'; Format = 'deb' }
     'fedora-42' = @{ Image = 'fedora:42'; Format = 'rpm' }

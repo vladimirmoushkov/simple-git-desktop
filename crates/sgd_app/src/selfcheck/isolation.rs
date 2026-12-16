@@ -18,7 +18,10 @@ impl Isolation {
     /// Sets the process-wide variables. Call it first, before this process starts a thread or a Git process (the
     /// variables are process-wide and changing them later races with whatever reads them).
     pub fn enter() -> Result<Isolation, String> {
-        if sgd_core::Git::find().is_err() {
+        // `SIMPLE_GIT_DESKTOP_TEST_GIT` names the fixtures' Git by its full path (the CI lane that puts a failing `git`
+        // first on PATH sets it); the search of the PATH is for the other runs.
+        let named = std::env::var_os("SIMPLE_GIT_DESKTOP_TEST_GIT").is_some_and(|value| !value.is_empty());
+        if !named && sgd_core::Git::find().is_err() {
             return Err(
                 "Git was not found: the checks drive real Git (2.36 or later) on disposable repositories.".into()
             );

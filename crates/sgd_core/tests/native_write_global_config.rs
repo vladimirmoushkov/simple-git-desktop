@@ -2,6 +2,7 @@
 //! one the whole process shares (`GIT_CONFIG_GLOBAL`), and a write replaces it by a rename, which on Windows makes a
 //! Git process of another test that reads it at that moment fail with "Permission denied". Here nothing else reads it.
 
+mod common;
 #[path = "native_local_writes/support.rs"]
 mod support;
 

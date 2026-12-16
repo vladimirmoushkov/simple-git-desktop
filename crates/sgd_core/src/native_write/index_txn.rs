@@ -256,7 +256,7 @@ impl IndexTxn {
         // of what we edit, and nobody can change the file until we are done.
         let before = read_index()?;
         if let Some(bytes) = &before {
-            let mut file = super::lock_file::create_exclusive_with(&work, create_new).map_err(|e| io_anyhow(&e))?;
+            let mut file = super::lock_file::create_exclusive(&work).map_err(|e| io_anyhow(&e))?;
             std::io::Write::write_all(&mut file, bytes).map_err(|e| io_anyhow(&e))?;
             if let Ok(modified) = std::fs::metadata(&target).and_then(|m| m.modified()) {
                 file.set_modified(modified).map_err(|e| io_anyhow(&e))?;

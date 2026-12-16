@@ -188,14 +188,23 @@ mod tests {
         let gate = Arc::new(ScanGate::default());
         let scans = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicUsize::new(0));
+        let arrived = Arc::new(AtomicUsize::new(0));
         let run = |gate: Arc<ScanGate>, scans: Arc<AtomicUsize>, release: Arc<AtomicUsize>| {
+            let arrived = arrived.clone();
             std::thread::spawn(move || {
+                arrived.fetch_add(1, Ordering::SeqCst);
                 gate.run("checkout", |stop| {
                     let n = scans.fetch_add(1, Ordering::SeqCst) + 1;
                     // The first scan waits until the test lets it go, and stops early if it is superseded.
                     if n == 1 {
                         while release.load(Ordering::SeqCst) == 0 {
                             if stop() {
+                                // It stops once the three others have joined the waiting round (they may still be on
+                                // their way to the gate when the first of them has flagged this scan).
+                                while arrived.load(Ordering::SeqCst) < 4 {
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(300));
                                 return Err(Decline::new(SUPERSEDED));
                             }
                             std::thread::sleep(std::time::Duration::from_millis(5));

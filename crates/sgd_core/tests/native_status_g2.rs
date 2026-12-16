@@ -220,8 +220,13 @@ fn d2_an_attribute_rule_concerns_the_files_it_matches() {
     assert_same(&path, "a filter rule that matches no file, and a rule that switches the filter off");
     run(&path, &["config", "filter.up.clean", "cat"]);
     run(&path, &["config", "filter.up.smudge", "cat"]);
-    sandbox.write(&path, "c.up", "edited under a filter\n");
+    // The same size, another time: Git reads the file through the filter, which only Git runs.
+    sandbox.write(&path, "c.up", "LOWER\n");
     assert_same_but(&path, &["c.up"], "a file a configured filter applies to");
+    // Another size: Git calls it modified without reading it (so without running the filter), as the built-in status.
+    sandbox.write(&path, "c.up", "edited under a filter\n");
+    assert_same(&path, "a file of another size under a configured filter");
+    sandbox.write(&path, "c.up", "LOWER\n");
     // The filter is not configured: Git does nothing with the attribute.
     run(&path, &["config", "--unset", "filter.up.clean"]);
     run(&path, &["config", "--unset", "filter.up.smudge"]);

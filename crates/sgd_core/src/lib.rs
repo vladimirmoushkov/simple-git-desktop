@@ -27,6 +27,7 @@ mod model;
 mod mutation;
 mod native;
 mod native_ignore;
+mod native_stale;
 mod native_lfs;
 mod native_open;
 mod native_patch;

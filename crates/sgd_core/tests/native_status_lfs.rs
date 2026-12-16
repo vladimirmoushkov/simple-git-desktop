@@ -232,7 +232,9 @@ fn attr_tree_refuses_the_files_that_need_conversion_only() {
     sandbox.commit(&path, "base");
     run(&path, &["config", "attr.tree", "HEAD"]);
     std::thread::sleep(std::time::Duration::from_millis(60));
-    sandbox.write(&path, "a.txt", "changed\n");
+    // The same size as before (4 bytes): Git reads such a file, with the attributes of `attr.tree`; a file of another
+    // size is modified to Git without being read, and a row here too.
+    sandbox.write(&path, "a.txt", "uno\n");
     sandbox.write(&path, "c.txt", "new\n");
     let built_in = native();
     let location = built_in.open(&path).expect("open");

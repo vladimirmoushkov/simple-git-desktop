@@ -735,6 +735,14 @@ impl Resolved {
         self.values.get(name).cloned().unwrap_or(Setting::Unspecified)
     }
 
+    /// The same settings with nothing said about `name` (a `filter` the configuration has no command for, which Git
+    /// does not run).
+    pub fn without(&self, name: &str) -> Resolved {
+        let mut values = self.values.clone();
+        values.remove(name);
+        Resolved { values }
+    }
+
     /// Whether a line settled `name` (`!name` included).
     #[allow(dead_code)] // the tests
     pub fn mentions(&self, name: &str) -> bool {

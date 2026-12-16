@@ -209,7 +209,7 @@ impl Tokens<'_> {
                 Some('r') => text.push_str(&self.user),
                 Some('u') => text.push_str(self.context.local_user),
                 Some('k') => text.push_str(&self.key_name),
-                Some('L') => text.push_str(&local_host_name().split('.').next().unwrap_or("").to_string()),
+                Some('L') => text.push_str(local_host_name().split('.').next().unwrap_or("")),
                 Some('l') => text.push_str(&local_host_name()),
                 Some('C') => {
                     use sha1::{Digest, Sha1};
@@ -864,8 +864,7 @@ mod tests {
         fn list(&self, dir: &Path) -> Vec<PathBuf> {
             let mut found: Vec<PathBuf> = Vec::new();
             for path in self.0.keys() {
-                let mut ancestors = path.ancestors();
-                while let Some(candidate) = ancestors.next() {
+                for candidate in path.ancestors() {
                     if candidate.parent() == Some(dir) && !found.contains(&candidate.to_path_buf()) {
                         found.push(candidate.to_path_buf());
                     }

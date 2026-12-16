@@ -262,10 +262,8 @@ fn a_setting_without_a_value_never_ends_the_process_and_is_refused_where_git_ref
                         failures.push(format!("{case}: Git refuses {operation} for '{name}', the engine said: {ours}"));
                     }
                 }
-                None if theirs.is_ok() => {
-                    if ours.to_ascii_lowercase().contains("missing value") {
-                        failures.push(format!("{case}: Git's {operation} goes on, the engine refused: {ours}"));
-                    }
+                None if theirs.is_ok() && ours.to_ascii_lowercase().contains("missing value") => {
+                    failures.push(format!("{case}: Git's {operation} goes on, the engine refused: {ours}"));
                 }
                 None => {}
             }

@@ -416,8 +416,8 @@ impl<'a> Link<'a> {
         }
         let mut methods = self.state.methods.borrow_mut();
         let methods = methods.get_or_insert_with(|| self.ssh_methods());
-        // a key the last try used with a passphrase that did not open it, or that the server refused
-        while let Some(method) = methods.get(self.state.ssh_next.get()).cloned() {
+        // libgit2 asks again after each refused try: every call offers the next method
+        if let Some(method) = methods.get(self.state.ssh_next.get()).cloned() {
             self.state.ssh_next.set(self.state.ssh_next.get() + 1);
             match method {
                 SshMethod::Agent => {

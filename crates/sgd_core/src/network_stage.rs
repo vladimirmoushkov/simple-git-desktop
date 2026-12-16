@@ -203,6 +203,27 @@ fn marker_state(marker: &Path, first_look: SystemTime) -> Option<MarkerState> {
     }
 }
 
+/// Runs `body` of the test `test` (its path below the crate: `module::tests::name`) in a process of its own with the
+/// private test environment. A clone makes the built-in engine claim libgit2's process-wide search paths from the
+/// environment, and no other test of the library may find them taken by another configuration (the parity tests of the
+/// command route align them to the installed Git): so a test that clones does it in a child process.
+#[cfg(test)]
+pub(crate) fn in_own_process(test: &str, body: impl FnOnce()) {
+    const CHILD: &str = "SGD_TEST_IN_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some() {
+        crate::index_tests::common::git_executable();
+        body();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success() && said.contains("running 1 test"), "{test} in its own process:\n{said}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +377,13 @@ mod tests {
     /// parent removes it (and only it), then clones.
     #[test]
     fn the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left() {
+        in_own_process(
+            "network_stage::tests::the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left",
+            body_the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left,
+        );
+    }
+
+    fn body_the_next_clone_into_the_same_parent_removes_the_folder_a_killed_one_left() {
         let parent = root("killed");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "network_stage::tests::a_clone_that_is_killed_here_leaves_its_folder", "--nocapture"])
@@ -406,6 +434,13 @@ mod tests {
     /// clone's own notes were once set over it.
     #[test]
     fn a_clone_keeps_the_notice_of_the_sweep() {
+        in_own_process(
+            "network_stage::tests::a_clone_keeps_the_notice_of_the_sweep",
+            body_a_clone_keeps_the_notice_of_the_sweep,
+        );
+    }
+
+    fn body_a_clone_keeps_the_notice_of_the_sweep() {
         let parent = root("notice");
         let unmarked = leftover(&parent, "abc123", false);
         let source = parent.join("source");

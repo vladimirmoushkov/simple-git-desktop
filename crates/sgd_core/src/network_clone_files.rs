@@ -626,6 +626,13 @@ mod safety_tests {
 
     #[test]
     fn a_plain_checkout_is_rewritten() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_plain_checkout_is_rewritten",
+            body_a_plain_checkout_is_rewritten,
+        );
+    }
+
+    fn body_a_plain_checkout_is_rewritten() {
         let base = root("plain");
         let clone = base.join("clone");
         let repo = clone_like(&clone, &["a/victim.txt", "top.txt"]);
@@ -654,16 +661,37 @@ mod safety_tests {
 
     #[test]
     fn a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside",
+            body_a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside,
+        );
+    }
+
+    fn body_a_link_in_place_of_a_folder_does_not_lead_the_rewrite_outside() {
         outside_is_untouched("outside", "a", "a/victim.txt");
     }
 
     #[test]
     fn the_same_through_a_nested_folder() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::the_same_through_a_nested_folder",
+            body_the_same_through_a_nested_folder,
+        );
+    }
+
+    fn body_the_same_through_a_nested_folder() {
         outside_is_untouched("nested", "x/a", "x/a/victim.txt");
     }
 
     #[test]
     fn a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it",
+            body_a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it,
+        );
+    }
+
+    fn body_a_link_to_the_git_folder_does_not_lead_the_rewrite_into_it() {
         let base = root("dotgit");
         let clone = base.join("clone");
         let repo = clone_like(&clone, &["a/config.txt"]);
@@ -680,6 +708,13 @@ mod safety_tests {
 
     #[test]
     fn a_file_the_checkout_did_not_write_is_left_alone() {
+        crate::network_stage::in_own_process(
+            "network_clone_files::safety_tests::a_file_the_checkout_did_not_write_is_left_alone",
+            body_a_file_the_checkout_did_not_write_is_left_alone,
+        );
+    }
+
+    fn body_a_file_the_checkout_did_not_write_is_left_alone() {
         let base = root("changed");
         let clone = base.join("clone");
         let repo = clone_like(&clone, &["a.txt"]);

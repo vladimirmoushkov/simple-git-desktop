@@ -374,6 +374,48 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    /// "Test connection": connects to a saved remote, or to an address that is not saved as a remote yet, and reads
+    /// the references it advertises. Nothing else is sent: no wants, no pack, nothing is written here. The
+    /// authentication of the form (`profile`) applies as it does to a fetch; the sign-in flow, the timeouts and Cancel
+    /// are the engine's own.
+    fn check(&self, name: &str, profile: Option<&GitAuthentication>) -> Result<()> {
+        let saved = self.repo.find_remote(name).is_ok();
+        let url = if saved {
+            remote_addresses(&self.config, name, false).into_iter().next().ok_or_else(|| is_missing_remote(name))?
+        } else if is_anonymous_remote(name) {
+            if name == "." {
+                self.repo.commondir().to_string_lossy().into_owned()
+            } else {
+                instead_of(&self.config, name)
+            }
+        } else {
+            return Err(is_missing_remote(name));
+        };
+        let url = self.relative_to_worktree(url);
+        crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
+        crate::network_policy::check_transfer_settings(&self.config, false, true)?;
+        let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        if saved {
+            link.use_remote_proxy(self.config.get_string(&format!("remote.{name}.proxy")).ok());
+        }
+        self.cancel.check()?;
+        let mut anonymous = self
+            .repo
+            .remote_anonymous(&link.connect_url)
+            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        // libgit2 connects and reads the advertisement; a name no reference has leaves it nothing to ask for (an empty
+        // list would make it fetch HEAD), so no pack is requested and nothing else is sent.
+        self.download(
+            &mut anonymous,
+            &link,
+            &["refs/simple-git-desktop/no-such-reference".to_string()],
+            AutotagOption::None,
+        )?;
+        remote_heads(&anonymous)?;
+        let _ = anonymous.disconnect();
+        Ok(())
+    }
+
     /// A relative local path names a place from the worktree's top folder, as Git reads it, whatever folder the app runs in.
     fn relative_to_worktree(&self, url: String) -> String {
         match local_path(&url) {
@@ -750,6 +792,18 @@ impl Git {
         cancel.check()?;
         let engine = Engine::new(self, location, cancel, progress)?;
         engine.fetch(None, profiles)
+    }
+
+    /// Native "Test connection" of a remote (see `Engine::check`).
+    pub(crate) fn native_check_remote(
+        &self,
+        location: &RepositoryLocation,
+        name: &str,
+        cancel: &Cancel,
+        profile: Option<&GitAuthentication>,
+    ) -> Result<()> {
+        cancel.check()?;
+        Engine::new(self, location, cancel, None)?.check(name, profile)
     }
 
     /// Native push of `branch`: to its upstream, or, for a branch that has none, to `first_remote` with the upstream

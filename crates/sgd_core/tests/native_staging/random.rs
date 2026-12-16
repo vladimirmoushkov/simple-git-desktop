@@ -141,8 +141,22 @@ fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) {
 }
 
 fn reset(dir: &Path) {
+    // (a path made skip-worktree by an earlier round)
+    for line in git_ok(dir, &["ls-files", "-v"]).lines() {
+        if let Some(name) = line.strip_prefix("S ") {
+            git_ok(dir, &["update-index", "--no-skip-worktree", "--", name]);
+        }
+    }
+    // (folders are taken away first, so the hard reset gives them back in the spelling of the index: a folder renamed
+    // in capitals by an earlier round would otherwise keep its spelling in one repository and not in the other)
+    for folder in ["d", "x", "é", "nest", "k.txt"] {
+        let path = dir.join(folder);
+        if path.is_dir() && !path.join(".git").exists() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
     git_ok(dir, &["reset", "-q", "--hard", "HEAD"]);
-    git_ok(dir, &["clean", "-fdxq"]);
+    git_ok(dir, &["clean", "-ffdxq"]);
     let _ = std::fs::remove_file(dir.join(".git").join("info").join("exclude"));
 }
 
@@ -180,6 +194,122 @@ impl Drop for RoundLog {
             eprintln!("THE ROUND DID: {}", self.0.join("; "));
         }
     }
+}
+
+/// Changes of kind at a path (see `STAGING_FS`). Returns the paths to name in a request.
+fn file_system_changes(rng: &mut Rng, rig: &Rig, base: &[(&str, Vec<u8>)], log: &mut RoundLog) -> Vec<Change> {
+    const FOLDERS: [&str; 5] = ["d", "d/e", "x/y", "é", "x"];
+    let mut named: Vec<String> = Vec::new();
+    // naming a skip-worktree file is refused by name by the engine (Git answers with its sparse-checkout hint)
+    let mut skipped: Vec<String> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        let folders: Vec<&str> =
+            FOLDERS.iter().copied().filter(|f| base.iter().any(|(n, _)| n.starts_with(&format!("{f}/")))).collect();
+        // One kind of change under each top-level name in a round: two of them on one folder (a folder renamed in
+        // capitals and made a file) are not a case the comparison is about.
+        let free =
+            |name: &&str, used: &Vec<String>| !used.contains(&name.split('/').next().unwrap_or(name).to_lowercase());
+        let folders: Vec<&str> = folders.into_iter().filter(|f| free(f, &used)).collect();
+        let files: Vec<&str> = base.iter().map(|(n, _)| *n).filter(|n| !n.starts_with('-') && free(n, &used)).collect();
+        let op = rng.below(6);
+        match op {
+            0 if !folders.is_empty() => {
+                let f = folders[rng.below(folders.len())];
+                log.push(format!("fs: folder {f} becomes a file"));
+                rig.both(|d| {
+                    let _ = std::fs::remove_dir_all(d.join(f));
+                    write_bytes(d, f, b"now a file\n");
+                });
+                named.push(f.to_string());
+            }
+            1 if !files.is_empty() => {
+                let f = files[rng.below(files.len())];
+                log.push(format!("fs: file {f} becomes a folder"));
+                rig.both(|d| {
+                    let _ = std::fs::remove_file(d.join(f));
+                    write_bytes(d, &format!("{f}/inner.txt"), b"inside\n");
+                });
+                named.push(f.to_string());
+                named.push(format!("{f}/inner.txt"));
+            }
+            2 if !folders.is_empty() => {
+                let f = folders[rng.below(folders.len())];
+                let outside = rig.pair.git.parent().unwrap().join("fs-outside");
+                std::fs::create_dir_all(&outside).unwrap();
+                let first = base.iter().map(|(n, _)| *n).find(|n| n.starts_with(&format!("{f}/"))).unwrap();
+                let made = std::cell::Cell::new(true);
+                rig.both(|d| {
+                    let _ = std::fs::remove_dir_all(d.join(f));
+                    if !crate::g2fix::folder_link(&outside.to_string_lossy(), &d.join(f)) {
+                        made.set(false);
+                    }
+                });
+                if made.get() {
+                    log.push(format!("fs: folder {f} becomes a link"));
+                    named.push(f.to_string());
+                    named.push(first.to_string());
+                    named.push(format!("{f}/new.txt"));
+                }
+            }
+            3 if !folders.is_empty() => {
+                let f = folders[rng.below(folders.len())];
+                // the first letter changes case (names with no letter that has a case are left)
+                let mut chars = f.chars();
+                let first = chars.next().unwrap();
+                let swapped: String = if first.is_lowercase() {
+                    first.to_uppercase().chain(chars).collect()
+                } else {
+                    first.to_lowercase().chain(chars).collect()
+                };
+                if swapped != f && !f.contains('/') && rig.pair.git.join(f).is_dir() {
+                    log.push(format!("fs: folder {f} renamed to {swapped}"));
+                    rig.both(|d| {
+                        let _ = std::fs::remove_dir_all(d.join(f));
+                        write_bytes(d, &format!("{swapped}/new.txt"), b"new\n");
+                    });
+                    named.push(f.to_string());
+                    named.push(format!("{swapped}/new.txt"));
+                    named.extend(base.iter().map(|(n, _)| n.to_string()).filter(|n| n.starts_with(&format!("{f}/"))));
+                }
+            }
+            4 if !files.is_empty() => {
+                let f = files[rng.below(files.len())];
+                log.push(format!("fs: file {f} skip-worktree and missing"));
+                rig.both(|d| {
+                    git_ok(d, &["update-index", "--skip-worktree", "--", f]);
+                    let _ = std::fs::remove_file(d.join(f));
+                });
+                skipped.push(f.to_string());
+                // (the folder is named only when something else is in it: when everything in it is outside the sparse
+                // checkout Git answers with a hint of its own and the engine refuses by name)
+                if let Some((folder, _)) = f.rsplit_once('/')
+                    && base.iter().any(|(n, _)| {
+                        *n != f && n.starts_with(&format!("{folder}/")) && !skipped.contains(&n.to_string())
+                    })
+                {
+                    named.push(folder.to_string());
+                }
+            }
+            5 if !used.iter().any(|u| u == "nest") => {
+                log.push("fs: another repository stands in the working folder".into());
+                rig.both(|d| {
+                    crate::scenarios::nested_repository(d, "nest", true);
+                    write_bytes(d, "nest/more.txt", b"more\n");
+                });
+                named.push("nest".to_string());
+                named.push("nest/in.txt".to_string());
+            }
+            _ => {}
+        }
+        for path in named.iter().chain(&skipped) {
+            used.push(path.split('/').next().unwrap_or(path).to_lowercase());
+        }
+    }
+    named.retain(|p| !skipped.contains(p));
+    named.sort();
+    named.dedup();
+    named.iter().map(|p| plain(p)).collect()
 }
 
 /// One round. Returns what it did, for the evidence.
@@ -296,6 +426,31 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
         rig.both(|d| write_bytes(d, "k.txt", &bytes));
         touched.push("k.txt".into());
     }
+    // `STAGING_FS=1`: what is at a path changes kind (a folder becomes a file or a link, a file a folder), a folder is
+    // renamed in capitals, a file is outside the sparse checkout, another repository stands in the working folder; then
+    // those paths are named in one request, with the paths below them.
+    let mut named: Vec<Change> = Vec::new();
+    if std::env::var_os("STAGING_FS").is_some() {
+        named = file_system_changes(&mut rng, rig, &base, &mut log);
+        if !named.is_empty() {
+            let before = worktree_files(&rig.pair.native);
+            let (g, n) = rig.run_stage(&named);
+            // A new folder under an ignore rule that ends in a slash: libgit2 and Git read it differently, and the
+            // engine says so by name and changes nothing (the round ends here, the repositories differ by design).
+            if matches!(&n, Outcome::Unsupported(text) if text.contains("is listed as ignored by libgit2 but Git's rules"))
+            {
+                log.push("declined by name: a new folder under an ignore rule that ends in a slash".into());
+                return log.0.join("; ");
+            }
+            assert_eq!(g, n, "seed {seed} round {number}: stage after the file system changes: {named:?}");
+            assert_eq!(before, worktree_files(&rig.pair.native), "a working file changed");
+            assert_same_light(&rig.pair, &format!("seed {seed} round {number} after the file system changes"));
+            if rng.chance(50) {
+                let (g, n) = rig.run_unstage(&named);
+                assert_eq!(g, n, "seed {seed} round {number}: unstage after the file system changes: {named:?}");
+            }
+        }
+    }
     // a few operations
     for step in 0..1 + rng.below(4) {
         let status = rig.oracle.status(&location(&rig.pair.git)).unwrap().changes;
@@ -332,7 +487,9 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
             }
             _ => {
                 // lines of one file (not where `ident` applies: staging lines of such a file is refused by name)
-                if uses_ident {
+                // (nor after the file system changes: a line request against a path whose kind changed is not what
+                // this comparison is about, and the engine's refusal differs in words from Git's error there)
+                if uses_ident || !named.is_empty() {
                     continue;
                 }
                 let unstage = rng.chance(35);

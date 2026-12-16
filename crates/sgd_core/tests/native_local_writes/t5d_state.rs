@@ -286,3 +286,40 @@ fn settings_that_change_the_texts_are_refused_by_name() {
     let error = refuse_unreproduced_settings(&Repository::open(&d).unwrap(), "merge", Some("main")).unwrap_err();
     assert!(error.to_string().contains("rerere"), "{error}");
 }
+
+/// Found by the generator (merge seed 8303, round 138): a folder moved on one side whose files rename detection does
+/// not pair (binary files), a file added to it on the other. Git moves the file into the new folder and reports it.
+#[test]
+fn a_folder_moved_with_unpaired_files_and_a_file_added_to_it_is_refused() {
+    let sb = Sandbox::new("t5d_directory_rename");
+    let d = sb.path("r");
+    std::fs::create_dir_all(&d).unwrap();
+    git_ok(&d, &["init", "-q", "--initial-branch=main"]);
+    git_ok(&d, &["config", "user.name", COMMITTER.0]);
+    git_ok(&d, &["config", "user.email", COMMITTER.1]);
+    std::fs::create_dir_all(d.join("d")).unwrap();
+    std::fs::write(d.join("d/one.bin"), (0u8..200).collect::<Vec<u8>>()).unwrap();
+    write(&d, "keep", "k\n");
+    git_ok(&d, &["add", "."]);
+    git_dated_ok(&d, T0, &["commit", "-q", "-m", "base"]);
+    git_ok(&d, &["switch", "-q", "-c", "theirs"]);
+    write(&d, "d/b.txt", "added\n");
+    git_ok(&d, &["add", "."]);
+    git_dated_ok(&d, T0 + 10, &["commit", "-q", "-m", "add to d"]);
+    git_ok(&d, &["switch", "-q", "main"]);
+    git_ok(&d, &["mv", "d", "e"]);
+    // the moved file is a little changed, so that only a similarity (not an exact match) pairs it with the old one
+    let mut changed: Vec<u8> = (0u8..200).collect();
+    changed[..20].fill(7);
+    std::fs::write(d.join("e/one.bin"), changed).unwrap();
+    git_ok(&d, &["add", "."]);
+    git_dated_ok(&d, T0 + 20, &["commit", "-q", "-m", "move d to e"]);
+    let oracle = git_try(&d, &["merge-tree", "--write-tree", "--no-messages", "main", "theirs"]);
+    assert_eq!(oracle.code, 1, "Git reports a conflict here: {}", oracle.text());
+    let repo = Repository::open(&d).unwrap();
+    let ours = repo.revparse_single("main").unwrap().id();
+    let theirs = repo.revparse_single("theirs").unwrap().id();
+    let computed = compute(&repo, ours, theirs).unwrap();
+    let refusal = computed.err().expect("refused by name, not merged clean");
+    assert_eq!(refusal.reason, "directory rename", "{refusal}");
+}

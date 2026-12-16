@@ -335,12 +335,23 @@ fn refuse_directory_renames(
     moved_tree: &Tree<'_>,
     other: &Side,
 ) -> std::result::Result<(), Refusal> {
-    let old_folders: BTreeSet<Vec<u8>> = moved
+    let mut old_folders: BTreeSet<Vec<u8>> = moved
         .renames
         .iter()
         .filter(|(old, new)| directory_of(old) != directory_of(new) && !directory_of(old).is_empty())
         .map(|(old, _)| directory_of(old).to_vec())
         .collect();
+    // Git also moves a folder whose files this side's rename detection did not pair (binary or much changed files): so
+    // every folder this side emptied while it added files elsewhere is a candidate
+    if !moved.added.is_empty() {
+        for old in moved.deleted.keys() {
+            let mut folder = directory_of(old);
+            while !folder.is_empty() {
+                old_folders.insert(folder.to_vec());
+                folder = directory_of(folder);
+            }
+        }
+    }
     for folder in old_folders {
         // the folder is gone on the side that moved it when none of its base files is left there
         let left = files_under(moved_tree, repo, &folder);
@@ -371,7 +382,12 @@ fn related(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn touched(side: &Side, path: &[u8]) -> bool {
-    side.added.keys().chain(side.deleted.keys()).chain(side.modified.keys()).chain(side.typechanged.iter()).any(|p| related(p, path))
+    side.added
+        .keys()
+        .chain(side.deleted.keys())
+        .chain(side.modified.keys())
+        .chain(side.typechanged.iter())
+        .any(|p| related(p, path))
 }
 
 /// The cases libgit2 and Git are known to merge differently, found from what each side did to the base.
@@ -385,17 +401,26 @@ fn refuse_known_differences(mine: &Side, theirs: &Side) -> std::result::Result<(
             if touched(b, src) || touched(b, dst) {
                 return refuse(
                     "rename meets change",
-                    format!("{who} moved '{}' to '{}' and the other side changed one of them", path_text(src), path_text(dst)),
+                    format!(
+                        "{who} moved '{}' to '{}' and the other side changed one of them",
+                        path_text(src),
+                        path_text(dst)
+                    ),
                 );
             }
         }
         // the same path (or a folder and a file of that name) added on both sides as different kinds
         for (path, (mode, _)) in &a.added {
             for (other, (other_mode, _)) in &b.added {
-                if (path == other && kind_of(*mode) != kind_of(*other_mode)) || (path != other && related(path, other)) {
+                if (path == other && kind_of(*mode) != kind_of(*other_mode)) || (path != other && related(path, other))
+                {
                     return refuse(
                         "kind change",
-                        format!("'{}' and '{}' were added on both sides as different kinds", path_text(path), path_text(other)),
+                        format!(
+                            "'{}' and '{}' were added on both sides as different kinds",
+                            path_text(path),
+                            path_text(other)
+                        ),
                     );
                 }
             }
@@ -405,7 +430,9 @@ fn refuse_known_differences(mine: &Side, theirs: &Side) -> std::result::Result<(
         for path in a.added.keys() {
             if a.deleted.keys().any(|d| d.len() < path.len() && path.starts_with(d) && path[d.len()] == b'/') {
                 // a file became a folder: the file's path is the one that changed kind
-                if let Some(file) = a.deleted.keys().find(|d| d.len() < path.len() && path.starts_with(d) && path[d.len()] == b'/') {
+                if let Some(file) =
+                    a.deleted.keys().find(|d| d.len() < path.len() && path.starts_with(d) && path[d.len()] == b'/')
+                {
                     kinds.insert(file.clone());
                 }
             }
@@ -416,13 +443,19 @@ fn refuse_known_differences(mine: &Side, theirs: &Side) -> std::result::Result<(
         }
         for path in &kinds {
             if touched(b, path) {
-                return refuse("kind change", format!("'{}' changed from one kind to another and the other side changed it too", path_text(path)));
+                return refuse(
+                    "kind change",
+                    format!("'{}' changed from one kind to another and the other side changed it too", path_text(path)),
+                );
             }
         }
         // an executable bit changed on one side and anything else done to the file on the other
         for (path, (old, new)) in &a.modified {
             if old != new && touched(b, path) {
-                return refuse("mode change", format!("the mode of '{}' changed and the other side changed the file", path_text(path)));
+                return refuse(
+                    "mode change",
+                    format!("the mode of '{}' changed and the other side changed the file", path_text(path)),
+                );
             }
         }
     }
@@ -442,11 +475,7 @@ fn gitlink_paths(tree: &Tree<'_>) -> BTreeMap<Vec<u8>, Oid> {
     out
 }
 
-fn refuse_submodule_changes(
-    base: &Tree<'_>,
-    ours: &Tree<'_>,
-    theirs: &Tree<'_>,
-) -> std::result::Result<(), Refusal> {
+fn refuse_submodule_changes(base: &Tree<'_>, ours: &Tree<'_>, theirs: &Tree<'_>) -> std::result::Result<(), Refusal> {
     let (b, o, t) = (gitlink_paths(base), gitlink_paths(ours), gitlink_paths(theirs));
     let paths: BTreeSet<&Vec<u8>> = b.keys().chain(o.keys()).chain(t.keys()).collect();
     for path in paths {
@@ -458,10 +487,7 @@ fn refuse_submodule_changes(
     Ok(())
 }
 
-fn refuse_case_collisions(
-    repo: &Repository,
-    trees: &[&Tree<'_>],
-) -> std::result::Result<(), Refusal> {
+fn refuse_case_collisions(repo: &Repository, trees: &[&Tree<'_>]) -> std::result::Result<(), Refusal> {
     let ignorecase = repo.config().ok().and_then(|c| c.get_bool("core.ignorecase").ok()).unwrap_or(false);
     if !ignorecase {
         return Ok(());

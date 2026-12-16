@@ -211,6 +211,11 @@ fn smudge_racy_entries(txn: &mut IndexTxn, git: &Git, operation: &str) {
     let Ok(converter) = names.converter(operation) else { return };
     let converter = converter.without_safecrlf();
     txn.smudge_racy(&mut |repo, index, path, bytes, entry| {
+        // Nothing converts a file without a CR and without `$Id`: Git stores it as it is, so the attributes of its
+        // path need not be read (that costs about a millisecond a path)
+        if !bytes.contains(&b'\r') && !bytes.windows(3).any(|window| window == b"$Id") {
+            return git2::Oid::hash_object(ObjectType::Blob, &bytes).ok();
+        }
         let plan = names.plan(operation, path, &IndexView::new(repo, index)).ok()?;
         let content = converter.to_git(plan, path, bytes, &mut index_copy(repo, Some(entry))).ok()?;
         git2::Oid::hash_object(ObjectType::Blob, &content).ok()

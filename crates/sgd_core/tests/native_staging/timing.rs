@@ -192,11 +192,21 @@ fn profile_parts() {
 /// Unstage all of `count` added and `count` modified files (HEAD has the modified ones): both routes timed, interleaved,
 /// equal results. The review found the engine's unstaging quadratic (19.8 s against Git's 3.5 s for 5,000 + 5,000).
 fn measure_unstage(count: usize) {
-    let rig = Rig::empty(&format!("timing_unstage_{count}"));
+    measure_unstage_with(count, false);
+}
+
+/// `packed`: HEAD's blobs are in a pack (`git repack -a -d`) instead of loose files.
+fn measure_unstage_with(count: usize, packed: bool) {
+    let rig = Rig::empty(&format!("timing_unstage_{count}_{}", if packed { "packed" } else { "loose" }));
     let old = files(count);
     let fresh: Vec<String> = (0..count).map(|n| format!("new{:03}/sub{}/added{n}.txt", n % 400, n % 7)).collect();
     rig.both(|d| fill(d, &old));
     rig.commit_all("old files", T0 + 10);
+    if packed {
+        rig.both(|d| {
+            git_ok(d, &["repack", "-a", "-d", "-q"]);
+        });
+    }
     rig.both(|d| {
         fill(d, &fresh);
         for (n, name) in old.iter().enumerate() {
@@ -246,13 +256,19 @@ fn measure_unstage(count: usize) {
             run_native(&mut native_time);
         }
         rows.push(format!(
-            "unstage {count} added + {count} modified, {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            "unstage {count} added + {count} modified ({}), {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            if packed { "packed" } else { "loose" },
             git_time.as_secs_f64(),
             native_time.as_secs_f64(),
             native_time.as_secs_f64() / git_time.as_secs_f64()
         ));
         assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
         assert_eq!(git_ok(&rig.pair.git, &["write-tree"]), git_ok(&rig.pair.native, &["write-tree"]));
+        assert!(
+            native_time.as_secs_f64() <= 1.5 * git_time.as_secs_f64() + 1.0,
+            "{}: the engine takes {native_time:?}, Git {git_time:?}",
+            rows.last().unwrap()
+        );
         rig.both(|d| {
             git_ok(d, &["add", "-A"]);
         });
@@ -271,4 +287,98 @@ fn unstage_all_with_2000_and_2000_files() {
 #[ignore = "the 5,000 + 5,000 timing is part of the evidence run"]
 fn unstage_all_with_5000_and_5000_files() {
     measure_unstage(5_000);
+}
+
+/// Sets the modification time of `path` to `seconds_ago` seconds before now.
+fn age(path: &Path, seconds_ago: u64) {
+    let when = std::time::SystemTime::now() - Duration::from_secs(seconds_ago);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+}
+
+/// Every entry of `count` tracked files racy (the index file is older than the files), then one more file staged: Git
+/// smudges a racy entry only after its stat data still match, and the engine does the same. The review measured 87 s
+/// against Git's 4 s for 6,000 files when the engine read every one of them (and commit 91 s against 4 s).
+fn measure_racy(count: usize) {
+    let rig = Rig::empty(&format!("timing_racy_{count}"));
+    let names = files(count);
+    rig.both(|d| fill(d, &names));
+    rig.commit_all("many files", T0 + 10);
+    let git_location = location(&rig.pair.git);
+    let native_location = location(&rig.pair.native);
+    let mut rows = Vec::new();
+    for pass in ["git first", "native first"] {
+        let extra = format!("extra-{}.txt", pass.replace(' ', "-"));
+        rig.both(|d| write(d, &extra, "one more file\n"));
+        // the files are as new as the index, and then the index looks old: every entry is racy
+        rig.both(|d| {
+            let index = d.join(".git").join("index");
+            age(&index, 120);
+            for name in &names {
+                let file = d.join(name);
+                let when = std::time::SystemTime::now() - Duration::from_secs(30);
+                std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+            }
+        });
+        // (the entries record the old times of the files: a status brings them up to date, as it would in the app)
+        rig.both(|d| {
+            git_ok(d, &["update-index", "--really-refresh"]);
+            age(&d.join(".git").join("index"), 120);
+        });
+        let change = rig.changes(&[extra.as_str()]);
+        let (mut git_time, mut native_time) = (Duration::ZERO, Duration::ZERO);
+        let run_git = |t: &mut Duration| {
+            let started = Instant::now();
+            rig.oracle.stage(&git_location, &change).unwrap();
+            *t = started.elapsed();
+        };
+        let run_native = |t: &mut Duration| {
+            let started = Instant::now();
+            rig.native.stage_cancellable(&native_location, &change, &Cancel::new()).unwrap();
+            *t = started.elapsed();
+        };
+        if pass == "git first" {
+            run_git(&mut git_time);
+            run_native(&mut native_time);
+        } else {
+            run_native(&mut native_time);
+            run_git(&mut git_time);
+        }
+        rows.push(format!(
+            "{count} tracked files all racy, stage one more, {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            git_time.as_secs_f64(),
+            native_time.as_secs_f64(),
+            native_time.as_secs_f64() / git_time.as_secs_f64()
+        ));
+        assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
+        assert!(
+            native_time.as_secs_f64() <= 1.5 * git_time.as_secs_f64() + 1.0,
+            "{}: the engine takes {native_time:?}, Git {git_time:?}",
+            rows.last().unwrap()
+        );
+    }
+    for row in rows {
+        evidence("staging-timing", row);
+    }
+}
+
+#[test]
+fn stage_one_file_with_2000_racy_entries() {
+    measure_racy(2_000);
+}
+
+#[test]
+#[ignore = "the 6,000-file timing is part of the evidence run"]
+fn stage_one_file_with_6000_racy_entries() {
+    measure_racy(6_000);
+}
+
+#[test]
+fn unstage_all_with_2000_and_2000_files_from_a_pack() {
+    measure_unstage_with(2_000, true);
+}
+
+#[test]
+#[ignore = "the 5,000 + 5,000 timing is part of the evidence run"]
+fn unstage_all_with_5000_and_5000_files_from_a_pack() {
+    measure_unstage_with(5_000, true);
 }

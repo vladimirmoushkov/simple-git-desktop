@@ -44,6 +44,14 @@ fn index_size(dir: &Path, path: &str) -> u64 {
     line.trim_start().strip_prefix("size: ").unwrap().split('\t').next().unwrap().trim().parse().unwrap()
 }
 
+/// The whole seconds of the modification time the index records for `path` (`ls-files --debug`).
+fn index_mtime_second(dir: &Path, path: &str) -> u64 {
+    let text = git_ok(dir, &["ls-files", "--debug", "--", path]);
+    let line = text.lines().find(|l| l.trim_start().starts_with("mtime:")).expect("an mtime line");
+    let value = line.trim_start().strip_prefix("mtime: ").unwrap().split('\t').next().unwrap().trim();
+    value.split(':').next().unwrap().parse().unwrap()
+}
+
 /// One attempt: `f` is staged with `bbbb` by `first` (the engine, or Git), saved again as `cccc` within the same
 /// second, and some other write follows. None when the clock did not cooperate (the steps spilled into the next second).
 fn attempt(first_native: bool, later: Later, edit: bool) -> Option<()> {
@@ -84,6 +92,11 @@ fn attempt(first_native: bool, later: Later, edit: bool) -> Option<()> {
     let file_second = seconds_of(std::fs::metadata(dir.join("f")).unwrap().modified().unwrap());
     let now_second = seconds_of(SystemTime::now());
     if index_second != file_second || file_second != now_second {
+        return None;
+    }
+    // The entry must be racy by the time it records: a slow machine can let `git add` finish in the second after the file
+    // was written, and an entry older than its index is not racily clean (neither Git nor the engine smudges it).
+    if index_mtime_second(&dir, "f") != index_second {
         return None;
     }
     std::thread::sleep(Duration::from_millis(1100));

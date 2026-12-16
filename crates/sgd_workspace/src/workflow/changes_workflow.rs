@@ -160,6 +160,7 @@ impl ChangesWorkflow {
         status: &RepositoryStatus,
         changed_inside: &HashSet<String>,
         inside_counts: &HashMap<String, usize>,
+        unknown_inside: &HashSet<String>,
     ) -> (Vec<Arc<FileItem>>, Vec<Arc<FileItem>>) {
         if changed_inside.is_empty() || status.submodule_content {
             // The status itself says which submodules changed inside: no counts either.
@@ -171,7 +172,12 @@ impl ChangesWorkflow {
             .filter(|change| change.is_unstaged())
             .map(|change| {
                 let count = (change.changed_inside).then(|| inside_counts.get(&change.path)).flatten();
-                Arc::new(FileItem::from_change_with_inside(change, false, count.map(|count| *count as i32)))
+                // a count that failed is not a count: the row says the changes inside are not known
+                let count = match count {
+                    None if unknown_inside.contains(&change.path) => Some(FileItem::INSIDE_UNKNOWN),
+                    other => other.map(|count| *count as i32),
+                };
+                Arc::new(FileItem::from_change_with_inside(change, false, count))
             })
             .collect();
         let staged = merged

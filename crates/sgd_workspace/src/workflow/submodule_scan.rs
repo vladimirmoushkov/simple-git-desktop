@@ -78,6 +78,8 @@ pub struct SubmoduleScan {
     list_task: Option<Task<()>>,
     changed_inside: HashSet<String>,
     inside_counts: HashMap<String, usize>,
+    /// The submodules whose count failed: their changes inside are not known.
+    unknown_inside: HashSet<String>,
 }
 
 impl EventEmitter<SubmoduleScanEvent> for SubmoduleScan {}
@@ -123,6 +125,12 @@ impl SubmoduleScan {
     /// How many changes each read submodule of the scanned checkout has inside (0: none).
     pub fn inside_counts(&self) -> &HashMap<String, usize> {
         &self.inside_counts
+    }
+
+    /// The submodules of `location`'s checkout whose changes inside could not be read (a failed or panicked count).
+    pub fn unknown_inside_for(&self, location: &RepositoryLocation) -> &HashSet<String> {
+        static EMPTY: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
+        if self.is_scanned(location) { &self.unknown_inside } else { &EMPTY }
     }
 
     fn is_scanned(&self, location: &RepositoryLocation) -> bool {
@@ -322,11 +330,14 @@ impl SubmoduleScan {
             .values()
             .filter_map(|entry| entry.inside.map(|count| (entry.submodule.path.clone(), count)))
             .collect();
-        if next == self.changed_inside && counts == self.inside_counts {
+        let unknown: HashSet<String> =
+            self.entries.values().filter(|entry| entry.failed).map(|entry| entry.submodule.path.clone()).collect();
+        if next == self.changed_inside && counts == self.inside_counts && unknown == self.unknown_inside {
             return;
         }
         self.changed_inside = next;
         self.inside_counts = counts;
+        self.unknown_inside = unknown;
         cx.emit(SubmoduleScanEvent::Changed);
         cx.notify();
     }

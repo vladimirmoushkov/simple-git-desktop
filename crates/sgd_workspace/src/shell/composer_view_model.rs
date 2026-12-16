@@ -140,10 +140,29 @@ impl ComposerViewModel {
         let drafts_task = Some(cx.spawn(async move |this, cx| {
             let loaded = load.await;
             this.update(cx, |this, cx| match loaded {
-                Ok(()) => this.on_drafts_loaded(cx),
+                Ok(Ok(())) => this.on_drafts_loaded(cx),
                 // A draft that was not read is not shown as empty: the error says so, and no draft is put in the box.
+                // Nothing is written to the drafts file until a later read succeeds (`read_drafts_again`): the
+                // messages of the other checkouts in it would be lost.
+                Ok(Err(reason)) => {
+                    this.drafts_task = None;
+                    this.drafts.block_saving();
+                    operations_for_drafts.update(cx, |tracker, cx| {
+                        tracker.report_error(
+                            crate::operations::OperationError::from_text(
+                                &format!(
+                                    "The saved commit messages could not be read ({reason}). Messages you type are not \
+                                     saved until they can be read again."
+                                ),
+                                Some("Reading the saved commit messages"),
+                            ),
+                            cx,
+                        )
+                    });
+                }
                 Err(error) => {
                     this.drafts_task = None;
+                    this.drafts.block_saving();
                     operations_for_drafts.update(cx, |tracker, cx| {
                         tracker.report_error(error.operation_error(Some("Reading the saved commit messages")), cx)
                     });
@@ -165,6 +184,7 @@ impl ComposerViewModel {
                 WorkspaceEvent::Refreshed { .. } => {
                     this.read_author(false, cx);
                     this.update_pending(cx);
+                    this.read_drafts_again(cx);
                 }
                 _ => {}
             }),
@@ -318,6 +338,29 @@ impl ComposerViewModel {
         if open.is_some_and(|open| PathKeys::same(Some(&open), Some(common_directory))) {
             self.set_message_from_draft("", cx);
         }
+    }
+
+    /// After a read of the drafts file failed, the next refresh tries again (quietly): once it succeeds the saved drafts
+    /// are merged in and saving starts.
+    fn read_drafts_again(&mut self, cx: &mut Context<Self>) {
+        if !self.drafts.is_saving_blocked() || self.drafts_task.is_some() {
+            return;
+        }
+        let drafts = self.drafts.clone();
+        let load = cx.background_spawn(crate::threading::caught(async move { drafts.load() }));
+        self.drafts_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            this.update(cx, |this, cx| {
+                this.drafts_task = None;
+                if matches!(loaded, Ok(Ok(()))) {
+                    this.on_drafts_loaded(cx);
+                    this.drafts.flush();
+                } else {
+                    this.drafts.block_saving();
+                }
+            })
+            .ok();
+        }));
     }
 
     fn on_drafts_loaded(&mut self, cx: &mut Context<Self>) {

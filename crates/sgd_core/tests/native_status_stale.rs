@@ -126,7 +126,11 @@ fn n7_a_filter_added_later_names_the_file_it_cannot_read() {
     touch(&checkout.join("x.bin"));
     touch(&checkout.join("y.txt"));
     let (_, got) = read(&checkout);
-    assert!(got.unread.iter().any(|unread| unread.path == "x.bin" && unread.reason.contains("filter")), "{:?}", got.unread);
+    assert!(
+        got.unread.iter().any(|unread| unread.path == "x.bin" && unread.reason.contains("filter")),
+        "{:?}",
+        got.unread
+    );
     assert!(got.unread.iter().all(|unread| unread.path != "y.txt"), "{:?}", got.unread);
     // A filter the configuration has no command for is not run by Git: the file is read as plain text.
     run(&checkout, &["config", "--unset", "filter.up.clean"]);

@@ -559,42 +559,14 @@ pub(crate) fn unreadable_include(config: &git2::Config) -> Option<Decline> {
     }
     for pattern in &patterns {
         for url in &urls {
-            match wildmatch(pattern.as_bytes(), url.as_bytes()) {
-                Some(false) => {}
-                _ => return declined(),
+            // config.c `include_by_remote_url`: wildmatch with WM_PATHNAME (`*` stays inside a path part, and a
+            // `**/` between slashes may match no folder at all).
+            if crate::native_patch::attributes::wildmatch(pattern.as_bytes(), url.as_bytes(), true, false) {
+                return declined();
             }
         }
     }
     None
-}
-
-/// Git's `wildmatch` without `WM_PATHNAME`: `*` and `**` match any text (slashes too), `?` any one character. None for a
-/// pattern with a bracket or a backslash, which this does not evaluate.
-fn wildmatch(pattern: &[u8], text: &[u8]) -> Option<bool> {
-    if pattern.iter().any(|byte| matches!(byte, b'[' | b'\\')) {
-        return None;
-    }
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) && pattern[p] != b'*' {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
-            star = Some((p, t));
-            p += 1;
-        } else if let Some((star_p, star_t)) = star {
-            p = star_p + 1;
-            t = star_t + 1;
-            star = Some((star_p, star_t + 1));
-        } else {
-            return Some(false);
-        }
-    }
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    Some(p == pattern.len())
 }
 
 fn config_bool(config: &git2::Config, key: &str) -> Option<bool> {
@@ -721,7 +693,11 @@ impl<'a> ConversionRules<'a> {
     /// What Git does to the working file of a tracked `path` on its way to the index (for a file whose stat data no
     /// longer fits its entry): the settled conversion, or why it cannot be told. Git's own attribute reading, the
     /// shared converter's plan.
-    fn classify(&self, converter: &Result<crate::native_patch::convert::Converter, String>, path: &str) -> Result<Class, String> {
+    fn classify(
+        &self,
+        converter: &Result<crate::native_patch::convert::Converter, String>,
+        path: &str,
+    ) -> Result<Class, String> {
         use crate::native_patch::attributes::Setting;
         let attributes = self.attributes.as_ref().map_err(|reason| reason.clone())?;
         let mut resolved = attributes.resolve(path, &self.index).map_err(|decline| decline.to_string())?;
@@ -736,7 +712,10 @@ impl<'a> ConversionRules<'a> {
             return Err("its working-tree-encoding converts it, which only Git applies".to_string());
         }
         let converter = converter.as_ref().map_err(|reason| reason.clone())?;
-        converter.plan(&resolved).map(Class::Plain).map_err(|other| format!("its {} attribute is not applied", other.attribute))
+        converter
+            .plan(&resolved)
+            .map(Class::Plain)
+            .map_err(|other| format!("its {} attribute is not applied", other.attribute))
     }
 
     /// The conversion of `path` (relative to the checkout, with `/`), or why it cannot be told.
@@ -849,12 +828,8 @@ fn read_status_with(
     status_settings_supported(&config)?;
     let mut exceptions = IndexExceptions::default();
     // Which files are untracked and which are ignored is decided here, by Git's rules (`native_ignore`), not by libgit2's.
-    let ignore = crate::native_ignore::Ignore::new(
-        &config,
-        git.standard_ignore_file()?,
-        &location.common_directory,
-        directory,
-    )?;
+    let ignore =
+        crate::native_ignore::Ignore::new(&config, git.standard_ignore_file()?, &location.common_directory, directory)?;
     let rules = ConversionRules::new(
         repo,
         &config,
@@ -1053,8 +1028,8 @@ fn collect_changes(
         index_time: index.map_or(0, |index| index.timestamp),
     };
     let (statuses, walked) = std::thread::scope(|scope| {
-        let walking = scope
-            .spawn(|| ignore.walk(&crate::native_ignore::Tracked::new(index, fold).with_stat(stat), threads));
+        let walking =
+            scope.spawn(|| ignore.walk(&crate::native_ignore::Tracked::new(index, fold).with_stat(stat), threads));
         let statuses = repo.statuses(Some(&mut options));
         let walked = walking.join().unwrap_or_else(|_| Err(Decline::new("the walk of the working folder failed")));
         (statuses, walked)
@@ -1063,7 +1038,9 @@ fn collect_changes(
     let mut walked = walked?;
     checkpoint(rules.stop)?;
     let verdicts = match index {
-        Some(index) => stale_verdicts(repo, directory, index, config, rules, std::mem::take(&mut walked.stale), exceptions)?,
+        Some(index) => {
+            stale_verdicts(repo, directory, index, config, rules, std::mem::take(&mut walked.stale), exceptions)?
+        }
         None => HashMap::new(),
     };
     let mut seen: HashSet<String> = HashSet::new();
@@ -1233,9 +1210,12 @@ fn collect_changes(
         }
         match verdict {
             Verdict::Modified => {
-                changes.push(workspace_change(path, git2::Status::WT_MODIFIED).or_decline("a change is not described")?);
+                changes
+                    .push(workspace_change(path, git2::Status::WT_MODIFIED).or_decline("a change is not described")?);
             }
-            Verdict::Unread(reason) => exceptions.unread.push(UnreadPath { path: path.clone(), reason: reason.clone() }),
+            Verdict::Unread(reason) => {
+                exceptions.unread.push(UnreadPath { path: path.clone(), reason: reason.clone() })
+            }
             Verdict::Clean => {}
         }
     }
@@ -1391,7 +1371,8 @@ fn stale_verdicts(
                 let _ = reason;
             }
             Err(reason) => {
-                verdicts.insert(item.path, Verdict::Unread(format!("it could not be compared with its entry ({reason})")));
+                verdicts
+                    .insert(item.path, Verdict::Unread(format!("it could not be compared with its entry ({reason})")));
             }
         }
     }

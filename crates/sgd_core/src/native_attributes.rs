@@ -189,9 +189,8 @@ pub(crate) fn named_file(config: &git2::Config, key: &str, xdg: Option<PathBuf>)
     if !entry.has_value() {
         return Err(Decline::new(format!("{key} has no value")));
     }
-    let value = std::str::from_utf8(entry.value_bytes())
-        .map_err(|_| Decline::new(format!("{key} is not text")))?
-        .to_string();
+    let value =
+        std::str::from_utf8(entry.value_bytes()).map_err(|_| Decline::new(format!("{key} is not text")))?.to_string();
     if value.is_empty() {
         return Ok(None);
     }

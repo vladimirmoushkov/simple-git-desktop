@@ -22,12 +22,12 @@
 //! What is declined (the whole status, with the reason): a `.gitignore` that is a link or a folder, a file with a NUL
 //! byte or above 16 MiB (Git skips a large one with a warning), `core.excludesFile` in a form Git resolves elsewhere.
 
-use crate::native_patch::attributes::{Pattern, match_basename, match_pathname, named_file};
-use crate::process::Decline;
 use crate::Git;
 use crate::index::{IndexEntry, IndexFile};
-use crate::native_stale::{Stale, StatRules};
 use crate::model::RepositoryLocation;
+use crate::native_patch::attributes::{Pattern, match_basename, match_pathname, named_file};
+use crate::native_stale::{Stale, StatRules};
+use crate::process::Decline;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -177,7 +177,8 @@ impl Ignore {
             found: Walked,
             failed: Option<Decline>,
         }
-        let work = Mutex::new(Work { queue: vec![(String::new(), false)], busy: 0, found: Walked::default(), failed: None });
+        let work =
+            Mutex::new(Work { queue: vec![(String::new(), false)], busy: 0, found: Walked::default(), failed: None });
         let wake = Condvar::new();
         std::thread::scope(|scope| {
             for _ in 0..threads.max(1) {
@@ -256,9 +257,8 @@ impl Ignore {
                 continue;
             }
             let path = if directory.is_empty() { name.to_string() } else { format!("{directory}/{name}") };
-            let kind = entry
-                .file_type()
-                .map_err(|error| Decline::transient(format!("{path} could not be read ({error})")))?;
+            let kind =
+                entry.file_type().map_err(|error| Decline::transient(format!("{path} could not be read ({error})")))?;
             if only_tracked && kind.is_symlink() {
                 continue;
             }
@@ -407,7 +407,8 @@ pub(crate) struct Walked {
 /// A file Git reads for patterns: None when it is missing. `no_follow` is a `.gitignore` of the checkout, which Git
 /// opens without following links (and skips with a warning); it is declined here, as `.gitattributes` are.
 fn read_file(file: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, Decline> {
-    let transient = |error: std::io::Error| Decline::transient(format!("{} could not be read ({error})", file.display()));
+    let transient =
+        |error: std::io::Error| Decline::transient(format!("{} could not be read ({error})", file.display()));
     let metadata = match std::fs::symlink_metadata(file) {
         Ok(metadata) => metadata,
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
@@ -566,7 +567,9 @@ impl IgnoreSetup {
         if bare.is_empty()
             || bare.starts_with('/')
             || bare.contains('\\')
-            || bare.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git"))
+            || bare
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git"))
         {
             return IgnoreAnswer::CannotTell(format!("{path} is not a path inside the working folder"));
         }

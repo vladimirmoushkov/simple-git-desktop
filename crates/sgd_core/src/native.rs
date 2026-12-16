@@ -1524,7 +1524,7 @@ pub(crate) fn can_read_commit_objects(repo: &Repository, location: &RepositoryLo
 
 /// As `can_read_commit_objects`; a shallow repository is allowed where only the commits that exist are walked: the
 /// history ends at the boundary, as Git's does.
-fn can_read_objects(repo: &Repository, location: &RepositoryLocation, allow_shallow: bool) -> bool {
+pub(crate) fn can_read_objects(repo: &Repository, location: &RepositoryLocation, allow_shallow: bool) -> bool {
     let at_git_directory = same_path(repo.path(), &location.git_directory) && repo.is_bare() == location.is_bare;
     let at_common = same_path(repo.path(), &location.common_directory)
         && !same_path(&location.common_directory, &location.git_directory);
@@ -1537,7 +1537,7 @@ fn can_read_objects(repo: &Repository, location: &RepositoryLocation, allow_shal
 /// How `%aI` prints UTC for this Git: `Some(true)` is `Z` (Git 2.46 and later), `Some(false)` is `+00:00` (before
 /// 2.44), None is Git 2.44-2.45, where it differs by case (the caller asks Git). The built-in engine has no Git to
 /// ask: its dates are the 2.46 format by contract (`Z`), and it never reads a version.
-fn date_zulu(git: &Git) -> Option<Option<bool>> {
+pub(crate) fn date_zulu(git: &Git) -> Option<Option<bool>> {
     if git.is_native() {
         return Some(Some(true));
     }
@@ -1552,7 +1552,7 @@ fn date_zulu(git: &Git) -> Option<Option<bool>> {
 }
 
 /// `%aI`: ISO 8601 with the author's offset. Git prints UTC as `Z` from 2.46 and as `+00:00` up to 2.43.
-fn iso_date(seconds: i64, offset_minutes: i32, zulu: bool) -> String {
+pub(crate) fn iso_date(seconds: i64, offset_minutes: i32, zulu: bool) -> String {
     let local = seconds + offset_minutes as i64 * 60;
     let days = local.div_euclid(86_400);
     let second_of_day = local.rem_euclid(86_400);
@@ -1582,7 +1582,7 @@ fn iso_date(seconds: i64, offset_minutes: i32, zulu: bool) -> String {
 
 /// pretty.c `format_subject` for `%s`: skip blank lines, then join the lines of the first paragraph with one space,
 /// each without trailing white space (C#: `GitSubject`).
-fn git_subject(message: &str) -> String {
+pub(crate) fn git_subject(message: &str) -> String {
     const WHITESPACE: [char; 5] = [' ', '\t', '\r', '\u{b}', '\u{c}'];
     let lines: Vec<&str> = message.split('\n').collect();
     let mut index = 0;
@@ -1605,13 +1605,13 @@ fn git_subject(message: &str) -> String {
 
 /// The character sets a commit's `encoding` header can name that History converts, as `git log --encoding=UTF-8` does.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Charset {
+pub(crate) enum Charset {
     Utf8,
     Latin1,
     Windows1252,
 }
 
-fn charset_of(commit: &git2::Commit) -> Option<Charset> {
+pub(crate) fn charset_of(commit: &git2::Commit) -> Option<Charset> {
     match commit.message_encoding() {
         Ok(None) | Ok(Some("")) => Some(Charset::Utf8),
         Ok(Some(name)) => match name.to_ascii_lowercase().as_str() {
@@ -1633,7 +1633,7 @@ const WINDOWS_1252_HIGH: [u16; 32] = [
 /// `bytes` as UTF-8 text. A message with no header, or one that says UTF-8, is shown as it is (invalid bytes as
 /// U+FFFD, which is how Git's output reaches the app); None where Git's conversion would fail (a byte the character
 /// set does not define: Git then shows the text unconverted, which this does not guess).
-fn decode_text(charset: Charset, bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_text(charset: Charset, bytes: &[u8]) -> Option<String> {
     match charset {
         Charset::Utf8 => Some(String::from_utf8_lossy(bytes).into_owned()),
         Charset::Latin1 => Some(bytes.iter().map(|&byte| char::from(byte)).collect()),
@@ -1651,7 +1651,7 @@ fn decode_text(charset: Charset, bytes: &[u8]) -> Option<String> {
 
 /// The author's name and the message of a commit, as UTF-8 (`git log --encoding=UTF-8`). None for a character set
 /// this does not convert.
-fn commit_texts(commit: &git2::Commit) -> Option<(String, String)> {
+pub(crate) fn commit_texts(commit: &git2::Commit) -> Option<(String, String)> {
     let charset = charset_of(commit)?;
     Some((decode_text(charset, commit.author().name_bytes())?, decode_text(charset, commit.message_bytes())?))
 }
@@ -1661,7 +1661,7 @@ fn commit_texts(commit: &git2::Commit) -> Option<(String, String)> {
 /// parents are queued once. Returns the `wanted` IDs after the first `skip` that `keep` (a test of the message)
 /// accepts, fewer when the history ends; `within` limits the walk to a set of commits (the commits of a range). None
 /// where the answer cannot be given (a message that is not UTF-8 when `keep` needs it).
-fn walk_order(
+pub(crate) fn walk_order(
     repo: &Repository,
     first: Oid,
     within: Option<&HashSet<Oid>>,
@@ -1731,7 +1731,7 @@ pub(crate) fn commit_record(repo: &Repository, id: Oid, zulu: Option<bool>) -> O
 
 /// A handle for reading commits, or None where Git could answer differently (a replaced or grafted commit,
 /// `log.showSignature`). A shallow repository's history ends at its boundary, as Git's does.
-fn commit_reader<'a>(git: &'a Git, location: &RepositoryLocation) -> Option<(Lease<'a>, Option<bool>)> {
+pub(crate) fn commit_reader<'a>(git: &'a Git, location: &RepositoryLocation) -> Option<(Lease<'a>, Option<bool>)> {
     git.standard_attribute_files()?;
     let zulu = date_zulu(git)?;
     let lease = git.engine().open(git, &object_directory(location), location)?;
@@ -1768,7 +1768,7 @@ pub(crate) enum RangeExclude<'a> {
 }
 
 /// The commits of `include` that the excluded side does not contain, as `git rev-list` sees them.
-fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<HashSet<Oid>> {
+pub(crate) fn range_set(repo: &Repository, include: Oid, exclude: &RangeExclude) -> Option<HashSet<Oid>> {
     let mut walk = repo.revwalk().ok()?;
     walk.push(include).ok()?;
     match exclude {

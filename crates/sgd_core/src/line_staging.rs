@@ -455,6 +455,11 @@ impl Git {
     }
 
     fn line_staging_blocker_in(&self, worktree: &std::path::Path, path: &str) -> Result<Option<String>> {
+        if self.is_native() {
+            return crate::native_picks::line_staging_blocker(self, worktree, path).map_err(|decline| {
+                crate::process::unsupported_error("check whether lines can be staged", decline.to_string())
+            });
+        }
         let result = self.run(worktree, &["check-attr", "-z", "filter", "diff", "--", path])?;
         result.ensure_success(&[])?;
         let fields: Vec<&str> = result.output.split('\0').collect();

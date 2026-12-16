@@ -29,6 +29,7 @@ mod native;
 mod native_lfs;
 mod native_open;
 mod native_patch;
+mod native_picks;
 mod native_renames;
 pub mod native_write;
 mod network;

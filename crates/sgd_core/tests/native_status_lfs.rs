@@ -199,7 +199,11 @@ fn quoted_patterns_notes_and_negations_in_attribute_files_are_read_as_git_reads_
     // Only the quoted pattern sent a file through the filter.
     assert!(pointer_of(&path, "my file.bin").starts_with(b"version https://git-lfs.github.com/spec/v1"));
     for plain in ["a.note", "neg.dat"] {
-        assert_eq!(run(&path, &["cat-file", "-s", &format!("HEAD:{plain}")]).trim(), "3000", "{plain} is stored as it is");
+        assert_eq!(
+            run(&path, &["cat-file", "-s", &format!("HEAD:{plain}")]).trim(),
+            "3000",
+            "{plain} is stored as it is"
+        );
     }
     assert_same(&path, "a fresh commit");
     std::thread::sleep(std::time::Duration::from_millis(60));

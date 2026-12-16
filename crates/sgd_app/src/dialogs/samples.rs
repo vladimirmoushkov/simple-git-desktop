@@ -18,8 +18,8 @@ use sgd_workspace::platform::OsInfo;
 use sgd_workspace::shell::ShellViewModel;
 use sgd_workspace::signin::{
     CertificateDialog, CertificatePrompt, CredentialsDialog, CredentialsPrompt, CredentialsReason, EngineToken,
-    HostKeyChangedDialog, HostKeyChangedPrompt, PassphraseDialog, PassphrasePrompt, UnknownHostDialog,
-    UnknownHostPrompt, WindowsAccountDialog, WindowsAccountPrompt,
+    HostKeyChangedDialog, HostKeyChangedPrompt, PassphraseDialog, PassphrasePrompt, RedirectPrompt,
+    RedirectRefusedDialog, UnknownHostDialog, UnknownHostPrompt, WindowsAccountDialog, WindowsAccountPrompt,
 };
 use sgd_workspace::workflow::{
     CherryPickDialog, CherryPickPlan, CommitEditorDialog, SquashDialog, SquashPlan, StashDialog, UndoCommitDialog,
@@ -215,6 +215,8 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 host: "git.example.com".into(),
                 username: None,
                 reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
             },
             true,
             OsInfo::current(),
@@ -225,6 +227,20 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 host: "github.com".into(),
                 username: Some("alex-example".into()),
                 reason: CredentialsReason::Rejected,
+                saved_refused: true,
+                username_locked: false,
+            },
+            true,
+            OsInfo::current(),
+        )),
+        "signin-credentials-http" => over!(CredentialsDialog::new(
+            CredentialsPrompt {
+                url: "http://git.internal.example.com:8080/team/orchard-planner.git".into(),
+                host: "git.internal.example.com".into(),
+                username: Some("alex-example".into()),
+                reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: true,
             },
             true,
             OsInfo::current(),
@@ -235,6 +251,8 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
                 host: "git.internal.engineering.orchard-planner.example.com".into(),
                 username: Some("alexandra.example-with-a-long-account-name".into()),
                 reason: CredentialsReason::Rejected,
+                saved_refused: false,
+                username_locked: false,
             },
             false,
             OsInfo::current(),
@@ -250,7 +268,33 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             fingerprint: "SHA256:uNiVeRsAlLySuRpRiSiNgLyLoNgFiNgErPrInTbAsE64TeXtHeRe".into(),
             known_key_types: vec!["ssh-rsa".into()],
             known_hosts_file: PathBuf::from("C:/Users/example/.ssh/known_hosts"),
+            alias: None,
+            strict: false,
             token: EngineToken::none(),
+        })),
+        "signin-unknown-host-strict" => over!(UnknownHostDialog::new(UnknownHostPrompt {
+            host: "git.example.com".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:uNiVeRsAlLySuRpRiSiNgLyLoNgFiNgErPrInTbAsE64TeXtHeRe".into(),
+            known_key_types: Vec::new(),
+            known_hosts_file: PathBuf::from("C:/Users/example/.ssh/known_hosts"),
+            alias: Some("orchard-git".into()),
+            strict: true,
+            token: EngineToken::none(),
+        })),
+        "signin-host-key-revoked" => over!(HostKeyChangedDialog::new(HostKeyChangedPrompt {
+            host: "git.example.com".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:uNiVeRsAlLySuRpRiSiNgLyLoNgFiNgErPrInTbAsE64TeXtHeRe".into(),
+            known_fingerprints: Vec::new(),
+            revoked: true,
+            known_hosts_file: Some(PathBuf::from("C:/Users/example/.ssh/known_hosts")),
+        })),
+        "signin-redirect" => over!(RedirectRefusedDialog::new(RedirectPrompt {
+            from: "https://git.example.com".into(),
+            to: "https://git-new.example.net/team/orchard-planner.git".into(),
         })),
         "signin-host-key-changed" => over!(HostKeyChangedDialog::new(HostKeyChangedPrompt {
             host: "git.example.com".into(),
@@ -262,13 +306,25 @@ pub fn show(name: &str, shell: &Entity<ShellViewModel>, cx: &mut App) -> bool {
             known_hosts_file: Some(PathBuf::from("C:/Users/example/.ssh/known_hosts")),
         })),
         "signin-windows-account" => {
-            over!(WindowsAccountDialog::new(WindowsAccountPrompt { host: "tfs.internal.example.com".into() }))
+            over!(WindowsAccountDialog::new(WindowsAccountPrompt {
+                host: "tfs.internal.example.com".into(),
+                origin: "https://tfs.internal.example.com".into(),
+            }))
         }
         "signin-certificate" => over!(CertificateDialog::new(CertificatePrompt {
             host: "git.internal.example.com".into(),
             port: Some(8443),
             fingerprint:
                 "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89".into(),
+            replaces: None,
+            token: EngineToken::none(),
+        })),
+        "signin-certificate-replaces" => over!(CertificateDialog::new(CertificatePrompt {
+            host: "git.internal.example.com".into(),
+            port: Some(8443),
+            fingerprint:
+                "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89".into(),
+            replaces: Some("SHA256:oLdCeRtIfIcAtEfInGeRpRiNtThAtWaSsAvEdBeFoRe0000000".into()),
             token: EngineToken::none(),
         })),
         "github-accounts-two" => show_accounts(shell, SampleAccounts::Listed(&["alex-example", "alex-work"]), cx),

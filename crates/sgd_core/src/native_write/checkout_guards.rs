@@ -32,8 +32,14 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
     };
     let mut out = Vec::new();
     for delta in diff.deltas() {
-        let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()).and_then(Path::to_str) else {
-            continue;
+        // a path that is not text is refused, never skipped: its working file and index entry would not be looked at
+        let raw = delta.new_file().path_bytes().or_else(|| delta.old_file().path_bytes());
+        let Some(path) = raw.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
+            return Err(unsupported_error(
+                "switch branches",
+                "a path that is not valid UTF-8 text is in the way; this engine cannot look after such files; nothing was changed"
+                    .to_string(),
+            ));
         };
         let (old, new) = match delta.status() {
             Delta::Added => (None, side(delta.new_file())),
@@ -43,7 +49,19 @@ pub fn changes(repo: &Repository, from: Option<&Tree<'_>>, to: &Tree<'_>) -> Res
         out.push(Change { path: path.to_string(), old, new });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    // a change of kind (a file that becomes a link, or the reverse) comes as a deletion and an addition of one path:
+    // it is one change, with both sides, or a staged deletion would pass as "already what the target has"
+    let mut merged: Vec<Change> = Vec::with_capacity(out.len());
+    for change in out {
+        match merged.last_mut() {
+            Some(last) if last.path == change.path => {
+                last.old = last.old.or(change.old);
+                last.new = last.new.or(change.new);
+            }
+            _ => merged.push(change),
+        }
+    }
+    Ok(merged)
 }
 
 /// Git's wording for a switch that would lose local changes.

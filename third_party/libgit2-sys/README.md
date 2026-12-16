@@ -1,7 +1,7 @@
 # libgit2-sys, patched
 
-This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in five files
-(`sysdir.c`, `transports/winhttp.c`, `util/net.c`, `config.c`, `config_file.c`; the list below says which change does what). It replaces the crates.io
+This folder is the published crate **libgit2-sys 0.18.8+1.9.7** (libgit2 1.9.7) with changes to libgit2 in six files
+(`sysdir.c`, `transports/winhttp.c`, `transports/http.c`, `util/net.c`, `config.c`, `config_file.c`; the list below says which change does what). It replaces the crates.io
 copy through `[patch.crates-io]` in the workspace `Cargo.toml`. It holds exactly the files of the published crate (686 files,
 9.8 MB), plus this README; the `.crate` file's SHA-256 (`7f7c568b25d7489bc3fb2988ed69ab111d2944d2f5fec3d5c987fe545ea97b50`)
 is the checksum `Cargo.lock` had before the patch. `.gitattributes` marks the folder `-text`, so Git keeps the bytes as they
@@ -97,7 +97,19 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  #ifndef WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
  #define WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH 0
  #endif
-@@ -157,6 +165,17 @@
+@@ -115,7 +123,10 @@
+ 	unsigned sent_request : 1,
+ 		received_response : 1,
+ 		chunked : 1,
+-		status_sending_request_reached: 1;
++		status_sending_request_reached: 1,
++		another_certificate: 1;
++	/* Simple Git Desktop: the certificate accepted for this request so far (DER), or NULL (see winhttp_status) */
++	git_str *accepted;
+ } winhttp_stream;
+ 
+ typedef struct {
+@@ -157,6 +168,17 @@
  		goto done;
  	}
  
@@ -115,7 +127,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	if ((error = user_len = git_utf8_to_16_alloc(&user, c->username)) < 0)
  		goto done;
  
-@@ -218,15 +237,27 @@
+@@ -218,15 +240,27 @@
  	const char *username,
  	const char *password)
  {
@@ -147,7 +159,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  static int acquire_fallback_cred(
  	git_credential **cred,
  	const char *url,
-@@ -282,8 +313,15 @@
+@@ -282,8 +316,15 @@
  
  	return error;
  }
@@ -165,7 +177,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  {
  	int error;
  	winhttp_subtransport *t = OWNING_SUBTRANSPORT(s);
-@@ -307,15 +345,28 @@
+@@ -307,15 +348,28 @@
  		return -1;
  	}
  
@@ -195,7 +207,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (error < 0 && git_error_last()->klass == GIT_ERROR_NONE)
  		git_error_set(GIT_ERROR_HTTP, "user cancelled certificate check");
-@@ -378,8 +429,9 @@
+@@ -378,8 +432,9 @@
  	BOOL peerdist = FALSE;
  	int error = -1;
  	unsigned long disable_redirects = WINHTTP_DISABLE_REDIRECTS;
@@ -207,7 +219,247 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	DWORD autologon_policy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
  
  	const char *service_url = s->service_url;
-@@ -782,8 +834,9 @@
+@@ -499,6 +554,16 @@
+ 	/* Disable WinHTTP redirects so we can handle them manually. Why, you ask?
+ 	 * http://social.msdn.microsoft.com/Forums/windowsdesktop/en-US/b2ff8879-ab9f-4218-8f09-16d25dff87ae
+ 	 */
++	/*
++	 * Simple Git Desktop: while no credential for the server (and none for a proxy) is set, WinHTTP's own
++	 * authentication is off too. With it on, WinHTTP answers a Negotiate or NTLM challenge by itself and sends the first
++	 * message of the Windows account before the person approved it. The challenge is read from the response headers
++	 * instead (parse_unauthorized_response), and the credential that is set afterwards (a password, or the Windows
++	 * account once approved) turns it back on for the replay.
++	 */
++	if (!t->server.cred && !t->proxy.cred)
++		disable_redirects |= WINHTTP_DISABLE_AUTHENTICATION;
++
+ 	if (!WinHttpSetOption(s->request,
+ 		WINHTTP_OPTION_DISABLE_FEATURE,
+ 		&disable_redirects,
+@@ -597,46 +662,134 @@
+ 	return error;
+ }
+ 
++/* Whether `token` (of `length` characters) is the authentication scheme `name`, in any case. */
++static int auth_scheme_is(const wchar_t *token, size_t length, const wchar_t *name)
++{
++	size_t name_length = wcslen(name);
++
++	return length == name_length && _wcsnicmp(token, name, length) == 0;
++}
++
++/*
++ * Simple Git Desktop: reads the schemes of the server's (or the proxy's) challenge from the response headers
++ * (WWW-Authenticate, Proxy-Authenticate). WinHttpQueryAuthSchemes does not answer while WinHTTP's own authentication is
++ * off (see winhttp_stream_connect), and the schemes are all that is needed here.
++ */
+ static int parse_unauthorized_response(
+ 	int *allowed_types,
+ 	int *allowed_mechanisms,
+-	HINTERNET request)
+-{
+-	DWORD supported, first, target;
++	HINTERNET request,
++	int proxy)
++{
++	DWORD query = proxy ? WINHTTP_QUERY_PROXY_AUTHENTICATE : WINHTTP_QUERY_WWW_AUTHENTICATE;
++	DWORD index = 0;
++	int supported = 0;
++	int header;
+ 
+ 	*allowed_types = 0;
+ 	*allowed_mechanisms = 0;
+ 
+-	/* WinHttpQueryHeaders() must be called before WinHttpQueryAuthSchemes().
+-	 * We can assume this was already done, since we know we are unauthorized.
+-	 */
+-	if (!WinHttpQueryAuthSchemes(request, &supported, &first, &target)) {
+-		git_error_set(GIT_ERROR_OS, "failed to parse supported auth schemes");
+-		return GIT_EAUTH;
+-	}
+-
+-	if (WINHTTP_AUTH_SCHEME_NTLM & supported) {
++	for (header = 0; header < 16; header++) {
++		wchar_t value[1024];
++		DWORD size = sizeof(value) - sizeof(wchar_t);
++		const wchar_t *p, *token = NULL;
++		int quoted = 0, at_start = 1;
++
++		if (!WinHttpQueryHeaders(request, query, WINHTTP_HEADER_NAME_BY_INDEX, value, &size, &index))
++			break;
++
++		value[size / sizeof(wchar_t)] = L'\0';
++
++		/* words that are not inside quotes and start a challenge: after the start or a comma */
++		for (p = value;; p++) {
++			wchar_t c = *p;
++
++			if (quoted) {
++				if (c == L'"')
++					quoted = 0;
++				else if (c == L'\\' && p[1])
++					p++;
++				if (!c)
++					break;
++				continue;
++			}
++
++			if (c == L'"') {
++				quoted = 1;
++				token = NULL;
++				continue;
++			}
++
++			if (c == L' ' || c == L'\t' || c == L',' || c == L'\0') {
++				if (token && at_start) {
++					size_t length = (size_t)(p - token);
++
++					if (auth_scheme_is(token, length, L"NTLM"))
++						supported |= GIT_WINHTTP_AUTH_NTLM;
++					else if (auth_scheme_is(token, length, L"Negotiate"))
++						supported |= GIT_WINHTTP_AUTH_NEGOTIATE;
++					else if (auth_scheme_is(token, length, L"Basic"))
++						supported |= GIT_WINHTTP_AUTH_BASIC;
++					else if (auth_scheme_is(token, length, L"Digest"))
++						supported |= GIT_WINHTTP_AUTH_DIGEST;
++				}
++
++				if (token)
++					at_start = 0;
++
++				if (c == L',')
++					at_start = 1;
++
++				token = NULL;
++
++				if (!c)
++					break;
++				continue;
++			}
++
++			if (!token)
++				token = p;
++		}
++	}
++
++	if (supported & GIT_WINHTTP_AUTH_NTLM) {
+ 		*allowed_types |= GIT_CREDENTIAL_USERPASS_PLAINTEXT;
+ 		*allowed_types |= GIT_CREDENTIAL_DEFAULT;
+ 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_NTLM;
+ 	}
+ 
+-	if (WINHTTP_AUTH_SCHEME_NEGOTIATE & supported) {
++	if (supported & GIT_WINHTTP_AUTH_NEGOTIATE) {
+ 		*allowed_types |= GIT_CREDENTIAL_DEFAULT;
+ 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_NEGOTIATE;
+ 	}
+ 
+-	if (WINHTTP_AUTH_SCHEME_BASIC & supported) {
++	if (supported & GIT_WINHTTP_AUTH_BASIC) {
+ 		*allowed_types |= GIT_CREDENTIAL_USERPASS_PLAINTEXT;
+ 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_BASIC;
+ 	}
+ 
+-	if (WINHTTP_AUTH_SCHEME_DIGEST & supported) {
++	if (supported & GIT_WINHTTP_AUTH_DIGEST) {
+ 		*allowed_types |= GIT_CREDENTIAL_USERPASS_PLAINTEXT;
+ 		*allowed_mechanisms |= GIT_WINHTTP_AUTH_DIGEST;
+ 	}
+ 
+ 	return 0;
++}
++
++/*
++ * Simple Git Desktop: a WinHTTP operation that failed. A timeout (ERROR_WINHTTP_TIMEOUT) is GIT_TIMEOUT, so the caller
++ * tells it by the code and not by the words of a system message; anything else is the usual OS error.
++ */
++static int winhttp_failure(const char *what, DWORD code)
++{
++	if (code == ERROR_WINHTTP_TIMEOUT) {
++		git_error_set(GIT_ERROR_HTTP, "the request timed out (%s)", what);
++		return GIT_TIMEOUT;
++	}
++
++	SetLastError(code);
++	git_error_set(GIT_ERROR_OS, "%s", what);
++	return -1;
+ }
+ 
+ static int write_chunk(HINTERNET request, const char *buffer, size_t len)
+@@ -654,8 +807,7 @@
+ 		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
+ 		&bytes_written)) {
+ 		git_str_dispose(&buf);
+-		git_error_set(GIT_ERROR_OS, "failed to write chunk header");
+-		return -1;
++		return winhttp_failure("failed to write chunk header", GetLastError());
+ 	}
+ 
+ 	git_str_dispose(&buf);
+@@ -664,16 +816,14 @@
+ 	if (!WinHttpWriteData(request,
+ 		buffer, (DWORD)len,
+ 		&bytes_written)) {
+-		git_error_set(GIT_ERROR_OS, "failed to write chunk");
+-		return -1;
++		return winhttp_failure("failed to write chunk", GetLastError());
+ 	}
+ 
+ 	/* Chunk footer */
+ 	if (!WinHttpWriteData(request,
+ 		"\r\n", 2,
+ 		&bytes_written)) {
+-		git_error_set(GIT_ERROR_OS, "failed to write chunk footer");
+-		return -1;
++		return winhttp_failure("failed to write chunk footer", GetLastError());
+ 	}
+ 
+ 	return 0;
+@@ -739,10 +889,41 @@
+ 
+ 			break;
+ 
+-		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+-			((winhttp_stream *) ctx)->status_sending_request_reached = 1;
++		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: {
++			winhttp_stream *s = (winhttp_stream *) ctx;
++
++			s->status_sending_request_reached = 1;
++
++			/*
++			 * Simple Git Desktop: when the request is sent again after a certificate was accepted (its checks are off then,
++			 * on a new connection), the certificate of that connection is read before anything is sent. If it is not
++			 * the accepted one, the request handle is closed here: no password, no header and no body reach that server.
++			 * A proxy that has not opened TLS yet answers ERROR_WINHTTP_INCORRECT_HANDLE_STATE: nothing to compare
++			 * then, and the check after the request stays.
++			 */
++			if (s->accepted && s->accepted->size > 0 && s->request) {
++				PCERT_CONTEXT cert_ctx = NULL;
++				DWORD cert_ctx_size = sizeof(cert_ctx);
++
++				if (WinHttpQueryOption(s->request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
++					cert_ctx) {
++					int same = (s->accepted->size == cert_ctx->cbCertEncoded &&
++						memcmp(s->accepted->ptr, cert_ctx->pbCertEncoded, s->accepted->size) == 0);
++
++					CertFreeCertificateContext(cert_ctx);
++
++					if (!same) {
++						HINTERNET request = s->request;
++
++						s->another_certificate = 1;
++						s->request = NULL;
++						WinHttpCloseHandle(request);
++					}
++				}
++			}
+ 
+ 			break;
++		}
+ 	}
+ }
+ 
+@@ -782,8 +963,9 @@
  	git_str ipv6 = GIT_STR_INIT, ua = GIT_STR_INIT;
  	const char *host;
  	int error = -1;
@@ -219,16 +471,31 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	bool has_ua = true;
  	DWORD protocols =
  		WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 |
-@@ -925,7 +978,7 @@
+@@ -925,7 +1107,7 @@
  	return success ? 0 : -1;
  }
  
 -static int send_request(winhttp_stream *s, size_t len, bool chunked)
-+static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
++static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
  {
  	int request_failed = 1, error, attempts = 0;
  	DWORD ignore_flags, send_request_error;
-@@ -960,7 +1013,7 @@
+@@ -947,8 +1129,12 @@
+ 					client_cert_requested = 1;
+ 					break;
+ 				default:
+-					git_error_set(GIT_ERROR_OS, "failed to send request");
+-					return -1;
++					if (s->another_certificate) {
++						git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
++						return GIT_ECERTIFICATE;
++					}
++
++					return winhttp_failure("failed to send request", send_request_error);
+ 			}
+ 		}
+ 
+@@ -960,7 +1146,7 @@
  		if (!cert_valid ||
  			(!request_failed && s->status_sending_request_reached)) {
  			git_error_clear();
@@ -237,10 +504,22 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				if (git_error_last()->klass == GIT_ERROR_NONE)
  					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
  
-@@ -995,6 +1048,41 @@
+@@ -995,8 +1181,56 @@
  	return error;
  }
  
++static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
++{
++	int error;
++
++	s->another_certificate = 0;
++	s->accepted = accepted;
++	error = send_request_loop(s, len, chunked, accepted);
++	s->accepted = NULL;
++
++	return error;
++}
++
 +static int send_request(winhttp_stream *s, size_t len, bool chunked)
 +{
 +	git_str accepted = GIT_STR_INIT;
@@ -278,8 +557,20 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +
  static int acquire_credentials(
  	HINTERNET request,
++	int proxy,
  	winhttp_server *server,
-@@ -1032,13 +1120,10 @@
+ 	const char *url_str,
+ 	git_credential_acquire_cb cred_cb,
+@@ -1005,7 +1239,7 @@
+ 	int allowed_types;
+ 	int error = 1;
+ 
+-	if (parse_unauthorized_response(&allowed_types, &server->auth_mechanisms, request) < 0)
++	if (parse_unauthorized_response(&allowed_types, &server->auth_mechanisms, request, proxy) < 0)
+ 		return -1;
+ 
+ 	if (allowed_types) {
+@@ -1032,13 +1266,10 @@
  				return error;
  		}
  
@@ -297,7 +588,37 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1220,19 +1305,52 @@
+@@ -1098,8 +1329,7 @@
+ 			if (!WinHttpWriteData(s->request,
+ 				"0\r\n\r\n", 5,
+ 				&bytes_written)) {
+-				git_error_set(GIT_ERROR_OS, "failed to write final chunk");
+-				return -1;
++				return winhttp_failure("failed to write final chunk", GetLastError());
+ 			}
+ 		}
+ 		else if (s->post_body) {
+@@ -1131,8 +1361,7 @@
+ 				if (!WinHttpWriteData(s->request, buffer,
+ 					bytes_read, &bytes_written)) {
+ 					git__free(buffer);
+-					git_error_set(GIT_ERROR_OS, "failed to write data");
+-					return -1;
++					return winhttp_failure("failed to write data", GetLastError());
+ 				}
+ 
+ 				len -= bytes_read;
+@@ -1147,8 +1376,7 @@
+ 		}
+ 
+ 		if (!WinHttpReceiveResponse(s->request, 0)) {
+-			git_error_set(GIT_ERROR_OS, "failed to receive response");
+-			return -1;
++			return winhttp_failure("failed to receive response", GetLastError());
+ 		}
+ 
+ 		/* Verify that we got a 200 back */
+@@ -1220,19 +1448,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -359,7 +680,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1359,17 @@
+@@ -1241,11 +1502,18 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {
@@ -373,6 +694,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +
 +			if (!error)
 +				error = acquire_credentials(s->request,
++					0,
 +					&t->server,
 +					address.ptr,
 +					t->owner->connect_opts.callbacks.credentials,
@@ -382,12 +704,40 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  			if (error < 0) {
  				return error;
+@@ -1256,6 +1524,7 @@
+ 			}
+ 		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
+ 			int error = acquire_credentials(s->request,
++				1,
+ 				&t->proxy,
+ 				t->owner->connect_opts.proxy_opts.url,
+ 				t->owner->connect_opts.proxy_opts.credentials,
+@@ -1310,8 +1579,7 @@
+ 		(DWORD)buf_size,
+ 		&dw_bytes_read))
+ 	{
+-		git_error_set(GIT_ERROR_OS, "failed to read data");
+-		return -1;
++		return winhttp_failure("failed to read data", GetLastError());
+ 	}
+ 
+ 	*bytes_read = dw_bytes_read;
+@@ -1346,8 +1614,7 @@
+ 			(LPCVOID)buffer,
+ 			(DWORD)len,
+ 			&bytes_written)) {
+-		git_error_set(GIT_ERROR_OS, "failed to write data");
+-		return -1;
++		return winhttp_failure("failed to write data", GetLastError());
+ 	}
+ 
+ 	GIT_ASSERT((DWORD)len == bytes_written);
 ```
 
 ```diff
 --- a/libgit2/src/util/net.c
 +++ b/libgit2/src/util/net.c
-@@ -930,10 +930,72 @@
+@@ -930,10 +930,90 @@
  	}
  }
  
@@ -423,8 +773,10 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +
 +static void origin_display(git_str *out, const git_net_url *url)
 +{
-+	git_str_printf(out, "%s://%s%s%s", url->scheme, strchr(url->host, ':') ? "[" : "", url->host,
-+		strchr(url->host, ':') ? "]" : "");
++	const char *host = url->host ? url->host : "";
++
++	git_str_printf(out, "%s://%s%s%s", url->scheme ? url->scheme : "", strchr(host, ':') ? "[" : "", host,
++		strchr(host, ':') ? "]" : "");
 +
 +	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
 +		git_str_printf(out, ":%s", url->port);
@@ -436,6 +788,22 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +
 +	origin_display(&from, url);
 +	redirect_display(&to, location);
++
++	/* What a server sent is shown as text only: no control characters, and not without a limit. */
++	if (!git_str_oom(&to)) {
++		size_t i;
++
++		if (to.size > 200) {
++			git_str_truncate(&to, 200);
++			git_str_puts(&to, "...");
++		}
++
++		for (i = 0; i < to.size; i++) {
++			unsigned char c = (unsigned char)to.ptr[i];
++			if (c < 0x20 || c == 0x7f)
++				to.ptr[i] = '?';
++		}
++	}
 +
 +	if (!git_str_oom(&from) && !git_str_oom(&to))
 +		git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'", from.ptr, to.ptr);
@@ -461,7 +829,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	const char *service_suffix)
  {
  	git_net_url tmp = GIT_NET_URL_INIT;
-@@ -941,6 +1003,11 @@
+@@ -941,6 +1021,11 @@
  
  	GIT_ASSERT(url);
  	GIT_ASSERT(redirect_location);
@@ -473,16 +841,20 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  	if (redirect_location[0] == '/') {
  		git__free(url->path);
-@@ -950,34 +1017,39 @@
+@@ -950,34 +1035,47 @@
  			goto done;
  		}
  	} else {
 -		git_net_url *original = url;
-+		bool permitted = true;
- 
- 		if ((error = git_net_url_parse(&tmp, redirect_location)) < 0)
+-
+-		if ((error = git_net_url_parse(&tmp, redirect_location)) < 0)
++		bool permitted = false;
++
++		/* An address that does not parse is a refusal, worded like the others (and never printed raw). */
++		if (git_net_url_parse(&tmp, redirect_location) < 0) {
++			error = redirect_refused(url, redirect_location);
  			goto done;
- 
+-
 -		/* Validate that this is a legal redirection */
 -
 -		if (original->scheme &&
@@ -492,7 +864,14 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 -				original->scheme, tmp.scheme);
 -
 -			error = -1;
-+		if (url->scheme && url->host && url->port) {
++		}
++
++		/*
++		 * A part that is missing (an address of a relative kind, an empty one, `https:///x`, `foo://h/x`) on either
++		 * side is a refusal: there is nothing to prove that it is the same server.
++		 */
++		if (url->scheme && url->host && url->port && tmp.scheme && tmp.host && tmp.port &&
++			tmp.host[0] != '\0') {
 +			bool same_host = (git__strcasecmp(url->host, tmp.host) == 0);
 +			bool same_scheme = (strcmp(url->scheme, tmp.scheme) == 0);
 +			bool same_port = (strcmp(url->port, tmp.port) == 0);
@@ -571,6 +950,40 @@ a value were checked and do not crash: `diff_driver_add_patterns` ends its loop 
  
  	/* If this isn't the name/value we're looking for, simply dump the
  	 * existing data back out and continue on.
+```
+
+### 4. http.c (no empty password first)
+
+An address with a user name and no password (`https://ann@host/...`) made `apply_url_credentials` send an empty password
+once per attempt, which counts as a failed sign-in for a server that locks accounts. It now answers `GIT_PASSTHROUGH`
+(the credentials callback is asked) for a missing password and for an empty user name with an empty password, and
+`GIT_CREDENTIAL_DEFAULT` is no longer given from an address: the account is used only when the callback returns it.
+
+```diff
+--- a/libgit2/src/libgit2/transports/http.c
++++ b/libgit2/src/libgit2/transports/http.c
+@@ -107,14 +107,16 @@
+ {
+ 	GIT_ASSERT_ARG(username);
+ 
+-	if (!password)
+-		password = "";
++	/*
++	 * Simple Git Desktop: an address that has a user name and no password is not a sign-in (upstream sent an empty
++	 * password first, once per attempt, which counts as a failed sign-in for accounts that lock), and neither is an
++	 * empty user name with an empty password. The credentials callback is asked instead.
++	 */
++	if (!password || (*username == '\0' && *password == '\0'))
++		return GIT_PASSTHROUGH;
+ 
+ 	if (allowed_types & GIT_CREDENTIAL_USERPASS_PLAINTEXT)
+ 		return git_credential_userpass_plaintext_new(cred, username, password);
+-
+-	if ((allowed_types & GIT_CREDENTIAL_DEFAULT) && *username == '\0' && *password == '\0')
+-		return git_credential_default_new(cred);
+ 
+ 	return GIT_PASSTHROUGH;
+ }
 ```
 
 ## Licence

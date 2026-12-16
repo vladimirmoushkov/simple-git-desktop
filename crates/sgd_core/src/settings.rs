@@ -1,7 +1,8 @@
 //! Git's version, the configured identity, remotes' configuration and the History search arguments. Port of
 //! `GitRepository.Settings.cs`.
 //!
-//! `check_remote` (C#: `CheckRemoteAsync`, `git ls-remote`) is here too: it runs through the transport runner.
+//! `check_remote` (C#: `CheckRemoteAsync`) is here too: the built-in engine connects and reads the references itself;
+//! the Git program's `ls-remote` is used only where one is selected.
 
 use crate::Git;
 use crate::cancel::Cancel;
@@ -196,8 +197,10 @@ impl Git {
         self.mutate(location, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false, false, None)
     }
 
-    /// Asks the remote for its HEAD (`git ls-remote -- <name> HEAD`) with the remote's authentication: the connection
-    /// check of Repository settings. Read-only; credential prompts are allowed (the caller's `cancel` stops them).
+    /// Connects to a remote and reads the references it advertises (`git ls-remote -- <name> HEAD` with a Git
+    /// program) with the given authentication: the connection check of Repository settings. `name` is a saved remote
+    /// or an address that is not saved yet. Read-only; credential prompts are allowed (the caller's `cancel` stops
+    /// them).
     /// C#: `CheckRemoteAsync`.
     pub fn check_remote(
         &self,
@@ -206,6 +209,9 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&crate::GitAuthentication>,
     ) -> Result<()> {
+        if self.is_native() {
+            return self.native_check_remote(location, name, cancel, authentication);
+        }
         let args: Vec<String> = ["ls-remote", "--", name, "HEAD"].map(String::from).into();
         let result =
             self.run_transport(location.command_directory(), &args, Some(cancel), authentication, true, false, None)?;

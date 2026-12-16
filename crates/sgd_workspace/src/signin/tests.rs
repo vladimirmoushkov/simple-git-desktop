@@ -42,6 +42,8 @@ fn unknown_host() -> SignInRequest {
         fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
         known_key_types: vec!["ssh-rsa".into()],
         known_hosts_file: PathBuf::from("known_hosts"),
+        alias: None,
+        strict: false,
         token: EngineToken::none(),
     })
 }
@@ -52,7 +54,27 @@ fn credentials(reason: CredentialsReason) -> SignInRequest {
         host: "git.example.com".into(),
         username: Some("ada".into()),
         reason,
+        saved_refused: false,
+        username_locked: false,
     })
+}
+
+fn credentials_prompt(url: &str, username: Option<&str>, reason: CredentialsReason) -> CredentialsPrompt {
+    CredentialsPrompt {
+        url: url.into(),
+        host: url
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|authority| authority.rsplit('@').next())
+            .and_then(|host_and_port| host_and_port.split(':').next())
+            .unwrap_or("")
+            .into(),
+        username: username.map(str::to_string),
+        reason,
+        saved_refused: false,
+        username_locked: false,
+    }
 }
 
 fn passphrase(rejected: bool) -> SignInRequest {
@@ -225,6 +247,8 @@ async fn the_save_box_is_offered_only_when_the_engine_can_save(cx: &mut TestAppC
                 host: "github.com".into(),
                 username: None,
                 reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
             },
             true,
             os,
@@ -241,11 +265,15 @@ async fn the_windows_account_and_a_certificate_are_asked_once_and_applied(cx: &m
         cx,
         || true,
         |n| match n {
-            0 => fail(SignInRequest::WindowsAccount(WindowsAccountPrompt { host: "tfs.example.com".into() })),
+            0 => fail(SignInRequest::WindowsAccount(WindowsAccountPrompt {
+                host: "tfs.example.com".into(),
+                origin: "https://tfs.example.com".into(),
+            })),
             1 => fail(SignInRequest::Certificate(CertificatePrompt {
                 host: "git.example.com".into(),
                 port: Some(8443),
                 fingerprint: "SHA256:cert".into(),
+                replaces: None,
                 token: EngineToken::none(),
             })),
             _ => Ok(5),
@@ -321,6 +349,11 @@ async fn a_revoked_key_says_revoked(cx: &mut TestAppContext) {
     dialog.read_with(cx, |dialog, _| {
         assert_eq!(dialog.dialog().title.as_ref(), "Server key revoked");
         assert!(dialog.headline().contains("revoked"));
+        // B2: the advice for a revoked key is not to connect, and never to remove the line that keeps it out
+        let advice = dialog.how_to_continue();
+        assert!(advice.contains("Do not connect") && advice.contains("Do not remove"), "{advice}");
+        assert!(!advice.contains("remove the old line"), "{advice}");
+        assert!(!dialog.consequence().contains("intercepting"), "{}", dialog.consequence());
     });
 }
 
@@ -410,6 +443,8 @@ async fn an_accept_needs_the_fields_a_sign_in_needs(cx: &mut TestAppContext) {
                 host: "x.example.com".into(),
                 username: None,
                 reason: CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
             },
             false,
             OsFamily::Windows,
@@ -464,4 +499,351 @@ async fn no_secret_in_anything_that_can_be_printed(cx: &mut TestAppContext) {
     let settings = crate::settings::AppSettings::default();
     assert!(!serde_json::to_string(&settings).unwrap().contains(PASSWORD));
     let _ = RefCell::new(0);
+}
+
+// ---- saving, replacing and what the dialogs say (the recheck's B1-B4 and the adapter list) -----------------------------
+
+/// Runs the credentials question once, answers it with `PASSWORD` and `save`, and ends the operation as `outcome`.
+async fn sign_in_then(
+    cx: &mut TestAppContext,
+    h: &Harness,
+    save: bool,
+    outcome: impl Fn() -> anyhow::Result<u32> + 'static,
+) -> anyhow::Result<u32> {
+    let task = h.start(
+        cx,
+        || true,
+        move |n| if n == 0 { fail(credentials(CredentialsReason::NothingStored)) } else { outcome() },
+    );
+    let dialog = h.current(cx);
+    let model = dialog.downcast::<CredentialsDialog>().unwrap();
+    model.update(cx, |dialog, _| {
+        dialog.set_secret(Secret::from_text(PASSWORD));
+        dialog.set_save(save);
+    });
+    cx.update(|cx| dialog.accept(cx));
+    task.await
+}
+
+#[gpui::test]
+async fn a_sign_in_is_saved_after_the_server_accepted_it_and_not_before(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    assert_eq!(sign_in_then(cx, &h, true, || Ok(1)).await.unwrap(), 1);
+    // the engine had the answer first, the save came last, once, under the address the server asked about
+    assert_eq!(h.engine.events(), ["apply credentials", "save"]);
+    assert_eq!(h.engine.saved(), [("https://git.example.com/team/repo.git".to_string(), "ada".to_string())]);
+    assert!(h.flow.take_warnings().is_empty());
+}
+
+#[gpui::test]
+async fn a_sign_in_the_server_refused_or_that_was_not_ticked_is_not_saved(cx: &mut TestAppContext) {
+    // ticked, but the operation does not succeed with it
+    let h = harness(cx, true);
+    let error = sign_in_then(cx, &h, true, || Err(anyhow::anyhow!("The remote is gone."))).await.unwrap_err();
+    assert!(error.to_string().contains("gone"));
+    assert!(h.engine.saved().is_empty(), "nothing is saved for a sign-in that never worked");
+    assert_eq!(h.engine.events(), ["apply credentials"]);
+    // not ticked
+    let h = harness(cx, true);
+    sign_in_then(cx, &h, false, || Ok(1)).await.unwrap();
+    assert!(h.engine.saved().is_empty());
+    assert_eq!(h.engine.events(), ["apply credentials"]);
+}
+
+#[gpui::test]
+async fn a_save_that_fails_is_a_notice_and_the_operation_still_succeeded(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    *h.engine.save_error.lock().unwrap() = Some("the store is locked".into());
+    assert_eq!(sign_in_then(cx, &h, true, || Ok(9)).await.unwrap(), 9, "the operation is not failed by the save");
+    let warnings = h.flow.take_warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("could not be saved") && warnings[0].contains("the store is locked"), "{warnings:?}");
+    assert!(warnings[0].contains("until the app closes"), "{warnings:?}");
+    // a store that is not there is said too, in the engine's words
+    let h = harness(cx, true);
+    *h.engine.save_notice.lock().unwrap() = Some("No password store is available here.".into());
+    sign_in_then(cx, &h, true, || Ok(1)).await.unwrap();
+    assert_eq!(h.flow.take_warnings(), ["No password store is available here."]);
+}
+
+#[gpui::test]
+async fn a_refused_saved_sign_in_offers_to_replace_it_and_removes_nothing(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    let task = h.start(
+        cx,
+        || true,
+        |n| {
+            if n == 0 {
+                fail(SignInRequest::Credentials(CredentialsPrompt {
+                    saved_refused: true,
+                    ..credentials_prompt("https://git.example.com/r.git", Some("ada"), CredentialsReason::Rejected)
+                }))
+            } else {
+                Ok(1)
+            }
+        },
+    );
+    let dialog = h.current(cx);
+    let model = dialog.downcast::<CredentialsDialog>().unwrap();
+    model.update(cx, |dialog, _| {
+        assert!(dialog.replaces_saved());
+        assert!(
+            dialog.save() && dialog.save_label().starts_with("Replace the sign-in saved in"),
+            "{}",
+            dialog.save_label()
+        );
+        let message = dialog.message();
+        assert!(
+            message.contains("saved on this computer") && message.contains("until the server accepts"),
+            "{message}"
+        );
+        dialog.set_secret(Secret::from_text(PASSWORD));
+    });
+    cx.update(|cx| dialog.accept(cx));
+    task.await.unwrap();
+    assert!(h.engine.forgotten().is_empty(), "nothing is removed silently");
+    assert_eq!(h.engine.saved().len(), 1, "the new sign-in replaces it after the server accepted");
+}
+
+#[gpui::test]
+async fn the_user_name_of_an_address_that_names_one_cannot_be_changed(cx: &mut TestAppContext) {
+    let dialog = cx.new(|_| {
+        CredentialsDialog::new(
+            CredentialsPrompt {
+                username_locked: true,
+                ..credentials_prompt("https://git.example.com/r.git", Some("ada"), CredentialsReason::Rejected)
+            },
+            true,
+            OsFamily::Windows,
+        )
+    });
+    dialog.update(cx, |dialog, _| {
+        assert!(dialog.username_locked());
+        dialog.set_username("someone-else");
+        assert_eq!(dialog.username(), "ada");
+        dialog.set_secret(Secret::from_text("t"));
+        assert_eq!(dialog.take_answer().0, "ada");
+    });
+    // an address with no user: the person types one
+    let open = cx.new(|_| {
+        CredentialsDialog::new(
+            credentials_prompt("https://git.example.com/r.git", None, CredentialsReason::NothingStored),
+            true,
+            OsFamily::Windows,
+        )
+    });
+    open.update(cx, |dialog, _| {
+        assert!(!dialog.username_locked());
+        dialog.set_username("ada");
+        assert_eq!(dialog.username(), "ada");
+    });
+}
+
+#[gpui::test]
+async fn the_sign_in_dialog_shows_the_port_and_warns_when_the_address_is_not_encrypted(cx: &mut TestAppContext) {
+    let make = |url: &str| {
+        let prompt = credentials_prompt(url, None, CredentialsReason::NothingStored);
+        cx_new_credentials(prompt)
+    };
+    let plain = make("http://git.example.com:8080/team/r.git");
+    assert_eq!(plain.server(), "git.example.com:8080");
+    assert_eq!(plain.dialog().title.as_ref(), "Sign in to git.example.com:8080");
+    assert!(plain.is_unencrypted());
+    let warning = plain.unencrypted_warning().unwrap();
+    assert!(warning.contains("not encrypted") && warning.contains("git.example.com:8080"), "{warning}");
+    assert!(plain.message().contains("git.example.com:8080"));
+    let secure = make("https://git.example.com/team/r.git");
+    assert_eq!(secure.server(), "git.example.com", "the scheme's own port is not shown");
+    assert!(secure.unencrypted_warning().is_none());
+    let other_port = make("https://ann@git.example.com:8443/r.git");
+    assert_eq!(other_port.server(), "git.example.com:8443");
+    assert!(!other_port.is_unencrypted());
+    // http on its own port is still unencrypted
+    let http = make("http://git.example.com/r.git");
+    assert_eq!(http.server(), "git.example.com");
+    assert!(http.is_unencrypted());
+    let _ = cx;
+}
+
+fn cx_new_credentials(prompt: CredentialsPrompt) -> CredentialsDialog {
+    CredentialsDialog::new(prompt, true, OsFamily::Linux)
+}
+
+fn strict_unknown_host(alias: Option<&str>) -> UnknownHostPrompt {
+    match unknown_host() {
+        SignInRequest::UnknownHostKey(prompt) => UnknownHostPrompt {
+            strict: true,
+            alias: alias.map(str::to_string),
+            known_hosts_file: PathBuf::from("/home/me/.ssh/known_hosts"),
+            known_key_types: Vec::new(),
+            ..prompt
+        },
+        _ => unreachable!(),
+    }
+}
+
+#[gpui::test]
+async fn with_strict_host_key_checking_there_is_no_trust_button_and_the_file_and_alias_are_named(
+    cx: &mut TestAppContext,
+) {
+    let h = harness(cx, false);
+    let task = h.start(cx, || true, |_| fail(SignInRequest::UnknownHostKey(strict_unknown_host(Some("work-git")))));
+    let dialog = h.current(cx);
+    let model = dialog.downcast::<UnknownHostDialog>().unwrap();
+    model.read_with(cx, |dialog, _| {
+        assert!(dialog.is_strict());
+        assert_eq!(dialog.dialog().primary_text.as_ref(), "Close", "no Trust and continue");
+        assert!(!dialog.dialog().has_cancel(), "Close only");
+        let advice = dialog.advice();
+        assert!(advice.contains("/home/me/.ssh/known_hosts") && advice.contains("work-git"), "{advice}");
+        assert!(advice.contains("StrictHostKeyChecking"), "{advice}");
+        assert!(dialog.alias_note().unwrap().contains("work-git"));
+    });
+    cx.update(|cx| dialog.accept(cx));
+    assert!(task.await.is_err(), "the operation ends with the engine's own error");
+    assert!(h.engine.applied().is_empty(), "nothing was trusted");
+    assert_eq!(h.attempts.get(), 1);
+    // without strict checking the alias is said too: the key goes under that name
+    let normal = UnknownHostDialog::new(UnknownHostPrompt { strict: false, ..strict_unknown_host(Some("work-git")) });
+    assert_eq!(normal.dialog().primary_text.as_ref(), "Trust and continue");
+    assert!(normal.alias_note().unwrap().contains("saved in known_hosts as work-git"));
+}
+
+#[gpui::test]
+async fn a_refused_redirect_says_where_it_was_sent_and_what_to_change(cx: &mut TestAppContext) {
+    let h = harness(cx, false);
+    let task = h.start(
+        cx,
+        || true,
+        |_| {
+            fail(SignInRequest::RedirectRefused(RedirectPrompt {
+                from: "https://git.example.com".into(),
+                to: "https://elsewhere.example.net/team/r.git".into(),
+            }))
+        },
+    );
+    let dialog = h.current(cx);
+    let model = dialog.downcast::<RedirectRefusedDialog>().unwrap();
+    model.read_with(cx, |dialog, _| {
+        assert_eq!(dialog.dialog().title.as_ref(), "Server moved");
+        assert!(!dialog.dialog().has_cancel(), "Close only");
+        assert_eq!(
+            (dialog.from(), dialog.to()),
+            ("https://git.example.com", "https://elsewhere.example.net/team/r.git")
+        );
+        assert!(dialog.headline().contains("git.example.com"));
+        assert!(dialog.consequence().contains("Nothing was sent"));
+        assert!(dialog.what_to_change().contains("address of the remote"));
+    });
+    cx.update(|cx| dialog.accept(cx));
+    assert!(task.await.is_err());
+    assert!(h.engine.applied().is_empty());
+}
+
+#[gpui::test]
+async fn an_answer_to_an_operation_that_was_cancelled_meanwhile_is_not_applied(cx: &mut TestAppContext) {
+    let h = harness(cx, true);
+    let task = h.start(cx, || true, |_| fail(credentials(CredentialsReason::NothingStored)));
+    let dialog = h.current(cx);
+    dialog
+        .downcast::<CredentialsDialog>()
+        .unwrap()
+        .update(cx, |dialog, _| dialog.set_secret(Secret::from_text(PASSWORD)));
+    // the operation's own Cancel button, while the dialog is open
+    h.cancel.cancel();
+    cx.update(|cx| dialog.accept(cx));
+    let error = task.await.unwrap_err();
+    assert!(is_cancelled(&error), "{error:#}");
+    assert!(h.engine.applied().is_empty(), "the answer was dropped, not given to the engine");
+    assert!(h.engine.saved().is_empty());
+    assert_eq!(h.attempts.get(), 1);
+}
+
+#[gpui::test]
+async fn the_windows_account_dialog_names_the_scheme_host_and_port(cx: &mut TestAppContext) {
+    let dialog = cx.new(|_| {
+        WindowsAccountDialog::new(WindowsAccountPrompt {
+            host: "tfs.example.com".into(),
+            origin: "http://tfs.example.com:8080".into(),
+        })
+    });
+    dialog.read_with(cx, |dialog, _| {
+        let message = dialog.message();
+        assert!(
+            message.contains("http://tfs.example.com:8080") && message.contains("scheme, host and port"),
+            "{message}"
+        );
+        assert!(message.contains("not encrypted"), "{message}");
+        assert!(dialog.dialog().title.contains("http://tfs.example.com:8080"));
+    });
+}
+
+#[gpui::test]
+async fn a_certificate_that_replaces_an_earlier_one_says_so(cx: &mut TestAppContext) {
+    let prompt = |replaces: Option<&str>| CertificatePrompt {
+        host: "git.example.com".into(),
+        port: None,
+        fingerprint: "SHA256:new".into(),
+        replaces: replaces.map(str::to_string),
+        token: EngineToken::none(),
+    };
+    let fresh = cx.new(|_| CertificateDialog::new(prompt(None)));
+    fresh.read_with(cx, |dialog, _| assert!(dialog.replaces_note().is_none()));
+    let changed = cx.new(|_| CertificateDialog::new(prompt(Some("SHA256:old"))));
+    changed.read_with(cx, |dialog, _| {
+        let note = dialog.replaces_note().unwrap();
+        assert!(note.contains("SHA256:old") && note.contains("replaces it"), "{note}");
+    });
+}
+
+/// The flow fills in "replaces" from the settings: the certificate trusted for that host and port before.
+#[gpui::test]
+async fn the_flow_tells_which_certificate_a_new_one_replaces(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("simplegit-signin-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let settings = cx.new(|_| {
+        crate::settings::SettingsStore::new(crate::settings::SettingsLocation::new(root.join("settings.json")))
+    });
+    settings.update(cx, |store, cx| {
+        store.update_in(cx, |settings| settings.trust_server("git.example.com", 8443, "SHA256:old"))
+    });
+    let dialogs = cx.new(|_| DialogService::new());
+    let engine = Arc::new(FakeEngine::new(false));
+    let flow = Rc::new(SignInFlow::new(engine.clone(), dialogs.clone(), Some(settings.clone()), OsFamily::Windows));
+    let cancel = Cancel::new();
+    let task = {
+        let (flow, cancel) = (flow.clone(), cancel.clone());
+        cx.spawn(async move |mut cx| {
+            let tries = Cell::new(0);
+            flow.run(&cancel, &|_| true, &mut cx, async |_| {
+                tries.set(tries.get() + 1);
+                if tries.get() == 1 {
+                    fail(SignInRequest::Certificate(CertificatePrompt {
+                        host: "git.example.com".into(),
+                        port: Some(8443),
+                        fingerprint: "SHA256:new".into(),
+                        replaces: None,
+                        token: EngineToken::none(),
+                    }))
+                } else {
+                    Ok(1)
+                }
+            })
+            .await
+        })
+    };
+    cx.run_until_parked();
+    let dialog = dialogs.read_with(cx, |dialogs, _| dialogs.current().cloned()).expect("a dialog");
+    let model = dialog.downcast::<CertificateDialog>().unwrap();
+    model.read_with(cx, |dialog, _| {
+        assert!(dialog.replaces_note().unwrap().contains("SHA256:old"));
+    });
+    cx.update(|cx| dialog.accept(cx));
+    assert_eq!(task.await.unwrap(), 1);
+    // the new certificate is what the settings keep now
+    settings.read_with(cx, |store, _| {
+        assert_eq!(store.current().trusted_servers.len(), 1);
+        assert_eq!(store.current().trusted_servers[0].fingerprint, "SHA256:new");
+    });
+    let _ = std::fs::remove_dir_all(&root);
 }

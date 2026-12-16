@@ -177,13 +177,15 @@ impl SettingsDialog {
             self.removed_trust.iter().any(|(k, h, p)| *k == kind && h.eq_ignore_ascii_case(host) && *p == port)
         };
         let mut rows = Vec::new();
-        for host in &settings.windows_sign_in_hosts {
-            if !removed(TrustKind::WindowsAccount, host, 0) {
+        // An approval is for an origin (scheme, host and port); a row of an earlier build that is a bare host name
+        // approves nothing and is not listed.
+        for origin in settings.windows_sign_in_origins() {
+            if !removed(TrustKind::WindowsAccount, &origin, 0) {
                 rows.push(TrustRow {
                     kind: TrustKind::WindowsAccount,
-                    host: host.clone(),
+                    host: origin.clone(),
                     port: 0,
-                    title: host.clone(),
+                    title: origin.clone(),
                     detail: "Signs in with your Windows account".into(),
                 });
             }
@@ -621,6 +623,20 @@ impl SettingsDialog {
         let initial = self.initial_default.clone();
         let editor_text = editor.to_string();
         let removed = std::mem::take(&mut self.removed_trust);
+        // What was removed stops working in the running app now, not only after a restart.
+        self.host.forget_trust(
+            &removed
+                .iter()
+                .filter(|(kind, ..)| *kind == TrustKind::WindowsAccount)
+                .map(|(_, origin, _)| origin.clone())
+                .collect::<Vec<_>>(),
+            &removed
+                .iter()
+                .filter(|(kind, ..)| *kind == TrustKind::Certificate)
+                .map(|(_, host, port)| (host.clone(), *port))
+                .collect::<Vec<_>>(),
+            cx,
+        );
         self.host.settings.update(cx, |store, cx| {
             store.update_in(cx, |settings| {
                 for (kind, host, port) in &removed {

@@ -12,7 +12,8 @@
 //! `UserKnownHostsFile`, `GlobalKnownHostsFile`, `HostKeyAlias` and `StrictHostKeyChecking`. The first value wins and
 //! `IdentityFile` accumulates. What needs OpenSSH or another program is refused by name, and only when it applies to
 //! the host: `ProxyJump`, `ProxyCommand`, `Match exec|canonical|final|tagged|localnetwork`, `CertificateFile`,
-//! `PKCS11Provider`, `SecurityKeyProvider`, `CanonicalizeHostname`, `IdentityAgent`.
+//! `PKCS11Provider`, `SecurityKeyProvider`, `CanonicalizeHostname`, `IdentityAgent` (`none` or a socket other than
+//! `SSH_AUTH_SOCK`), `RevokedHostKeys` and `KnownHostsCommand`.
 
 use crate::network_error::refused;
 use anyhow::Result;
@@ -276,6 +277,9 @@ struct State {
     pkcs11: bool,
     security_key_provider: bool,
     canonicalize: bool,
+    identity_agent: bool,
+    revoked_host_keys: bool,
+    known_hosts_command: bool,
 }
 
 impl State {
@@ -374,8 +378,9 @@ fn apply_file(
                 for pattern in args {
                     for path in include_files(pattern, context, base) {
                         if let Some(included) = context.files.read(&path) {
-                            let folder = path.parent().map(Path::to_path_buf);
-                            apply_file(&included, context, state, active, depth + 1, folder.as_deref().or(base))?;
+                            // OpenSSH resolves every relative `Include` from `~/.ssh` (user file) or `/etc/ssh` (system
+                            // file), also inside an included file: the base never changes.
+                            apply_file(&included, context, state, active, depth + 1, base)?;
                         }
                     }
                 }
@@ -454,6 +459,27 @@ fn apply_file(
                     ));
                 }
             }
+            "revokedhostkeys" if !state.revoked_host_keys => {
+                state.revoked_host_keys = true;
+                if args.first().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
+                    return Err(refuse_keyword(
+                        "RevokedHostKeys",
+                        context.host,
+                        "Revoked keys are read from known_hosts (@revoked lines) only; remove the setting, or move the \
+                         keys there.",
+                    ));
+                }
+            }
+            "knownhostscommand" if !state.known_hosts_command => {
+                state.known_hosts_command = true;
+                if args.first().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
+                    return Err(refuse_keyword(
+                        "KnownHostsCommand",
+                        context.host,
+                        "This engine starts no program to look up host keys; remove the setting for this host.",
+                    ));
+                }
+            }
             "canonicalizehostname" if !state.canonicalize => {
                 state.canonicalize = true;
                 if args
@@ -467,9 +493,22 @@ fn apply_file(
                     ));
                 }
             }
-            "identityagent" => {
+            "identityagent" if !state.identity_agent => {
+                state.identity_agent = true;
                 if let Some(value) = args.first()
-                    && !value.eq_ignore_ascii_case("none")
+                    && value.eq_ignore_ascii_case("none")
+                {
+                    return Err(refused(
+                        "IdentityAgent",
+                        format!(
+                            "The SSH setting IdentityAgent none applies to {} and turns the SSH agent off, which this \
+                             engine always tries. Remove the setting for this host, or choose an SSH key file for the \
+                             remote.",
+                            context.host
+                        ),
+                    ));
+                }
+                if let Some(value) = args.first()
                     && value != "SSH_AUTH_SOCK"
                     && value != "$SSH_AUTH_SOCK"
                 {
@@ -1000,6 +1039,41 @@ mod tests {
         assert_eq!(plain.port, Some(7), "without User the local user counts");
         let typed = resolved("Match user localuser\n  Port 7\n", &[], "plain", Some("typed")).unwrap();
         assert_eq!(typed.port, None, "the user typed in the address counts as set");
+    }
+
+    /// OpenSSH resolves every relative `Include` from `~/.ssh` (or `/etc/ssh`), also in a file that is included itself.
+    #[test]
+    fn a_nested_include_is_relative_to_the_ssh_folder_and_not_to_the_file_that_includes() {
+        let found = resolved(
+            "Include conf.d/first.conf\n",
+            &[
+                ("conf.d/first.conf", "Include second.conf\nHost h\n  Port 2200\n"),
+                ("second.conf", "Host h\n  User from-the-ssh-folder\n"),
+                ("conf.d/second.conf", "Host h\n  User from-the-included-folder\n"),
+            ],
+            "h",
+            None,
+        )
+        .unwrap();
+        assert_eq!(found.user.as_deref(), Some("from-the-ssh-folder"));
+        assert_eq!(found.port, Some(2200));
+    }
+
+    #[test]
+    fn settings_that_cannot_be_honoured_are_refused_by_name_the_agent_hosts_and_command_ones_too() {
+        for (text, name) in [
+            ("Host h\n  IdentityAgent none\n", "IdentityAgent"),
+            ("Host h\n  IdentityAgent /run/other-agent.sock\n", "IdentityAgent"),
+            ("Host h\n  RevokedHostKeys /etc/ssh/revoked\n", "RevokedHostKeys"),
+            ("Host h\n  KnownHostsCommand /usr/bin/lookup %H\n", "KnownHostsCommand"),
+        ] {
+            let error = resolved(text, &[], "h", None).unwrap_err();
+            assert_eq!(crate::network_refused(&error).unwrap().setting, name, "{text}");
+        }
+        // only when they apply to the host, and `none` of the last two is the default
+        assert!(resolved("Host other\n  IdentityAgent none\n", &[], "h", None).is_ok());
+        assert!(resolved("Host h\n  RevokedHostKeys none\n  KnownHostsCommand none\n", &[], "h", None).is_ok());
+        assert!(resolved("Host h\n  IdentityAgent SSH_AUTH_SOCK\n", &[], "h", None).is_ok());
     }
 
     #[test]

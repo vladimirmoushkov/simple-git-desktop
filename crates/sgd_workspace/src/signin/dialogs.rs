@@ -5,8 +5,8 @@
 use gpui::{EventEmitter, SharedString};
 
 use super::request::{
-    CertificatePrompt, CredentialsPrompt, CredentialsReason, HostKeyChangedPrompt, PassphrasePrompt, UnknownHostPrompt,
-    WindowsAccountPrompt,
+    CertificatePrompt, CredentialsPrompt, CredentialsReason, HostKeyChangedPrompt, PassphrasePrompt, RedirectPrompt,
+    UnknownHostPrompt, WindowsAccountPrompt,
 };
 use crate::dialogs::{DialogEvent, DialogModel, DialogState};
 use crate::platform::OsFamily;
@@ -35,7 +35,9 @@ macro_rules! dialog_model {
     };
 }
 
-/// "Unknown SSH server": the fingerprint to compare, Trust and continue, Cancel (which has the focus).
+/// "Unknown SSH server": the fingerprint to compare, Trust and continue, Cancel (which has the focus). Where the SSH
+/// settings do not let the app add a server to known_hosts (`StrictHostKeyChecking yes`) there is no Trust: the dialog
+/// names the file to edit (and the alias the key goes under) and has Close only.
 pub struct UnknownHostDialog {
     state: DialogState,
     prompt: UnknownHostPrompt,
@@ -45,10 +47,30 @@ impl UnknownHostDialog {
     pub fn new(prompt: UnknownHostPrompt) -> Self {
         let mut state = DialogState::new("Unknown SSH server");
         state.subtitle = Some(server(&prompt.host, prompt.port).into());
-        state.primary_text = "Trust and continue".into();
-        state.initial_focus_cancel = true;
+        if prompt.strict {
+            state.primary_text = "Close".into();
+            state.cancel_text = None;
+        } else {
+            state.primary_text = "Trust and continue".into();
+            state.initial_focus_cancel = true;
+        }
         state.width = 560.0;
         Self { state, prompt }
+    }
+
+    /// Nothing can be trusted here: the person edits known_hosts themselves.
+    pub fn is_strict(&self) -> bool {
+        self.prompt.strict
+    }
+
+    /// Where the key is (or would be) written, and under what name when that is not the host's own.
+    pub fn alias_note(&self) -> Option<String> {
+        let alias = self.prompt.alias.as_deref()?;
+        Some(if self.prompt.strict {
+            format!("In known_hosts this server is listed as {alias} (HostKeyAlias in your SSH settings).")
+        } else {
+            format!("The key is saved in known_hosts as {alias} (HostKeyAlias in your SSH settings).")
+        })
     }
 
     pub fn prompt(&self) -> &UnknownHostPrompt {
@@ -82,8 +104,16 @@ impl UnknownHostDialog {
         &self.prompt.fingerprint
     }
 
-    pub fn advice(&self) -> &'static str {
-        "Compare it with the fingerprint the server's owner publishes, and trust it only if they are identical."
+    pub fn advice(&self) -> String {
+        if !self.prompt.strict {
+            return "Compare it with the fingerprint the server's owner publishes, and trust it only if they are identical."
+                .to_string();
+        }
+        let name = self.prompt.alias.as_deref().unwrap_or(&self.prompt.host);
+        format!(
+            "Your SSH settings (StrictHostKeyChecking) do not let this app add servers to known_hosts, so there is nothing to trust here. Compare the fingerprint with the one the server's owner publishes, then add the key for {name} to {} yourself (for example with ssh-keyscan), or change the setting, and try again.",
+            self.prompt.known_hosts_file.display()
+        )
     }
 }
 
@@ -132,6 +162,9 @@ impl HostKeyChangedDialog {
     }
 
     pub fn consequence(&self) -> &'static str {
+        if self.prompt.revoked {
+            return "The connection was refused and nothing was sent. A revoked key is one someone marked as no longer to be trusted, for example because it was stolen.";
+        }
         "The connection was refused and nothing was sent. Someone may be intercepting it, or the server was reinstalled."
     }
 
@@ -142,6 +175,11 @@ impl HostKeyChangedDialog {
             .as_ref()
             .map(|file| file.display().to_string())
             .unwrap_or_else(|| "known_hosts in your .ssh folder".to_string());
+        if self.prompt.revoked {
+            return format!(
+                "Do not connect to this server with this key. Ask the server's owner for its current key and fingerprint. Do not remove the revoked line from {file}: it is what keeps this key out."
+            );
+        }
         format!(
             "If you expected this, ask the server's owner to confirm the new fingerprint, remove the old line for this server from {file}, and try again."
         )
@@ -218,11 +256,30 @@ pub struct CredentialsDialog {
     can_save: bool,
     save: bool,
     store_name: &'static str,
+    /// `http` or `https`, and the server as the address names it (the host, with a port that is not the scheme's own).
+    scheme: String,
+    server: String,
+}
+
+/// The scheme and the server of an address (`https://user@host:8443/path`): the host with its port when that is not the
+/// scheme's default, never the user information.
+fn scheme_and_server(url: &str, host: &str) -> (String, String) {
+    let Some((scheme, rest)) = url.split_once("://") else { return (String::new(), host.to_string()) };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, authority)| authority);
+    let default = if scheme.eq_ignore_ascii_case("http") { "80" } else { "443" };
+    let port = match authority.rsplit_once(':') {
+        Some((_, port)) if !port.contains(']') && !port.is_empty() && port != default => Some(port),
+        _ => None,
+    };
+    let server = port.map_or_else(|| host.to_string(), |port| format!("{host}:{port}"));
+    (scheme.to_ascii_lowercase(), server)
 }
 
 impl CredentialsDialog {
     pub fn new(prompt: CredentialsPrompt, can_save: bool, os: OsFamily) -> Self {
-        let mut state = DialogState::new(format!("Sign in to {}", prompt.host));
+        let (scheme, server) = scheme_and_server(&prompt.url, &prompt.host);
+        let mut state = DialogState::new(format!("Sign in to {server}"));
         state.primary_text = "Sign in".into();
         let username = prompt.username.clone().unwrap_or_default();
         let store_name = match os {
@@ -230,7 +287,32 @@ impl CredentialsDialog {
             OsFamily::MacOs => "the macOS Keychain",
             OsFamily::Linux => "the desktop's password store",
         };
-        Self { state, prompt, username, secret: Secret::new(), can_save, save: can_save, store_name }
+        Self { state, prompt, username, secret: Secret::new(), can_save, save: can_save, store_name, scheme, server }
+    }
+
+    /// The server as the address names it, with its port when that is not the scheme's own.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The address is plain `http`: the password or token would cross the network as readable text.
+    pub fn is_unencrypted(&self) -> bool {
+        self.scheme == "http"
+    }
+
+    /// Shown, in the danger colour, when the address is not encrypted.
+    pub fn unencrypted_warning(&self) -> Option<String> {
+        self.is_unencrypted().then(|| {
+            format!(
+                "This address is not encrypted (http). A password or token sent to {} can be read by anyone on the network. Sign in only if you trust the network, or change the remote's address to https.",
+                self.server
+            )
+        })
+    }
+
+    /// The address names the user (`https://name@host/...`): no other name can sign in, so the field is read only.
+    pub fn username_locked(&self) -> bool {
+        self.prompt.username_locked && self.prompt.username.as_deref().is_some_and(|name| !name.is_empty())
     }
 
     pub fn prompt(&self) -> &CredentialsPrompt {
@@ -245,15 +327,24 @@ impl CredentialsDialog {
         self.prompt.host.eq_ignore_ascii_case("github.com")
     }
 
-    /// Why the dialog is here; after a refusal it says so.
+    /// Why the dialog is here; after a refusal it says so, and says what happens to a saved sign-in.
     pub fn message(&self) -> String {
         match self.prompt.reason {
-            CredentialsReason::NothingStored => format!("{} asks you to sign in.", self.prompt.host),
+            CredentialsReason::NothingStored => format!("{} asks you to sign in.", self.server),
+            CredentialsReason::Rejected if self.prompt.saved_refused => format!(
+                "{} did not accept the sign-in saved on this computer. Enter the current password or token. The saved one stays as it is until the server accepts the new one.",
+                self.server
+            ),
             CredentialsReason::Rejected => format!(
                 "{} did not accept that sign-in. Check the user name and the password or token, then try again.",
-                self.prompt.host
+                self.server
             ),
         }
+    }
+
+    /// A saved sign-in was refused: the box then replaces it.
+    pub fn replaces_saved(&self) -> bool {
+        self.prompt.saved_refused
     }
 
     pub fn is_refusal(&self) -> bool {
@@ -271,7 +362,9 @@ impl CredentialsDialog {
     }
 
     pub fn set_username(&mut self, username: &str) {
-        self.username = username.to_string();
+        if !self.username_locked() {
+            self.username = username.to_string();
+        }
     }
 
     pub fn set_secret(&mut self, secret: Secret) {
@@ -291,7 +384,11 @@ impl CredentialsDialog {
     }
 
     pub fn save_label(&self) -> String {
-        format!("Save in {}", self.store_name)
+        if self.prompt.saved_refused {
+            format!("Replace the sign-in saved in {}", self.store_name)
+        } else {
+            format!("Save in {}", self.store_name)
+        }
     }
 
     /// The answer: the user name, the secret and whether to keep them.
@@ -330,7 +427,8 @@ pub struct WindowsAccountDialog {
 
 impl WindowsAccountDialog {
     pub fn new(prompt: WindowsAccountPrompt) -> Self {
-        let mut state = DialogState::new(format!("Sign in to {} with your Windows account?", prompt.host));
+        let shown = prompt.origin.strip_prefix("https://").unwrap_or(&prompt.origin).to_string();
+        let mut state = DialogState::new(format!("Sign in to {shown} with your Windows account?"));
         state.primary_text = "Sign in".into();
         state.initial_focus_cancel = true;
         state.width = 480.0;
@@ -342,9 +440,14 @@ impl WindowsAccountDialog {
     }
 
     pub fn message(&self) -> SharedString {
+        let unencrypted = if self.prompt.origin.starts_with("http://") {
+            " This address is not encrypted (http): anyone on the network can see the exchange."
+        } else {
+            ""
+        };
         format!(
-            "{} asks for your Windows account. The app sends your account name and a proof of it to this server only. It remembers your choice for this server; remove it under Settings.",
-            self.prompt.host
+            "{} asks for your Windows account. The app sends your account name and a proof of it to this server only: {} (this scheme, host and port). Nothing is sent before you agree. It remembers your choice for that address; remove it under Settings.{unencrypted}",
+            self.prompt.host, self.prompt.origin
         )
         .into()
     }
@@ -387,6 +490,15 @@ impl CertificateDialog {
     pub fn advice(&self) -> &'static str {
         "Trust it only if you know this server, for example your company's, and the fingerprint is the one its owner gave you. The app remembers it for this server only."
     }
+
+    /// Said when another certificate was trusted for this server before: trusting this one replaces it.
+    pub fn replaces_note(&self) -> Option<String> {
+        self.prompt.replaces.as_ref().map(|old| {
+            format!(
+                "You trusted another certificate for this server earlier ({old}). Trusting this one replaces it. An owner who renews the certificate causes this, and so can someone intercepting the connection."
+            )
+        })
+    }
 }
 
 fn server_of(prompt: &CertificatePrompt) -> String {
@@ -397,3 +509,54 @@ fn server_of(prompt: &CertificatePrompt) -> String {
 }
 
 dialog_model!(CertificateDialog);
+
+/// "Server moved": the server sent the app to another address. Close only: the old and the new address, and what to
+/// change.
+pub struct RedirectRefusedDialog {
+    state: DialogState,
+    prompt: RedirectPrompt,
+}
+
+impl RedirectRefusedDialog {
+    pub fn new(prompt: RedirectPrompt) -> Self {
+        let mut state = DialogState::new("Server moved");
+        state.primary_text = "Close".into();
+        state.cancel_text = None;
+        state.width = 560.0;
+        Self { state, prompt }
+    }
+
+    pub fn prompt(&self) -> &RedirectPrompt {
+        &self.prompt
+    }
+
+    pub fn headline(&self) -> String {
+        format!("{} sent this app to another address. The app does not follow it.", self.prompt.from)
+    }
+
+    pub fn from_label(&self) -> &'static str {
+        "The address you use"
+    }
+
+    pub fn to_label(&self) -> &'static str {
+        "Where the server sent the app"
+    }
+
+    pub fn from(&self) -> &str {
+        &self.prompt.from
+    }
+
+    pub fn to(&self) -> &str {
+        &self.prompt.to
+    }
+
+    pub fn consequence(&self) -> &'static str {
+        "Nothing was sent there: no password, token or header."
+    }
+
+    pub fn what_to_change(&self) -> &'static str {
+        "If the new address is the right one, change the address of the remote (Repository settings, or the address you typed) and try again. If you did not expect this, do not sign in at the new address."
+    }
+}
+
+dialog_model!(RedirectRefusedDialog);

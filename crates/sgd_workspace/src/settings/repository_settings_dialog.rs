@@ -612,16 +612,19 @@ impl RepositorySettingsDialog {
                     .await
             })
             .await?;
+            // A sign-in the person asked to save that could not be saved is told here, beside the success.
+            let notice = flow.take_warnings().into_iter().next();
             this.update(cx, |dialog, cx| {
-                dialog.set_status(
-                    Some(if unsaved {
-                        "Connection succeeded with the saved settings. Save to use your changes."
-                    } else {
-                        "Connection succeeded"
-                    }),
-                    false,
-                    cx,
-                );
+                let text = if unsaved {
+                    "Connection succeeded with the saved settings. Save to use your changes."
+                } else {
+                    "Connection succeeded"
+                };
+                let text = match &notice {
+                    Some(notice) => format!("{text}. {notice}"),
+                    None => text.to_string(),
+                };
+                dialog.set_status(Some(&text), false, cx);
             })?;
             Ok(Some("Connection succeeded".to_string()))
         });

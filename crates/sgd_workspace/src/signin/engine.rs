@@ -12,9 +12,22 @@ pub trait SignInEngine: Send + Sync {
     /// Whether a sign-in can be kept in the system's store. The dialog offers "Save in ..." only when it can.
     fn can_save_credentials(&self) -> bool;
 
-    /// Gives the engine the person's answer to `request`. A secret is used for this call only. A failed save of a
-    /// sign-in is not an error (the session still has it): it comes back as a warning to show.
+    /// Gives the engine the person's answer to `request`. A secret is used for this call only. A sign-in is kept for
+    /// this session only here: saving it is `save_accepted`, and happens after the server accepted it.
     fn apply(&self, request: &SignInRequest, answer: SignInAnswer) -> anyhow::Result<Option<String>>;
+
+    /// Saves the sign-in of `username` for the address `url` (the one the server asked about) in the system's store,
+    /// after the operation it was typed for succeeded. `Ok(Some(text))` is a notice (nothing could be written, the
+    /// sign-in is kept until the app closes); an `Err` is a failed save, which the caller shows as a notice and never
+    /// as a failed operation.
+    fn save_accepted(&self, url: &str, username: &str) -> anyhow::Result<Option<String>>;
+
+    /// Takes back an approval of the Windows account (`origin` as `WindowsAccountPrompt::origin`): the person removed
+    /// it in Settings, and it must stop working in the running app, not only after a restart.
+    fn forget_windows_account(&self, origin: &str);
+
+    /// Takes back the certificate trusted for `host` and `port` (same reason).
+    fn forget_certificate(&self, host: &str, port: u16);
 }
 
 /// A stand-in engine for tests and renders. Requests travel as errors (`FakeRequest`); answers are recorded.
@@ -57,6 +70,15 @@ mod fake {
         pub fail_apply: Mutex<Option<String>>,
         /// Makes `apply` of a sign-in come back with this warning.
         pub warning: Mutex<Option<String>>,
+        /// The sign-ins `save_accepted` was asked to save: (address, user name).
+        pub saved: Mutex<Vec<(String, String)>>,
+        /// Makes `save_accepted` fail with this text, or come back with it as a notice (`save_notice`).
+        pub save_error: Mutex<Option<String>>,
+        pub save_notice: Mutex<Option<String>>,
+        /// What the person took back in Settings: `windows:<origin>` and `certificate:<host>:<port>`.
+        pub forgotten: Mutex<Vec<String>>,
+        /// Every call, in order, for tests that check what happens before what.
+        pub events: Mutex<Vec<String>>,
     }
 
     impl FakeEngine {
@@ -66,6 +88,18 @@ mod fake {
 
         pub fn applied(&self) -> Vec<Applied> {
             self.applied.lock().expect("not poisoned").clone()
+        }
+
+        pub fn saved(&self) -> Vec<(String, String)> {
+            self.saved.lock().expect("not poisoned").clone()
+        }
+
+        pub fn forgotten(&self) -> Vec<String> {
+            self.forgotten.lock().expect("not poisoned").clone()
+        }
+
+        pub fn events(&self) -> Vec<String> {
+            self.events.lock().expect("not poisoned").clone()
         }
     }
 
@@ -104,8 +138,26 @@ mod fake {
                 SignInAnswer::ApproveWindowsAccount => applied.kind = "windows-account",
                 SignInAnswer::TrustCertificate => applied.kind = "certificate",
             }
+            self.events.lock().expect("not poisoned").push(format!("apply {}", applied.kind));
             self.applied.lock().expect("not poisoned").push(applied);
             Ok(self.warning.lock().expect("not poisoned").clone())
+        }
+
+        fn save_accepted(&self, url: &str, username: &str) -> anyhow::Result<Option<String>> {
+            self.events.lock().expect("not poisoned").push("save".to_string());
+            if let Some(text) = self.save_error.lock().expect("not poisoned").clone() {
+                anyhow::bail!(text);
+            }
+            self.saved.lock().expect("not poisoned").push((url.to_string(), username.to_string()));
+            Ok(self.save_notice.lock().expect("not poisoned").clone())
+        }
+
+        fn forget_windows_account(&self, origin: &str) {
+            self.forgotten.lock().expect("not poisoned").push(format!("windows:{origin}"));
+        }
+
+        fn forget_certificate(&self, host: &str, port: u16) {
+            self.forgotten.lock().expect("not poisoned").push(format!("certificate:{host}:{port}"));
         }
     }
 }

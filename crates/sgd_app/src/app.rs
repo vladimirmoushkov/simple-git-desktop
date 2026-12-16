@@ -246,7 +246,9 @@ pub fn run() {
     let mut settings = SettingsStore::new(location);
     settings.load();
     // The servers the person approved for the Windows account in an earlier run (the engine keeps them in memory only).
-    sgd_workspace::signin::adapter::restore_windows_accounts(&git, &settings.current().windows_sign_in_hosts);
+    sgd_workspace::signin::adapter::restore_windows_accounts(&git, &settings.current().windows_sign_in_origins());
+    // The certificates the person trusted (host, port, fingerprint): the same.
+    sgd_workspace::signin::adapter::restore_trusted_certificates(&git, &settings.current().trusted_servers);
     // Closing the last window quits on every system (GPUI keeps a macOS app running by default; Avalonia's
     // `ShutdownMode.OnLastWindowClose` did not).
     let app = application();

@@ -5483,10 +5483,14 @@ dependencies = [
  "hmac",
  "libssh2-sys",
  "log",
+ "oo7",
  "openssl-sys",
+ "security-framework",
+ "security-framework-sys",
  "serde_json",
  "sha1",
  "sha2",
+ "smol",
  "windows-sys 0.61.2",
 ]
 

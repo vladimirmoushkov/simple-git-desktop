@@ -228,3 +228,103 @@ fn settings_the_engine_does_not_honour_are_refused_by_name_before_anything_chang
     // and with the settings gone both work
     git.fetch(&location, &Cancel::new(), None).unwrap();
 }
+
+/// Recheck: Git marks every `branch.<name>.merge` value for merge, in the order its reference list has them; ours marked
+/// only the last one. Each case is compared, byte for byte, with Git on a copy of the same state.
+#[test]
+fn every_merge_value_of_the_branch_is_for_merge_like_in_git() {
+    let base = Sandbox::new("fetch_merges_base");
+    let work = layout(&base);
+    run(&work, &["branch", "topic", "origin/feature"]);
+    let cases: [(&str, &[&str], &[&str], &str); 6] = [
+        // (name, remote.origin.fetch values, merge values in the file's order, branch.main.remote)
+        ("two", &["+refs/heads/*:refs/remotes/origin/*"], &["refs/heads/secret-b", "refs/heads/feature"], "origin"),
+        (
+            "three",
+            &["+refs/heads/*:refs/remotes/origin/*"],
+            &["refs/heads/secret-b", "refs/heads/feature", "refs/heads/main"],
+            "origin",
+        ),
+        (
+            "outside the refspec",
+            &["+refs/heads/feature:refs/remotes/origin/feature"],
+            &["refs/heads/secret-b", "refs/heads/main"],
+            "origin",
+        ),
+        (
+            "one inside one outside",
+            &["+refs/heads/feature:refs/remotes/origin/feature"],
+            &["refs/heads/secret-a", "refs/heads/feature"],
+            "origin",
+        ),
+        (
+            "a merge the remote does not have",
+            &["+refs/heads/*:refs/remotes/origin/*"],
+            &["refs/heads/feature", "refs/heads/gone"],
+            "origin",
+        ),
+        (
+            "anonymous",
+            &["+refs/heads/*:refs/remotes/origin/*"],
+            &["refs/heads/secret-b", "refs/heads/feature", "refs/heads/main"],
+            "../remote.git",
+        ),
+    ];
+    for (case, fetch, merges, remote) in cases {
+        let theirs_box = Sandbox::new(&format!("fetch_merges_git_{}", case.replace(' ', "_")));
+        let ours_box = Sandbox::new(&format!("fetch_merges_native_{}", case.replace(' ', "_")));
+        copy_tree(&base.root, &theirs_box.root);
+        copy_tree(&base.root, &ours_box.root);
+        for side in [theirs_box.path(&["work"]), ours_box.path(&["work"])] {
+            run(&side, &["config", "--unset-all", "remote.origin.fetch"]);
+            for value in fetch {
+                run(&side, &["config", "--add", "remote.origin.fetch", value]);
+            }
+            run(&side, &["config", "branch.main.remote", remote]);
+            run(&side, &["config", "--unset-all", "branch.main.merge"]);
+            for merge in merges {
+                run(&side, &["config", "--add", "branch.main.merge", merge]);
+            }
+        }
+        let (theirs, ours) = (theirs_box.path(&["work"]), ours_box.path(&["work"]));
+        run(&theirs, &["fetch", "--quiet"]);
+        let git = engine();
+        let location = git.open(&ours).unwrap();
+        git.fetch(&location, &Cancel::new(), None).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        assert_eq!(fetch_head(&ours), fetch_head(&theirs), "{case}: FETCH_HEAD");
+        assert_eq!(refs(&ours), refs(&theirs), "{case}: references");
+        if case != "a merge the remote does not have" && case != "outside the refspec" {
+            // the marks themselves: every merge value without `not-for-merge`
+            let marked = fetch_head(&ours).lines().filter(|line| !line.contains("not-for-merge")).count();
+            assert_eq!(marked, merges.len(), "{case}: {}", fetch_head(&ours));
+        }
+    }
+}
+
+/// A `merge` with no value is Git's own fatal error: nothing is sent, nothing guessed, and FETCH_HEAD is left alone.
+#[test]
+fn a_merge_setting_without_a_value_stops_the_fetch_like_git() {
+    let base = Sandbox::new("fetch_merge_novalue_base");
+    let work = layout(&base);
+    run(&work, &["fetch", "--quiet"]);
+    let theirs_box = Sandbox::new("fetch_merge_novalue_git");
+    let ours_box = Sandbox::new("fetch_merge_novalue_native");
+    copy_tree(&base.root, &theirs_box.root);
+    copy_tree(&base.root, &ours_box.root);
+    for side in [theirs_box.path(&["work"]), ours_box.path(&["work"])] {
+        let config = side.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[branch \"main\"]\n\tmerge\n");
+        std::fs::write(&config, text).unwrap();
+    }
+    let (theirs, ours) = (theirs_box.path(&["work"]), ours_box.path(&["work"]));
+    let before = fetch_head(&ours);
+    let their_error = try_git(&theirs, &["fetch", "--quiet"]).unwrap_err();
+    assert!(their_error.contains("missing value for 'branch.main.merge'"), "{their_error}");
+    let git = engine();
+    let location = git.open(&ours).unwrap();
+    let error = format!("{:#}", git.fetch(&location, &Cancel::new(), None).unwrap_err());
+    assert!(error.contains("missing value for 'branch.main.merge'"), "{error}");
+    assert_eq!(fetch_head(&ours), before, "FETCH_HEAD was left alone");
+    assert_eq!(fetch_head(&theirs), before);
+}

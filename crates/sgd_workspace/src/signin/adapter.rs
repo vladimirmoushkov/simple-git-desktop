@@ -2,12 +2,12 @@
 //! `SignInRequest`s and gives the person's answers back. Everything else in the sign-in flow goes through
 //! `SignInEngine` and knows no engine type, so a change in the engine's API touches this file only.
 
-use sgd_core::{Git, SignInReason};
+use sgd_core::{Git, SaveOutcome, SignInReason};
 
 use super::engine::SignInEngine;
 use super::request::{
     CertificatePrompt, CredentialsPrompt, CredentialsReason, EngineToken, HostKeyChangedPrompt, PassphrasePrompt,
-    SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
+    RedirectPrompt, SignInAnswer, SignInRequest, UnknownHostPrompt, WindowsAccountPrompt,
 };
 
 /// The built-in engine of one `Git` (its sign-in state is shared by every clone of that value).
@@ -26,18 +26,28 @@ pub fn engine_for(git: &Git) -> std::sync::Arc<dyn SignInEngine> {
     std::sync::Arc::new(CoreEngine::new(git.clone()))
 }
 
-/// Gives the engine the servers the person approved for the Windows account in an earlier run (call at start).
-pub fn restore_windows_accounts(git: &Git, hosts: &[String]) {
-    git.set_approved_windows_sign_in_hosts(hosts.iter().cloned());
+/// Gives the engine the servers the person approved for the Windows account in an earlier run (call at start). Each is
+/// an origin (`https://host[:port]`); a row that is not one (a bare host name) approves nothing.
+pub fn restore_windows_accounts(git: &Git, origins: &[String]) {
+    git.set_approved_windows_sign_ins(origins.iter().cloned());
+}
+
+/// Gives the engine the certificates the person trusted in an earlier run (call at start): only by exact host, port and
+/// full SHA-256 fingerprint; a row that does not parse is ignored.
+pub fn restore_trusted_certificates(git: &Git, servers: &[crate::settings::TrustedServer]) {
+    git.set_trusted_certificate_fingerprints(
+        servers.iter().map(|server| (server.host.clone(), server.port, server.fingerprint.clone())),
+    );
 }
 
 impl SignInEngine for CoreEngine {
     fn classify(&self, error: &anyhow::Error) -> Option<SignInRequest> {
         if let Some(need) = sgd_core::needs_sign_in(error) {
             return Some(match need.reason {
-                SignInReason::WindowsAccountNotApproved => {
-                    SignInRequest::WindowsAccount(WindowsAccountPrompt { host: need.host.clone() })
-                }
+                SignInReason::WindowsAccountNotApproved => SignInRequest::WindowsAccount(WindowsAccountPrompt {
+                    host: need.host.clone(),
+                    origin: sgd_core::origin_of(&need.url).unwrap_or_else(|| format!("https://{}", need.host)),
+                }),
                 reason => SignInRequest::Credentials(CredentialsPrompt {
                     url: need.url.clone(),
                     host: need.host.clone(),
@@ -47,6 +57,8 @@ impl SignInEngine for CoreEngine {
                     } else {
                         CredentialsReason::NothingStored
                     },
+                    saved_refused: need.saved_refused,
+                    username_locked: need.username_locked,
                 }),
             });
         }
@@ -64,6 +76,8 @@ impl SignInEngine for CoreEngine {
                 fingerprint: key.fingerprint.clone(),
                 known_key_types: key.known_key_types.clone(),
                 known_hosts_file: key.known_hosts_file.clone(),
+                alias: key.alias.clone(),
+                strict: key.strict,
                 token: EngineToken::new(key.clone()),
             }));
         }
@@ -83,15 +97,23 @@ impl SignInEngine for CoreEngine {
                 host: certificate.host.clone(),
                 port: Some(certificate.port),
                 fingerprint: certificate.fingerprint.clone(),
+                replaces: None,
                 token: EngineToken::new(certificate.clone()),
             }));
         }
+        if let Some(redirect) = sgd_core::redirect_refused(error) {
+            return Some(SignInRequest::RedirectRefused(RedirectPrompt {
+                from: redirect.from.clone(),
+                to: redirect.to.clone(),
+            }));
+        }
+        // A certificate that changed during the operation, a timeout and a hook that failed are ordinary failures: the
+        // caller shows their text.
         None
     }
 
     fn can_save_credentials(&self) -> bool {
-        // The engine reads saved sign-ins only for now; writing them comes with the credential store's next step.
-        false
+        self.git.can_save_sign_ins()
     }
 
     fn apply(&self, request: &SignInRequest, answer: SignInAnswer) -> anyhow::Result<Option<String>> {
@@ -109,11 +131,14 @@ impl SignInEngine for CoreEngine {
                 Ok(None)
             }
             (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, secret, .. }) => {
+                // For this session only: saving waits until the server accepted it (`save_accepted`).
                 self.git.set_session_credential(&prompt.url, &username, secret.expose());
                 Ok(None)
             }
             (SignInRequest::WindowsAccount(prompt), SignInAnswer::ApproveWindowsAccount) => {
-                self.git.approve_windows_sign_in(&prompt.host);
+                if !self.git.approve_windows_sign_in(&prompt.origin) {
+                    anyhow::bail!("{} is not an address that can be approved.", prompt.origin);
+                }
                 Ok(None)
             }
             (SignInRequest::Certificate(prompt), SignInAnswer::TrustCertificate) => {
@@ -126,6 +151,23 @@ impl SignInEngine for CoreEngine {
             }
             _ => anyhow::bail!("That answer does not fit the question."),
         }
+    }
+
+    fn save_accepted(&self, url: &str, username: &str) -> anyhow::Result<Option<String>> {
+        Ok(match self.git.save_session_sign_in(url, username)? {
+            SaveOutcome::Saved => None,
+            SaveOutcome::KeptForSession => {
+                Some("No password store is available here. Your sign-in is kept until the app closes.".to_string())
+            }
+        })
+    }
+
+    fn forget_windows_account(&self, origin: &str) {
+        self.git.forget_windows_sign_in(origin);
+    }
+
+    fn forget_certificate(&self, host: &str, port: u16) {
+        self.git.forget_trusted_certificate(host, port);
     }
 }
 
@@ -149,12 +191,13 @@ impl crate::settings::GitHubAccounts for CoreGitHubAccounts {
     }
 
     fn can_save(&self) -> bool {
-        // The store is read only for now (see `CoreEngine::can_save_credentials`).
-        false
+        self.git.can_save_sign_ins()
     }
 
+    /// Saves the sign-in at once: this dialog has no operation whose success could vouch for the token first, so
+    /// GitHub is the one to say whether it works, the next time an operation uses it.
     fn sign_in(&self, username: &str, token: &crate::secret::Secret) -> anyhow::Result<()> {
         self.git.set_session_credential("https://github.com/", username, token.expose());
-        Ok(())
+        self.git.save_sign_in("https://github.com/", username, token.expose())
     }
 }

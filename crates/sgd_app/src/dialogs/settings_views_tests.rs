@@ -387,14 +387,14 @@ fn the_trust_section_lists_approvals_and_trusted_certificates_and_a_removal_wait
 
     use crate::controls::a11y::testing::A11yTree;
 
-    let trust = r#","WindowsSignInHosts":["tfs.internal.example.com"],"TrustedServers":[{"Host":"git.internal.example.com","Port":8443,"Fingerprint":"AB:CD:EF:01"}]"#;
+    let trust = r#","WindowsSignInHosts":["https://tfs.internal.example.com","git.corp.example.com"],"TrustedServers":[{"Host":"git.internal.example.com","Port":8443,"Fingerprint":"AB:CD:EF:01"}]"#;
     let mut f = fixture_with(cx, 0, trust);
     assert!(run(&mut f, settings_commands::OPEN_SETTINGS));
     f.cx.run_until_parked();
     let dialog = current::<SettingsDialog>(&mut f).expect("the settings dialog is shown");
     let rows = dialog.read_with(f.cx, |dialog, cx| dialog.trust_rows(cx));
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].title, "tfs.internal.example.com");
+    assert_eq!(rows.len(), 2, "a row that is a bare host name (an earlier build's) approves nothing and is not listed");
+    assert_eq!(rows[0].title, "https://tfs.internal.example.com");
     assert_eq!(rows[1].title, "git.internal.example.com:8443");
     let tree = A11yTree::of(f.cx);
     tree.expect(Role::Heading, "Sign-in and trust");
@@ -409,5 +409,9 @@ fn the_trust_section_lists_approvals_and_trusted_certificates_and_a_removal_wait
     dialog.update(f.cx, |dialog, cx| dialog.remove_trust(&first, cx));
     assert_eq!(dialog.read_with(f.cx, |dialog, cx| dialog.trust_rows(cx).len()), 1);
     let saved = f.shell.read_with(f.cx, |shell, cx| shell.settings().read(cx).current().windows_sign_in_hosts.clone());
-    assert_eq!(saved, vec!["tfs.internal.example.com".to_string()], "nothing is removed before Save");
+    assert_eq!(
+        saved,
+        vec!["https://tfs.internal.example.com".to_string(), "git.corp.example.com".to_string()],
+        "nothing is removed before Save"
+    );
 }

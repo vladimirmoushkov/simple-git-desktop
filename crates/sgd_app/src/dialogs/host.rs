@@ -821,6 +821,8 @@ mod tests {
                 host: "github.com".into(),
                 username: None,
                 reason: sgd_workspace::signin::CredentialsReason::NothingStored,
+                saved_refused: false,
+                username_locked: false,
             },
             true,
             sgd_workspace::platform::OsInfo::current(),
@@ -884,6 +886,8 @@ mod tests {
                 fingerprint: "SHA256:abc".into(),
                 known_key_types: Vec::new(),
                 known_hosts_file: std::path::PathBuf::from("known_hosts"),
+                alias: None,
+                strict: false,
                 token: sgd_workspace::signin::EngineToken::none(),
             })
         });

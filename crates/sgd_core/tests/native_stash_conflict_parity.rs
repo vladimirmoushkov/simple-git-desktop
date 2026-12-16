@@ -1,0 +1,395 @@
+//! The comparison tests for what lane C builds after its guard module (`create a stash`, `apply a stash`,
+//! `take_conflict_side`): the same calls through the command route (the oracle, `Git::with_environment`) and through
+//! the built-in engine, in two copies of one disposable repository, and the whole Git folder and the working folder
+//! compared after each call (times masked).
+//!
+//! Every test here is `#[ignore]`d with the reason "not implemented natively yet": they change working files, so
+//! they wait for lane C's guard that proves nothing is lost before a file is overwritten or removed. They compile
+//! now and run with `cargo test -- --ignored` once `Git::stash`, `Git::apply_stash` and `Git::take_conflict_side`
+//! have a native route. A native call that ends in `Unsupported` is never counted as a pass.
+
+#[path = "native_local_writes/support.rs"]
+mod support;
+#[path = "t5c_support/dump.rs"]
+mod dump;
+
+use sgd_core::{Cancel, ConflictSide, Git, StashEntry};
+use std::path::{Path, PathBuf};
+use support::*;
+
+const NOT_YET: &str = "not implemented natively yet: waits for lane C's guard module";
+
+struct Sides {
+    _sb: Sandbox,
+    command: PathBuf,
+    native: PathBuf,
+    command_root: PathBuf,
+    native_root: PathBuf,
+}
+
+fn oracle(time: i64) -> Git {
+    let mut variables = base_variables();
+    variables.extend(dated(time));
+    Git::with_environment(PathBuf::from("git"), variables)
+}
+
+fn fixture(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-q", "--initial-branch=main"]);
+    git_ok(dir, &["config", "user.name", COMMITTER.0]);
+    git_ok(dir, &["config", "user.email", COMMITTER.1]);
+    git_ok(dir, &["config", "core.autocrlf", "false"]);
+    write(dir, ".gitignore", "*.log\n");
+    write(dir, "a.txt", "one\ntwo\nthree\n");
+    write(dir, "b.txt", "bee\n");
+    write(dir, "sub/c.txt", "see\n");
+    write(dir, "sp ace/d e.txt", "dee\n");
+    git_ok(dir, &["add", "."]);
+    git_dated_ok(dir, T0, &["commit", "-q", "-m", "first"]);
+}
+
+fn sides(name: &str, setup: &dyn Fn(&Path)) -> Sides {
+    let sb = Sandbox::new(name);
+    let (command_root, native_root) = (sb.path("command"), sb.path("native"));
+    let (command, native) = (command_root.join("repo"), native_root.join("repo"));
+    for dir in [&command, &native] {
+        fixture(dir);
+        setup(dir);
+    }
+    Sides { _sb: sb, command, native, command_root, native_root }
+}
+
+fn same_state(side: &Sides, context: &str) {
+    let (c, n) = (dump::dump(&side.command, &side.command_root), dump::dump(&side.native, &side.native_root));
+    assert_eq!(c, n, "the folders differ {context}");
+    let status = |dir: &Path| git_ok(dir, &["status", "--porcelain=v2", "--untracked-files=all"]);
+    assert_eq!(status(&side.command), status(&side.native), "status differs {context}");
+}
+
+// ------------------------------------------------------------------------------------------------ create a stash
+
+type Setup = Box<dyn Fn(&Path)>;
+
+fn b(f: impl Fn(&Path) + 'static) -> Setup {
+    Box::new(f)
+}
+
+fn changes() -> Vec<(&'static str, Setup, bool, Option<&'static str>)> {
+    vec![
+        ("unstaged edit", b(|d| write(d, "a.txt", "one\nTWO\nthree\n")), false, None),
+        (
+            "staged edit",
+            b(|d| {
+                write(d, "b.txt", "BEE\n");
+                git_ok(d, &["add", "b.txt"]);
+            }),
+            false,
+            None,
+        ),
+        (
+            "staged and unstaged on one file",
+            b(|d| {
+                write(d, "a.txt", "ONE\ntwo\nthree\n");
+                git_ok(d, &["add", "a.txt"]);
+                write(d, "a.txt", "ONE\ntwo\nTHREE\n");
+            }),
+            false,
+            Some("both kinds"),
+        ),
+        ("deleted file", b(|d| std::fs::remove_file(d.join("b.txt")).unwrap()), false, None),
+        (
+            "staged rename",
+            b(|d| {
+                git_ok(d, &["mv", "b.txt", "bb.txt"]);
+            }),
+            false,
+            None,
+        ),
+        (
+            "untracked file not taken",
+            b(|d| {
+                write(d, "new.txt", "x\n");
+                write(d, "a.txt", "changed\n");
+            }),
+            false,
+            None,
+        ),
+        (
+            "untracked file taken",
+            b(|d| {
+                write(d, "new.txt", "x\n");
+                write(d, "dir/new2.txt", "y\n");
+                write(d, "a.txt", "changed\n");
+            }),
+            true,
+            Some("with untracked"),
+        ),
+        (
+            "ignored file stays",
+            b(|d| {
+                write(d, "x.log", "log\n");
+                write(d, "a.txt", "changed\n");
+            }),
+            true,
+            None,
+        ),
+        ("a message with spaces", b(|d| write(d, "a.txt", "changed\n")), false, Some("  padded message  ")),
+        ("nothing to save", b(|_| {}), false, None),
+        ("binary file", b(|d| std::fs::write(d.join("blob.bin"), [0u8, 1, 2, 255, 0]).unwrap()), true, None),
+    ]
+}
+
+#[test]
+#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+fn creating_a_stash_matches_the_command_route() {
+    let _ = NOT_YET;
+    for (label, setup, untracked, message) in changes() {
+        let s = sides("stash_create", &*setup);
+        let (command, native_git) = (oracle(T0 + 600), native_dated(T0 + 600));
+        let expected = command.stash(&location(&s.command), message, untracked, &Cancel::new()).unwrap();
+        let actual = native_git.stash(&location(&s.native), message, untracked, &Cancel::new());
+        let actual = actual.unwrap_or_else(|e| panic!("{label}: {e:#}"));
+        assert_eq!(actual, expected, "{label}: the result");
+        same_state(&s, &format!("after creating a stash ({label})"));
+        assert_eq!(
+            git_try(&s.command, &["rev-parse", "--verify", "--quiet", "refs/stash"]).stdout,
+            git_try(&s.native, &["rev-parse", "--verify", "--quiet", "refs/stash"]).stdout,
+            "{label}: the stash commit"
+        );
+    }
+}
+
+#[test]
+#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+fn creating_a_stash_in_the_middle_of_a_merge_is_refused_as_the_command_route_refuses() {
+    let s = sides("stash_midmerge", &|d| {
+        git_ok(d, &["switch", "-q", "-c", "side"]);
+        write(d, "a.txt", "side\n");
+        git_dated_ok(d, T0 + 60, &["commit", "-q", "-am", "side"]);
+        git_ok(d, &["switch", "-q", "main"]);
+        write(d, "a.txt", "main\n");
+        git_dated_ok(d, T0 + 120, &["commit", "-q", "-am", "main"]);
+        let _ = git_try(d, &["merge", "side"]);
+    });
+    let expected = oracle(T0 + 600).stash(&location(&s.command), None, false, &Cancel::new()).unwrap_err();
+    let actual = native_dated(T0 + 600).stash(&location(&s.native), None, false, &Cancel::new()).unwrap_err();
+    assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    same_state(&s, "after the refusal");
+}
+
+// ----------------------------------------------------------------------------------------------- apply a stash
+
+fn stashed(dir: &Path, edit: &dyn Fn(&Path), untracked: bool) {
+    edit(dir);
+    let mut args = vec!["stash", "push", "-q"];
+    if untracked {
+        args.push("--include-untracked");
+    }
+    git_dated_ok(dir, T0 + 300, &args);
+}
+
+fn first(side: &Path) -> StashEntry {
+    native().stashes(&location(side)).unwrap().remove(0)
+}
+
+#[test]
+#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+fn applying_a_stash_matches_the_command_route() {
+    let cases: Vec<(&str, Setup, Setup, bool, bool)> = vec![
+        (
+            "clean apply",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
+            b(|_| {}),
+            false,
+            false,
+        ),
+        (
+            "clean apply and drop",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "one\nTWO\nthree\n"), false)),
+            b(|_| {}),
+            true,
+            false,
+        ),
+        (
+            "staged state comes back",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        write(d, "b.txt", "BEE\n");
+                        git_ok(d, &["add", "b.txt"]);
+                    },
+                    false,
+                )
+            }),
+            b(|_| {}),
+            false,
+            false,
+        ),
+        (
+            "with untracked files",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        write(d, "u.txt", "u\n");
+                        write(d, "a.txt", "x\n");
+                    },
+                    true,
+                )
+            }),
+            b(|_| {}),
+            true,
+            false,
+        ),
+        (
+            "conflict with a later commit",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "stash\n"), false)),
+            b(|d| {
+                write(d, "a.txt", "later\n");
+                git_dated_ok(d, T0 + 400, &["commit", "-q", "-am", "later"]);
+            }),
+            true,
+            true,
+        ),
+        (
+            "local change in the way",
+            b(|d| stashed(d, &|d| write(d, "a.txt", "stash\n"), false)),
+            b(|d| write(d, "a.txt", "local\n")),
+            false,
+            true,
+        ),
+        (
+            "untracked file in the way",
+            b(|d| stashed(d, &|d| write(d, "u.txt", "stash\n"), true)),
+            b(|d| write(d, "u.txt", "local\n")),
+            false,
+            true,
+        ),
+        (
+            "staged changes already in the index",
+            b(|d| {
+                stashed(
+                    d,
+                    &|d| {
+                        write(d, "b.txt", "BEE\n");
+                        git_ok(d, &["add", "b.txt"]);
+                    },
+                    false,
+                )
+            }),
+            b(|d| {
+                write(d, "sub/c.txt", "see more\n");
+                git_ok(d, &["add", "sub/c.txt"]);
+            }),
+            false,
+            false,
+        ),
+    ];
+    for (label, before, after, drop, may_fail) in cases {
+        let s = sides("stash_apply", &|d| {
+            before(d);
+            after(d);
+        });
+        let expected = oracle(T0 + 700).apply_stash(&location(&s.command), &first(&s.command), drop, &Cancel::new());
+        let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &first(&s.native), drop, &Cancel::new());
+        match (expected, actual) {
+            (Ok(e), Ok(a)) => assert_eq!(a, e, "{label}: the result"),
+            (Err(e), Err(a)) if may_fail => assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label}: the refusal"),
+            (e, a) => panic!("{label}: the command route gave {e:?}, the built-in engine {a:?}"),
+        }
+        same_state(&s, &format!("after applying a stash ({label})"));
+    }
+}
+
+#[test]
+#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+fn applying_a_stash_whose_list_changed_is_refused_with_nothing_touched() {
+    let s = sides("stash_apply_stale", &|d| {
+        stashed(d, &|d| write(d, "a.txt", "one\n"), false);
+        stashed(d, &|d| write(d, "b.txt", "two\n"), false);
+    });
+    let entry = native().stashes(&location(&s.native)).unwrap().remove(1);
+    for dir in [&s.command, &s.native] {
+        git_ok(dir, &["stash", "drop", "--quiet", "stash@{0}"]);
+    }
+    let expected = oracle(T0 + 700).apply_stash(&location(&s.command), &entry, false, &Cancel::new()).unwrap_err();
+    let actual = native_dated(T0 + 700).apply_stash(&location(&s.native), &entry, false, &Cancel::new()).unwrap_err();
+    assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    same_state(&s, "after the refusal");
+}
+
+// ----------------------------------------------------------------------------------- take one side of a conflict
+
+fn conflict(dir: &Path, ours: &dyn Fn(&Path), theirs: &dyn Fn(&Path)) {
+    git_ok(dir, &["switch", "-q", "-c", "theirs"]);
+    theirs(dir);
+    git_ok(dir, &["add", "-A"]);
+    git_dated_ok(dir, T0 + 60, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    git_ok(dir, &["switch", "-q", "main"]);
+    ours(dir);
+    git_ok(dir, &["add", "-A"]);
+    git_dated_ok(dir, T0 + 120, &["commit", "-q", "--allow-empty", "-m", "ours"]);
+    let merged = git_dated_try(dir, T0 + 180, &["merge", "theirs"]);
+    assert!(!merged.ok(), "the fixture must conflict: {}", merged.text());
+}
+
+#[test]
+#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+fn taking_a_side_of_a_conflict_matches_the_command_route() {
+    let cases: Vec<(&str, Setup, Setup, Vec<&str>)> = vec![
+        ("both modified", b(|d| write(d, "a.txt", "ours\n")), b(|d| write(d, "a.txt", "theirs\n")), vec!["a.txt"]),
+        (
+            "ours deleted, theirs modified",
+            b(|d| std::fs::remove_file(d.join("b.txt")).unwrap()),
+            b(|d| write(d, "b.txt", "theirs\n")),
+            vec!["b.txt"],
+        ),
+        (
+            "ours modified, theirs deleted",
+            b(|d| write(d, "b.txt", "ours\n")),
+            b(|d| std::fs::remove_file(d.join("b.txt")).unwrap()),
+            vec!["b.txt"],
+        ),
+        ("both added", b(|d| write(d, "new.txt", "ours\n")), b(|d| write(d, "new.txt", "theirs\n")), vec!["new.txt"]),
+        (
+            "a path with spaces and two conflicts",
+            b(|d| {
+                write(d, "sp ace/d e.txt", "ours\n");
+                write(d, "sub/c.txt", "ours\n");
+            }),
+            b(|d| {
+                write(d, "sp ace/d e.txt", "theirs\n");
+                write(d, "sub/c.txt", "theirs\n");
+            }),
+            vec!["sp ace/d e.txt", "sub/c.txt"],
+        ),
+    ];
+    for (label, ours, theirs, paths) in cases {
+        for side in [ConflictSide::Ours, ConflictSide::Theirs] {
+            let s = sides("conflict_side", &|d| conflict(d, &ours, &theirs));
+            for path in &paths {
+                let expected = oracle(T0 + 800).take_conflict_side(&location(&s.command), path, side, &Cancel::new());
+                let actual = native_dated(T0 + 800).take_conflict_side(&location(&s.native), path, side, &Cancel::new());
+                match (expected, actual) {
+                    (Ok(()), Ok(())) => {}
+                    (Err(e), Err(a)) => assert_eq!(format!("{a:#}"), format!("{e:#}"), "{label} {side:?} {path}"),
+                    (e, a) => panic!("{label} {side:?} {path}: the command route gave {e:?}, the built-in engine {a:?}"),
+                }
+                same_state(&s, &format!("after taking {side:?} of {path} ({label})"));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "not implemented natively yet: waits for lane C's guard module"]
+fn a_path_without_a_conflict_is_refused_as_the_command_route_refuses() {
+    let s = sides("conflict_none", &|d| conflict(d, &|d| write(d, "a.txt", "o\n"), &|d| write(d, "a.txt", "t\n")));
+    let expected =
+        oracle(T0 + 800).take_conflict_side(&location(&s.command), "b.txt", ConflictSide::Ours, &Cancel::new());
+    let actual =
+        native_dated(T0 + 800).take_conflict_side(&location(&s.native), "b.txt", ConflictSide::Ours, &Cancel::new());
+    assert_eq!(format!("{:#}", actual.unwrap_err()), format!("{:#}", expected.unwrap_err()));
+    same_state(&s, "after the refusal");
+}

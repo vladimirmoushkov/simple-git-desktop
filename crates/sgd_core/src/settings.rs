@@ -192,6 +192,11 @@ impl Git {
             anyhow::bail!("A remote name and URL are required.");
         }
         let url = remote_url_with_account(&remote.url, &remote.account)?;
+        if self.is_native() {
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_remote_config::save_remote(self, location, &remote.name, &url, add)
+            });
+        }
         let args = ["remote", if add { "add" } else { "set-url" }, "--", &remote.name, &url];
         self.mutate(location, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false, false, None)
     }

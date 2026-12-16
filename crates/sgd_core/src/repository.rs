@@ -278,6 +278,12 @@ impl Git {
         cancel: &Cancel,
     ) -> Result<()> {
         ensure_branch_name(branch)?;
+        if self.is_native() {
+            let folder = full_path(path);
+            return self.in_write_lock_with_progress(location, cancel, progress, None, || {
+                crate::native_worktrees::add(self, location, &folder, branch, start_point, cancel)
+            });
+        }
         let path = text(&full_path(path));
         let args = match start_point {
             Some(start) => strings(&["worktree", "add", "-b", branch, "--", &path, start]),
@@ -290,6 +296,13 @@ impl Git {
 
     /// `git worktree move`. C#: `MoveWorktreeAsync`.
     pub fn move_worktree(&self, location: &RepositoryLocation, worktree: &Worktree, destination: &Path) -> Result<()> {
+        if self.is_native() {
+            linked_path(worktree)?;
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                self.release_readers(location);
+                crate::native_worktrees::relocate(self, location, worktree, &full_path(destination))
+            });
+        }
         let args = strings(&["worktree", "move", "--", &linked_path(worktree)?, &text(&full_path(destination))]);
         self.relocate_worktree(location, worktree, &args, false)
     }
@@ -302,6 +315,12 @@ impl Git {
         reason: Option<&str>,
     ) -> Result<()> {
         let path = linked_path(worktree)?;
+        if self.is_native() {
+            let reason = reason.filter(|r| !r.trim().is_empty());
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_worktrees::lock(self, location, worktree, reason)
+            });
+        }
         let args = match reason.filter(|r| !r.trim().is_empty()) {
             None => strings(&["worktree", "lock", "--", &path]),
             Some(reason) => strings(&["worktree", "lock", "--reason", reason, "--", &path]),
@@ -311,6 +330,12 @@ impl Git {
 
     /// `git worktree unlock`. C#: `UnlockWorktreeAsync`.
     pub fn unlock_worktree(&self, location: &RepositoryLocation, worktree: &Worktree) -> Result<()> {
+        if self.is_native() {
+            linked_path(worktree)?;
+            return self.in_write_lock(location, &Cancel::new(), None, || {
+                crate::native_worktrees::unlock(self, location, worktree)
+            });
+        }
         let args = strings(&["worktree", "unlock", "--", &linked_path(worktree)?]);
         self.mutate(location, &args, false, false, None)
     }

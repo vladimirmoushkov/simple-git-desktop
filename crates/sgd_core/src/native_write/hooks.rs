@@ -92,6 +92,8 @@ pub struct HookSet {
     added: Vec<(String, String)>,
     shell: Option<PathBuf>,
     shell_roots: Vec<PathBuf>,
+    /// `git worktree add` runs `post-checkout` with `GIT_DIR` and `GIT_WORK_TREE` unset.
+    omit_git_dir: bool,
 }
 
 fn expand_home(path: &str, home: Option<&str>) -> PathBuf {
@@ -129,7 +131,13 @@ impl HookSet {
             added: Vec::new(),
             shell: None,
             shell_roots: roots,
+            omit_git_dir: false,
         }
+    }
+
+    /// Hooks run without `GIT_DIR`, as the `post-checkout` hook of `git worktree add` does.
+    pub fn omit_git_dir(&mut self) {
+        self.omit_git_dir = true;
     }
 
     /// The hook `name`, when it is active (on Windows also `name.exe`).
@@ -240,7 +248,7 @@ impl HookSet {
         // Git runs hooks from the top of the checkout and says so with an empty prefix.
         command.env("GIT_PREFIX", "");
         // In a linked worktree Git names the worktree's own Git folder.
-        if self.git_dir != self.common_dir {
+        if self.git_dir != self.common_dir && !self.omit_git_dir {
             let folder = self.git_dir.to_string_lossy().replace('\\', "/");
             command.env("GIT_DIR", folder.trim_end_matches('/'));
         }

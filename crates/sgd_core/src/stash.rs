@@ -215,6 +215,10 @@ impl Git {
 
     /// Check the exact snapshot used for verification. A separate earlier lookup can already be stale.
     fn drop_if_current(&self, directory: &Path, stash: &StashEntry) -> Result<bool> {
+        if self.is_native() {
+            let location = self.open(directory)?;
+            return crate::native_stash::drop_entry(self, &location, stash.index, &stash.id);
+        }
         let Some(expected) = remaining_stashes(self.stash_id_list(directory)?, stash.index, &stash.id) else {
             return Ok(false);
         };

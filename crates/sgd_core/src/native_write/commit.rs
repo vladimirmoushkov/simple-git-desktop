@@ -141,20 +141,31 @@ pub fn commit(
     request: &CommitRequest,
     cancel: &Cancel,
 ) -> Result<CommitOutcome> {
-    if request.message.trim().is_empty() {
-        anyhow::bail!("A commit message is required.");
-    }
     cancel.check()?;
     // 1. everything that can refuse, before a file is touched
     let repo = super::open_for_write(git, location, "commit")?;
     guards::refuse_commit_settings(&repo, "commit")?;
     guards::refuse_state_for_commit(&repo)?;
+    // Inside a cherry-pick: the picked commit's author, and without a message of the caller's the one Git kept
+    let pick = pick_in_progress(&repo)?;
+    let from_merge_msg = request.message.trim().is_empty();
+    if from_merge_msg && !(pick.is_some() && repo.path().join("MERGE_MSG").is_file()) {
+        anyhow::bail!("A commit message is required.");
+    }
     let config = repo.config()?;
     let author_id = identity::resolve(git, &config, request.default_identity.as_ref(), Role::Author)?;
     let committer_id = identity::resolve(git, &config, request.default_identity.as_ref(), Role::Committer)?;
-    let author = identity::signature(git, Role::Author, &author_id)?;
+    let author = match &pick {
+        Some(picked) => picked.author.clone(),
+        None => identity::signature(git, Role::Author, &author_id)?,
+    };
     let committer = identity::signature(git, Role::Committer, &committer_id)?;
-    let mode = cleanup_mode(&repo)?;
+    // Git strips comments from a message it takes from MERGE_MSG, as it does from one that is edited
+    let mode = if from_merge_msg && config.get_string("commit.cleanup").is_err() {
+        Cleanup::Strip
+    } else {
+        cleanup_mode(&repo)?
+    };
     let mut hooks = HookSet::locate(git, &repo);
     hooks.ensure_runnable("commit", &ALL_HOOKS)?;
     let workdir = location.worktree_path.clone().expect("checked by open_for_write");
@@ -222,17 +233,36 @@ pub fn commit(
             HeadState::Branch { name, .. } => format!("On branch {name}\n"),
             HeadState::Detached(_) => "HEAD detached\n".to_string(),
         };
+        if let Some(picked) = &pick {
+            return Err(git_error(
+                format!(
+                    "{place}You are currently cherry-picking commit {}.\n  (all conflicts fixed: run \"git cherry-pick --continue\")\n  \
+                     (use \"git cherry-pick --skip\" to skip this patch)\n  \
+                     (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)\n\nnothing to commit\n\
+                     The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
+                     If you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\n\
+                     Otherwise, please use 'git cherry-pick --skip'",
+                    &picked.id.to_string()[..7]
+                ),
+                1,
+            ));
+        }
         return Err(git_error(format!("{place}nothing to commit"), 1));
     }
 
     // 4. the message file and its hooks
     let message_path = repo.path().join("COMMIT_EDITMSG");
-    std::fs::write(&message_path, complete_line(&request.message))
+    let start_text = if from_merge_msg {
+        String::from_utf8_lossy(&std::fs::read(repo.path().join("MERGE_MSG")).unwrap_or_default()).into_owned()
+    } else {
+        request.message.clone()
+    };
+    std::fs::write(&message_path, complete_line(&start_text))
         .map_err(|e| git_error(format!("fatal: could not write COMMIT_EDITMSG: {e}"), 128))?;
     let shown = git_path(&repo, "COMMIT_EDITMSG");
     hooks.run(
         "prepare-commit-msg",
-        &[shown.clone(), "message".into()],
+        &[shown.clone(), if from_merge_msg { "merge" } else { "message" }.into()],
         None,
         &hook_environment,
         Strength::Aborts,
@@ -264,6 +294,8 @@ pub fn commit(
     let new_id = repo.commit(None, &author, &committer, &message, &tree, &parent_refs).map_err(|e| super::fatal(&e))?;
     let label = if parents.is_empty() {
         "commit (initial)"
+    } else if pick.is_some() {
+        "commit (cherry-pick)"
     } else if parents.len() > 1 {
         "commit (merge)"
     } else {
@@ -342,7 +374,7 @@ pub fn commit(
     }
 
     // 6. merge state, post-commit
-    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE", "SQUASH_MSG"] {
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
         let _ = std::fs::remove_file(repo.path().join(name));
     }
     if let Ok(Some(run)) = hooks.run("post-commit", &[], None, &hook_environment, Strength::Reports, cancel) {
@@ -394,6 +426,21 @@ fn unmerged() -> anyhow::Error {
          fatal: Exiting because of an unresolved conflict.",
         128,
     )
+}
+
+/// The commit a single cherry-pick stopped on (`CHERRY_PICK_HEAD`) and its author.
+struct Pick {
+    id: Oid,
+    author: git2::Signature<'static>,
+}
+
+fn pick_in_progress(repo: &Repository) -> Result<Option<Pick>> {
+    let Ok(text) = std::fs::read_to_string(repo.path().join("CHERRY_PICK_HEAD")) else { return Ok(None) };
+    let id = Oid::from_str(text.lines().next().unwrap_or("").trim())
+        .map_err(|_| git_error("fatal: CHERRY_PICK_HEAD does not name a commit", 128))?;
+    let commit = repo.find_commit(id).map_err(|e| super::fatal(&e))?;
+    let author = commit.author().to_owned();
+    Ok(Some(Pick { id, author }))
 }
 
 fn merge_heads(repo: &Repository) -> Vec<Oid> {

@@ -37,5 +37,6 @@ mod g2fix3_notes;
 mod g2fix3_writer;
 mod hooks;
 mod init;
+mod t5d_commit_pick;
 mod t5d_rewrite;
 mod t5d_state;

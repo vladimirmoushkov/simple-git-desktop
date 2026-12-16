@@ -141,13 +141,16 @@ pub fn refuse_sparse_checkout(repo: &Repository, operation: &str) -> Result<()> 
     Ok(())
 }
 
-/// A commit is only made in a clean state or in the middle of a merge or a bisect. A rebase, cherry-pick, revert or
-/// mailbox apply has its own rules for the message and the author, which are not reproduced here.
+/// A commit is only made in a clean state or in the middle of a merge, a bisect or a single cherry-pick (the commit
+/// then takes the picked commit's author and the message Git kept). A rebase, a cherry-pick of several commits, a
+/// revert or a mailbox apply has its own rules, which are not reproduced here.
 pub fn refuse_state_for_commit(repo: &Repository) -> Result<()> {
     let what = match repo.state() {
-        RepositoryState::Clean | RepositoryState::Merge | RepositoryState::Bisect => return Ok(()),
+        RepositoryState::Clean | RepositoryState::Merge | RepositoryState::Bisect | RepositoryState::CherryPick => {
+            return Ok(());
+        }
         RepositoryState::Revert | RepositoryState::RevertSequence => "a revert is in progress",
-        RepositoryState::CherryPick | RepositoryState::CherryPickSequence => "a cherry-pick is in progress",
+        RepositoryState::CherryPickSequence => "a cherry-pick of several commits is in progress",
         RepositoryState::Rebase | RepositoryState::RebaseInteractive | RepositoryState::RebaseMerge => {
             "a rebase is in progress"
         }

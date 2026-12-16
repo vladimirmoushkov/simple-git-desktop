@@ -127,6 +127,11 @@ fn entries_named(index: &Index, path: &str) -> Vec<IndexEntry> {
     found
 }
 
+/// Whether the entry of `path` is outside a sparse checkout (skip-worktree): its file is missing on purpose.
+fn is_skip_worktree(index: &Index, path: &str) -> bool {
+    entries_named(index, path).iter().any(|entry| entry.flags_extended & SKIP_WORKTREE != 0)
+}
+
 /// The paths of the entries below the folder `path` (not `path` itself), each once, in index order.
 fn paths_under(index: &Index, path: &str) -> Vec<String> {
     let prefix = format!("{path}/");
@@ -187,11 +192,13 @@ fn prepare(git: &Git, location: &RepositoryLocation, operation: &str) -> Result<
 }
 
 /// Commits the transaction and, when the index file changed, runs `post-index-change` as `git add` does.
-fn finish(mut txn: IndexTxn, git: &Git, operation: &str, hooks: &mut HookSet, cancel: &Cancel) -> Result<()> {
+fn finish(mut txn: IndexTxn, git: &Git, operation: &str, hooks: &mut HookSet) -> Result<()> {
     smudge_racy_entries(&mut txn, git, operation);
     let rewritten = txn.commit_if_changed().map_err(|e| super::fatal(&e))?;
     if rewritten {
-        hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, cancel)?;
+        // The index is written: Cancel no longer applies, and the call reports what was done (as `commit` does).
+        let uncancellable = Cancel::new();
+        hooks.run("post-index-change", &["0".into(), "0".into()], None, &[], Strength::Reports, &uncancellable)?;
     }
     Ok(())
 }
@@ -291,9 +298,13 @@ struct StagePlan {
     ignored: Vec<String>,
 }
 
-/// `advice.addIgnoredFile` (and `advice.*` as a whole is not a setting): on unless it is a false boolean.
-fn advice_enabled(repo: &Repository) -> bool {
-    repo.config().and_then(|config| config.get_bool("advice.addignoredfile")).unwrap_or(true)
+/// `advice.addIgnoredFile`: off when it is a false boolean, `Some(true)` when it is set to true (Git then does not
+/// add its "Disable this message" line), `None` when it is not set (Git hints, and says how to turn the hint off).
+fn advice_setting(repo: &Repository) -> Option<bool> {
+    match repo.config().and_then(|config| config.get_bool("advice.addignoredfile")) {
+        Ok(on) => Some(on),
+        Err(_) => None,
+    }
 }
 
 /// Git's pathspec check of `git add`: a path with a symbolic link among its folders is refused, nothing is staged.
@@ -302,6 +313,27 @@ fn refuse_beyond_link(workdir: &Path, paths: &[String]) -> Result<()> {
         Some(path) => Err(git_error(format!("fatal: pathspec '{path}' is beyond a symbolic link"), 128)),
         None => Ok(()),
     }
+}
+
+/// Git's `die_path_inside_submodule`: a path below a submodule pointer of the index is refused, nothing is staged.
+fn refuse_inside_submodule(index: &Index, paths: &[String]) -> Result<()> {
+    for path in paths {
+        for (at, _) in path.match_indices('/') {
+            let folder = &path[..at];
+            if entries_named(index, folder).iter().any(|entry| entry.mode == MODE_GITLINK) {
+                return Err(git_error(format!("fatal: Pathspec '{path}' is in submodule '{folder}'"), 128));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a folder above `path` is another repository whose files the index does not hold.
+fn inside_untracked_repository(index: &Index, workdir: &Path, path: &str) -> bool {
+    path.match_indices('/').any(|(at, _)| {
+        let folder = &path[..at];
+        is_embedded_repository(workdir, folder) && paths_under(index, folder).is_empty()
+    })
 }
 
 fn no_match(path: &str) -> anyhow::Error {
@@ -432,6 +464,10 @@ fn plan_stage(
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
         }
+        // Another repository that the index does not track is not part of this one: Git stages nothing below it.
+        if inside_untracked_repository(&txn.index, workdir, path) {
+            continue;
+        }
         let named = entries_named(&txn.index, path);
         if named.iter().any(|entry| entry.flags_extended & SKIP_WORKTREE != 0) {
             return Err(unsupported_error(
@@ -467,7 +503,7 @@ fn plan_stage(
                 if !named.is_empty() {
                     plan.deletes.push(path.clone());
                 }
-                plan.deletes.extend(below);
+                plan.deletes.extend(below.into_iter().filter(|name| !is_skip_worktree(&txn.index, name)));
             }
             Err(e) => return Err(git_error(format!("fatal: unable to stat '{path}': {e}"), 128)),
         }
@@ -536,7 +572,10 @@ fn plan_folder(
         let touched = status.intersects(Status::WT_NEW | Status::WT_MODIFIED | Status::WT_TYPECHANGE)
             || status.contains(Status::CONFLICTED);
         if gone || (status.contains(Status::CONFLICTED) && !workdir.join(found).exists()) {
-            plan.deletes.push(found.to_string());
+            // a skip-worktree file is absent on purpose: it is not a deletion
+            if !is_skip_worktree(&txn.index, found) {
+                plan.deletes.push(found.to_string());
+            }
         } else if touched {
             found_adds.push((found.to_string(), new));
         }
@@ -823,6 +862,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     refuse_beyond_link(&workdir, &paths)?;
     let mut txn = IndexTxn::begin_retry(&workdir, STAGE, Duration::from_millis(0))?;
     phase("lock taken");
+    refuse_inside_submodule(&txn.index, &paths)?;
     let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
     phase("planned");
     let (converter, plans) = {
@@ -877,15 +917,8 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     for name in &plan.replaced {
         txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
     }
-    {
-        // A few files keep every flush; a bulk stage writes its objects as Git's default does and flushes the index.
-        let _relaxed = (plan.adds.len() > BULK).then(super::ObjectsWithoutFlush::begin);
-        add_files(&mut txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
-    }
-    phase("files added");
-    for path in &plan.embedded {
-        stage_pointer(&mut txn, &workdir, path)?;
-    }
+    // Git's order: what is gone from the index first, then what comes in (a folder renamed in capitals gives its new
+    // files the new spelling).
     for (position, path) in plan.deletes.iter().enumerate() {
         if position % CANCEL_EVERY == 0 {
             cancel.check()?;
@@ -895,23 +928,34 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
             txn.stage_delete(path).map_err(|e| super::fatal(&e))?;
         }
     }
+    // (the spellings of the folders that are left come from the index as it is now)
+    txn.forget_folder_spellings();
+    {
+        // A few files keep every flush; a bulk stage writes its objects as Git's default does and flushes the index.
+        let _relaxed = (plan.adds.len() > BULK).then(super::ObjectsWithoutFlush::begin);
+        add_files(&mut txn, &workdir, &plan.adds, &plans, &converter, cancel)?;
+    }
+    phase("files added");
+    for path in &plan.embedded {
+        stage_pointer(&mut txn, &workdir, path)?;
+    }
     cancel.check()?;
-    let txn_advice = advice_enabled(&txn.repo);
+    let txn_advice = advice_setting(&txn.repo);
     phase("deletions done");
-    finish(txn, git, STAGE, &mut hooks, cancel)?;
+    finish(txn, git, STAGE, &mut hooks)?;
     phase("index written");
     if !plan.ignored.is_empty() {
         // Git lists each once, sorted.
         let mut ignored = plan.ignored.clone();
         ignored.sort();
         ignored.dedup();
-        let advice = txn_advice;
         let mut message =
             format!("The following paths are ignored by one of your .gitignore files:\n{}", ignored.join("\n"));
-        if advice {
-            message.push_str(
-                "\nhint: Use -f if you really want to add them.\nhint: Disable this message with \"git config advice.addIgnoredFile false\"",
-            );
+        if txn_advice != Some(false) {
+            message.push_str("\nhint: Use -f if you really want to add them.");
+            if txn_advice.is_none() {
+                message.push_str("\nhint: Disable this message with \"git config advice.addIgnoredFile false\"");
+            }
         }
         return Err(git_error(message, 1));
     }
@@ -951,8 +995,17 @@ fn tree_entries_at(repo: &Repository, tree: &git2::Tree<'_>, path: &str) -> Resu
 pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel: &Cancel) -> Result<()> {
     let paths = request_paths(files, true)?;
     cancel.check()?;
+    let started = std::time::Instant::now();
+    let trace = std::env::var_os("SGD_CORE_TRACE").is_some();
+    let phase = |name: &str| {
+        if trace {
+            eprintln!("unstage: {name} at {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     let (workdir, mut hooks) = prepare(git, location, UNSTAGE)?;
+    phase("prepared");
     let mut txn = IndexTxn::begin_retry(&workdir, UNSTAGE, Duration::from_millis(0))?;
+    phase("lock taken");
     // First what each path means, then the changes: a path that matches nothing stops the call with nothing done.
     let mut restore: Vec<(String, u32, git2::Oid)> = Vec::new();
     let mut remove: BTreeSet<String> = BTreeSet::new();
@@ -977,19 +1030,26 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
             }
             Some(tree) => {
                 let from_head = tree_entries_at(&txn.repo, tree, path)?;
+                // Git does not match a skip-worktree entry that HEAD lacks (it has no file to compare): "did not match".
+                let names: Vec<String> = names.into_iter().filter(|name| !is_skip_worktree(&txn.index, name)).collect();
                 planned.push((path.clone(), names, from_head.is_empty()));
                 restore.extend(from_head);
             }
         }
     }
+    phase("paths planned");
     if tree.is_some() {
         // Git first puts HEAD's entries into the index (replacing what stands in their way: a file where the index
         // has a folder, or the reverse) and only then looks for paths nothing matched.
         let restored: BTreeSet<&str> = restore.iter().map(|(name, _, _)| name.as_str()).collect();
+        // A name is displaced when a restored entry is a file where it has a folder, or a folder where it has a file:
+        // one of its folders is restored, or it is a folder of a restored name (sets: the work stays linear).
+        let restored_folders: HashSet<&str> = restored
+            .iter()
+            .flat_map(|name| name.match_indices('/').map(move |(at, _)| &name[..at]))
+            .collect();
         let displaced = |name: &str| {
-            restored
-                .iter()
-                .any(|r| *r != name && (name.starts_with(&format!("{r}/")) || r.starts_with(&format!("{name}/"))))
+            restored_folders.contains(name) || name.match_indices('/').any(|(at, _)| restored.contains(&name[..at]))
         };
         for (path, names, head_empty) in &planned {
             if *head_empty && names.iter().all(|name| displaced(name)) {
@@ -1003,6 +1063,7 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
         }
     }
     drop(tree);
+    phase("displaced checked");
     // A conflicted path: its stages go (into resolve-undo), then HEAD's entry comes back.
     for (name, _, _) in &restore {
         if entries_named(&txn.index, name).iter().any(|entry| entry_stage(entry) != 0) {
@@ -1011,13 +1072,18 @@ pub fn unstage(git: &Git, location: &RepositoryLocation, files: &[Change], cance
     }
     for (name, mode, id) in &restore {
         remove.remove(name);
-        txn.index.add(&zero_entry(name, *mode, *id)).map_err(|e| super::fatal(&e))?;
+        let entry = zero_entry(name, *mode, *id);
+        txn.index.add(&entry).map_err(|e| super::fatal(&e))?;
     }
+    phase("entries restored");
     for name in &remove {
         txn.index.remove_path(Path::new(name)).map_err(|e| super::fatal(&e))?;
     }
+    phase("entries removed");
     cancel.check()?;
-    finish(txn, git, UNSTAGE, &mut hooks, cancel)
+    let done = finish(txn, git, UNSTAGE, &mut hooks);
+    phase("index written");
+    done
 }
 
 // ------------------------------------------------------------------------------------------------ lines
@@ -1229,5 +1295,5 @@ pub fn apply_lines(
         let id = txn.repo.blob(&applied).map_err(|e| super::fatal(&e))?;
         txn.index.add(&zero_entry(&path, mode, id)).map_err(|e| super::fatal(&e))?;
     }
-    finish(txn, git, LINES, &mut hooks, cancel)
+    finish(txn, git, LINES, &mut hooks)
 }

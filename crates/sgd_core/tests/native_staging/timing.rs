@@ -188,3 +188,87 @@ fn profile_parts() {
         });
     }
 }
+
+/// Unstage all of `count` added and `count` modified files (HEAD has the modified ones): both routes timed, interleaved,
+/// equal results. The review found the engine's unstaging quadratic (19.8 s against Git's 3.5 s for 5,000 + 5,000).
+fn measure_unstage(count: usize) {
+    let rig = Rig::empty(&format!("timing_unstage_{count}"));
+    let old = files(count);
+    let fresh: Vec<String> = (0..count).map(|n| format!("new{:03}/sub{}/added{n}.txt", n % 400, n % 7)).collect();
+    rig.both(|d| fill(d, &old));
+    rig.commit_all("old files", T0 + 10);
+    rig.both(|d| {
+        fill(d, &fresh);
+        for (n, name) in old.iter().enumerate() {
+            std::fs::write(d.join(name), format!("file number {n} edited\nsecond line {}\n", n * 7)).unwrap();
+        }
+        git_ok(d, &["add", "-A"]);
+    });
+    // Both copies are read once, through libgit2, before the timing: on a machine with a virus scan the first read of
+    // a file that Git wrote moments ago takes about 15 ms in a program like this one (a plain libgit2 loop over 2,000
+    // tree lookups took 28 s the first time and 1.4 s the second), and the first route to read would pay for it.
+    rig.both(|d| {
+        let repo = git2::Repository::open(d).unwrap();
+        let odb = repo.odb().unwrap();
+        let mut ids = Vec::new();
+        odb.foreach(|id| {
+            ids.push(*id);
+            true
+        })
+        .unwrap();
+        for id in ids {
+            let _ = odb.read(id);
+        }
+    });
+    let names: Vec<String> = old.iter().chain(fresh.iter()).cloned().collect();
+    let all: Vec<&str> = names.iter().map(String::as_str).collect();
+    let changes = rig.changes(&all);
+    let git_location = location(&rig.pair.git);
+    let native_location = location(&rig.pair.native);
+    let mut rows = Vec::new();
+    for pass in ["native first", "git first"] {
+        let (mut git_time, mut native_time) = (Duration::ZERO, Duration::ZERO);
+        let run_git = |t: &mut Duration| {
+            let started = Instant::now();
+            rig.oracle.unstage(&git_location, &changes).unwrap();
+            *t = started.elapsed();
+        };
+        let run_native = |t: &mut Duration| {
+            let started = Instant::now();
+            rig.native.unstage_cancellable(&native_location, &changes, &Cancel::new()).unwrap();
+            *t = started.elapsed();
+        };
+        if pass == "native first" {
+            run_native(&mut native_time);
+            run_git(&mut git_time);
+        } else {
+            run_git(&mut git_time);
+            run_native(&mut native_time);
+        }
+        rows.push(format!(
+            "unstage {count} added + {count} modified, {pass}: git {:.2}s, engine {:.2}s ({:.2}x)",
+            git_time.as_secs_f64(),
+            native_time.as_secs_f64(),
+            native_time.as_secs_f64() / git_time.as_secs_f64()
+        ));
+        assert_eq!(git_ok(&rig.pair.git, &["ls-files", "-s"]), git_ok(&rig.pair.native, &["ls-files", "-s"]));
+        assert_eq!(git_ok(&rig.pair.git, &["write-tree"]), git_ok(&rig.pair.native, &["write-tree"]));
+        rig.both(|d| {
+            git_ok(d, &["add", "-A"]);
+        });
+    }
+    for row in rows {
+        evidence("staging-timing", row);
+    }
+}
+
+#[test]
+fn unstage_all_with_2000_and_2000_files() {
+    measure_unstage(2_000);
+}
+
+#[test]
+#[ignore = "the 5,000 + 5,000 timing is part of the evidence run"]
+fn unstage_all_with_5000_and_5000_files() {
+    measure_unstage(5_000);
+}

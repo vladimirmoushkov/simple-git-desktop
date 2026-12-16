@@ -268,6 +268,11 @@ impl IndexTxn {
         self.before.as_deref()
     }
 
+    /// After entries were removed: the case spelling of the folders is read from the index again when it is next needed.
+    pub fn forget_folder_spellings(&mut self) {
+        self.fold = None;
+    }
+
     fn fold(&mut self) -> &mut Fold {
         if self.fold.is_none() {
             self.fold = Some(Fold::build(&self.index));

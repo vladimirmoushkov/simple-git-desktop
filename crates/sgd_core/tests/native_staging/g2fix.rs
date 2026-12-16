@@ -153,3 +153,145 @@ fn a_folder_that_becomes_a_repository_is_refused_by_name() {
     });
     rig.refused("a repository over tracked files", true, &["src/app"], "a repository and the index also has files");
 }
+
+/// M1: with `core.ignorecase`, a folder renamed to another case spelling: the deletions come first, so the new file
+/// takes the folder's new spelling, as in Git.
+#[test]
+fn a_folder_renamed_in_case_gives_its_new_files_the_new_spelling() {
+    let rig = Rig::based("g2_case_folder");
+    rig.config("core.ignorecase", "true");
+    rig.both(|d| write(d, "Lib/old.txt", "old\n"));
+    rig.commit_all("Lib", T0 + 900);
+    rig.both(|d| {
+        std::fs::rename(d.join("Lib"), d.join("tmp-lib")).unwrap();
+        std::fs::rename(d.join("tmp-lib"), d.join("lib")).unwrap();
+        std::fs::remove_file(d.join("lib/old.txt")).unwrap();
+        write(d, "lib/new.txt", "new\n");
+    });
+    done(rig.stage("stage all of the renamed folder", &["Lib/old.txt", "lib/new.txt"]));
+    assert!(git_ok(&rig.pair.native, &["ls-files"]).contains("lib/new.txt"), "the new file has the folder's new spelling");
+
+}
+
+/// M2: a skip-worktree file is missing on purpose; staging its folder, or a missing folder above it, keeps it.
+#[test]
+fn skip_worktree_files_are_not_staged_as_deletions() {
+    let rig = Rig::based("g2_skip_stage");
+    rig.both(|d| {
+        write(d, "d/x.txt", "x\n");
+        write(d, "d/y.txt", "y\n");
+        write(d, "d/z/w.txt", "w\n");
+    });
+    rig.commit_all("d", T0 + 1000);
+    rig.both(|d| {
+        git_ok(d, &["update-index", "--skip-worktree", "d/x.txt", "d/z/w.txt"]);
+        std::fs::remove_file(d.join("d/x.txt")).unwrap();
+        write(d, "d/y.txt", "y edited\n");
+    });
+    done(rig.stage("a folder with a skip-worktree file missing", &["d"]));
+    rig.both(|d| std::fs::remove_dir_all(d.join("d")).unwrap());
+    let outcome = rig.stage("a missing folder above skip-worktree files", &["d"]);
+    evidence("staging", format!("g2 M2: a missing folder with skip-worktree files below it: {outcome:?}"));
+}
+
+/// M3: unstaging puts HEAD's entry back and keeps the assume-unchanged and skip-worktree flags.
+#[test]
+fn unstaging_keeps_the_assume_unchanged_and_skip_worktree_flags() {
+    let rig = Rig::based("g2_skip_unstage");
+    rig.both(|d| {
+        write(d, "d/x.txt", "x\n");
+        write(d, "d/y.txt", "y\n");
+    });
+    rig.commit_all("d", T0 + 1000);
+    rig.both(|d| {
+        write(d, "d/x.txt", "x2\n");
+        write(d, "d/y.txt", "y2\n");
+        write(d, "d/new.txt", "n\n");
+        git_ok(d, &["add", "d/x.txt", "d/y.txt", "d/new.txt"]);
+        git_ok(d, &["update-index", "--skip-worktree", "d/x.txt", "d/new.txt"]);
+        git_ok(d, &["update-index", "--assume-unchanged", "d/y.txt"]);
+    });
+    for (what, paths) in [
+        ("a skip-worktree file in HEAD", vec!["d/x.txt"]),
+        ("an assume-unchanged file", vec!["d/y.txt"]),
+        ("a skip-worktree file HEAD lacks, alone", vec!["d/new.txt"]),
+    ] {
+        let outcome = rig.unstage(what, &paths);
+        evidence("staging", format!("g2 M3: {what}: {outcome:?}"));
+    }
+}
+
+/// L1: a path inside a submodule or another repository.
+#[test]
+fn paths_inside_a_submodule_or_another_repository() {
+    // a committed pointer, a file inside the repository
+    let rig = Rig::based("g2_in_submodule");
+    rig.both(|d| crate::scenarios::nested_repository(d, "n", true));
+    done(rig.stage("the pointer", &["n"]));
+    rig.commit_all("pointer", T0 + 1100);
+    rig.both(|d| write(&d.join("n"), "f.txt", "inner file\n"));
+    let outcome = rig.stage("a file inside the submodule", &["n/f.txt"]);
+    evidence("staging", format!("g2 L1: a file inside a submodule: {outcome:?}"));
+    assert!(matches!(&outcome, Outcome::Git { code: 128, message } if message.contains("is in submodule")), "{outcome:?}");
+    // another repository the index does not know
+    let rig = Rig::based("g2_in_repository");
+    rig.both(|d| {
+        crate::scenarios::nested_repository(d, "n", true);
+        write(&d.join("n"), "f.txt", "inner file\n");
+    });
+    let outcome = rig.stage("a file inside an untracked repository", &["n/f.txt"]);
+    evidence("staging", format!("g2 L1: a file inside another repository: {outcome:?}"));
+    // a pointer in the index, nothing checked out, a stray file
+    let rig = Rig::based("g2_unpopulated");
+    rig.both(|d| {
+        let id = git_ok(d, &["rev-parse", "HEAD"]).trim().to_string();
+        git_ok(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},n")]);
+        write(d, "n/z.txt", "stray\n");
+    });
+    let outcome = rig.stage("a stray file where a submodule is not checked out", &["n/z.txt"]);
+    evidence("staging", format!("g2 L1: a stray file in an unpopulated submodule: {outcome:?}"));
+    assert!(matches!(&outcome, Outcome::Git { code: 128, message } if message.contains("is in submodule")), "{outcome:?}");
+}
+
+/// L4: with `advice.addIgnoredFile` set to true Git does not add the line that says how to turn the hint off.
+#[test]
+fn the_ignored_files_hint_follows_the_advice_setting() {
+    for setting in [None, Some("true"), Some("false")] {
+        let rig = Rig::based("g2_advice");
+        rig.both(|d| {
+            write(d, ".gitignore", "*.log\n");
+            write(d, "x.log", "log\n");
+        });
+        if let Some(setting) = setting {
+            rig.config("advice.addIgnoredFile", setting);
+        }
+        let outcome = rig.stage(&format!("an ignored file, advice {setting:?}"), &["x.log"]);
+        assert!(matches!(outcome, Outcome::Git { code: 1, .. }), "{outcome:?}");
+    }
+}
+
+/// L3: a Cancel that arrives while `post-index-change` runs does not undo or fail the staging: the index is written.
+#[test]
+fn a_cancel_during_the_post_index_change_hook_reports_success() {
+    let rig = Rig::based("g2_cancel_hook");
+    let dir = rig.pair.native.clone();
+    write(&dir, ".git/hooks/post-index-change", "#!/bin/sh\ntouch .git/hook-started\nsleep 3\n");
+    write(&dir, "n.txt", "new\n");
+    let cancel = sgd_core::Cancel::new();
+    let watcher = {
+        let cancel = cancel.clone();
+        let marker = dir.join(".git/hook-started");
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !marker.exists() && started.elapsed() < std::time::Duration::from_secs(60) {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            cancel.cancel();
+        })
+    };
+    let result = rig.native.stage_cancellable(&location(&dir), &[plain("n.txt")], &cancel);
+    watcher.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(git_ok(&dir, &["status", "--porcelain", "--", "n.txt"]).trim_end(), "A  n.txt");
+}

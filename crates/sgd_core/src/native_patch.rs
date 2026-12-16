@@ -1237,7 +1237,7 @@ mod parity_tests;
 pub(crate) mod attributes;
 
 #[path = "native_convert.rs"]
-mod convert;
+pub(crate) mod convert;
 
 #[path = "native_similarity.rs"]
 pub(crate) mod similarity;

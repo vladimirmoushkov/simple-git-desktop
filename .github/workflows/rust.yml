@@ -130,6 +130,18 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
 
+      # The built-in network engine against the fixture servers (HTTP with Basic, NTLM and Negotiate challenges, redirects,
+      # HTTPS with a private certificate authority, SSH servers, proxies; Python, OpenSSL and ssh-keygen start them on
+      # this machine only). One test at a time: the servers use ports and the files of one folder. The tests that are
+      # Windows-only (WinHTTP) skip themselves elsewhere. Needs `python3` (`python` on Windows) and `openssl`.
+      - name: Network tests with the fixture servers
+        env:
+          SIMPLE_GIT_DESKTOP_TRANSPORT_TESTS: "1"
+        run: >
+          cargo test -p sgd_core --locked --profile dev-opt --no-fail-fast
+          --test native_transport --test native_g2 --test native_recheck
+          -- --test-threads=1
+
       # The binary's own headless checks on the built executable: the shell area (the window's rules, the status row,
       # the dialog host and the checks of the executable's assets, version and Git discovery; about 2 minutes on a
       # quiet machine). The other areas are the same view tests that `cargo test` just ran, so every push does not
@@ -161,3 +173,85 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-utils xfwm4 dbus-daemon weston mesa-vulkan-drivers
           xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash tools/gpui/check-titlebar.sh
+
+  # No Git program on the machine the app can find. A `git` that records every call and fails is first on PATH; nothing
+  # sets a `SIMPLE_GIT_DESKTOP_*` override for the app. The tests that use the installed Git as the oracle (and the
+  # fixtures of the headless self-checks) get the real one by its full path in `SIMPLE_GIT_DESKTOP_TEST_GIT`, a variable
+  # of the tests only. Fails when the tripwire was called once, and prints what called it.
+  tripwire:
+    name: No Git program (tripwire)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev pkg-config
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-tripwire-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-tripwire-${{ runner.os }}-${{ runner.arch }}-
+
+      # Build first, with the real Git on PATH (cargo fetches crates and the build scripts may use it), then put the
+      # tripwire in front.
+      - name: Build
+        run: cargo test --workspace --locked --profile dev-opt --no-run
+
+      - name: Tripwire
+        run: |
+          real_git=$(command -v git)
+          mkdir -p "$RUNNER_TEMP/tripwire"
+          cat > "$RUNNER_TEMP/tripwire/git" <<'SCRIPT'
+          #!/bin/sh
+          printf 'git %s (in %s, parent %s)\n' "$*" "$PWD" "$PPID" >> "$TRIPWIRE_LOG"
+          echo "a Git program was started: git $*" >&2
+          exit 97
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/tripwire/git"
+          : > "$RUNNER_TEMP/tripwire.log"
+          echo "TRIPWIRE_LOG=$RUNNER_TEMP/tripwire.log" >> "$GITHUB_ENV"
+          echo "SIMPLE_GIT_DESKTOP_TEST_GIT=$real_git" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/tripwire" >> "$GITHUB_PATH"
+
+      - name: The tripwire is first on PATH
+        run: |
+          test "$(command -v git)" = "$RUNNER_TEMP/tripwire/git"
+          git --version && exit 1 || true
+          test -s "$TRIPWIRE_LOG"
+          : > "$TRIPWIRE_LOG"
+
+      - name: Tests
+        run: cargo test --workspace --locked --profile dev-opt --no-fail-fast
+
+      # The reading areas of the headless self-checks: the window, the lists and History over the built-in engine.
+      - name: Self-checks
+        run: |
+          cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area shell
+          cargo run --locked --profile dev-opt -p sgd_app -- --selfcheck --area history
+
+      - name: No call reached the tripwire
+        if: always()
+        run: |
+          if [ -s "$TRIPWIRE_LOG" ]; then
+            echo "A Git program was started by the app or by a test that must not:"
+            cat "$TRIPWIRE_LOG"
+            exit 1
+          fi
+

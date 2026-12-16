@@ -156,7 +156,10 @@ $body = @(
 )
 if ($edition -eq 'rust') {
     $body = @(
-        $body[0..4]
+        $body[0..2]
+        'switch and remove worktrees and branches. It reads and writes repositories'
+        'itself and needs no Git installation.'
+        ''
         'The app is one native executable, installed in /opt/simple-git-desktop. It'
         'draws on the GPU (Vulkan) and runs natively on Wayland and X11.'
     )

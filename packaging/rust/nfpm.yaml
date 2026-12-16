@@ -32,14 +32,12 @@ description: |-
 # fontconfig, FreeType, libxkbcommon and libxcb, and loads the Vulkan loader and the Wayland client library at run
 # time (dlopen), so no packaging tool could find those two; they are listed by hand. The first run of a package in a
 # clean container (packaging/rust/linux-package-test.sh) checks that nothing the executable links is missing.
-# Git: the oldest version the app works with ("git worktree list --porcelain -z" needs Git 2.36), from linux.ps1.
+# No Git: the app reads and writes repositories itself (libgit2) and starts no Git program, so no package depends on one.
 overrides:
   deb:
     depends:
       - "libc6 (>= {{GLIBC}})"
       - libgcc-s1
-      # Debian and Ubuntu version Git with epoch 1; without it any packaged Git would satisfy the bound.
-      - "git (>= 1:{{GIT_MIN}})"
       - libfontconfig1
       - libfreetype6
       - libxkbcommon0
@@ -47,7 +45,8 @@ overrides:
       - libxcb1
       - libx11-xcb1
       - libwayland-client0
-      # libgit2's HTTPS and SSH (libssh2) use the distribution's OpenSSL 3. Debian 12 and Ubuntu 22.04 or later have it.
+      # The built-in network engine (libgit2's HTTPS and libssh2's SSH) uses the distribution's OpenSSL 3: libssl3,
+      # which Debian 12 and Ubuntu 22.04 or later have. The rpm and Arch lists below say the same by library name.
       - "libssl3 (>= 3.0.0)"
       # The interface is drawn with wgpu: Vulkan, or OpenGL ES where there is no Vulkan driver.
       - libvulkan1
@@ -62,7 +61,6 @@ overrides:
     depends:
       - "libc.so.6(GLIBC_{{GLIBC}})(64bit)"
       - "libgcc_s.so.1()(64bit)"
-      - "git-core >= {{GIT_MIN}}"
       - "libfontconfig.so.1()(64bit)"
       - "libfreetype.so.6()(64bit)"
       - "libxkbcommon.so.0()(64bit)"
@@ -90,7 +88,6 @@ overrides:
       - libgcc
       # The launcher is a shell script.
       - bash
-      - "git>={{GIT_MIN}}"
       - fontconfig
       - freetype2
       - libxkbcommon

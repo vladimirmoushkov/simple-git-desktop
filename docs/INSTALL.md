@@ -2,7 +2,7 @@
 
 Choose the [1.0 RC1+BUILD004 pre-release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/tag/v1.0.0-rc.1.build.4)
 or the [latest stable release](https://github.com/vladimirmoushkov/simple-git-desktop/releases/latest).
-Install Git 2.36 or later. The Rust edition runs without a .NET runtime and uses the same settings as 0.34.3.
+The Rust edition needs no Git installation and no .NET runtime, and uses the same settings as 0.34.3.
 [Verify the download](#verify-a-download) before running an installer. The Microsoft Store updates its own edition separately.
 
 - [Windows](#windows)
@@ -13,7 +13,7 @@ Install Git 2.36 or later. The Rust edition runs without a .NET runtime and uses
 
 ## Windows
 
-**Requires** Windows 10 or 11 (x64) and [Git for Windows](https://git-scm.com/download/win) 2.36 or later. The app finds `git.exe` on `PATH`, in `Program Files\Git`, in `%LOCALAPPDATA%\Programs\Git` or in a Scoop install.
+**Requires** Windows 10 or 11 (x64). No Git installation is needed.
 
 ### Installer (`.msi`)
 
@@ -46,7 +46,7 @@ To remove it, delete the folder.
 
 ## macOS
 
-**Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported. For Git, install the Xcode Command Line Tools (`xcode-select --install`) or Git from [Homebrew](https://brew.sh); the app finds either, and both are new enough.
+**Requires** a Mac with Apple silicon (M1 or later) and macOS 14 or later. Intel Macs are not supported.No Git installation and no Xcode Command Line Tools are needed.
 
 The Rust packages are built and smoke-tested on Apple silicon in CI. The
 [physical desktop checklist](RUST-REAL-MACHINES.md) covers the remaining hands-on checks.

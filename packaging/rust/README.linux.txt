@@ -13,7 +13,8 @@ REQUIREMENTS
   GPU. Mesa's Vulkan drivers (mesa-vulkan-drivers, vulkan-radeon,
   vulkan-intel) or the proprietary NVIDIA driver; the Vulkan loader
   (libvulkan1) is a requirement of the packages.
-- Git 2.36 or later (Ubuntu 22.04's Git 2.34 is too old).
+- No Git installation: the app reads and writes repositories itself. HTTPS and SSH use the system's OpenSSL 3
+  (libssl3, in the list below).
 - These packages (names as on the tested distributions):
 {{RUNTIME_PACKAGES}}
   Fonts for CJK and emoji text (otherwise shown as boxes): fonts-noto-cjk

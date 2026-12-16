@@ -23,7 +23,7 @@
     <DisplayName>Simple Git Desktop</DisplayName>
     <PublisherDisplayName>Vladimir Moushkov</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>A native desktop Git client built around worktrees. Requires Git for Windows.</Description>
+    <Description>A native desktop Git client built around worktrees.</Description>
   </Properties>
 
   <Dependencies>
@@ -38,7 +38,7 @@
     <Application Id="SimpleGitDesktop" Executable="SimpleGitDesktop.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="Simple Git Desktop"
-        Description="A native desktop Git client built around worktrees. Requires Git for Windows."
+        Description="A native desktop Git client built around worktrees."
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">

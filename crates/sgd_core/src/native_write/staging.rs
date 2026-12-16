@@ -43,10 +43,10 @@ use super::index_txn::IndexTxn;
 use crate::IgnoreAnswer;
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
 use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
-use crate::native_patch::attributes::{Attributes, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
+use crate::native_patch::attributes::{Attributes, IndexBlob, IndexBlobs, IndexFallback, Resolved, Setting, Sources};
 use crate::native_patch::convert::{Converter, Plan, SafeCrlf, Stopped};
 use crate::native_patch::{Stop, try_export_patch};
-use crate::process::{busy_error, git_error, unsupported_error};
+use crate::process::{Decline, busy_error, git_error, unsupported_error};
 use crate::{Cancel, Git};
 use anyhow::Result;
 use git2::{Index, IndexEntry, IndexTime, ObjectType, Repository, Status, StatusOptions, TreeWalkMode, TreeWalkResult};
@@ -318,6 +318,22 @@ fn ignored_by_git(git: &Git, location: &RepositoryLocation, operation: &str, pat
             )),
         })
         .collect()
+}
+
+/// The index as the attribute reader asks about it while `git add` goes through its files: the `.gitattributes` files
+/// that this call has already staged for deletion are gone.
+struct StagedView<'a> {
+    inner: IndexView<'a>,
+    removed: std::cell::RefCell<HashSet<String>>,
+}
+
+impl IndexBlobs for StagedView<'_> {
+    fn attribute_blob(&self, path: &str) -> std::result::Result<IndexBlob, Decline> {
+        if self.removed.borrow().contains(path) {
+            return Ok(IndexBlob::Removed);
+        }
+        self.inner.attribute_blob(path)
+    }
 }
 
 /// What the ignore questions need: the engine and the checkout.
@@ -784,19 +800,47 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
     phase("planned");
     let (converter, plans) = {
         let names = ConversionNames::new(git, &txn.repo, STAGE)?;
-        let view = IndexView::new(&txn.repo, &txn.index);
         let converter = names.converter(STAGE)?;
-        let mut plans = Vec::with_capacity(plan.adds.len());
-        for (position, path) in plan.adds.iter().chain(&plan.embedded).enumerate() {
+        // Git reads the attributes of a file when it gets to it: first the tracked changes in index order (a staged
+        // deletion of a `.gitattributes` has happened by the time a later file looks, and a folder's file is read
+        // once and kept), then the new files. The same order here, so a `.gitattributes` that goes in this call is
+        // seen as Git sees it.
+        let view = StagedView { inner: IndexView::new(&txn.repo, &txn.index), removed: Default::default() };
+        let (mut tracked, mut new): (Vec<(&str, usize)>, Vec<(&str, usize)>) = (Vec::new(), Vec::new());
+        for (at, path) in plan.adds.iter().enumerate() {
+            let known = !entries_named(&txn.index, path).is_empty();
+            if known {
+                tracked.push((path.as_str(), at));
+            } else {
+                new.push((path.as_str(), at));
+            }
+        }
+        let mut sequence: Vec<(&str, Option<usize>)> = tracked.into_iter().map(|(p, at)| (p, Some(at))).collect();
+        sequence.extend(plan.deletes.iter().map(|path| (path.as_str(), None)));
+        sequence.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut order = sequence;
+        order.extend(new.into_iter().map(|(p, at)| (p, Some(at))));
+        order.extend(plan.embedded.iter().map(|path| (path.as_str(), Some(usize::MAX))));
+        let mut plans: Vec<Option<Plan>> = vec![None; plan.adds.len()];
+        for (position, (path, at)) in order.into_iter().enumerate() {
             if position % CANCEL_EVERY == 0 {
                 cancel.check()?;
             }
-            let conversion = names.plan(STAGE, path, &view)?;
-            if position < plan.adds.len() {
-                plans.push(conversion);
+            match at {
+                None => {
+                    if file_name(path) == ".gitattributes" {
+                        view.removed.borrow_mut().insert(path.to_string());
+                    }
+                }
+                Some(at) => {
+                    let conversion = names.plan(STAGE, path, &view)?;
+                    if let Some(slot) = plans.get_mut(at) {
+                        *slot = Some(conversion);
+                    }
+                }
             }
         }
-        (converter, plans)
+        (converter, plans.into_iter().map(|p| p.expect("every add has a plan")).collect::<Vec<Plan>>())
     };
     phase("attributes read");
     refuse_irreversible(&txn, &workdir, &plan.adds, &plans, &converter, cancel)?;

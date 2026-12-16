@@ -164,10 +164,28 @@ const IGNORE_SETUPS: [IgnoreSetup; 5] = [
     ("info/exclude", &[(".git/info/exclude", "ign/\n*.bak\n")], &["ign/a.txt", "x.bak", "y.txt", "ign"]),
 ];
 
+/// What a round did, printed when the round panics (the failure message alone does not say how it got there).
+#[derive(Default)]
+struct RoundLog(Vec<String>);
+
+impl RoundLog {
+    fn push(&mut self, line: String) {
+        self.0.push(line);
+    }
+}
+
+impl Drop for RoundLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("THE ROUND DID: {}", self.0.join("; "));
+        }
+    }
+}
+
 /// One round. Returns what it did, for the evidence.
 fn round(rig: &Rig, seed: u64, number: u64) -> String {
     let mut rng = Rng::new(seed, number);
-    let mut log: Vec<String> = Vec::new();
+    let mut log = RoundLog::default();
     // the base: committed files
     let mut base: Vec<(&str, Vec<u8>)> = Vec::new();
     for name in NAMES {
@@ -382,7 +400,7 @@ fn round(rig: &Rig, seed: u64, number: u64) -> String {
     }
     assert_same_light(&rig.pair, &format!("seed {seed} round {number}"));
     let _ = Cancel::new();
-    log.join("; ")
+    log.0.join("; ")
 }
 
 #[test]

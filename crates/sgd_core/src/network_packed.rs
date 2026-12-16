@@ -142,15 +142,14 @@ pub(crate) fn update(repo: &Repository, set: &[(String, Oid)], remove: &[String]
             packed.entries.remove(name.as_bytes());
         }
         for (name, oid) in set {
-            let peeled = if name.starts_with("refs/tags/") {
-                repo.find_object(*oid, None)
-                    .ok()
-                    .filter(|object| object.kind() == Some(ObjectType::Tag))
-                    .and_then(|object| object.peel(ObjectType::Any).ok())
-                    .map(|target| format!("^{}", target.id()).into_bytes())
-            } else {
-                None
-            };
+            // `fully-peeled`: a reference that points at a tag object has its line, whatever its name (Git's `pack-refs` does
+            // the same for `refs/remotes/origin/t/v1` as for `refs/tags/v1`)
+            let peeled = repo
+                .find_object(*oid, None)
+                .ok()
+                .filter(|object| object.kind() == Some(ObjectType::Tag))
+                .and_then(|object| object.peel(ObjectType::Any).ok())
+                .map(|target| format!("^{}", target.id()).into_bytes());
             packed
                 .entries
                 .insert(name.as_bytes().to_vec(), Entry { line: format!("{oid} {name}").into_bytes(), peeled });
@@ -227,5 +226,41 @@ mod tests {
         assert_eq!(packed.traits, ["peeled", "fully-peeled"]);
         assert_eq!(packed.entries.len(), 3);
         assert!(packed.entries[&b"refs/tags/t".to_vec()].peeled.is_some());
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("simplegit-packed-{name}-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_reference_that_points_at_a_tag_object_gets_its_peeled_line_under_any_name() {
+        let root = scratch("peeled");
+        let repo = Repository::init(&root).unwrap();
+        let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
+        let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap()).unwrap();
+        let commit = repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
+        let object = repo.find_object(commit, None).unwrap();
+        let tag = repo.tag("v1", &object, &signature, "annotated", false).unwrap();
+        let plain = commit;
+        update(
+            &repo,
+            &[
+                ("refs/tags/v1".to_string(), tag),
+                ("refs/remotes/origin/t/v1".to_string(), tag),
+                ("refs/remotes/origin/b".to_string(), plain),
+            ],
+            &[],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(root.join(".git").join("packed-refs")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let at = |name: &str| lines.iter().position(|line| line.ends_with(name)).unwrap();
+        // what Git's `pack-refs` writes: a "^" line after every reference at a tag object, and none after the others
+        assert_eq!(lines[at(" refs/tags/v1") + 1], format!("^{commit}"), "{text}");
+        assert_eq!(lines[at(" refs/remotes/origin/t/v1") + 1], format!("^{commit}"), "{text}");
+        assert!(lines.get(at(" refs/remotes/origin/b") + 1).is_none_or(|next| !next.starts_with('^')), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

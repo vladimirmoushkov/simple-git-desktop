@@ -4,8 +4,9 @@
 //! switches and restarts until committed. Stored beside the settings file as `<settings>.drafts.json`, written
 //! atomically off the UI thread after a short pause in typing and by `flush`.
 //!
-//! Deviations from C#: there is no `AppDomain.ProcessExit` hook in Rust, so the app calls `flush()` when it quits
-//! (the lead wires that into the window's close); `load` and `when_written` block (C#: `LoadAsync` and
+//! Deviations from C#: there is no `AppDomain.ProcessExit` hook in Rust, so the composer's view model calls `flush()`
+//! from the app's quit handler (GPUI waits for it up to `SHUTDOWN_TIMEOUT`, which every close of the last window
+//! reaches); `load` and `when_written` block (C#: `LoadAsync` and
 //! `WhenWrittenAsync` return tasks; callers run `load` on a worker); the time source is a `Clock`.
 
 use std::collections::HashMap;
@@ -55,6 +56,11 @@ struct Inner {
 
 #[derive(Default)]
 struct State {
+    /// Drafts cleared (committed, removed) while saving was blocked: the file may still hold them, and the merge of a
+    /// later load must not bring them back.
+    cleared: std::collections::HashSet<String>,
+    /// Repositories forgotten while saving was blocked (their common directories): the merge skips their checkouts.
+    forgotten: Vec<String>,
     /// Folded key -> entry.
     drafts: HashMap<String, Entry>,
     next_sequence: u64,
@@ -107,41 +113,13 @@ impl DraftStore {
     /// settings). A file that is there and cannot be read is an error: nothing is written until a later load succeeds
     /// (the drafts typed meanwhile stay in memory and are merged in then). Blocking: call it on a worker.
     pub fn load(&self) -> Result<(), String> {
-        let Some(file) = &self.file else { return Ok(()) };
-        let bytes = match fs::read(file) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.inner.saving_blocked.store(false, Ordering::SeqCst);
-                return Ok(());
-            }
-            Err(error) => {
-                self.block_saving();
-                return Err(format!("{} could not be read: {error}", file.display()));
-            }
-        };
-        self.inner.saving_blocked.store(false, Ordering::SeqCst);
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let Ok(parsed) = serde_json::from_str::<OrderedMap<Option<Draft>>>(text) else { return Ok(()) };
-        let mut state = self.inner.state();
-        for (key, draft) in parsed.0 {
-            let Some(draft) = draft.filter(|draft| !draft.text.is_empty()) else { continue };
-            let key = PathKeys::normalize(&key);
-            let folded = PathKeys::fold(&key);
-            if !state.drafts.contains_key(&folded) {
-                let sequence = state.next_sequence;
-                state.next_sequence += 1;
-                state.drafts.insert(folded, Entry { key, draft, sequence });
-            }
-        }
-        Ok(())
+        self.inner.load()
     }
 
     /// The saved drafts are not known (the file could not be read, or the read failed): nothing is written until a
     /// load succeeds, so that the messages of other checkouts in the file are not lost.
     pub fn block_saving(&self) {
-        self.inner.saving_blocked.store(true, Ordering::SeqCst);
-        self.inner.state().timer = None;
+        self.inner.block_saving();
     }
 
     /// Whether writes are held back (see `block_saving`).
@@ -163,10 +141,15 @@ impl DraftStore {
         {
             let mut state = self.inner.state();
             if text.is_empty() {
-                if state.drafts.remove(&folded).is_none() {
+                let blocked = self.is_saving_blocked();
+                if blocked {
+                    state.cleared.insert(folded.clone());
+                }
+                if state.drafts.remove(&folded).is_none() && !blocked {
                     return;
                 }
             } else {
+                state.cleared.remove(&folded);
                 let updated = self.clock.now().fixed_offset();
                 match state.drafts.get_mut(&folded) {
                     Some(existing) if existing.draft.text == text => return,
@@ -197,6 +180,9 @@ impl DraftStore {
         let linked = format!("{common}{sep}worktrees{sep}");
         let removed = {
             let mut state = self.inner.state();
+            if self.is_saving_blocked() {
+                state.forgotten.push(common.clone());
+            }
             let before = state.drafts.len();
             state.drafts.retain(|_, entry| {
                 !(PathKeys::same(Some(&entry.key), Some(&common)) || PathKeys::starts_with(&entry.key, &linked))
@@ -211,7 +197,9 @@ impl DraftStore {
 
     /// Writes pending changes now (synchronously). Safe from any thread.
     pub fn flush(&self) {
-        if self.is_saving_blocked() {
+        // Saving is held back because the file could not be read: try once more now (the lock may be gone), merge, and
+        // write when that works. What was typed meanwhile is never dropped on the way out.
+        if self.is_saving_blocked() && self.load().is_err() {
             return;
         }
         {
@@ -231,7 +219,7 @@ impl DraftStore {
     }
 
     fn schedule_save(&self) {
-        if self.file.is_none() || self.is_saving_blocked() {
+        if self.file.is_none() {
             return;
         }
         let weak: Weak<Inner> = Arc::downgrade(&self.inner);
@@ -240,17 +228,18 @@ impl DraftStore {
             Self::SAVE_DELAY,
             Box::new(move || {
                 let Some(inner) = weak.upgrade() else { return };
-                if inner.saving_blocked.load(Ordering::SeqCst) {
-                    return;
-                }
-                {
-                    let mut state = inner.state();
-                    state.pending = Some(snapshot(&state));
-                }
                 let writer = inner.clone();
-                if let Ok(handle) =
-                    thread::Builder::new().name("sgd-drafts-writer".into()).spawn(move || writer.write())
-                {
+                // a blocked store reads the file again first (on the writer's thread) and writes only when that works
+                if let Ok(handle) = thread::Builder::new().name("sgd-drafts-writer".into()).spawn(move || {
+                    if writer.saving_blocked.load(Ordering::SeqCst) && writer.load().is_err() {
+                        return;
+                    }
+                    {
+                        let mut state = writer.state();
+                        state.pending = Some(snapshot(&state));
+                    }
+                    writer.write()
+                }) {
                     inner.writers.lock().unwrap().push(handle);
                 }
             }),
@@ -291,9 +280,84 @@ fn trim(state: &mut State) {
     }
 }
 
+/// For tests that need the read of one drafts file to panic (a fake of a library that fails): keyed by the file, so that
+/// tests running side by side do not meet each other's.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static PANIC_FOR: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// The next reads of `file` panic until `panic_reading(file, false)`.
+    pub fn panic_reading(file: &Path, on: bool) {
+        let mut list = PANIC_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.retain(|path| path != file);
+        if on {
+            list.push(file.to_path_buf());
+        }
+    }
+
+    pub(super) fn panics_for(file: &Path) -> bool {
+        PANIC_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|path| path == file)
+    }
+}
+
 static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl Inner {
+    fn load(&self) -> Result<(), String> {
+        let Some(file) = &self.file else { return Ok(()) };
+        #[cfg(any(test, feature = "test-support"))]
+        if test_hooks::panics_for(file) {
+            panic!("a test makes the read of the drafts file fail");
+        }
+        let bytes = match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.saving_blocked.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
+            Err(error) => {
+                self.block_saving();
+                return Err(format!("{} could not be read: {error}", file.display()));
+            }
+        };
+        self.saving_blocked.store(false, Ordering::SeqCst);
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let Ok(parsed) = serde_json::from_str::<OrderedMap<Option<Draft>>>(text) else { return Ok(()) };
+        let mut state = self.state();
+        let sep = std::path::MAIN_SEPARATOR;
+        let forgotten: Vec<(String, String)> =
+            state.forgotten.iter().map(|common| (common.clone(), format!("{common}{sep}worktrees{sep}"))).collect();
+        for (key, draft) in parsed.0 {
+            let Some(draft) = draft.filter(|draft| !draft.text.is_empty()) else { continue };
+            let key = PathKeys::normalize(&key);
+            let folded = PathKeys::fold(&key);
+            // cleared or forgotten while the file could not be read: the file's copy is the old one
+            if state.cleared.contains(&folded)
+                || forgotten.iter().any(|(common, linked)| {
+                    PathKeys::same(Some(&key), Some(common)) || PathKeys::starts_with(&key, linked)
+                })
+            {
+                continue;
+            }
+            if !state.drafts.contains_key(&folded) {
+                let sequence = state.next_sequence;
+                state.next_sequence += 1;
+                state.drafts.insert(folded, Entry { key, draft, sequence });
+            }
+        }
+        state.cleared.clear();
+        state.forgotten.clear();
+        Ok(())
+    }
+
+    fn block_saving(&self) {
+        self.saving_blocked.store(true, Ordering::SeqCst);
+    }
+
     /// The state, also after a panic in a thread that held it (a draft is a convenience; the next keystroke must not
     /// panic because of an earlier one).
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -469,24 +533,19 @@ mod tests {
         assert!(store.is_saving_blocked());
         store.set(&second, "typed after the failed read");
         // the file becomes readable (the lock is gone) with the messages of other checkouts in it
+        // still unreadable: nothing is written, and a flush (the close) cannot write either
+        store.flush();
+        assert!(file.is_dir(), "the file was written while the saved drafts were unknown");
         fs::remove_dir(&file).unwrap();
         let saved = r#"{ "ONE": { "Text": "unsent message", "Updated": "2026-12-16T10:00:00+00:00" } }"#
             .replace("ONE", &first.replace('\\', "\\\\"));
         fs::write(&file, &saved).unwrap();
-        store.flush();
+        // the file is readable again: the next load (here the flush's own) merges it in and lets the store write
         store.set(&second, "typed again");
-        store.when_written();
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            saved,
-            "the file was written while the saved drafts were unknown"
-        );
-        // a load that succeeds merges the file in and lets the store write again
-        store.load().unwrap();
+        store.flush();
         assert!(!store.is_saving_blocked());
         assert_eq!(store.get(&first), "unsent message");
         assert_eq!(store.get(&second), "typed again");
-        store.flush();
         let again = DraftStore::new(Some(file));
         again.load().unwrap();
         assert_eq!(again.get(&first), "unsent message");
@@ -499,10 +558,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("drafts.json");
         let store = Arc::new(DraftStore::new(Some(file.clone())));
-        store.block_saving();
+        // unreadable: the file is a folder
+        fs::create_dir(&file).unwrap();
+        assert!(store.load().is_err());
         store.set("a", "text");
         store.flush();
-        assert!(!file.exists());
+        assert!(file.is_dir());
         let poisoner = store.clone();
         let _ = thread::spawn(move || {
             let _held = poisoner.inner.state.lock().unwrap();
@@ -512,5 +573,94 @@ mod tests {
         // no panic on the next keystroke
         store.set("b", "more");
         assert_eq!(store.get("b"), "more");
+    }
+
+    fn entry_of(key: &str, text: &str) -> String {
+        r#""ONE": { "Text": "TEXT", "Updated": "2026-12-16T10:00:00+00:00" }"#
+            .replace("ONE", &key.replace('\\', "\\\\"))
+            .replace("TEXT", text)
+    }
+
+    fn saved_with(first: &str, text: &str) -> String {
+        format!("{{ {} }}", entry_of(first, text))
+    }
+
+    /// N1 of the recheck: text typed while saving was blocked was lost when the window closed (`flush` returned at
+    /// once) and the timer did nothing. Both read the file again first and write when that works.
+    #[test]
+    fn what_is_typed_while_saving_is_blocked_is_written_when_the_file_can_be_read_again() {
+        let clock = ManualClock::new();
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let (first, second) = (rooted(r"C:\dev\one\.git"), rooted(r"C:\dev\two\.git"));
+        fs::create_dir(&file).unwrap();
+        let store = DraftStore::with_clock(Some(file.clone()), clock.clone());
+        assert!(store.load().is_err());
+        store.set(&second, "typed while the file was held");
+        // the timer fires while the file is still held: nothing is written, nothing is lost
+        clock.advance(Duration::from_millis(500));
+        store.when_written();
+        assert!(file.is_dir());
+        assert!(store.is_saving_blocked());
+        assert_eq!(store.get(&second), "typed while the file was held");
+        // released: the next timer reads the file, merges it and writes both
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, saved_with(&first, "unsent message")).unwrap();
+        store.set(&second, "typed while the file was held, more");
+        clock.advance(Duration::from_millis(500));
+        store.when_written();
+        assert!(!store.is_saving_blocked());
+        let again = DraftStore::new(Some(file.clone()));
+        again.load().unwrap();
+        assert_eq!(again.get(&first), "unsent message");
+        assert_eq!(again.get(&second), "typed while the file was held, more");
+        // and a close (flush) does the same
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let closing = DraftStore::new(Some(file.clone()));
+        assert!(closing.load().is_err());
+        closing.set(&second, "typed just before the close");
+        fs::remove_dir(&file).unwrap();
+        fs::write(&file, saved_with(&first, "unsent message")).unwrap();
+        closing.flush();
+        let last = DraftStore::new(Some(file));
+        last.load().unwrap();
+        assert_eq!(last.get(&first), "unsent message");
+        assert_eq!(last.get(&second), "typed just before the close");
+    }
+
+    /// N2 of the recheck: a draft cleared (a commit, a forgotten repository) while saving was blocked came back with the
+    /// merge, because the file still held it.
+    #[test]
+    fn a_draft_cleared_while_saving_was_blocked_does_not_come_back_with_the_merge() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("drafts.json");
+        let (first, second) = (rooted(r"C:\dev\one\.git"), rooted(r"C:\dev\two\.git"));
+        fs::create_dir(&file).unwrap();
+        let store = DraftStore::new(Some(file.clone()));
+        assert!(store.load().is_err());
+        // the committed message of `first` (never in memory: the read failed) and a forgotten repository `second`
+        store.remove(&first);
+        assert_eq!(store.remove_repository(&second), 0);
+        fs::remove_dir(&file).unwrap();
+        let both = format!(
+            "{{ {}, {}, {} }}",
+            entry_of(&first, "Old unsent message"),
+            entry_of(&second, "Forgotten"),
+            entry_of(&rooted(r"C:\dev\three\.git"), "Kept")
+        );
+        fs::write(&file, both).unwrap();
+        store.flush();
+        assert!(!store.is_saving_blocked());
+        assert_eq!(store.get(&first), "");
+        assert_eq!(store.get(&second), "");
+        assert_eq!(store.get(&rooted(r"C:\dev\three\.git")), "Kept");
+        let written = fs::read_to_string(&file).unwrap();
+        assert!(!written.contains("Old unsent message") && !written.contains("Forgotten"), "{written}");
+        assert!(written.contains("Kept"));
+        // typing again after a clear keeps the new text
+        let again = DraftStore::new(Some(root.path().join("other.json")));
+        again.set(&first, "x");
+        assert_eq!(again.get(&first), "x");
     }
 }

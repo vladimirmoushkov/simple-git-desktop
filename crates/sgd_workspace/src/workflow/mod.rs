@@ -45,6 +45,8 @@ pub use commit_identity::{CommitIdentity, ComposerIdentity};
 pub use commit_markdown::{CommitMarkdown, MarkdownBlock, MarkdownBlockKind, MarkdownRun};
 pub use comparison_workflow::{ComparisonDocument, ComparisonEvent, ComparisonWorkflow, Timings};
 pub use conflict_kind::ConflictKind;
+#[cfg(any(test, feature = "test-support"))]
+pub use draft_store::test_hooks as draft_test_hooks;
 pub use draft_store::{Draft, DraftStore};
 pub use history_actions::{HistoryActions, HistoryPlatform};
 pub use history_dialogs::{SquashDialog, SquashedCommit};

@@ -660,7 +660,7 @@ pub fn start_agent_with(keys: &[&Path], passphrase: Option<&str>, more: &[&str])
 /// The oracle Git for `dir`, which must be inside the harness's own temporary folder: `git -C <dir>`, the current folder
 /// is `dir` as well, and `GIT_CEILING_DIRECTORIES` keeps Git from finding a repository above the temporary folder. A
 /// folder anywhere else stops the test before Git starts (lane rules, "Git commands in scripts").
-fn oracle_command(dir: &Path) -> Command {
+pub fn oracle_command(dir: &Path) -> Command {
     let init = init();
     let inside = |path: &Path| {
         let lower = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase();

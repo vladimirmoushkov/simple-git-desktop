@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Cloning a repository whose server has a branch or tag with a name that is not valid text no longer fails: those references are left out, the clone is made, and the notice after "Repository cloned" names them. A fetch says the same after "Fetch completed" (it only showed in the progress before). If the default branch is one of them, no branch is checked out, and the notice says so.
 - A sign-in you ticked "Save" for is saved only after the server answered a request that carried it with a success, as Git does. After a 500, a 403 or a lost connection nothing is saved, and the notice says so.
 - A server that answers with a redirect to an address ending in `/info/refs` no longer ends the app (clone, fetch, push and Test connection); the operation fails with an error.
 - SSH: `IdentityFile key.pub` with the private half only in your SSH agent (the usual way to pick one of several accounts on one host) works again: only the agent key that matches the file is offered, then, unless `IdentitiesOnly yes`, the rest of the agent. If the agent does not hold the key, or the file cannot be read, the message names the file.

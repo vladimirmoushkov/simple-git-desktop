@@ -231,9 +231,13 @@ pub fn cherry_pick_message(original: &str, id: &str, record_origin: bool, commen
     if record_origin {
         // Git keeps one line break at the end of the picked message, however many it had
         let kept = text.trim_end_matches('\n').len();
+        // an empty line at the end of the message ends the trailer block, as Git reads it (the lines after it are
+        // cleaned away later, but the origin line then follows an empty line)
+        let blank_at_end = text.len() - kept > 1;
         text.truncate(kept);
         text.push('\n');
-        if !has_trailer_block(&text, comment) {
+        let conforming = !blank_at_end && has_trailer_block(&text, comment);
+        if !conforming {
             text.push('\n');
         }
         text.push_str(&format!("(cherry picked from commit {id})\n"));

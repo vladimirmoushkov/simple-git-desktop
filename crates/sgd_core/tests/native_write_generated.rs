@@ -990,10 +990,13 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
     let location = location_of(&n);
     // a save between the proof and the write, as a program that watches the files could make it
     let late = std::rc::Rc::new(std::cell::Cell::new(false));
+    // the content the late save replaced: Git's run never saw the save, so its folder still holds it
+    let replaced = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
     if let Some(path) = round.late_edit.clone() {
-        let (target, seen) = (n.join(&path), late.clone());
+        let (target, seen, replaced) = (n.join(&path), late.clone(), replaced.clone());
         set_failpoint(Some(Box::new(move |name| {
             if name == "worktree:writes" && std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
+                replaced.set(std::fs::read(&target).ok().map(|old| hash_bytes(&old)));
                 seen.set(std::fs::write(&target, "LATE EDIT\n").is_ok());
             }
             None
@@ -1011,7 +1014,12 @@ fn one_round(seed: u64, index: u64) -> Option<(Round, Verdict, String)> {
     let lost: Vec<&u64> = before
         .bag
         .iter()
-        .filter(|c| !kept_by_commits.contains(c) && git_after.bag.contains(c) && !ours_after.bag.contains(c))
+        .filter(|c| {
+            !kept_by_commits.contains(c)
+                && git_after.bag.contains(c)
+                && !ours_after.bag.contains(c)
+                && !(late.get() && replaced.get() == Some(**c))
+        })
         .collect();
     if !lost.is_empty() {
         let paths: Vec<&String> =

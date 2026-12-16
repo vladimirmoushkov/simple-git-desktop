@@ -1,0 +1,132 @@
+//! A checkout reached through a junction or a folder link: stage, unstage, stage lines, commit and create a branch
+//! with the engine and with Git, both through the same link, and compare the results.
+//!
+//! On some Windows systems an exclusive create of a file below a link answers "already exists" for a file that is not
+//! there (the system, not the engine, says so). Every write of the index goes through one lock and one private copy of
+//! the index in the repository's folder, and libgit2 opens the checkout for the blobs and the commit; they all have to
+//! use the folder the link leads to. The tests below fail on such a system when they do not.
+
+use crate::compare::*;
+use crate::lines::request;
+use crate::support::*;
+use sgd_core::native_write::create_branch;
+use sgd_core::{Cancel, DiffKind, LinePick, PickedLine};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug)]
+enum Link {
+    Junction,
+    Symbolic,
+}
+
+fn make_link(kind: Link, link: &Path, target: &Path) -> bool {
+    match kind {
+        #[cfg(windows)]
+        Link::Junction => std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success()),
+        #[cfg(not(windows))]
+        Link::Junction => false,
+        Link::Symbolic => {
+            #[cfg(windows)]
+            let result = std::os::windows::fs::symlink_dir(target, link);
+            #[cfg(not(windows))]
+            let result = std::os::unix::fs::symlink(target, link);
+            result.is_ok()
+        }
+    }
+}
+
+/// The pair of `Rig::based` with both checkouts moved to `real-*` and the names the tests use made links to them. None
+/// where the machine cannot make that kind of link.
+fn linked(name: &str, kind: Link) -> Option<Rig> {
+    let rig = Rig::based(name);
+    for d in [&rig.pair.git, &rig.pair.native] {
+        let real = d.parent().unwrap().join(format!("real-{}", d.file_name().unwrap().to_string_lossy()));
+        std::fs::rename(d, &real).unwrap();
+        if !make_link(kind, d, &real) {
+            evidence("links", format!("{name}: this machine cannot make a {kind:?} link; the case was not run"));
+            return None;
+        }
+    }
+    Some(rig)
+}
+
+fn each_link(name: &str, body: impl Fn(&Rig)) {
+    for kind in [Link::Junction, Link::Symbolic] {
+        if let Some(rig) = linked(&format!("{name}_{}", format!("{kind:?}").to_lowercase()), kind) {
+            body(&rig);
+        }
+    }
+}
+
+fn stage_and_unstage(rig: &Rig) {
+    rig.both(|d| {
+        write(d, "a.txt", "a changed\n");
+        write(d, "new.txt", "new\n");
+        write(d, "dir/inner.txt", "inner\n");
+    });
+    assert_eq!(rig.stage("stage through the link", &["a.txt", "new.txt", "dir/inner.txt"]), Outcome::Done);
+    assert!(git_ok(&rig.pair.native, &["diff", "--cached", "--name-only"]).contains("dir/inner.txt"));
+    assert_eq!(rig.unstage("unstage through the link", &["new.txt", "a.txt"]), Outcome::Done);
+    assert_eq!(git_ok(&rig.pair.native, &["diff", "--cached", "--name-only"]).trim(), "dir/inner.txt");
+    assert!(lock_files(&rig.pair.native).is_empty(), "{:?}", lock_files(&rig.pair.native));
+}
+
+#[test]
+fn staging_and_unstaging_through_a_link_match_git() {
+    each_link("link_stage", stage_and_unstage);
+}
+
+fn lines_through(rig: &Rig) {
+    rig.both(|d| write(d, "f.txt", &(1..=20).map(|n| format!("line {n}\n")).collect::<String>()));
+    rig.commit_all("lines", T0 + 300);
+    rig.both(|d| {
+        write(
+            d,
+            "f.txt",
+            &(1..=20)
+                .map(|n| if n % 5 == 0 { format!("LINE {n}\n") } else { format!("line {n}\n") })
+                .collect::<String>(),
+        )
+    });
+    assert_eq!(rig.lines("lines through the link", "f.txt", DiffKind::Worktree, |n| n < 2), Outcome::Done);
+    assert_eq!(rig.lines("unstage lines through the link", "f.txt", DiffKind::Index, |n| n == 0), Outcome::Done);
+    // a request that no longer matches is refused through the link as it is anywhere else
+    let mut pick = LinePick::default();
+    pick.added.push(PickedLine { number: 5, text: "not the text".to_string() });
+    let refused = outcome(rig.native.apply_lines(
+        &location(&rig.pair.native),
+        &request(&rig.pair.native, "f.txt", DiffKind::Worktree),
+        &pick,
+    ));
+    assert!(matches!(refused, Outcome::Git { .. }), "{refused:?}");
+    assert!(lock_files(&rig.pair.native).is_empty());
+}
+
+#[test]
+fn staging_lines_through_a_link_matches_git() {
+    each_link("link_lines", lines_through);
+}
+
+fn commit_and_branch(rig: &Rig) {
+    rig.both(|d| write(d, "a.txt", "a committed through the link\n"));
+    assert_eq!(rig.stage("stage", &["a.txt"]), Outcome::Done);
+    let (oracle, result) = commit_pair(&rig.pair, "through a link", T0 + 400);
+    assert!(oracle.ok(), "{}", oracle.text());
+    result.expect("the commit through the link");
+    assert_same("commit through the link", &rig.pair);
+    git_ok(&rig.pair.git, &["switch", "-q", "-c", "through-link"]);
+    create_branch(&native(), &location(&rig.pair.native), "through-link", &Cancel::new())
+        .expect("the new branch through the link");
+    assert_same("a new branch through the link", &rig.pair);
+}
+
+#[test]
+fn a_commit_and_a_new_branch_through_a_link_match_git() {
+    each_link("link_commit", commit_and_branch);
+}

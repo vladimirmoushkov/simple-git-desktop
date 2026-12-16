@@ -28,8 +28,8 @@ openssl-sys = { version = "0.9", features = ["vendored"] }
 # libssh2 on Windows would use CNG by default; OpenSSL gives the same key types and host key algorithms everywhere.
 [target.'cfg(windows)'.dependencies]
 libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
-# Windows Credential Manager (reading sign-ins that Git Credential Manager saved).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+# Windows Credential Manager (reading sign-ins that Git Credential Manager saved); a file's change time (the LFS digest cache).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
 
 # Slows a Git transport stream for the fetch and push tests (port of tests/SimpleGit.Core.Tests.Throttle).
 [[bin]]

@@ -11,13 +11,17 @@ Modes
               the challenge (type 2) with it. The log shows `msg=<type>` for an NTLM message in the request.
   basic       every request gets `401` with `WWW-Authenticate: Basic`, then the connection is closed.
   redirect    every request gets a `301` to --to (an absolute address; `{path}` is replaced by the request's path and
-              query).
+              query), or to the bytes of --to-hex (any text, sent as it is).
   silent      accepts connections and never answers.
   certswap    TLS; a connection is served with the first --cert/--key pair until a request was answered, and
               with the next pair after each answered request (the last one stays); every request
               gets `401` + `WWW-Authenticate: Basic` + `Connection: close`.
+  certflip    TLS; like certswap, but the certificate depends only on the connection: the first connection gets the first
+              --cert/--key pair, every later one the next (the last stays). A client that sends again on a new connection
+              after it accepted the first certificate meets the second one there.
   hang        answers the first request's headers and then stops sending the body (a stalled transfer).
 
+A request that carries the header `X-Sgd-Secret` is logged with ` secret=yes`.
 Prints `READY <port>` once it listens. The log has one line per event:
   CONN <n> cert=<index>            (certswap: a connection and the certificate it was given)
   REQ <n> <METHOD> <path> auth=<none|Basic|Negotiate|...>
@@ -89,7 +93,8 @@ class Handler(BaseHTTPRequestHandler):
                 message = f" msg={raw[8]}"
         except Exception:
             pass
-        log(f"REQ {INDEX.get(self.client_address, 0)} {self.command} {self.path}{message} auth={scheme}")
+        secret = " secret=yes" if self.headers.get("X-Sgd-Secret") else ""
+        log(f"REQ {INDEX.get(self.client_address, 0)} {self.command} {self.path}{message} auth={scheme}{secret}")
         with LOCK:
             SERVED[0] += 1
         mode = ARGS.mode
@@ -104,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("WWW-Authenticate", challenge)
             self.send_header("Content-Length", "0")
             self.end_headers()
-        elif mode in ("basic", "certswap"):
+        elif mode in ("basic", "certswap", "certflip"):
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="sgd g2"')
             self.send_header("Content-Length", "0")
@@ -112,7 +117,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
         elif mode == "redirect":
-            target = ARGS.to.replace("{path}", self.path)
+            if ARGS.to_hex is not None:
+                target = bytes.fromhex(ARGS.to_hex).decode("latin-1")
+            else:
+                target = ARGS.to.replace("{path}", self.path)
             self.send_response(301)
             self.send_header("Location", target)
             self.send_header("Content-Length", "0")
@@ -136,9 +144,9 @@ class Server(ThreadingHTTPServer):
         with LOCK:
             COUNTER[0] += 1
             index = COUNTER[0] - 1
-        if ARGS.mode == "certswap":
+        if ARGS.mode in ("certswap", "certflip"):
             with LOCK:
-                pair = min(SERVED[0], len(self.contexts) - 1)
+                pair = min(SERVED[0] if ARGS.mode == "certswap" else index, len(self.contexts) - 1)
             log(f"CONN {index} cert={pair}")
             connection = self.contexts[pair].wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
             connection.settimeout(10)
@@ -147,7 +155,7 @@ class Server(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
-            if ARGS.mode == "certswap":
+            if ARGS.mode in ("certswap", "certflip"):
                 request.do_handshake()
             super().process_request_thread(request, client_address)
         except (ssl.SSLError, OSError):
@@ -185,6 +193,7 @@ def main():
     p.add_argument("--root")
     p.add_argument("--log", required=True)
     p.add_argument("--to")
+    p.add_argument("--to-hex", dest="to_hex")
     p.add_argument("--cert", action="append", default=[])
     p.add_argument("--key", action="append", default=[])
     ARGS = p.parse_args()
@@ -197,7 +206,7 @@ def main():
         silent(listener)
         return
     server = Server(("127.0.0.1", 0), Handler)
-    if ARGS.mode == "certswap":
+    if ARGS.mode in ("certswap", "certflip"):
         server.contexts = []
         for cert, key in zip(ARGS.cert, ARGS.key):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -8,7 +8,12 @@
 //! password is never sent twice without them, and an account cannot be locked by the app.
 //!
 //! After every dialog the caller's `still_valid` runs again (the same checkout is open, nothing else is writing); if
-//! it says no, the answer is dropped unused and the operation ends as cancelled with `CheckoutChanged`.
+//! it says no, the answer is dropped unused and the operation ends as cancelled with `CheckoutChanged`. If the
+//! operation was cancelled while the dialog was open, the answer is dropped unused too: nothing is applied and nothing
+//! is remembered.
+//!
+//! A sign-in typed with "Save" ticked is saved only after the server accepted it (the operation succeeded), under the
+//! address the server asked about. A save that fails is a notice (`take_warnings`), never a failed operation.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,8 +23,8 @@ use gpui::{AppContext as _, AsyncApp, Entity};
 use sgd_core::{Cancel, is_cancelled};
 
 use super::dialogs::{
-    CertificateDialog, CredentialsDialog, HostKeyChangedDialog, PassphraseDialog, UnknownHostDialog,
-    WindowsAccountDialog,
+    CertificateDialog, CredentialsDialog, HostKeyChangedDialog, PassphraseDialog, RedirectRefusedDialog,
+    UnknownHostDialog, WindowsAccountDialog,
 };
 use super::engine::SignInEngine;
 use super::request::{SignInAnswer, SignInRequest};
@@ -85,9 +90,14 @@ impl SignInFlow {
         mut attempt: impl AsyncFnMut(&mut AsyncApp) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let mut prompts = 0;
+        // (address, user name) of the sign-in to save once the server accepted it
+        let mut to_save: Option<(String, String)> = None;
         loop {
             let error = match attempt(cx).await {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.keep_accepted(to_save.take(), cx).await;
+                    return Ok(value);
+                }
                 Err(error) => error,
             };
             if is_cancelled(&error) || cancel.is_cancelled() {
@@ -105,15 +115,28 @@ impl SignInFlow {
                     return Err(anyhow::Error::new(sgd_core::Cancelled));
                 }
                 Asked::Answer(answer) => {
+                    if cancel.is_cancelled() {
+                        // Cancel was pressed elsewhere (the operation's own button) while the dialog was open.
+                        drop(answer);
+                        return Err(anyhow::Error::new(sgd_core::Cancelled));
+                    }
                     if !still_valid(cx) {
                         drop(answer);
                         cancel.cancel();
                         return Err(anyhow::Error::new(CheckoutChanged));
                     }
+                    if let (SignInRequest::Credentials(prompt), SignInAnswer::Credentials { username, save, .. }) =
+                        (&request, &answer)
+                    {
+                        to_save = save.then(|| (prompt.url.clone(), username.clone()));
+                    }
                     let (engine, applied_request) = (self.engine.clone(), request.clone());
                     let applied = cx.background_executor().spawn(async move { engine.apply(&applied_request, answer) });
                     if let Some(warning) = applied.await? {
                         self.warnings.borrow_mut().push(warning);
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(anyhow::Error::new(sgd_core::Cancelled));
                     }
                     self.remember(&request, cx);
                 }
@@ -121,14 +144,29 @@ impl SignInFlow {
         }
     }
 
-    /// Keeps the decisions that outlive the session: the servers approved for the Windows account and the
+    /// Saves a sign-in the server accepted, if the person asked for that. A save that did not work is a notice.
+    async fn keep_accepted(&self, pending: Option<(String, String)>, cx: &mut AsyncApp) {
+        let Some((url, username)) = pending else { return };
+        let engine = self.engine.clone();
+        let saved = cx.background_executor().spawn(async move { engine.save_accepted(&url, &username) }).await;
+        match saved {
+            Ok(None) => {}
+            Ok(Some(notice)) => self.warnings.borrow_mut().push(notice),
+            Err(error) => self
+                .warnings
+                .borrow_mut()
+                .push(format!("The sign-in could not be saved ({error}). It is kept until the app closes.")),
+        }
+    }
+
+    /// Keeps the decisions that outlive the session: the servers approved for the Windows account (by origin) and the
     /// certificates trusted (host, port, fingerprint).
     fn remember(&self, request: &SignInRequest, cx: &mut AsyncApp) {
         let Some(store) = &self.settings else { return };
         match request {
             SignInRequest::WindowsAccount(prompt) => {
-                let host = prompt.host.clone();
-                store.update(cx, |store, cx| store.update_in(cx, |settings| settings.approve_windows_sign_in(&host)));
+                let origin = prompt.origin.clone();
+                store.update(cx, |store, cx| store.update_in(cx, |settings| settings.approve_windows_sign_in(&origin)));
             }
             SignInRequest::Certificate(prompt) => {
                 let (host, port, fingerprint) =
@@ -141,20 +179,45 @@ impl SignInFlow {
         }
     }
 
+    /// The fingerprint of another certificate the person trusted for this server earlier (kept in the settings).
+    fn trusted_before(&self, prompt: &super::request::CertificatePrompt, cx: &mut AsyncApp) -> Option<String> {
+        let store = self.settings.as_ref()?;
+        let port = prompt.port.unwrap_or(443);
+        store.read_with(cx, |store, _| {
+            store
+                .current()
+                .trusted_servers
+                .iter()
+                .find(|known| {
+                    known.host.eq_ignore_ascii_case(&prompt.host)
+                        && known.port == port
+                        && known.fingerprint != prompt.fingerprint
+                })
+                .map(|known| known.fingerprint.clone())
+        })
+    }
+
     async fn ask(&self, request: &SignInRequest, cx: &mut AsyncApp) -> Asked {
         let engine = self.engine.clone();
         let os = self.os;
         let dialogs = self.dialogs.clone();
         match request {
             SignInRequest::UnknownHostKey(prompt) => {
+                let strict = prompt.strict;
                 let dialog = cx.new(|_| UnknownHostDialog::new(prompt.clone()));
                 if !show(&dialogs, &dialog, cx).await {
                     return Asked::Dismissed;
                 }
-                Asked::Answer(SignInAnswer::TrustHostKey)
+                // With `StrictHostKeyChecking yes` there is nothing to trust: the dialog only says what to edit.
+                if strict { Asked::Informed } else { Asked::Answer(SignInAnswer::TrustHostKey) }
             }
             SignInRequest::HostKeyChanged(prompt) => {
                 let dialog = cx.new(|_| HostKeyChangedDialog::new(prompt.clone()));
+                show(&dialogs, &dialog, cx).await;
+                Asked::Informed
+            }
+            SignInRequest::RedirectRefused(prompt) => {
+                let dialog = cx.new(|_| RedirectRefusedDialog::new(prompt.clone()));
                 show(&dialogs, &dialog, cx).await;
                 Asked::Informed
             }
@@ -182,7 +245,9 @@ impl SignInFlow {
                 Asked::Answer(SignInAnswer::ApproveWindowsAccount)
             }
             SignInRequest::Certificate(prompt) => {
-                let dialog = cx.new(|_| CertificateDialog::new(prompt.clone()));
+                let mut prompt = prompt.clone();
+                prompt.replaces = self.trusted_before(&prompt, cx);
+                let dialog = cx.new(|_| CertificateDialog::new(prompt));
                 if !show(&dialogs, &dialog, cx).await {
                     return Asked::Dismissed;
                 }

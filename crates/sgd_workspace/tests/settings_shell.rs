@@ -768,26 +768,33 @@ fn the_settings_commands_are_registered_with_their_labels(cx: &mut TestAppContex
 #[gpui::test]
 fn a_trust_removal_is_applied_on_save_and_dropped_on_cancel(cx: &mut TestAppContext) {
     let rig = Rig::new(cx, |settings| {
-        settings.approve_windows_sign_in("tfs.example.com");
+        settings.approve_windows_sign_in("https://tfs.example.com");
         settings.trust_server("git.example.com", 8443, "AB:CD");
         settings.trust_server("other.example.com", 443, "EF:01");
     });
     rig.start(cx, None);
+    // The engine the sign-in dialogs answer to: a fake that records what Settings takes back (B1).
+    let engine = Arc::new(sgd_workspace::signin::FakeEngine::new(true));
+    let handed = engine.clone();
+    rig.feature
+        .host()
+        .set_sign_in_engine(Rc::new(move |_| handed.clone() as Arc<dyn sgd_workspace::signin::SignInEngine>));
     // Cancel keeps both removals unapplied.
     assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
     let settings = rig.dialog::<SettingsDialog>(cx);
     let rows = settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx));
     assert_eq!(
         rows.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(),
-        ["tfs.example.com", "git.example.com:8443", "other.example.com"]
+        ["https://tfs.example.com", "git.example.com:8443", "other.example.com"]
     );
     settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[0], cx));
     settings.update(cx, |dialog, cx| dialog.remove_trust(&rows[1], cx));
     assert_eq!(settings.read_with(cx, |dialog, cx| dialog.trust_rows(cx).len()), 1);
     rig.cancel(cx, &settings);
     let kept = rig.current_settings(cx);
-    assert_eq!(kept.windows_sign_in_hosts, ["tfs.example.com"]);
+    assert_eq!(kept.windows_sign_in_hosts, ["https://tfs.example.com"]);
     assert_eq!(kept.trusted_servers.len(), 2);
+    assert!(engine.forgotten().is_empty(), "Cancel takes nothing back from the running engine either");
     // Save applies them, and the one not removed stays.
     assert!(rig.execute(cx, settings_commands::OPEN_SETTINGS));
     let settings = rig.dialog::<SettingsDialog>(cx);
@@ -799,6 +806,10 @@ fn a_trust_removal_is_applied_on_save_and_dropped_on_cancel(cx: &mut TestAppCont
     assert!(saved.windows_sign_in_hosts.is_empty());
     assert_eq!(saved.trusted_servers.len(), 1);
     assert_eq!(saved.trusted_servers[0].host, "other.example.com");
+    // B1: Save also takes the approval and the certificate back in the running app, not only in the file
+    let mut forgotten = engine.forgotten();
+    forgotten.sort();
+    assert_eq!(forgotten, ["certificate:git.example.com:8443", "windows:https://tfs.example.com"]);
 }
 
 #[gpui::test]

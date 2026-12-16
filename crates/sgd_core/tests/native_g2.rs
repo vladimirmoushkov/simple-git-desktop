@@ -98,18 +98,16 @@ fn a_server_that_asks_for_negotiate_gets_no_windows_account_before_it_is_approve
     let needed = needs_sign_in(&error).unwrap_or_else(|| panic!("not a sign-in error: {error:#}"));
     assert_eq!(needed.reason, SignInReason::WindowsAccountNotApproved, "{needed:?}");
     let seen = requests(&server);
-    // WinHTTP itself sends the first NTLM message (no credentials in it) when a server asks for Negotiate. What the
-    // account must not do is go on: no answer to the challenge (type 3 carries the proof of the password), and no
-    // replay of the request with the account's credentials. libgit2 replays only when it holds a credential.
+    // Nothing of the account leaves before the approval: WinHTTP's own authentication is off while no credential is
+    // set, so not even the first NTLM message (type 1) is sent.
     let negotiate = |seen: &[String]| seen.iter().filter(|line| line.ends_with("auth=Negotiate")).count();
-    assert!(!seen.is_empty() && seen.iter().all(|line| !line.contains("msg=3")), "the account answered: {seen:?}");
-    assert!(negotiate(&seen) <= 1, "the request was replayed with the account: {seen:?}");
+    assert!(!seen.is_empty() && negotiate(&seen) == 0, "a Negotiate message left: {seen:?}");
 
     // after the person approved the host, the account is applied and the request is replayed with it
-    git.approve_windows_sign_in("127.0.0.1");
+    assert!(git.approve_windows_sign_in(&format!("http://127.0.0.1:{}", server.port)));
     let _ = no_launch(|| git.fetch(&location, &Cancel::new(), None));
     let seen = requests(&server);
-    assert!(negotiate(&seen) >= 3, "the approved host was not offered the Windows account: {seen:?}");
+    assert!(negotiate(&seen) >= 2, "the approved host was not offered the Windows account: {seen:?}");
 }
 
 // ---- 2: a redirect stays on the server the person chose --------------------------------------------------------------

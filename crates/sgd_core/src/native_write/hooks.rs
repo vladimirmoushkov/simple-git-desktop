@@ -247,8 +247,9 @@ impl HookSet {
         }
         // Git runs hooks from the top of the checkout and says so with an empty prefix.
         command.env("GIT_PREFIX", "");
-        // In a linked worktree Git names the worktree's own Git folder.
-        if self.git_dir != self.common_dir && !self.omit_git_dir {
+        // In a linked worktree, and in a checkout whose `.git` is a file (a submodule), Git names the Git folder
+        // (not for the hook of `worktree add`, where it names none).
+        if (self.git_dir != self.common_dir || !self.working.join(".git").is_dir()) && !self.omit_git_dir {
             let folder = self.git_dir.to_string_lossy().replace('\\', "/");
             command.env("GIT_DIR", folder.trim_end_matches('/'));
         }

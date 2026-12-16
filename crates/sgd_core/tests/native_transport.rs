@@ -269,6 +269,67 @@ fn http_basic_authentication_uses_the_saved_sign_in_and_asks_at_most_twice() {
     no_launch(|| session.fetch(&location, &Cancel::new(), None)).unwrap();
 }
 
+/// "Test connection" in Repository settings: the engine connects, reads the references and sends nothing else. The
+/// address may be one that is not saved as a remote; sign-ins, rejections and Cancel are the ones of any operation.
+#[test]
+fn test_connection_reads_the_references_with_the_engine_and_sends_nothing_else() {
+    gated!();
+    let scratch = Scratch::new("check_remote");
+    let servers = &init().servers;
+    let server = &servers.http_auth;
+    let (bare, _) = seeded(server, &scratch, "a");
+    let address = url(server, "http", "127.0.0.1", "a");
+    let service = format!("http://127.0.0.1:{}", server.port);
+    let work = scratch.work("work");
+    let git = engine();
+    let location = git.open(&work).unwrap();
+    let state = |dir: &Path| (run_git(dir, &["for-each-ref"]), run_git(dir, &["remote"]), packs(dir));
+    let before_state = state(&work);
+
+    // an address that is no saved remote; nothing stored: a typed question, and nothing was created
+    git.set_credential_store(Arc::new(FakeStore::default()));
+    let error = no_launch(|| git.check_remote(&location, &address, &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|n| n.reason), Some(SignInReason::NothingStored), "{error:#}");
+
+    // a wrong saved password is a rejection, not a success
+    let wrong = engine();
+    wrong.set_credential_store(FakeStore::with(&service, USER, "not-the-password"));
+    let error = no_launch(|| wrong.check_remote(&location, &address, &Cancel::new(), None)).unwrap_err();
+    assert_eq!(needs_sign_in(&error).map(|n| n.reason), Some(SignInReason::Rejected), "{error:#}");
+
+    // the right one connects; the server saw reference advertisements only (no upload-pack request)
+    let right = engine();
+    right.set_credential_store(FakeStore::with(&service, USER, PASSWORD));
+    let seen = server.log_lines().len();
+    no_launch(|| right.check_remote(&location, &address, &Cancel::new(), None)).unwrap();
+    let requests: Vec<String> = server.log_lines().into_iter().skip(seen).collect();
+    assert!(!requests.is_empty());
+    for line in &requests {
+        assert!(line.starts_with("GET ") && line.contains("/a.git/info/refs"), "something else was sent: {requests:?}");
+    }
+
+    // a saved remote is checked by name, with its own address
+    run_git(&work, &["remote", "add", "origin", &address]);
+    let seen = server.log_lines().len();
+    no_launch(|| right.check_remote(&location, "origin", &Cancel::new(), None)).unwrap();
+    assert!(server.log_lines().iter().skip(seen).all(|line| line.starts_with("GET ")));
+    run_git(&work, &["remote", "remove", "origin"]);
+
+    // a name that is neither a remote nor an address is Git's own "not a repository"
+    let error = no_launch(|| right.check_remote(&location, "nothing", &Cancel::new(), None)).unwrap_err();
+    assert!(format!("{error:#}").contains("does not appear to be a git repository"), "{error:#}");
+
+    // Cancel
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let error = no_launch(|| right.check_remote(&location, &address, &cancel, None)).unwrap_err();
+    assert!(is_cancelled(&error), "{error:#}");
+
+    // nothing was written: no reference, no remote, no pack, and the server's repository is as it was
+    assert_eq!(state(&work), before_state);
+    assert_eq!(rev(&bare, "main").len(), 40);
+}
+
 #[test]
 fn http_through_a_proxy_uses_the_proxy() {
     gated!();
@@ -499,6 +560,40 @@ fn ssh_asks_before_trusting_a_new_host_key_and_never_writes_known_hosts_by_itsel
     no_launch(|| git.push(&location, "main", None, Some(&by_profile))).unwrap();
     assert_eq!(rev(&bare, "main"), rev(&target, "main"));
     no_launch(|| git.fetch(&location, &Cancel::new(), Some(&by_profile))).unwrap();
+}
+
+/// N4 of the recheck. With `HostKeyAlias` OpenSSH looks the alias up as it is, without a port, whatever the port is. The
+/// engine looked up `[alias]:port`, so a known key looked unknown (and a changed or revoked one was offered for trust).
+#[test]
+fn a_host_key_alias_is_looked_up_without_the_port() {
+    gated!();
+    reset_ssh();
+    let scratch = Scratch::new("ssh_alias");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let address = ssh_address(&servers.ssh_ed25519, "a");
+    let profile = key_profile(&servers.keys.ed25519);
+    let git = engine();
+    let target = scratch.path("clone");
+    std::fs::write(ssh_config(), "Host 127.0.0.1\n  HostKeyAlias aliased.example\n").unwrap();
+    let public = servers.host_public_key(false);
+    let mut fields = public.split_whitespace();
+    let (kind, key) = (fields.next().unwrap(), fields.next().unwrap());
+
+    // known under the alias as OpenSSH writes it: the connection goes on
+    std::fs::write(known_hosts(), format!("aliased.example {kind} {key}\n")).unwrap();
+    no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap();
+    assert!(target.join("b.txt").is_file());
+
+    // a different key under the alias is a changed key (not an unknown one that could be trusted)
+    let other = servers.host_public_key(true);
+    let mut fields = other.split_whitespace();
+    let (kind, key) = (fields.next().unwrap(), fields.next().unwrap());
+    std::fs::write(known_hosts(), format!("aliased.example {kind} {key}\n")).unwrap();
+    let again = scratch.path("clone-again");
+    let error = no_launch(|| git.clone_repository(&address, &again, &Cancel::new(), Some(&profile))).unwrap_err();
+    assert!(host_key_changed(&error).is_some(), "not a changed-key error: {error:#}");
+    reset_ssh();
 }
 
 #[test]

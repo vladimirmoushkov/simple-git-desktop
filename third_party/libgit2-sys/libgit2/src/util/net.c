@@ -962,8 +962,10 @@ static void redirect_display(git_str *out, const char *location)
 
 static void origin_display(git_str *out, const git_net_url *url)
 {
-	git_str_printf(out, "%s://%s%s%s", url->scheme, strchr(url->host, ':') ? "[" : "", url->host,
-		strchr(url->host, ':') ? "]" : "");
+	const char *host = url->host ? url->host : "";
+
+	git_str_printf(out, "%s://%s%s%s", url->scheme ? url->scheme : "", strchr(host, ':') ? "[" : "", host,
+		strchr(host, ':') ? "]" : "");
 
 	if (url->port && !git_net_url_is_default_port((git_net_url *)url))
 		git_str_printf(out, ":%s", url->port);
@@ -975,6 +977,22 @@ static int redirect_refused(const git_net_url *url, const char *location)
 
 	origin_display(&from, url);
 	redirect_display(&to, location);
+
+	/* What a server sent is shown as text only: no control characters, and not without a limit. */
+	if (!git_str_oom(&to)) {
+		size_t i;
+
+		if (to.size > 200) {
+			git_str_truncate(&to, 200);
+			git_str_puts(&to, "...");
+		}
+
+		for (i = 0; i < to.size; i++) {
+			unsigned char c = (unsigned char)to.ptr[i];
+			if (c < 0x20 || c == 0x7f)
+				to.ptr[i] = '?';
+		}
+	}
 
 	if (!git_str_oom(&from) && !git_str_oom(&to))
 		git_error_set(GIT_ERROR_NET, "cannot redirect from '%s' to '%s'", from.ptr, to.ptr);
@@ -1017,12 +1035,20 @@ int git_net_url_apply_redirect(
 			goto done;
 		}
 	} else {
-		bool permitted = true;
+		bool permitted = false;
 
-		if ((error = git_net_url_parse(&tmp, redirect_location)) < 0)
+		/* An address that does not parse is a refusal, worded like the others (and never printed raw). */
+		if (git_net_url_parse(&tmp, redirect_location) < 0) {
+			error = redirect_refused(url, redirect_location);
 			goto done;
+		}
 
-		if (url->scheme && url->host && url->port) {
+		/*
+		 * A part that is missing (an address of a relative kind, an empty one, `https:///x`, `foo://h/x`) on either
+		 * side is a refusal: there is nothing to prove that it is the same server.
+		 */
+		if (url->scheme && url->host && url->port && tmp.scheme && tmp.host && tmp.port &&
+			tmp.host[0] != '\0') {
 			bool same_host = (git__strcasecmp(url->host, tmp.host) == 0);
 			bool same_scheme = (strcmp(url->scheme, tmp.scheme) == 0);
 			bool same_port = (strcmp(url->port, tmp.port) == 0);

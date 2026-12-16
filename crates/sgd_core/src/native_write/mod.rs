@@ -35,6 +35,7 @@ pub mod identity;
 pub mod index_txn;
 pub mod init;
 pub mod refs;
+pub mod worktree_guard;
 
 pub use branches::{BranchDeleted, create_branch, delete_branch, rename_branch, switch_branch};
 pub use commit::{CommitOutcome, CommitRequest, commit};
@@ -159,4 +160,30 @@ pub(crate) fn partial_error(operation: &str, detail: impl Into<String>) -> anyho
 
 pub(crate) fn lock_error(operation: &str, lock: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(LockHeld { operation: operation.to_string(), lock: lock.into() })
+}
+
+/// What a failpoint hook answers for a step: `None` lets it run, `Some(false)` fails it, `Some(true)` dies there.
+#[doc(hidden)]
+pub type FailpointHook = Box<dyn FnMut(&str) -> Option<bool>>;
+
+thread_local! {
+    static FAILPOINT: std::cell::RefCell<Option<FailpointHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test support: `hook` is asked at every named step of a branch write (`"rename:new-ref"`, `"create:head"`, ...) on
+/// this thread. `Some(false)` makes that step fail as if the file system had refused it; `Some(true)` makes the
+/// process "die" there (a panic that leaves lock and temporary files as they are, with no clean-up). `None` removes it.
+#[doc(hidden)]
+pub fn set_failpoint(hook: Option<FailpointHook>) {
+    FAILPOINT.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// The step `name` is about to run: an injected failure, or a death.
+pub(crate) fn failpoint(name: &str) -> std::io::Result<()> {
+    let answer = FAILPOINT.with(|slot| slot.borrow_mut().as_mut().and_then(|hook| hook(name)));
+    match answer {
+        None => Ok(()),
+        Some(false) => Err(std::io::Error::other(format!("injected failure at {name}"))),
+        Some(true) => panic!("the process died at {name}"),
+    }
 }

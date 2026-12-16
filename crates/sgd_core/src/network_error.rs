@@ -25,6 +25,12 @@ pub struct NeedsSignIn {
     /// The user name the address or the saved sign-in carries, if any.
     pub username: Option<String>,
     pub reason: SignInReason,
+    /// The refused sign-in is one saved in the system's store (so the person can replace it or forget it); false for
+    /// one typed in this session and for every reason but `Rejected`.
+    pub saved_refused: bool,
+    /// The address itself names the user: only that account can sign in, so the user name is not for the person to
+    /// change (a sign-in of another name would never be offered).
+    pub username_locked: bool,
 }
 
 impl std::fmt::Display for NeedsSignIn {
@@ -189,11 +195,16 @@ pub struct CertificateChanged {
 
 impl std::fmt::Display for CertificateChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = if self.presented.starts_with("SHA256:") {
+            format!("the certificate {}", self.presented)
+        } else {
+            self.presented.clone()
+        };
         write!(
             f,
-            "{}:{} showed the certificate {} after {} was accepted. The connection was refused and nothing was sent \
-             over it. Try again; if it happens again, the server or the network is not what it was.",
-            self.host, self.port, self.presented, self.accepted
+            "{}:{} showed {shown} after {} was accepted. The connection was refused and nothing was sent over it. Try \
+             again; if it happens again, the server or the network is not what it was.",
+            self.host, self.port, self.accepted
         )
     }
 }

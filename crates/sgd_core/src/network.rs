@@ -289,12 +289,33 @@ impl Git {
     ) -> Result<RepositoryLocation> {
         let (path, parent) = self.check_clone(remote, directory, authentication)?;
         if self.is_native() {
-            return self.native_clone(remote, &path, &parent, None, cancel, authentication);
+            return self
+                .native_clone(remote, &path, &parent, None, cancel, authentication)
+                .map(|(location, _)| location);
         }
         let args: Vec<String> = ["clone", "--", remote, &path.to_string_lossy()].map(String::from).into();
         let result = self.run_transport(&parent, &args, Some(cancel), authentication, false, false, None)?;
         result.ensure_success(&[])?;
         self.open(&path)
+    }
+
+    /// A clone that also says what the checkout left as it is stored: the lines of a notice for the success (files with
+    /// a `filter`, Git LFS, a `working-tree-encoding`: how many, the first few, and for Git LFS that the content was not
+    /// downloaded). The clone does not fail because of them. Empty where a Git program checked the files out.
+    pub fn clone_repository_noticing(
+        &self,
+        remote: &str,
+        directory: &Path,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&GitAuthentication>,
+    ) -> Result<(RepositoryLocation, Vec<String>)> {
+        if self.is_native() {
+            let (path, parent) = self.check_clone(remote, directory, authentication)?;
+            cancel.check()?;
+            return self.native_clone(remote, &path, &parent, progress, cancel, authentication);
+        }
+        Ok((self.clone_repository_with_progress(remote, directory, progress, cancel, authentication)?, Vec::new()))
     }
 
     /// Clone with progress. Unlike the C# clone, cancellation can clean up only a private transfer directory.
@@ -310,7 +331,9 @@ impl Git {
         let (path, parent) = self.check_clone(remote, directory, authentication)?;
         cancel.check()?;
         if self.is_native() {
-            return self.native_clone(remote, &path, &parent, progress, cancel, authentication);
+            return self
+                .native_clone(remote, &path, &parent, progress, cancel, authentication)
+                .map(|(location, _)| location);
         }
         let existed = path.try_exists()?;
         if existed {

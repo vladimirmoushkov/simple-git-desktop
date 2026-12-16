@@ -359,8 +359,9 @@ pub struct AppSettings {
     pub author_profiles: Vec<GitIdentity>,
     pub author_by_repository: RepositoryMap<GitIdentity>,
     pub remote_authentications: Vec<SavedRemoteAuthentication>,
-    /// Servers the person approved for signing in with the Windows account (lower case), kept so the question is
-    /// asked once per server. Listed in Settings with a way to remove each.
+    /// Origins (`https://host[:port]`: scheme, host and port, lower case) the person approved for signing in with the
+    /// Windows account, kept so the question is asked once per origin. Listed in Settings with a way to remove each.
+    /// (The file's name for it is `WindowsSignInHosts`; a row that is not an origin approves nothing.)
     pub windows_sign_in_hosts: Vec<String>,
     /// Server certificates the person chose to trust: host, port and the certificate's fingerprint.
     pub trusted_servers: Vec<TrustedServer>,
@@ -498,19 +499,26 @@ impl AppSettings {
         Ok(())
     }
 
-    /// Remembers that the person approved signing in to `host` with the Windows account.
-    pub fn approve_windows_sign_in(&mut self, host: &str) {
-        let host = host.trim().to_ascii_lowercase();
-        if !host.is_empty() && !self.windows_sign_in_hosts.contains(&host) {
-            self.windows_sign_in_hosts.push(host);
+    /// Remembers that the person approved signing in to the server `origin` names (`https://host[:port]`) with the
+    /// Windows account. Anything that is not an origin (a bare host name) is not remembered.
+    pub fn approve_windows_sign_in(&mut self, origin: &str) {
+        let Some(origin) = sgd_core::normalize_origin(origin) else { return };
+        if !self.windows_sign_in_hosts.contains(&origin) {
+            self.windows_sign_in_hosts.push(origin);
         }
     }
 
-    /// Forgets the approval for `host`; true when there was one.
-    pub fn forget_windows_sign_in(&mut self, host: &str) -> bool {
+    /// Forgets the approval for `origin`; true when there was one.
+    pub fn forget_windows_sign_in(&mut self, origin: &str) -> bool {
+        let wanted = sgd_core::normalize_origin(origin).unwrap_or_else(|| origin.trim().to_ascii_lowercase());
         let before = self.windows_sign_in_hosts.len();
-        self.windows_sign_in_hosts.retain(|known| !known.eq_ignore_ascii_case(host.trim()));
+        self.windows_sign_in_hosts.retain(|known| !known.eq_ignore_ascii_case(&wanted));
         self.windows_sign_in_hosts.len() != before
+    }
+
+    /// The approvals that are origins: what the engine is given and what Settings lists.
+    pub fn windows_sign_in_origins(&self) -> Vec<String> {
+        self.windows_sign_in_hosts.iter().filter_map(|known| sgd_core::normalize_origin(known)).collect()
     }
 
     /// Remembers the certificate the person trusted for `host`:`port` (one per server: a new one replaces the old).
@@ -761,21 +769,28 @@ mod tests {
     #[test]
     fn windows_sign_in_approvals_and_trusted_servers_round_trip_and_can_be_removed() {
         let mut settings = AppSettings::default();
-        settings.approve_windows_sign_in(" TFS.Example.com ");
+        settings.approve_windows_sign_in(" HTTPS://TFS.Example.com ");
+        settings.approve_windows_sign_in("https://tfs.example.com:443");
         settings.approve_windows_sign_in("tfs.example.com");
+        settings.approve_windows_sign_in("http://tfs.example.com");
         settings.trust_server("Git.Example.com", 8443, "SHA256:one");
         settings.trust_server("git.example.com", 8443, "SHA256:two");
         settings.trust_server("git.example.com", 443, "SHA256:other");
-        assert_eq!(settings.windows_sign_in_hosts, ["tfs.example.com"]);
+        assert_eq!(
+            settings.windows_sign_in_hosts,
+            ["https://tfs.example.com", "http://tfs.example.com"],
+            "an origin each; the bare host name approved nothing"
+        );
         assert_eq!(settings.trusted_servers.len(), 2, "one certificate per host and port");
         let text = settings.serialize();
         let read = AppSettings::parse(&text).unwrap();
-        assert_eq!(read.windows_sign_in_hosts, ["tfs.example.com"]);
+        assert_eq!(read.windows_sign_in_hosts, ["https://tfs.example.com", "http://tfs.example.com"]);
         assert_eq!(read.trusted_servers, settings.trusted_servers);
         assert!(!text.to_lowercase().contains("password"), "nothing secret in the file");
         let mut read = read;
-        assert!(read.forget_windows_sign_in("TFS.example.com"));
-        assert!(!read.forget_windows_sign_in("tfs.example.com"));
+        assert!(read.forget_windows_sign_in("https://TFS.example.com"));
+        assert!(!read.forget_windows_sign_in("https://tfs.example.com"));
+        assert_eq!(read.windows_sign_in_hosts, ["http://tfs.example.com"], "the other scheme is another approval");
         assert!(read.forget_trusted_server("git.example.com", 8443));
         assert_eq!(read.trusted_servers.len(), 1);
     }

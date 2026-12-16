@@ -39,6 +39,7 @@ mod native_renames;
 pub mod native_write;
 mod network;
 mod network_auth;
+mod network_clone_files;
 mod network_conn;
 mod network_error;
 mod network_native;
@@ -92,7 +93,8 @@ pub use model::*;
 pub use native::{ReadOptions, ReadRoute};
 pub use native_ignore::IgnoreAnswer;
 pub use network_auth::{
-    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, StoredCredential, SystemCredentialStore,
+    CredentialStore, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, SaveOutcome, StoredCredential,
+    SystemCredentialStore, normalize_origin, origin_of,
 };
 pub use network_error::{
     CertificateChanged, HostKeyChanged, NeedsPassphrase, NeedsSignIn, NetworkRefused, RedirectRefused, SignInReason,

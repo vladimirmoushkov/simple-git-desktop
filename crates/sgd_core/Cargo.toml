@@ -31,6 +31,17 @@ libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
 # Windows Credential Manager (reading sign-ins that Git Credential Manager saved); a file's change time (the LFS digest cache).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
 
+# Saved sign-ins on macOS (Keychain) and Linux (Secret Service), in Git Credential Manager's form. Both crates are in
+# Cargo.lock already through gpui, at these versions and with the features gpui enables (oo7: async-std and
+# native_crypto); smol is gpui's executor and blocks on oo7's async calls.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+security-framework-sys = "2.17"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
+smol = "2"
+
 # Slows a Git transport stream for the fetch and push tests (port of tests/SimpleGit.Core.Tests.Throttle).
 [[bin]]
 name = "simplegit-throttle"

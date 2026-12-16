@@ -154,6 +154,27 @@ impl SettingsHost {
         Rc::new(SignInFlow::new(engine, self.dialogs.clone(), Some(self.settings.clone()), self.os()))
     }
 
+    /// Takes back, in the running app, the Windows account approvals (origins) and the certificates (host, port) the
+    /// person removed in Settings: the engine of the app and the one of the open checkout stop honouring them now.
+    pub fn forget_trust(&self, windows: &[String], certificates: &[(String, u16)], cx: &App) {
+        if windows.is_empty() && certificates.is_empty() {
+            return;
+        }
+        let mut gits = vec![self.engine.clone()];
+        if let Some(session) = self.shell.session(cx) {
+            gits.push(session.git);
+        }
+        for git in gits {
+            let engine = (self.sign_in_engines.borrow())(&git);
+            for origin in windows {
+                engine.forget_windows_account(origin);
+            }
+            for (host, port) in certificates {
+                engine.forget_certificate(host, *port);
+            }
+        }
+    }
+
     pub fn os(&self) -> OsFamily {
         self.discovery.probe().os()
     }

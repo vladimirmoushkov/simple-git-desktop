@@ -190,8 +190,8 @@ async fn render(
     if scene.name == "trust" {
         // The Settings render of the trust section: approvals and a certificate, written to the disposable settings.
         settings.update(|settings| {
-            settings.approve_windows_sign_in("tfs.internal.example.com");
-            settings.approve_windows_sign_in("git.corp.example.com");
+            settings.approve_windows_sign_in("https://tfs.internal.example.com");
+            settings.approve_windows_sign_in("http://git.corp.example.com:8080");
             settings.trust_server(
                 "git.internal.example.com",
                 8443,

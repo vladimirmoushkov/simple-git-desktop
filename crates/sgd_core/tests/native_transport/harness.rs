@@ -133,6 +133,16 @@ impl Drop for Server {
     }
 }
 
+/// A proxy of its own (`proxy_server.py` with `--auth basic:USER:PASSWORD` or `--auth negotiate`), which ends with the
+/// returned value or with this test binary.
+pub fn proxy(name: &str, extra: &[&str]) -> Server {
+    let init = init();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("proxy_server.py");
+    let root = init.root.join("proxies").join(name);
+    remove_all(&root);
+    start_proxy_with(&init.python, &script, &root, extra)
+}
+
 /// Starts a one-purpose server of `fixture_server.py` (`--mode negotiate|basic|redirect|silent|certswap|hang`), which
 /// ends with the returned value or with this test binary.
 pub fn fixture(name: &str, args: &[&str]) -> Server {
@@ -526,10 +536,15 @@ fn start(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
 
 /// The proxy script takes no `--root`: only `--log` and the names it maps to loopback.
 fn start_proxy(python: &str, script: &Path, root: &Path) -> Server {
+    start_proxy_with(python, script, root, &[])
+}
+
+/// A proxy of its own for one test (`--auth basic:USER:PASSWORD` or `--auth negotiate`), in a folder of the test's.
+pub fn start_proxy_with(python: &str, script: &Path, root: &Path, extra: &[&str]) -> Server {
     fs::create_dir_all(root).unwrap();
     let log = root.join("requests.log");
     let mut command = Command::new(python);
-    command.arg("-I").arg(script).arg("--log").arg(&log).args(["--map-host", "git.example.test"]);
+    command.arg("-I").arg(script).arg("--log").arg(&log).args(["--map-host", "git.example.test"]).args(extra);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -642,9 +657,31 @@ pub fn start_agent_with(keys: &[&Path], passphrase: Option<&str>, more: &[&str])
 
 // ---- oracle Git ---------------------------------------------------------------------------------------------------
 
+/// The oracle Git for `dir`, which must be inside the harness's own temporary folder: `git -C <dir>`, the current folder
+/// is `dir` as well, and `GIT_CEILING_DIRECTORIES` keeps Git from finding a repository above the temporary folder. A
+/// folder anywhere else stops the test before Git starts (lane rules, "Git commands in scripts").
+fn oracle_command(dir: &Path) -> Command {
+    let init = init();
+    let inside = |path: &Path| {
+        let lower = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase();
+        let (path, root) = (
+            lower(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())),
+            lower(&std::fs::canonicalize(&init.root).unwrap_or_else(|_| init.root.clone())),
+        );
+        path == root || path.starts_with(&format!("{root}/"))
+    };
+    assert!(dir.is_absolute() && inside(dir), "refusing to run Git outside the harness folder: {}", dir.display());
+    let mut command = Command::new(&init.git);
+    command.arg("-C").arg(dir).current_dir(dir);
+    if let Some(parent) = init.root.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    command
+}
+
 /// Runs the harness's Git (the oracle) and returns its output; panics on failure.
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new(&init().git).current_dir(dir).args(args).output().expect("run git");
+    let output = oracle_command(dir).args(args).output().expect("run git");
     assert!(
         output.status.success(),
         "git {args:?} failed ({}) in {}: stderr {:?} stdout {:?}",
@@ -658,7 +695,7 @@ pub fn run_git(dir: &Path, args: &[&str]) -> String {
 
 /// Like `run_git` but returns the exit status and the combined output.
 pub fn try_git(dir: &Path, args: &[&str]) -> (bool, String) {
-    let output = Command::new(&init().git).current_dir(dir).args(args).output().expect("run git");
+    let output = oracle_command(dir).args(args).output().expect("run git");
     let mut text = String::from_utf8_lossy(&output.stdout).to_string();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.success(), text.trim().to_string())

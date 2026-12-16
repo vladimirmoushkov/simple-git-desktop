@@ -167,8 +167,29 @@ pub fn run_input(directory: &Path, input: &str, args: &[&str]) -> String {
 
 fn run_process(directory: &Path, input: Option<&str>, variables: &[(&str, &str)], args: &[&str]) -> String {
     use std::io::Write;
+    // Lane rules, "Git commands in scripts": the folder is named, absolute and inside the test's temporary folder, and
+    // `GIT_CEILING_DIRECTORIES` keeps Git from finding a repository above it (a folder that is not there would otherwise
+    // run Git in whatever repository the current folder lies in).
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let plain = |path: &Path| path.to_string_lossy().replace('\\', "/").trim_start_matches("//?/").to_ascii_lowercase();
+    let inside =
+        std::fs::canonicalize(directory).is_ok_and(|real| plain(&real).starts_with(&format!("{}/", plain(&temp))));
+    assert!(
+        directory.is_absolute() && inside,
+        "refusing to run Git outside the temporary folder: {}",
+        directory.display()
+    );
     let mut command = Command::new(&environment().git);
-    command.current_dir(directory).args(args).env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0");
+    command
+        .arg("-C")
+        .arg(directory)
+        .current_dir(directory)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    if let Some(above) = temp.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", above);
+    }
     for (name, value) in variables {
         command.env(name, value);
     }

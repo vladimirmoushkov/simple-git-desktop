@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 /// What the settings of a remote ask for that the engine can honour.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RemoteSettings {
+    /// `remote.<name>.proxy`: None is unset (the system's and `http.proxy` apply), Some("") turns the proxy off.
+    pub remote_proxy: Option<String>,
     /// `http.extraHeader` lines, in order.
     pub extra_headers: Vec<String>,
 }
@@ -109,6 +111,118 @@ pub(crate) fn check_values_present(config: &Config) -> Result<()> {
                 name.to_string(),
                 format!(
                     "fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What an operation does with the proxy: the settings of `http.proxy` and the environment, none at all, or an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProxyChoice {
+    Auto,
+    Off,
+    Url(String),
+}
+
+pub(crate) fn proxy_choice(remote_proxy: Option<&str>) -> ProxyChoice {
+    match remote_proxy {
+        None => ProxyChoice::Auto,
+        Some(value) if value.trim().is_empty() => ProxyChoice::Off,
+        Some(value) => ProxyChoice::Url(value.trim().to_string()),
+    }
+}
+
+/// The scheme name `protocol.<name>.allow` is about: the address's scheme, `file` for a path.
+fn protocol_name(url: &str) -> String {
+    if is_remote_helper(url) {
+        return url.split("::").next().unwrap_or("").to_string();
+    }
+    match crate::transport::Url::parse(url) {
+        Some(parsed) => match parsed.scheme.as_str() {
+            "git+ssh" | "ssh+git" => "ssh".to_string(),
+            scheme => scheme.to_string(),
+        },
+        None if local_path(url).is_some() => "file".to_string(),
+        None if is_ssh(url) => "ssh".to_string(),
+        None => url.split("::").next().unwrap_or("").to_string(),
+    }
+}
+
+/// `protocol.allow`, `protocol.<name>.allow` and `GIT_PROTOCOL_FROM_USER` for an address: the engine only has to know
+/// when Git would refuse it (`never`, or `user` with the variable at 0). The defaults: http, https, git, ssh and file
+/// are always allowed, `ext` never, anything else only when the person asked for it.
+pub(crate) fn check_protocol_allowed(git: &Git, config: &Config, url: &str) -> Result<()> {
+    let name = protocol_name(url);
+    let specific = format!("protocol.{name}.allow");
+    let configured = config
+        .get_string(&specific)
+        .ok()
+        .map(|value| (specific.clone(), value))
+        .or_else(|| config.get_string("protocol.allow").ok().map(|value| ("protocol.allow".to_string(), value)));
+    let (setting, value) = match configured {
+        Some((setting, value)) => (setting, value.to_ascii_lowercase()),
+        None => {
+            let default = match name.as_str() {
+                "http" | "https" | "git" | "ssh" | "file" => "always",
+                "ext" => "never",
+                _ => "user",
+            };
+            (specific.clone(), default.to_string())
+        }
+    };
+    let from_user = git.variable("GIT_PROTOCOL_FROM_USER").is_none_or(|value| value != "0");
+    let allowed = match value.as_str() {
+        "always" => true,
+        "never" => false,
+        "user" => from_user,
+        _ => true,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(refused(
+        setting.clone(),
+        format!(
+            "fatal: transport '{name}' not allowed. The setting {setting} does not allow {name} addresses here. Change \
+             it, or use another address."
+        ),
+    ))
+}
+
+/// Settings of a transfer that the engine does not do and Git would: refused by name rather than ignored.
+pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: bool) -> Result<()> {
+    let flag = |key: &str| config.get_bool(key).unwrap_or(false);
+    if fetching
+        && (flag("fetch.fsckObjects")
+            || (config.get_bool("fetch.fsckObjects").is_err() && flag("transfer.fsckObjects")))
+    {
+        let setting = if flag("fetch.fsckObjects") { "fetch.fsckObjects" } else { "transfer.fsckObjects" };
+        return Err(refused(
+            setting,
+            format!(
+                "This repository sets {setting}, which makes Git check every object it receives. Simple Git Desktop \
+                 does not do that check yet, so it does not fetch with the setting on. Turn it off, or fetch with Git."
+            ),
+        ));
+    }
+    if push {
+        if flag("push.followTags") {
+            return Err(refused(
+                "push.followTags",
+                "This repository sets push.followTags, which sends the annotated tags that point into what is pushed. \
+                 Simple Git Desktop does not do that yet. Turn it off, or push the tags by name.",
+            ));
+        }
+        if let Ok(value) = config.get_string("push.recurseSubmodules")
+            && matches!(value.to_ascii_lowercase().as_str(), "check" | "on-demand" | "only")
+        {
+            return Err(refused(
+                "push.recurseSubmodules",
+                format!(
+                    "This repository sets push.recurseSubmodules to {value}, which pushes or checks the submodules \
+                     too. Simple Git Desktop does not do that yet. Set it to no, or push the submodules yourself."
                 ),
             ));
         }
@@ -373,6 +487,82 @@ mod tests {
         assert!(is_ssh("ssh://example.com/x"));
         assert!(!is_ssh("C:\\x"));
         assert!(!is_ssh("https://example.com/x"));
+    }
+
+    fn config_of(text: &str, name: &str) -> Config {
+        let dir = std::env::temp_dir().join(format!("simplegit-policy-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        std::fs::write(&file, text).unwrap();
+        Config::open(&file).unwrap()
+    }
+
+    #[test]
+    fn protocol_allow_settings_are_honoured() {
+        let git = Git::native(Vec::new());
+        let name_of = |text: &str, url: &str| {
+            check_protocol_allowed(&git, &config_of(text, "protocol"), url)
+                .err()
+                .map(|error| crate::network_refused(&error).unwrap().setting.clone())
+        };
+        assert_eq!(name_of("", "https://example.com/r.git"), None);
+        assert_eq!(name_of("", "/srv/repo.git"), None, "file is always allowed by default");
+        assert_eq!(
+            name_of("", "ext::sh -c x").as_deref(),
+            Some("protocol.ext.allow"),
+            "ext is never allowed by default"
+        );
+        assert_eq!(
+            name_of("[protocol]\n\tallow = never\n", "https://example.com/r").as_deref(),
+            Some("protocol.allow")
+        );
+        assert_eq!(
+            name_of("[protocol]\n\tallow = never\n[protocol \"https\"]\n\tallow = always\n", "https://example.com/r"),
+            None,
+            "the setting of the protocol wins"
+        );
+        assert_eq!(
+            name_of("[protocol \"file\"]\n\tallow = never\n", "C:\\srv\\repo.git").as_deref(),
+            Some("protocol.file.allow")
+        );
+        assert_eq!(
+            name_of("[protocol \"ssh\"]\n\tallow = never\n", "git@example.com:o/r.git").as_deref(),
+            Some("protocol.ssh.allow")
+        );
+        assert_eq!(name_of("[protocol]\n\tallow = user\n", "https://example.com/r"), None);
+    }
+
+    #[test]
+    fn transfer_settings_the_engine_does_not_do_are_refused_by_name() {
+        let refused_by = |text: &str, push: bool, fetching: bool| {
+            check_transfer_settings(&config_of(text, "transfer"), push, fetching)
+                .err()
+                .map(|error| crate::network_refused(&error).unwrap().setting.clone())
+        };
+        assert_eq!(refused_by("[fetch]\n\tfsckObjects = true\n", false, true).as_deref(), Some("fetch.fsckObjects"));
+        assert_eq!(
+            refused_by("[transfer]\n\tfsckObjects = true\n", false, true).as_deref(),
+            Some("transfer.fsckObjects")
+        );
+        assert_eq!(refused_by("[transfer]\n\tfsckObjects = true\n[fetch]\n\tfsckObjects = false\n", false, true), None);
+        assert_eq!(refused_by("[transfer]\n\tfsckObjects = true\n", true, false), None, "a push does not fetch");
+        assert_eq!(refused_by("[push]\n\tfollowTags = true\n", true, false).as_deref(), Some("push.followTags"));
+        assert_eq!(refused_by("[push]\n\tfollowTags = true\n", false, true), None);
+        assert_eq!(
+            refused_by("[push]\n\trecurseSubmodules = on-demand\n", true, false).as_deref(),
+            Some("push.recurseSubmodules")
+        );
+        assert_eq!(refused_by("[push]\n\trecurseSubmodules = no\n", true, false), None);
+    }
+
+    #[test]
+    fn the_proxy_of_a_remote_decides_between_automatic_none_and_an_address() {
+        assert_eq!(proxy_choice(None), ProxyChoice::Auto);
+        assert_eq!(proxy_choice(Some("")), ProxyChoice::Off);
+        assert_eq!(
+            proxy_choice(Some(" http://proxy.example.com:8080 ")),
+            ProxyChoice::Url("http://proxy.example.com:8080".into())
+        );
     }
 
     #[test]

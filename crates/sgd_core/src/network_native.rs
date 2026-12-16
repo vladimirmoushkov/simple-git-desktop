@@ -279,7 +279,10 @@ impl<'a> Engine<'a> {
             .get_bool(&format!("remote.{name}.pruneTags"))
             .or_else(|_| self.config.get_bool("fetch.pruneTags"))
             .unwrap_or(false);
-        let link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
+        crate::network_policy::check_transfer_settings(&self.config, false, true)?;
+        let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        link.use_remote_proxy(self.config.get_string(&format!("remote.{name}.proxy")).ok());
         let mut specs: Vec<Spec> = specs.iter().filter_map(|text| Spec::parse(text)).collect();
         if specs.is_empty() {
             specs.push(Spec::parse("HEAD").expect("HEAD is a refspec"));
@@ -520,7 +523,10 @@ impl<'a> Engine<'a> {
         drop(remote);
         let spec = Spec::parse(refspec).ok_or_else(|| invalid_argument("The refspec is not valid."))?;
         let url = self.relative_to_worktree(url);
-        let link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        crate::network_policy::check_protocol_allowed(self.git, &self.config, &url)?;
+        crate::network_policy::check_transfer_settings(&self.config, true, false)?;
+        let mut link = Link::new(self.git, &self.config, &url, profile, self.cancel)?;
+        link.use_remote_proxy(self.config.get_string(&format!("remote.{remote_name}.proxy")).ok());
         if let Some(path) = local_path(&url) {
             let absolute = if path.is_absolute() {
                 path
@@ -881,6 +887,8 @@ impl Git {
             };
             // `url.<base>.insteadOf` decides where the engine connects; the repository keeps the address as typed.
             let connect = instead_of(&global, &address);
+            crate::network_policy::check_protocol_allowed(self, &global, &connect)?;
+            crate::network_policy::check_transfer_settings(&global, false, true)?;
             let link = Link::new(self, &global, &connect, profile, cancel)?;
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {

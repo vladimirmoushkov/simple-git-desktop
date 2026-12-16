@@ -595,9 +595,23 @@ impl<'a> Link<'a> {
         callbacks
     }
 
+    /// `remote.<name>.proxy` of the remote this link goes to (None when unset).
+    pub(crate) fn use_remote_proxy(&mut self, value: Option<String>) {
+        self.settings.remote_proxy = value;
+    }
+
     pub(crate) fn proxy(&self) -> ProxyOptions<'_> {
         let mut options = ProxyOptions::new();
-        options.auto();
+        let raw = self.settings.remote_proxy.as_deref();
+        match (crate::network_policy::proxy_choice(raw), raw) {
+            (crate::network_policy::ProxyChoice::Auto, _) => {
+                options.auto();
+            }
+            (crate::network_policy::ProxyChoice::Url(_), Some(raw)) => {
+                options.url(raw.trim());
+            }
+            _ => {}
+        }
         options
     }
 

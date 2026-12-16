@@ -198,3 +198,33 @@ fn a_relative_remote_path_is_read_from_the_worktree_not_from_the_apps_folder() {
     let remote_main = run(&sandbox.path(&["remote.git"]), &["rev-parse", "main"]);
     assert_eq!(new, remote_main);
 }
+
+#[test]
+fn settings_the_engine_does_not_honour_are_refused_by_name_before_anything_changes() {
+    let sandbox = Sandbox::new("fetch_refused_settings");
+    let work = layout(&sandbox);
+    let git = engine();
+    let location = git.open(&work).unwrap();
+    let before = refs(&work);
+    for (key, value, operation) in [
+        ("protocol.file.allow", "never", "fetch"),
+        ("protocol.allow", "never", "push"),
+        ("fetch.fsckObjects", "true", "fetch"),
+        ("transfer.fsckObjects", "true", "fetch"),
+        ("push.followTags", "true", "push"),
+        ("push.recurseSubmodules", "on-demand", "push"),
+    ] {
+        run(&work, &["config", key, value]);
+        let error = if operation == "fetch" {
+            git.fetch(&location, &Cancel::new(), None).unwrap_err()
+        } else {
+            git.push(&location, "main", None, None).unwrap_err()
+        };
+        let refusal = sgd_core::network_refused(&error).unwrap_or_else(|| panic!("{key}: not refused: {error:#}"));
+        assert!(refusal.setting.eq_ignore_ascii_case(key), "{key}: {}", refusal.setting);
+        run(&work, &["config", "--unset", key]);
+    }
+    assert_eq!(refs(&work), before, "a refused operation changed references");
+    // and with the settings gone both work
+    git.fetch(&location, &Cancel::new(), None).unwrap();
+}

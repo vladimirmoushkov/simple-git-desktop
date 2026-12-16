@@ -336,6 +336,9 @@ impl Git {
 
     /// Where the built-in engine reads configuration (the instance's variables first, then the process's).
     pub(crate) fn config_context(&self) -> &config_context::ConfigContext {
+        // (unit tests: the private test HOME is in place before the first context reads the process environment)
+        #[cfg(test)]
+        index_tests::common::prepare();
         self.inner.config.get_or_init(|| config_context::ConfigContext::from_variables(&|key| self.variable(key)))
     }
 

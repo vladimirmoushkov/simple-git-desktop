@@ -83,6 +83,13 @@ pub fn git_executable() -> PathBuf {
     environment().git.clone()
 }
 
+/// Puts the environment in place (the private HOME and XDG_CONFIG_HOME) without starting anything. The crate's own unit
+/// tests call it where the built-in engine reads the process environment, so a test that runs first does not read the
+/// owner's home and claim libgit2's process-wide search paths for it.
+pub fn prepare() {
+    let _ = environment();
+}
+
 /// A Core instance for the test's Git (C#: `TestEnvironment.CoreAsync`). Each call gives a new instance with its own
 /// caches and helpers, like `new GitRepository(..)`.
 pub fn git() -> Git {

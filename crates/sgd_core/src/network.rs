@@ -96,7 +96,7 @@ impl Git {
 
     /// Fast-forward pull (C#: `PullAsync(repository, authentication)`; it has no token).
     pub fn pull(&self, location: &RepositoryLocation, authentication: Option<&AuthenticationProfiles>) -> Result<()> {
-        self.pull_flavoured(location, Flavour::Plain, &Cancel::new(), authentication)
+        self.pull_flavoured(location, Flavour::Plain, &Cancel::new(), authentication).map(|_| ())
     }
 
     /// Fast-forward pull with progress. Cancellable during the fetch; the working tree update runs to completion.
@@ -107,6 +107,17 @@ impl Git {
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
     ) -> Result<()> {
+        self.pull_flavoured(location, Flavour::Tracked(progress), cancel, authentication).map(|_| ())
+    }
+
+    /// Pull with progress that also says what its fetch left out (see [`Git::fetch_noticing`]).
+    pub fn pull_noticing(
+        &self,
+        location: &RepositoryLocation,
+        progress: Option<&dyn Fn(Progress)>,
+        cancel: &Cancel,
+        authentication: Option<&AuthenticationProfiles>,
+    ) -> Result<Vec<String>> {
         self.pull_flavoured(location, Flavour::Tracked(progress), cancel, authentication)
     }
 
@@ -116,12 +127,15 @@ impl Git {
         flavour: Flavour,
         cancel: &Cancel,
         authentication: Option<&AuthenticationProfiles>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let (progress, lock_cancel) = match flavour {
             Flavour::Tracked(progress) => (progress, Some(cancel)),
             Flavour::Plain => (None, None),
         };
         self.in_write_lock_with_progress(location, lock_cancel.unwrap_or(&Cancel::new()), progress, None, || {
+            if self.is_native() {
+                return self.native_pull(location, cancel, progress, authentication);
+            }
             let directory = require_worktree(location)?;
             let remote = if authentication.is_some_and(|a| !a.is_empty()) {
                 self.fetch_remote(&directory, lock_cancel)?
@@ -138,7 +152,8 @@ impl Git {
                 args.push("--progress");
             }
             args.extend(["--ff-only", "--no-rebase"]);
-            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Pull, cancel, profile)
+            self.run_remote_command(location, &directory, &args, flavour, TrackedOperation::Pull, cancel, profile)?;
+            Ok(Vec::new())
         })
     }
 

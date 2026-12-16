@@ -511,10 +511,11 @@ mod tests {
         };
         assert_eq!(name_of("", "https://example.com/r.git"), None);
         assert_eq!(name_of("", "/srv/repo.git"), None, "file is always allowed by default");
+        assert_eq!(name_of("", "ext::sh -c x"), None, "a remote helper is refused by check_remote, not here");
+        assert_eq!(name_of("", "gopher://example.com/r"), None, "other schemes are 'user' by default");
         assert_eq!(
-            name_of("", "ext::sh -c x").as_deref(),
-            Some("protocol.ext.allow"),
-            "ext is never allowed by default"
+            name_of("[protocol]\n\tallow = never\n", "gopher://example.com/r").as_deref(),
+            Some("protocol.allow")
         );
         assert_eq!(
             name_of("[protocol]\n\tallow = never\n", "https://example.com/r").as_deref(),

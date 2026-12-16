@@ -58,11 +58,11 @@ struct Engine<'a> {
     all_tags: std::cell::Cell<bool>,
 }
 
-/// The remote's HEAD and branches, as the last `fetch` read them; names that are not text are in `left_out`.
+/// The remote's HEAD and branches, as the last `fetch` read them (`total`: how many references it showed).
 struct Seen {
     head: Option<RemoteRef>,
     branches: Vec<(String, Oid)>,
-    left_out: Vec<String>,
+    total: usize,
 }
 
 fn open_repository(git: &Git, location: &RepositoryLocation) -> Result<Repository> {
@@ -283,7 +283,7 @@ impl<'a> Engine<'a> {
     }
 
     /// What `git pull --ff-only --no-rebase` decides after its fetch, with Git's sentences.
-    fn decide_pull(&self) -> Result<()> {
+    fn decide_pull(&self, notes: &[String]) -> Result<()> {
         let branch = current_branch(&self.repo);
         let heads = self.merge_heads();
         if heads.is_empty() {
@@ -336,10 +336,18 @@ impl<'a> Engine<'a> {
             return Ok(()); // Already up to date.
         }
         if descends(target, head) {
-            return Err(unsupported_error(
-                "pull".to_string(),
-                "moving the working folder to the fetched commit is not built into Simple Git Desktop yet".to_string(),
-            ));
+            // The fetch is done and stays done: the refusal says so, keeps what the fetch had to say, and what can be done now.
+            let tracking = branch
+                .as_deref()
+                .and_then(|branch| {
+                    let remote = self.config.get_string(&format!("branch.{branch}.remote")).ok()?;
+                    let merge = merge_values(&self.config, branch).ok()?.into_iter().next()?;
+                    let short = merge.strip_prefix("refs/heads/").unwrap_or(&merge).to_string();
+                    Some(if remote == "." { short } else { format!("{remote}/{short}") })
+                })
+                .unwrap_or_else(|| "the remote-tracking branch".to_string());
+            let said = fast_forward_refusal(notes, &tracking);
+            return Err(unsupported_error("pull".to_string(), said));
         }
         let advice = self.config.get_bool("advice.diverging").unwrap_or(true)
             && self.config.get_bool("advice.default").unwrap_or(true);
@@ -463,7 +471,7 @@ impl<'a> Engine<'a> {
                 .iter()
                 .filter_map(|head| head.name.strip_prefix("refs/heads/").map(|name| (name.to_string(), head.oid)))
                 .collect(),
-            left_out: left_out.clone(),
+            total: heads.len() + left_out.len(),
         });
         if !left_out.is_empty() {
             let text = format!(
@@ -1023,7 +1031,7 @@ impl Git {
         engine.fetch(None, profiles)?;
         let notes = engine.notices.take();
         cancel.check()?;
-        engine.decide_pull()?;
+        engine.decide_pull(&notes)?;
         Ok(notes)
     }
 
@@ -1179,7 +1187,7 @@ impl Git {
             // whatever the server's reference names are (libgit2's clone cannot write a name that is not text, not a file
             // name here, or that differs only in capitals from another, and fetching again after its failure would download
             // the pack twice).
-            clone_notes = self.clone_by_fetch(remote, parent, &stage, progress, cancel, profile)?;
+            clone_notes.extend(self.clone_by_fetch(remote, parent, &stage, progress, cancel, profile)?);
             let report = |progress_value: Progress| {
                 if let Some(report) = progress {
                     report(progress_value);
@@ -1250,6 +1258,44 @@ impl Git {
     }
 }
 
+/// What the refusal of a fast-forward says: the fetch is done and stays done, what it had to say is kept, and what can be
+/// done now. It is the end of "Simple Git Desktop can't pull yet: ...".
+fn fast_forward_refusal(notes: &[String], tracking: &str) -> String {
+    let mut said =
+        "moving the working folder to the fetched commit is not built into Simple Git Desktop yet".to_string();
+    for note in notes {
+        said.push_str(&format!(". {}", note.trim_end_matches('.')));
+    }
+    said.push_str(&format!(
+        ". The fetch did update {tracking}. To bring this branch up to date now, switch to {tracking} or merge it in a \
+         terminal (git merge --ff-only {tracking}), or wait for a build that does this"
+    ));
+    said
+}
+
+#[cfg(test)]
+mod pull_refusal_tests {
+    use super::fast_forward_refusal;
+
+    #[test]
+    fn the_refusal_keeps_the_fetch_notice_and_names_what_was_updated() {
+        let said = fast_forward_refusal(
+            &["1 reference was not fetched, because the name is not valid text: x.".into()],
+            "origin/main",
+        );
+        assert!(
+            said.starts_with(
+                "moving the working folder to the fetched commit is not built into Simple Git Desktop yet. 1 reference"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("not valid text: x. The fetch did update origin/main."), "{said}");
+        assert!(said.contains("merge --ff-only origin/main") && said.contains("wait for a build"), "{said}");
+        let plain = fast_forward_refusal(&[], "origin/main");
+        assert!(plain.contains("yet. The fetch did update origin/main."), "{plain}");
+    }
+}
+
 /// The address a clone remembers: a local path made absolute (relative ones are read from `base`), anything else as typed.
 fn clone_address(remote: &str, base: &Path) -> String {
     match local_path(remote) {
@@ -1288,7 +1334,10 @@ impl Git {
         let mut notes = engine.notices.take();
         let seen = engine.seen.take();
         let repo = &engine.repo;
-        if let Some(seen) = seen
+        // what the reflogs say, as Git's clone writes them: the commit HEAD is at, and the references that log it
+        let mut logged: Option<(Oid, Vec<String>)> = None;
+        let reason = format!("clone: from {}", crate::network_conn::anonymize_url(&address));
+        if let Some(seen) = &seen
             && let Some(head) = &seen.head
         {
             let target = head.symref_target.as_deref().and_then(|target| target.strip_prefix("refs/heads/"));
@@ -1309,7 +1358,6 @@ impl Git {
             match chosen {
                 Some((branch, oid)) => {
                     let name = format!("refs/heads/{branch}");
-                    let reason = format!("clone: from {}", crate::network_conn::anonymize_url(&address));
                     repo.reference(&name, oid, false, &reason)
                         .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
                     let mut config =
@@ -1322,22 +1370,54 @@ impl Git {
                     repo.set_head(&name).map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
                     // `refs/remotes/origin/HEAD` points at the remote's default branch, as `git clone` sets it
                     let tracking = format!("refs/remotes/origin/{branch}");
+                    let mut logs = vec!["HEAD".to_string(), name.clone()];
                     if repo.find_reference(&tracking).is_ok()
                         || crate::network_packed::read_packed(repo.commondir(), &tracking).is_some()
                     {
                         repo.reference_symbolic("refs/remotes/origin/HEAD", &tracking, true, &reason)
                             .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                        logs.push("refs/remotes/origin/HEAD".to_string());
                     }
+                    logged = Some((oid, logs));
                 }
                 None if target.is_some() => notes.push(format!(
                     "The default branch of the server ({}) was one of those left out, so no branch is checked out.",
                     head.symref_target.as_deref().unwrap_or_default().trim_start_matches("refs/heads/")
                 )),
                 // a server whose HEAD is no branch's tip: a clone is detached at that commit
-                None => repo
-                    .set_head_detached(head.oid)
-                    .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?,
+                None => {
+                    repo.set_head_detached(head.oid)
+                        .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    logged = Some((head.oid, vec!["HEAD".to_string()]));
+                }
             }
+        } else if let Some(seen) = &seen {
+            if seen.total == 0 {
+                // An empty repository: Git (protocol 0) keeps its own default branch, unborn, with the branch's settings.
+                // (With protocol 2 it takes the server's unborn branch; libgit2 speaks protocol 0 only.)
+                let branch = repo
+                    .find_reference("HEAD")
+                    .ok()
+                    .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+                    .and_then(|target| target.strip_prefix("refs/heads/").map(str::to_string));
+                if let Some(branch) = branch {
+                    let mut config =
+                        repo.config().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    for (key, value) in [("remote", "origin".to_string()), ("merge", format!("refs/heads/{branch}"))] {
+                        config
+                            .set_str(&format!("branch.{branch}.{key}"), &value)
+                            .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+                    }
+                }
+                notes.push("You appear to have cloned an empty repository.".to_string());
+            } else {
+                // references, but no HEAD among them: nothing to check out
+                notes.push("remote HEAD refers to nonexistent ref, unable to checkout.".to_string());
+            }
+        }
+        if let Some((oid, names)) = logged {
+            crate::network_refs::write_clone_logs(repo, &reason, oid, &names)
+                .map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         }
         // a clone leaves no FETCH_HEAD
         let _ = std::fs::remove_file(repo.path().join("FETCH_HEAD"));

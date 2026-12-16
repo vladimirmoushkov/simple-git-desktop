@@ -399,4 +399,33 @@ mod tests {
         assert!(mine.exists(), "the person's folder is gone");
         fs::remove_dir_all(&parent).unwrap();
     }
+
+    /// The notice of the sweep (a folder that looks like ours and is not certain) reaches the person with the clone: the
+    /// clone's own notes were once set over it.
+    #[test]
+    fn a_clone_keeps_the_notice_of_the_sweep() {
+        let parent = root("notice");
+        let unmarked = leftover(&parent, "abc123", false);
+        let source = parent.join("source");
+        let repo = git2::Repository::init(&source).unwrap();
+        fs::write(source.join("a.txt"), "a\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("Ann", "ann@example.com").unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
+        let git = crate::Git::native(Vec::new());
+        let target = parent.join("clone");
+        let (_, notes) = git
+            .clone_repository_noticing(&source.to_string_lossy(), &target, None, &crate::Cancel::new(), None)
+            .unwrap();
+        assert!(
+            notes.iter().any(|note| note.starts_with(".sgd-abc123 in ") && note.contains("left alone")),
+            "the notice of the sweep is lost: {notes:?}"
+        );
+        assert!(unmarked.exists(), "the folder is left where it is");
+        assert!(target.join("a.txt").exists());
+        fs::remove_dir_all(&parent).unwrap();
+    }
 }

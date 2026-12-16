@@ -11,6 +11,8 @@ use sgd_core::{Cancel, Git};
 use std::path::{Path, PathBuf};
 
 const NO_SYSTEM: [(&str, &str); 1] = [("GIT_CONFIG_NOSYSTEM", "1")];
+const FIXED_DATES: [(&str, &str); 2] =
+    [("GIT_AUTHOR_DATE", "2026-01-02T03:04:05+0000"), ("GIT_COMMITTER_DATE", "2026-01-02T03:04:05+0000")];
 
 fn native() -> Git {
     common::git_executable();
@@ -36,6 +38,7 @@ fn git_pull(clone: &Path) -> (bool, String) {
         .args(["pull", "--ff-only", "--no-rebase"])
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CEILING_DIRECTORIES", temp.parent().unwrap_or(&temp))
         .output()
@@ -115,7 +118,8 @@ fn a_diverged_branch_is_refused_in_git_s_words() {
     let (worked, said, ours, both) = case("pull_diverged", sandbox_files, |clone| {
         std::fs::write(clone.join("l.txt"), "local\n").unwrap();
         run(clone, &["add", "-A"]);
-        run(clone, &["commit", "--quiet", "-m", "local"]);
+        // the same commit in both clones: the dates are fixed, so the ids are the same (and the two states compare equal)
+        run_with(&FIXED_DATES, clone, &["commit", "--quiet", "-m", "local"]);
     });
     assert!(!worked);
     tail_matches("diverged", &said, &ours);
@@ -201,6 +205,9 @@ fn a_fast_forward_is_refused_by_name_and_changes_only_the_fetched_references() {
         said.contains("not built into Simple Git Desktop yet") && sgd_core::unsupported(&error).is_some(),
         "{said}"
     );
+    // the refusal says the fetch happened, which branch it updated and what to do now
+    assert!(said.contains("The fetch did update origin/main."), "{said}");
+    assert!(said.contains("merge --ff-only origin/main"), "{said}");
     assert_eq!(run(&ours, &["rev-parse", "HEAD"]), before, "HEAD moved");
     assert!(!ours.join("b.txt").exists(), "the working folder changed");
     assert_eq!(

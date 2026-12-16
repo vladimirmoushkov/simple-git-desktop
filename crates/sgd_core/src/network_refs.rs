@@ -281,9 +281,107 @@ pub(crate) fn reflog_message(remote: &str, local: &str, change: Change) -> Strin
     format!("fetch {remote}: {what}")
 }
 
+/// Who a reflog entry is written by, as Git chooses it when it writes one (not strictly: no name is not an error):
+/// `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`, then `user.name` and `user.email`, then `EMAIL` for the address, then
+/// the account the program runs as.
+pub(crate) fn committer(repo: &Repository) -> std::result::Result<Signature<'static>, git2::Error> {
+    let config = repo.config().ok();
+    let from_config = |key: &str| config.as_ref().and_then(|config| config.get_string(key).ok());
+    let (name, email) = choose_ident(
+        &|name| std::env::var(name).ok(),
+        from_config("user.name"),
+        from_config("user.email"),
+        account_ident,
+    );
+    Signature::now(&name, &email)
+}
+
+/// The rule of `committer`, with its inputs given: `env` reads a variable, `account` gives the name and address of the
+/// account the program runs as (read only when nothing else says).
+fn choose_ident(
+    env: &dyn Fn(&str) -> Option<String>,
+    config_name: Option<String>,
+    config_email: Option<String>,
+    account: fn() -> (String, String),
+) -> (String, String) {
+    let set = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
+    let name = set(env("GIT_COMMITTER_NAME")).or(set(config_name));
+    let email = set(env("GIT_COMMITTER_EMAIL")).or(set(config_email)).or(set(env("EMAIL")));
+    match (name, email) {
+        (Some(name), Some(email)) => (name, email),
+        (name, email) => {
+            let (account_name, account_email) = account();
+            (name.unwrap_or(account_name), email.unwrap_or(account_email))
+        }
+    }
+}
+
+/// What Git for Windows uses with nothing configured: the display name of the account and its user principal name, and
+/// otherwise the user name and `user@host`. (Elsewhere: the login name, and `user@host`; not compiled or run here.)
+fn account_ident() -> (String, String) {
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "localhost".to_string());
+    let host = if host.contains('.') { host } else { format!("{host}.(none)") };
+    #[cfg(windows)]
+    {
+        let display = windows_account_name(3).unwrap_or_else(|| user.clone());
+        let email = windows_account_name(8).unwrap_or_else(|| format!("{user}@{host}"));
+        (display, email)
+    }
+    #[cfg(not(windows))]
+    {
+        let email = format!("{user}@{host}");
+        (user, email)
+    }
+}
+
+/// `GetUserNameExW`: format 3 is the display name, 8 the user principal name.
+#[cfg(windows)]
+fn windows_account_name(format: i32) -> Option<String> {
+    #[link(name = "secur32")]
+    unsafe extern "system" {
+        fn GetUserNameExW(format: i32, buffer: *mut u16, size: *mut u32) -> u8;
+    }
+    let mut size: u32 = 512;
+    let mut buffer = vec![0u16; size as usize];
+    // SAFETY: `buffer` holds `size` UTF-16 units and the call writes at most that many, setting `size` to the count.
+    let found = unsafe { GetUserNameExW(format, buffer.as_mut_ptr(), &mut size) };
+    (found != 0).then(|| String::from_utf16_lossy(&buffer[..size as usize])).filter(|text| !text.trim().is_empty())
+}
+
+/// The reflogs of a clone, as Git writes them: one entry, `message`, for each of `names` (HEAD, the branch, and
+/// `refs/remotes/origin/HEAD`), and none for the remote branches and the tags the clone's fetch made (its own, written
+/// while it ran, are dropped).
+pub(crate) fn write_clone_logs(
+    repo: &Repository,
+    message: &str,
+    oid: Oid,
+    names: &[String],
+) -> std::result::Result<(), git2::Error> {
+    let logs = repo.path().join("logs");
+    if logs.symlink_metadata().is_ok() {
+        std::fs::remove_dir_all(&logs).map_err(|error| git2::Error::from_str(&error.to_string()))?;
+    }
+    let who = committer(repo)?;
+    for name in names {
+        let mut log = repo.reflog(name)?;
+        log.append(oid, &who, Some(message))?;
+        log.write()?;
+    }
+    Ok(())
+}
+
 /// What `apply` did.
 pub(crate) struct Applied {
-    pub changes: Vec<(String, Change)>,
     /// References that could not be kept on this system: a loose file of the same name in another capitalisation is in
     /// the way (`Main` beside `main`). They are named to the person, never dropped silently.
     pub unkept: Vec<String>,
@@ -351,12 +449,9 @@ pub(crate) fn apply(repo: &Repository, remote: &str, updates: &[Update], deletes
     for update in &by_libgit2 {
         transaction.lock_ref(&update.local).map_err(lock_error)?;
     }
-    let signature = repo
-        .signature()
-        .or_else(|_| Signature::now("Simple Git Desktop", "noreply@localhost"))
-        .map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
+    let signature =
+        committer(repo).map_err(|error| crate::process::git_error(format!("fatal: {}", error.message()), 128))?;
     // Decided under the locks: what each reference is now.
-    let mut changes = Vec::new();
     let mut refused = Vec::new();
     let mut writes = Vec::new();
     for update in updates {
@@ -369,11 +464,8 @@ pub(crate) fn apply(repo: &Repository, remote: &str, updates: &[Update], deletes
             repo.refname_to_id(&update.local).ok()
         };
         match classify(repo, update, old) {
-            Ok(Change::Unchanged) => changes.push((update.local.clone(), Change::Unchanged)),
-            Ok(change) => {
-                writes.push((update, change));
-                changes.push((update.local.clone(), change));
-            }
+            Ok(Change::Unchanged) => {}
+            Ok(change) => writes.push((update, change)),
             Err(reason) => refused.push((update, reason)),
         }
     }
@@ -403,11 +495,32 @@ pub(crate) fn apply(repo: &Repository, remote: &str, updates: &[Update], deletes
     }
     transaction.commit().map_err(lock_error)?;
     let file_removes: Vec<String> = delete_by_file.iter().map(|name| (*name).clone()).collect();
-    packed::update(repo, &file_sets, &file_removes)?;
-    for name in deletes {
-        changes.push((name.clone(), Change::Forced));
+    if let Err(error) = packed::update(repo, &file_sets, &file_removes) {
+        // libgit2's transaction is committed already: say what is done and what is not, so the next fetch is understood
+        let done: Vec<&str> = writes
+            .iter()
+            .filter(|(update, _)| !by_file.contains(update))
+            .map(|(update, _)| update.local.as_str())
+            .chain(delete_by_libgit2.iter().map(|name| name.as_str()))
+            .collect();
+        let left: Vec<&str> =
+            file_sets.iter().map(|(name, _)| name.as_str()).chain(file_removes.iter().map(String::as_str)).collect();
+        let list = |names: &[&str]| match names.len() {
+            0 => "none".to_string(),
+            1..=8 => names.join(", "),
+            count => format!("{}, and {} more", names[..8].join(", "), count - 8),
+        };
+        return Err(crate::process::git_error(
+            format!(
+                "{error:#}\nThe references already written: {}.\nThe references not written (their names cannot be files on this \
+                 system, so they are kept in packed-refs): {}.\nFetch again to finish.",
+                list(&done),
+                list(&left)
+            ),
+            1,
+        ));
     }
-    Ok(Applied { changes, unkept })
+    Ok(Applied { unkept })
 }
 
 fn lock_error(error: git2::Error) -> anyhow::Error {
@@ -531,6 +644,43 @@ mod tests {
         assert_eq!(found, ["refs/remotes/origin/gone"]);
     }
 
+    fn account() -> (String, String) {
+        ("Account Name".to_string(), "account@host.example".to_string())
+    }
+
+    #[test]
+    fn the_reflog_identity_is_chosen_as_git_chooses_it() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+        };
+        let some = |text: &str| Some(text.to_string());
+        // environment, then configuration, then EMAIL, then the account; one half does not drag the other along
+        let both = env(&[("GIT_COMMITTER_NAME", "Env N"), ("GIT_COMMITTER_EMAIL", "env@example.com")]);
+        assert_eq!(
+            choose_ident(&both, some("Cfg"), some("cfg@example.com"), account),
+            ("Env N".into(), "env@example.com".into())
+        );
+        let none = env(&[]);
+        assert_eq!(
+            choose_ident(&none, some("Cfg"), some("cfg@example.com"), account),
+            ("Cfg".into(), "cfg@example.com".into())
+        );
+        let mail = env(&[("EMAIL", "mail@example.com")]);
+        assert_eq!(choose_ident(&mail, some("Cfg"), None, account), ("Cfg".into(), "mail@example.com".into()));
+        assert_eq!(choose_ident(&none, some("Cfg"), None, account), ("Cfg".into(), "account@host.example".into()));
+        assert_eq!(
+            choose_ident(&none, None, some("cfg@example.com"), account),
+            ("Account Name".into(), "cfg@example.com".into())
+        );
+        assert_eq!(choose_ident(&none, None, None, account), ("Account Name".into(), "account@host.example".into()));
+        // an empty value is not a value
+        assert_eq!(
+            choose_ident(&none, some("  "), some(""), account),
+            ("Account Name".into(), "account@host.example".into())
+        );
+        assert!(account_ident().0 != "noreply@localhost" && !account_ident().1.contains("noreply"));
+    }
+
     #[test]
     fn reflog_messages_follow_git() {
         assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::New), "fetch origin: storing head");
@@ -540,5 +690,32 @@ mod tests {
         );
         assert_eq!(reflog_message("origin", "refs/tags/v1", Change::New), "fetch origin: storing tag");
         assert_eq!(reflog_message("origin", "refs/remotes/origin/x", Change::Forced), "fetch origin: forced-update");
+    }
+
+    /// With `packed-refs.lock` held, a name that cannot be a file fails, and the message says which references the
+    /// transaction already wrote (it is committed) and which were not.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_packed_refs_lock_says_which_references_were_written() {
+        let root = std::env::temp_dir().join(format!("simplegit-refs-lock-{}", crate::revisions::unique_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = Repository::init(&root).unwrap();
+        let signature = Signature::now("Ann", "ann@example.com").unwrap();
+        let tree = repo.find_tree(repo.index().unwrap().write_tree().unwrap()).unwrap();
+        let commit = repo.commit(Some("HEAD"), &signature, &signature, "one", &tree, &[]).unwrap();
+        std::fs::write(root.join(".git").join("packed-refs.lock"), "").unwrap();
+        let update = |name: &str| Update {
+            local: format!("refs/remotes/origin/{name}"),
+            oid: commit,
+            force: true,
+            source: format!("refs/heads/{name}"),
+        };
+        let error = apply(&repo, "origin", &[update("main"), update("a<b")], &[]).err().expect("the lock is held");
+        let said = format!("{error:#}");
+        assert!(said.contains("packed-refs.lock"), "{said}");
+        assert!(said.contains("already written: refs/remotes/origin/main"), "{said}");
+        assert!(said.contains("not written") && said.contains("refs/remotes/origin/a<b"), "{said}");
+        assert!(repo.find_reference("refs/remotes/origin/main").is_ok(), "the written reference is there");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

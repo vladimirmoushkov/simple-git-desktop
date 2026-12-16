@@ -148,10 +148,10 @@ REVIEWED = [
     "libgit2 is GPL-2.0 (not 'or later') with a linking exception that allows linking into a program under "
     "other terms; the app (GPL-3.0-or-later) links it, which the exception permits. Changes to libgit2 itself "
     "stay GPL-2.0 with the same exception.",
-    "The app changes libgit2 in five files: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
+    "The app changes libgit2 in six files: third_party/libgit2-sys is the published libgit2-sys 0.18.8+1.9.7 "
     "(checksum of the .crate in its README) with a small patch to libgit2's src/libgit2/sysdir.c, so that "
     "git_win32__find_system_dirs finds no folders instead of looking for git.exe or git.cmd on PATH and in Git for "
-    "Windows' registry key; patches to src/libgit2/transports/winhttp.c and src/util/net.c, so that WinHTTP and "
+    "Windows' registry key; patches to src/libgit2/transports/winhttp.c, src/libgit2/transports/http.c and src/util/net.c, so that WinHTTP and "
     "the redirect rule behave as the app's network policy needs (redirects stay on the server, the Windows account is "
     "never used unasked, one certificate per request, the timeouts libgit2 sets); and patches to src/libgit2/config.c "
     "and config_file.c, so that a setting without a value does not crash. The patched source is in the repository (the GPL-2.0 source obligation is met by it), "
@@ -596,8 +596,9 @@ def bundle_text(entries) -> str:
     out.append("* libgit2, compiled into the app by the git2 crate (feature vendored-libgit2): GPL-2.0 with the")
     out.append("  libgit2 linking exception, plus the licences of the libraries it bundles. Its text is in part 3,")
     out.append("  under libgit2-sys. The app builds libgit2 from third_party/libgit2-sys in the source repository: the")
-    out.append("  published libgit2-sys release with small changes to five files of libgit2 (sysdir.c: no look-up of a")
-    out.append("  Git installation; transports/winhttp.c and util/net.c: redirects, sign-ins, certificates and timeouts;")
+    out.append("  published libgit2-sys release with small changes to six files of libgit2 (sysdir.c: no look-up of a")
+    out.append("  Git installation; transports/winhttp.c, transports/http.c and util/net.c: redirects, sign-ins, certificates and")
+    out.append("  timeouts;")
     out.append("  config.c and config_file.c: no crash on a setting without a value); the changed source is")
     out.append("  that folder, and its README has the diffs.")
     out.append("* Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,")

@@ -329,6 +329,25 @@ impl<'a> Engine<'a> {
             if tags == TagMode::All { AutotagOption::All } else { AutotagOption::Auto },
         )?;
         let heads = remote_heads(&anonymous)?;
+        // A reference whose name is not valid text cannot be written exactly (a Rust string and libgit2's file names are
+        // UTF-8): it is left out, and the person is told which.
+        let left_out: Vec<String> =
+            heads.iter().filter(|head| !head.valid_text).map(|head| head.name.clone()).collect();
+        let heads: Vec<RemoteRef> = heads.into_iter().filter(|head| head.valid_text).collect();
+        if !left_out.is_empty() {
+            self.report(Progress {
+                detail: Some(format!(
+                    "warning: {} not fetched, because the name is not valid text: {}",
+                    if left_out.len() == 1 {
+                        "1 reference was".to_string()
+                    } else {
+                        format!("{} references were", left_out.len())
+                    },
+                    left_out.join(", ")
+                )),
+                ..Progress::phase("Fetching", true)
+            });
+        }
         // A merge reference the remote does not have is skipped as long as another one is there (Git's own rule).
         if anonymous_merges && specs.iter().any(|spec| heads.iter().any(|head| head.name == spec.src)) {
             specs.retain(|spec| heads.iter().any(|head| head.name == spec.src));
@@ -796,9 +815,11 @@ fn remote_heads(remote: &git2::Remote<'_>) -> Result<Vec<RemoteRef>> {
     Ok(list
         .iter()
         .map(|head| RemoteRef {
-            name: head.name().to_string(),
+            // text from a server may not be UTF-8 (R3): shown with replacement characters, never a panic
+            name: String::from_utf8_lossy(head.name_bytes()).into_owned(),
             oid: head.oid(),
-            symref_target: head.symref_target().map(str::to_string),
+            symref_target: head.symref_target_bytes().map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+            valid_text: std::str::from_utf8(head.name_bytes()).is_ok(),
         })
         .collect())
 }
@@ -1065,8 +1086,7 @@ impl Git {
         from_user: Option<bool>,
     ) -> Result<String> {
         let parent = base;
-        let global =
-            Config::open_default().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
+        let global = Config::open_default().map_err(|error| git_error(format!("fatal: {}", error.message()), 128))?;
         let address = match local_path(remote) {
             Some(local) => {
                 let absolute = if local.is_absolute() { local } else { full_path(parent.join(local)) };

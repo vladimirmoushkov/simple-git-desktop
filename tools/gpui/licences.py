@@ -439,7 +439,7 @@ def analyse(entries):
 def source_label(pkg) -> str:
     src = pkg.get("source") or ""
     if is_vendored(pkg):
-        return f"third_party/{pkg['name']} in the repository: the crates.io release with the changes its README lists"
+        return f"third_party/{pkg['name']} in the repository: the crates.io release with the changes its README.md (libgit2-sys) or PATCHED.md (git2) lists"
     if src.startswith("git+"):
         url, _, rev = src[4:].partition("#")
         return f"{url.split('?')[0]} @ {rev[:10]}"
@@ -601,6 +601,10 @@ def bundle_text(entries) -> str:
     out.append("  timeouts;")
     out.append("  config.c and config_file.c: no crash on a setting without a value); the changed source is")
     out.append("  that folder, and its README has the diffs.")
+    out.append("* git2 (MIT OR Apache-2.0), the Rust binding of libgit2: the published 0.21.0 with changes to three source")
+    out.append("  files (remote.rs, remote_callbacks.rs, repo.rs: text from a server that is not UTF-8 no longer ends the")
+    out.append("  program). The changed source is third_party/git2, and its PATCHED.md lists the changes; its licence files")
+    out.append("  are unchanged.")
     out.append("* Other C and assembly code compiled by -sys crates (zlib, FreeType, the tree-sitter runtime,")
     out.append("  BoringSSL code in ring): covered by the licence files of those crates, in part 3.")
     out.append("")

@@ -1,0 +1,24 @@
+# git2, patched
+
+This folder is the published crate **git2 0.21.0** with changes in three source files, so that text from a server that is not
+UTF-8 cannot panic. git2 turns the bytes a server sends (reference names, push refusal reasons, the host name of a
+certificate) into `&str` with `from_utf8(..).unwrap()` inside callbacks that libgit2 calls from its own threads (the
+Windows thread pool for WinHTTP). A panic there aborts the process. The changes:
+
+- `src/remote.rs`: `RemoteHead::name()` and `symref_target()` return `"\u{fffd}"` for a name that is not UTF-8 instead of
+  panicking; `name_bytes()` and `symref_target_bytes()` (new) return the bytes.
+- `src/remote_callbacks.rs`: the update-tips, certificate-check and push-update-reference callbacks read their text with
+  `String::from_utf8_lossy` (replacement characters), so a push refusal reason is always passed on.
+- `src/repo.rs`: the fetch-head iteration reads the reference name the same way.
+
+Everything else, the licences (`LICENSE-MIT`, `LICENSE-APACHE`) included, is as published. `.github`, `ci`, `.gitmodules`,
+`.gitignore`, `FUNDING.json`, `triagebot.toml`, `.cargo_vcs_info.json` and `Cargo.lock` were left out. The workspace
+`Cargo.toml` replaces the crates.io copy through `[patch.crates-io]`; `Cargo.lock` lists git2 without a registry source for
+that reason. `diff -ru` of this folder against the published crate shows exactly the changes above:
+
+```
+diff -ru ~/.cargo/registry/src/<index>/git2-0.21.0 third_party/git2
+```
+
+Not changed: the other `unwrap`s of `from_utf8` in git2 (reference, tag and worktree names, `bytes2path` on Windows) read the
+person's own repository, not a server's text.

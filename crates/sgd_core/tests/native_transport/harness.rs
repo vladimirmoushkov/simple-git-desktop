@@ -143,6 +143,20 @@ pub fn fixture(name: &str, args: &[&str]) -> Server {
     start(&init.python, &script, &root, args)
 }
 
+/// A smart-HTTP server of `http_backend_server.py` with extra arguments (for example `--rewrite-hex`), serving its own
+/// repositories under a folder of this run named `name`.
+pub fn backend(name: &str, extra: &[&str]) -> Server {
+    let init = init();
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("native_transport").join("http_backend_server.py");
+    let root = init.root.join("backends").join(name);
+    remove_all(&root);
+    let git_text = init.git.to_str().unwrap().to_string();
+    let mut args = vec!["--git", git_text.as_str()];
+    args.extend_from_slice(extra);
+    start(&init.python, &script, &root, &args)
+}
+
 /// A new test CA and a server certificate signed by it, in a folder of this run: (certificate, key, the certificate in
 /// DER form).
 pub fn certificate(folder: &str) -> (PathBuf, PathBuf, PathBuf) {

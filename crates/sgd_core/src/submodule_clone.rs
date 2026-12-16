@@ -473,7 +473,7 @@ impl Git {
     }
 
     fn fetch_into_submodule(&self, folder: &Path, progress: Option<&dyn Fn(Progress)>, cancel: &Cancel) -> Result<()> {
-        let location = self.open(folder)?;
+        let location = self.open_submodule(folder)?;
         self.native_fetch(&location, cancel, progress, None)
     }
 }

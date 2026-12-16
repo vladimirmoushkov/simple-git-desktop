@@ -17,7 +17,7 @@ use crate::Git;
 use crate::cancel::{Cancel, invalid_argument};
 use crate::model::RepositoryLocation;
 use crate::native_write::config::{ConfigScope, set_config};
-use crate::process::git_error;
+use crate::process::{full_path, git_error};
 use crate::progress::Progress;
 use crate::submodule_clone::{Created, Place};
 use crate::submodule_config::{Entry, Modules, Strategy, is_relative_url, relative_url, unsupported, up_path};
@@ -52,6 +52,36 @@ impl Git {
             .activate()
             .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
         Repository::open(location.command_directory()).map_err(|error| fatal(&error))
+    }
+
+    /// The location of the repository of a populated submodule. `Git::open` declines a repository with `core.worktree`
+    /// (every submodule Git makes has one), so this reads it with libgit2 and accepts it only when its working folder
+    /// is exactly `folder`: a `core.worktree` that points elsewhere (it is in a stranger's repository) is refused.
+    pub(crate) fn open_submodule(&self, folder: &Path) -> Result<RepositoryLocation> {
+        self.config_context()
+            .activate()
+            .map_err(|reason| crate::process::unsupported_error("update submodules", reason.reason().to_string()))?;
+        let repo = Repository::open(folder).map_err(|error| fatal(&error))?;
+        let workdir = repo.workdir().map(Path::to_path_buf);
+        let same = workdir.as_ref().is_some_and(|workdir| {
+            matches!((std::fs::canonicalize(workdir), std::fs::canonicalize(folder)), (Ok(a), Ok(b)) if a == b)
+        });
+        if !same || repo.is_bare() {
+            return Err(git_error(
+                format!(
+                    "fatal: the repository of the submodule '{}' does not have that folder as its working folder",
+                    folder.display()
+                ),
+                128,
+            ));
+        }
+        let trim = |path: &Path| PathBuf::from(full_path(path).to_string_lossy().trim_end_matches(['\\', '/']));
+        Ok(RepositoryLocation {
+            common_directory: trim(repo.commondir()),
+            git_directory: trim(repo.path()),
+            worktree_path: Some(trim(folder)),
+            is_bare: false,
+        })
     }
 
     /// `update --init --recursive` or `update --recursive` for `paths` (all when empty), in the repository at `location`.
@@ -252,7 +282,7 @@ impl Git {
             if matches!(strategy, Some(Strategy::Rebase | Strategy::Merge)) {
                 // at the recorded commit nothing is done, whatever the strategy
             }
-            let nested = self.open(&folder)?;
+            let nested = self.open_submodule(&folder)?;
             self.refuse_what_needs_files(&nested, &[], call)?;
         }
         Ok(())
@@ -295,7 +325,7 @@ impl Git {
             let folder = worktree.join(&link.path);
             let nested_location = if Self::is_populated(&folder) {
                 // the walk before the first write proved it is at the recorded commit
-                self.open(&folder)?
+                self.open_submodule(&folder)?
             } else {
                 let mut notes = Vec::new();
                 let address = if is_relative_url(&url) {
@@ -306,7 +336,7 @@ impl Git {
                 let place = Place { name: &entry.name, path: &link.path, url: &address, recorded: Some(link.recorded) };
                 let mut created = Created::default();
                 match self.place_submodule(location, &place, call.progress, call.cancel, None, &mut created) {
-                    Ok((folder, _)) => self.open(&folder)?,
+                    Ok((folder, _)) => self.open_submodule(&folder)?,
                     Err(error) => return Err(created.undo_after(error)),
                 }
             };
@@ -385,7 +415,7 @@ impl Git {
             if !Self::is_populated(&folder) {
                 continue;
             }
-            let nested = self.open(&folder)?;
+            let nested = self.open_submodule(&folder)?;
             let nested_repo = self.open_for_submodules(&nested)?;
             let nested_config = nested_repo.config().and_then(|mut c| c.snapshot()).map_err(|error| fatal(&error))?;
             let remote = Self::default_remote_of(&nested_repo, &nested_config);

@@ -7,7 +7,11 @@
 
 mod common;
 
-use common::{Sandbox, run};
+use common::{Sandbox, run, run_with};
+
+/// The engine is started without the system configuration of the installed Git (no Git for Windows folder to read it
+/// from), so the oracle runs without it as well: a system `core.autocrlf` would change its files alone.
+const NO_SYSTEM: [(&str, &str); 1] = [("GIT_CONFIG_NOSYSTEM", "1")];
 use sgd_core::{Cancel, Git, RepositoryLocation};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -71,7 +75,11 @@ impl Fixture {
     fn copy(&self, name: &str) -> PathBuf {
         allow_file(&self.superproject);
         let path = self.sandbox.path(&[name]);
-        run(&self.sandbox.root, &["clone", "--quiet", "--no-hardlinks", &text(&self.superproject), &text(&path)]);
+        run_with(
+            &NO_SYSTEM,
+            &self.sandbox.root,
+            &["clone", "--quiet", "--no-hardlinks", &text(&self.superproject), &text(&path)],
+        );
         path
     }
 }
@@ -81,10 +89,17 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// What Git keeps for one repository folder that two correct runs must share: the configuration and HEAD as bytes, the
-/// references, and the set of objects. Times, pack names and the index's stat data are not compared.
+/// references, and the set of objects. Times, pack names, the index's stat data and the template files (`description`, `info/exclude`, hook samples: Git copies
+/// its own, libgit2 writes its own) are not compared.
 fn dump(git_dir: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for name in ["config", "HEAD", "description", "info/exclude", "packed-refs", "commondir", "gitdir"] {
+    // The submodule's own configuration is compared by what it says (libgit2 writes the [core] keys of a new repository in
+    // another order than Git); the superproject's, which the engine edits, is compared byte for byte in `assert_twins`.
+    let listed = run(git_dir, &["config", "--file", "config", "--list"]);
+    let mut entries: Vec<&str> = listed.lines().collect();
+    entries.sort_unstable();
+    out.insert("config entries".to_string(), entries.join("\n"));
+    for name in ["HEAD", "commondir", "gitdir"] {
         out.insert(
             name.to_string(),
             read(&git_dir.join(name)).map(|b| format!("{:?}", String::from_utf8_lossy(&b))).unwrap_or_default(),
@@ -171,7 +186,8 @@ fn assert_twins(oracle: &Path, ours: &Path) {
 fn initialize_matches_git_for_a_submodule_with_a_submodule_of_its_own() {
     let fixture = fixture("sm_init");
     let (oracle, ours) = (fixture.copy("oracle"), fixture.copy("ours"));
-    run(
+    run_with(
+        &NO_SYSTEM,
         &oracle,
         &[
             "-c",

@@ -1019,14 +1019,15 @@ impl Git {
         cancel.check()?;
         self.config_context().activate().map_err(|reason| unsupported_error("clone", reason.reason().to_string()))?;
         let existed = path.try_exists()?;
+        let root = if existed { path } else { parent };
+        // what a killed clone left in the folder the staging folder goes in (see `network_stage`)
+        let mut clone_notes: Vec<String> = crate::network_stage::sweep(root);
         if existed {
             crate::network::check_empty_destination(path, None)?;
         }
-        let root = if existed { path } else { parent };
-        let stage = root.join(format!(".sgd-{}", crate::revisions::unique_name()));
-        std::fs::create_dir(&stage)
+        let guard = crate::network_stage::Stage::create(root)
             .map_err(|error| git_error(format!("Could not prepare a clone in {}. {error}", root.display()), -1))?;
-        let mut clone_notes: Vec<String> = Vec::new();
+        let stage = guard.folder().to_path_buf();
         let outcome = (|| -> Result<()> {
             match self.clone_to_stage(remote, parent, &stage, progress, cancel, profile, None) {
                 Ok(_) => {}
@@ -1069,6 +1070,7 @@ impl Git {
             );
             return Err(git_error(format!("{reason} Could not remove {}. {error}", stage.display()), -1));
         }
+        drop(guard);
         outcome?;
 
         let checkout = (|| -> Result<(RepositoryLocation, Vec<String>)> {

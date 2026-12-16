@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- A clone that was killed or lost to a crash left a hidden `.sgd-…` folder beside its destination. The next clone into the same folder removes it, but only when the app can be certain the folder is its own: the name and a marker file beside it match, and no running clone holds the marker. Folders from earlier versions have no marker; they are left, and the clone's notice names them.
 - Cloning a repository whose server has a branch or tag with a name that is not valid text no longer fails: those references are left out, the clone is made, and the notice after "Repository cloned" names them. A fetch says the same after "Fetch completed" (it only showed in the progress before). If the default branch is one of them, no branch is checked out, and the notice says so.
 - A sign-in you ticked "Save" for is saved only after the server answered a request that carried it with a success, as Git does. After a 500, a 403 or a lost connection nothing is saved, and the notice says so.
 - A server that answers with a redirect to an address ending in `/info/refs` no longer ends the app (clone, fetch, push and Test connection); the operation fails with an error.

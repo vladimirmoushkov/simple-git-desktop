@@ -585,8 +585,10 @@ fn is_host_name(name: &str) -> bool {
 }
 
 pub(crate) fn check_empty_destination(path: &Path, stage: Option<&Path>) -> Result<()> {
+    let marker = stage.map(crate::network_stage::marker_of);
     for entry in fs::read_dir(path)? {
-        if Some(entry?.path().as_path()) != stage {
+        let entry = entry?.path();
+        if Some(entry.as_path()) != stage && Some(&entry) != marker.as_ref() {
             return Err(git_error("The destination is no longer empty. Choose an empty folder.", -1));
         }
     }

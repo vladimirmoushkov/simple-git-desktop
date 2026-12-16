@@ -687,3 +687,47 @@ fn f8_the_worktree_is_marked_as_initializing_while_it_is_made() {
     assert_eq!(*seen.borrow(), vec!["initializing\n".to_string(), "initializing\n".to_string()]);
     assert!(admin_folders(&s.native).iter().all(|admin| !admin.join("locked").exists()));
 }
+
+/// The files of a new worktree are converted by the attribute files of their own folders, as Git converts them: this
+/// is the lookup (libgit2's `collect_attr_files`, which the app's libgit2 patch speeds up) of a checkout, compared
+/// byte for byte (a nested `.gitattributes` with `eol=crlf`, one that turns the conversion off again below it, a
+/// root rule, and `info/attributes`).
+#[test]
+fn the_attribute_files_of_every_folder_convert_the_files_of_a_new_worktree_as_git_converts_them() {
+    let s = sides("wt_attributes");
+    for repo in [&s.git, &s.native] {
+        write(repo, ".gitattributes", "*.cfg text eol=lf\n");
+        write(repo, "sub/.gitattributes", "*.txt text eol=crlf\n");
+        write(repo, "sub/deep/.gitattributes", "b.txt -text\n");
+        write(repo, "sub/deep/c.txt", "c\nc\n");
+        write(repo, "sub/deep/x.cfg", "x\nx\n");
+        write(repo, "sub/d.txt", "d\nd\n");
+        write(repo, "other/e.txt", "e\ne\n");
+        git_ok(repo, &["add", "."]);
+        git_dated_ok(repo, T0, &["commit", "-q", "-m", "attributes"]);
+        write(repo, ".git/info/attributes", "other/*.txt text eol=crlf\n");
+    }
+    run(&s, &[new("wts/attrs", "attrs", "main"), new("deep/er/still/attrs2", "attrs2", "main")], "attributes", false);
+    // the conversion happened (a worktree of the oracle has CRLF where the rules say so)
+    let converted = std::fs::read(s.native_root.join("wts/attrs/sub/d.txt")).unwrap();
+    assert_eq!(converted, b"d\r\nd\r\n");
+    let kept = std::fs::read(s.native_root.join("deep/er/still/attrs2/sub/deep/b.txt")).unwrap();
+    assert_eq!(kept, b"b\n");
+}
+
+/// L2 of the review of the guards: a panic inside the build (an injected "death" at a named step, which the app's guard
+/// catches further up) leaves nothing half made: no admin folder with its "initializing" mark, no branch, no files.
+#[test]
+fn l2_a_panic_in_the_build_undoes_what_was_made_before_it_goes_on() {
+    let s = sides("wt_l2");
+    let before = dump(&s.native, &s.native_root);
+    sgd_core::native_write::set_failpoint(Some(Box::new(|name| (name == "add:index").then_some(true))));
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| native_side(&s, &new("fresh/wt", "l2", "main"))));
+    sgd_core::native_write::set_failpoint(None);
+    assert!(panicked.is_err(), "the panic is not swallowed");
+    assert!(admin_folders(&s.native).is_empty(), "the admin folder of the half-made worktree is still there");
+    assert!(!branches(&s.native).contains(&"l2".to_string()));
+    assert!(!s.native_root.join("fresh").exists(), "the files and their parent folder are still there");
+    assert_eq!(before, dump(&s.native, &s.native_root));
+}

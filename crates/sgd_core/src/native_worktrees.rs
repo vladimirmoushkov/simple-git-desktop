@@ -387,6 +387,9 @@ struct Journal {
     config_section_of: Option<String>,
     /// The config file as it was before the branch's settings were set.
     config_before: Option<String>,
+    /// The settings this call wrote (`remote`, `merge`, and their values): all that an undo may take out of a file
+    /// somebody else has changed since.
+    config_set: Vec<(String, String)>,
 }
 
 impl Journal {
@@ -419,7 +422,11 @@ impl Journal {
             let _ = crate::native_write::config_text::edit_config(
                 common_config.parent().unwrap_or(common_config),
                 ADD,
-                |text| crate::native_write::config_text::restore_branch_sections(text, &before, &name),
+                |text| {
+                    let ours: Vec<(&str, &str)> =
+                        self.config_set.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+                    crate::native_write::config_text::restore_branch_sections(text, &before, &name, &ours)
+                },
             );
         }
         if let Some((full, id)) = self.branch.take() {
@@ -670,23 +677,34 @@ pub(crate) fn add(
     // nothing has been touched so far
     let common_config = ctx.common.join("config");
     let mut journal = Journal::default();
-    let outcome = build(
-        git,
-        &ctx,
-        &mut journal,
-        &BuildRequest {
-            path,
-            path_text: &path_text,
-            existing,
-            branch,
-            full_branch: &full_branch,
-            target,
-            new_start: new_start.as_ref(),
-            tracking: tracking.as_ref(),
-            who: &who,
-            cancel,
-        },
-    );
+    // A panic in the build (a bug, or a library that fails) undoes what was made too, then goes on unwinding to
+    // whoever reports it: a half-made worktree is not left behind with its "initializing" mark.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        build(
+            git,
+            &ctx,
+            &mut journal,
+            &BuildRequest {
+                path,
+                path_text: &path_text,
+                existing,
+                branch,
+                full_branch: &full_branch,
+                target,
+                new_start: new_start.as_ref(),
+                tracking: tracking.as_ref(),
+                who: &who,
+                cancel,
+            },
+        )
+    }));
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(panic) => {
+            journal.undo(&ctx, &common_config);
+            std::panic::resume_unwind(panic);
+        }
+    };
     let (admin, work) = match outcome {
         Ok(done) => done,
         Err(error) => {
@@ -905,6 +923,7 @@ fn build(git: &Git, ctx: &Context, journal: &mut Journal, request: &BuildRequest
                 git2::Config::open(&ctx.common.join("config")).map_err(|e| crate::native_write::fatal(&e))?;
             journal.config_before = std::fs::read_to_string(ctx.common.join("config")).ok();
             journal.config_section_of = Some(branch.to_string());
+            journal.config_set = vec![("remote".into(), remote.to_string()), ("merge".into(), merge.to_string())];
             config.set_str(&format!("branch.{branch}.remote"), remote).map_err(|e| crate::native_write::fatal(&e))?;
             config.set_str(&format!("branch.{branch}.merge"), merge).map_err(|e| crate::native_write::fatal(&e))?;
         }

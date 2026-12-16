@@ -30,6 +30,7 @@ pub mod samples;
 pub mod settings_view;
 #[cfg(any(test, feature = "selfcheck"))]
 mod settings_views_tests;
+pub mod signin_views;
 pub mod squash_view;
 pub mod standard_views;
 

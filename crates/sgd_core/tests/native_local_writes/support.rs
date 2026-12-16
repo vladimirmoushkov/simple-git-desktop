@@ -249,15 +249,22 @@ impl Pair {
     }
 }
 
-/// Everything a write can change, in a form that can be compared between the oracle's repository and ours.
+/// Everything a write can change, in a form that can be compared between the oracle's repository and ours: HEAD, the
+/// refs, the index (with Git's flag letters: assume-unchanged, skip-worktree), the status (which shows intent-to-add),
+/// the repository's configuration file, every file of the working tree (name, size and a hash of the bytes) and the
+/// reflogs.
 pub fn snapshot(dir: &Path) -> String {
     let mut out = String::new();
     out.push_str(&format!("HEAD: {}\n", read(&git_dir(dir), "HEAD").trim()));
     out.push_str(&git_ok(dir, &["for-each-ref", "--format=%(refname) %(objectname)"]));
     out.push_str("-- index\n");
-    out.push_str(&git_ok(dir, &["ls-files", "-s"]));
+    out.push_str(&git_ok(dir, &["ls-files", "-s", "-v"]));
     out.push_str("-- status\n");
     out.push_str(&git_ok(dir, &["status", "--porcelain=v1", "--untracked-files=all"]));
+    out.push_str("-- config\n");
+    out.push_str(&read(&git_dir(dir), "config").replace("\r\n", "\n"));
+    out.push_str("-- files\n");
+    out.push_str(&worktree_files(dir));
     out.push_str("-- reflogs\n");
     for (name, lines) in reflogs(dir) {
         for line in lines {
@@ -265,6 +272,32 @@ pub fn snapshot(dir: &Path) -> String {
         }
     }
     out
+}
+
+/// The working tree's files outside `.git` (and outside the submodules' own `.git` folders): `path size hash`.
+pub fn worktree_files(dir: &Path) -> String {
+    fn walk(base: &Path, at: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(at) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let hash = bytes
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+                let name = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                out.push(format!("{name} {} {hash:016x}", bytes.len()));
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    walk(dir, dir, &mut lines);
+    lines.sort();
+    lines.iter().map(|l| format!("{l}\n")).collect()
 }
 
 /// Every reflog under `.git/logs` (and under `worktrees/*/logs`), lines without timestamp and zone.

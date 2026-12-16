@@ -21,10 +21,21 @@ pub(crate) struct Spec {
     pub force: bool,
     pub src: String,
     pub dst: Option<String>,
+    /// `^src`: references that match are left out of the fetch (and of what prune removes).
+    pub negative: bool,
 }
 
 impl Spec {
     pub fn parse(text: &str) -> Option<Spec> {
+        if let Some(rest) = text.strip_prefix('^') {
+            // a negative refspec has a source only, which may contain one `*`
+            return (!rest.is_empty() && !rest.contains(':') && rest.matches('*').count() <= 1).then(|| Spec {
+                force: false,
+                src: rest.to_string(),
+                dst: None,
+                negative: true,
+            });
+        }
         let (force, rest) = match text.strip_prefix('+') {
             Some(rest) => (true, rest),
             None => (false, text),
@@ -36,7 +47,7 @@ impl Spec {
         if src.is_empty() {
             return None;
         }
-        let spec = Spec { force, src: src.to_string(), dst };
+        let spec = Spec { force, src: src.to_string(), dst, negative: false };
         if spec.src.matches('*').count() > 1
             || spec.dst.as_ref().is_some_and(|dst| dst.matches('*').count() != spec.src.matches('*').count())
         {
@@ -47,6 +58,11 @@ impl Spec {
 
     pub fn is_glob(&self) -> bool {
         self.src.contains('*')
+    }
+
+    /// Whether this is a negative refspec that leaves `name` out.
+    pub fn excludes(&self, name: &str) -> bool {
+        self.negative && self.capture(name).is_some()
     }
 
     /// The part of `name` the `*` of the source stands for; `Some("")` for an exact match.
@@ -131,6 +147,8 @@ pub(crate) fn peeled_oid(heads: &[RemoteRef], name: &str) -> Option<Oid> {
 /// find remote ref").
 pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::result::Result<Plan, String> {
     let visible = without_peeled(heads);
+    let negatives: Vec<&Spec> = specs.iter().filter(|spec| spec.negative).collect();
+    let left_out = |name: &str| negatives.iter().any(|spec| spec.excludes(name));
     let mut plan = Plan::default();
     let mut seen_local = HashSet::new();
     let mut seen_source = HashSet::new();
@@ -139,10 +157,10 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
             plan.fetched.push(Fetched { source: head.name.clone(), oid: head.oid });
         }
     };
-    for spec in specs {
+    for spec in specs.iter().filter(|spec| !spec.negative) {
         let mut matched = false;
         for head in &visible {
-            if spec.capture(&head.name).is_none() {
+            if spec.capture(&head.name).is_none() || left_out(&head.name) {
                 continue;
             }
             matched = true;
@@ -159,7 +177,7 @@ pub(crate) fn plan(specs: &[Spec], heads: &[RemoteRef], tags: TagMode) -> std::r
     }
     if tags == TagMode::All {
         for head in &visible {
-            if head.name.starts_with("refs/tags/") {
+            if head.name.starts_with("refs/tags/") && !left_out(&head.name) {
                 add_fetched(&mut plan, head);
                 if seen_local.insert(head.name.clone()) {
                     plan.updates.push(Update {
@@ -198,10 +216,12 @@ pub(crate) fn followed_tags(
 pub(crate) fn stale(specs: &[Spec], heads: &[RemoteRef], locals: &[String]) -> Vec<String> {
     let advertised: HashSet<&str> = without_peeled(heads).into_iter().map(|head| head.name.as_str()).collect();
     let mut stale = Vec::new();
+    let negatives: Vec<&Spec> = specs.iter().filter(|spec| spec.negative).collect();
     for spec in specs.iter().filter(|spec| spec.dst.is_some()) {
         for local in locals {
             if let Some(source) = spec.remote_name(local)
                 && !advertised.contains(source.as_str())
+                && !negatives.iter().any(|negative| negative.excludes(&source))
                 && !stale.contains(local)
             {
                 stale.push(local.clone());
@@ -380,6 +400,23 @@ mod tests {
         let head_only = plan(&specs(&["HEAD"]), &heads, TagMode::No).unwrap();
         assert!(head_only.updates.is_empty());
         assert_eq!(head_only.fetched, vec![Fetched { source: "HEAD".into(), oid: oid(1) }]);
+    }
+
+    #[test]
+    fn a_negative_refspec_leaves_matching_references_out_of_the_plan_and_of_prune() {
+        let heads = vec![head("refs/heads/main", 1), head("refs/heads/secret/x", 2), head("refs/tags/hidden", 3)];
+        let list = specs(&["+refs/heads/*:refs/remotes/origin/*", "^refs/heads/secret/*", "^refs/tags/hidden"]);
+        assert!(
+            list[1].negative && list[1].dst.is_none() && Spec::parse("^a:b").is_none() && Spec::parse("^").is_none()
+        );
+        let found = plan(&list, &heads, TagMode::All).unwrap();
+        let names: Vec<&str> = found.updates.iter().map(|update| update.local.as_str()).collect();
+        assert_eq!(names, ["refs/remotes/origin/main"]);
+        assert_eq!(found.fetched.len(), 1);
+        // a copy of an excluded reference that the remote no longer shows is not pruned (nor is any reference that matches)
+        let locals: Vec<String> =
+            ["refs/remotes/origin/secret/gone", "refs/remotes/origin/gone"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(stale(&list, &[head("refs/heads/main", 1)], &locals), ["refs/remotes/origin/gone"]);
     }
 
     #[test]

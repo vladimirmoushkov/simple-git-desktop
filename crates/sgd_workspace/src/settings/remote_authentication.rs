@@ -1,22 +1,25 @@
-//! Port of `Settings/RemoteAuthentication.cs`: remote URL shapes, the five authentication modes, the rules that fit a
-//! mode to a URL and give the Git arguments of each mode, the route a remote command takes, the saved mode per
-//! (repository, remote) and the per-repository data kept in settings.
+//! Remote URL shapes, the authentication modes, the rules that fit a mode to a URL, the saved mode per (repository,
+//! remote) and the per-repository data kept in settings.
 //!
-//! The mode applies only to the Git process for that remote (passed per command, never written to Git configuration).
-//! Host-key verification stays on: nothing here disables `StrictHostKeyChecking` or replaces known_hosts, and Plink
-//! runs with `-batch` so an unknown host key fails instead of being accepted. No secret is involved: only the mode,
-//! the client path and the key file path are known to the app; passphrases, PINs and tokens stay with OpenSSH,
-//! Pageant or Git Credential Manager.
+//! The built-in network engine signs in itself, so a mode says only which credentials it tries first:
 //!
-//! Deviations: C# has one `GitAuthentication` class; Rust has the stored one (`settings::GitAuthentication`, which
-//! also keeps a kind this version does not know) and Core's. This layer works with the stored one and converts
-//! (`to_core`) where it calls Core. `TransportRoute::for_session` returns `anyhow::Result` where C# throws
-//! `InvalidOperationException`.
+//! | Mode | What the engine does |
+//! | --- | --- |
+//! | Automatic | The SSH configuration, the agent and the default keys for SSH; a saved or asked-for sign-in for HTTPS. |
+//! | HTTPS · account name | The same, as this account (the user name goes into the sign-in question and the saved-sign-in lookup). |
+//! | SSH · private key file | That key only; its passphrase is asked for when it has one. |
+//! | SSH · agent (OpenSSH or Pageant) | The keys of the running agent: the OpenSSH agent, Pageant on Windows, `SSH_AUTH_SOCK`. |
+//!
+//! No SSH client program, no Plink and no Git Credential Manager is involved. A choice saved by an older version still
+//! loads: "Pageant" reads as the agent mode, a saved client path is ignored, and "HTTPS · Git Credential Manager" is the
+//! account-name mode. The mode applies only to the remote it was saved for. No secret is involved: only the mode and
+//! the key file path are known to the app; passphrases and tokens are asked for in the sign-in dialogs and kept in the
+//! engine's session or the system's credential store.
 
 use std::collections::BTreeMap;
 
 use gpui::{App, Entity};
-use sgd_core::{Git, InvalidArgument, url_scheme_and_host};
+use sgd_core::url_scheme_and_host;
 
 use super::{
     AppSettings, CommitIdentities, GitAuthentication, GitAuthenticationKind, PathKeys, SavedRemoteAuthentication,
@@ -65,7 +68,7 @@ impl RemoteUrls {
     }
 }
 
-/// One of the modes, with its label (R32's wording) and a sentence about it. C#: `AuthenticationMode`.
+/// One of the modes, with its label and a sentence about it. C#: `AuthenticationMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthenticationMode {
     pub kind: GitAuthenticationKind,
@@ -76,46 +79,37 @@ pub struct AuthenticationMode {
 impl AuthenticationMode {
     pub const GIT_DEFAULTS: AuthenticationMode = AuthenticationMode {
         kind: GitAuthenticationKind::GitDefaults,
-        name: "Git defaults",
-        description: "Uses your Git configuration and its credential and SSH helpers.",
+        name: "Automatic",
+        description: "Uses your SSH configuration, your SSH agent and default keys, and the sign-in saved for the server. Asks when it needs something.",
     };
     pub const HTTPS_GCM: AuthenticationMode = AuthenticationMode {
         kind: GitAuthenticationKind::HttpsGcm,
-        name: "HTTPS · Git Credential Manager",
-        description: "Git Credential Manager signs in through the browser and keeps the credential in the system store.",
+        name: "HTTPS · account name",
+        description: "Signs in to this HTTPS remote as the account you name. The password or token is asked for once and can be saved in the system's credential store.",
     };
     pub const OPEN_SSH_KEY: AuthenticationMode = AuthenticationMode {
         kind: GitAuthenticationKind::OpenSshKey,
-        name: "OpenSSH · private key file",
-        description: "Uses this key only. A running agent can supply its passphrase.",
+        name: "SSH · private key file",
+        description: "Uses this key only. You are asked for its passphrase if it has one.",
     };
     pub const OPEN_SSH_AGENT: AuthenticationMode = AuthenticationMode {
         kind: GitAuthenticationKind::OpenSshAgent,
-        name: "OpenSSH · agent or security key",
-        description: "Uses the SSH agent, your SSH configuration and security-key identities.",
-    };
-    pub const PAGEANT: AuthenticationMode = AuthenticationMode {
-        kind: GitAuthenticationKind::Pageant,
-        name: "Plink · Pageant or YubiKey",
-        description: "Uses PuTTY's Plink with the keys loaded in Pageant, including a PIV-backed YubiKey.",
+        name: "SSH · agent (OpenSSH or Pageant)",
+        description: "Uses the keys of the running agent: the OpenSSH agent, Pageant on Windows, or the agent SSH_AUTH_SOCK names.",
     };
 
-    /// The modes offered on an OS: PuTTY Pageant/Plink is Windows-only. C#: `For`.
-    pub fn for_os(os: OsFamily) -> Vec<AuthenticationMode> {
-        let mut modes = vec![Self::GIT_DEFAULTS, Self::HTTPS_GCM, Self::OPEN_SSH_KEY, Self::OPEN_SSH_AGENT];
-        if os == OsFamily::Windows {
-            modes.push(Self::PAGEANT);
-        }
-        modes
+    /// The modes offered on an OS (the same four everywhere: the engine needs no SSH client program).
+    pub fn for_os(_os: OsFamily) -> Vec<AuthenticationMode> {
+        vec![Self::GIT_DEFAULTS, Self::HTTPS_GCM, Self::OPEN_SSH_KEY, Self::OPEN_SSH_AGENT]
     }
 
-    /// C#: `Of`; a kind this version does not know reads as Git defaults.
+    /// The mode a saved kind shows as: Pageant is the agent mode; a kind this version does not know reads as
+    /// Automatic.
     pub fn of(kind: GitAuthenticationKind) -> AuthenticationMode {
         match kind {
             GitAuthenticationKind::HttpsGcm => Self::HTTPS_GCM,
             GitAuthenticationKind::OpenSshKey => Self::OPEN_SSH_KEY,
-            GitAuthenticationKind::OpenSshAgent => Self::OPEN_SSH_AGENT,
-            GitAuthenticationKind::Pageant => Self::PAGEANT,
+            GitAuthenticationKind::OpenSshAgent | GitAuthenticationKind::Pageant => Self::OPEN_SSH_AGENT,
             _ => Self::GIT_DEFAULTS,
         }
     }
@@ -127,121 +121,31 @@ impl std::fmt::Display for AuthenticationMode {
     }
 }
 
-/// What Git needs to use a mode: `-c` arguments before the command and environment variables. C#: `TransportSetup`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TransportSetup {
-    pub config_arguments: Vec<String>,
-    pub environment: BTreeMap<String, String>,
-}
-
-impl TransportSetup {
-    /// C#: `TransportSetup.None`.
-    pub fn none() -> Self {
-        Self::default()
-    }
-}
-
-/// Authentication rules for every OS: validation against the URL, and the Git arguments and environment of each
-/// mode. C#: `AuthenticationRules`.
+/// Authentication rules for every OS: how a mode fits a URL. C#: `AuthenticationRules`.
 pub struct AuthenticationRules;
 
 impl AuthenticationRules {
-    /// The first problem with this mode for this URL, or `None`. File checks use `probe` (call off the UI thread
-    /// with the real probe). Messages match Core's.
+    /// The first problem with this mode for this URL, or `None`. The key file is checked with `probe` (call off the UI
+    /// thread with the real probe).
     pub fn problem(authentication: Option<&GitAuthentication>, url: &str, probe: &dyn SystemProbe) -> Option<String> {
         let authentication = authentication.filter(|a| a.kind != GitAuthenticationKind::GitDefaults)?;
         if authentication.kind == GitAuthenticationKind::HttpsGcm {
             return if RemoteUrls::is_https(url) {
                 None
             } else {
-                Some("Choose an HTTPS URL for Git Credential Manager.".into())
+                Some("Choose an HTTPS URL to sign in with an account name.".into())
             };
-        }
-        if authentication.kind == GitAuthenticationKind::Pageant && probe.os() != OsFamily::Windows {
-            return Some("PuTTY Pageant is available on Windows only.".into());
         }
         if !RemoteUrls::is_ssh(url) {
             return Some("Choose an SSH URL for this authentication method.".into());
         }
-        if !Self::is_client(authentication.client_path.as_deref(), probe) {
-            return Some("Choose an installed SSH client executable.".into());
-        }
-        if authentication.kind == GitAuthenticationKind::OpenSshKey {
+        if matches!(authentication.kind, GitAuthenticationKind::OpenSshKey) {
             let key = authentication.key_path.as_deref();
             if !(OsPaths::is_absolute(probe.os(), key) && key.is_some_and(|key| probe.file_exists(key))) {
                 return Some("Choose an existing private key file.".into());
             }
         }
         None
-    }
-
-    /// An existing, fully qualified program (an `.exe` on Windows).
-    pub fn is_client(path: Option<&str>, probe: &dyn SystemProbe) -> bool {
-        let Some(path) = path else { return false };
-        OsPaths::is_absolute(probe.os(), Some(path))
-            && probe.file_exists(path)
-            && (probe.os() != OsFamily::Windows || extension(path).eq_ignore_ascii_case(".exe"))
-    }
-
-    /// Git arguments and environment for a mode on an OS (the same values Core passes on Windows):
-    ///
-    /// - Git defaults: nothing.
-    /// - HTTPS · GCM: `-c credential.helper= -c credential.helper=manager` (the account hint is the user name in
-    ///   the remote URL).
-    /// - OpenSSH key: `GIT_SSH_COMMAND='client' -o IdentitiesOnly=yes -i 'key'`, `GIT_SSH_VARIANT=ssh`.
-    /// - OpenSSH agent: `GIT_SSH_COMMAND='client'`, `GIT_SSH_VARIANT=ssh` (the agent comes from the Windows service
-    ///   or the inherited `SSH_AUTH_SOCK`).
-    /// - Pageant (Windows): `GIT_SSH_COMMAND='plink' -agent -batch`, `GIT_SSH_VARIANT=plink`.
-    pub fn setup(authentication: Option<&GitAuthentication>, os: OsFamily) -> Result<TransportSetup, InvalidArgument> {
-        let refused = |text: &str| InvalidArgument(text.to_string());
-        let Some(authentication) = authentication.filter(|a| a.kind != GitAuthenticationKind::GitDefaults) else {
-            return Ok(TransportSetup::none());
-        };
-        if authentication.kind == GitAuthenticationKind::HttpsGcm {
-            return Ok(TransportSetup {
-                config_arguments: ["-c", "credential.helper=", "-c", "credential.helper=manager"]
-                    .map(String::from)
-                    .into(),
-                environment: BTreeMap::new(),
-            });
-        }
-        let client_path = authentication.client_path.as_deref().filter(|path| !path.trim().is_empty());
-        let Some(client_path) = client_path else { return Err(refused("Choose an installed SSH client executable.")) };
-        let client = Self::quote(client_path, os);
-        let key_path = authentication.key_path.as_deref().filter(|path| !path.trim().is_empty());
-        let command = match authentication.kind {
-            GitAuthenticationKind::OpenSshKey => match key_path {
-                Some(key) => format!("{client} -o IdentitiesOnly=yes -i {}", Self::quote(key, os)),
-                None => return Err(refused("Choose an existing private key file.")),
-            },
-            GitAuthenticationKind::OpenSshAgent => client,
-            GitAuthenticationKind::Pageant if os == OsFamily::Windows => format!("{client} -agent -batch"),
-            GitAuthenticationKind::Pageant => return Err(refused("PuTTY Pageant is available on Windows only.")),
-            _ => return Err(refused("Choose a supported authentication method.")),
-        };
-        let variant = if authentication.kind == GitAuthenticationKind::Pageant { "plink" } else { "ssh" };
-        Ok(TransportSetup {
-            config_arguments: Vec::new(),
-            environment: BTreeMap::from([
-                ("GIT_SSH_COMMAND".to_string(), command),
-                ("GIT_SSH_VARIANT".to_string(), variant.to_string()),
-            ]),
-        })
-    }
-
-    /// A path for `GIT_SSH_COMMAND`, which Git runs through a POSIX shell: single-quoted, with forward slashes on
-    /// Windows (Git for Windows' shell reads backslashes as escapes).
-    pub fn quote(path: &str, os: OsFamily) -> String {
-        let path = if os == OsFamily::Windows { path.replace('\\', "/") } else { path.to_string() };
-        format!("'{}'", path.replace('\'', "'\"'\"'"))
-    }
-
-    /// Whether Core can run this mode itself. Core accepts an executable SSH client on every OS (`.exe` on Windows,
-    /// an execute permission elsewhere), so every mode goes straight to Core except Pageant outside Windows, which
-    /// Core refuses (only that case still uses `TransportRoute`'s own environment).
-    pub fn core_supports(authentication: Option<&GitAuthentication>, os: OsFamily) -> bool {
-        !matches!(authentication, Some(GitAuthentication { kind: GitAuthenticationKind::Pageant, .. }))
-            || os == OsFamily::Windows
     }
 
     /// A transport that can open a sign-in prompt or wait for a security-key touch.
@@ -255,46 +159,6 @@ impl AuthenticationRules {
             ) => true,
             _ => url.is_none_or(|url| RemoteUrls::is_https(url) || RemoteUrls::is_ssh(url)),
         }
-    }
-}
-
-/// `Path.GetExtension` of a path as text: the last `.` of the file name and what follows it ("" when none).
-fn extension(path: &str) -> &str {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    match name.rfind('.') {
-        Some(index) if index + 1 < name.len() => &name[index..],
-        _ => "",
-    }
-}
-
-/// The Git instance and the Core authentication to use for one remote command. Where Core handles the mode (always
-/// on Windows; Git defaults and GCM everywhere) it is the session's Git with the saved mode. Otherwise (Pageant
-/// outside Windows) it is a Git instance whose environment carries `AuthenticationRules::setup`, used only for that
-/// command. C#: `TransportRoute`.
-pub struct TransportRoute {
-    pub git: Git,
-    pub authentication: Option<sgd_core::GitAuthentication>,
-    pub uses_own_environment: bool,
-}
-
-impl TransportRoute {
-    /// C#: `For`. Blocking only in `GitAuthentication::to_core`'s checks (none): cheap.
-    pub fn for_session(
-        session: &Git,
-        authentication: Option<&GitAuthentication>,
-        os: OsFamily,
-    ) -> anyhow::Result<TransportRoute> {
-        let authentication = authentication.filter(|a| a.kind != GitAuthenticationKind::GitDefaults);
-        if AuthenticationRules::core_supports(authentication, os) {
-            let core = authentication.map(GitAuthentication::to_core).transpose()?;
-            return Ok(TransportRoute { git: session.clone(), authentication: core, uses_own_environment: false });
-        }
-        // A mode Core does not handle itself needs another program's environment around a Git program: the built-in
-        // engine has no such program, so the route is not available (yet).
-        Err(anyhow::Error::new(sgd_core::Unsupported {
-            operation: "use this sign-in mode for remote commands".into(),
-            requirement: "it is not available yet".into(),
-        }))
     }
 }
 
@@ -368,9 +232,10 @@ impl RemoteAuthenticationStore {
             GitAuthenticationKind::HttpsGcm => {
                 GitAuthentication { kind: GitAuthenticationKind::HttpsGcm, client_path: None, key_path: None }
             }
-            GitAuthenticationKind::OpenSshKey => authentication.clone(),
+            GitAuthenticationKind::OpenSshKey => GitAuthentication { client_path: None, ..authentication.clone() },
+            // Pageant is the agent mode now; a client path an older version saved is dropped.
             GitAuthenticationKind::OpenSshAgent | GitAuthenticationKind::Pageant => {
-                GitAuthentication { key_path: None, ..authentication.clone() }
+                GitAuthentication { kind: GitAuthenticationKind::OpenSshAgent, client_path: None, key_path: None }
             }
             _ => GitAuthentication { kind: GitAuthenticationKind::GitDefaults, client_path: None, key_path: None },
         }

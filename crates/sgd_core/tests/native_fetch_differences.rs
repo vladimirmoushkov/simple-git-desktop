@@ -1,0 +1,230 @@
+//! G2 finding 14: where the built-in fetch differed from Git. Each test compares with the installed Git on a copy of the
+//! same state (the folders use relative remote addresses, so a copy is a faithful copy):
+//! - a branch checked out in another worktree is not fetched into;
+//! - `branch.<x>.remote` may be `.` or an address (an anonymous remote);
+//! - negative refspecs (`^refs/heads/secret-*`) leave references out of the fetch and of prune;
+//! - a relative remote path is read from the worktree's top folder, not from the folder the app runs in.
+
+mod common;
+
+use common::{Sandbox, run};
+use sgd_core::{Cancel, Git};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn engine() -> Git {
+    common::git_executable();
+    let empty = std::env::temp_dir().join(format!("simplegit-fetchdiff-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    Git::native(vec![
+        ("ProgramFiles".to_string(), empty.display().to_string()),
+        ("LOCALAPPDATA".to_string(), empty.display().to_string()),
+    ])
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn try_git(directory: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(common::git_executable())
+        .current_dir(directory)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("run Git");
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+fn refs(directory: &Path) -> String {
+    run(directory, &["for-each-ref", "--format=%(refname) %(objectname)"])
+}
+
+fn fetch_head(directory: &Path) -> String {
+    std::fs::read_to_string(directory.join(".git").join("FETCH_HEAD")).unwrap_or_default()
+}
+
+/// `work` (a clone of `remote.git` through the relative address `../remote.git`) and the bare remote, with branches
+/// main, feature, secret-a and secret-b on the remote.
+fn layout(sandbox: &Sandbox) -> PathBuf {
+    let remote = sandbox.path(&["remote.git"]);
+    run(&sandbox.root, &["init", "--quiet", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+    let seed = sandbox.init("seed");
+    sandbox.write(&seed, "a.txt", "a\n");
+    sandbox.commit(&seed, "one");
+    run(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    run(&seed, &["push", "--quiet", "origin", "main"]);
+    for branch in ["feature", "secret-a", "secret-b"] {
+        run(&seed, &["checkout", "--quiet", "-b", branch]);
+        sandbox.write(&seed, &format!("{branch}.txt"), branch);
+        sandbox.commit(&seed, branch);
+        run(&seed, &["push", "--quiet", "origin", branch]);
+    }
+    let work = sandbox.path(&["work"]);
+    run(&sandbox.root, &["clone", "--quiet", remote.to_str().unwrap(), work.to_str().unwrap()]);
+    run(&work, &["config", "user.name", "Test"]);
+    run(&work, &["config", "user.email", "test@example.com"]);
+    run(&work, &["config", "remote.origin.url", "../remote.git"]);
+    // the remote moves on: every branch gets a new commit
+    for branch in ["main", "feature", "secret-a", "secret-b"] {
+        run(&seed, &["checkout", "--quiet", branch]);
+        sandbox.write(&seed, "more.txt", branch);
+        sandbox.commit(&seed, "more");
+        run(&seed, &["push", "--quiet", "origin", branch]);
+    }
+    work
+}
+
+#[test]
+fn a_branch_checked_out_in_another_worktree_is_not_fetched_into() {
+    let sandbox = Sandbox::new("fetch_worktree");
+    let work = layout(&sandbox);
+    run(&work, &["config", "remote.origin.fetch", "+refs/heads/feature:refs/heads/feature"]);
+    run(&work, &["fetch", "--quiet"]); // never mind: feature is not checked out yet, so Git may update it
+    let linked = sandbox.path(&["linked"]);
+    run(&work, &["worktree", "add", "--quiet", linked.to_str().unwrap(), "feature"]);
+    // the remote's feature moves again
+    let seed = sandbox.path(&["seed"]);
+    run(&seed, &["checkout", "--quiet", "feature"]);
+    sandbox.write(&seed, "again.txt", "x");
+    sandbox.commit(&seed, "again");
+    run(&seed, &["push", "--quiet", "origin", "feature"]);
+    let before = run(&work, &["rev-parse", "refs/heads/feature"]);
+
+    let theirs = try_git(&work, &["fetch"]).unwrap_err();
+    assert!(
+        theirs.to_ascii_lowercase().contains("refusing to fetch into branch 'refs/heads/feature' checked out at"),
+        "{theirs}"
+    );
+
+    let git = engine();
+    let location = git.open(&work).unwrap();
+    let ours = git.fetch(&location, &Cancel::new(), None).unwrap_err();
+    let message = format!("{ours:#}").to_ascii_lowercase();
+    assert!(message.contains("refusing to fetch into branch 'refs/heads/feature' checked out at"), "{message}");
+    assert_eq!(run(&work, &["rev-parse", "refs/heads/feature"]), before, "the branch did not move");
+    // from the linked worktree itself the same
+    let location = git.open(&linked).unwrap();
+    let from_linked = git.fetch(&location, &Cancel::new(), None).unwrap_err();
+    assert!(
+        format!("{from_linked:#}").to_ascii_lowercase().contains("refusing to fetch into branch"),
+        "{from_linked:#}"
+    );
+}
+
+#[test]
+fn a_branch_whose_remote_is_the_repository_itself_or_an_address_fetches_like_git() {
+    let base = Sandbox::new("fetch_anonymous_base");
+    let work = layout(&base);
+    run(&work, &["branch", "topic", "origin/feature"]);
+    // the address is a path of the (copied) layout, typed relative to the worktree's top folder
+    for (case, remote_value, merge) in
+        [("dot", ".", "refs/heads/topic"), ("path", "../remote.git", "refs/heads/feature")]
+    {
+        run(&work, &["config", "branch.main.remote", remote_value]);
+        run(&work, &["config", "branch.main.merge", merge]);
+        let theirs_box = Sandbox::new(&format!("fetch_anonymous_git_{case}"));
+        let ours_box = Sandbox::new(&format!("fetch_anonymous_native_{case}"));
+        copy_tree(&base.root, &theirs_box.root);
+        copy_tree(&base.root, &ours_box.root);
+        let theirs = theirs_box.path(&["work"]);
+        let ours = ours_box.path(&["work"]);
+        run(&theirs, &["fetch", "--quiet"]);
+        let git = engine();
+        let location = git.open(&ours).unwrap();
+        git.fetch(&location, &Cancel::new(), None).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        assert_eq!(fetch_head(&ours), fetch_head(&theirs), "{case}: FETCH_HEAD");
+        assert_eq!(refs(&ours), refs(&theirs), "{case}: references");
+    }
+}
+
+#[test]
+fn negative_refspecs_leave_references_out_of_fetch_and_prune() {
+    let base = Sandbox::new("fetch_negative_base");
+    let work = layout(&base);
+    // a stale copy that the negative refspec protects, and one it does not
+    let main = run(&work, &["rev-parse", "origin/main"]).trim().to_string();
+    let old_secret = run(&work, &["rev-parse", "origin/secret-a"]).trim().to_string();
+    run(&work, &["update-ref", "refs/remotes/origin/secret-gone", &main]);
+    run(&work, &["update-ref", "refs/remotes/origin/plain-gone", &main]);
+    run(&work, &["config", "--add", "remote.origin.fetch", "^refs/heads/secret-*"]);
+    run(&work, &["config", "remote.origin.prune", "true"]);
+    let theirs_box = Sandbox::new("fetch_negative_git");
+    let ours_box = Sandbox::new("fetch_negative_native");
+    copy_tree(&base.root, &theirs_box.root);
+    copy_tree(&base.root, &ours_box.root);
+    let theirs = theirs_box.path(&["work"]);
+    let ours = ours_box.path(&["work"]);
+    run(&theirs, &["fetch", "--quiet"]);
+    let git = engine();
+    let location = git.open(&ours).unwrap();
+    git.fetch(&location, &Cancel::new(), None).unwrap();
+    let after = refs(&theirs);
+    assert!(
+        after.contains(&format!("origin/secret-a {old_secret}")),
+        "Git leaves the excluded reference as it was: {after}"
+    );
+    assert!(after.contains("origin/secret-gone "), "and does not prune it: {after}");
+    assert!(!after.contains("origin/plain-gone"), "but prunes the other one: {after}");
+    assert_eq!(refs(&ours), after, "references");
+    assert_eq!(fetch_head(&ours), fetch_head(&theirs), "FETCH_HEAD");
+}
+
+#[test]
+fn a_relative_remote_path_is_read_from_the_worktree_not_from_the_apps_folder() {
+    let sandbox = Sandbox::new("fetch_relative");
+    let work = layout(&sandbox);
+    assert_eq!(run(&work, &["config", "remote.origin.url"]).trim(), "../remote.git");
+    let git = engine();
+    let location = git.open(&work).unwrap();
+    // the test process runs somewhere else (the crate's folder); the address means the sibling of the worktree
+    git.fetch(&location, &Cancel::new(), None).unwrap();
+    assert!(refs(&work).contains("refs/remotes/origin/secret-a"), "{}", refs(&work));
+    let new = run(&work, &["rev-parse", "origin/main"]);
+    let remote_main = run(&sandbox.path(&["remote.git"]), &["rev-parse", "main"]);
+    assert_eq!(new, remote_main);
+}
+
+#[test]
+fn settings_the_engine_does_not_honour_are_refused_by_name_before_anything_changes() {
+    let sandbox = Sandbox::new("fetch_refused_settings");
+    let work = layout(&sandbox);
+    let git = engine();
+    let location = git.open(&work).unwrap();
+    let before = refs(&work);
+    for (key, value, operation) in [
+        ("protocol.file.allow", "never", "fetch"),
+        ("protocol.allow", "never", "push"),
+        ("fetch.fsckObjects", "true", "fetch"),
+        ("transfer.fsckObjects", "true", "fetch"),
+        ("push.followTags", "true", "push"),
+        ("push.recurseSubmodules", "on-demand", "push"),
+    ] {
+        run(&work, &["config", key, value]);
+        let error = if operation == "fetch" {
+            git.fetch(&location, &Cancel::new(), None).unwrap_err()
+        } else {
+            git.push(&location, "main", None, None).unwrap_err()
+        };
+        let refusal = sgd_core::network_refused(&error).unwrap_or_else(|| panic!("{key}: not refused: {error:#}"));
+        assert!(refusal.setting.eq_ignore_ascii_case(key), "{key}: {}", refusal.setting);
+        run(&work, &["config", "--unset", key]);
+    }
+    assert_eq!(refs(&work), before, "a refused operation changed references");
+    // and with the settings gone both work
+    git.fetch(&location, &Cancel::new(), None).unwrap();
+}

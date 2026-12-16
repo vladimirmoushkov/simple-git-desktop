@@ -1,0 +1,321 @@
+//! The bodies of the sign-in dialogs (`sgd_workspace::signin`): an unknown SSH server, a changed or revoked server key,
+//! a key's passphrase, a user name and password or token, the Windows account and an untrusted certificate. They only
+//! show what the model holds; the host draws the title, the status line and the buttons, and gives Cancel the first
+//! focus where the model asks for it (`initial_focus_cancel`).
+//!
+//! Deviation: GPUI has no selectable text, so a fingerprint sits in a monospace box with a Copy button instead of a
+//! selectable line.
+//!
+//! Secrets: the password and passphrase fields are secret `TextInput`s (bullets, nothing for text services, Copy and Cut
+//! disabled, no value in the accessibility tree). Each change hands the model a `Secret`; when the dialog closes the
+//! field is cleared. No secret is a `String` on the way.
+
+use gpui::{
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
+};
+use sgd_workspace::dialogs::{DialogActions, DialogModel as _};
+use sgd_workspace::signin::{
+    CertificateDialog, CredentialsDialog, GITHUB_TOKEN_PAGE, HostKeyChangedDialog, PassphraseDialog, UnknownHostDialog,
+    WindowsAccountDialog,
+};
+
+use super::standard_views::target_box;
+use crate::controls::a11y;
+use crate::controls::{Button, ButtonKind, CheckBox, hint_line, icon_button, target_label, text_field};
+use crate::kit::ic;
+use crate::palette::Palette;
+use crate::text_input::{TextInput, TextInputEvent};
+
+fn paragraph(id: &'static str, text: impl Into<SharedString>, palette: &Palette) -> AnyElement {
+    div().text_size(px(13.)).text_color(palette.text).child(a11y::text(id, text)).into_any_element()
+}
+
+fn muted(id: &'static str, text: impl Into<SharedString>, palette: &Palette) -> AnyElement {
+    div().text_size(px(12.)).text_color(palette.text_muted).child(a11y::text(id, text)).into_any_element()
+}
+
+/// A fingerprint in the code font with a Copy button.
+fn fingerprint_row(
+    id: &'static str,
+    label: Option<SharedString>,
+    fingerprint: &str,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let palette = *Palette::get(cx);
+    let text = fingerprint.to_string();
+    let copy = text.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .children(label.map(|label| muted(id, label, &palette)))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .child(div().flex_1().min_w(px(0.)).child(target_box(text, &palette)))
+                .child(icon_button(
+                    (id, 1usize),
+                    ic::COPY,
+                    "Copy the fingerprint",
+                    true,
+                    true,
+                    None,
+                    move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())),
+                    window,
+                    cx,
+                )),
+        )
+        .into_any_element()
+}
+
+/// "Unknown SSH server".
+pub fn unknown_host(dialog: &UnknownHostDialog, window: &Window, cx: &App) -> AnyElement {
+    let palette = *Palette::get(cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(paragraph("headline", dialog.headline(), &palette))
+        .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), window, cx))
+        .child(paragraph("advice", dialog.advice(), &palette))
+        .into_any_element()
+}
+
+/// "Server key changed" and "Server key revoked".
+pub fn host_key_changed(dialog: &HostKeyChangedDialog, window: &Window, cx: &App) -> AnyElement {
+    let palette = *Palette::get(cx);
+    let saved = dialog.saved().to_vec();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(paragraph("headline", dialog.headline(), &palette))
+        .children(saved.iter().enumerate().map(|(index, fingerprint)| {
+            let label = if saved.len() == 1 {
+                "Saved in known_hosts".to_string()
+            } else {
+                format!("Saved in known_hosts ({})", index + 1)
+            };
+            let id: &'static str = ["saved-1", "saved-2", "saved-3", "saved-4"][index.min(3)];
+            fingerprint_row(id, Some(label.into()), fingerprint, window, cx)
+        }))
+        .child(fingerprint_row("now", Some(dialog.now_label().into()), dialog.now(), window, cx))
+        .child(paragraph("consequence", dialog.consequence(), &palette))
+        .child(muted("how", dialog.how_to_continue(), &palette))
+        .into_any_element()
+}
+
+/// "Sign in to {host} with your Windows account?"
+pub fn windows_account(dialog: &WindowsAccountDialog, cx: &App) -> AnyElement {
+    let palette = *Palette::get(cx);
+    paragraph("message", dialog.message(), &palette)
+}
+
+/// "Untrusted certificate".
+pub fn certificate(dialog: &CertificateDialog, window: &Window, cx: &App) -> AnyElement {
+    let palette = *Palette::get(cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(paragraph("headline", dialog.headline(), &palette))
+        .child(fingerprint_row("fingerprint", None, dialog.fingerprint(), window, cx))
+        .child(paragraph("advice", dialog.advice(), &palette))
+        .into_any_element()
+}
+
+fn secret_input(placeholder: &'static str, label: &'static str, cx: &mut App) -> Entity<TextInput> {
+    cx.new(|cx| TextInput::new(placeholder, cx).label(label).secret().tab_stop(true))
+}
+
+/// The passphrase of a key.
+pub struct PassphraseView {
+    dialog: Entity<PassphraseDialog>,
+    input: Entity<TextInput>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PassphraseView {
+    pub fn new(dialog: Entity<PassphraseDialog>, cx: &mut Context<Self>) -> Self {
+        let input = secret_input("Passphrase", "Passphrase", cx);
+        let subscriptions = vec![
+            cx.subscribe(&input, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let secret = input.read(cx).take_secret();
+                    this.dialog.update(cx, |dialog, cx| {
+                        dialog.set_secret(secret);
+                        cx.notify();
+                    });
+                }
+                TextInputEvent::Confirm => this.dialog.activate_default(cx),
+                TextInputEvent::Cancel => DialogActions::cancel(&this.dialog, cx),
+            }),
+            cx.observe(&dialog, |this, dialog, cx| {
+                if dialog.read(cx).dialog().is_closed() {
+                    this.input.update(cx, |input, cx| input.clear_secret(cx));
+                }
+                cx.notify();
+            }),
+        ];
+        Self { dialog, input, _subscriptions: subscriptions }
+    }
+
+    pub fn first_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.input.read(cx).focus_handle_ref().clone())
+    }
+}
+
+impl Render for PassphraseView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let (key, problem, note) = {
+            let dialog = self.dialog.read(cx);
+            (dialog.key_path(), dialog.problem(), dialog.memory_note())
+        };
+        let focus = self.input.read(cx).focus_handle(cx);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(paragraph("headline", "This private key is protected by a passphrase.", &palette))
+            .child(target_box(key, &palette))
+            .child(
+                div()
+                    .child(target_label("_Passphrase", focus, true))
+                    .child(text_field(&self.input, false, window, cx))
+                    .children(problem.map(|text| hint_line(text, true, false, &palette))),
+            )
+            .child(muted("memory", note, &palette))
+    }
+}
+
+/// A user name and a password or token.
+pub struct CredentialsView {
+    dialog: Entity<CredentialsDialog>,
+    user: Entity<TextInput>,
+    secret: Entity<TextInput>,
+    save: FocusHandle,
+    link: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl CredentialsView {
+    pub fn new(dialog: Entity<CredentialsDialog>, cx: &mut Context<Self>) -> Self {
+        let user = cx.new(|cx| TextInput::new("User name", cx).label("User name").tab_stop(true));
+        let name = dialog.read(cx).username().to_string();
+        user.update(cx, |input, cx| input.sync_text(&name, cx));
+        let secret = secret_input("Password or token", "Password or token", cx);
+        let subscriptions = vec![
+            cx.subscribe(&user, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    this.dialog.update(cx, |dialog, cx| {
+                        dialog.set_username(&text);
+                        cx.notify();
+                    });
+                }
+                TextInputEvent::Confirm => this.dialog.activate_default(cx),
+                TextInputEvent::Cancel => DialogActions::cancel(&this.dialog, cx),
+            }),
+            cx.subscribe(&secret, |this, input, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    let secret = input.read(cx).take_secret();
+                    this.dialog.update(cx, |dialog, cx| {
+                        dialog.set_secret(secret);
+                        cx.notify();
+                    });
+                }
+                TextInputEvent::Confirm => this.dialog.activate_default(cx),
+                TextInputEvent::Cancel => DialogActions::cancel(&this.dialog, cx),
+            }),
+            cx.observe(&dialog, |this, dialog, cx| {
+                if dialog.read(cx).dialog().is_closed() {
+                    this.secret.update(cx, |input, cx| input.clear_secret(cx));
+                }
+                cx.notify();
+            }),
+        ];
+        Self {
+            dialog,
+            user,
+            secret,
+            save: cx.focus_handle().tab_stop(true),
+            link: cx.focus_handle().tab_stop(true),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// The user name when it is empty, else the password: the person types what is missing.
+    pub fn first_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let user_empty = self.user.read(cx).is_empty();
+        let input = if user_empty { &self.user } else { &self.secret };
+        Some(input.read(cx).focus_handle_ref().clone())
+    }
+}
+
+impl Render for CredentialsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = *Palette::get(cx);
+        let (message, refusal, github_note, can_save, save, save_label) = {
+            let dialog = self.dialog.read(cx);
+            (
+                dialog.message(),
+                dialog.is_refusal(),
+                dialog.github_note(),
+                dialog.can_save(),
+                dialog.save(),
+                dialog.save_label(),
+            )
+        };
+        let (user_focus, secret_focus) = (self.user.read(cx).focus_handle(cx), self.secret.read(cx).focus_handle(cx));
+        let toggle = self.dialog.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(if refusal { palette.danger } else { palette.text })
+                    .child(a11y::text("message", message)),
+            )
+            .children(github_note.map(|note| {
+                div().flex().flex_col().items_start().gap(px(4.)).child(muted("github", note, &palette)).child(
+                    Button::new("signin-token-page", "Open GitHub's token page")
+                        .kind(ButtonKind::Secondary)
+                        .compact()
+                        .focus(&self.link)
+                        .tooltip("Opens the personal access tokens page of GitHub in your browser")
+                        .on_press(|_, cx| cx.open_url(GITHUB_TOKEN_PAGE)),
+                )
+            }))
+            .child(
+                div()
+                    .child(target_label("_User name", user_focus, true))
+                    .child(text_field(&self.user, false, window, cx)),
+            )
+            .child(div().child(target_label("Pass_word or token", secret_focus, true)).child(text_field(
+                &self.secret,
+                false,
+                window,
+                cx,
+            )))
+            .children((!can_save).then(|| muted("nosave", "Your sign-in is kept until the app closes.", &palette)))
+            .children(can_save.then(|| {
+                CheckBox::new("signin-save", save_label, save)
+                    .focus(&self.save)
+                    .on_toggle(move |checked, _, cx| {
+                        toggle.update(cx, |dialog, cx| {
+                            dialog.set_save(checked);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            }))
+    }
+}

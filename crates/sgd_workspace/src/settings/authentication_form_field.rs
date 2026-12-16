@@ -7,12 +7,11 @@
 //! validation takes no `cx`, so this is a companion value instead: the dialog keeps it next to its `Form`, calls
 //! `set_url` when its URL field changes, and includes `validation_error` in `FormModel::validate` (which has a `cx`).
 //! `SettingsAuthenticationChoice` is the header's `IAuthenticationChoice`: the clone dialog's own form fields (the mode,
-//! the SSH client, the private key file), not an `AuthenticationFields` entity, because the header's trait has no
+//! the private key file), not an `AuthenticationFields` entity, because the header's trait has no
 //! `cx` and the clone dialog's generic form view draws it. Not in the form: the detection line under the fields (what
-//! was found for the mode), and the auto-filled client path; an empty SSH client is found when the choice is checked
-//! (on the worker that checks it), and the clone uses what was found.
+//! was found for the mode).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gpui::{App, Entity};
 
@@ -20,7 +19,7 @@ use super::remote_authentication::{AuthenticationMode, AuthenticationRules};
 use super::{AuthenticationFields, GitAuthentication, GitAuthenticationKind};
 use crate::dialogs::{ChoiceField, ChoiceItem, FieldId, Form, FormField, PathField, PathPickMode};
 use crate::header::AuthenticationChoice;
-use crate::platform::{SshClientKind, ToolDiscovery};
+use crate::platform::ToolDiscovery;
 
 /// C#: `AuthenticationFormField`.
 #[derive(Clone)]
@@ -59,16 +58,13 @@ pub struct SettingsAuthenticationChoice {
     modes: Vec<AuthenticationMode>,
     discovery: Arc<ToolDiscovery>,
     mode: Option<FieldId>,
-    client: Option<FieldId>,
     key: Option<FieldId>,
-    /// The SSH client a check found for an empty field.
-    found_client: Arc<Mutex<Option<String>>>,
 }
 
 impl SettingsAuthenticationChoice {
     pub fn new(discovery: Arc<ToolDiscovery>) -> Self {
         let modes = AuthenticationMode::for_os(discovery.probe().os());
-        Self { modes, discovery, mode: None, client: None, key: None, found_client: Arc::default() }
+        Self { modes, discovery, mode: None, key: None }
     }
 
     fn key_of(mode: &AuthenticationMode) -> String {
@@ -81,59 +77,25 @@ impl SettingsAuthenticationChoice {
             .unwrap_or(AuthenticationMode::GIT_DEFAULTS)
     }
 
-    /// The value as typed, before an empty client is looked for.
     fn typed(&self, form: &Form) -> Option<GitAuthentication> {
         let kind = self.mode_in(form).kind;
-        let client = self.client.map(|id| form.text(id).trim().to_string()).unwrap_or_default();
         let key = self.key.map(|id| form.text(id).trim().to_string()).unwrap_or_default();
         match kind {
             GitAuthenticationKind::GitDefaults => None,
-            GitAuthenticationKind::HttpsGcm => Some(GitAuthentication { kind, client_path: None, key_path: None }),
             GitAuthenticationKind::OpenSshKey => {
-                Some(GitAuthentication { kind, client_path: Some(client), key_path: Some(key) })
+                Some(GitAuthentication { kind, client_path: None, key_path: Some(key) })
             }
-            _ => Some(GitAuthentication { kind, client_path: Some(client), key_path: None }),
+            _ => Some(GitAuthentication { kind, client_path: None, key_path: None }),
         }
-    }
-
-    fn with_found_client(&self, value: Option<GitAuthentication>) -> Option<GitAuthentication> {
-        let mut value = value?;
-        if value.client_path.as_deref().is_some_and(str::is_empty)
-            && let Some(found) = self.found_client.lock().expect("the found client is not poisoned").clone()
-        {
-            value.client_path = Some(found);
-        }
-        Some(value)
     }
 
     fn show(&self, form: &mut Form) {
         let mode = self.mode_in(form);
-        let (client, key) = (
-            matches!(
-                mode.kind,
-                GitAuthenticationKind::OpenSshKey
-                    | GitAuthenticationKind::OpenSshAgent
-                    | GitAuthenticationKind::Pageant
-            ),
-            mode.kind == GitAuthenticationKind::OpenSshKey,
-        );
         if let Some(id) = self.mode {
             form.field_mut(id).hint = Some(mode.description.into());
         }
-        if let Some(id) = self.client {
-            let field = form.field_mut(id);
-            field.visible = client;
-            field.hint = Some(
-                if mode.kind == GitAuthenticationKind::Pageant {
-                    "Plink. Leave it empty to use the one found."
-                } else {
-                    "Leave it empty to use the one found."
-                }
-                .into(),
-            );
-        }
         if let Some(id) = self.key {
-            form.field_mut(id).visible = key;
+            form.field_mut(id).visible = mode.kind == GitAuthenticationKind::OpenSshKey;
         }
     }
 }
@@ -146,57 +108,33 @@ impl AuthenticationChoice for SettingsAuthenticationChoice {
             ChoiceField::new("Authentication", items).selected_key(Self::key_of(&AuthenticationMode::GIT_DEFAULTS)),
         );
         mode.hint = Some(AuthenticationMode::GIT_DEFAULTS.description.into());
-        let mut client = FormField::from(PathField::new("SSH client", PathPickMode::OpenFile));
-        client.visible = false;
         let mut key = FormField::from(PathField::new("Private key file", PathPickMode::OpenFile).required());
         key.visible = false;
-        vec![mode, client, key]
+        vec![mode, key]
     }
 
     fn attach(&mut self, ids: Vec<FieldId>) {
-        if let [mode, client, key] = ids[..] {
+        if let [mode, key] = ids[..] {
             self.mode = Some(mode);
-            self.client = Some(client);
             self.key = Some(key);
         }
     }
 
     fn field_changed(&mut self, field: FieldId, form: &mut Form) {
         if Some(field) == self.mode {
-            // R32: Plink and OpenSSH clients are not interchangeable.
-            if let Some(client) = self.client {
-                form.set_text(client, "");
-            }
-            *self.found_client.lock().expect("the found client is not poisoned") = None;
             self.show(form);
-        } else if Some(field) == self.client {
-            *self.found_client.lock().expect("the found client is not poisoned") = None;
         }
     }
 
     fn authentication(&self, form: &Form) -> Option<sgd_core::GitAuthentication> {
-        self.with_found_client(self.typed(form)).and_then(|value| value.to_core().ok())
+        self.typed(form).and_then(|value| value.to_core().ok())
     }
 
     fn check(&self, url: &str, form: &Form) -> Box<dyn FnOnce() -> Option<String> + Send> {
         let value = self.typed(form);
-        let (discovery, found) = (self.discovery.clone(), self.found_client.clone());
+        let discovery = self.discovery.clone();
         let url = url.trim().to_string();
         Box::new(move || {
-            let mut value = value;
-            if let Some(typed) = value.as_mut()
-                && typed.client_path.as_deref().is_some_and(str::is_empty)
-            {
-                let kind = if typed.kind == GitAuthenticationKind::Pageant {
-                    SshClientKind::Plink
-                } else {
-                    SshClientKind::OpenSsh
-                };
-                if let Some(client) = discovery.ssh_clients(kind).into_iter().next() {
-                    typed.client_path = Some(client.clone());
-                    *found.lock().expect("the found client is not poisoned") = Some(client);
-                }
-            }
             if url.is_empty() {
                 return None;
             }

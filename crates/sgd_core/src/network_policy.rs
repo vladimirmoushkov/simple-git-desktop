@@ -17,11 +17,10 @@ use std::path::{Path, PathBuf};
 /// What the settings of a remote ask for that the engine can honour.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RemoteSettings {
+    /// `remote.<name>.proxy`: None is unset (the system's and `http.proxy` apply), Some("") turns the proxy off.
+    pub remote_proxy: Option<String>,
     /// `http.extraHeader` lines, in order.
     pub extra_headers: Vec<String>,
-    /// `http.sslCAInfo` and `http.sslCAPath` (Linux only; elsewhere they are refused).
-    pub ca_file: Option<PathBuf>,
-    pub ca_dir: Option<PathBuf>,
 }
 
 fn is_false(value: &str) -> bool {
@@ -63,6 +62,178 @@ pub(crate) fn http_values(config: &Config, url: &str, key: &str) -> Vec<String> 
     values
 }
 
+/// Whether `name` (lower case, as libgit2 reports it) is a setting the engine reads as text: Git refuses such a setting
+/// without a value (`missing value for '<name>'`), and so does the engine. The boolean ones (`prune`, `sslVerify`, ...)
+/// mean "true" without a value and are not listed.
+fn needs_a_value(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or("");
+    if let Some(rest) = name.strip_prefix("remote.") {
+        return rest.contains('.') && matches!(last, "url" | "pushurl" | "fetch" | "push" | "tagopt" | "proxy");
+    }
+    if let Some(rest) = name.strip_prefix("url.") {
+        return rest.contains('.') && matches!(last, "insteadof" | "pushinsteadof");
+    }
+    if let Some(rest) = name.strip_prefix("branch.") {
+        return rest.contains('.') && matches!(last, "remote" | "merge");
+    }
+    false
+}
+
+/// `http.proxy` (or `http.<url>.proxy`) without a value, for an http(s) address: Git stops with `missing value`; it does
+/// not read the setting for any other kind of address.
+fn check_http_proxy_present(config: &Config) -> Result<()> {
+    let Ok(mut entries) = config.entries(Some("^http\\.")) else { return Ok(()) };
+    while let Some(Ok(entry)) = entries.next() {
+        let Ok(name) = entry.name() else { continue };
+        if !entry.has_value() && name.to_ascii_lowercase().ends_with(".proxy") {
+            return Err(refused(
+                name.to_string(),
+                format!(
+                    "fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses, naming the setting, a text setting of the repository's configuration that has no value. libgit2 reads some
+/// of them without looking (and the engine would otherwise act on half a configuration).
+pub(crate) fn check_values_present(config: &Config) -> Result<()> {
+    let Ok(mut entries) = config.entries(None) else { return Ok(()) };
+    while let Some(Ok(entry)) = entries.next() {
+        if entry.has_value() {
+            continue;
+        }
+        let Ok(name) = entry.name() else { continue };
+        if needs_a_value(&name.to_ascii_lowercase()) {
+            return Err(refused(
+                name.to_string(),
+                format!(
+                    "fatal: missing value for '{name}'. Give the setting a value, or remove it from the configuration."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What an operation does with the proxy: the settings of `http.proxy` and the environment, none at all, or an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProxyChoice {
+    Auto,
+    Off,
+    Url(String),
+}
+
+pub(crate) fn proxy_choice(remote_proxy: Option<&str>) -> ProxyChoice {
+    match remote_proxy {
+        None => ProxyChoice::Auto,
+        Some(value) if value.trim().is_empty() => ProxyChoice::Off,
+        Some(value) => ProxyChoice::Url(value.trim().to_string()),
+    }
+}
+
+/// The scheme name `protocol.<name>.allow` is about: the address's scheme, `file` for a path.
+fn protocol_name(url: &str) -> String {
+    if is_remote_helper(url) {
+        return url.split("::").next().unwrap_or("").to_string();
+    }
+    match crate::transport::Url::parse(url) {
+        Some(parsed) => match parsed.scheme.as_str() {
+            "git+ssh" | "ssh+git" => "ssh".to_string(),
+            scheme => scheme.to_string(),
+        },
+        None if local_path(url).is_some() => "file".to_string(),
+        None if is_ssh(url) => "ssh".to_string(),
+        None => url.split("::").next().unwrap_or("").to_string(),
+    }
+}
+
+/// `protocol.allow`, `protocol.<name>.allow` and `GIT_PROTOCOL_FROM_USER` for an address: the engine only has to know
+/// when Git would refuse it (`never`, or `user` with the variable at 0). The defaults: http, https, git, ssh and file
+/// are always allowed, `ext` never, anything else only when the person asked for it.
+pub(crate) fn check_protocol_allowed(git: &Git, config: &Config, url: &str) -> Result<()> {
+    // a remote helper is refused as a whole by `check_remote`, with the better explanation
+    if is_remote_helper(url) {
+        return Ok(());
+    }
+    let name = protocol_name(url);
+    let specific = format!("protocol.{name}.allow");
+    let configured = config
+        .get_string(&specific)
+        .ok()
+        .map(|value| (specific.clone(), value))
+        .or_else(|| config.get_string("protocol.allow").ok().map(|value| ("protocol.allow".to_string(), value)));
+    let (setting, value) = match configured {
+        Some((setting, value)) => (setting, value.to_ascii_lowercase()),
+        None => {
+            let default = match name.as_str() {
+                "http" | "https" | "git" | "ssh" | "file" => "always",
+                "ext" => "never",
+                _ => "user",
+            };
+            (specific.clone(), default.to_string())
+        }
+    };
+    let from_user = git.variable("GIT_PROTOCOL_FROM_USER").is_none_or(|value| value != "0");
+    let allowed = match value.as_str() {
+        "always" => true,
+        "never" => false,
+        "user" => from_user,
+        _ => true,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(refused(
+        setting.clone(),
+        format!(
+            "fatal: transport '{name}' not allowed. The setting {setting} does not allow {name} addresses here. Change \
+             it, or use another address."
+        ),
+    ))
+}
+
+/// Settings of a transfer that the engine does not do and Git would: refused by name rather than ignored.
+pub(crate) fn check_transfer_settings(config: &Config, push: bool, fetching: bool) -> Result<()> {
+    let flag = |key: &str| config.get_bool(key).unwrap_or(false);
+    if fetching
+        && (flag("fetch.fsckObjects")
+            || (config.get_bool("fetch.fsckObjects").is_err() && flag("transfer.fsckObjects")))
+    {
+        let setting = if flag("fetch.fsckObjects") { "fetch.fsckObjects" } else { "transfer.fsckObjects" };
+        return Err(refused(
+            setting,
+            format!(
+                "This repository sets {setting}, which makes Git check every object it receives. Simple Git Desktop \
+                 does not do that check yet, so it does not fetch with the setting on. Turn it off, or fetch with Git."
+            ),
+        ));
+    }
+    if push {
+        if flag("push.followTags") {
+            return Err(refused(
+                "push.followTags",
+                "This repository sets push.followTags, which sends the annotated tags that point into what is pushed. \
+                 Simple Git Desktop does not do that yet. Turn it off, or push the tags by name.",
+            ));
+        }
+        if let Ok(value) = config.get_string("push.recurseSubmodules")
+            && matches!(value.to_ascii_lowercase().as_str(), "check" | "on-demand" | "only")
+        {
+            return Err(refused(
+                "push.recurseSubmodules",
+                format!(
+                    "This repository sets push.recurseSubmodules to {value}, which pushes or checks the submodules \
+                     too. Simple Git Desktop does not do that yet. Set it to no, or push the submodules yourself."
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn env_set(git: &Git, name: &str) -> bool {
     git.variable(name).is_some_and(|value| !value.is_empty())
 }
@@ -102,6 +273,7 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
     }
     let mut settings = RemoteSettings::default();
     if is_http(url) {
+        check_http_proxy_present(config)?;
         if http_values(config, url, "sslVerify").last().is_some_and(|value| is_false(value)) {
             return Err(refused(
                 "http.sslVerify",
@@ -146,17 +318,17 @@ pub(crate) fn check_remote(git: &Git, config: &Config, url: &str) -> Result<Remo
         let ca_path = http_values(config, url, "sslCAPath").pop().or_else(|| git.variable("GIT_SSL_CAPATH"));
         let ca_info = ca_info.filter(|value| !value.is_empty());
         let ca_path = ca_path.filter(|value| !value.is_empty());
-        if cfg!(target_os = "linux") {
-            settings.ca_file = ca_info.map(PathBuf::from);
-            settings.ca_dir = ca_path.map(PathBuf::from);
-        } else if ca_info.is_some() || ca_path.is_some() {
+        // Git's http.sslCAInfo / sslCAPath REPLACE the trusted authorities for that remote. libgit2 can only add to one
+        // process-wide set (every later connection of the process would trust the file too), and so can the system
+        // store: neither is the setting's meaning, so it is refused on every system, never silently left out.
+        if ca_info.is_some() || ca_path.is_some() {
             let setting = if ca_info.is_some() { "http.sslCAInfo" } else { "http.sslCAPath" };
             return Err(refused(
                 setting,
                 format!(
-                    "This repository sets {setting}. On this system the connection is checked against the system \
-                     certificate store only, so a separate certificate file is not supported. Add the authority to \
-                     the system store, or remove the setting."
+                    "This repository sets {setting}. The connection is checked against the system certificate store \
+                     only, so a separate certificate file would silently trust more (or other) authorities than the \
+                     setting says. Add the authority to the system store, or remove the setting."
                 ),
             ));
         }
@@ -319,6 +491,103 @@ mod tests {
         assert!(is_ssh("ssh://example.com/x"));
         assert!(!is_ssh("C:\\x"));
         assert!(!is_ssh("https://example.com/x"));
+    }
+
+    fn config_of(text: &str, name: &str) -> Config {
+        let dir = std::env::temp_dir().join(format!("simplegit-policy-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        std::fs::write(&file, text).unwrap();
+        Config::open(&file).unwrap()
+    }
+
+    #[test]
+    fn protocol_allow_settings_are_honoured() {
+        let git = Git::native(Vec::new());
+        let name_of = |text: &str, url: &str| {
+            check_protocol_allowed(&git, &config_of(text, "protocol"), url)
+                .err()
+                .map(|error| crate::network_refused(&error).unwrap().setting.clone())
+        };
+        assert_eq!(name_of("", "https://example.com/r.git"), None);
+        assert_eq!(name_of("", "/srv/repo.git"), None, "file is always allowed by default");
+        assert_eq!(name_of("", "ext::sh -c x"), None, "a remote helper is refused by check_remote, not here");
+        assert_eq!(name_of("", "gopher://example.com/r"), None, "other schemes are 'user' by default");
+        assert_eq!(
+            name_of("[protocol]\n\tallow = never\n", "gopher://example.com/r").as_deref(),
+            Some("protocol.allow")
+        );
+        assert_eq!(
+            name_of("[protocol]\n\tallow = never\n", "https://example.com/r").as_deref(),
+            Some("protocol.allow")
+        );
+        assert_eq!(
+            name_of("[protocol]\n\tallow = never\n[protocol \"https\"]\n\tallow = always\n", "https://example.com/r"),
+            None,
+            "the setting of the protocol wins"
+        );
+        assert_eq!(
+            name_of("[protocol \"file\"]\n\tallow = never\n", "C:\\srv\\repo.git").as_deref(),
+            Some("protocol.file.allow")
+        );
+        assert_eq!(
+            name_of("[protocol \"ssh\"]\n\tallow = never\n", "git@example.com:o/r.git").as_deref(),
+            Some("protocol.ssh.allow")
+        );
+        assert_eq!(name_of("[protocol]\n\tallow = user\n", "https://example.com/r"), None);
+    }
+
+    #[test]
+    fn transfer_settings_the_engine_does_not_do_are_refused_by_name() {
+        let refused_by = |text: &str, push: bool, fetching: bool| {
+            check_transfer_settings(&config_of(text, "transfer"), push, fetching)
+                .err()
+                .map(|error| crate::network_refused(&error).unwrap().setting.clone())
+        };
+        assert_eq!(refused_by("[fetch]\n\tfsckObjects = true\n", false, true).as_deref(), Some("fetch.fsckObjects"));
+        assert_eq!(
+            refused_by("[transfer]\n\tfsckObjects = true\n", false, true).as_deref(),
+            Some("transfer.fsckObjects")
+        );
+        assert_eq!(refused_by("[transfer]\n\tfsckObjects = true\n[fetch]\n\tfsckObjects = false\n", false, true), None);
+        assert_eq!(refused_by("[transfer]\n\tfsckObjects = true\n", true, false), None, "a push does not fetch");
+        assert_eq!(refused_by("[push]\n\tfollowTags = true\n", true, false).as_deref(), Some("push.followTags"));
+        assert_eq!(refused_by("[push]\n\tfollowTags = true\n", false, true), None);
+        assert_eq!(
+            refused_by("[push]\n\trecurseSubmodules = on-demand\n", true, false).as_deref(),
+            Some("push.recurseSubmodules")
+        );
+        assert_eq!(refused_by("[push]\n\trecurseSubmodules = no\n", true, false), None);
+    }
+
+    #[test]
+    fn the_proxy_of_a_remote_decides_between_automatic_none_and_an_address() {
+        assert_eq!(proxy_choice(None), ProxyChoice::Auto);
+        assert_eq!(proxy_choice(Some("")), ProxyChoice::Off);
+        assert_eq!(
+            proxy_choice(Some(" http://proxy.example.com:8080 ")),
+            ProxyChoice::Url("http://proxy.example.com:8080".into())
+        );
+    }
+
+    #[test]
+    fn a_pinned_authority_is_refused_on_every_system() {
+        let dir = std::env::temp_dir().join(format!("simplegit-policy-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config");
+        for (text, setting) in [
+            ("[http]\n\tsslCAInfo = /etc/pinned.pem\n", "http.sslCAInfo"),
+            ("[http \"https://example.com\"]\n\tsslCAPath = /etc/pinned\n", "http.sslCAPath"),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let config = Config::open(&file).unwrap();
+            let git = Git::native(Vec::new());
+            let error = check_remote(&git, &config, "https://example.com/r.git").unwrap_err();
+            assert_eq!(crate::network_refused(&error).unwrap().setting, setting);
+            // it applies to http(s) addresses only
+            assert!(check_remote(&git, &config, "ssh://git@example.com/r.git").is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

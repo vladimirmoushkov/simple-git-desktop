@@ -364,7 +364,7 @@ impl RepositorySettingsDialog {
         }
         let problem = self.remote_problem(cx)?;
         let fields = self.authentication.read(cx);
-        let hidden = [fields.client_error(), fields.key_error(), self.remote_name_error()];
+        let hidden = [fields.key_error(), self.remote_name_error()];
         if hidden.iter().any(|other| other.as_deref() == Some(problem.as_str())) { None } else { Some(problem) }
     }
 
@@ -591,12 +591,27 @@ impl RepositorySettingsDialog {
             let handle = work.handle.expect("a tracked operation");
             let may_prompt = AuthenticationRules::may_prompt(authentication.as_ref(), url.as_deref());
             let _watch = SignInWatch::start(&handle, host.clock.as_ref(), may_prompt, None);
-            let route = this.read_with(cx, |_, cx| host.route(&git, authentication.as_ref(), cx))??;
+            let core_authentication = match authentication.as_ref() {
+                Some(authentication) => Some(authentication.to_core()?),
+                None => None,
+            };
+            let flow = host.sign_in_flow(&git);
             let name = remote.name.clone();
             let token = handle.cancel().clone();
-            cx.background_executor()
-                .spawn(async move { route.git.check_remote(&repository, &name, &token, route.authentication.as_ref()) })
-                .await?;
+            let still_valid = {
+                let this = this.clone();
+                move |cx: &mut AsyncApp| this.update(cx, |dialog, _| !dialog.state.is_closed()).unwrap_or(false)
+            };
+            // A question of the network engine (an unknown server, a passphrase, a sign-in) opens its dialog over this
+            // one and the check runs again with the answer.
+            flow.run(&token.clone(), &still_valid, cx, async |cx| {
+                let (git, repository, name, token, authentication) =
+                    (git.clone(), repository.clone(), name.clone(), token.clone(), core_authentication.clone());
+                cx.background_executor()
+                    .spawn(async move { git.check_remote(&repository, &name, &token, authentication.as_ref()) })
+                    .await
+            })
+            .await?;
             this.update(cx, |dialog, cx| {
                 dialog.set_status(
                     Some(if unsaved {

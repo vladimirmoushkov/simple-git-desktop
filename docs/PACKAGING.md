@@ -265,7 +265,10 @@ The Rust app cannot be cross-compiled (GPUI links the system's graphics and wind
 means the system the script runs on, and another `-Runtime` is refused unless `-Binary` names a finished executable.
 The version is `[workspace.package] version` in `Cargo.toml`. The build is
 `cargo build --profile dist --locked -p sgd_app` with `SGD_COMMIT` and path remapping
-(`--remap-path-prefix` of the checkout and of `CARGO_HOME`, so no build machine's folder is in the executable).
+(`--remap-path-prefix` of the checkout and of `CARGO_HOME`, and the same for the C code through the target's own
+`CFLAGS_<target triple>` variable, so no build machine's folder is in the executable). OpenSSL's configure writes its
+build folder into libcrypto as text, which neither remapping reaches: `packaging/clear-build-paths.ps1` overwrites those
+strings with underscores of the same length and fails the build if a folder is left.
 
 | System | Built | Tools |
 | --- | --- | --- |

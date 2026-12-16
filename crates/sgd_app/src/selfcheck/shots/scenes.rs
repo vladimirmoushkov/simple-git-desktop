@@ -72,7 +72,9 @@ fn scene(name: &'static str, steps: Vec<Step>) -> Scene {
 
 /// A scene that opens one sample dialog over the window.
 fn dialog(name: &'static str) -> Scene {
-    scene(name, vec![Step::Sample(name), Step::Shot("")])
+    // The accounts dialogs read their list on a worker first.
+    let wait = if name.starts_with("github-accounts") { 400 } else { 0 };
+    scene(name, vec![Step::Sample(name), Step::Wait(wait), Step::Shot("")])
 }
 
 /// A scene that runs one command and shoots what it shows.
@@ -139,6 +141,17 @@ pub fn of_area(area: &str) -> Vec<Scene> {
                 "rewrite-remote",
                 "switch",
                 "stash",
+                "signin-credentials",
+                "signin-credentials-rejected",
+                "signin-credentials-long",
+                "signin-passphrase",
+                "signin-unknown-host",
+                "signin-host-key-changed",
+                "signin-windows-account",
+                "signin-certificate",
+                "github-accounts-two",
+                "github-accounts-empty",
+                "github-accounts-error",
             ] {
                 scenes.push(dialog(name));
             }
@@ -216,6 +229,16 @@ pub fn of_area(area: &str) -> Vec<Scene> {
             command("settings", settings::OPEN_SETTINGS),
             scene(
                 "about",
+                vec![
+                    Step::Command(settings::OPEN_SETTINGS),
+                    Step::Wait(300),
+                    Step::Keys("tab tab tab tab tab tab tab tab tab tab"),
+                    Step::Shot(""),
+                ],
+            ),
+            // Seeded by `render` with two approvals and a trusted certificate (disposable settings).
+            scene(
+                "trust",
                 vec![
                     Step::Command(settings::OPEN_SETTINGS),
                     Step::Wait(300),

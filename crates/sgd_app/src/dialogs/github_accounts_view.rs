@@ -1,5 +1,5 @@
-//! The body of the GitHub accounts dialog: where Git Credential Manager keeps sign-ins, the saved accounts, Sign in and
-//! Forget, and the status of the sign-in. Port of `Views/Dialogs/GitHubAccountsDialogView.axaml`.
+//! The body of the GitHub accounts dialog: where the sign-ins are kept, the saved accounts, Sign in and Forget, and the
+//! status. Port of `Views/Dialogs/GitHubAccountsDialogView.axaml`; signing in opens the sign-in dialog (no browser).
 
 use gpui::{
     Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
@@ -16,7 +16,6 @@ pub struct GitHubAccountsView {
     list: FocusHandle,
     sign_in: FocusHandle,
     forget: FocusHandle,
-    cancel: FocusHandle,
     _subscription: Subscription,
 }
 
@@ -26,7 +25,6 @@ impl GitHubAccountsView {
             list: cx.focus_handle(),
             sign_in: cx.focus_handle().tab_stop(true),
             forget: cx.focus_handle().tab_stop(true),
-            cancel: cx.focus_handle().tab_stop(true),
             _subscription: cx.observe(&dialog, |_, _, cx| cx.notify()),
             dialog,
         }
@@ -41,32 +39,19 @@ impl GitHubAccountsView {
 impl Render for GitHubAccountsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *Palette::get(cx);
-        let (
-            store,
-            manager,
-            accounts,
-            selected,
-            can_sign_in,
-            can_forget,
-            working,
-            signing_in,
-            status,
-            status_error,
-            is_empty,
-        ) = {
+        let (store, accounts, selected, can_sign_in, sign_in_tip, can_forget, working, status, status_error, is_empty) = {
             let dialog = self.dialog.read(cx);
             let accounts = dialog.accounts().to_vec();
             let selected =
                 dialog.selected_account().and_then(|name| accounts.iter().position(|account| account == name));
             (
                 dialog.store_text(),
-                dialog.manager_path().filter(|path| !path.is_empty()).map(str::to_string),
                 accounts,
                 selected,
                 dialog.can_sign_in(),
+                dialog.sign_in_tooltip(),
                 dialog.can_forget(),
                 dialog.is_working(),
-                dialog.is_signing_in(),
                 dialog.status().to_string(),
                 dialog.status_is_error(),
                 dialog.is_empty(),
@@ -109,26 +94,12 @@ impl Render for GitHubAccountsView {
         const EMPTY: &str = "No GitHub accounts saved";
         let list = if is_empty { list.empty(EMPTY) } else { list };
         let status = if is_empty && !status_error && status == EMPTY { String::new() } else { status };
-        let (sign_in_dialog, forget_dialog, cancel_dialog) =
-            (self.dialog.clone(), self.dialog.clone(), self.dialog.clone());
-        let cancel = signing_in.then(|| {
-            Button::marked("github-cancel-sign-in", "_Cancel sign-in")
-                .compact()
-                .focus(&self.cancel)
-                .on_press(move |_, cx| cancel_dialog.update(cx, |dialog, _| dialog.cancel_sign_in()))
-                .into_any_element()
-        });
+        let (sign_in_dialog, forget_dialog) = (self.dialog.clone(), self.dialog.clone());
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
             .child(div().text_size(px(13.)).child(a11y::text("store", store)))
-            .children(manager.map(|path| {
-                // A word joiner keeps "C:" and "\Program Files" together: the line breaker (UAX #14) allows a break
-                // between them, and a drive letter alone at the end of a line reads as a defect.
-                let path = path.replace(":\\", ":\u{2060}\\");
-                div().text_size(px(11.)).text_color(palette.text_muted).child(a11y::text("manager", path))
-            }))
             .child(div().child(target_label("Sa_ved accounts", self.list.clone(), true)).child(list))
             .child(
                 div()
@@ -136,11 +107,11 @@ impl Render for GitHubAccountsView {
                     .flex_row()
                     .gap(px(6.))
                     .child(
-                        Button::marked("github-sign-in", "_Sign in with browser")
+                        Button::marked("github-sign-in", "_Sign in…")
                             .focus(&self.sign_in)
                             .enabled(can_sign_in)
-                            .tooltip("Git Credential Manager opens github.com in your browser")
-                            .on_press(move |_, cx| sign_in_dialog.update(cx, |dialog, cx| dialog.sign_in(cx))),
+                            .tooltip(sign_in_tip)
+                            .on_press(move |_, cx| GitHubAccountsDialog::sign_in(&sign_in_dialog, cx).detach()),
                     )
                     .child(
                         Button::marked("github-forget", "_Forget…")
@@ -150,6 +121,6 @@ impl Render for GitHubAccountsView {
                             .on_press(move |_, cx| GitHubAccountsDialog::forget(&forget_dialog, cx).detach()),
                     ),
             )
-            .child(status_strip("github-spinner", working, status, status_error, cancel, &palette))
+            .child(status_strip("github-spinner", working, status, status_error, None, &palette))
     }
 }

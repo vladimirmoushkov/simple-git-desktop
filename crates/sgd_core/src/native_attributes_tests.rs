@@ -113,3 +113,46 @@ fn file_settings_keeps_what_the_status_read_needs() {
     assert!(file_settings(&directory.join("missing"), "a", false).expect("read").is_empty());
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+struct OneBlob(Option<&'static str>, bool);
+
+impl IndexBlobs for OneBlob {
+    fn attribute_blob(&self, path: &str) -> Result<IndexBlob, Decline> {
+        Ok(match (path, self.0, self.1) {
+            (".gitattributes", _, true) => IndexBlob::Removed,
+            (".gitattributes", Some(text), _) => IndexBlob::Regular(text.as_bytes().to_vec()),
+            _ => IndexBlob::Absent,
+        })
+    }
+}
+
+/// A working file and an index copy that disagree: `git add` and `git diff` read the file, `git checkout` the index.
+#[test]
+fn the_read_order_picks_the_working_file_or_the_index_first() {
+    let folder = std::env::temp_dir().join(format!("simplegit-attrs-order-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(".gitattributes"), "*.txt mark=file\n").unwrap();
+    let make = |order: ReadOrder| {
+        Attributes::new(Sources {
+            system: None,
+            global: None,
+            info: None,
+            worktree: folder.clone(),
+            ignore_case: false,
+            fallback: IndexFallback::Use,
+            order,
+        })
+    };
+    let mark = |order: ReadOrder, index: &OneBlob| make(order).resolve("a.txt", index).map(|r| r.get("mark"));
+    let both = OneBlob(Some("*.txt mark=index\n"), false);
+    assert_eq!(mark(ReadOrder::FileThenIndex, &both).unwrap(), Setting::Value("file".into()));
+    assert_eq!(mark(ReadOrder::IndexThenFile, &both).unwrap(), Setting::Value("index".into()));
+    // No index copy: the file in either order.
+    let none = OneBlob(None, false);
+    assert_eq!(mark(ReadOrder::IndexThenFile, &none).unwrap(), Setting::Value("file".into()));
+    // The index says the file is gone after the move: nothing is read in the checkout order, the file in the other.
+    let removed = OneBlob(None, true);
+    assert_eq!(mark(ReadOrder::IndexThenFile, &removed).unwrap(), Setting::Unspecified);
+    assert_eq!(mark(ReadOrder::FileThenIndex, &removed).unwrap(), Setting::Value("file".into()));
+    std::fs::remove_dir_all(&folder).unwrap();
+}

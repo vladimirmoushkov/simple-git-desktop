@@ -10,12 +10,12 @@ use sgd_core::Cancel;
 use sgd_core::native_write::{set_failpoint, switch_branch};
 use std::path::Path;
 
-fn commit_all(d: &Path, time: i64, message: &str) {
+pub(super) fn commit_all(d: &Path, time: i64, message: &str) {
     git_ok(d, &["add", "-A"]);
     git_dated_ok(d, time, &["commit", "-q", "-m", message]);
 }
 
-fn switch_both(what: &str, pair: &Pair, target: &str) -> (bool, bool) {
+pub(super) fn switch_both(what: &str, pair: &Pair, target: &str) -> (bool, bool) {
     let oracle = git_try(&pair.git, &["switch", "-q", target]);
     let before = snapshot(&pair.native);
     let ours = switch_branch(&native(), &pair.location(), target, &Cancel::new());
@@ -35,7 +35,7 @@ fn switch_both(what: &str, pair: &Pair, target: &str) -> (bool, bool) {
     (oracle.ok(), ours.is_ok())
 }
 
-fn disk_ignores_case(dir: &Path) -> bool {
+pub(super) fn disk_ignores_case(dir: &Path) -> bool {
     let probe = dir.join("CaseProbe.tmp");
     std::fs::write(&probe, "x").unwrap();
     let same = dir.join("caseprobe.tmp").exists();
@@ -44,7 +44,7 @@ fn disk_ignores_case(dir: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn can_make_links(dir: &Path) -> bool {
+pub(super) fn can_make_links(dir: &Path) -> bool {
     let probe = dir.join("probe-target.tmp");
     std::fs::write(&probe, "x").unwrap();
     let link = dir.join("probe-link.tmp");
@@ -55,12 +55,12 @@ fn can_make_links(dir: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn can_make_links(_: &Path) -> bool {
+pub(super) fn can_make_links(_: &Path) -> bool {
     true
 }
 
 /// A tree entry for `path` (a link or a file) with `content`, staged in the index of `d`.
-fn stage_blob(d: &Path, mode: &str, path: &str, content: &str) {
+pub(super) fn stage_blob(d: &Path, mode: &str, path: &str, content: &str) {
     let blob = {
         let mut command = std::process::Command::new(super::common::git_executable());
         command.current_dir(d).args(["hash-object", "-w", "--stdin"]);
@@ -258,7 +258,7 @@ fn r5_a_folder_that_cannot_be_read_refuses_and_changes_nothing() {
 }
 
 /// A folder made unreadable for the length of one test.
-struct Unreadable {
+pub(super) struct Unreadable {
     path: std::path::PathBuf,
     #[cfg(windows)]
     user: String,
@@ -266,7 +266,7 @@ struct Unreadable {
 
 impl Unreadable {
     #[cfg(windows)]
-    fn make(path: &Path) -> Option<Unreadable> {
+    pub(super) fn make(path: &Path) -> Option<Unreadable> {
         let user = std::env::var("USERNAME").ok()?;
         let status = std::process::Command::new("icacls")
             .arg(path)
@@ -281,7 +281,7 @@ impl Unreadable {
     }
 
     #[cfg(unix)]
-    fn make(path: &Path) -> Option<Unreadable> {
+    pub(super) fn make(path: &Path) -> Option<Unreadable> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).ok()?;
         let guard = Unreadable { path: path.to_path_buf() };

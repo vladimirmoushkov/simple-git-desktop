@@ -36,6 +36,7 @@
 use super::checkout_guards::{self, Change};
 use super::guards::{self, FilterCheck, IndexView};
 use super::index_txn::Settings;
+use super::path_rules::{self, System};
 use super::worktree_writer::{
     self as writer, GITLINK, Job, Kind, Prepared, SYMLINK, Seen, Token, can_replace, parallel, parallel_with, print_of, see,
     sweep_temp,
@@ -283,17 +284,27 @@ impl<'a> Disk<'a> {
             };
             let next = current.join(part);
             if !exact {
-                return if std::fs::symlink_metadata(&next).is_ok() { Look::OtherSpelling } else { Look::Missing };
+                return match std::fs::symlink_metadata(&next) {
+                    Ok(_) => Look::OtherSpelling,
+                    Err(error) if is_absent(&error) => Look::Missing,
+                    Err(_) => Look::Unreadable(self.relative(&next)),
+                };
             }
             if last {
                 let seen = see(&next);
-                return if seen.kind == Kind::Missing { Look::Missing } else { Look::Exact(seen) };
+                return match seen.kind {
+                    Kind::Missing => Look::Missing,
+                    // a name in the listing that cannot be looked at is not "not there"
+                    Kind::Unreadable => Look::Unreadable(self.relative(&next)),
+                    _ => Look::Exact(seen),
+                };
             }
             let known = match self.parts.get(&next) {
                 Some(part) => *part,
                 None => {
                     let judged = match std::fs::symlink_metadata(&next) {
-                        Err(_) => return Look::Missing,
+                        Err(error) if is_absent(&error) => return Look::Missing,
+                        Err(_) => return Look::Unreadable(self.relative(&next)),
                         Ok(meta) if writer::is_link(&meta, &next) => Part::Linked,
                         Ok(meta) if meta.is_dir() => Part::Dir,
                         Ok(_) => Part::File,
@@ -312,27 +323,9 @@ impl<'a> Disk<'a> {
     }
 }
 
-/// Why Windows (or Git) cannot hold `component` as it is, if it cannot.
-fn unholdable(component: &str) -> Option<&'static str> {
-    let folded = component.to_ascii_lowercase();
-    if folded == ".git" || folded == ".git." || folded == ".git " || folded == "git~1" {
-        return Some("a .git folder");
-    }
-    if !cfg!(windows) {
-        return None;
-    }
-    if component.ends_with('.') || component.ends_with(' ') {
-        return Some("a trailing dot or space");
-    }
-    if component.chars().any(|c| (c as u32) < 32 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')) {
-        return Some("a character Windows does not allow in names");
-    }
-    let stem = folded.split('.').next().unwrap_or("");
-    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
-        || (stem.len() == 4
-            && (stem.starts_with("com") || stem.starts_with("lpt"))
-            && stem.as_bytes()[3].is_ascii_digit());
-    reserved.then_some("a reserved device name")
+/// Only this means "there is nothing": a name that cannot be looked at is unknown, not absent.
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
 }
 
 /// Everything below `folder` (relative `relative`) that is not a file `covered` names: untracked and ignored files, and
@@ -365,7 +358,15 @@ fn uncovered_below(
             continue;
         }
         let path = format!("{relative}/{name}");
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            // gone since it was listed: nothing there
+            Err(error) if is_absent(&error) => continue,
+            Err(_) => {
+                unreadable.push(path);
+                continue;
+            }
+        };
         if meta.is_dir() && !writer::is_link(&meta, &entry.path()) {
             if entry.path().join(".git").exists() {
                 out.push((path, true));
@@ -517,6 +518,24 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     let workdir = repo.workdir().ok_or_else(|| {
         unsupported_error(operation.to_string(), "the repository has no working folder; nothing was changed".to_string())
     })?;
+    // The names come from trees, which are data from a server: before any other rule, and on every system, a name that
+    // Git itself would not write (a `..` part, `.git` in any spelling) or that this system cannot hold refuses the
+    // move. libgit2's checkout did this for us; the writer of this engine does not use it.
+    let mut named: Vec<String> = Vec::new();
+    for change in changes {
+        for side in [change.old, change.new].into_iter().flatten() {
+            if let Some(problem) = path_rules::refuse_path(&change.path, side.1, System::here()) {
+                named.push(format!("{} ({problem})", change.path.escape_debug()));
+                break;
+            }
+        }
+    }
+    if !named.is_empty() {
+        return Err(unsupported_error(
+            operation.to_string(),
+            format!("{}: {}; nothing was changed", BYTES, shown(&named)),
+        ));
+    }
     let settings = Settings::read(repo);
     let config = repo.config().and_then(|mut c| c.snapshot()).map_err(|e| super::fatal(&e))?;
     let converter = Converter::from_config(&config)
@@ -564,11 +583,6 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
 
     for change in changes {
         let path = change.path.as_str();
-        // rule 6
-        if let Some(problem) = path.split('/').find_map(unholdable) {
-            found.bytes.push(format!("{path} ({problem})"));
-            continue;
-        }
         // rule 3, first half: the index already has the target's entry
         let staged = index.get_path(Path::new(path), 0).map(|entry| (entry.id, entry.mode));
         if change.new.is_some() && staged == change.new {
@@ -631,10 +645,15 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
             Look::FileAbove(file) => {
                 // a file where a folder is needed: fine when the move removes that file (rule 2 judges it), and a
                 // removal has nothing to write there
-                if change.new.is_some() && !removed.contains(file.as_str()) {
-                    found.unknown.push(file);
+                if change.new.is_none() {
+                    continue;
                 }
-                continue;
+                if !removed.contains(file.as_str()) {
+                    found.unknown.push(file);
+                    continue;
+                }
+                // the file goes first (its own job); this write waits for it, so what is there now is nothing
+                None
             }
             Look::Unreadable(name) => {
                 found.unreadable.push(name);
@@ -660,6 +679,7 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                     seen: Seen { kind: Kind::Missing, len: 0, modified: None },
                     plan: None,
                     already: false,
+                    size: 0,
                 });
             }
             continue;
@@ -681,14 +701,14 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                     uncovered_below(&workdir.join(path), path, &removed, &mut inside, &mut found.unreadable);
                     found.untracked.extend(inside.into_iter().map(|(p, _)| p));
                 }
-                jobs.push(Job { path: path.to_string(), old: change.old, new: change.new, seen, plan: None, already: false });
+                jobs.push(Job { path: path.to_string(), old: change.old, new: change.new, seen, plan: None, already: false, size: 0 });
                 continue;
             }
             if is_dir {
                 found.shape.push(format!("{path} (a folder is there)"));
                 continue;
             }
-            jobs.push(Job { path: path.to_string(), old: change.old, new: change.new, seen, plan: None, already: false });
+            jobs.push(Job { path: path.to_string(), old: change.old, new: change.new, seen, plan: None, already: false, size: 0 });
             to_check.push(jobs.len() - 1);
             continue;
         }
@@ -721,11 +741,11 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
                     }
                 }
             }
-            jobs.push(Job { path: path.to_string(), old: None, new: change.new, seen, plan: None, already: false });
+            jobs.push(Job { path: path.to_string(), old: None, new: change.new, seen, plan: None, already: false, size: 0 });
         } else if staged.is_none() {
             // something untracked is there: only an earlier attempt of this very move may have put it there
             if record.get(path) == Some(&(new_id, new_mode)) {
-                jobs.push(Job { path: path.to_string(), old: None, new: change.new, seen, plan: None, already: false });
+                jobs.push(Job { path: path.to_string(), old: None, new: change.new, seen, plan: None, already: false, size: 0 });
                 maybe_done.push(jobs.len() - 1);
             } else {
                 found.unknown.push(path.to_string());
@@ -777,10 +797,11 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
         .collect();
     let stop = AtomicBool::new(false);
     let stats = parallel(&candidates, &stop, |(at, entry)| {
-        if entry.not_looked_at() {
-            return Stat::Same;
-        }
-        stat_check(&workdir.join(&jobs[*at].path), entry, &jobs[*at].seen, settings.filemode, settings.symlinks, index_time)
+        let checked =
+            stat_check(&workdir.join(&jobs[*at].path), entry, &jobs[*at].seen, settings.filemode, settings.symlinks, index_time);
+        // Git's checkout looks at an assume-unchanged or skip-worktree file by its stat alone (its flags are ignored for
+        // this, and the index refresh does not look at such files): a stat that differs is a change, whatever the content
+        if entry.not_looked_at() && matches!(checked, Stat::Differs) { Stat::Changed } else { checked }
     });
     let mut hashed: Vec<(usize, Entry, Plan)> = Vec::new();
     for ((at, entry), stat) in candidates.iter().zip(stats) {
@@ -817,8 +838,9 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     // a changed file that an earlier attempt of this move wrote is accepted when it holds the target's content
     let mut still_modified = Vec::new();
     let mut accepted: HashSet<String> = HashSet::new();
-    for path in found.modified.drain(..) {
-        let job = jobs.iter().find(|job| job.path == path);
+    let job_at: HashMap<&str, usize> = jobs.iter().enumerate().map(|(at, job)| (job.path.as_str(), at)).collect();
+    let by_path: Vec<Option<&Job>> = found.modified.iter().map(|path| job_at.get(path.as_str()).map(|&at| &jobs[at])).collect();
+    for (path, job) in std::mem::take(&mut found.modified).into_iter().zip(by_path) {
         let ok = job.is_some_and(|job| {
             job.new.is_some_and(|(id, mode)| {
                 record.get(&path) == Some(&(id, mode))
@@ -861,13 +883,16 @@ pub fn prove_move(request: &MoveRequest<'_>, repo: &Repository, index: &Index) -
     // rule 7: everything the move needs is there, and every file it replaces or removes can be
     let odb = repo.odb().map_err(|e| super::fatal(&e))?;
     let mut absent: Vec<String> = Vec::new();
-    for job in &jobs {
+    for job in jobs.iter_mut() {
         if let Some((id, mode)) = job.new
             && mode != GITLINK
             && !job.already
-            && !odb.exists(id)
         {
-            absent.push(job.path.clone());
+            // the header answers both: the object is there, and how large it is (large files are written one at a time)
+            match odb.read_header(id) {
+                Ok((size, _)) => job.size = size as u64,
+                Err(_) => absent.push(job.path.clone()),
+            }
         }
     }
     if !absent.is_empty() {

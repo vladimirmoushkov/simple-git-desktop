@@ -39,6 +39,7 @@ pub mod merge_state;
 pub mod refs;
 pub mod rewrite;
 pub mod worktree_guard;
+pub mod path_rules;
 pub mod worktree_writer;
 
 pub use branches::{

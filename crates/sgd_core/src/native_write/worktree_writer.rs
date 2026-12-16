@@ -19,7 +19,8 @@
 use super::index_txn::Settings;
 use crate::native_patch::convert::{Converter, Plan};
 use git2::{Index, IndexEntry, IndexTime, Oid, Repository};
-use std::collections::HashMap;
+use super::path_rules;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -37,6 +38,8 @@ pub(super) enum Kind {
     File,
     Link,
     Dir,
+    /// The name is there (or may be), but it cannot be looked at: unknown, never "not there".
+    Unreadable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +55,10 @@ pub(super) fn is_link(meta: &std::fs::Metadata, path: &Path) -> bool {
 
 pub(super) fn see(path: &Path) -> Seen {
     match std::fs::symlink_metadata(path) {
-        Err(_) => Seen { kind: Kind::Missing, len: 0, modified: None },
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+            Seen { kind: Kind::Missing, len: 0, modified: None }
+        }
+        Err(_) => Seen { kind: Kind::Unreadable, len: 0, modified: None },
         Ok(meta) => {
             let kind = if is_link(&meta, path) {
                 Kind::Link
@@ -81,6 +87,8 @@ pub(super) struct Job {
     pub seen: Seen,
     /// How the target's content is written (a regular file).
     pub plan: Option<Plan>,
+    /// The size of the blob the target brings (0 for a removal).
+    pub size: u64,
     /// An earlier attempt already wrote it: nothing to write, the index entry is made from the file.
     pub already: bool,
 }
@@ -329,7 +337,8 @@ pub(super) fn load_record(git_dir: &Path) -> HashMap<String, (Oid, u32)> {
     out
 }
 
-fn save_record(git_dir: &Path, jobs: &[Job]) -> std::io::Result<()> {
+/// Every path of the move that has a target is in it, those an earlier try wrote too: a third try must still know them.
+fn save_record(git_dir: &Path, jobs: &[&Job]) -> std::io::Result<()> {
     let mut text = String::from("sgd-written 1\n");
     for job in jobs {
         if let Some((id, mode)) = job.new
@@ -374,6 +383,17 @@ struct Worker<'a> {
     prepared: &'a Prepared,
     repo: Option<Repository>,
     counter: &'a AtomicUsize,
+    /// Paths of the move that another path of the move equals but for ASCII capitals.
+    twins: &'a HashSet<String>,
+}
+
+/// The write paths that share their spelling, but for ASCII capitals, with another write path of the same move.
+fn fold_twins(writes: &[&Job]) -> HashSet<String> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for job in writes {
+        *seen.entry(job.path.to_ascii_lowercase()).or_default() += 1;
+    }
+    writes.iter().filter(|job| seen[&job.path.to_ascii_lowercase()] > 1).map(|job| job.path.clone()).collect()
 }
 
 impl Worker<'_> {
@@ -388,8 +408,9 @@ impl Worker<'_> {
         self.prepared.workdir.join(&job.path)
     }
 
-    /// Checks that nothing from the workdir down to the parent of `path` is a link, creating the missing folders.
-    fn parent(&self, path: &str) -> Result<PathBuf, String> {
+    /// Looks at every folder from the working folder down to the parent of `path`: none may be a link, a junction or
+    /// a file. With `create` the missing ones are made; without it a missing one answers `None` (nothing is there).
+    fn walk_parents(&self, path: &str, create: bool) -> Result<Option<PathBuf>, String> {
         let mut current = self.prepared.workdir.clone();
         let parts: Vec<&str> = path.split('/').collect();
         for part in &parts[..parts.len() - 1] {
@@ -405,6 +426,7 @@ impl Worker<'_> {
                         }
                         break;
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&current) {
                         Ok(()) => {}
                         // another worker made it: look again
@@ -415,11 +437,21 @@ impl Worker<'_> {
                 }
             }
         }
-        Ok(current)
+        Ok(Some(current))
+    }
+
+    fn parent(&self, path: &str) -> Result<PathBuf, String> {
+        self.walk_parents(path, true).map(|folder| folder.expect("created"))
     }
 
     fn remove(&mut self, job: &Job) -> Outcome {
         let path = self.target(job);
+        // a folder above may have been replaced by a link (or moved away) since the proof: never remove through one
+        match self.walk_parents(&job.path, false) {
+            Ok(None) => return Outcome::Removed,
+            Ok(Some(_)) => {}
+            Err(reason) => return Outcome::Kept(format!("{} was left as it is ({reason})", job.path)),
+        }
         let now = see(&path);
         if now.kind == Kind::Missing {
             return Outcome::Removed;
@@ -452,6 +484,14 @@ impl Worker<'_> {
         let (id, mode) = job.new.expect("a write has a target");
         let path = self.target(job);
         if job.already {
+            // the content was compared in the proof: the file must still be the one the proof saw, or a save in between
+            // would be recorded as unchanged
+            if see(&path) != job.seen {
+                return Outcome::Kept(format!(
+                    "{} changed while the branch was being switched and was left as it is; it shows as changed",
+                    job.path
+                ));
+            }
             return match std::fs::symlink_metadata(&path) {
                 Ok(meta) => Outcome::Wrote(entry_from(&job.path, mode, id, Some(&stat_of(&meta)))),
                 Err(error) => Outcome::Failed(format!("{} could not be looked at ({error})", job.path)),
@@ -491,6 +531,12 @@ impl Worker<'_> {
             let folder_went = job.seen.kind == Kind::Dir && matches!(now.kind, Kind::Dir | Kind::Missing);
             if !folder_went {
                 let _ = std::fs::remove_file(&temporary);
+                if self.twins.contains(&job.path) && now.kind != Kind::Missing {
+                    return Outcome::Kept(format!(
+                        "{} differs only in capitals from another file of the branch, and this disk holds only one of them; it was not written",
+                        job.path
+                    ));
+                }
                 return Outcome::Kept(format!(
                     "{} changed while the branch was being switched and was left as it is; it shows as changed",
                     job.path
@@ -503,6 +549,11 @@ impl Worker<'_> {
         }
         if now.kind != Kind::Missing && now.kind != Kind::Dir {
             clear_readonly(&path);
+            // Windows does not replace a link to a folder by renaming over it, nor a file by a link to a folder
+            #[cfg(windows)]
+            if now.kind == Kind::Link || mode == SYMLINK {
+                let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path));
+            }
         }
         let renamed = super::index_txn::rename_with_retry(&temporary, &path, std::time::Duration::from_millis(300));
         if let Err(error) = renamed {
@@ -520,18 +571,19 @@ impl Worker<'_> {
         }
     }
 
-    /// Writes the content (or the link) to `temporary`; the metadata of what was made.
+    /// Writes the content (or the link) to `temporary`; the metadata of what was made. The blob is read in place and
+    /// copied only when the conversion changes it.
     fn make_temporary(&mut self, job: &Job, temporary: &Path, id: Oid, mode: u32) -> std::io::Result<std::fs::Metadata> {
         let other = |text: String| std::io::Error::other(text);
-        let blob_bytes = {
-            let repo = self.repo().map_err(other)?;
-            repo.find_blob(id).map(|blob| blob.content().to_vec()).map_err(|e| std::io::Error::other(e.message().to_string()))?
-        };
+        let converter = self.prepared.converter;
+        let symlinks = self.prepared.settings.symlinks;
+        let repo = self.repo().map_err(other)?;
+        let blob = repo.find_blob(id).map_err(|e| std::io::Error::other(e.message().to_string()))?;
         if mode == SYMLINK {
-            return self.make_link(&blob_bytes, temporary);
+            return make_link(blob.content(), temporary, symlinks);
         }
         let plan = job.plan.unwrap_or(Plan { crlf: crate::native_patch::convert::Crlf::Binary, ident: false });
-        let content = self.prepared.converter.to_worktree(plan, &blob_bytes, id);
+        let content = converter.to_worktree(plan, blob.content(), id);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -544,29 +596,48 @@ impl Worker<'_> {
         drop(file);
         std::fs::symlink_metadata(temporary)
     }
+}
 
-    fn make_link(&mut self, target_text: &[u8], temporary: &Path) -> std::io::Result<std::fs::Metadata> {
-        if self.prepared.settings.symlinks {
-            let text = std::str::from_utf8(target_text)
-                .map_err(|_| std::io::Error::other("the link's target is not text".to_string()))?;
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(text, temporary)?;
-            #[cfg(windows)]
-            {
-                // Windows resolves a link's target only with backslashes in it; Git writes it that way too
-                let text = text.replace('/', "\\");
-                let folder = temporary.parent().unwrap_or(Path::new("")).join(&text);
-                if folder.is_dir() {
-                    std::os::windows::fs::symlink_dir(&text, temporary)?;
-                } else {
-                    std::os::windows::fs::symlink_file(&text, temporary)?;
-                }
-            }
-        } else {
-            std::fs::write(temporary, target_text)?;
-        }
-        std::fs::symlink_metadata(temporary)
+/// What a link must be made as on Windows, which needs to know whether it points to a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) enum LinkAs {
+    File,
+    Folder,
+}
+
+/// Decides it from the target's text and what `is_folder` says about the target (asked for a path below `base`, the
+/// folder the link is in). A target that is absolute, rooted, has a drive or is a network path (`\\server\share`,
+/// `//server/share`) is never looked at: Windows would contact that server, and may sign in to it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn link_kind(target: &str, base: &Path, is_folder: impl Fn(&Path) -> bool) -> LinkAs {
+    let text = target.replace('/', "\\");
+    if text.starts_with('\\') || text.contains(':') {
+        return LinkAs::File;
     }
+    if is_folder(&base.join(&text)) { LinkAs::Folder } else { LinkAs::File }
+}
+
+fn make_link(target_text: &[u8], temporary: &Path, symlinks: bool) -> std::io::Result<std::fs::Metadata> {
+    if symlinks {
+        let text = std::str::from_utf8(target_text)
+            .map_err(|_| std::io::Error::other("the link's target is not text".to_string()))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(text, temporary)?;
+        #[cfg(windows)]
+        {
+            // Windows resolves a link's target only with backslashes in it; Git writes it that way too
+            let text_here = text.replace('/', "\\");
+            let base = temporary.parent().unwrap_or(Path::new(""));
+            match link_kind(text, base, |target| target.is_dir()) {
+                LinkAs::Folder => std::os::windows::fs::symlink_dir(&text_here, temporary)?,
+                LinkAs::File => std::os::windows::fs::symlink_file(&text_here, temporary)?,
+            }
+        }
+    } else {
+        std::fs::write(temporary, target_text)?;
+    }
+    std::fs::symlink_metadata(temporary)
 }
 
 fn rel(workdir: &Path, path: &Path) -> String {
@@ -644,6 +715,59 @@ pub(super) fn parallel_with<T: Sync, R: Send, S>(
 
 // -------------------------------------------------------------------------------------------------------- apply
 
+/// Files above this size are written one at a time.
+const LARGE_FILE: u64 = 16 * 1024 * 1024;
+
+/// The path `target` names when read from the folder of the link at `link` (both with `/`), without `.` and `..`.
+fn resolve_link(link: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = link.split('/').collect();
+    parts.pop();
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// The links in an order in which a link comes after the links its target goes through (a link to a link, or to a file
+/// below a link to a folder). A cycle is written in the order given.
+fn order_links<'a>(repo: Option<&Repository>, links: &[&'a Job]) -> Vec<&'a Job> {
+    if links.len() < 2 || links.len() > 2000 {
+        return links.to_vec();
+    }
+    let resolved: Vec<Option<String>> = links
+        .iter()
+        .map(|job| {
+            let (id, _) = job.new?;
+            let blob = repo?.find_blob(id).ok()?;
+            let text = std::str::from_utf8(blob.content()).ok()?;
+            Some(resolve_link(&job.path, text))
+        })
+        .collect();
+    let through = |target: &str, link: &str| target == link || target.starts_with(&format!("{link}/"));
+    let mut remaining: Vec<usize> = (0..links.len()).collect();
+    let mut out: Vec<usize> = Vec::new();
+    while !remaining.is_empty() {
+        let (ready, waiting): (Vec<usize>, Vec<usize>) = remaining.iter().partition(|&&at| {
+            !remaining
+                .iter()
+                .any(|&other| other != at && resolved[at].as_deref().is_some_and(|target| through(target, &links[other].path)))
+        });
+        if ready.is_empty() {
+            out.extend(waiting);
+            break;
+        }
+        out.extend(ready);
+        remaining = waiting;
+    }
+    out.into_iter().map(|at| links[at]).collect()
+}
+
 /// Carries out the move of `token` in the working folder and in `index` (the locked copy), without saving the index.
 /// Removals come first (then the folders they leave empty), then the writes.
 pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
@@ -654,21 +778,26 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
     let mut changed = false;
     let writes: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_some()).collect();
     let removals: Vec<&Job> = prepared.jobs.iter().filter(|job| job.new.is_none()).collect();
-    if writes.iter().any(|job| !job.already) {
-        let wanted: Vec<&Job> = writes.iter().copied().filter(|job| !job.already).collect();
-        let owned: Vec<Job> = wanted
-            .iter()
-            .map(|job| Job { path: job.path.clone(), old: job.old, new: job.new, seen: job.seen, plan: job.plan, already: false })
-            .collect();
-        if let Err(error) = save_record(&prepared.git_dir, &owned) {
-            return Err(Stopped {
-                notices,
-                cause: format!("the record of the files to write could not be saved ({error})"),
-                changed: false,
-            });
-        }
+    if prepared.jobs.iter().any(|job| !path_rules::only_plain_components(&job.path)) {
+        // the writer's own lock, whatever the proof said: a path that is not one plain name below another leaves
+        let bad = prepared.jobs.iter().find(|job| !path_rules::only_plain_components(&job.path)).map(|job| job.path.escape_debug().to_string());
+        return Err(Stopped {
+            notices,
+            cause: format!("{} is not a plain name inside the working folder", bad.unwrap_or_default()),
+            changed: false,
+        });
     }
-    let make_worker = || Worker { prepared: &prepared, repo: None, counter: &counter };
+    if writes.iter().any(|job| !job.already)
+        && let Err(error) = save_record(&prepared.git_dir, &writes)
+    {
+        return Err(Stopped {
+            notices,
+            cause: format!("the record of the files to write could not be saved ({error})"),
+            changed: false,
+        });
+    }
+    let twins = fold_twins(&writes);
+    let make_worker = || Worker { prepared: &prepared, repo: None, counter: &counter, twins: &twins };
     let injected = |name: &str, changed: bool, notices: Vec<String>| -> Result<(), Stopped> {
         super::failpoint(name).map_err(|error| Stopped { notices, cause: error.to_string(), changed })
     };
@@ -722,17 +851,63 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
         return Err(Stopped { notices, cause: format!("the disk is full ({cause})"), changed });
     }
 
-    // 2. writes
+    // 2. writes: the files first (the small ones by several workers, the large ones one at a time: each worker holds a
+    // whole file and its converted copy), then the links, which Windows must make as links to a file or to a folder
+    // and can only decide once the targets are there, a link to another link last
     injected("worktree:writes", changed, notices.clone())?;
-    let answers = parallel_with(&writes, &stop, make_worker, |worker, job| {
-        let outcome = worker.write(job);
-        if matches!(outcome, Outcome::Full(_)) {
-            stop.store(true, Ordering::Relaxed);
+    let (links, files): (Vec<&Job>, Vec<&Job>) = writes.iter().copied().partition(|job| job.new.is_some_and(|(_, mode)| mode == SYMLINK));
+    let (large, small): (Vec<&Job>, Vec<&Job>) = files.into_iter().partition(|job| job.size > LARGE_FILE);
+    let run = |group: &[&Job]| -> Vec<(usize, Option<Outcome>)> {
+        let answers = parallel_with(group, &stop, make_worker, |worker, job| {
+            let outcome = worker.write(job);
+            if matches!(outcome, Outcome::Full(_)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            outcome
+        });
+        answers.into_iter().enumerate().collect()
+    };
+    let mut done: Vec<(&Job, Option<Outcome>)> = Vec::new();
+    for (job, (_, answer)) in small.iter().zip(run(&small)) {
+        done.push((job, answer));
+    }
+    if !stop.load(Ordering::Relaxed) {
+        // one worker at a time: `parallel_with` over a single item runs on the calling thread
+        for job in &large {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut worker = make_worker();
+            let outcome = worker.write(job);
+            if matches!(outcome, Outcome::Full(_)) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            done.push((job, Some(outcome)));
         }
-        outcome
-    });
+    }
+    if !stop.load(Ordering::Relaxed) {
+        let order_repo = Repository::open(&prepared.workdir).ok();
+        let ordered = order_links(order_repo.as_ref(), &links);
+        if cfg!(windows) {
+            let mut worker = make_worker();
+            for job in &ordered {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let outcome = worker.write(job);
+                if matches!(outcome, Outcome::Full(_)) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                done.push((job, Some(outcome)));
+            }
+        } else {
+            for (job, (_, answer)) in ordered.iter().zip(run(&ordered)) {
+                done.push((job, answer));
+            }
+        }
+    }
     let mut entries: Vec<IndexEntry> = Vec::new();
-    for (job, answer) in writes.iter().zip(answers) {
+    for (job, answer) in done {
         match answer {
             Some(Outcome::Wrote(entry)) => entries.push(entry),
             Some(Outcome::WroteUntrusted(entry)) => {
@@ -772,4 +947,59 @@ pub fn apply(token: Token, index: &mut Index) -> Result<Applied, Stopped> {
         }
     }
     Ok(Applied { notices })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_a_folder_link_only_when_a_relative_target_is_a_folder() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let folder = |path: &Path| {
+            asked.borrow_mut().push(path.to_path_buf());
+            true
+        };
+        let base = Path::new("base");
+        assert_eq!(link_kind("sub/dir", base, &folder), LinkAs::Folder);
+        assert_eq!(asked.borrow().len(), 1);
+        for never_looked_at in [
+            "\\\\server\\share\\x",
+            "//server/share/x",
+            "/rooted/x",
+            "\\rooted\\x",
+            "C:\\x",
+            "c:/x",
+            "D:rel",
+        ] {
+            asked.borrow_mut().clear();
+            assert_eq!(link_kind(never_looked_at, base, &folder), LinkAs::File, "{never_looked_at}");
+            assert!(asked.borrow().is_empty(), "{never_looked_at} must not be looked at");
+        }
+        assert_eq!(link_kind("sub/file", base, |_| false), LinkAs::File);
+    }
+
+    #[test]
+    fn a_links_target_is_read_from_the_folder_the_link_is_in() {
+        assert_eq!(resolve_link("a/b/l", "c/d"), "a/b/c/d");
+        assert_eq!(resolve_link("a/b/l", "../c"), "a/c");
+        assert_eq!(resolve_link("l", "./x\\y"), "x/y");
+        assert_eq!(resolve_link("a/l", "../../x"), "x");
+    }
+
+    #[test]
+    fn two_names_that_differ_only_in_capitals_are_twins() {
+        let job = |path: &str| Job {
+            path: path.to_string(),
+            old: None,
+            new: None,
+            seen: Seen { kind: Kind::Missing, len: 0, modified: None },
+            plan: None,
+            size: 0,
+            already: false,
+        };
+        let (a, b, c) = (job("d/Read.txt"), job("d/read.TXT"), job("d/other"));
+        let twins = fold_twins(&[&a, &b, &c]);
+        assert!(twins.contains("d/Read.txt") && twins.contains("d/read.TXT") && !twins.contains("d/other"));
+    }
 }

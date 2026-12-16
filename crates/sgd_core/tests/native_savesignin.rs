@@ -134,3 +134,26 @@ fn a_sign_in_the_server_answered_with_data_is_saved() {
     assert_eq!(git.save_session_sign_in(&service, USER, false).unwrap(), SaveOutcome::Saved);
     assert_eq!(store.entries.lock().unwrap().len(), 1);
 }
+
+/// A push whose first POST was answered 401, and whose POST with the typed sign-in was answered 500 at once: the error is
+/// the server's 500, not "failed to write final chunk: The parameter is incorrect" (the write failed because the server had
+/// answered). Nothing is saved.
+#[test]
+fn a_push_the_server_answers_with_a_500_after_the_sign_in_shows_the_500() {
+    gated!();
+    let scratch = Scratch::new("push500");
+    let server = harness::fixture("push500", &["--mode", "pushauth", "--status", "500"]);
+    let address = format!("http://127.0.0.1:{}/a.git", server.port);
+    let store = Arc::new(Memory::default());
+    let git = engine(&store);
+    let service = format!("http://127.0.0.1:{}", server.port);
+    git.set_session_credential(&service, USER, PASSWORD);
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &address]);
+    let location = git.open(&work).unwrap();
+    let error = format!("{:#}", git.push(&location, "main", Some("origin"), None).unwrap_err());
+    assert!(!error.contains("final chunk") && !error.contains("parameter is incorrect"), "{error}");
+    assert!(error.contains("500"), "the server's answer is not in the error: {error}");
+    assert_eq!(git.save_session_sign_in(&service, USER, false).unwrap(), SaveOutcome::NotAccepted);
+    assert!(store.entries.lock().unwrap().is_empty());
+}

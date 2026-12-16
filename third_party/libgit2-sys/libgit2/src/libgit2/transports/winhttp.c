@@ -798,6 +798,30 @@ static int winhttp_failure(const char *what, DWORD code)
 	return -1;
 }
 
+/*
+ * Simple Git Desktop: a write to the request that failed. A server that answers before it has read the whole body (a 500
+ * after a replayed POST, say) makes the write fail with "The parameter is incorrect"; the answer is what the person needs.
+ * When the response can be read and is not a 200, the error is the usual "request failed with status code".
+ */
+static int winhttp_write_failure(HINTERNET request, const char *what, DWORD code)
+{
+	DWORD status_code = 0, status_code_length = sizeof(status_code);
+
+	if (code != ERROR_WINHTTP_TIMEOUT &&
+		WinHttpReceiveResponse(request, 0) &&
+		WinHttpQueryHeaders(request,
+			WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+			WINHTTP_HEADER_NAME_BY_INDEX,
+			&status_code, &status_code_length,
+			WINHTTP_NO_HEADER_INDEX) &&
+		status_code != HTTP_STATUS_OK) {
+		git_error_set(GIT_ERROR_HTTP, "request failed with status code: %lu", status_code);
+		return -1;
+	}
+
+	return winhttp_failure(what, code);
+}
+
 static int write_chunk(HINTERNET request, const char *buffer, size_t len)
 {
 	DWORD bytes_written;
@@ -813,7 +837,7 @@ static int write_chunk(HINTERNET request, const char *buffer, size_t len)
 		git_str_cstr(&buf),	(DWORD)git_str_len(&buf),
 		&bytes_written)) {
 		git_str_dispose(&buf);
-		return winhttp_failure("failed to write chunk header", GetLastError());
+		return winhttp_write_failure(request, "failed to write chunk header", GetLastError());
 	}
 
 	git_str_dispose(&buf);
@@ -822,14 +846,14 @@ static int write_chunk(HINTERNET request, const char *buffer, size_t len)
 	if (!WinHttpWriteData(request,
 		buffer, (DWORD)len,
 		&bytes_written)) {
-		return winhttp_failure("failed to write chunk", GetLastError());
+		return winhttp_write_failure(request, "failed to write chunk", GetLastError());
 	}
 
 	/* Chunk footer */
 	if (!WinHttpWriteData(request,
 		"\r\n", 2,
 		&bytes_written)) {
-		return winhttp_failure("failed to write chunk footer", GetLastError());
+		return winhttp_write_failure(request, "failed to write chunk footer", GetLastError());
 	}
 
 	return 0;
@@ -1339,7 +1363,7 @@ replay:
 			if (!WinHttpWriteData(s->request,
 				"0\r\n\r\n", 5,
 				&bytes_written)) {
-				return winhttp_failure("failed to write final chunk", GetLastError());
+				return winhttp_write_failure(s->request, "failed to write final chunk", GetLastError());
 			}
 		}
 		else if (s->post_body) {
@@ -1371,7 +1395,7 @@ replay:
 				if (!WinHttpWriteData(s->request, buffer,
 					bytes_read, &bytes_written)) {
 					git__free(buffer);
-					return winhttp_failure("failed to write data", GetLastError());
+					return winhttp_write_failure(s->request, "failed to write data", GetLastError());
 				}
 
 				len -= bytes_read;

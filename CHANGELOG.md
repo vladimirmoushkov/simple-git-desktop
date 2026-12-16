@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- A push that the server answers with an error (a 500, say) after you signed in shows that answer, not "failed to write final chunk: The parameter is incorrect".
 - A server that redirects a clone, fetch, push or connection check to an address that does not end with the one asked for (`.../info/refs?service=...`) is refused at once with Git's sentence ("unable to update url base from redirection"), instead of sending the next requests to wrong addresses.
 - An SSH agent that is running but cannot list its keys no longer stops the key file from being tried.
 - A clone that was killed or lost to a crash left a hidden `.sgd-…` folder beside its destination. The next clone into the same folder removes it, but only when the app can be certain the folder is its own: the name and a marker file beside it match, and no running clone holds the marker. Folders from earlier versions have no marker; they are left, and the clone's notice names them.

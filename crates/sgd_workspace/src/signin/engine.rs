@@ -75,6 +75,8 @@ mod fake {
         /// Makes `save_accepted` fail with this text, or come back with it as a notice (`save_notice`).
         pub save_error: Mutex<Option<String>>,
         pub save_notice: Mutex<Option<String>>,
+        /// Makes `save_accepted` say the server never accepted the sign-in: nothing is saved, the notice is returned.
+        pub not_accepted: Mutex<bool>,
         /// What the person took back in Settings: `windows:<origin>` and `certificate:<host>:<port>`.
         pub forgotten: Mutex<Vec<String>>,
         /// Every call, in order, for tests that check what happens before what.
@@ -147,6 +149,9 @@ mod fake {
             self.events.lock().expect("not poisoned").push("save".to_string());
             if let Some(text) = self.save_error.lock().expect("not poisoned").clone() {
                 anyhow::bail!(text);
+            }
+            if *self.not_accepted.lock().expect("not poisoned") {
+                return Ok(Some("The sign-in was not saved: the server did not accept it in this operation.".into()));
             }
             self.saved.lock().expect("not poisoned").push((url.to_string(), username.to_string()));
             Ok(self.save_notice.lock().expect("not poisoned").clone())

@@ -159,6 +159,9 @@ impl SignInEngine for CoreEngine {
             SaveOutcome::KeptForSession => {
                 Some("No password store is available here. Your sign-in is kept until the app closes.".to_string())
             }
+            SaveOutcome::NotAccepted => {
+                Some("The sign-in was not saved: the server did not accept it in this operation.".to_string())
+            }
         })
     }
 

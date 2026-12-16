@@ -291,6 +291,9 @@ pub(crate) struct NetworkSettings {
     /// Sign-ins a server rejected in this session (service, sign-in): they are not sent again, and stay where they are
     /// saved until the person decides to remove or replace them.
     rejected: Mutex<Vec<(String, StoredCredential)>>,
+    /// The sign-in last sent to each server (service, sign-in) and not refused since: the one a server accepted, when
+    /// the operation went on after it. Only such a sign-in is saved when the person asked to keep it.
+    sent: Mutex<Vec<(String, StoredCredential)>>,
     passphrases: Mutex<HashMap<PathBuf, String>>,
     /// The server certificates the person decided to trust, each for one host and port only.
     trusted_certificates: Mutex<Vec<(String, u16, Vec<u8>)>>,
@@ -467,9 +470,30 @@ impl NetworkSettings {
         Ok(found)
     }
 
+    /// `credential` was sent to the server of `url`: it counts as accepted until the server refuses it.
+    pub(crate) fn note_sent(&self, url: &str, credential: &StoredCredential) {
+        let Some((service, _)) = service_of(url) else { return };
+        let mut sent = self.sent.lock().unwrap();
+        sent.retain(|(known, _)| *known != service);
+        sent.push((service, credential.clone()));
+    }
+
+    /// The server refused `credential`: it was not accepted.
+    pub(crate) fn forget_sent(&self, url: &str, credential: &StoredCredential) {
+        let Some((service, _)) = service_of(url) else { return };
+        self.sent.lock().unwrap().retain(|(known, c)| !(*known == service && c == credential));
+    }
+
+    /// Whether `credential` is the one sent last to the server of `url` and not refused since.
+    pub(crate) fn was_accepted(&self, url: &str, credential: &StoredCredential) -> bool {
+        let Some((service, _)) = service_of(url) else { return false };
+        self.sent.lock().unwrap().iter().any(|(known, c)| *known == service && c == credential)
+    }
+
     /// A server answered `credential` (sent for `url`) with a refusal: it is not offered again in this session.
     pub(crate) fn mark_rejected(&self, url: &str, credential: &StoredCredential) {
         let Some((service, _)) = service_of(url) else { return };
+        self.forget_sent(url, credential);
         let mut rejected = self.rejected.lock().unwrap();
         if !rejected.iter().any(|(known, c)| *known == service && c == credential) {
             rejected.push((service, credential.clone()));
@@ -496,6 +520,8 @@ pub enum SaveOutcome {
     Saved,
     /// There is no password store at the moment (a Linux desktop without one): the sign-in stays until the app closes.
     KeptForSession,
+    /// The server did not accept this sign-in in the operation (another one got in, or none was needed): nothing saved.
+    NotAccepted,
 }
 
 /// How long a connection may take to be made, and how long a silent server is waited for (per wait, not in total).
@@ -718,7 +744,8 @@ impl Git {
     }
 
     /// Saves the sign-in the person gave for this session (`set_session_credential`) in the sign-in store. The flow
-    /// calls it only after the server accepted that sign-in. A system with no password store at the moment keeps the
+    /// calls it when the operation ended after the server was given that sign-in; it is saved only if the server did
+    /// not refuse it ([`SaveOutcome::NotAccepted`] otherwise). A system with no password store at the moment keeps the
     /// sign-in for this run only: that is [`SaveOutcome::KeptForSession`], not an error.
     pub fn save_session_sign_in(&self, url: &str, username: &str) -> Result<SaveOutcome> {
         let Some((service, _)) = service_of(url) else {
@@ -735,6 +762,9 @@ impl Git {
         let Some(credential) = credential else {
             return Err(crate::cancel::invalid_argument("There is no sign-in of this session to save."));
         };
+        if !self.network().was_accepted(url, &credential) {
+            return Ok(SaveOutcome::NotAccepted);
+        }
         if !self.network().store().available() {
             return Ok(SaveOutcome::KeptForSession);
         }
@@ -960,6 +990,13 @@ mod tests {
         let git = engine(store.clone());
         git.set_session_credential("https://example.com/r.git", "ann", "pw");
         assert!(store.entries.lock().unwrap().is_empty(), "nothing is saved before the caller says so");
+        assert_eq!(
+            git.save_session_sign_in("https://example.com/r.git", "ann").unwrap(),
+            SaveOutcome::NotAccepted,
+            "a sign-in no server accepted is not saved"
+        );
+        git.network()
+            .note_sent("https://example.com/r.git", &StoredCredential { username: "ann".into(), secret: "pw".into() });
         assert_eq!(git.save_session_sign_in("https://example.com/r.git", "ann").unwrap(), SaveOutcome::Saved);
         assert_eq!(store.entries.lock().unwrap()[0].1.secret, "pw");
         assert!(git.save_session_sign_in("https://example.com/r.git", "bob").is_err(), "no such sign-in");

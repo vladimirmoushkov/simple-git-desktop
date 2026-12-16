@@ -9,6 +9,9 @@
 
 ### Fixed
 
+- A sign-in you ask to save is saved only if the server accepted it: a password the server refused is no longer saved over the old one because another saved account got in, and the tick is honoured (or its failure said) when the operation then fails for another reason, such as a refused push.
+- A half-typed address (`https://`, `https:///x.git`) is refused with a sentence, and the Clone dialog says so while you type, instead of ending the app.
+- The clone's attribute rewrite no longer follows a link: a repository with a link and a folder whose names differ only in capitals could overwrite a file outside the clone or `.git/config`. Files it cannot rewrite safely stay as checked out and are named in the notice.
 - A branch name or a refusal text from a server that is not valid UTF-8 no longer ends the app. A reference whose name is not text is left out of a fetch and named in a warning (its name shown with replacement characters), and a refused push always shows the server's reason.
 - A status Git could answer for most files no longer refuses everything: a file the built-in engine cannot read exactly (an index entry it does not read, an attribute rule it does not apply, an LFS file it cannot compare) is named in the status row with its reason, and every other row is listed and acts as Git's. The checkout opens even when the whole status is refused: History, branches and the stash list work, and Changes says why.
 - An empty repository on any branch name, a file deleted from the index and still on disk, names that differ only in capitals on Windows and macOS, a repository with replace refs or grafts, and commits in Latin-1 or Windows-1252 are read as Git reads them (or refused by name).

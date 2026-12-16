@@ -437,6 +437,7 @@ impl<'a> Link<'a> {
             };
             if let Some(candidate) = next {
                 self.state.tried_http.borrow_mut().push(candidate.clone());
+                self.network().note_sent(url, &candidate);
                 return Cred::userpass_plaintext(&candidate.username, &candidate.secret);
             }
         }
@@ -760,6 +761,11 @@ impl<'a> Link<'a> {
         if error.code() == git2::ErrorCode::Auth || lower.contains("authentication") || lower.contains("401") {
             if !self.is_ssh() {
                 let url = self.state.current_url.borrow().clone().unwrap_or_else(|| self.display_url.clone());
+                // the server's last answer was a refusal: what was sent last was not accepted
+                let sent_last = self.state.tried_http.borrow().last().cloned();
+                if let Some(last) = &sent_last {
+                    self.network().forget_sent(&url, last);
+                }
                 return NeedsSignIn {
                     saved_refused: self.state.http_tries.get() != 0 && self.refused_one_is_saved(&url),
                     username_locked: self.state.address_user.borrow().is_some(),
@@ -917,6 +923,92 @@ mod tests {
         let git = Git::native(Vec::new());
         git.set_credential_store(std::sync::Arc::new(Empty));
         git
+    }
+
+    /// A sign-in store in memory that can be written (no test touches a real one).
+    #[derive(Debug, Default)]
+    struct Kept {
+        entries: std::sync::Mutex<Vec<(String, StoredCredential)>>,
+    }
+
+    impl crate::CredentialStore for Kept {
+        fn writable(&self) -> bool {
+            true
+        }
+
+        fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+            Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+            Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+        }
+
+        fn save(&self, service: &str, credential: &StoredCredential) -> Result<(), String> {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|(known, _)| known != service);
+            entries.push((service.to_string(), credential.clone()));
+            Ok(())
+        }
+    }
+
+    fn account(user: &str, secret: &str) -> StoredCredential {
+        StoredCredential { username: user.to_string(), secret: secret.to_string() }
+    }
+
+    /// R4 of the second recheck. "The operation succeeded" was taken for "the typed password was accepted": when the typed
+    /// password was refused and a saved account then got in (the second of the two tries before the dialog), the refused
+    /// password was saved over the old one. Only the sign-in the server accepted is saved.
+    #[test]
+    fn a_sign_in_another_account_got_in_with_is_not_taken_for_the_typed_one_that_was_refused() {
+        let url = "https://example.test/r.git";
+        let store = std::sync::Arc::new(Kept::default());
+        store.entries.lock().unwrap().push(("https://bob@example.test".into(), account("bob", "pw-bob")));
+        let git = Git::native(Vec::new());
+        git.set_credential_store(store.clone());
+        git.set_session_credential(url, "ann", "typed-and-refused");
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        // the server refuses ann (the typed one, sent first) and lets bob (saved) in
+        for _ in 0..2 {
+            assert!(link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        }
+        let sent: Vec<String> = link.state.tried_http.borrow().iter().map(|c| c.username.clone()).collect();
+        assert_eq!(sent, ["ann", "bob"]);
+        assert_eq!(git.save_session_sign_in(url, "ann").unwrap(), crate::SaveOutcome::NotAccepted);
+        assert!(
+            store.entries.lock().unwrap().iter().all(|(_, c)| c.username != "ann"),
+            "the refused password was saved"
+        );
+        assert_eq!(git.rejected_sign_ins().len(), 1, "ann stays refused");
+    }
+
+    /// The typed sign-in that the server accepted is saved; one the server refused at the end of the operation is not,
+    /// although the connection went on to another request.
+    #[test]
+    fn the_sign_in_the_server_accepted_is_saved_and_the_last_refused_one_is_not() {
+        let url = "https://example.test/r.git";
+        let store = std::sync::Arc::new(Kept::default());
+        let git = Git::native(Vec::new());
+        git.set_credential_store(store.clone());
+        git.set_session_credential(url, "ann", "typed");
+        let config = git2::Config::new().unwrap();
+        let cancel = Cancel::new();
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        assert_eq!(git.save_session_sign_in(url, "ann").unwrap(), crate::SaveOutcome::Saved);
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        // the server refused it on the next request and gave up: nothing is saved for a later attempt
+        let git = Git::native(Vec::new());
+        git.set_credential_store(std::sync::Arc::new(Kept::default()));
+        git.set_session_credential(url, "ann", "typed");
+        let link = Link::new(&git, &config, url, None, &cancel).unwrap();
+        assert!(link.http_credentials(url, None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
+        let refused =
+            link.map_error(git2::Error::new(git2::ErrorCode::Auth, git2::ErrorClass::Http, "authentication required"));
+        assert!(crate::needs_sign_in(&refused).is_some());
+        assert_eq!(git.save_session_sign_in(url, "ann").unwrap(), crate::SaveOutcome::NotAccepted);
     }
 
     fn typed_sign_in(link: &Link<'_>) -> NeedsSignIn {

@@ -103,7 +103,12 @@ impl SignInFlow {
             if is_cancelled(&error) || cancel.is_cancelled() {
                 return Err(error);
             }
-            let Some(request) = self.engine.classify(&error) else { return Err(error) };
+            let Some(request) = self.engine.classify(&error) else {
+                // The operation failed for another reason (a refused push, a lost connection). If the server had
+                // accepted the sign-in before that, the person's tick is honoured; the engine says if it had not.
+                self.keep_accepted(to_save.take(), cx).await;
+                return Err(error);
+            };
             if prompts >= MAX_PROMPTS {
                 return Err(error);
             }

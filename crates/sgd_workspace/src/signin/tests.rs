@@ -539,14 +539,36 @@ async fn a_sign_in_is_saved_after_the_server_accepted_it_and_not_before(cx: &mut
 async fn a_sign_in_the_server_refused_or_that_was_not_ticked_is_not_saved(cx: &mut TestAppContext) {
     // ticked, but the operation does not succeed with it
     let h = harness(cx, true);
+    *h.engine.not_accepted.lock().unwrap() = true;
     let error = sign_in_then(cx, &h, true, || Err(anyhow::anyhow!("The remote is gone."))).await.unwrap_err();
     assert!(error.to_string().contains("gone"));
     assert!(h.engine.saved().is_empty(), "nothing is saved for a sign-in that never worked");
-    assert_eq!(h.engine.events(), ["apply credentials"]);
+    // the engine was asked, said the server never accepted it, and the person is told
+    assert_eq!(h.engine.events(), ["apply credentials", "save"]);
+    assert_eq!(h.flow.take_warnings().len(), 1);
     // not ticked
     let h = harness(cx, true);
     sign_in_then(cx, &h, false, || Ok(1)).await.unwrap();
     assert!(h.engine.saved().is_empty());
+    assert_eq!(h.engine.events(), ["apply credentials"]);
+}
+
+/// R4 (low): the Save tick was lost without a word when the operation then failed for another reason, such as a rejected
+/// push, although the server had accepted the sign-in.
+#[gpui::test]
+async fn a_sign_in_the_server_accepted_is_saved_although_the_operation_then_failed_for_another_reason(
+    cx: &mut TestAppContext,
+) {
+    let h = harness(cx, true);
+    let error =
+        sign_in_then(cx, &h, true, || Err(anyhow::anyhow!("remote: pre-receive hook declined"))).await.unwrap_err();
+    assert!(error.to_string().contains("declined"));
+    assert_eq!(h.engine.events(), ["apply credentials", "save"]);
+    assert_eq!(h.engine.saved(), [("https://git.example.com/team/repo.git".to_string(), "ada".to_string())]);
+    assert!(h.flow.take_warnings().is_empty());
+    // not ticked: nothing is asked of the engine
+    let h = harness(cx, true);
+    sign_in_then(cx, &h, false, || Err(anyhow::anyhow!("declined"))).await.unwrap_err();
     assert_eq!(h.engine.events(), ["apply credentials"]);
 }
 

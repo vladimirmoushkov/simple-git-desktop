@@ -433,6 +433,37 @@ pub(crate) fn refuse_filtered_staging(
     refuse_named(operation, &check.named(operation, paths.iter().copied(), &IndexView::new(repo, index))?)
 }
 
+/// A switch: the files it writes are converted by the rules of the target (read the way checkout reads them: the index
+/// the switch is building first, then the working file), and the files it replaces or removes are compared with the
+/// rules the index has now. Any of them naming a conversion, or any attribute that cannot be read, refuses the switch.
+/// (The branch switch has the writer's own proof, `worktree_guard`; worktree add still asks this.)
+pub(crate) fn refuse_filtered_switch(
+    git: &Git,
+    repo: &Repository,
+    index: &Index,
+    operation: &str,
+    changes: &[Change],
+) -> Result<()> {
+    let regular = |entry: Option<(Oid, u32)>| entry.is_some_and(|(_, mode)| mode & 0o170000 == 0o100000);
+    let written = FilterCheck::new(git, repo, operation, ReadOrder::IndexThenFile)?;
+    let mut found = written.named(
+        operation,
+        changes.iter().filter(|change| regular(change.new)).map(|change| change.path.as_str()),
+        &IndexView::after_switch(repo, index, changes),
+    )?;
+    let replaced = FilterCheck::new(git, repo, operation, ReadOrder::FileThenIndex)?;
+    for path in replaced.named(
+        operation,
+        changes.iter().filter(|change| regular(change.old)).map(|change| change.path.as_str()),
+        &IndexView::new(repo, index),
+    )? {
+        if !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    refuse_named(operation, &found)
+}
+
 /// For a switch: a `.gitattributes` the move changes whose old or new text names a `filter` or a
 /// `working-tree-encoding` is refused, because it can change the meaning of paths the move does not write.
 pub fn refuse_attribute_files_naming_filters(repo: &Repository, operation: &str, changes: &[Change]) -> Result<()> {

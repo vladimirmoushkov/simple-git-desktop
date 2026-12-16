@@ -10,6 +10,7 @@
 ### Fixed
 
 - SSH: `IdentityFile key.pub` with the private half only in your SSH agent (the usual way to pick one of several accounts on one host) works again: only the agent key that matches the file is offered, then, unless `IdentitiesOnly yes`, the rest of the agent. If the agent does not hold the key, or the file cannot be read, the message names the file.
+- SSH: for an `IdentityFile` that is a key file whose public half is known (the `.pub` beside it), the matching key of your SSH agent is tried first, so a key that has a passphrase and is unlocked in the agent signs in without asking, as OpenSSH does. An agent without the key costs the server nothing.
 - A server that takes a Windows account and also a name and password (NTLM) now offers both: the Windows account question has a button, "Use a name and password", and after a refused password you are asked for another one.
 - SSH with `IdentitiesOnly yes` and an `IdentityFile` that names a public key (`key.pub`) whose private half only the agent holds no longer offers every key of the agent (another key could sign in as another account): the connection is refused by name, and says to name the private key file or drop `IdentitiesOnly`.
 - A sign-in you ask to save is saved only if the server accepted it: a password the server refused is no longer saved over the old one because another saved account got in, and the tick is honoured (or its failure said) when the operation then fails for another reason, such as a refused push.

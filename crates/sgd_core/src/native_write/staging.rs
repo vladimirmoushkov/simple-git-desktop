@@ -40,6 +40,7 @@
 use super::guards::IndexView;
 use super::hooks::{HookSet, Strength};
 use super::index_txn::IndexTxn;
+use super::leading_link::leading_link;
 use crate::IgnoreAnswer;
 use crate::line_staging::{FilePatch, Kind, LinePick, changed, cut, file_name, parse, split_lines, without_line_feed};
 use crate::model::{Change, DiffKind, DiffRequest, RepositoryLocation};
@@ -291,6 +292,14 @@ struct StagePlan {
 /// `advice.addIgnoredFile` (and `advice.*` as a whole is not a setting): on unless it is a false boolean.
 fn advice_enabled(repo: &Repository) -> bool {
     repo.config().and_then(|config| config.get_bool("advice.addignoredfile")).unwrap_or(true)
+}
+
+/// Git's pathspec check of `git add`: a path with a symbolic link among its folders is refused, nothing is staged.
+fn refuse_beyond_link(workdir: &Path, paths: &[String]) -> Result<()> {
+    match paths.iter().find(|path| leading_link(workdir, path).is_some()) {
+        Some(path) => Err(git_error(format!("fatal: pathspec '{path}' is beyond a symbolic link"), 128)),
+        None => Ok(()),
+    }
 }
 
 fn no_match(path: &str) -> anyhow::Error {
@@ -808,6 +817,7 @@ pub fn stage(git: &Git, location: &RepositoryLocation, files: &[Change], cancel:
         }
     };
     let (workdir, mut hooks) = prepare(git, location, STAGE)?;
+    refuse_beyond_link(&workdir, &paths)?;
     let mut txn = IndexTxn::begin_retry(&workdir, STAGE, Duration::from_millis(0))?;
     phase("lock taken");
     let plan = plan_stage(git, location, &txn, &workdir, &paths, cancel)?;
@@ -1132,6 +1142,14 @@ pub fn apply_lines(
     let name = file_name(&path);
     cancel.check()?;
     let (workdir, mut hooks) = prepare(git, location, LINES)?;
+    if !reverse && let Some(link) = leading_link(&workdir, &path) {
+        // Git's `diff` does not read the file through the link (it shows the file as deleted); this engine does not
+        // show that, so the lines are not staged.
+        return Err(unsupported_error(
+            LINES,
+            format!("{path} is beyond the symbolic link {link}, which Git does not read through; nothing was changed"),
+        ));
+    }
     let mut txn = IndexTxn::begin_retry(&workdir, LINES, Duration::from_millis(0))?;
     if let Some(reason) = blocker_in(git, &txn.repo, &txn.index, &path)? {
         return Err(git_error(reason, -1));

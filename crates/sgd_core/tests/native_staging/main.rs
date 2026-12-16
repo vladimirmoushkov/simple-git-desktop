@@ -16,6 +16,7 @@ mod rawindex;
 mod support;
 
 mod compare;
+mod g2fix;
 mod lines;
 mod racy;
 mod random;

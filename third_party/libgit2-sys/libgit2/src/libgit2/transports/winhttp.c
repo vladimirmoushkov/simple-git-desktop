@@ -123,7 +123,10 @@ typedef struct {
 	unsigned sent_request : 1,
 		received_response : 1,
 		chunked : 1,
-		status_sending_request_reached: 1;
+		status_sending_request_reached: 1,
+		another_certificate: 1;
+	/* Simple Git Desktop: the certificate accepted for this request so far (DER), or NULL (see winhttp_status) */
+	git_str *accepted;
 } winhttp_stream;
 
 typedef struct {
@@ -791,10 +794,41 @@ static void CALLBACK winhttp_status(
 
 			break;
 
-		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
-			((winhttp_stream *) ctx)->status_sending_request_reached = 1;
+		case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: {
+			winhttp_stream *s = (winhttp_stream *) ctx;
+
+			s->status_sending_request_reached = 1;
+
+			/*
+			 * Simple Git Desktop: when the request is sent again after a certificate was accepted (its checks are off then,
+			 * on a new connection), the certificate of that connection is read before anything is sent. If it is not
+			 * the accepted one, the request handle is closed here: no password, no header and no body reach that server.
+			 * A proxy that has not opened TLS yet answers ERROR_WINHTTP_INCORRECT_HANDLE_STATE: nothing to compare
+			 * then, and the check after the request stays.
+			 */
+			if (s->accepted && s->accepted->size > 0 && s->request) {
+				PCERT_CONTEXT cert_ctx = NULL;
+				DWORD cert_ctx_size = sizeof(cert_ctx);
+
+				if (WinHttpQueryOption(s->request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert_ctx, &cert_ctx_size) &&
+					cert_ctx) {
+					int same = (s->accepted->size == cert_ctx->cbCertEncoded &&
+						memcmp(s->accepted->ptr, cert_ctx->pbCertEncoded, s->accepted->size) == 0);
+
+					CertFreeCertificateContext(cert_ctx);
+
+					if (!same) {
+						HINTERNET request = s->request;
+
+						s->another_certificate = 1;
+						s->request = NULL;
+						WinHttpCloseHandle(request);
+					}
+				}
+			}
 
 			break;
+		}
 	}
 }
 
@@ -978,7 +1012,7 @@ static int do_send_request(winhttp_stream *s, size_t len, bool chunked)
 	return success ? 0 : -1;
 }
 
-static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
+static int send_request_loop(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
 {
 	int request_failed = 1, error, attempts = 0;
 	DWORD ignore_flags, send_request_error;
@@ -1000,6 +1034,11 @@ static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_st
 					client_cert_requested = 1;
 					break;
 				default:
+					if (s->another_certificate) {
+						git_error_set(GIT_ERROR_HTTP, "the server presented another certificate than the one that was accepted");
+						return GIT_ECERTIFICATE;
+					}
+
 					git_error_set(GIT_ERROR_OS, "failed to send request");
 					return -1;
 			}
@@ -1044,6 +1083,18 @@ static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_st
 			}
 		}
 	}
+
+	return error;
+}
+
+static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_str *accepted)
+{
+	int error;
+
+	s->another_certificate = 0;
+	s->accepted = accepted;
+	error = send_request_loop(s, len, chunked, accepted);
+	s->accepted = NULL;
 
 	return error;
 }

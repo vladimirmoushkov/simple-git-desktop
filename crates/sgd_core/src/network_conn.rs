@@ -678,6 +678,20 @@ impl<'a> Link<'a> {
         {
             return git_error(format!("fatal: unable to access '{}': {message}", self.display_url), 128);
         }
+        // The transport itself (WinHTTP, see third_party) stopped a request that would have gone to a server showing
+        // another certificate than the one this operation accepted: nothing was sent to it.
+        if error.code() == git2::ErrorCode::Certificate
+            && lower.contains("another certificate than the one that was accepted")
+            && let Some(accepted) = self.state.accepted_certificate.borrow().as_ref()
+        {
+            return CertificateChanged {
+                host: self.host.to_ascii_lowercase(),
+                port: self.port,
+                accepted: fingerprint(accepted),
+                presented: "another certificate".to_string(),
+            }
+            .into();
+        }
         if error.code() == git2::ErrorCode::Certificate
             && let Some((host, der)) = self.state.pending_certificate.borrow().clone()
         {

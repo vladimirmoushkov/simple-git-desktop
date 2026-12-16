@@ -8,10 +8,11 @@
 #[path = "native_transport/harness.rs"]
 mod harness;
 
-use harness::{Scratch, init, serial};
-use sgd_core::{Cancel, Git, redirect_refused};
+use harness::{PASSWORD, Scratch, USER, count_launches, init, run_git, serial};
+use sgd_core::{Cancel, CredentialStore, Git, StoredCredential, certificate_changed, redirect_refused};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 macro_rules! gated {
     () => {
@@ -26,6 +27,40 @@ macro_rules! gated {
 fn engine() -> Git {
     init();
     Git::native(harness::engine_variables())
+}
+
+fn no_launch<T>(body: impl FnOnce() -> T) -> T {
+    let attempts = Git::cli_attempts_total();
+    let (value, launched) = count_launches(body);
+    assert_eq!(launched, 0, "the engine started a process");
+    assert_eq!(Git::cli_attempts_total(), attempts, "the engine tried the command line");
+    value
+}
+
+#[derive(Debug, Default)]
+struct FakeStore {
+    entries: Mutex<Vec<(String, StoredCredential)>>,
+}
+
+impl FakeStore {
+    fn with(service: &str, username: &str, secret: &str) -> Arc<FakeStore> {
+        let store = FakeStore::default();
+        store.entries.lock().unwrap().push((
+            service.to_string(),
+            StoredCredential { username: username.to_string(), secret: secret.to_string() },
+        ));
+        Arc::new(store)
+    }
+}
+
+impl CredentialStore for FakeStore {
+    fn find(&self, service: &str) -> Result<Option<StoredCredential>, String> {
+        Ok(self.entries.lock().unwrap().iter().find(|(known, _)| known == service).map(|(_, c)| c.clone()))
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<(String, StoredCredential)>, String> {
+        Ok(self.entries.lock().unwrap().iter().filter(|(known, _)| known.starts_with(prefix)).cloned().collect())
+    }
 }
 
 fn requests(server: &harness::Server) -> Vec<String> {
@@ -115,4 +150,47 @@ fn a_location_with_a_missing_part_is_refused_and_never_ends_the_process() {
         assert!(result.len() < 400, "{name}: the address is shown without a limit ({} bytes)", result.len());
         assert!(requests(&server).len() <= 1, "{name}: more than the first request was sent: {:?}", requests(&server));
     }
+}
+
+// ---- N2: nothing goes to a server with another certificate -------------------------------------------------------
+
+/// N2. WinHTTP sends a request again after the person accepted a certificate (its own checks are off for that), on a new
+/// connection, and the engine checked the certificate of that connection only after the request was sent: a password
+/// or an `http.extraHeader` went to whoever answered. Now the certificate is compared before anything is sent.
+#[test]
+fn a_header_is_not_sent_to_a_server_with_another_certificate_than_the_accepted_one() {
+    gated!();
+    let scratch = Scratch::new("recheck_cert_flip");
+    let a = harness::certificate("recheck-cert-a");
+    let b = harness::certificate("recheck-cert-b");
+    let args: Vec<String> = [&a, &b]
+        .iter()
+        .flat_map(|(cert, key, _)| {
+            ["--cert".to_string(), cert.display().to_string(), "--key".to_string(), key.display().to_string()]
+        })
+        .chain(["--mode".to_string(), "certflip".to_string()])
+        .collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let server = harness::fixture("tls-flip", &args);
+    let git = engine();
+    git.set_credential_store(FakeStore::with(&format!("https://localhost:{}", server.port), USER, PASSWORD));
+    // the person trusted the first certificate for this server and port, and no other
+    git.trust_certificate("localhost", server.port, &std::fs::read(&a.2).unwrap());
+
+    let work = scratch.work("work");
+    run_git(&work, &["remote", "add", "origin", &format!("https://localhost:{}/a.git", server.port)]);
+    run_git(&work, &["config", "http.extraHeader", "X-Sgd-Secret: header-for-the-first-server-only"]);
+    let location = git.open(&work).unwrap();
+    let error = no_launch(|| git.fetch(&location, &Cancel::new(), None)).unwrap_err();
+    assert!(certificate_changed(&error).is_some(), "not a certificate-changed error: {error:#}");
+    let seen = requests(&server);
+    assert!(
+        seen.iter().all(|line| !line.contains("secret=yes") && line.ends_with("auth=none")),
+        "something was sent to a server with another certificate: {seen:?}"
+    );
+    assert!(
+        server.log_lines().iter().any(|line| line.starts_with("CONN 1 cert=1")),
+        "the fixture did not show the second certificate, so the case proved nothing: {:?}",
+        server.log_lines()
+    );
 }

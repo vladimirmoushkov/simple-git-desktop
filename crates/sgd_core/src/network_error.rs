@@ -192,11 +192,16 @@ pub struct CertificateChanged {
 
 impl std::fmt::Display for CertificateChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = if self.presented.starts_with("SHA256:") {
+            format!("the certificate {}", self.presented)
+        } else {
+            self.presented.clone()
+        };
         write!(
             f,
-            "{}:{} showed the certificate {} after {} was accepted. The connection was refused and nothing was sent \
-             over it. Try again; if it happens again, the server or the network is not what it was.",
-            self.host, self.port, self.presented, self.accepted
+            "{}:{} showed {shown} after {} was accepted. The connection was refused and nothing was sent over it. Try \
+             again; if it happens again, the server or the network is not what it was.",
+            self.host, self.port, self.accepted
         )
     }
 }

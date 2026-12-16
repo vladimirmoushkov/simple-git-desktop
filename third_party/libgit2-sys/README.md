@@ -84,10 +84,11 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
   (`malformed URL: the address has no host`; `file:///path` has none by design), `winhttp_connect` refuses a missing host
   or port, and the two helpers that read the host accept NULL. The app refuses such an address before it connects, with a
   sentence (`address_has_no_host`); `crates/sgd_core/tests/native_hostless.rs` covers both layers.
-- **The accepted certificate lasts as long as the stream** (`send_request`, `winhttp_stream_free`). The certificate the check
-  accepted first was kept in a buffer of one `send_request` call and the callback's pointer was cleared when it returned, so
-  the later legs of an NTLM or Digest exchange and the resends after a 401, which WinHTTP sends from inside
-  `WinHttpReceiveResponse`, were not compared with it. The buffer is now a member of the stream, freed with it.
+- **The accepted certificate lasts as long as the request** (`send_request`, `winhttp_stream_free`). The certificate the
+  check accepted first was kept in a buffer of one `send_request` call and the callback's pointer was cleared when it
+  returned, so the later legs of an NTLM or Digest exchange, which WinHTTP sends from inside `WinHttpReceiveResponse`,
+  were not compared with it. The buffer is now a member of the stream (emptied when the next request starts, freed with
+  the stream) and the pointer stays set until then.
 
 ```diff
 --- a/libgit2/src/libgit2/transports/winhttp.c
@@ -115,7 +116,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +		status_sending_request_reached: 1,
 +		another_certificate: 1;
 +	/*
-+	 * Simple Git Desktop: the certificate accepted for this stream so far (DER), kept for the life of the stream: WinHTTP
++	 * Simple Git Desktop: the certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
 +	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, from inside WinHttpReceiveResponse, and
 +	 * the certificate of each connection is compared with it in winhttp_status.
 +	 */
@@ -533,7 +534,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				if (git_error_last()->klass == GIT_ERROR_NONE)
  					git_error_set(GIT_ERROR_OS, "user cancelled certificate check");
  
-@@ -995,8 +1193,52 @@
+@@ -995,8 +1193,54 @@
  	return error;
  }
  
@@ -551,6 +552,8 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
 +
 +static int send_request(winhttp_stream *s, size_t len, bool chunked)
 +{
++	/* each request starts with no accepted certificate; what it accepts stays until it has been answered */
++	git_str_clear(&s->accepted_certificate);
 +	return send_request_with(s, len, chunked, &s->accepted_certificate);
 +}
 +
@@ -586,7 +589,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	winhttp_server *server,
  	const char *url_str,
  	git_credential_acquire_cb cred_cb,
-@@ -1005,7 +1247,7 @@
+@@ -1005,7 +1249,7 @@
  	int allowed_types;
  	int error = 1;
  
@@ -595,7 +598,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		return -1;
  
  	if (allowed_types) {
-@@ -1032,13 +1274,10 @@
+@@ -1032,13 +1276,10 @@
  				return error;
  		}
  
@@ -613,7 +616,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	/*
-@@ -1098,8 +1337,7 @@
+@@ -1098,8 +1339,7 @@
  			if (!WinHttpWriteData(s->request,
  				"0\r\n\r\n", 5,
  				&bytes_written)) {
@@ -623,7 +626,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  		}
  		else if (s->post_body) {
-@@ -1131,8 +1369,7 @@
+@@ -1131,8 +1371,7 @@
  				if (!WinHttpWriteData(s->request, buffer,
  					bytes_read, &bytes_written)) {
  					git__free(buffer);
@@ -633,7 +636,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				}
  
  				len -= bytes_read;
-@@ -1147,8 +1384,7 @@
+@@ -1147,8 +1386,7 @@
  		}
  
  		if (!WinHttpReceiveResponse(s->request, 0)) {
@@ -643,7 +646,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  		}
  
  		/* Verify that we got a 200 back */
-@@ -1220,19 +1456,52 @@
+@@ -1220,19 +1458,52 @@
  			/* Replay the request */
  			winhttp_stream_close(s);
  
@@ -705,7 +708,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  			}
  
  			git__free(location8);
-@@ -1241,11 +1510,18 @@
+@@ -1241,11 +1512,18 @@
  
  		/* Handle authentication failures */
  		if (status_code == HTTP_STATUS_DENIED) {
@@ -729,7 +732,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  
  			if (error < 0) {
  				return error;
-@@ -1256,6 +1532,7 @@
+@@ -1256,6 +1534,7 @@
  			}
  		} else if (status_code == HTTP_STATUS_PROXY_AUTH_REQ) {
  			int error = acquire_credentials(s->request,
@@ -737,7 +740,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  				&t->proxy,
  				t->owner->connect_opts.proxy_opts.url,
  				t->owner->connect_opts.proxy_opts.credentials,
-@@ -1310,8 +1587,7 @@
+@@ -1310,8 +1589,7 @@
  		(DWORD)buf_size,
  		&dw_bytes_read))
  	{
@@ -747,7 +750,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	*bytes_read = dw_bytes_read;
-@@ -1346,8 +1622,7 @@
+@@ -1346,8 +1624,7 @@
  			(LPCVOID)buffer,
  			(DWORD)len,
  			&bytes_written)) {
@@ -757,7 +760,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	}
  
  	GIT_ASSERT((DWORD)len == bytes_written);
-@@ -1532,6 +1807,8 @@
+@@ -1532,6 +1809,8 @@
  	winhttp_stream *s = (winhttp_stream *)stream;
  
  	winhttp_stream_close(s);
@@ -766,7 +769,7 @@ call `git_net_url_apply_redirect` in `util/net.c`. What was changed, and why. Ea
  	git__free(s);
  }
  
-@@ -1549,6 +1826,10 @@
+@@ -1549,6 +1828,10 @@
  	s->parent.read = winhttp_stream_read;
  	s->parent.write = winhttp_stream_write_single;
  	s->parent.free = winhttp_stream_free;

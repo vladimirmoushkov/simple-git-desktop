@@ -126,7 +126,7 @@ typedef struct {
 		status_sending_request_reached: 1,
 		another_certificate: 1;
 	/*
-	 * Simple Git Desktop: the certificate accepted for this stream so far (DER), kept for the life of the stream: WinHTTP
+	 * Simple Git Desktop: the certificate accepted for this request so far (DER), kept until the request has been answered: WinHTTP
 	 * sends the later legs of an NTLM or Digest exchange, and resends after a 401, from inside WinHttpReceiveResponse, and
 	 * the certificate of each connection is compared with it in winhttp_status.
 	 */
@@ -1207,6 +1207,8 @@ static int send_request_with(winhttp_stream *s, size_t len, bool chunked, git_st
 
 static int send_request(winhttp_stream *s, size_t len, bool chunked)
 {
+	/* each request starts with no accepted certificate; what it accepts stays until it has been answered */
+	git_str_clear(&s->accepted_certificate);
 	return send_request_with(s, len, chunked, &s->accepted_certificate);
 }
 

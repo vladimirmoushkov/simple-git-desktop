@@ -126,22 +126,14 @@ fn read_settings(repo: &Repository, skip: &[&str]) -> std::result::Result<Settin
             _ => gate!(skip, "settings: merge.directoryRenames", format!("merge.directoryRenames is {v}")),
         }
     }
-    // `merge.renames` is the setting of a merge; `diff.renames` is its default for `git merge` but not for every Git
-    // command that merges (`merge-tree` does not read it), so a merge that depends on it alone is not computed
-    let mut merge_renames_set = false;
-    if let Some(v) = read("merge.renames") {
-        match git_bool(&v) {
-            Some(on) => {
-                settings.renames = on;
-                merge_renames_set = true;
+    // Whether these two switch rename detection off depends on the Git (2.46's `merge` and `merge-tree` ignore a false
+    // `merge.renames`, which the manual says they follow), so a merge that depends on either being false is not computed.
+    for (key, reason) in [("merge.renames", "settings: merge.renames"), ("diff.renames", "settings: diff.renames")] {
+        if let Some(v) = read(key) {
+            match git_bool(&v) {
+                Some(true) => {}
+                _ => gate!(skip, reason, format!("{key} is {v}")),
             }
-            None => gate!(skip, "settings: merge.renames", format!("merge.renames is {v}")),
-        }
-    }
-    if !merge_renames_set && let Some(v) = read("diff.renames") {
-        match git_bool(&v) {
-            Some(true) => {}
-            _ => gate!(skip, "settings: diff.renames", format!("diff.renames is {v}")),
         }
     }
     for (key, reason) in
@@ -239,6 +231,9 @@ fn refuse_merge_attributes(repo: &Repository, trees: &[&Tree<'_>]) -> std::resul
         None => Ok(()),
     }
 }
+
+/// (old path, new path) pairs.
+type RenamePairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// What one side did to the paths of the base, and the renames it may have made.
 struct Side {
@@ -566,12 +561,8 @@ fn refuse_renormalized_changes(
 ///
 /// Answers the renames that met an edit of their source (`(source, destination)`), which are merged, but whose conflicts
 /// are laid out by Git at the destination: [`relocate_conflicts`] does that after the merge.
-fn refuse_known_differences(
-    mine: &Side,
-    theirs: &Side,
-    skip: &[&str],
-) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, Refusal> {
-    let mut lifted: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+fn refuse_known_differences(mine: &Side, theirs: &Side, skip: &[&str]) -> std::result::Result<RenamePairs, Refusal> {
+    let mut lifted: RenamePairs = Vec::new();
     if mine.ambiguous || theirs.ambiguous {
         gate!(skip, "similar files", "a file could be the rename of more than one other file");
     }
@@ -581,7 +572,8 @@ fn refuse_known_differences(
             if touched(b, src) || touched(b, dst) {
                 let reason = rename_meets(b, src, dst);
                 if reason == SOURCE_EDITED && a.firm.contains(&(src.clone(), dst.clone())) && !touched(b, dst) {
-                    // one side edited the file the other moved: the edit follows the file
+                    // one side edited (or deleted) the file the other moved: the edit follows the file; a deletion is
+                    // a conflict, laid out at the new name
                     lifted.push((src.clone(), dst.clone()));
                     continue;
                 }
@@ -651,13 +643,14 @@ fn refuse_known_differences(
 }
 
 const SOURCE_EDITED: &str = "rename meets change: source edited";
+const SOURCE_DELETED: &str = "rename meets change: source deleted";
 
 /// Which kind of meeting a rename (`src` to `dst` on one side) has with what the other side `b` did.
 fn rename_meets(b: &Side, src: &[u8], dst: &[u8]) -> &'static str {
     if b.renames.iter().any(|(old, _)| old == src) {
         "rename meets change: renamed on both sides"
     } else if b.deleted.contains_key(src) {
-        "rename meets change: source deleted"
+        SOURCE_DELETED
     } else if b.modified.contains_key(src) {
         SOURCE_EDITED
     } else if b.added.keys().any(|p| related(p, dst)) {
@@ -738,21 +731,24 @@ fn relocate_conflicts(index: &mut Index, lifted: &[(Vec<u8>, Vec<u8>)]) -> bool 
         if at_src.iter().all(Option::is_none) && at_dst[1].is_none() && at_dst[2].is_none() && at_dst[3].is_none() {
             continue;
         }
-        // the conflicted file: the base and the edit that did not move are at the old name, the moved one at the new
-        let edit_stage = if at_src[3].is_some() { 3 } else { 2 };
-        let moved_stage = 5 - edit_stage;
+        // the conflicted file: the base (and the edit of the side that did not move it, if it edited) are at the old name,
+        // the moved version at the new one
+        let moved_stage = if at_dst[2].is_some() { 2 } else { 3 };
+        let other_stage = 5 - moved_stage;
         let plain = at_src[0].is_none()
             && at_src[1].is_some()
-            && at_src[edit_stage].is_some()
             && at_src[moved_stage].is_none()
             && at_dst[0].is_none()
             && at_dst[1].is_none()
-            && at_dst[edit_stage].is_none()
+            && at_dst[other_stage].is_none()
             && at_dst[moved_stage].is_some();
         if !plain {
             return false;
         }
-        for stage in [1, edit_stage] {
+        for stage in [1, other_stage] {
+            if at_src[stage].is_none() {
+                continue;
+            }
             let Some(mut entry) = index.get_path(src_path, stage as i32) else { return false };
             if index.remove(src_path, stage as i32).is_err() {
                 return false;
@@ -818,7 +814,7 @@ pub fn compute_without(
             }
         }
     }
-    let mut lifted: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut lifted: RenamePairs = Vec::new();
     let mut all: Vec<Tree<'_>> = vec![base_tree.clone(), our_tree.clone(), their_tree.clone()];
     for extra in &bases[1..] {
         all.push(repo.find_commit(*extra)?.tree()?);
@@ -850,10 +846,9 @@ pub fn compute_without(
         };
         if let Some((limit, reason)) = settings.rename_limit
             && !(within_rename_limit(&mine, limit) && within_rename_limit(&theirs_side, limit))
+            && !skip.contains(&reason)
         {
-            if !skip.contains(&reason) {
-                return Ok(refuse(reason, format!("more files changed than {limit}, the limit of rename detection")));
-            }
+            return Ok(refuse(reason, format!("more files changed than {limit}, the limit of rename detection")));
         }
         if settings.renormalize
             && let Err(refusal) = refuse_renormalized_changes(repo, &refs, &mine, &theirs_side)

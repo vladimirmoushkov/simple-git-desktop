@@ -16,7 +16,11 @@ use support::*;
 
 enum Oracle {
     Clean(String),
-    Conflict { tree: String, stages: Vec<(u16, String, String, String)> },
+    Conflict {
+        tree: String,
+        stages: Vec<(u16, String, String, String)>,
+    },
+    #[allow(dead_code)]
     Failed(i32, String),
 }
 
@@ -260,38 +264,23 @@ fn lines_of(tag: &str) -> String {
     (1..=8).map(|n| format!("{tag} line {n}\n")).collect()
 }
 
-/// `merge.renames=false`: a move is a delete and an add, for Git and for the engine, and the answers are the same.
+/// `merge.renames=false` or `diff.renames=false`: Git 2.46's `merge` and `merge-tree` still detect renames (the answer
+/// depends on the Git), so the engine refuses rather than guess.
 #[test]
-fn with_rename_detection_off_a_moved_and_edited_file_merges_like_git() {
+fn a_setting_that_turns_rename_detection_off_is_refused() {
     let edited = LINES.replace("zeta six", "zeta SIX");
-    let (_s, dir, o, t) = history(
-        "set_renames",
-        &[("a.txt", LINES), ("k.txt", "keep\n")],
-        &[("a.txt", None), ("b.txt", Some(LINES))],
-        &[("a.txt", Some(edited.as_str()))],
-    );
-    set_config(&dir, "merge.renames", "false");
-    let kind = answer(&dir, &o, &t).unwrap_or_else(|reason| panic!("merge.renames=false refused: {reason}"));
-    assert_eq!(kind, "both report the same conflicts");
-    // diff.renames alone is what only some Git commands read: not computed
-    let (_s, dir, o, t) = history(
-        "set_renames_diff",
-        &[("a.txt", LINES), ("k.txt", "keep\n")],
-        &[("a.txt", None), ("b.txt", Some(LINES))],
-        &[("a.txt", Some(edited.as_str()))],
-    );
-    set_config(&dir, "diff.renames", "false");
-    assert_eq!(answer(&dir, &o, &t), Err("settings: diff.renames".to_string()));
-    // merge.renames wins over diff.renames
-    let (_s, dir, o, t) = history(
-        "set_renames_both",
-        &[("a.txt", LINES), ("k.txt", "keep\n")],
-        &[("a.txt", None), ("b.txt", Some(LINES))],
-        &[("a.txt", Some(edited.as_str()))],
-    );
-    set_config(&dir, "diff.renames", "false");
-    set_config(&dir, "merge.renames", "true");
-    assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"));
+    for key in ["merge.renames", "diff.renames"] {
+        let (_s, dir, o, t) = history(
+            "set_renames",
+            &[("a.txt", LINES), ("k.txt", "keep\n")],
+            &[("a.txt", None), ("b.txt", Some(LINES))],
+            &[("a.txt", Some(edited.as_str()))],
+        );
+        set_config(&dir, key, "false");
+        assert_eq!(answer(&dir, &o, &t), Err(format!("settings: {key}")));
+        set_config(&dir, key, "true");
+        assert_eq!(answer(&dir, &o, &t), Ok("both merge cleanly to the same tree"), "{key}=true");
+    }
 }
 
 /// `merge.directoryRenames=false`: a file added to a folder that moved stays where it was added.
@@ -381,7 +370,8 @@ fn show_the_stage_layouts_of_rename_conflicts() {
     use sgd_core::native_write::merge_compute::compute_without;
     let ours_edit = LINES.replace("zeta six", "zeta OURS");
     let theirs_edit = LINES.replace("zeta six", "zeta THEIRS");
-    let cases: Vec<(&str, Vec<(&str, Option<&str>)>, Vec<(&str, Option<&str>)>)> = vec![
+    type Changes<'a> = Vec<(&'a str, Option<&'a str>)>;
+    let cases: Vec<(&str, Changes, Changes)> = vec![
         (
             "rename + conflicting edit",
             vec![("a.txt", None), ("b.txt", Some(ours_edit.as_str()))],

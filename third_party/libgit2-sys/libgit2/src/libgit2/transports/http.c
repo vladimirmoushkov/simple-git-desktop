@@ -107,14 +107,16 @@ static int apply_url_credentials(
 {
 	GIT_ASSERT_ARG(username);
 
-	if (!password)
-		password = "";
+	/*
+	 * Simple Git Desktop: an address that has a user name and no password is not a sign-in (upstream sent an empty
+	 * password first, once per attempt, which counts as a failed sign-in for accounts that lock), and neither is an
+	 * empty user name with an empty password. The credentials callback is asked instead.
+	 */
+	if (!password || (*username == '\0' && *password == '\0'))
+		return GIT_PASSTHROUGH;
 
 	if (allowed_types & GIT_CREDENTIAL_USERPASS_PLAINTEXT)
 		return git_credential_userpass_plaintext_new(cred, username, password);
-
-	if ((allowed_types & GIT_CREDENTIAL_DEFAULT) && *username == '\0' && *password == '\0')
-		return git_credential_default_new(cred);
 
 	return GIT_PASSTHROUGH;
 }

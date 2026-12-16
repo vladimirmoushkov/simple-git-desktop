@@ -32,7 +32,10 @@ fn blocking<T>(work: impl Future<Output = Result<T, oo7::Error>>) -> Result<T, S
         smol::Timer::after(TIMEOUT).await;
         Err("the desktop's password store did not answer in 30 seconds".to_string())
     };
-    smol::block_on(smol::future::or(async { work.await.map_err(|error| format!("the desktop's password store failed ({error})")) }, timeout))
+    smol::block_on(smol::future::or(
+        async { work.await.map_err(|error| format!("the desktop's password store failed ({error})")) },
+        timeout,
+    ))
 }
 
 /// The keyring, unlocked; `None` when there is no Secret Service to talk to.

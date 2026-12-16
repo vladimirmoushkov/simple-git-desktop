@@ -501,6 +501,40 @@ fn ssh_asks_before_trusting_a_new_host_key_and_never_writes_known_hosts_by_itsel
     no_launch(|| git.fetch(&location, &Cancel::new(), Some(&by_profile))).unwrap();
 }
 
+/// N4 of the recheck. With `HostKeyAlias` OpenSSH looks the alias up as it is, without a port, whatever the port is. The
+/// engine looked up `[alias]:port`, so a known key looked unknown (and a changed or revoked one was offered for trust).
+#[test]
+fn a_host_key_alias_is_looked_up_without_the_port() {
+    gated!();
+    reset_ssh();
+    let scratch = Scratch::new("ssh_alias");
+    let servers = &init().servers;
+    let (_, _) = seeded(&servers.ssh_ed25519, &scratch, "a");
+    let address = ssh_address(&servers.ssh_ed25519, "a");
+    let profile = key_profile(&servers.keys.ed25519);
+    let git = engine();
+    let target = scratch.path("clone");
+    std::fs::write(ssh_config(), "Host 127.0.0.1\n  HostKeyAlias aliased.example\n").unwrap();
+    let public = servers.host_public_key(false);
+    let mut fields = public.split_whitespace();
+    let (kind, key) = (fields.next().unwrap(), fields.next().unwrap());
+
+    // known under the alias as OpenSSH writes it: the connection goes on
+    std::fs::write(known_hosts(), format!("aliased.example {kind} {key}\n")).unwrap();
+    no_launch(|| git.clone_repository(&address, &target, &Cancel::new(), Some(&profile))).unwrap();
+    assert!(target.join("b.txt").is_file());
+
+    // a different key under the alias is a changed key (not an unknown one that could be trusted)
+    let other = servers.host_public_key(true);
+    let mut fields = other.split_whitespace();
+    let (kind, key) = (fields.next().unwrap(), fields.next().unwrap());
+    std::fs::write(known_hosts(), format!("aliased.example {kind} {key}\n")).unwrap();
+    let again = scratch.path("clone-again");
+    let error = no_launch(|| git.clone_repository(&address, &again, &Cancel::new(), Some(&profile))).unwrap_err();
+    assert!(host_key_changed(&error).is_some(), "not a changed-key error: {error:#}");
+    reset_ssh();
+}
+
 #[test]
 fn ssh_refuses_a_changed_or_revoked_host_key() {
     gated!();

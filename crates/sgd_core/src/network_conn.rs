@@ -59,8 +59,22 @@ fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<Ss
     };
     let only = ssh.is_some_and(|ssh| ssh.identities_only);
     let configured = ssh.is_some_and(|ssh| ssh.identity_configured);
-    let mut files: Vec<PathBuf> =
-        ssh.iter().flat_map(|ssh| ssh.identity_files.iter().cloned()).filter(|path| path.is_file()).collect();
+    // `IdentityFile key.pub` names a public key: the private half is in the agent (or in the file next to it, which is
+    // used when it exists). It is no private key file itself.
+    let mut via_agent = false;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in ssh.iter().flat_map(|ssh| ssh.identity_files.iter()) {
+        let is_public = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pub"));
+        if is_public {
+            via_agent = true;
+            let private = path.with_extension("");
+            if private.is_file() && !files.contains(&private) {
+                files.push(private);
+            }
+        } else if path.is_file() && !files.contains(path) {
+            files.push(path.clone());
+        }
+    }
     if !configured && let Some(home) = home {
         for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
             let path = home.join(".ssh").join(name);
@@ -70,11 +84,12 @@ fn default_ssh_methods(ssh: Option<&SshSettings>, home: Option<&Path>) -> Vec<Ss
         }
     }
     let mut methods = Vec::new();
-    if !configured && !only {
+    let agent = !only || via_agent;
+    if !configured && agent {
         methods.push(SshMethod::Agent);
     }
     methods.extend(files.iter().map(|path| key_of(path)));
-    if configured && !only {
+    if configured && agent {
         methods.push(SshMethod::Agent);
     }
     methods.truncate(MAXIMUM_SSH_TRIES);
@@ -338,6 +353,12 @@ impl<'a> Link<'a> {
         self.ssh.as_ref().and_then(|ssh| ssh.host_key_alias.clone()).unwrap_or_else(|| host.to_string())
     }
 
+    /// The port known_hosts line is written with: with a `HostKeyAlias` OpenSSH looks the alias up as it is, without a
+    /// port; otherwise a port other than 22 is part of the name (`[host]:port`).
+    fn lookup_port(&self) -> u16 {
+        if self.ssh.as_ref().is_some_and(|ssh| ssh.host_key_alias.is_some()) { 22 } else { self.port_or_default() }
+    }
+
     fn fail(&self, error: impl Into<anyhow::Error>, message: &str) -> GitError {
         let mut slot = self.state.error.borrow_mut();
         if slot.is_none() {
@@ -443,7 +464,7 @@ impl<'a> Link<'a> {
         let mut methods = self.state.methods.borrow_mut();
         let methods = methods.get_or_insert_with(|| self.ssh_methods());
         // libgit2 asks again after each refused try: every call offers the next method
-        if let Some(method) = methods.get(self.state.ssh_next.get()).cloned() {
+        while let Some(method) = methods.get(self.state.ssh_next.get()).cloned() {
             self.state.ssh_next.set(self.state.ssh_next.get() + 1);
             match method {
                 SshMethod::Agent => {
@@ -480,9 +501,17 @@ impl<'a> Link<'a> {
                     }
                     let passphrase = self.network().passphrase(&private);
                     if passphrase.is_none() && key_needs_passphrase(&private) {
-                        // Stop here: going on with other keys would sign in as another identity than the one asked for.
                         let needs = NeedsPassphrase { key_path: private.clone(), rejected: false };
                         *self.state.needs_passphrase.borrow_mut() = Some(needs.clone());
+                        // The agent may hold this very key: it is tried before the person is asked. Nothing else is tried
+                        // after this key (going on with other keys would sign in as another identity than the one asked
+                        // for), and if the agent does not get in, the question about this key is what comes back.
+                        let next = self.state.ssh_next.get();
+                        if methods[next..].contains(&SshMethod::Agent) {
+                            methods.truncate(next);
+                            methods.push(SshMethod::Agent);
+                            continue;
+                        }
                         return Err(self.fail(needs, "the key needs its passphrase"));
                     }
                     *self.state.last_key.borrow_mut() = Some((private.clone(), passphrase.is_some()));
@@ -537,7 +566,7 @@ impl<'a> Link<'a> {
             let alias = self.ssh.as_ref().and_then(|ssh| ssh.host_key_alias.clone());
             let file = self.trust_file();
             let strict = file.is_none() || self.ssh.as_ref().is_some_and(|ssh| ssh.strict == Strict::Yes);
-            return match check_host_key(&entries, &name, self.port_or_default(), &key_type, key) {
+            return match check_host_key(&entries, &name, self.lookup_port(), &key_type, key) {
                 HostKeyCheck::Trusted => Ok(CertificateCheckStatus::CertificateOk),
                 HostKeyCheck::Revoked => Err(self.fail(
                     HostKeyChanged {
@@ -593,8 +622,9 @@ impl<'a> Link<'a> {
                 };
                 return Err(self.fail(changed, "another certificate was shown"));
             }
-            *self.state.accepted_certificate.borrow_mut() = Some(der.to_vec());
             if self.network().is_certificate_trusted(host, port, der) {
+                // Only a certificate the person trusted is held to: the system vouches for every other one itself.
+                *self.state.accepted_certificate.borrow_mut() = Some(der.to_vec());
                 return Ok(CertificateCheckStatus::CertificateOk);
             }
             // The system's own verdict decides everything else (`valid` is not given here). If the connection then
@@ -744,7 +774,7 @@ impl<'a> Link<'a> {
 
     fn known_key_types(&self) -> Vec<String> {
         let Ok(entries) = read_known_hosts(&self.known_hosts_files()) else { return Vec::new() };
-        match check_host_key(&entries, &self.lookup_name(&self.host), self.port_or_default(), "", &[]) {
+        match check_host_key(&entries, &self.lookup_name(&self.host), self.lookup_port(), "", &[]) {
             HostKeyCheck::Unknown(types) => types,
             _ => Vec::new(),
         }
@@ -780,7 +810,9 @@ impl Git {
             ));
         }
         let name = key.alias.as_deref().unwrap_or(&key.host);
-        crate::network_ssh::append_known_host(&key.known_hosts_file, name, key.port, &key.key_type, &key.key)
+        // an alias is written as it is, without a port (as OpenSSH looks it up)
+        let port = if key.alias.is_some() { 22 } else { key.port };
+        crate::network_ssh::append_known_host(&key.known_hosts_file, name, port, &key.key_type, &key.key)
     }
 }
 
@@ -908,6 +940,78 @@ mod tests {
         assert!(link.http_credentials("http://example.test/r.git", None, CredentialType::USER_PASS_PLAINTEXT).is_ok());
         let sent = link.state.tried_http.borrow().clone();
         assert_eq!(sent[0].secret, "typed-for-http", "never the one typed for https");
+    }
+
+    /// N4 of the recheck. OpenSSH looks a `HostKeyAlias` up as it is; a port is part of the name only without one.
+    #[test]
+    fn a_host_key_alias_is_looked_up_without_the_port() {
+        let git = engine();
+        let cancel = Cancel::new();
+        let config = git2::Config::new().unwrap();
+        let mut link = Link::new(&git, &config, "http://example.test/r.git", None, &cancel).unwrap();
+        link.port = 2222;
+        assert_eq!(link.lookup_port(), 2222);
+        link.ssh = Some(SshSettings { host_key_alias: Some("alias.example".into()), ..Default::default() });
+        assert_eq!(link.lookup_port(), 22);
+        assert_eq!(link.lookup_name("host"), "alias.example");
+    }
+
+    /// A key that needs a passphrase is not asked about while the agent may hold it: the agent is tried first, and the
+    /// question comes back only when the agent did not get in. Nothing else is tried after that key.
+    #[test]
+    fn the_agent_is_tried_before_the_passphrase_of_a_key_is_asked() {
+        let home = key_home("agent-first", &[]);
+        let key = home.join(".ssh").join("work");
+        std::fs::write(&key, "Proc-Type: 4,ENCRYPTED\n-----BEGIN RSA PRIVATE KEY-----\nAAAA\n").unwrap();
+        let other = home.join(".ssh").join("other");
+        std::fs::write(&other, "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n").unwrap();
+        let git = engine();
+        let cancel = Cancel::new();
+        let config = git2::Config::new().unwrap();
+        let link = Link::new(&git, &config, "http://example.test/r.git", None, &cancel).unwrap();
+        let key_method = SshMethod::Key { private: key.clone(), public: None };
+        let other_method = SshMethod::Key { private: other, public: None };
+        *link.state.methods.borrow_mut() = Some(vec![key_method.clone(), other_method, SshMethod::Agent]);
+        // the first try is the agent, not a question and not the other key
+        assert!(link.ssh_credentials(Some("git"), CredentialType::SSH_KEY).is_ok());
+        assert!(link.state.error.borrow().is_none());
+        // the agent was refused: now the question about the key
+        assert!(link.ssh_credentials(Some("git"), CredentialType::SSH_KEY).is_err());
+        let error = link.state.error.borrow_mut().take().unwrap();
+        assert_eq!(crate::needs_passphrase(&error).unwrap().key_path, key);
+        // with no agent behind the key, the question comes at once
+        let link = Link::new(&git, &config, "http://example.test/r.git", None, &cancel).unwrap();
+        *link.state.methods.borrow_mut() = Some(vec![key_method]);
+        assert!(link.ssh_credentials(Some("git"), CredentialType::SSH_KEY).is_err());
+        let error = link.state.error.borrow_mut().take().unwrap();
+        assert_eq!(crate::needs_passphrase(&error).unwrap().key_path, key);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `IdentityFile key.pub` names a public key whose private half is in the agent: it is not a private key file.
+    #[test]
+    fn an_identity_file_that_is_a_public_key_means_the_agent() {
+        let home = key_home("public", &["agent_key.pub", "with_private", "with_private.pub"]);
+        let public = SshSettings {
+            identity_files: vec![home.join(".ssh").join("agent_key.pub")],
+            identity_configured: true,
+            identities_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            default_ssh_methods(Some(&public), Some(&home)),
+            vec![SshMethod::Agent],
+            "no key file, only the agent"
+        );
+        let both = SshSettings {
+            identity_files: vec![home.join(".ssh").join("with_private.pub")],
+            identity_configured: true,
+            ..Default::default()
+        };
+        let methods = default_ssh_methods(Some(&both), Some(&home));
+        assert_eq!(private_of(&methods[0]), Some(home.join(".ssh").join("with_private").as_path()));
+        assert_eq!(methods[1], SshMethod::Agent);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
